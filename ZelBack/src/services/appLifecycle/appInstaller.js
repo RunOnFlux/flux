@@ -52,6 +52,7 @@ const volumeService = require('../utils/volumeService');
 const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
 const { Privilege, authOf } = require('../utils/privileges');
+const appSwapPoolService = require('./appSwapPoolService');
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -836,6 +837,8 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   // Mount paths must exist before the container is created (Syncthing cleanup can
   // remove them while a container is stopped); ensure them at the orchestration layer.
   await volumeService.ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs);
+  // the app's row is written, so the pool covers this component before it can swap
+  await appSwapPoolService.reconcile();
   operationRegistry.throwIfPreempted(signal);
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
@@ -935,6 +938,8 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   // Mount paths must exist before the container is created (Syncthing cleanup can
   // remove them while a container is stopped); ensure them at the orchestration layer.
   await volumeService.ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs);
+  // the app's row is written, so the pool covers this component before it can swap
+  await appSwapPoolService.reconcile();
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
   await appsRuntimeState.recordContainerCreated(identifier);
