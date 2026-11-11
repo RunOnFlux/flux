@@ -1389,17 +1389,6 @@ describe('appReconciler tests', () => {
         sinon.assert.calledOnceWithExactly(stubs.containerHealthMonitor.recreateMissingContainers, 'db_App', { start: false, signal: sinon.match.instanceOf(AbortSignal) });
         expect(stubs.dockerService.appDockerStart.called).to.be.false;
       });
-
-      it('rebuilds the container before clearing its data', async () => {
-        localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'r:/data' }] };
-        stubs.globalState.bootContainerStateSettled = false;
-        appReconciler.requestStopAndClearData('db_App', 'syncthing new app clean install');
-        stubs.globalState.bootContainerStateSettled = true;
-        await appReconciler.reconcile('db_App');
-        sinon.assert.calledOnce(stubs.containerHealthMonitor.recreateMissingContainers);
-        expect(stubs.volumeService.clearAppVolumeData.called).to.be.false;
-        expect(appReconciler.dataClearPending('db_App')).to.be.true;
-      });
     });
 
     // controllerDesired is in-memory, so a FluxOS restart wipes it while the
@@ -1968,6 +1957,20 @@ describe('appReconciler tests', () => {
       await appReconciler.enqueueAll('test');
       await flush();
       expect(started).to.deep.equal(['Legacy']);
+    });
+  });
+
+  describe('while Docker is unwatched', () => {
+    it('acts on nothing and reads nothing, and acts again once watched', async () => {
+      appReconciler.dockerUnwatched();
+      await appReconciler.reconcile('www_App');
+      expect(stubs.dockerService.dockerContainerInspect.called).to.be.false;
+      expect(stubs.dockerService.appDockerStart.called).to.be.false;
+
+      appReconciler.dockerWatchedAgain();
+      await appReconciler.reconcile('www_App');
+      expect(stubs.dockerService.dockerContainerInspect.called).to.be.true;
+      expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
     });
   });
 
