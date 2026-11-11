@@ -1395,11 +1395,11 @@ describe('appsRuntimeState tests', () => {
 
   describe('an image FluxOS deletes', () => {
     it('is read back with the path it was deleted from and no stamp', async () => {
-      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1', 'disk-1');
       await appsRuntimeState.setVolumeImageRemovedByFluxOs('fluxwww_App', '/dat/fluxwww_AppFLUXFSVOL');
 
       expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
-        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: null, removedByFluxOs: true,
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: null, hostFsUuid: null, removedByFluxOs: true,
       });
     });
 
@@ -1429,7 +1429,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-2');
 
       expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
-        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', removedByFluxOs: false,
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', hostFsUuid: null, removedByFluxOs: false,
       });
       expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
     });
@@ -1762,15 +1762,15 @@ describe('appsRuntimeState tests', () => {
       expect(upserts[0].set.removedByFluxOs, 'a removal FluxOS made would read as tampering').to.equal(true);
     });
 
-    it('takes the image path and its stamp from the same twin', async () => {
+    it('takes the image path, its stamp and its disk from the same twin', async () => {
       docs = [
         {
-          identifier: 'www_App', volumeImagePath: '/mnt/old.img', volumeFsUuid: 'u-old', updatedAt: 1000,
+          identifier: 'www_App', volumeImagePath: '/mnt/old.img', volumeFsUuid: 'u-old', volumeHostFsUuid: 'disk-old', updatedAt: 1000,
         },
         // a stamp with no path beside it: merged field-wise this newer value
         // lands on the older twin's path, describing an image that never was
         {
-          identifier: 'www_App', volumeFsUuid: 'u-orphan', updatedAt: 9000,
+          identifier: 'www_App', volumeFsUuid: 'u-orphan', volumeHostFsUuid: 'disk-orphan', updatedAt: 9000,
         },
       ];
 
@@ -1779,6 +1779,7 @@ describe('appsRuntimeState tests', () => {
       const merged = upserts[0].set;
       expect(merged.volumeImagePath).to.equal('/mnt/old.img');
       expect(merged.volumeFsUuid, 'the stamp came from a twin that named another image').to.equal('u-old');
+      expect(merged.volumeHostFsUuid, 'the disk came from a twin that named another image').to.equal('disk-old');
     });
 
     it('carries a volume owed through the merge', async () => {

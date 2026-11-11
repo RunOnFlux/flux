@@ -924,8 +924,9 @@ async function remove(rawIdentifier) {
 }
 
 /**
- * Records where this node put a component's volume image and the filesystem
- * UUID it stamped that image with.
+ * Records where this node put a component's volume image, the filesystem
+ * UUID it stamped that image with, and the UUID of the host filesystem that
+ * holds it.
  *
  * The node chooses the path and the UUID, so this is the node's own account of
  * its storage: what it made, and where. It belongs beside the other facts this
@@ -935,10 +936,20 @@ async function remove(rawIdentifier) {
  * @param {string} identifier Component identifier or docker app id.
  * @param {string} volumeImagePath Absolute path of the image.
  * @param {string|null} volumeFsUuid Filesystem UUID inside the image.
+ * @param {string|null} [hostFsUuid] UUID of the host filesystem holding the image;
+ *   null when it has none or it could not be read.
  */
-async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
+async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid, hostFsUuid = null) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null, comingBackSince: null, comingBackFromSending: false,
+    volumeImagePath,
+    volumeFsUuid: volumeFsUuid || null,
+    volumeHostFsUuid: hostFsUuid || null,
+    volumeImageRemovedByFluxOs: false,
+    volumeOwed: false,
+    resizeOwed: null,
+    shrinkIntent: null,
+    comingBackSince: null,
+    comingBackFromSending: false,
   });
 }
 
@@ -1200,7 +1211,7 @@ async function resizesOwed() {
  */
 async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed = false } = {}) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
+    volumeImagePath, volumeFsUuid: null, volumeHostFsUuid: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
   });
 }
 
@@ -1215,7 +1226,8 @@ async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed
  * one. This does not go through getState for that reason.
  *
  * @param {string} rawIdentifier Component identifier or docker app id.
- * @returns {Promise<{path: string, fsUuid: string|null, removedByFluxOs: boolean}|null>}
+ * @returns {Promise<{path: string, fsUuid: string|null, hostFsUuid: (string|null|undefined), removedByFluxOs: boolean}|null>}
+ *   hostFsUuid is undefined for a record written before it was kept.
  *   removedByFluxOs: FluxOS deleted the image at the path (setVolumeImageRemovedByFluxOs)
  * @throws When the state cannot be read.
  */
@@ -1232,6 +1244,7 @@ async function getVolumeImage(rawIdentifier) {
   return {
     path: state.volumeImagePath,
     fsUuid: state.volumeFsUuid || null,
+    hostFsUuid: state.volumeHostFsUuid,
     removedByFluxOs: state.volumeImageRemovedByFluxOs === true,
   };
 }
@@ -1291,6 +1304,7 @@ async function prepareCollection() {
         ...(image ? {
           volumeImagePath: image.volumeImagePath,
           volumeFsUuid: image.volumeFsUuid || null,
+          volumeHostFsUuid: image.volumeHostFsUuid || null,
           volumeImageRemovedByFluxOs: image.volumeImageRemovedByFluxOs === true,
           shrinkIntent: image.shrinkIntent || null,
         } : {}),
