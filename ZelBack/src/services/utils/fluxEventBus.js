@@ -107,6 +107,9 @@ const Checkpoint = Object.freeze({
   // A spawner attempt has chosen its app and made its claim, and has not yet
   // taken the spawner's lock for its install. Keyed by the app name.
   SPAWNER_BEFORE_INSTALL: 'spawner:beforeInstall',
+  // The Docker event stream was lost and its next subscribe is due, and has not
+  // been made. Keyed by 'docker'.
+  DOCKER_EVENTS_BEFORE_RESUBSCRIBE: 'dockerEvents:beforeResubscribe',
   // A give-up pass has decided to remove an app and its safety gate has let it,
   // and the removal has not started: for a hand-back, the chain height is not yet
   // checked either. Keyed by the app name.
