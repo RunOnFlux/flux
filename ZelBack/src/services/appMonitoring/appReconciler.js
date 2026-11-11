@@ -1245,6 +1245,18 @@ async function reconcile(rawIdentifier) {
   // The container exists: its absence from now on is one to account for.
   if (actual.exists) await appsRuntimeState.recordContainerCreated(identifier);
 
+  // An installed component has a container whether or not it is meant to run, so
+  // a missing one is rebuilt, created and not started, before any run decision.
+  if (!actual.exists) {
+    // The recreate is an operation on the app, taken only while nothing else holds
+    // it - a backup or restore included: a recreate that cannot find the volume
+    // mounted rebuilds it, under the archive being read or the data being replaced.
+    // The checkpoint stands before the app is taken.
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
+    await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
+    return;
+  }
+
   // what this pass decides from: a start is carried out only while no opinion has
   // been written since (writeIfUnchanged's rule)
   const opinionWrites = controllerDesired.writes(identifier);
@@ -1352,16 +1364,6 @@ async function reconcile(rawIdentifier) {
       return; // running and properly attached (heal state was cleared above)
     }
     await healDetachedNetwork(identifier, mainAppName, spec);
-    return;
-  }
-
-  if (!actual.exists) {
-    // The recreate is an operation on the app, taken only while nothing else holds
-    // it - a backup or restore included: a recreate that cannot find the volume
-    // mounted rebuilds it, under the archive being read or the data being replaced.
-    // The checkpoint stands before the app is taken.
-    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
-    await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
     return;
   }
 
