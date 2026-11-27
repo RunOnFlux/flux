@@ -130,6 +130,25 @@ async function getDOSList(req, res) {
 }
 
 /**
+ * To list the delegate keys of a fluxnode collateral.
+ * @param {object} req Request, naming the collateral by txid and index.
+ * @param {object} res Response.
+ * @returns {object} Message.
+ */
+async function listFluxNodeDelegates(req, res) {
+  const txid = req.params.txid || req.query.txid;
+  const index = req.params.index ?? req.query.index;
+
+  if (!txid || index === undefined || index === '') {
+    response = messageHelper.createErrorMessage('The collateral\'s txid and index are required');
+  } else {
+    response = await daemonServiceUtils.executeCall('listfluxnodedelegates', [txid, String(index)]);
+  }
+
+  return res ? res.json(response) : response;
+}
+
+/**
  * To get start list.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -278,6 +297,7 @@ module.exports = {
   getFluxNodeStatus,
   getFluxNodeStatusApi,
   listFluxNodeConf,
+  listFluxNodeDelegates,
   listFluxNodes,
   startDeterministicFluxNode,
   startFluxNode,

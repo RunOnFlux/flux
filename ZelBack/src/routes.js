@@ -113,6 +113,9 @@ module.exports = (app) => {
   app.get('/daemon/viewdeterministiczelnodelist/:filter?', cache('30 seconds'), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
+  app.get('/daemon/listfluxnodedelegates/:txid?/:index?', cache('30 seconds'), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.listFluxNodeDelegates(req, res);
+  }));
   app.get('/daemon/getfluxnodecount', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.getFluxNodeCount(req, res);
   }));

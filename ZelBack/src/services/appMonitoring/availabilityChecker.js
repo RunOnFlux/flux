@@ -559,7 +559,7 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       protocols,
     };
 
-    const signature = signer.sign(JSON.stringify(data));
+    const signature = await signer.sign(JSON.stringify(data));
     if (!signature) throw new Error('checkMyAppsAvailability - the port test could not be signed');
     data.signature = signature;
 

@@ -84,6 +84,44 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
     });
   });
 
+  describe('listFluxNodeDelegates tests', () => {
+    const TXID = '1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d0';
+    let daemonServiceUtilsStub;
+
+    beforeEach(() => {
+      daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('asks fluxd for the collateral named in the path, its index as text', async () => {
+      daemonServiceUtilsStub.returns('success');
+      const res = generateResponse();
+
+      const result = await daemonServiceFluxnodeRpcs.listFluxNodeDelegates({ params: { txid: TXID, index: '0' }, query: {} }, res);
+
+      expect(result).to.equal('Response: success');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listfluxnodedelegates', [TXID, '0']);
+    });
+
+    it('asks fluxd for the collateral named in the query', async () => {
+      daemonServiceUtilsStub.returns('success');
+
+      await daemonServiceFluxnodeRpcs.listFluxNodeDelegates({ params: {}, query: { txid: TXID, index: 1 } });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listfluxnodedelegates', [TXID, '1']);
+    });
+
+    it('asks fluxd nothing when the collateral is not named whole', async () => {
+      const result = await daemonServiceFluxnodeRpcs.listFluxNodeDelegates({ params: { txid: TXID }, query: {} });
+
+      expect(result.status).to.equal('error');
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+    });
+  });
+
   describe('getDOSList tests', () => {
     let daemonServiceUtilsStub;
 
