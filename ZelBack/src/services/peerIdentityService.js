@@ -186,7 +186,7 @@ async function introductionFor(recipient) {
     recipient,
     issuedAt: Date.now(),
   };
-  const signature = signer.sign(JSON.stringify(introduction));
+  const signature = await signer.sign(JSON.stringify(introduction));
   return signature ? { ...introduction, signature } : null;
 }
 
@@ -272,7 +272,7 @@ async function identityAnswer(body) {
     deviceId: deviceId || null,
     challenge,
   };
-  const signature = signer.sign(JSON.stringify(answer));
+  const signature = await signer.sign(JSON.stringify(answer));
   if (!signature) throw new Error('This node could not sign its identity');
 
   return { ...answer, signature };
@@ -305,7 +305,7 @@ async function signedAnswer(purpose, challenge, fields) {
     pubKey: signer.pubKey,
     challenge,
   };
-  const signature = signer.sign(JSON.stringify(answer));
+  const signature = await signer.sign(JSON.stringify(answer));
   if (!signature) throw new Error('This node could not sign its answer');
 
   return { ...answer, signature };

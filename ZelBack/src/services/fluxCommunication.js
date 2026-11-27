@@ -56,6 +56,7 @@ const { NAK_REASON, buildSyncSignatureMessage } = require('./utils/peerCodec');
 const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
 const networkPath = require('./utils/networkPath');
+const { nodeSigner } = require('./utils/nodeSigner');
 const { signedBroadcast } = require('./utils/fluxBroadcastHelper');
 const { wellFormed } = require('./utils/broadcastShape');
 const globalState = require('./utils/globalState');
@@ -576,8 +577,9 @@ async function handleRequestMessageHash(messageHash, fromIP, port) {
       if (message) {
         const peer = peerManager.get(`${fromIP}:${port}`);
         if (peer) {
-          const privateKey = await fluxNetworkHelper.getFluxNodePrivateKey();
-          peer.send(networkPath.framed(message, (text) => verificationHelper.signMessage(text, privateKey), `${fromIP}:${port}`));
+          const signer = await nodeSigner();
+          const sign = signer ? signer.sign : async () => null;
+          peer.send(await networkPath.framed(message, sign, `${fromIP}:${port}`));
         }
       }
     }

@@ -2,6 +2,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
+const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
 const { nodeSigner } = require('../../ZelBack/src/services/utils/nodeSigner');
 
 // The one place that asks whether this node can speak as itself. It exists
@@ -16,6 +17,9 @@ describe('nodeSigner', () => {
 
   afterEach(() => sinon.restore());
 
+  // A fluxd that holds no node key: the key is the daemon config's.
+  beforeEach(() => sinon.stub(daemonNodeKey, 'publicKey').resolves(null));
+
   const keys = (pub, priv) => {
     sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves(pub);
     sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').resolves(priv);
@@ -28,7 +32,7 @@ describe('nodeSigner', () => {
     const signer = await nodeSigner();
 
     expect(signer.pubKey).to.equal(PUB);
-    expect(signer.sign('anything')).to.equal('a-signature');
+    expect(await signer.sign('anything')).to.equal('a-signature');
   });
 
   it('answers nothing when the public key is unavailable', async () => {
@@ -51,6 +55,42 @@ describe('nodeSigner', () => {
     expect(await nodeSigner()).to.equal(null);
   });
 
+  describe('beside a fluxd that holds the node key', () => {
+    const HELD = '02held';
+
+    beforeEach(() => {
+      daemonNodeKey.publicKey.resolves(HELD);
+      sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').rejects(new Error('no private key is read'));
+    });
+
+    it('names fluxd\'s key and has fluxd sign', async () => {
+      const sign = sinon.stub(daemonNodeKey, 'sign').resolves('fluxd-signature');
+
+      const signer = await nodeSigner();
+
+      expect(signer.pubKey).to.equal(HELD);
+      expect(await signer.sign('anything')).to.equal('fluxd-signature');
+      sinon.assert.calledOnceWithExactly(sign, 'anything', HELD);
+    });
+
+    it('signs nothing when fluxd does not sign', async () => {
+      sinon.stub(daemonNodeKey, 'sign').resolves(null);
+
+      expect(await (await nodeSigner()).sign('anything')).to.equal(null);
+    });
+
+    it('signs with an explicit key itself', async () => {
+      fluxNetworkHelper.getFluxNodePrivateKey.resolves(PRIV);
+      sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves(PUB);
+      sinon.stub(verificationHelper, 'signMessage').returns('a-signature');
+
+      const signer = await nodeSigner(PRIV);
+
+      expect(signer.pubKey).to.equal(PUB);
+      expect(await signer.sign('anything')).to.equal('a-signature');
+    });
+  });
+
   // A key this node holds is not a signature it produced.
   it('signs nothing when the signature itself fails', async () => {
     keys(PUB, PRIV);
@@ -59,6 +99,6 @@ describe('nodeSigner', () => {
     const signer = await nodeSigner();
 
     expect(signer).to.not.equal(null);
-    expect(signer.sign('anything')).to.equal(null);
+    expect(await signer.sign('anything')).to.equal(null);
   });
 });

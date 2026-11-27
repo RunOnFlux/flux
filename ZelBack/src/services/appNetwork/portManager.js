@@ -782,7 +782,7 @@ async function portsInUseApi(req, res) {
     // askedAt is the ASK's time signed back, not this answer's. It is what makes
     // the answer good for one question rather than for every later one.
     const answer = { pubKey: signer.pubKey, ports, askedAt };
-    const signature = signer.sign(JSON.stringify(answer));
+    const signature = await signer.sign(JSON.stringify(answer));
 
     // A key this node has is not a signature it produced. An unsigned answer is
     // discarded at the other end without a word; say what happened instead.
@@ -904,7 +904,7 @@ async function askSiblingsForHeldPort(appPorts, localSocketAddress) {
   // the sibling signs the time back, so a captured answer cannot be replayed
   // into a later ask either. One field, both directions.
   const ask = { pubKey: signer.pubKey, asking: 'portsInUse', timestamp: Date.now() };
-  const signature = signer.sign(JSON.stringify(ask));
+  const signature = await signer.sign(JSON.stringify(ask));
 
   if (!signature) {
     log.warn('siblingHoldingPort - could not sign the request; no sibling was asked');
@@ -1327,7 +1327,7 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
     };
     const stringData = JSON.stringify(data);
     // eslint-disable-next-line no-await-in-loop
-    const signature = signer.sign(stringData);
+    const signature = await signer.sign(stringData);
     data.signature = signature;
     // Every attempt does one of two things: it DECIDES, or it records what it
     // learned and asks somebody else. Running out - of attempts, of peers, of
@@ -1763,7 +1763,7 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
     };
 
     const stringData = JSON.stringify(dataUPNP);
-    const signature = signer.sign(stringData);
+    const signature = await signer.sign(stringData);
     dataUPNP.signature = signature;
 
     const logMsg = `callOtherNodeToKeepUpnpPortsOpen - calling ${askingIP}:${askingIpPort} to test ports: ${ports}`;

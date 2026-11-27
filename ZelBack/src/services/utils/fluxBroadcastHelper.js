@@ -33,7 +33,7 @@ async function serialiseAndSignFluxBroadcast(dataToBroadcast, privatekey) {
   const version = 1;
   const timestamp = Date.now();
   const message = serviceHelper.ensureString(dataToBroadcast);
-  const signature = signer.sign(version + message + timestamp);
+  const signature = await signer.sign(version + message + timestamp);
   if (!signature) return null;
 
   return JSON.stringify({

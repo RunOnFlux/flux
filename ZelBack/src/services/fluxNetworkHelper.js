@@ -20,6 +20,7 @@ const dbHelper = require('./dbHelper');
 const messageHelper = require('./messageHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('./benchmarkService');
@@ -1368,6 +1369,10 @@ async function getFluxNodePrivateKey(privatekey) {
  */
 async function getFluxNodePublicKey(privatekey) {
   try {
+    if (!privatekey) {
+      const held = await daemonNodeKey.publicKey();
+      if (held) return held;
+    }
     const pkWIF = await getFluxNodePrivateKey(privatekey);
     const { privateKey, compressed } = decodeWIF(pkWIF);
     const pubKey = privKeyToPubKey(privateKey, compressed);

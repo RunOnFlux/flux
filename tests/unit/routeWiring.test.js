@@ -838,6 +838,7 @@ describe('route wiring', () => {
       'get /daemon/help/:command?',
       'get /daemon/listbanned',
       'get /daemon/listfluxnodeconf/:filter?',
+      'get /daemon/listfluxnodedelegates/:txid?/:index?',
       'get /daemon/listfluxnodes/:filter?',
       'get /daemon/listzelnodeconf/:filter?',
       'get /daemon/listzelnodes/:filter?',

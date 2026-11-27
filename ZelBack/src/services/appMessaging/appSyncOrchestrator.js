@@ -828,10 +828,10 @@ class AppSyncOrchestrator {
     // still fail once the key is known - it answers null rather than throwing -
     // and a record opened ahead of one is a peer marked asked with a deadline
     // armed and nothing sent.
-    const tempSig = signMsg(peerCodec.MSG_TYPE.REQUEST_TEMP_MESSAGES, 0);
-    const runningSig = signMsg(peerCodec.MSG_TYPE.REQUEST_APP_RUNNING, 0);
-    const installingSig = signMsg(peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING, 0);
-    const errorsSig = signMsg(peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, 0);
+    const tempSig = await signMsg(peerCodec.MSG_TYPE.REQUEST_TEMP_MESSAGES, 0);
+    const runningSig = await signMsg(peerCodec.MSG_TYPE.REQUEST_APP_RUNNING, 0);
+    const installingSig = await signMsg(peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING, 0);
+    const errorsSig = await signMsg(peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, 0);
 
     if (!tempSig || !runningSig || !installingSig || !errorsSig) {
       log.error('AppSyncOrchestrator - Failed to sign sync requests: this node could not sign as itself');

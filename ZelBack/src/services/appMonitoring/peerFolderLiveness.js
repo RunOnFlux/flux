@@ -69,7 +69,7 @@ async function signedPeerRequest(socketAddr, challenge, fields = {}) {
   const body = {
     target: socketAddr, timestamp: Date.now(), pubKey: signer.pubKey, challenge, ...fields,
   };
-  const signature = signer.sign(JSON.stringify(body));
+  const signature = await signer.sign(JSON.stringify(body));
   if (!signature) return null;
   return { ...body, signature };
 }
