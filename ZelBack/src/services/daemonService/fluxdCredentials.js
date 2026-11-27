@@ -2,56 +2,17 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 /**
- * How FluxOS reaches fluxd, and where the node key comes from.
+ * What fluxd publishes about itself, and the login it writes.
  *
- * On an ArcaneOS image whose fluxos.service passes the node key as the systemd
- * credential `node-key`, FluxOS never opens flux.conf: it reaches fluxd on the
- * RPC port fluxd publishes in fluxd.json, logs in with the cookie fluxd writes
- * at each start, takes the node key from the credential, and asks fluxd for its
- * indexes and ZMQ notifications. Everywhere else - legacy nodes and earlier
- * ArcaneOS images - flux.conf holds all of it.
+ * A fluxd that publishes itself writes fluxd.json at each start and removes it
+ * when it stops: among its members the port its RPC server binds, and under
+ * `dirs` where it writes its RPC cookie, its debug log and its chain. FluxOS
+ * reaches such a fluxd through them; what a fluxd does not publish is read from
+ * flux.conf.
  */
 
-const NODE_KEY_CREDENTIAL = 'node-key';
-const RPC_COOKIE_FILE = '/run/fluxd/rpc.cookie';
-// fluxd's published facts, {address, pid, rpcport, dirs}: written at its start,
-// removed when it stops.
+// {address, pid, rpcport, dirs: {rpccookie, debuglog, chain, ...}}
 const FLUXD_FILE = '/run/fluxd/fluxd.json';
-
-/**
- * The node key systemd passes as a credential.
- * @param {NodeJS.ProcessEnv} env
- * @returns {Promise<string|null>} The key, or null when the unit passes none.
- */
-async function readNodeKeyCredential(env = process.env) {
-  const dir = env.CREDENTIALS_DIRECTORY;
-  if (!dir) return null;
-  const file = path.join(dir, NODE_KEY_CREDENTIAL);
-  let key;
-  try {
-    key = (await fs.readFile(file, 'utf8')).trim();
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw new Error(`the ${NODE_KEY_CREDENTIAL} credential ${file} cannot be read: ${error.message}`);
-  }
-  if (!key) throw new Error(`the ${NODE_KEY_CREDENTIAL} credential ${file} is empty`);
-  return key;
-}
-
-let nodeKeyLoad = null;
-
-/**
- * The node key credential, read once per process: systemd fixes the credentials
- * when the service starts. apiServer.initiate awaits it before anything else
- * starts and stops FluxOS when the credential exists but cannot be used, so every
- * later caller gets the key, or null for a unit that passes none.
- * @param {NodeJS.ProcessEnv} env
- * @returns {Promise<string|null>}
- */
-function loadNodeKey(env = process.env) {
-  if (!nodeKeyLoad) nodeKeyLoad = readNodeKeyCredential(env);
-  return nodeKeyLoad;
-}
 
 /**
  * Splits a cookie, `user:password`, at its first colon.
@@ -71,7 +32,7 @@ function parseCookie(text) {
  * @returns {Promise<{username: string, password: string}|null>} Null while fluxd
  *   has written none, which is while it is not running.
  */
-async function readRpcCookie(file = RPC_COOKIE_FILE) {
+async function readRpcCookie(file) {
   const text = await fs.readFile(file, 'utf8').catch((error) => {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -80,12 +41,12 @@ async function readRpcCookie(file = RPC_COOKIE_FILE) {
 }
 
 /**
- * What fluxd publishes about itself.
+ * fluxd.json as fluxd wrote it.
  * @param {string} file
- * @returns {Promise<object|null>} Null while fluxd has published nothing, which is
- *   while it is not running.
+ * @returns {Promise<object|null>} Null while fluxd publishes nothing: it is not
+ *   running, or does not publish itself.
  */
-async function readPublished(file) {
+async function readFluxdFile(file) {
   const text = await fs.readFile(file, 'utf8').catch((error) => {
     if (error.code === 'ENOENT') return null;
     throw new Error(`${file} cannot be read: ${error.message}`);
@@ -99,16 +60,24 @@ async function readPublished(file) {
 }
 
 /**
- * The port fluxd's RPC server binds, as fluxd publishes it.
+ * What fluxd publishes of how it is reached.
  * @param {string} file
- * @returns {Promise<number|null>} Null while fluxd publishes none: it is not
- *   running, or is older than the field.
+ * @returns {Promise<{rpcport: number|null, rpccookie: string|null}|null>} Null
+ *   while fluxd publishes nothing: it is not running, or does not publish
+ *   itself. A member is null where the file does not carry it.
  */
-async function readFluxdRpcPort(file = FLUXD_FILE) {
-  const port = (await readPublished(file))?.rpcport;
-  if (port === undefined) return null;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${file} names no usable rpcport: ${JSON.stringify(port)}`);
-  return port;
+async function readPublished(file = FLUXD_FILE) {
+  const published = await readFluxdFile(file);
+  if (published === null) return null;
+  const port = published?.rpcport;
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    throw new Error(`${file} names no usable rpcport: ${JSON.stringify(port)}`);
+  }
+  const cookie = published?.dirs?.rpccookie;
+  return {
+    rpcport: port ?? null,
+    rpccookie: typeof cookie === 'string' && cookie ? cookie : null,
+  };
 }
 
 /**
@@ -119,7 +88,7 @@ async function readFluxdRpcPort(file = FLUXD_FILE) {
  *   publishes none: it is not running, or is older than the field.
  */
 async function readFluxdDirs(file = FLUXD_FILE) {
-  const dirs = (await readPublished(file))?.dirs;
+  const dirs = (await readFluxdFile(file))?.dirs;
   if (dirs === undefined) return null;
   const { debuglog, chain } = dirs ?? {};
   const usable = [debuglog, chain].every((value) => typeof value === 'string' && path.isAbsolute(value));
@@ -129,12 +98,8 @@ async function readFluxdDirs(file = FLUXD_FILE) {
 
 module.exports = {
   FLUXD_FILE,
-  NODE_KEY_CREDENTIAL,
-  loadNodeKey,
-  RPC_COOKIE_FILE,
   parseCookie,
   readFluxdDirs,
-  readFluxdRpcPort,
-  readNodeKeyCredential,
+  readPublished,
   readRpcCookie,
 };
