@@ -63,20 +63,9 @@ describe('nodeSigner', () => {
       sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').rejects(new Error('no private key is read'));
     });
 
-    it('names fluxd\'s key and has fluxd sign', async () => {
-      const sign = sinon.stub(daemonNodeKey, 'sign').resolves('fluxd-signature');
-
-      const signer = await nodeSigner();
-
-      expect(signer.pubKey).to.equal(HELD);
-      expect(await signer.sign('anything')).to.equal('fluxd-signature');
-      sinon.assert.calledOnceWithExactly(sign, 'anything', HELD);
-    });
-
-    it('signs nothing when fluxd does not sign', async () => {
-      sinon.stub(daemonNodeKey, 'sign').resolves(null);
-
-      expect(await (await nodeSigner()).sign('anything')).to.equal(null);
+    it('answers nothing: there is no node key here to sign with', async () => {
+      expect(await nodeSigner()).to.equal(null);
+      sinon.assert.notCalled(fluxNetworkHelper.getFluxNodePrivateKey);
     });
 
     it('signs with an explicit key itself', async () => {
