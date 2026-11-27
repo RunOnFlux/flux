@@ -24,6 +24,8 @@ let fluxdWait = null;
 // Why the current wait for fluxd has not ended; null while no wait is running.
 let fluxdWaitingFor = null;
 let fluxdLogin = null;
+// The directory of fluxd's sockets while FluxOS cannot open its own there; null otherwise.
+let fluxdSocketsShut = null;
 const FLUXD_POLL_MS = 5000;
 const FLUXD_LOG_MS = 60000;
 const RPC_IN_WARMUP = -28;
@@ -126,12 +128,13 @@ async function buildFluxdClient() {
   const published = await fluxdCredentials.readPublished();
 
   const socketPath = await fluxdCredentials.fluxosSocket(published);
+  fluxdSocketsShut = !socketPath && published?.rpcsockets ? published.rpcsockets : null;
   if (socketPath) {
     fluxdClient = new fluxRpc.FluxRpc('http://localhost', { socketPath, timeout: 40_000 });
     return fluxdClient;
   }
-  if (published?.rpcsockets) {
-    log.warn(`fluxd serves its sockets in ${published.rpcsockets} and FluxOS cannot open its own there: calling fluxd over TCP`);
+  if (fluxdSocketsShut) {
+    log.error(`fluxd serves its sockets in ${fluxdSocketsShut} and FluxOS cannot open its own there: calling fluxd over TCP, where it certifies nothing`);
   }
 
   const rpcPort = fluxdRpcPort(published);
@@ -163,6 +166,16 @@ async function followFluxd() {
   const published = await fluxdCredentials.readPublished().catch(() => null);
   const socketPath = await fluxdCredentials.fluxosSocket(published);
   if (socketPath !== fluxdClient.socketPath) await buildFluxdClient().catch(() => {});
+}
+
+/**
+ * The directory fluxd serves its sockets in, while FluxOS cannot open its own
+ * there: FluxOS runs under an account that is neither fluxd's nor in the
+ * socket's group. fluxd is then called over TCP, where it certifies nothing.
+ * @returns {string|null} Null where fluxd serves no sockets, or FluxOS is on its own.
+ */
+function socketsShut() {
+  return fluxdSocketsShut;
 }
 
 /**
@@ -547,6 +560,7 @@ module.exports = {
   readDaemonConfig,
   ensureConfigLoaded,
   setConfigValue,
+  socketsShut,
   waitForFluxd,
   writeFluxdConfig,
 

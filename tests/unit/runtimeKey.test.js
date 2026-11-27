@@ -39,6 +39,7 @@ describe('runtimeKey', () => {
     });
     clock = { now: NOW };
     sinon.stub(daemonServiceUtils, 'followFluxd').resolves();
+    sinon.stub(daemonServiceUtils, 'socketsShut').returns(null);
     sinon.stub(daemonServiceUtils, 'executeCall').callsFake(async (method, params) => {
       fluxd.calls.push(method);
       if (method === 'getfluxnodestatus') {
@@ -98,6 +99,13 @@ describe('runtimeKey', () => {
     it('answers null beside a fluxd that does not certify, and signs nothing', async () => {
       fluxd.certifies = false;
       expect(await runtimeKey.certify(NOW)).to.equal(null);
+      expect(runtimeKey.signer(NOW)).to.equal(null);
+    });
+
+    it('answers false, not null, when fluxd certifies on a socket FluxOS cannot open', async () => {
+      fluxd.certifies = false;
+      daemonServiceUtils.socketsShut.returns('/run/fluxd');
+      expect(await runtimeKey.certify(NOW)).to.equal(false);
       expect(runtimeKey.signer(NOW)).to.equal(null);
     });
 
