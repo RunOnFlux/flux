@@ -56,8 +56,8 @@ function runtimeKey() {
  * time.
  * @param {number} [now]
  * @returns {Promise<boolean|null>} True when a certificate was taken; false when
- *   fluxd gave none that checks out; null when fluxd has no such command for
- *   this caller, which is a fluxd that does not certify.
+ *   fluxd gave none that checks out, or certifies on a socket FluxOS cannot open;
+ *   null when fluxd has no such command, which is a fluxd that does not certify.
  */
 async function certify(now = Date.now()) {
   const { publicKey } = runtimeKey();
@@ -65,7 +65,14 @@ async function certify(now = Date.now()) {
   await daemonServiceUtils.followFluxd();
   const answer = await daemonServiceUtils.executeCall('certifyruntimekey', [publicKey], { useCache: false });
   if (answer.status !== 'success') {
-    if (answer.data?.code === RPC_METHOD_NOT_FOUND) return null;
+    if (answer.data?.code === RPC_METHOD_NOT_FOUND) {
+      const shut = daemonServiceUtils.socketsShut();
+      if (!shut) return null;
+      // A fluxd that certifies, on a socket this FluxOS cannot open: not a fluxd
+      // that does not certify, and nothing here may be signed as if it were.
+      log.error(`runtimeKey - fluxd certifies on its socket in ${shut}, which FluxOS cannot open: this node has no certificate`);
+      return false;
+    }
     log.error(`runtimeKey - fluxd gave no certificate: ${answer.data?.message || 'no reason given'}`);
     return false;
   }

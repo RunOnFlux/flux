@@ -264,6 +264,7 @@ describe('daemonServiceUtils tests', () => {
         expect(state.clients[0].socketPath).to.equal('/run/fluxd/fluxos.sock');
         expect(state.clients[0].auth).to.equal(undefined);
         expect(state.cookieReads).to.equal(0);
+        expect(module.socketsShut()).to.equal(null);
       });
 
       it('calls over TCP, with its login, where the socket is not FluxOS\'s to open', async () => {
@@ -273,6 +274,7 @@ describe('daemonServiceUtils tests', () => {
         expect(state.clients[0].socketPath).to.equal(null);
         expect(state.clients[0].url).to.equal('http://127.0.0.1:36124');
         expect(state.clients[0].auth).to.eql(cookieA);
+        expect(module.socketsShut()).to.equal('/run/fluxd');
       });
 
       it('goes to the socket once fluxd serves it, when followFluxd is asked', async () => {
