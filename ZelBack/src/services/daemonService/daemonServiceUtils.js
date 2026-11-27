@@ -14,13 +14,10 @@ const cacheManager = require('../utils/cacheManager').default;
 
 let fluxdConfig = null;
 let fluxdClient = null;
-// True when the unit passes the node key as a credential: flux.conf is then never
-// read, and fluxd is asked about itself (see fluxdCredentials).
-let fluxdReportsItself = false;
-let nodeKey = null;
 // What fluxd reports about itself: fluxdIndexes {name: info} from getindexinfo,
 // fluxdZmq {type: address} from getzmqnotifications. Null until fluxd first
-// reports them; each later report replaces them, so once known they stay known.
+// reports them, and beside a fluxd that has no such command, where flux.conf
+// answers; each later report replaces them, so once known they stay known.
 let fluxdIndexes = null;
 let fluxdZmq = null;
 let fluxdWait = null;
@@ -30,6 +27,7 @@ let fluxdLogin = null;
 const FLUXD_POLL_MS = 5000;
 const FLUXD_LOG_MS = 60000;
 const RPC_IN_WARMUP = -28;
+const RPC_METHOD_NOT_FOUND = -32601;
 const FLUXD_RPC_PORT_UNPUBLISHED = 'FLUXD_RPC_PORT_UNPUBLISHED';
 
 /**
@@ -44,22 +42,16 @@ const rawTxCache = cacheManager.daemonTxCache;
 const blockCache = cacheManager.daemonBlockCache;
 
 /**
- * Parse flux.conf into the module's config, or, when the unit passes the node key
- * as a credential, take the key from it and leave flux.conf alone.
+ * Parse flux.conf into the module's config. A node with no flux.conf FluxOS can
+ * read has an empty one: what fluxd publishes and reports is then all there is.
  *
  * Published only once it is parsed. Assigning first left a window in which the config was
  * set and empty, so a caller arriving during the read took it for a file with nothing in it.
  * @returns {Promise<void>}
  */
 async function readDaemonConfig() {
-  const key = await fluxdCredentials.loadNodeKey();
   const parsed = new daemonConfig.DaemonConfig();
-  if (key !== null) {
-    nodeKey = key;
-    fluxdReportsItself = true;
-  } else {
-    await parsed.parseConfig();
-  }
+  await parsed.parseConfig();
   fluxdConfig = parsed;
 }
 
@@ -79,23 +71,23 @@ async function ensureConfigLoaded() {
 }
 
 /**
- * Whether fluxd authenticates this node's RPC with its cookie: always beside a
- * fluxd that reports itself, and beside any fluxd whose flux.conf sets no
- * rpcpassword, as fluxd then uses only its cookie.
+ * Whether fluxd authenticates this node's RPC with its cookie: beside any fluxd
+ * whose flux.conf sets no rpcpassword, as fluxd then uses only its cookie.
  * @returns {boolean}
  */
 function usesRpcCookie() {
-  return fluxdReportsItself || !fluxdConfig?.rpcpassword;
+  return !fluxdConfig?.rpcpassword;
 }
 
 /**
- * Where fluxd writes its RPC cookie: the fixed path beside a fluxd that reports
- * itself; otherwise flux.conf's rpccookiefile, a relative one inside fluxd's data
+ * Where fluxd writes its RPC cookie: where fluxd publishes that it does;
+ * otherwise flux.conf's rpccookiefile, a relative one inside fluxd's data
  * directory, or that directory's .cookie.
+ * @param {{rpccookie: string|null}|null} published What fluxd publishes now.
  * @returns {string}
  */
-function rpcCookieFile() {
-  if (fluxdReportsItself) return fluxdCredentials.RPC_COOKIE_FILE;
+function rpcCookieFile(published) {
+  if (published?.rpccookie) return published.rpccookie;
   const datadir = fluxdConfig.dataDir;
   const configured = fluxdConfig.get('rpccookiefile');
   if (!configured) return path.join(datadir, '.cookie');
@@ -103,19 +95,18 @@ function rpcCookieFile() {
 }
 
 /**
- * Where fluxd's RPC server listens: the port fluxd publishes beside a fluxd that
- * reports itself; otherwise flux.conf's rpcport, or the network's default.
- * @returns {Promise<number>}
- * @throws {Error} code FLUXD_RPC_PORT_UNPUBLISHED beside a fluxd that reports
- *   itself and publishes no port, which is while it is not running.
+ * Where fluxd's RPC server listens: the port fluxd publishes; otherwise
+ * flux.conf's rpcport, or the network's default beside a flux.conf that names
+ * none.
+ * @param {{rpcport: number|null}|null} published What fluxd publishes now.
+ * @returns {number}
+ * @throws {Error} code FLUXD_RPC_PORT_UNPUBLISHED where fluxd publishes no port
+ *   and there is no flux.conf: a fluxd that publishes itself is not running.
  */
-async function fluxdRpcPort() {
-  if (fluxdReportsItself) {
-    const port = await fluxdCredentials.readFluxdRpcPort();
-    if (port === null) {
-      throw Object.assign(new Error(`fluxd has not published its RPC port in ${fluxdCredentials.FLUXD_FILE}`), { code: FLUXD_RPC_PORT_UNPUBLISHED });
-    }
-    return port;
+function fluxdRpcPort(published) {
+  if (published?.rpcport) return published.rpcport;
+  if (!fluxdConfig.pathResolved) {
+    throw Object.assign(new Error(`fluxd has not published its RPC port in ${fluxdCredentials.FLUXD_FILE}`), { code: FLUXD_RPC_PORT_UNPUBLISHED });
   }
   return fluxdConfig.rpcport || config.daemon.rpcport;
 }
@@ -127,14 +118,14 @@ async function fluxdRpcPort() {
  */
 async function buildFluxdClient() {
   await ensureConfigLoaded();
+  const published = await fluxdCredentials.readPublished();
+  const rpcPort = fluxdRpcPort(published);
 
   // With no cookie yet (fluxd not started) the client sends no login, fluxd
   // answers 401, and the next call reads the cookie again.
   const auth = usesRpcCookie()
-    ? await fluxdCredentials.readRpcCookie(rpcCookieFile())
+    ? await fluxdCredentials.readRpcCookie(rpcCookieFile(published))
     : { username: fluxdConfig.rpcuser || 'rpcuser', password: fluxdConfig.rpcpassword };
-
-  const rpcPort = await fluxdRpcPort();
 
   const rpcHost = config.daemon.host;
   const client = new fluxRpc.FluxRpc(`http://${rpcHost}:${rpcPort}`, {
@@ -157,7 +148,7 @@ function loginAgain() {
     fluxEventBus.count('fluxd:login');
     await buildFluxdClient();
     // eslint-disable-next-line no-use-before-define
-    if (fluxdReportsItself) waitForFluxd();
+    waitForFluxd();
   })().finally(() => { fluxdLogin = null; });
   return fluxdLogin;
 }
@@ -183,9 +174,9 @@ async function callFluxd(call) {
 }
 
 /**
- * Waits until fluxd answers and, where fluxd reports itself, has reported its
- * indexes and ZMQ notifications, asking every FLUXD_POLL_MS. What it reports
- * replaces what was held. Boot waits on this before the daemon is ready; a fluxd
+ * Waits until fluxd answers and has reported its indexes and ZMQ notifications,
+ * or answered that it has no such command, asking every FLUXD_POLL_MS. What it
+ * reports replaces what was held. Boot waits on this before the daemon is ready; a fluxd
  * restart starts it again. Concurrent callers share one wait.
  * @returns {Promise<number>} fluxd's block height.
  */
@@ -198,17 +189,17 @@ function waitForFluxd() {
       try {
         // eslint-disable-next-line no-await-in-loop
         if (!fluxdClient) await buildFluxdClient();
-        const calls = [{ method: 'getblockcount' }];
-        if (fluxdReportsItself) calls.push({ method: 'getindexinfo' }, { method: 'getzmqnotifications' });
+        const calls = [{ method: 'getblockcount' }, { method: 'getindexinfo' }, { method: 'getzmqnotifications' }];
         // eslint-disable-next-line no-await-in-loop
         const answers = await callFluxd((client) => client.runBatch(calls));
-        const failed = answers.find((answer) => answer.error);
+        const [count, indexes, zmq] = answers;
+        // A fluxd with no such command reports nothing about itself: flux.conf answers.
+        const unreported = (answer) => answer.error?.code === RPC_METHOD_NOT_FOUND;
+        const failed = answers.find((answer) => answer.error && (answer === count || !unreported(answer)));
         if (!failed) {
-          const height = answers[0].result;
-          if (fluxdReportsItself) {
-            fluxdIndexes = answers[1].result;
-            fluxdZmq = Object.fromEntries(answers[2].result.map(({ type, address }) => [type, address]));
-          }
+          const height = count.result;
+          if (!unreported(indexes)) fluxdIndexes = indexes.result;
+          if (!unreported(zmq)) fluxdZmq = Object.fromEntries(zmq.result.map(({ type, address }) => [type, address]));
           log.info(`Daemon RPC available at block height ${height}`);
           fluxEventBus.publish('daemon:rpcAvailable', { height });
           return height;
@@ -388,47 +379,37 @@ function getBlockCache(key) {
 /**
  * To get a value for a specified key from the configuration file.
  *
- * When fluxd reports itself, flux.conf is not read: `zelnodeprivkey` is the
- * credential, `zmqpub<type>` the address fluxd reports publishing that type on,
- * and every other key undefined.
+ * `zmqpub<type>` is the address fluxd reports publishing that type on, where
+ * fluxd has reported its notifications.
  * @param {string} parameter Config key.
  * @returns {string} Config value.
  */
 function getConfigValue(parameter) {
   if (!fluxdConfig) return undefined;
 
-  if (!fluxdReportsItself) return fluxdConfig.get(parameter);
-
-  if (parameter === 'zelnodeprivkey') return nodeKey;
-  if (parameter.startsWith('zmqpub')) return fluxdZmq?.[parameter.slice('zmq'.length)];
-  return undefined;
+  if (fluxdZmq && parameter.startsWith('zmqpub')) return fluxdZmq[parameter.slice('zmq'.length)];
+  return fluxdConfig.get(parameter);
 }
 
 /**
  * Whether fluxd keeps the insight explorer's indexes (address, spent, timestamp).
- * @returns {boolean|null} Null while not known: flux.conf not yet read, or fluxd
- *   not yet reported its indexes (waitForFluxd).
+ * @returns {boolean|null} What fluxd reports of its indexes, or flux.conf's
+ *   insightexplorer where fluxd has reported none. Null while neither is known.
  */
 function insightIndexes() {
+  if (fluxdIndexes) return Boolean(fluxdIndexes.addressindex);
   if (!fluxdConfig) return null;
-  if (fluxdReportsItself) return fluxdIndexes ? Boolean(fluxdIndexes.addressindex) : null;
   const value = fluxdConfig.get('insightexplorer');
+  if (value === undefined) return null;
   return value === 1 || value === '1';
 }
 
 fluxEventBus.snapshot('fluxd', () => ({
-  selfReporting: fluxdReportsItself,
+  reportsIndexes: fluxdIndexes !== null,
+  reportsZmq: fluxdZmq !== null,
   waitingFor: fluxdWaitingFor,
   insightIndexes: insightIndexes(),
 }));
-
-/**
- * Whether fluxd is asked about itself rather than read from flux.conf.
- * @returns {boolean}
- */
-function isFluxdSelfReporting() {
-  return fluxdReportsItself;
-}
 
 /**
  * To set a value for a specified key from the configuration file.
@@ -494,7 +475,6 @@ function getFluxdClient() {
  * @returns {Promise<Boolean>}
  */
 async function writeFluxdConfig(fileName = null) {
-  if (fluxdReportsItself) throw new Error('flux.conf is not FluxOS\'s to write on this node');
   await fluxdConfig.write({ fileName });
 }
 
@@ -505,8 +485,6 @@ async function writeFluxdConfig(fileName = null) {
  */
 async function createBackupFluxdConfig(fileName) {
   if (!fileName) return false;
-  if (fluxdReportsItself) throw new Error('flux.conf is not FluxOS\'s to copy on this node');
-
   return fluxdConfig.createBackupConfig(fileName);
 }
 
@@ -530,7 +508,6 @@ module.exports = {
   getFluxdConfigPath,
   getFluxdDir,
   insightIndexes,
-  isFluxdSelfReporting,
   readDaemonConfig,
   ensureConfigLoaded,
   setConfigValue,

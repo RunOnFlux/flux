@@ -77,10 +77,11 @@ describe('daemonServiceUtils tests', () => {
   });
 
   describe('where fluxd is reached from', () => {
-    // A node whose unit passes the node key as a credential: flux.conf must never
-    // be read, the login is fluxd's cookie, and fluxd is asked about itself.
+    // `publishes`: a fluxd that publishes its RPC port and where its cookie is, on a
+    // node with no flux.conf unless `conf` gives one. Otherwise a fluxd that
+    // publishes nothing beside a flux.conf, `conf` or one with an rpcpassword.
     const node = ({
-      credential = null, cookies = [], conf = null, rpcPorts = [36124],
+      publishes = false, cookies = [], conf = null, rpcPorts = [36124],
     } = {}) => {
       const state = {
         cookieReads: 0, cookiePaths: [], clients: [], batches: [], parsed: 0, resolved: 0, delays: 0, portReads: 0,
@@ -90,8 +91,11 @@ describe('daemonServiceUtils tests', () => {
 
         get dataDir() { return '/home/node/.flux'; }
 
+        get pathResolved() { return !publishes || conf !== null; }
+
         async parseConfig() {
           state.parsed += 1;
+          if (!this.pathResolved) return false;
           this.configElements = conf ?? {
             zelnodeprivkey: 'filekey', insightexplorer: '1', rpcuser: 'u', rpcpassword: 'p',
           };
@@ -143,6 +147,9 @@ describe('daemonServiceUtils tests', () => {
           return calls.map(({ method }, id) => {
             if (state.methodFails?.[method]) {
               state.methodFails[method] -= 1;
+              return { id, result: null, error: { code: -1, message: 'refused' } };
+            }
+            if (state.unreported?.includes(method)) {
               return { id, result: null, error: { code: -32601, message: 'Method not found' } };
             }
             const results = {
@@ -167,18 +174,19 @@ describe('daemonServiceUtils tests', () => {
           },
         },
         './fluxdCredentials': {
-          loadNodeKey: async () => credential,
-          RPC_COOKIE_FILE: '/run/fluxd/rpc.cookie',
           FLUXD_FILE: '/run/fluxd/fluxd.json',
           readRpcCookie: async (file) => {
             state.cookiePaths.push(file);
             state.cookieReads += 1;
             return cookies[Math.min(state.cookieReads, cookies.length) - 1] ?? null;
           },
-          // Each read takes the next published port; the last one stands.
-          readFluxdRpcPort: async () => {
+          // Each read takes the next published port; the last one stands. A fluxd
+          // that publishes no port has published nothing: it is not running.
+          readPublished: async () => {
             state.portReads += 1;
-            return rpcPorts[Math.min(state.portReads, rpcPorts.length) - 1] ?? null;
+            if (!publishes) return null;
+            const rpcport = rpcPorts[Math.min(state.portReads, rpcPorts.length) - 1] ?? null;
+            return rpcport === null ? null : { rpcport, rpccookie: '/run/fluxd/rpc.cookie' };
           },
         },
       });
@@ -187,47 +195,60 @@ describe('daemonServiceUtils tests', () => {
     const cookieA = { username: '__cookie__', password: 'a' };
     const cookieB = { username: '__cookie__', password: 'b' };
 
-    it('reads flux.conf when the unit passes no node key', async () => {
+    it('reads flux.conf beside a fluxd that publishes nothing and reports nothing', async () => {
       const { module, state } = node();
+      state.unreported = ['getindexinfo', 'getzmqnotifications'];
       expect(module.insightIndexes()).to.equal(null);
       await module.buildFluxdClient();
       expect(state.parsed).to.equal(1);
-      expect(module.isFluxdSelfReporting()).to.equal(false);
       expect(module.getConfigValue('zelnodeprivkey')).to.equal('filekey');
       expect(state.clients[0].auth).to.eql({ username: 'u', password: 'p' });
       expect(module.insightIndexes()).to.equal(true);
-      expect(await module.waitForFluxd()).to.equal(1234);
-      expect(state.batches, 'fluxd is asked about itself only when it reports itself').to.eql([['getblockcount']]);
+      expect(await module.waitForFluxd(), 'a fluxd with no such commands ends the wait').to.equal(1234);
+      expect(state.batches).to.eql([['getblockcount', 'getindexinfo', 'getzmqnotifications']]);
+      expect(module.insightIndexes(), 'flux.conf still answers').to.equal(true);
+      expect(module.getConfigValue('zmqpubhashblock')).to.equal(undefined);
     });
 
-    it('never reads flux.conf when the unit passes the node key', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
-      await module.buildFluxdClient();
-      expect(state.parsed).to.equal(0);
-      expect(state.resolved, 'nor looks for it').to.equal(0);
-      expect(module.isFluxdSelfReporting()).to.equal(true);
-      expect(module.getConfigValue('zelnodeprivkey')).to.equal('credkey');
-      expect(module.getConfigValue('rpcpassword')).to.equal(undefined);
-      expect(state.clients[0].auth).to.eql(cookieA);
-      await expect(module.writeFluxdConfig()).to.be.rejectedWith('not FluxOS');
-      expect(state.written).to.equal(undefined);
+    it('takes what fluxd reports over flux.conf', async () => {
+      const { module, state } = node({
+        conf: {
+          rpcuser: 'u', rpcpassword: 'p', insightexplorer: '1', zmqpubhashblock: 'tcp://127.0.0.1:1',
+        },
+      });
+      state.indexes = { txindex: {} };
+      await module.waitForFluxd();
+      expect(module.insightIndexes()).to.equal(false);
+      expect(module.getConfigValue('zmqpubhashblock')).to.equal('tcp://127.0.0.1:16123');
+      expect(module.getConfigValue('rpcuser')).to.equal('u');
     });
 
-    it('reaches fluxd on the RPC port fluxd publishes when it reports itself', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA], rpcPorts: [36124] });
+    it('with no flux.conf, reaches fluxd through what fluxd publishes', async () => {
+      const { module, state } = node({ publishes: true, cookies: [cookieA], rpcPorts: [36124] });
       await module.buildFluxdClient();
       expect(state.clients[0].url).to.equal('http://127.0.0.1:36124');
+      expect(state.cookiePaths).to.eql(['/run/fluxd/rpc.cookie']);
+      expect(state.clients[0].auth).to.eql(cookieA);
+      expect(module.getConfigValue('zelnodeprivkey')).to.equal(undefined);
     });
 
-    it('reaches fluxd on flux.conf\'s port otherwise, never reading what fluxd publishes', async () => {
+    it('reaches fluxd on the port and cookie fluxd publishes over flux.conf\'s', async () => {
+      const { module, state } = node({
+        publishes: true, cookies: [cookieA], rpcPorts: [36200], conf: { rpcport: 36124, rpccookiefile: '/elsewhere/cookie' },
+      });
+      await module.buildFluxdClient();
+      expect(state.clients[0].url).to.equal('http://127.0.0.1:36200');
+      expect(state.cookiePaths).to.eql(['/run/fluxd/rpc.cookie']);
+    });
+
+    it('reaches fluxd on flux.conf\'s port where fluxd publishes none', async () => {
       const { module, state } = node({ conf: { zelnodeprivkey: 'k', rpcuser: 'u', rpcpassword: 'p', rpcport: 36124 } });
       await module.buildFluxdClient();
       expect(state.clients[0].url).to.equal('http://127.0.0.1:36124');
-      expect(state.portReads).to.equal(0);
     });
 
     it('waits while fluxd publishes no RPC port, and reaches it on the one it publishes', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA], rpcPorts: [null, null, 36124] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA], rpcPorts: [null, null, 36124] });
       expect(await module.waitForFluxd()).to.equal(1234);
       expect(state.portReads).to.equal(3);
       expect(state.delays).to.equal(2);
@@ -235,7 +256,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('answers a call made while fluxd publishes no RPC port with an error', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA], rpcPorts: [null] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA], rpcPorts: [null] });
       const answer = await module.executeCall('getblockcount', [], { useCache: false });
       expect(answer.status).to.equal('error');
       expect(answer.data.code).to.equal(module.FLUXD_RPC_PORT_UNPUBLISHED);
@@ -245,7 +266,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('logs in once for the calls fluxd refuses together after it restarts', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA, cookieB] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA, cookieB] });
       await module.waitForFluxd();
       // The wait the restart starts is held at its batch, so it is still the one in flight below.
       let release;
@@ -261,7 +282,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('does not log in again for a call refused after another call already has', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA, cookieB] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA, cookieB] });
       await module.waitForFluxd();
       // A call in flight on the old login when fluxd restarts, and the wait the
       // restart starts, both held.
@@ -284,7 +305,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('reads the RPC port again with the cookie when fluxd restarts', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA, cookieB], rpcPorts: [36124, 36200] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA, cookieB], rpcPorts: [36124, 36200] });
       await module.waitForFluxd();
       state.refuse = (client) => client.auth?.password === 'a';
       const answer = await module.executeCall('getblockcount', [], { useCache: false });
@@ -294,7 +315,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('waits for fluxd\'s indexes and ZMQ notifications along with its first answer', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA] });
       await module.buildFluxdClient();
       expect(module.insightIndexes()).to.equal(null);
 
@@ -309,14 +330,14 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('answers no index when fluxd keeps none', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA] });
       state.indexes = { txindex: {} };
       await module.waitForFluxd();
       expect(module.insightIndexes()).to.equal(false);
     });
 
     it('reads the cookie again on a 401, and asks fluxd about itself again, keeping the last answer meanwhile', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA, cookieB] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA, cookieB] });
       await module.waitForFluxd();
       expect(module.insightIndexes()).to.equal(true);
 
@@ -338,7 +359,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('reads the cookie once per refusal, and reports a second refusal', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA] });
       await module.buildFluxdClient();
       // The refusal starts a wait for fluxd; held, so the cookie reads counted are the call's.
       let release;
@@ -355,7 +376,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('does not read the cookie again for an error that is not a refused login', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA] });
       await module.buildFluxdClient();
       state.fail = Object.assign(new Error('Loading block index...'), { code: -28 });
       const answer = await module.executeCall('getblockcount', [], { useCache: false });
@@ -364,8 +385,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     describe('a flux.conf that sets no rpcpassword', () => {
-      // fluxd then authenticates only with its cookie: an image that has moved
-      // flux.conf to the cookie, run by FluxOS without the credential.
+      // fluxd then authenticates only with its cookie.
       [
         [{ rpccookiefile: '/run/fluxd/rpc.cookie' }, '/run/fluxd/rpc.cookie'],
         [{ rpccookiefile: 'rpc.cookie' }, '/home/node/.flux/rpc.cookie'],
@@ -374,24 +394,23 @@ describe('daemonServiceUtils tests', () => {
         it(`logs in with the cookie at ${expected}`, async () => {
           const { module, state } = node({ cookies: [cookieA], conf: { zelnodeprivkey: 'filekey', ...extra } });
           await module.buildFluxdClient();
-          expect(module.isFluxdSelfReporting()).to.equal(false);
           expect(state.cookiePaths).to.eql([expected]);
           expect(state.clients[0].auth).to.eql(cookieA);
         });
       });
 
-      it('reads the cookie again on a 401, and is never asked about itself', async () => {
+      it('reads the cookie again on a 401', async () => {
         const { module, state } = node({ cookies: [cookieA, cookieB], conf: { rpccookiefile: '/run/fluxd/rpc.cookie' } });
         await module.buildFluxdClient();
         state.refuse = (client) => client.auth?.password === 'a';
         const answer = await module.executeCall('getblockcount', [], { useCache: false });
         expect(answer.status).to.equal('success');
         expect(state.clients.at(-1).auth).to.eql(cookieB);
-        expect(state.batches).to.eql([]);
+        await module.waitForFluxd();
       });
     });
 
-    it('with no flux.conf, reads the cookie in fluxd\'s default directory and answers fluxd being down as an error', async () => {
+    it('with no flux.conf and nothing published, answers fluxd being down as an error', async () => {
       const hostPlatform = process.platform;
       Object.defineProperty(process, 'platform', { value: 'linux' });
       sinon.stub(os, 'homedir').returns('/home/node');
@@ -404,8 +423,8 @@ describe('daemonServiceUtils tests', () => {
       const module = proxyquire('../../ZelBack/src/services/daemonService/daemonServiceUtils', {
         '../utils/fluxRpc': { FluxRpc },
         './fluxdCredentials': {
-          loadNodeKey: async () => null,
-          RPC_COOKIE_FILE: '/run/fluxd/rpc.cookie',
+          FLUXD_FILE: '/run/fluxd/fluxd.json',
+          readPublished: async () => null,
           readRpcCookie: async (file) => { cookiePaths.push(file); return null; },
         },
       });
@@ -413,7 +432,8 @@ describe('daemonServiceUtils tests', () => {
       try {
         const answer = await module.executeCall('getblockcount', [], { useCache: false });
         expect(answer.status).to.equal('error');
-        expect(cookiePaths).to.eql(['/home/node/.flux/.cookie']);
+        expect(answer.data.code).to.equal(module.FLUXD_RPC_PORT_UNPUBLISHED);
+        expect(cookiePaths).to.eql([]);
       } finally {
         Object.defineProperty(process, 'platform', { value: hostPlatform });
         sinon.restore();
@@ -431,7 +451,7 @@ describe('daemonServiceUtils tests', () => {
 
     describe('when fluxd does not report its facts', () => {
       it('keeps asking until fluxd answers', async () => {
-        const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+        const { module, state } = node({ publishes: true, cookies: [cookieA] });
         state.batchFails = 2;
         expect(await module.waitForFluxd()).to.equal(1234);
         expect(state.batches).to.have.length(3);
@@ -441,7 +461,7 @@ describe('daemonServiceUtils tests', () => {
 
       ['getindexinfo', 'getzmqnotifications'].forEach((method) => {
         it(`does not end the wait while ${method} fails`, async () => {
-          const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+          const { module, state } = node({ publishes: true, cookies: [cookieA] });
           state.methodFails = { [method]: 2 };
           await module.waitForFluxd();
           expect(state.batches).to.have.length(3);
@@ -451,7 +471,7 @@ describe('daemonServiceUtils tests', () => {
       });
 
       it('keeps waiting through fluxd\'s warmup', async () => {
-        const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+        const { module, state } = node({ publishes: true, cookies: [cookieA] });
         state.methodFails = { getblockcount: 3 };
         expect(await module.waitForFluxd()).to.equal(1234);
         expect(state.batches).to.have.length(4);
@@ -459,7 +479,7 @@ describe('daemonServiceUtils tests', () => {
     });
 
     it('shares one wait among callers arriving together', async () => {
-      const { module, state } = node({ credential: 'credkey', cookies: [cookieA] });
+      const { module, state } = node({ publishes: true, cookies: [cookieA] });
       await Promise.all([1, 2, 3].map(() => module.waitForFluxd()));
       expect(state.batches).to.have.length(1);
     });
