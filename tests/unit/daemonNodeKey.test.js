@@ -14,7 +14,10 @@ describe('daemonNodeKey', () => {
     call = sinon.stub(daemonServiceUtils, 'executeCall');
   });
 
-  afterEach(() => sinon.restore());
+  afterEach(() => {
+    sinon.restore();
+    daemonNodeKey.forget();
+  });
 
   describe('publicKey', () => {
     it('is the key fluxd reports in its status', async () => {
