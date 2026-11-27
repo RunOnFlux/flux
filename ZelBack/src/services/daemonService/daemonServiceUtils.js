@@ -29,6 +29,9 @@ const FLUXD_LOG_MS = 60000;
 const RPC_IN_WARMUP = -28;
 const RPC_METHOD_NOT_FOUND = -32601;
 const FLUXD_RPC_PORT_UNPUBLISHED = 'FLUXD_RPC_PORT_UNPUBLISHED';
+// A call that reached no fluxd: no listener on the port, no socket at the path,
+// or a socket that is not this process's to open.
+const FLUXD_UNREACHED = new Set(['ECONNREFUSED', 'ENOENT', 'EACCES']);
 
 /**
  * AsyncLock used to limit concurrent calls to the Daemon RPC endpoint.
@@ -112,13 +115,25 @@ function fluxdRpcPort(published) {
 }
 
 /**
- * Builds the client fluxd is called through, from what is known about fluxd now.
+ * Builds the client fluxd is called through, from what is known about fluxd now:
+ * over the socket fluxd serves to FluxOS where there is one this process may
+ * open, and over TCP with a login elsewhere.
  * @returns {Promise<fluxRpc.FluxRpc>}
  * @throws {Error} as fluxdRpcPort, or when the login cannot be read.
  */
 async function buildFluxdClient() {
   await ensureConfigLoaded();
   const published = await fluxdCredentials.readPublished();
+
+  const socketPath = await fluxdCredentials.fluxosSocket(published);
+  if (socketPath) {
+    fluxdClient = new fluxRpc.FluxRpc('http://localhost', { socketPath, timeout: 40_000 });
+    return fluxdClient;
+  }
+  if (published?.rpcsockets) {
+    log.warn(`fluxd serves its sockets in ${published.rpcsockets} and FluxOS cannot open its own there: calling fluxd over TCP`);
+  }
+
   const rpcPort = fluxdRpcPort(published);
 
   // With no cookie yet (fluxd not started) the client sends no login, fluxd
@@ -138,6 +153,19 @@ async function buildFluxdClient() {
 }
 
 /**
+ * Has the calls after this one go where fluxd publishes itself now, when that is
+ * not where the client calls: a fluxd that began or stopped serving FluxOS's
+ * socket since the client was built.
+ * @returns {Promise<void>}
+ */
+async function followFluxd() {
+  if (!fluxdClient) return;
+  const published = await fluxdCredentials.readPublished().catch(() => null);
+  const socketPath = await fluxdCredentials.fluxosSocket(published);
+  if (socketPath !== fluxdClient.socketPath) await buildFluxdClient().catch(() => {});
+}
+
+/**
  * Logs in to fluxd again after it restarted: the cookie and the RPC port are read
  * again, and fluxd is asked about itself again (waitForFluxd) without holding up
  * the caller. Callers arriving together share one login.
@@ -154,7 +182,8 @@ function loginAgain() {
 }
 
 /**
- * Runs `call` with the client. fluxd writes a new cookie at each start, so a 401
+ * Runs `call` with the client. A call that reached nothing has the client built
+ * again for the calls after it. fluxd writes a new cookie at each start, so a 401
  * on a node that logs in with the cookie means fluxd restarted: the call logs in
  * again (loginAgain) unless another call already has since this one began, and
  * is made once more.
@@ -167,7 +196,13 @@ async function callFluxd(call) {
   try {
     return await call(client);
   } catch (error) {
-    if (!usesRpcCookie() || error.status !== 401) throw error;
+    // Nothing answered where this client calls. fluxd may be down, or back and
+    // reached another way: the next call goes where fluxd publishes itself now.
+    if (FLUXD_UNREACHED.has(error.code)) {
+      if (fluxdClient === client) await buildFluxdClient().catch(() => {});
+      throw error;
+    }
+    if (client.socketPath || !usesRpcCookie() || error.status !== 401) throw error;
     if (fluxdClient === client) await loginAgain();
     return call(fluxdClient);
   }
@@ -501,6 +536,7 @@ module.exports = {
   executeCall,
   executeBatchCall,
   fluxdDataDir,
+  followFluxd,
   FLUXD_RPC_PORT_UNPUBLISHED,
   getConfigValue,
   getFluxdClient,

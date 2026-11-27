@@ -1,4 +1,5 @@
 const fs = require('node:fs/promises');
+const { constants: fsConstants } = require('node:fs');
 const path = require('node:path');
 
 /**
@@ -6,13 +7,16 @@ const path = require('node:path');
  *
  * A fluxd that publishes itself writes fluxd.json at each start and removes it
  * when it stops: among its members the port its RPC server binds, and under
- * `dirs` where it writes its RPC cookie, its debug log and its chain. FluxOS
- * reaches such a fluxd through them; what a fluxd does not publish is read from
- * flux.conf.
+ * `dirs` where it writes its RPC cookie, where it makes its RPC sockets, and
+ * its debug log and chain. FluxOS reaches such a fluxd through them; what a
+ * fluxd does not publish is read from flux.conf.
  */
 
-// {address, pid, rpcport, dirs: {rpccookie, debuglog, chain, ...}}
+// {address, pid, rpcport, dirs: {rpccookie, rpcsockets, debuglog, chain, ...}}
 const FLUXD_FILE = '/run/fluxd/fluxd.json';
+// The socket fluxd serves to FluxOS, in dirs.rpcsockets. Opening it is the
+// login: nothing is sent on it to log in.
+const FLUXOS_SOCKET = 'fluxos.sock';
 
 /**
  * Splits a cookie, `user:password`, at its first colon.
@@ -62,7 +66,7 @@ async function readFluxdFile(file) {
 /**
  * What fluxd publishes of how it is reached.
  * @param {string} file
- * @returns {Promise<{rpcport: number|null, rpccookie: string|null}|null>} Null
+ * @returns {Promise<{rpcport: number|null, rpccookie: string|null, rpcsockets: string|null}|null>} Null
  *   while fluxd publishes nothing: it is not running, or does not publish
  *   itself. A member is null where the file does not carry it.
  */
@@ -74,9 +78,11 @@ async function readPublished(file = FLUXD_FILE) {
     throw new Error(`${file} names no usable rpcport: ${JSON.stringify(port)}`);
   }
   const cookie = published?.dirs?.rpccookie;
+  const sockets = published?.dirs?.rpcsockets;
   return {
     rpcport: port ?? null,
     rpccookie: typeof cookie === 'string' && cookie ? cookie : null,
+    rpcsockets: typeof sockets === 'string' && path.isAbsolute(sockets) ? sockets : null,
   };
 }
 
@@ -96,8 +102,24 @@ async function readFluxdDirs(file = FLUXD_FILE) {
   return { debuglog, chain };
 }
 
+/**
+ * The socket fluxd serves to FluxOS, where fluxd publishes its sockets and this
+ * process may open that one.
+ * @param {{rpcsockets: string|null}|null} published What fluxd publishes now.
+ * @returns {Promise<string|null>} Its path, or null: fluxd publishes no
+ *   sockets, or the socket is not there or not this process's to open.
+ */
+async function fluxosSocket(published) {
+  if (!published?.rpcsockets) return null;
+  const socket = path.join(published.rpcsockets, FLUXOS_SOCKET);
+  // eslint-disable-next-line no-bitwise
+  const mine = await fs.access(socket, fsConstants.R_OK | fsConstants.W_OK).then(() => true, () => false);
+  return mine ? socket : null;
+}
+
 module.exports = {
   FLUXD_FILE,
+  fluxosSocket,
   parseCookie,
   readFluxdDirs,
   readPublished,

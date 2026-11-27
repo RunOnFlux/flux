@@ -118,6 +118,7 @@ describe('daemonServiceUtils tests', () => {
         constructor(uri, options) {
           this.url = uri;
           this.auth = options.auth;
+          this.socketPath = options.socketPath || null;
           state.clients.push(this);
         }
 
@@ -186,8 +187,10 @@ describe('daemonServiceUtils tests', () => {
             state.portReads += 1;
             if (!publishes) return null;
             const rpcport = rpcPorts[Math.min(state.portReads, rpcPorts.length) - 1] ?? null;
-            return rpcport === null ? null : { rpcport, rpccookie: '/run/fluxd/rpc.cookie' };
+            return rpcport === null ? null : { rpcport, rpccookie: '/run/fluxd/rpc.cookie', rpcsockets: state.sockets ?? null };
           },
+          // The socket fluxd serves to FluxOS, where this process may open it.
+          fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/fluxos.sock` : null),
         },
       });
       return { module, state };
@@ -245,6 +248,74 @@ describe('daemonServiceUtils tests', () => {
       const { module, state } = node({ conf: { zelnodeprivkey: 'k', rpcuser: 'u', rpcpassword: 'p', rpcport: 36124 } });
       await module.buildFluxdClient();
       expect(state.clients[0].url).to.equal('http://127.0.0.1:36124');
+    });
+
+    describe('beside a fluxd that serves FluxOS a socket', () => {
+      const served = (options = {}) => {
+        const made = node({ publishes: true, cookies: [cookieA], ...options });
+        made.state.sockets = '/run/fluxd';
+        made.state.opens = true;
+        return made;
+      };
+
+      it('calls over the socket, with no login', async () => {
+        const { module, state } = served();
+        await module.buildFluxdClient();
+        expect(state.clients[0].socketPath).to.equal('/run/fluxd/fluxos.sock');
+        expect(state.clients[0].auth).to.equal(undefined);
+        expect(state.cookieReads).to.equal(0);
+      });
+
+      it('calls over TCP, with its login, where the socket is not FluxOS\'s to open', async () => {
+        const { module, state } = served();
+        state.opens = false;
+        await module.buildFluxdClient();
+        expect(state.clients[0].socketPath).to.equal(null);
+        expect(state.clients[0].url).to.equal('http://127.0.0.1:36124');
+        expect(state.clients[0].auth).to.eql(cookieA);
+      });
+
+      it('goes to the socket once fluxd serves it, when followFluxd is asked', async () => {
+        const { module, state } = served();
+        state.sockets = null;
+        await module.buildFluxdClient();
+        await module.followFluxd();
+        expect(state.clients, 'nothing changed: the client stands').to.have.length(1);
+
+        state.sockets = '/run/fluxd';
+        await module.followFluxd();
+        expect(state.clients).to.have.length(2);
+        expect(module.getFluxdClient().socketPath).to.equal('/run/fluxd/fluxos.sock');
+
+        await module.followFluxd();
+        expect(state.clients).to.have.length(2);
+      });
+
+      for (const code of ['ECONNREFUSED', 'ENOENT', 'EACCES']) {
+        it(`after a call that reached nothing (${code}), calls where fluxd publishes itself now`, async () => {
+          const { module, state } = served();
+          await module.buildFluxdClient();
+          state.fail = Object.assign(new Error('connect failed'), { code });
+          state.sockets = null;
+
+          const answer = await module.executeCall('getblockcount', [], { useCache: false });
+          expect(answer.status).to.equal('error');
+          expect(state.clients).to.have.length(2);
+          expect(module.getFluxdClient().socketPath).to.equal(null);
+
+          state.fail = null;
+          expect((await module.executeCall('getblockcount', [], { useCache: false })).status).to.equal('success');
+        });
+      }
+
+      it('does not log in again on the socket', async () => {
+        const { module, state } = served();
+        await module.buildFluxdClient();
+        state.refuse = () => true;
+        const answer = await module.executeCall('getblockcount', [], { useCache: false });
+        expect(answer.status).to.equal('error');
+        expect(state.clients).to.have.length(1);
+      });
     });
 
     it('waits while fluxd publishes no RPC port, and reaches it on the one it publishes', async () => {
@@ -425,6 +496,7 @@ describe('daemonServiceUtils tests', () => {
         './fluxdCredentials': {
           FLUXD_FILE: '/run/fluxd/fluxd.json',
           readPublished: async () => null,
+          fluxosSocket: async () => null,
           readRpcCookie: async (file) => { cookiePaths.push(file); return null; },
         },
       });

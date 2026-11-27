@@ -51,7 +51,7 @@ describe('fluxdCredentials tests', () => {
 
     it('reads the RPC port and the cookie file fluxd published', async () => {
       await fs.writeFile(file(), '{"address":"212.71.244.159","pid":5400,"rpcport":36124,"dirs":{"rpccookie":"/run/fluxd/rpc.cookie"}}\n');
-      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: 36124, rpccookie: '/run/fluxd/rpc.cookie' });
+      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: 36124, rpccookie: '/run/fluxd/rpc.cookie', rpcsockets: null });
     });
 
     it('is null while fluxd has published nothing', async () => {
@@ -60,12 +60,24 @@ describe('fluxdCredentials tests', () => {
 
     it('names no port and no cookie for a fluxd that publishes neither', async () => {
       await fs.writeFile(file(), '{"address":"","pid":5400}\n');
-      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: null, rpccookie: null });
+      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: null, rpccookie: null, rpcsockets: null });
     });
+
+    it('reads where fluxd makes its RPC sockets', async () => {
+      await fs.writeFile(file(), '{"pid":5400,"dirs":{"rpcsockets":"/run/fluxd"}}');
+      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: null, rpccookie: null, rpcsockets: '/run/fluxd' });
+    });
+
+    for (const sockets of ['', 'run/fluxd', 7]) {
+      it(`names no sockets for ${JSON.stringify(sockets)}`, async () => {
+        await fs.writeFile(file(), JSON.stringify({ dirs: { rpcsockets: sockets } }));
+        expect((await fluxdCredentials.readPublished(file())).rpcsockets).to.equal(null);
+      });
+    }
 
     it('names no cookie for one that is not a path', async () => {
       await fs.writeFile(file(), '{"rpcport":36124,"dirs":{"rpccookie":7}}');
-      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: 36124, rpccookie: null });
+      expect(await fluxdCredentials.readPublished(file())).to.eql({ rpcport: 36124, rpccookie: null, rpcsockets: null });
     });
 
     [['"36124"', 'a string'], ['0', 'zero'], ['65536', 'past 65535'], ['1.5', 'a fraction']].forEach(([value, what]) => {
@@ -123,6 +135,30 @@ describe('fluxdCredentials tests', () => {
     it('refuses a file that is not JSON', async () => {
       await fs.writeFile(file(), '{"dirs":');
       await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('is not JSON');
+    });
+  });
+
+  describe('fluxosSocket', () => {
+    it('is the socket fluxd serves to FluxOS, in the directory fluxd publishes', async () => {
+      await fs.writeFile(path.join(dir, 'fluxos.sock'), '');
+      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(path.join(dir, 'fluxos.sock'));
+    });
+
+    it('is nothing beside a fluxd that publishes no sockets', async () => {
+      expect(await fluxdCredentials.fluxosSocket(null)).to.equal(null);
+      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: null })).to.equal(null);
+    });
+
+    it('is nothing where the socket is not there', async () => {
+      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(null);
+    });
+
+    it('is nothing where the socket is not this process\'s to open', async function () {
+      if (process.getuid() === 0) this.skip();
+      const socket = path.join(dir, 'fluxos.sock');
+      await fs.writeFile(socket, '');
+      await fs.chmod(socket, 0o000);
+      expect(await fluxdCredentials.fluxosSocket({ rpcsockets: dir })).to.equal(null);
     });
   });
 });

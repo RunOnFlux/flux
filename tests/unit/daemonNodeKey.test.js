@@ -51,30 +51,4 @@ describe('daemonNodeKey', () => {
       sinon.assert.calledTwice(call);
     });
   });
-
-  describe('sign', () => {
-    it('is fluxd\'s signature when fluxd signed with the key named', async () => {
-      call.resolves(ok({ node_pubkey: KEY, signature: 'c2ln' }));
-
-      expect(await daemonNodeKey.sign('a message', KEY)).to.equal('c2ln');
-      sinon.assert.calledOnceWithExactly(call, 'signwithnodekey', ['a message'], { useCache: false });
-    });
-
-    it('is nothing when fluxd does not sign', async () => {
-      call.resolves(failed('the key store did not sign'));
-
-      expect(await daemonNodeKey.sign('a message', KEY)).to.equal(null);
-    });
-
-    it('is nothing when fluxd signed with another key, and the key is asked for again', async () => {
-      call.withArgs('getzelnodestatus').resolves(ok({ node_pubkey: KEY }));
-      call.withArgs('signwithnodekey').resolves(ok({ node_pubkey: '03bb', signature: 'c2ln' }));
-      await daemonNodeKey.publicKey();
-
-      expect(await daemonNodeKey.sign('a message', KEY)).to.equal(null);
-
-      await daemonNodeKey.publicKey();
-      sinon.assert.calledTwice(call.withArgs('getzelnodestatus'));
-    });
-  });
 });

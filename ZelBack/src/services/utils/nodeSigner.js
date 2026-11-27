@@ -22,17 +22,14 @@ const log = require('../../lib/log');
  * answers null and its callers say so; a key that exists is not the same as a
  * signing operation that worked.
  *
- * The key is fluxd's to hold where fluxd holds it: the signature is then asked of
- * fluxd, and no private key is read here. Elsewhere it is the daemon config's.
+ * The key is the daemon config's. Beside a fluxd that holds the node key there
+ * is none to read, and nothing is signed with a node key here.
  *
  * @param {string} [privatekey] - an explicit key, otherwise this node's
  * @returns {Promise<{pubKey: string, sign: (message: string) => Promise<string|null>}|null>}
  */
 async function nodeSigner(privatekey) {
-  if (!privatekey) {
-    const held = await daemonNodeKey.publicKey();
-    if (held) return { pubKey: held, sign: (message) => daemonNodeKey.sign(message, held) };
-  }
+  if (!privatekey && await daemonNodeKey.publicKey()) return null;
 
   const pubKey = await fluxNetworkHelper.getFluxNodePublicKey(privatekey);
   const privKey = await fluxNetworkHelper.getFluxNodePrivateKey(privatekey);

@@ -41,6 +41,7 @@ class FluxRpc {
       ['help', null],
       ['stop', null],
       // == Fluxnode ==
+      ['certifyruntimekey', null],
       ['createconfirmationtransaction', null],
       ['createfluxnodekey', null],
       ['createp2shstarttx', null],
@@ -62,7 +63,6 @@ class FluxRpc {
       ['listzelnodes', null],
       ['sendp2shstarttx', null],
       ['signp2shstarttx', null],
-      ['signwithnodekey', null],
       ['startdeterministicfluxnode', null],
       ['startdeterministiczelnode', null],
       ['startfluxnode', null],
