@@ -541,7 +541,7 @@ async function startFluxFunctions() {
     // The orchestrator issues the sync requests and holds their deadlines, so
     // it is the only thing that knows whether an arriving answer is still
     // wanted. The peer manager asks rather than keeping its own copy.
-    peerManager.syncResponseWanted = (peerSocket) => orchestrator.isSyncResponseWanted(peerSocket);
+    peerManager.syncResponseWanted = (peerSocket, stream) => orchestrator.isSyncResponseWanted(peerSocket, stream);
     peerManager.syncArrivalWanted = (peerSocket) => orchestrator.isSyncArrivalWanted(peerSocket);
     await untilSucceeds('Held message count', () => tempMessageHold.start(fluxCommunication.settleHeldAppMessage));
 

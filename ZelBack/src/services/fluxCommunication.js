@@ -252,17 +252,15 @@ async function batchVerifyBroadcasts(broadcasts, label) {
 
 async function handleTempSyncResponse(message, peerSocket) {
   try {
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'apptemp')) return;
     const peerKey = peerSocket.key;
     if (!message.data || message.data.type !== 'fluxapptempsync') return;
     const { messages, done, refused } = message.data;
-    // A peer whose own app state is not authoritative holds an unknown fraction
-    // of the network's pending registrations, and says so rather than sending
-    // the fraction. A refusal is an answer and not a completion - see
-    // handleAppRunningSyncResponse - and a peer refuses all four streams or
-    // none, so whichever refusal arrives first ends the request.
+    // A peer that does not yet hold every pending registration says so rather
+    // than sending the fraction it has. A refusal is an answer and not a
+    // completion - see handleAppRunningSyncResponse.
     if (refused) {
-      log.info(`handleTempSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleTempSyncResponse - ${peerKey} declined: it does not yet hold all of apptemp`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'apptemp', peerKey);
       return;
     }
@@ -275,13 +273,9 @@ async function handleTempSyncResponse(message, peerSocket) {
       // What this peer sent is not all kept, so its request ends here and another
       // peer is asked; the rest of its answer is not read.
       log.warn(`handleTempSyncResponse - a write failed, ending ${peerKey}'s request: ${err.message}`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apptemp', peerKey);
       return;
     }
-    // COUNTED LIKE THE REST. A peer is credited once it has delivered every
-    // stream it was asked for, so the record that admits its responses stays
-    // open until this one has ended too - the three surveys finishing first no
-    // longer cuts off what is still arriving here.
     if (done) {
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, 'apptemp', peerKey);
       log.info('handleTempSyncResponse - Sync complete');
@@ -292,31 +286,33 @@ async function handleTempSyncResponse(message, peerSocket) {
 }
 
 /**
- * Ends the request of a peer whose sync response threw part way: what it sent is
- * not all recorded, so another peer is asked, and the rest of its answer is not
- * read. A peer whose response this node no longer wants has no request to end.
+ * Ends a peer's request for one stream whose response threw part way: what it
+ * sent is not all recorded, so another peer is asked for the stream, and the rest
+ * of this answer is not read. A response this node no longer wants has no request
+ * to end.
  * @param {{key: string, connectionId?: number}} peerSocket
  * @param {string} handler Names the handler in the log.
+ * @param {string} stream utils/syncStreams name
  * @returns {void}
  */
-function endUnrecordedRequest(peerSocket, handler) {
-  if (!peerManager.isSyncResponseWanted(peerSocket)) return;
-  log.warn(`${handler} - the response was not all recorded, ending ${peerSocket.key}'s request`);
-  appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerSocket.key);
+function endUnrecordedRequest(peerSocket, handler, stream) {
+  if (!peerManager.isSyncResponseWanted(peerSocket, stream)) return;
+  log.warn(`${handler} - the response was not all recorded, ending ${peerSocket.key}'s ${stream} request`);
+  appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, stream, peerSocket.key);
 }
 
 async function handleAppRunningSyncResponse(message, peerSocket) {
   try {
     if (!message.data || message.data.type !== 'fluxapprunningsync') return;
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'apprunning')) return;
     const peerKey = peerSocket.key;
     const { messages, done, refused } = message.data;
-    // A peer that says its own app state is not worth surveying has ANSWERED,
-    // and the answer is not a completion. Marking it declined stops it being
-    // offered again on this connection, which opens a deficit in the pool of
-    // outstanding requests and gets another peer asked.
+    // A peer that says it does not yet hold the stream has ANSWERED, and the
+    // answer is not a completion. Marking it declined stops it being asked for
+    // this stream again on this connection, which opens a deficit in the
+    // stream's pool and gets another peer asked for it.
     if (refused) {
-      log.info(`handleAppRunningSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleAppRunningSyncResponse - ${peerKey} declined: it does not yet hold all of apprunning`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'apprunning', peerKey);
       return;
     }
@@ -409,7 +405,7 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
       // What this peer sent is not all recorded, so its request ends here and
       // another peer is asked; the rest of its answer is not read.
       log.warn(`handleAppRunningSyncResponse - a location write failed, ending ${peerKey}'s request`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apprunning', peerKey);
       return;
     }
     await messageStore.pruneAppRunningLocations(newestByIp);
@@ -446,19 +442,19 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
     }
   } catch (error) {
     log.error(error);
-    endUnrecordedRequest(peerSocket, 'handleAppRunningSyncResponse');
+    endUnrecordedRequest(peerSocket, 'handleAppRunningSyncResponse', 'apprunning');
   }
 }
 
 async function handleAppInstallingSyncResponse(message, peerSocket) {
   try {
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'appinstalling')) return;
     const peerKey = peerSocket.key;
     if (!message.data || message.data.type !== 'fluxappinstallingsync') return;
     const { messages, done, refused } = message.data;
     // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
     if (refused) {
-      log.info(`handleAppInstallingSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleAppInstallingSyncResponse - ${peerKey} declined: it does not yet hold all of appinstalling`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'appinstalling', peerKey);
       return;
     }
@@ -477,7 +473,7 @@ async function handleAppInstallingSyncResponse(message, peerSocket) {
       // What this peer sent is not all recorded, so its request ends here and
       // another peer is asked; the rest of its answer is not read.
       log.warn(`handleAppInstallingSyncResponse - a write failed, ending ${peerKey}'s request`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'appinstalling', peerKey);
       return;
     }
     if (done) {
@@ -486,19 +482,19 @@ async function handleAppInstallingSyncResponse(message, peerSocket) {
     }
   } catch (error) {
     log.error(error);
-    endUnrecordedRequest(peerSocket, 'handleAppInstallingSyncResponse');
+    endUnrecordedRequest(peerSocket, 'handleAppInstallingSyncResponse', 'appinstalling');
   }
 }
 
 async function handleAppInstallingErrorsSyncResponse(message, peerSocket) {
   try {
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'apperrors')) return;
     const peerKey = peerSocket.key;
     if (!message.data || message.data.type !== 'fluxappinstallingerrorssync') return;
     const { messages, done, refused } = message.data;
     // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
     if (refused) {
-      log.info(`handleAppInstallingErrorsSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleAppInstallingErrorsSyncResponse - ${peerKey} declined: it does not yet hold all of apperrors`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'apperrors', peerKey);
       return;
     }
@@ -517,7 +513,7 @@ async function handleAppInstallingErrorsSyncResponse(message, peerSocket) {
       // What this peer sent is not all recorded, so its request ends here and
       // another peer is asked; the rest of its answer is not read.
       log.warn(`handleAppInstallingErrorsSyncResponse - a write failed, ending ${peerKey}'s request`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apperrors', peerKey);
       return;
     }
     if (done) {
@@ -526,7 +522,7 @@ async function handleAppInstallingErrorsSyncResponse(message, peerSocket) {
     }
   } catch (error) {
     log.error(error);
-    endUnrecordedRequest(peerSocket, 'handleAppInstallingErrorsSyncResponse');
+    endUnrecordedRequest(peerSocket, 'handleAppInstallingErrorsSyncResponse', 'apperrors');
   }
 }
 

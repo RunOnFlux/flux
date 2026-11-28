@@ -23,10 +23,12 @@ const {
   isDaemonUnavailable,
   limitConcurrent,
   rejectQueryParameters,
-  requireAppStateReady,
   requireBootSettled,
   requireDatabase,
   requireDatabaseFirst,
+  requireInstallErrorsReady,
+  requireInstallingLocationsReady,
+  requireLocationsReady,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
@@ -576,25 +578,47 @@ describe('routeGuards', () => {
   // turns a booted node away for good. Asserted through the real cache, because
   // a closed gate must also win over an answer the cache remembered while it was
   // open.
+  const streamFlag = (stream) => ({
+    read: () => globalState.isSyncStreamComplete(stream),
+    write: (value) => globalState.setSyncStreamComplete(stream, value),
+  });
   [
     {
+      name: 'requireRegistryReady',
       guard: requireRegistryReady,
-      flag: 'dbReady',
+      flag: { read: () => globalState.dbReady, write: (value) => { globalState.dbReady = value; } },
       path: '/apps/globalappsspecifications',
       names: /registry/i,
       notNames: /location/i,
     },
     {
-      guard: requireAppStateReady,
-      flag: 'appStateAuthoritative',
+      name: 'requireLocationsReady (apprunning)',
+      guard: requireLocationsReady,
+      flag: streamFlag('apprunning'),
       path: '/apps/locations',
-      names: /location/i,
-      notNames: /registry/i,
+      names: /application locations/i,
+      notNames: /registry|installing|errors/i,
+    },
+    {
+      name: 'requireInstallingLocationsReady (appinstalling)',
+      guard: requireInstallingLocationsReady,
+      flag: streamFlag('appinstalling'),
+      path: '/apps/installinglocations',
+      names: /installing locations/i,
+      notNames: /registry|errors/i,
+    },
+    {
+      name: 'requireInstallErrorsReady (apperrors)',
+      guard: requireInstallErrorsReady,
+      flag: streamFlag('apperrors'),
+      path: '/apps/installingerrorslocations',
+      names: /install errors/i,
+      notNames: /registry|locations/i,
     },
   ].forEach(({
-    guard, flag, path, names, notNames,
+    name, guard, flag, path, names, notNames,
   }) => {
-    describe(guard.name, () => {
+    describe(name, () => {
       let app;
       let server;
       let handlerCalls;
@@ -602,8 +626,8 @@ describe('routeGuards', () => {
 
       beforeEach(() => {
         clearCache();
-        flagBefore = globalState[flag];
-        globalState[flag] = false;
+        flagBefore = flag.read();
+        flag.write(false);
         handlerCalls = 0;
         app = express();
         app.get(path, guard, cache('30 seconds'), (req, res) => {
@@ -613,7 +637,7 @@ describe('routeGuards', () => {
       });
 
       afterEach(async () => {
-        globalState[flag] = flagBefore;
+        flag.write(flagBefore);
         clearCache();
         if (server) { await closeServer(server); server = null; }
       });
@@ -639,17 +663,17 @@ describe('routeGuards', () => {
 
       it('answers from the handler once the store is ready, not from a remembered refusal', async () => {
         await get();
-        globalState[flag] = true;
+        flag.write(true);
         const res = await get();
         expect(res.status).to.equal(200);
         expect(handlerCalls).to.equal(1);
       });
 
       it('refuses again when the store stops being ready, over an answer the cache remembered', async () => {
-        globalState[flag] = true;
+        flag.write(true);
         const open = await get();
         expect(open.status).to.equal(200);
-        globalState[flag] = false;
+        flag.write(false);
         const res = await get();
         expect(res.status).to.equal(503);
         expect(handlerCalls).to.equal(1);
