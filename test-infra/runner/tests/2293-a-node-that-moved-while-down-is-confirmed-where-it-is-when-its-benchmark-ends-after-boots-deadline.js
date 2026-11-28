@@ -21,7 +21,7 @@ import {
   describe, it, before, after,
 } from 'mocha';
 import { expect } from 'chai';
-import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, listenEvery } from '../framework/coupled-knobs.js';
 import { createTestEnv } from '../framework/test-env.js';
 import { restoreStartConfig } from '../framework/container.js';
 import { clearBenchmarksRunning, clearNodeAddress, setBenchmarkRunning } from '../framework/daemon-control.js';
@@ -31,7 +31,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const BOOT_DEADLINE_MS = 60000;
-const FALLBACK_MINUTES = 150;
+const LISTEN_MINUTES = 150;
 const LISTED_MS = 8 * 60 * 1000;
 
 describe('a moved node whose benchmark ends after boot\'s deadline', function () {
@@ -75,7 +75,7 @@ describe('a moved node whose benchmark ends after boot\'s deadline', function ()
     await setBenchmarkRunning(client(subject).ip, true);
     ({ from } = await moveNodeWhileDown(env, subject, to, {
       forgetOwnAddress: true,
-      configAtStart: { fluxapps: { appSyncFallbackMinutes: FALLBACK_MINUTES } },
+      configAtStart: { fluxapps: { appSyncListenMinutes: listenEvery(LISTEN_MINUTES) } },
     }));
 
     await client(subject).waitForEvent('boot:deadline', () => true, BOOT_DEADLINE_MS + 120000, { afterId: mark });

@@ -322,7 +322,12 @@ module.exports = {
     appSyncDegradedThreshold: 4,
     appSyncMinCompletions: 3,
     appSyncMinPeerUptime: 7500,
-    appSyncFallbackMinutes: 125,
+    appSyncListenMinutes: {
+      apptemp: 60,
+      apprunning: 125,
+      appinstalling: 15,
+      apperrors: 1440,
+    },
     installation: {
       delay: 120, // in seconds
     },

@@ -317,8 +317,9 @@ describe('fluxCommunicationMessagesSender tests', () => {
   // booting node's nothing counted as one of the three surveys the asker needs.
   // A node that does not know yet says so instead, decided at the moment of
   // asking so there is nothing cached to go stale.
-  describe('a node that is not authoritative declines a sync request', () => {
-    let wasAuthoritative;
+  describe('a node that does not hold a stream declines a request for it', () => {
+    const STREAMS = ['apptemp', 'apprunning', 'appinstalling', 'apperrors'];
+    let wasComplete;
     let peer;
     let findStub;
     // The sender's config: this node's own, with a copy of fluxapps a test may change.
@@ -328,7 +329,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
     const sent = () => peer.sendAsync.getCalls().map((c) => JSON.parse(c.args[0]).data);
 
     beforeEach(() => {
-      wasAuthoritative = globalState.appStateAuthoritative;
+      wasComplete = STREAMS.filter((stream) => globalState.isSyncStreamComplete(stream));
       senderConfig = Object.create(config, { fluxapps: { value: { ...config.fluxapps } } });
       sender = proxyquire('../../ZelBack/src/services/fluxCommunicationMessagesSender', { config: senderConfig });
       peer = { key: '198.51.100.9:16127', sendAsync: sinon.stub().resolves(), send: sinon.stub(), remoteClockOffsetMs: 0 };
@@ -340,26 +341,25 @@ describe('fluxCommunicationMessagesSender tests', () => {
 
     afterEach(() => {
       sinon.restore();
-      globalState.appStateAuthoritative = wasAuthoritative;
+      STREAMS.forEach((stream) => globalState.setSyncStreamComplete(stream, wasComplete.includes(stream)));
     });
 
-    // The temp stream is in this list for the same reason the other three are:
-    // a node that cannot say what the network holds cannot say what it is
-    // PENDING either, and a short set of registrations is as misleading as a
-    // short list of running apps.
+    const completeOnly = (streams) => STREAMS
+      .forEach((stream) => globalState.setSyncStreamComplete(stream, streams.includes(stream)));
+
     // The temp stream carries a payload `version` on the wire and the other
     // three do not, so each responder brings the rest of its own envelope. The
     // assertions below stay exact rather than loosening to accommodate it.
     const responders = [
-      ['respondWithAppRunningMessages', 'fluxapprunningsync', {}],
-      ['respondWithAppInstallingMessages', 'fluxappinstallingsync', {}],
-      ['respondWithAppInstallingErrorsMessages', 'fluxappinstallingerrorssync', {}],
-      ['respondWithTempMessages', 'fluxapptempsync', { version: 1 }],
+      ['respondWithAppRunningMessages', 'apprunning', 'fluxapprunningsync', {}],
+      ['respondWithAppInstallingMessages', 'appinstalling', 'fluxappinstallingsync', {}],
+      ['respondWithAppInstallingErrorsMessages', 'apperrors', 'fluxappinstallingerrorssync', {}],
+      ['respondWithTempMessages', 'apptemp', 'fluxapptempsync', { version: 1 }],
     ];
 
-    responders.forEach(([fn, wireType, envelope]) => {
-      it(`${fn} refuses and reads nothing from the store`, async () => {
-        globalState.appStateAuthoritative = false;
+    responders.forEach(([fn, stream, wireType, envelope]) => {
+      it(`${fn} refuses while ${stream} is incomplete, though every other stream is complete, and reads nothing from the store`, async () => {
+        completeOnly(STREAMS.filter((other) => other !== stream));
 
         await sender[fn](peer, 0);
 
@@ -369,11 +369,20 @@ describe('fluxCommunicationMessagesSender tests', () => {
         expect(findStub.called, 'a refusing node still queried its own store').to.equal(false);
       });
 
+      it(`${fn} answers once ${stream} is complete, though every other stream is incomplete`, async () => {
+        completeOnly([stream]);
+
+        await sender[fn](peer, 0);
+
+        expect(sent()).to.have.lengthOf(1);
+        expect(sent()[0]).to.not.have.property('refused');
+      });
+
       // THE TRAP. A network with nothing running legitimately answers with an
       // empty list, and if that reads as a refusal such a fleet never syncs at
       // all. Absent is not false here - the field must not be sent.
       it(`${fn} answers an empty store without refusing`, async () => {
-        globalState.appStateAuthoritative = true;
+        completeOnly(STREAMS);
 
         await sender[fn](peer, 0);
 
@@ -388,7 +397,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
       // Three events of 6 KiB: two fit in a 16 KiB syncAnswerBatchBytes and the
       // third starts the next message, though all three are under the count.
       it(`${fn} closes a message before its events would pass syncAnswerBatchBytes`, async () => {
-        globalState.appStateAuthoritative = true;
+        completeOnly(STREAMS);
         senderConfig.fluxapps.syncAnswerBatchBytes = 16 * 1024;
         const stored = ['a', 'b', 'c'].map((hash) => ({
           type: 'fluxappregister', version: 1, appSpecifications: { name: hash, description: 'x'.repeat(6 * 1024) }, hash, timestamp: 1, signature: 's', arcaneSender: true,
@@ -404,7 +413,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
       });
 
       it(`${fn} does not send an event over gossipMessageMaxBytes, and sends the rest`, async () => {
-        globalState.appStateAuthoritative = true;
+        completeOnly(STREAMS);
         const longest = 16 * 1024;
         senderConfig.fluxapps.gossipMessageMaxBytes = longest;
         const event = (hash, description) => ({
@@ -425,7 +434,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
   });
 
   describe('a temp sync answer carries what each message\'s admitting node signed', () => {
-    let wasAuthoritative;
+    let wasComplete;
     let peer;
 
     const origin = {
@@ -436,8 +445,8 @@ describe('fluxCommunicationMessagesSender tests', () => {
     });
 
     beforeEach(() => {
-      wasAuthoritative = globalState.appStateAuthoritative;
-      globalState.appStateAuthoritative = true;
+      wasComplete = globalState.isSyncStreamComplete('apptemp');
+      globalState.setSyncStreamComplete('apptemp', true);
       peer = { key: '198.51.100.9:16127', sendAsync: sinon.stub().resolves(), send: sinon.stub(), remoteClockOffsetMs: 0 };
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
       sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
@@ -451,7 +460,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
 
     afterEach(() => {
       sinon.restore();
-      globalState.appStateAuthoritative = wasAuthoritative;
+      globalState.setSyncStreamComplete('apptemp', wasComplete);
     });
 
     it('sends a stored client cap as it is, and none where none was stored', async () => {
