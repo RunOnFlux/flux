@@ -68,11 +68,12 @@ describe('a node spawns without the install errors stream', function () {
       timeout: 200000, interval: 2000, label: 'the node under test reached READY',
     });
     const { completeStreams } = await node.getTestState('orchestrator');
+    // The session log is held by every node of a fleet with no session log.
     expect([...completeStreams].sort(), 'READY without the streams the spawner reads, or with apperrors')
-      .to.deep.equal(['appinstalling', 'apprunning', 'apptemp']);
+      .to.deep.equal(['appinstalling', 'apprunning', 'apptemp', 'sessionrevocations']);
     // The canary: it holds them because it synced them, not by listening.
     const credited = new Set(node.getEventBuffer()
-      .filter((e) => e.event === 'ephemeralSync:streamComplete')
+      .filter((e) => e.event === 'ephemeralSync:streamComplete' && !e.data.held)
       .map((e) => e.data.syncType));
     expect([...credited].sort()).to.deep.equal(['appinstalling', 'apprunning', 'apptemp']);
   });

@@ -5,7 +5,8 @@
  * incomplete again.
  *
  * Every node listens far longer than the suite to every stream and none is synced,
- * so every request is declined and nothing completes by sync. The node under test
+ * so every request is declined and nothing completes by sync. The harness network
+ * has no session log, so that stream is held from the moment the peer set is up. The node under test
  * listens 1, 2, 3 and 4 minutes to appinstalling, apptemp, apprunning and apperrors:
  * 2, 4, 6 and 8 blocks at two blocks a minute. Blocks are driven one at a time
  * after its peer set is up, and each step is read once the node has counted the
@@ -35,16 +36,18 @@ const ROUTES = {
   appinstalling: '/apps/installinglocations',
   apperrors: '/apps/installingerrorslocations',
 };
-// The streams complete at each block count, in the snapshot's order.
+// The streams complete at each block count, in the snapshot's order. The session
+// log, which the harness network does not have, is held from the moment the peer
+// set is up.
 const SCHEDULE = [
-  [1, []],
-  [2, ['appinstalling']],
-  [3, ['appinstalling']],
-  [4, ['apptemp', 'appinstalling']],
-  [5, ['apptemp', 'appinstalling']],
-  [6, ['apptemp', 'apprunning', 'appinstalling']],
-  [7, ['apptemp', 'apprunning', 'appinstalling']],
-  [8, ['apptemp', 'apprunning', 'appinstalling', 'apperrors']],
+  [1, ['sessionrevocations']],
+  [2, ['appinstalling', 'sessionrevocations']],
+  [3, ['appinstalling', 'sessionrevocations']],
+  [4, ['apptemp', 'appinstalling', 'sessionrevocations']],
+  [5, ['apptemp', 'appinstalling', 'sessionrevocations']],
+  [6, ['apptemp', 'apprunning', 'appinstalling', 'sessionrevocations']],
+  [7, ['apptemp', 'apprunning', 'appinstalling', 'sessionrevocations']],
+  [8, ['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations']],
 ];
 
 describe('each stream completes by listening at its own time', function () {
@@ -83,7 +86,8 @@ describe('each stream completes by listening at its own time', function () {
 
     const { heardBlocks, completeStreams } = await snapshot();
     expect(heardBlocks, 'fixture: the node counted a block before its peer set was up').to.equal(0);
-    expect(completeStreams, 'fixture: a stream was complete before any block was heard').to.deep.equal([]);
+    expect(completeStreams, 'fixture: a stream was complete before any block was heard')
+      .to.deep.equal(['sessionrevocations']);
   });
 
   afterTeardown(async function () {
@@ -108,7 +112,7 @@ describe('each stream completes by listening at its own time', function () {
           .to.equal(expected.includes(stream) ? 200 : 503);
       }
     }
-    const synced = node.getEventBuffer().filter((e) => e.event === 'ephemeralSync:streamComplete');
+    const synced = node.getEventBuffer().filter((e) => e.event === 'ephemeralSync:streamComplete' && !e.data.held);
     expect(synced, 'fixture: a stream completed by sync, not by listening').to.deep.equal([]);
   });
 
