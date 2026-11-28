@@ -973,6 +973,22 @@ describe('AppSyncOrchestrator', () => {
       expect(holds(), 'held the log again without syncing it').to.equal(false);
     });
 
+    it('is held once the peer set is up, with no block, on a network with no session log', async () => {
+      const mod = loadWithConfig({}, { sessionRevocationsFromHeight: null });
+      const orchestrator = new mod.AppSyncOrchestrator({ blockEmitter, ...makePeerOptions() });
+      orchestrator.onMessageCapabilityChange(false);
+      await orchestrator.start(defaultBootContext);
+      expect(holds(), 'held with nobody to hear revocations from').to.equal(false);
+      peersUp();
+      await clock.tickAsync(0);
+      expect(holds()).to.equal(true);
+    });
+
+    it('is not held when the peer set comes up on a network whose log has a height, until a tip below it', async () => {
+      await nodeAt();
+      expect(holds()).to.equal(false);
+    });
+
     it('is asked only of peers that serve it', async () => {
       const peers = makeEligiblePeers(3);
       peers[0].remoteCapabilities = new Set();

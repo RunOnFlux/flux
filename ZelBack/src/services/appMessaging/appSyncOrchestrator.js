@@ -281,6 +281,7 @@ class AppSyncOrchestrator {
     this.#peerThresholdHandler = (count) => {
       log.info(`AppSyncOrchestrator - Peer threshold reached (${count === undefined ? 'already above it at start' : `${count} peers`})`);
       this.#peersReady = true;
+      this.#holdLogBeforeItStarts(null);
       this.#tryStartSync();
     };
     this.#peersBelowHandler = (count) => {
@@ -1172,23 +1173,26 @@ class AppSyncOrchestrator {
   /**
    * Holds the session log while it has not started.
    *
-   * Below `sessionRevocationsFromHeight` no node records a revocation, so the log
-   * is empty everywhere and a node holds all of it. A node that sees a block below
-   * that height as the chain's tip - confirmed on chain, so its daemon is at the
-   * network's tip - with its peer set up holds the log from then on by hearing
-   * every revocation, until its peer set goes; a node that starts after the height
-   * syncs the log instead.
-   * @param {number} height the tip block just processed
+   * Before the chain reaches `sessionRevocationsFromHeight` no node records a
+   * revocation, so the log is empty everywhere and a node holds all of it; with the
+   * height unset it never starts. A node with its peer set up holds the log from
+   * then on by hearing every revocation, until its peer set goes: once the height
+   * is set, only when it sees a block below the height as the chain's tip while
+   * confirmed on chain (so its daemon is at the network's tip). A node that starts
+   * after the height syncs the log instead.
+   * @param {number|null} height the tip block just processed, null when none was
    * @returns {void}
    */
   #holdLogBeforeItStarts(height) {
     const sync = this.#streams.sessionrevocations;
-    if (sync.synced || !this.#canSendMessages || !this.#peersReady) return;
+    if (sync.synced || !this.#peersReady) return;
     const from = config.sessionRevocationsFromHeight;
-    if (Number.isSafeInteger(from) && height >= from) return;
+    if (Number.isSafeInteger(from) && (!this.#canSendMessages || height === null || height >= from)) return;
     sync.synced = true;
     sync.requests.settleAll('timedOut');
-    log.info(`AppSyncOrchestrator - the session log starts above block ${height}, so this node holds all of it`);
+    log.info(Number.isSafeInteger(from)
+      ? `AppSyncOrchestrator - the session log starts above block ${height}, so this node holds all of it`
+      : 'AppSyncOrchestrator - this network has no session log, so this node holds all of it');
     fluxEventBus.publish('ephemeralSync:streamComplete', { syncType: 'sessionrevocations', completions: 0, held: true });
     this.#publishStreamCompleteness();
     if (this.#allStreamsSynced()) fluxEventBus.publish('ephemeralSync:allComplete', this.#completionCounts());
