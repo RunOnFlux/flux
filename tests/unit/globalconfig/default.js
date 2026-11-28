@@ -80,8 +80,6 @@ module.exports = {
         activeSignatures: 'activesignatures',
         loginSignatures: 'loginsignatures',
         sessionReplay: 'sessionreplay',
-        sessionRevocations: 'sessionrevocations',
-        delegationRevocations: 'delegationrevocations',
         geolocation: 'geolocation',
         policyDocuments: 'policydocuments', // last-known-good network policy documents, so an unreachable source does not drop enforcement
         benchmark: 'benchmark',
@@ -124,6 +122,7 @@ module.exports = {
         appStateEvents: 'appstateevents',
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts',
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts',
+        sessionRevocations: 'sessionrevocations',
       },
     },
     chainparams: {
@@ -164,6 +163,7 @@ module.exports = {
   minimumFluxBenchAllowedVersion: '6.2.0',
   minimumFluxOSAllowedVersion: '8.0.0',
   sessionGrantsFrom: '8.26.0',
+  sessionRevocationsFromHeight: 2000000,
   minimumNodeJsAllowedVersion: '24.14.1',
   minimumSyncthingAllowedVersion: '1.27.6',
   minimumDockerAllowedVersion: '28.1.1',

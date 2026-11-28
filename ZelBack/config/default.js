@@ -104,11 +104,6 @@ module.exports = {
         // session grants: request nonces and team approval ids a node has accepted,
         // each held until it can no longer be presented
         sessionReplay: 'sessionreplay',
-        // the latest "log out everywhere" cutoff per Flux ID, held until every
-        // grant issued before it has expired
-        sessionRevocations: 'sessionrevocations',
-        // revoked delegations, held until the delegation would have expired
-        delegationRevocations: 'delegationrevocations',
         geolocation: 'geolocation',
         benchmark: 'benchmark',
         appTamperingEvents: 'apptamperingevents',
@@ -153,6 +148,9 @@ module.exports = {
         appStateEvents: 'appstateevents', // event log for running app state (apprunning, sigterm, appremoved, evicted)
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts', // stores signed appinstalling broadcasts for sync
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts', // stores signed appinstalling error broadcasts for sync
+        // session revocations, each held as the signed line it was verified from until
+        // what it refuses could no longer be presented (sessionGrants/sessionStores.js)
+        sessionRevocations: 'sessionrevocations',
       },
     },
     chainparams: {
@@ -223,6 +221,7 @@ module.exports = {
   // revocation messages, once minimumFluxOSAllowedVersion is at least this, so every
   // node a revocation must reach relays it (sessionGrants/sessionAuth.js).
   sessionGrantsFrom: '8.26.0',
+  sessionRevocationsFromHeight: net.sessionRevocationsFromHeight,
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in

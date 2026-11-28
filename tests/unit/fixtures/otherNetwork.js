@@ -29,6 +29,7 @@ module.exports = {
   },
   fluxTeamFluxID: LAB_TEAM_FLUXID,
   fluxSupportTeamFluxID: [LAB_TEAM_FLUXID],
+  sessionRevocationsFromHeight: 0,
   fluxapps: {
     // Every app rule applies from the first block.
     minimumInstancesV8Block: 0,

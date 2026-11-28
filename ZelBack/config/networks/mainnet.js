@@ -31,6 +31,12 @@ module.exports = {
     rpcport: 16224,
   },
   fluxTeamFluxID: '1hjy4bCYBJr4mny4zCE85J94RXa8W6q37',
+  // The height the network's session log starts at (sessionGrants/sessionLog.js):
+  // no revocation is recorded before it, and no grant or delegation issued before
+  // its block's time is valid. null: the log has not started and no grant is
+  // accepted. Set by the release that switches session grants on, to a height
+  // ahead of that release's rollout.
+  sessionRevocationsFromHeight: null,
   // A list, so support can be granted to (or revoked from) an identity without
   // touching every privilege check. A bare string is still read as a one entry
   // list, so a node carrying an older local override keeps working.
