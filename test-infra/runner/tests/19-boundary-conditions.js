@@ -13,7 +13,7 @@ import {
 import { fluxTeamKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
+import { PRODUCTION, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // Suite 1: Peer threshold boundaries
@@ -144,13 +144,14 @@ describe('Boundary: block timer', function () {
       syncedNodes: [],
       tickerAutostart: false,
       // THE PRODUCTION BUDGET, declared because this suite is the one testing
-      // it. The shared config runs a short fallback so that an ordinary fleet -
+      // it. The shared config runs short listening times so that an ordinary fleet -
       // where every node boots at once and none can answer another's state sync
       // yet - is not held on a road no suite is asking about. The 249/250 below
-      // are that budget's own arithmetic, 125 minutes at 2 blocks a minute, so
+      // are that budget's own arithmetic, apprunning's 125 minutes at 2 blocks a
+      // minute (the longest stream the spawner reads), so
       // the number has to be set here or the boundary being measured is the
       // harness's and not the product's.
-      configOverrides: { fluxapps: { appSyncFallbackMinutes: 125 } },
+      configOverrides: { fluxapps: { appSyncListenMinutes: PRODUCTION.appSyncListenMinutes } },
     });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
     await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));

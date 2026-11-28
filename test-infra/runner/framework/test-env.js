@@ -45,7 +45,7 @@ import { fluxTeamKey, nodeKey } from './keys.js';
 import policySigning from '../../external-http-stub/policy-signing.js';
 import chainStart from './chain-start.cjs';
 import {
-  HARNESS_BLOCK_MS, assertCoupledRatios, assertListRefreshesEveryBlock, loadSharedConfig,
+  HARNESS_BLOCK_MS, assertCoupledRatios, assertListRefreshesEveryBlock, listenEvery, loadSharedConfig,
 } from './coupled-knobs.js';
 import { startSyncedDataKeeper } from './synced-data-keeper.js';
 import { startSyncthingTrace, tracedPackages } from './syncthing-trace.js';
@@ -1019,6 +1019,9 @@ export const SYNCTHING_FAULT = Object.freeze({ PORT_TAKEN: 'portTaken', NOT_STAR
  * @param {object} fleet createTestEnv's options, and its stubs' peerings.
  * @returns {{peerlessOverrides: object, syncedOverrides: object}}
  */
+// Every app-state stream listened to for 0 minutes: complete from the start.
+const COMPLETE_FROM_START = Object.freeze(listenEvery(0));
+
 export function fleetSyncOverrides({
   nodes, deferredNodes = 0, stubPeers = [], apartNodes = [], syncedNodes = null, configOverrides = null, nodeConfigOverrides = {},
   collateralOf = {}, answeringSyncPeers = [], stubPeerings,
@@ -1041,16 +1044,16 @@ export function fleetSyncOverrides({
   //
   // Counted against EVERY other fleet member, stubs included, so the guard errs
   // towards not firing: a stub that does carry a connection is counted as one.
-  // A suite that declares its own appSyncFallbackMinutes is testing this budget
+  // A suite that declares its own appSyncListenMinutes is testing this budget
   // and keeps what it asked for.
   const reachablePeers = carriedPeers(nodes, unpeered);
+  const declaredListenOf = (index) => nodeConfigOverrides[index]?.fluxapps?.appSyncListenMinutes
+    ?? configOverrides?.fluxapps?.appSyncListenMinutes;
   // What the fleet runs when no suite sets them - see deriveReadinessThresholds.
   const readiness = deriveReadinessThresholds(nodes, unpeered, sharedFluxapps);
   const peerlessOverrides = {};
   for (let index = 0; index < nodes; index += 1) {
-    const declaredFallback = nodeConfigOverrides[index]?.fluxapps?.appSyncFallbackMinutes
-      ?? configOverrides?.fluxapps?.appSyncFallbackMinutes;
-    if (declaredFallback !== undefined) continue;
+    if (declaredListenOf(index) !== undefined) continue;
     const threshold = nodeConfigOverrides[index]?.fluxapps?.appSyncPeerThreshold
       ?? configOverrides?.fluxapps?.appSyncPeerThreshold
       ?? readiness.appSyncPeerThreshold;
@@ -1060,7 +1063,7 @@ export function fleetSyncOverrides({
     const declaredThreshold = nodeConfigOverrides[index]?.fluxapps?.appSyncPeerThreshold
       ?? configOverrides?.fluxapps?.appSyncPeerThreshold;
     peerlessOverrides[index] = mergeConfigs(
-      { fluxapps: { appSyncFallbackMinutes: 0, ...(declaredThreshold === undefined ? { appSyncPeerThreshold: 0, appSyncDegradedThreshold: 0 } : {}) } },
+      { fluxapps: { appSyncListenMinutes: COMPLETE_FROM_START, ...(declaredThreshold === undefined ? { appSyncPeerThreshold: 0, appSyncDegradedThreshold: 0 } : {}) } },
       nodeConfigOverrides[index] ?? null,
     );
   }
@@ -1073,19 +1076,22 @@ export function fleetSyncOverrides({
   // cannot be observed. Stubs answer a state sync only when declared answering,
   // and deferred nodes have not booted.
   //
-  // A node with a fallback of 0 blocks - peerless above, or so declared - is
-  // authoritative from the start and answers like a synced one. A node whose
-  // suite declares its fallback is testing that budget: it is neither required
-  // to complete by sync nor made synced.
-  const fallbackOf = (index) => nodeConfigOverrides[index]?.fluxapps?.appSyncFallbackMinutes
-    ?? configOverrides?.fluxapps?.appSyncFallbackMinutes
-    ?? (peerlessOverrides[index] ? 0 : undefined);
+  // A node that listens 0 minutes to every stream - peerless above, or so
+  // declared - is complete from the start and answers like a synced one. A node
+  // whose suite declares its listening times is testing that budget: it is
+  // neither required to complete by sync nor made synced.
+  const listenOf = (index) => declaredListenOf(index)
+    ?? (peerlessOverrides[index] ? COMPLETE_FROM_START : undefined);
+  const completeFromStart = (index) => {
+    const listen = listenOf(index);
+    return listen !== undefined && Object.keys(COMPLETE_FROM_START).every((stream) => listen[stream] === 0);
+  };
   const firstDeferredIndex = nodes - deferredNodes;
   const unlisted = Object.keys(collateralOf).map((nodeNumber) => Number(nodeNumber) - 1);
   const booted = Array.from({ length: nodes }, (_unused, i) => i)
     .filter((i) => i < firstDeferredIndex && !stubPeers.includes(i) && !apartNodes.includes(i));
-  const syncedFromStart = booted.filter((i) => fallbackOf(i) === 0);
-  const joining = booted.filter((i) => fallbackOf(i) === undefined && !unlisted.includes(i));
+  const syncedFromStart = booted.filter((i) => completeFromStart(i));
+  const joining = booted.filter((i) => listenOf(i) === undefined && !unlisted.includes(i));
   let establishedNodes = syncedNodes;
   if (!establishedNodes) {
     const arc = derivePeerThresholds(nodes, unpeered).minOutgoing;
@@ -1110,7 +1116,7 @@ export function fleetSyncOverrides({
   const syncedOverrides = {};
   for (const index of establishedNodes) {
     syncedOverrides[index] = mergeConfigs(
-      { fluxapps: { appSyncFallbackMinutes: 0 } },
+      { fluxapps: { appSyncListenMinutes: COMPLETE_FROM_START } },
       nodeConfigOverrides[index] ?? null,
     );
   }
