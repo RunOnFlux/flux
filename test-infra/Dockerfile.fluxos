@@ -191,6 +191,15 @@ WORKDIR /flux
 # that account. Installed as it, so no chown copies the tree into a layer of its own.
 RUN chown fluxuser:fluxuser /flux
 COPY --chown=fluxuser:fluxuser package.json ./
+# package.json declares @runonflux/flux-spec* as file:../flux-spec/packages/*, so
+# the tree lands as a SIBLING of /flux. npm creates those links without verifying
+# the target, so a missing /flux-spec surfaces only at runtime as "Cannot find
+# module". Vendor it first: bash test-infra/flux-spec/vendor.sh
+COPY test-infra/flux-spec/dist /flux-spec
+# The file: deps are symlinks, and Node resolves their imports from the REAL path
+# (/flux-spec/...), never reaching /flux/node_modules, so flux-spec needs its own
+# workspace install.
+RUN cd /flux-spec && npm install --omit=dev
 RUN runuser -u fluxuser -- npm install --production \
     && cp package-lock.json /tmp/image-package-lock.json
 
