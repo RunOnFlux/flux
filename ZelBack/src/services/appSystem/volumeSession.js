@@ -723,9 +723,7 @@ async function openVolume(req, options = {}) {
   // host is not the node operator's to do.
   const { privilege = Privilege.APP_OWNER_OR_FLUX_TEAM } = options;
 
-  // ensureObject for url-encoded parity: express.json() populates req.body for
-  // application/json, and a form-encoded caller arrives as a string.
-  const body = serviceHelper.ensureObject(req.body) || {};
+  const { body } = req;
   const appname = req.params.appname || req.query.appname || body.appname || '';
   const component = req.params.component || req.query.component || body.component || '';
 

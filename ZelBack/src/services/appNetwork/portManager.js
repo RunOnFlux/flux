@@ -573,16 +573,7 @@ async function portsInUse() {
  */
 async function portsInUseApi(req, res) {
   try {
-    // req.body, not the raw stream. express.json() is global (fluxServer.js), so
-    // for a JSON content type the body is already consumed by the time a handler
-    // runs and a stream read waits for an 'end' that has been and gone - the
-    // request then hangs until the caller times out, which is what it did.
-    //
-    // The older handlers on this path read the stream because the product posts
-    // JSON.stringify(...) as a STRING, which axios does not label as JSON, so
-    // the parser skips it and leaves the stream untouched. Both work; only one
-    // of them works for both kinds of caller.
-    const processedBody = serviceHelper.ensureObject(req.body);
+    const processedBody = req.body;
 
     // A signed ask is good for its window and no longer, and the window is
     // checked before the signature is: an ask outside it costs nothing to

@@ -4,7 +4,6 @@ const fs = require('node:fs/promises');
 const config = require('config');
 const log = require('../lib/log');
 
-const serviceHelper = require('./serviceHelper');
 const messageHelper = require('./messageHelper');
 const verificationHelper = require('./verificationHelper');
 const generalService = require('./generalService');
@@ -14,7 +13,6 @@ const dbHelper = require('./dbHelper');
 const { Privilege, authOf } = require('./utils/privileges');
 const { isValidAppNameAndOwner } = require('./utils/appIdentity');
 const linkCrypto = require('./utils/linkCrypto');
-const bodyLimit = require('./utils/bodyLimit');
 
 // eslint-disable-next-line no-unused-vars
 const isArcane = Boolean(process.env.FLUXOS_PATH);
@@ -255,30 +253,23 @@ async function signFluxTransaction(req, res) {
  * @param {object} res Response.
  */
 async function signFluxTransactionPost(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    const processedBody = serviceHelper.ensureObject(body);
-    const { hexstring } = processedBody;
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
+  const processedBody = req.body;
+  const { hexstring } = processedBody;
+  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
 
-    let response;
+  let response;
 
-    if (authorized === true) {
-      const rpccall = 'signzelnodetransaction';
-      const rpcparameters = [];
-      if (hexstring) {
-        rpcparameters.push(hexstring);
-      }
-      response = await executeCall(rpccall, rpcparameters);
-    } else {
-      response = messageHelper.errUnauthorizedMessage();
+  if (authorized === true) {
+    const rpccall = 'signzelnodetransaction';
+    const rpcparameters = [];
+    if (hexstring) {
+      rpcparameters.push(hexstring);
     }
-    return res.json(response);
-  });
+    response = await executeCall(rpccall, rpcparameters);
+  } else {
+    response = messageHelper.errUnauthorizedMessage();
+  }
+  return res.json(response);
 }
 
 /**

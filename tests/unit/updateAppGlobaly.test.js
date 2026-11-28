@@ -1,4 +1,5 @@
 const { expect } = require('chai');
+const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
@@ -7,7 +8,6 @@ const appValidator = require('../../ZelBack/src/services/appRequirements/appVali
 const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
-const EventEmitter = require('node:events');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const unpaidAdmission = require('../../ZelBack/src/services/appMessaging/unpaidAdmission');
@@ -185,15 +185,12 @@ describe('updateAppGlobalyApi tests', () => {
 
   let statusCode;
   const update = () => new Promise((resolve) => {
-    const req = new EventEmitter();
     statusCode = 200;
     const res = {
       json: resolve,
       status(code) { statusCode = code; return this; },
     };
-    advancedWorkflows.updateAppGlobalyApi(req, res);
-    req.emit('data', JSON.stringify({ type: 'fluxappupdate', version: 1 }));
-    req.emit('end');
+    advancedWorkflows.updateAppGlobalyApi(requestWithBody({ type: 'fluxappupdate', version: 1 }), res);
   });
 
   beforeEach(() => {
