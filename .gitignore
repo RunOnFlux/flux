@@ -406,3 +406,5 @@ ZelBack/config/local-*.js
 test-infra/busybox-fixture/busybox
 # flux-upnpd and routersim built for the harness (test-infra/flux-upnpd/build.sh; pin names the commit)
 test-infra/flux-upnpd/dist/
+# flux-spec vendored for harness image builds (test-infra/flux-spec/vendor.sh)
+test-infra/flux-spec/dist/
