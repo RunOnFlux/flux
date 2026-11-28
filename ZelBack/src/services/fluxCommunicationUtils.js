@@ -3,6 +3,9 @@ const serviceHelper = require('./serviceHelper');
 const verificationHelper = require('./verificationHelper');
 const networkStateService = require('./networkStateService');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
+const certificateMemory = require('./utils/certificateMemory');
+const certifiedSignature = require('./utils/certifiedSignature');
+const runtimeCertificate = require('./utils/runtimeCertificate');
 
 /**
  * @typedef {{
@@ -132,7 +135,20 @@ function signerAddresses(payload, target) {
 }
 
 /**
- * Whether the node `addresses` speaks for holds `pubKey`, by the node list
+ * Whether a listed node is a broadcast's signer: the node with the collateral a
+ * version 2 broadcast names, or a node with the key a version 1 broadcast
+ * carries.
+ * @param {object} node A listed node.
+ * @param {string|{from: string}} signer A public key, or `from` a collateral.
+ * @returns {boolean}
+ */
+function isSigner(node, signer) {
+  if (typeof signer === 'string') return node.pubkey === signer;
+  return fluxnodeAddressRecord.collateralOf(node.txhash, node.outidx) === signer.from;
+}
+
+/**
+ * Whether the node `addresses` speaks for is `signer`, by the node list
  * alone. A node listed at the first address is the one it speaks for. While
  * nothing is listed there, a signer listed at another address may speak for it:
  * a move's confirmation is mined before some peers hear the move, and the chain
@@ -149,15 +165,15 @@ function signerAddresses(payload, target) {
  *   not listed       listed, other               PUBKEY_MISMATCH
  *   not listed       not listed                  NODE_NOT_FOUND
  * @param {string[]} addresses From signerAddresses.
- * @param {string} pubKey
+ * @param {string|{from: string}} signer As isSigner takes it.
  * @returns {Promise<string>} VerifyResult.OK, PUBKEY_MISMATCH or NODE_NOT_FOUND,
  *   or SIGNER_AT_NEW_ADDRESS_ONLY.
  */
-async function listedSignerVerdict(addresses, pubKey) {
+async function listedSignerVerdict(addresses, signer) {
   const [first, ...others] = addresses;
   const node = await networkStateService.getFluxnodeBySocketAddress(first);
   if (node) {
-    if (node.pubkey !== pubKey) return VerifyResult.PUBKEY_MISMATCH;
+    if (!isSigner(node, signer)) return VerifyResult.PUBKEY_MISMATCH;
     // A move carries its signer's rows to the address it names, so that address
     // may not be one the list shows another node holding.
     // eslint-disable-next-line no-restricted-syntax
@@ -166,7 +182,7 @@ async function listedSignerVerdict(addresses, pubKey) {
       const listed = await networkStateService.getFluxnodeBySocketAddress(address);
       // dropped rather than refused: a list that lags can show the address's
       // previous holder, and the peer that relayed the move is no worse for it
-      if (listed && listed.pubkey !== pubKey) return VerifyResult.NODE_NOT_FOUND;
+      if (listed && !isSigner(listed, signer)) return VerifyResult.NODE_NOT_FOUND;
     }
     return VerifyResult.OK;
   }
@@ -176,7 +192,7 @@ async function listedSignerVerdict(addresses, pubKey) {
   for (const address of others) {
     // eslint-disable-next-line no-await-in-loop
     const listed = await networkStateService.getFluxnodeBySocketAddress(address);
-    if (listed?.pubkey === pubKey) signerListed = true;
+    if (listed && isSigner(listed, signer)) signerListed = true;
     else if (listed) otherListed = true;
   }
   if (!signerListed) return otherListed ? VerifyResult.PUBKEY_MISMATCH : VerifyResult.NODE_NOT_FOUND;
@@ -189,7 +205,7 @@ async function listedSignerVerdict(addresses, pubKey) {
 const RECORD_WAIT_MS = 30_000;
 
 /**
- * Whether a move from `oldIP` to `newIP`, signed by the key the list shows at
+ * Whether a move from `oldIP` to `newIP`, signed by the node the list shows at
  * `newIP` only, is the chain's: the chain moved the node listed at `newIP` -
  * its collateral - from `oldIP` to there (fluxnodeAddressRecord).
  *
@@ -199,13 +215,13 @@ const RECORD_WAIT_MS = 30_000;
  *   has not reached it, or cannot be read         UNREADABLE
  * @param {string} oldIP
  * @param {string} newIP
- * @param {string} pubKey The move's signer.
+ * @param {string|{from: string}} signer The move's signer, as isSigner takes it.
  * @returns {Promise<{result: string, reason?: string}>}
  */
-async function chainMoveVerdict(oldIP, newIP, pubKey) {
+async function chainMoveVerdict(oldIP, newIP, signer) {
   const node = await networkStateService.getFluxnodeBySocketAddress(newIP);
-  if (!node || node.pubkey !== pubKey) {
-    return { result: VerifyResult.NODE_NOT_FOUND, reason: `No node signed by ${pubKey} is listed at ${newIP}, which a move from ${oldIP} names` };
+  if (!node || !isSigner(node, signer)) {
+    return { result: VerifyResult.NODE_NOT_FOUND, reason: `No node signed by ${signer.from ?? signer} is listed at ${newIP}, which a move from ${oldIP} names` };
   }
   const collateral = fluxnodeAddressRecord.collateralOf(node.txhash, node.outidx);
   let moved;
@@ -227,11 +243,12 @@ async function chainMoveVerdict(oldIP, newIP, pubKey) {
  * The address a broadcast's type names its node by, and the refusal when that
  * node is not listed.
  * @param {object} payload The broadcast's data.
- * @param {string} pubKey
+ * @param {string} pubKey What names the signer in a refusal: its key, or its collateral.
+ * @param {function(): Promise<?Map>} [byKey] The nodes found by the signer's key.
  * @returns {Promise<{target: (string|Map|null), error: string}>} A Map when the
  *   type names no address and the node is found by its key.
  */
-async function broadcastTarget(payload, pubKey) {
+async function broadcastTarget(payload, pubKey, byKey = () => networkStateService.getFluxnodesByPubkey(pubKey)) {
   switch (payload.type) {
     case 'fluxapprunning':
       // most of invalids are caused because our deterministic list is cached for couple of minutes
@@ -250,10 +267,75 @@ async function broadcastTarget(payload, pubKey) {
     default:
       // a pubkey found in the list is good enough; every message should ideally also carry its source ip
       return {
-        target: await networkStateService.getFluxnodesByPubkey(pubKey),
+        target: await byKey(),
         error: `No node belonging to ${pubKey} found for ${payload.type}`,
       };
   }
+}
+
+/**
+ * What stands between a broadcast's shape and its signature, whichever form
+ * names the signer: the address its type speaks for is that signer's on the list.
+ * @param {object} payload The broadcast's data.
+ * @param {string|{from: string}} signer As isSigner takes it.
+ * @param {Map|null} [found] The signer's node(s), where it is found without an address.
+ * @returns {Promise<{refused: {result: string, reason?: string}}|{proveAt: ?{oldIP: string, newIP: string}}>}
+ */
+async function checkSignerListed(payload, signer, found) {
+  const named = signer.from ?? signer;
+  const { target, error } = await broadcastTarget(payload, named, found === undefined ? undefined : async () => found);
+  if (target === null) return { refused: { result: VerifyResult.NODE_NOT_FOUND, reason: error } };
+
+  // a Map is the node found without an address: it is listed
+  if (target instanceof Map) return { proveAt: null };
+
+  const addresses = signerAddresses(payload, target);
+  const listed = await listedSignerVerdict(addresses, signer);
+  if (listed === VerifyResult.NODE_NOT_FOUND) return { refused: { result: listed, reason: error } };
+  if (listed === VerifyResult.PUBKEY_MISMATCH) {
+    return { refused: { result: listed, reason: `Sender ${named} does not match node at ${target}` } };
+  }
+  return { proveAt: listed === SIGNER_AT_NEW_ADDRESS_ONLY ? { oldIP: payload.oldIP, newIP: payload.newIP } : null };
+}
+
+/**
+ * The checks of a version 2 broadcast that need no signature, in order: its
+ * shape, that `from` is a listed node's collateral, and that the address its
+ * type speaks for is that node's.
+ *
+ * What is left to check is the runtime key's signature over version, collateral,
+ * message and timestamp, and the certificate. A certificate this node remembers
+ * for that collateral and the node key the list shows leaves the signature
+ * alone, against the runtime key it certifies.
+ * @param {FluxNetworkMessage} broadcast
+ * @param {string} message The broadcast's data as text.
+ * @returns {Promise<{refused: {result: string, reason?: string}}|{item: object}>}
+ */
+async function checkVersion2BeforeSignature(broadcast, message) {
+  const {
+    from, cert, timestamp, signature, version, data: payload,
+  } = broadcast;
+  if (!runtimeCertificate.parseCollateral(from) || !runtimeCertificate.parse(cert)) return { refused: { result: VerifyResult.MALFORMED } };
+
+  const node = await networkStateService.getFluxnodeByCollateral(from);
+  if (!node) return { refused: { result: VerifyResult.NODE_NOT_FOUND, reason: `No node with collateral ${from} found for ${payload.type}` } };
+
+  const signer = { from };
+  const { refused, proveAt } = await checkSignerListed(payload, signer, new Map([[node.ip, node]]));
+  if (refused) return { refused };
+
+  const messageToVerify = version + from + message + timestamp;
+  const remembered = certificateMemory.recall(cert, from, node.pubkey);
+  const item = remembered
+    ? { messageToVerify, pubKey: remembered.runtimeKey, signature }
+    : {
+      messageToVerify, signature, from, cert, nodeKey: node.pubkey,
+    };
+  return {
+    item: {
+      ...item, signer, proveAt, timestamp, notAfter: remembered?.notAfter,
+    },
+  };
 }
 
 /**
@@ -268,7 +350,8 @@ async function checkBeforeSignature(broadcast, now) {
     pubKey, timestamp, signature, version, data: payload,
   } = broadcast;
 
-  if (version !== 1 || !payload || !pubKey || !timestamp || !signature) return { refused: { result: VerifyResult.MALFORMED } };
+  if ((version !== 1 && version !== 2) || !payload || !timestamp || !signature) return { refused: { result: VerifyResult.MALFORMED } };
+  if (version === 1 && !pubKey) return { refused: { result: VerifyResult.MALFORMED } };
   const message = serviceHelper.ensureString(payload);
   if (!message || !payload.type) return { refused: { result: VerifyResult.MALFORMED } };
   // message was broadcasted in the future. Allow 120 sec clock sync
@@ -285,30 +368,54 @@ async function checkBeforeSignature(broadcast, now) {
     else if (now < broadcastedAt - BROADCAST_CLOCK_SKEW_MS) misdated = 'VerifyBroadcast: broadcastedAt from future, rejecting';
   }
 
-  const { target, error } = await broadcastTarget(payload, pubKey);
-  if (target === null) return { refused: { result: VerifyResult.NODE_NOT_FOUND, reason: error } };
-
-  let proveAt = null;
-  // a Map is the node found by its key: it is listed
-  if (!(target instanceof Map)) {
-    const addresses = signerAddresses(payload, target);
-    const listed = await listedSignerVerdict(addresses, pubKey);
-    if (listed === VerifyResult.NODE_NOT_FOUND) return { refused: { result: listed, reason: error } };
-    if (listed === VerifyResult.PUBKEY_MISMATCH) {
-      return { refused: { result: listed, reason: `Sender pubkey ${pubKey} does not match node at ${target}` } };
-    }
-    if (listed === SIGNER_AT_NEW_ADDRESS_ONLY) proveAt = { oldIP: payload.oldIP, newIP: payload.newIP };
+  if (version === 2) {
+    const checked = await checkVersion2BeforeSignature(broadcast, message);
+    return checked.item ? { item: { ...checked.item, misdated } } : checked;
   }
+
+  const { refused, proveAt } = await checkSignerListed(payload, pubKey);
+  if (refused) return { refused };
 
   return {
     item: {
-      messageToVerify: version + message + timestamp, pubKey, signature, proveAt, misdated,
+      messageToVerify: version + message + timestamp, pubKey, signature, signer: pubKey, proveAt, misdated,
     },
   };
 }
 
+/**
+ * Whether one item's signature stands: a key's signature over a text, or a
+ * runtime key's with the certificate that names its node.
+ * @param {object} item
+ * @returns {boolean|{runtimeKey: string, notAfter: number}}
+ */
+function verifySignatureInline(item) {
+  if (item.cert) return certifiedSignature.check(item);
+  return verificationHelper.verifyMessage(item.messageToVerify, item.pubKey, item.signature);
+}
+
 function verifySignaturesInline(items) {
-  return items.map(({ messageToVerify, pubKey, signature }) => verificationHelper.verifyMessage(messageToVerify, pubKey, signature));
+  return items.map(verifySignatureInline);
+}
+
+/**
+ * Whether a version 2 broadcast's certificate covers it, once its signature has
+ * been checked: the broadcast's own time is not after the certificate's expiry.
+ * A certificate checked now is remembered.
+ * @param {object} item From checkVersion2BeforeSignature.
+ * @param {boolean|{runtimeKey: string, notAfter: number}} signed What the check of its signature answered.
+ * @returns {boolean}
+ */
+function certificateCovers(item, signed) {
+  let { notAfter } = item;
+  if (item.cert) {
+    ({ notAfter } = signed);
+    certificateMemory.sizeFor(networkStateService.nodeCount());
+    certificateMemory.remember({
+      cert: item.cert, from: item.from, nodeKey: item.nodeKey, runtimeKey: signed.runtimeKey, notAfter,
+    });
+  }
+  return item.timestamp <= notAfter * 1000;
 }
 
 /**
@@ -327,9 +434,11 @@ function verifySignaturesInline(items) {
  * that does not check it passes on as sent.
  * @param {FluxNetworkMessage[]} broadcasts
  * @param {object} [options]
- * @param {function(object[]): (boolean[]|Promise<boolean[]>)} [options.verifySignatures]
+ * @param {function(object[]): (Array|Promise<Array>)} [options.verifySignatures]
  *   Whether each item's `signature` over `messageToVerify` is `pubKey`'s, in
- *   order. Checked here, one by one, unless given: a batch passes a worker pool.
+ *   order; for an item with a `cert`, the runtime key that signed and the
+ *   certificate's expiry (utils/certifiedSignature.js `check`), or false.
+ *   Checked here, one by one, unless given: a batch passes a worker pool.
  * @returns {Promise<Array<{result: string, reason?: string}>>} A VerifyResult per
  *   broadcast, in order, and why when it was refused.
  */
@@ -348,12 +457,17 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
 
   // The moves are judged together, so their waits for the explorer share one
   // RECORD_WAIT_MS however many a batch carries.
-  await Promise.all(unsigned.map(async ({
-    index, pubKey, proveAt, misdated,
-  }, i) => {
-    if (!signed[i]) verdicts[index] = { result: VerifyResult.BAD_SIGNATURE };
-    else if (misdated) verdicts[index] = { result: VerifyResult.MISDATED, reason: misdated };
-    else verdicts[index] = proveAt ? await chainMoveVerdict(proveAt.oldIP, proveAt.newIP, pubKey) : { result: VerifyResult.OK };
+  await Promise.all(unsigned.map(async (item, i) => {
+    const {
+      index, signer, proveAt, misdated,
+    } = item;
+    if (!signed[i] || (typeof signer !== 'string' && !certificateCovers(item, signed[i]))) {
+      verdicts[index] = { result: VerifyResult.BAD_SIGNATURE };
+    } else if (misdated) {
+      verdicts[index] = { result: VerifyResult.MISDATED, reason: misdated };
+    } else {
+      verdicts[index] = proveAt ? await chainMoveVerdict(proveAt.oldIP, proveAt.newIP, signer) : { result: VerifyResult.OK };
+    }
   }));
   return verdicts;
 }

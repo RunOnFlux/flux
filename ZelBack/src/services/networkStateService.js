@@ -315,6 +315,17 @@ async function getFluxnodeBySocketAddress(socketAddress) {
   return node;
 }
 
+/**
+ * The listed node with this collateral.
+ * @param {string} collateral `<txhash>:<outidx>`
+ * @returns {Promise<Fluxnode | null>}
+ */
+async function getFluxnodeByCollateral(collateral) {
+  if (!stateManager) return null;
+
+  return stateManager.search(collateral, 'collateral');
+}
+
 async function main() {
   start();
 
@@ -337,6 +348,7 @@ if (require.main === module) {
 
 module.exports = {
   getFluxnodeBySocketAddress,
+  getFluxnodeByCollateral,
   getFluxnodesByPubkey,
   highestConfirmedHeight,
   getRandomSocketAddress,
