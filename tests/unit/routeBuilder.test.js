@@ -45,7 +45,7 @@ describe('routeBuilder', () => {
     clearCache();
   });
 
-  it('registers the guards in order, then the cache, then the limit, then the handler', () => {
+  it('registers the guards in order, then the session grant check, then the cache, then the limit, then the handler', () => {
     const chain = chainFor({
       method: 'get',
       path: '/x',
@@ -57,15 +57,18 @@ describe('routeBuilder', () => {
       fn: 'answer',
     });
 
-    expect(chain).to.have.length(5);
+    expect(chain).to.have.length(6);
     expect(chain[0]).to.equal(rejectQueryParameters);
     expect(chain[1]).to.equal(requireBootSettled);
-    expect(chain[2].name).to.equal('cache');
-    expect(chain[3]).to.equal(LIMITS.permanentMessageQuery);
+    expect(chain[2].name).to.equal('authenticateSessionGrant');
+    expect(chain[3].name).to.equal('cache');
+    expect(chain[4]).to.equal(LIMITS.permanentMessageQuery);
   });
 
-  it('registers only the handler for a route with no guard, cache or limit', () => {
-    expect(chainFor({ method: 'get', path: '/x', auth: NONE, module: handlers, fn: 'answer' })).to.have.length(1);
+  it('registers only the session grant check and the handler for a route with no guard, cache or limit', () => {
+    const chain = chainFor({ method: 'get', path: '/x', auth: NONE, module: handlers, fn: 'answer' });
+    expect(chain).to.have.length(2);
+    expect(chain[0].name).to.equal('authenticateSessionGrant');
   });
 
   it('reads the handler function from its module on every call', async () => {

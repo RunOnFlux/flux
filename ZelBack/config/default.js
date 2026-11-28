@@ -219,6 +219,10 @@ module.exports = {
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
   minimumFluxOSAllowedVersion: '8.22.0',
+  // The first release that accepts session grants. A node accepts them, and the
+  // revocation messages, once minimumFluxOSAllowedVersion is at least this, so every
+  // node a revocation must reach relays it (sessionGrants/sessionAuth.js).
+  sessionGrantsFrom: '8.26.0',
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in

@@ -11,6 +11,7 @@ const {
 } = require('./services/utils/routeGuards');
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
+const { authenticateFor } = require('./services/sessionGrants/sessionAuth');
 
 /**
  * Registers a route table on an express app or router.
@@ -18,8 +19,8 @@ const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
  * A route is data: its method and path, its guards by name, its cache, its
  * limit by name, and its handler as a service module and the name of the
  * function in it. Each route is registered as its guards in order, then the
- * cache, then the limit, then the handler, so a cached answer is served without
- * taking a place under the limit.
+ * session grant check (sessionAuth), then the cache, then the limit, then the
+ * handler, so a cached answer is served without taking a place under the limit.
  *
  * The handler is read from its module on every request, so what the module
  * exports at that moment answers. Registration refuses a route whose guard or
@@ -79,7 +80,8 @@ function assertAuth(route) {
   const valid = auth && typeof auth === 'object'
     && typeof auth.teamApproval === 'boolean'
     && (auth.scope === undefined || SCOPES.includes(auth.scope))
-    && Object.keys(auth).every((key) => key === 'teamApproval' || key === 'scope');
+    && (auth.signedUrl === undefined || auth.signedUrl === true)
+    && Object.keys(auth).every((key) => ['teamApproval', 'scope', 'signedUrl'].includes(key));
   if (!valid) throw new Error(`route ${routeName(route)} declares no valid auth`);
 }
 
@@ -109,6 +111,7 @@ function chainFor(route) {
     if (!guard) throw new Error(`route ${routeName(route)} names unknown guard ${name}`);
     return guard;
   });
+  chain.push(authenticateFor(route));
   if (route.cache) chain.push(cache(route.cache));
   if (route.limit) {
     const limit = LIMITS[route.limit];
