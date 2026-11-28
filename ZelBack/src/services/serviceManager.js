@@ -161,6 +161,11 @@ async function prepareDatabaseSchema() {
     { key: { createdAt: 1 }, expireAfterSeconds: 60 },
     { key: { loginPhrase: 1 } },
   ]);
+  // Each session-grant row is keyed by _id and expires at its own expireAt.
+  await Promise.all(['sessionReplay', 'sessionRevocations', 'delegationRevocations'].map((name) => dbHelper
+    .ensureIndexes(database.collection(config.database.local.collections[name]), [
+      { key: { expireAt: 1 }, expireAfterSeconds: 0 },
+    ])));
   // legacy pre-incident-schema rows expire via detectedAt; current incident
   // documents expire via lastSeen. The tamper service purges pre-schema
   // rows at startup, so the detectedAt pair only matters where old code
