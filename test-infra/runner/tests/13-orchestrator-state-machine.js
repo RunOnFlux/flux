@@ -12,7 +12,9 @@ import {
   clearAllNodeStatus, setNodeStatus, disableAllRpcFailure,
 } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { loadSharedConfig, peerDeathMs, PARTITION_PEERS } from '../framework/coupled-knobs.js';
+import {
+  listenEvery, loadSharedConfig, peerDeathMs, PARTITION_PEERS,
+} from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // How long a node takes to notice a peer that has been unplugged rather than
@@ -169,14 +171,14 @@ describe('Orchestrator: SYNCING to READY', function () {
     before(async function () {
       this.timeout(300000);
       // Declared rather than inherited: createTestEnv gives a fleet that cannot
-      // reach the threshold appSyncFallbackMinutes 0, because in such a fleet
+      // reach the threshold a listening time of 0, because in such a fleet
       // the budget is unreachable rather than slow. This suite is ABOUT the
       // budget, so it asks for one and keeps it.
       env = await createTestEnv({
         hookCtx: this,
         nodes: 2,
         tickerAutostart: false,
-        configOverrides: { fluxapps: { appSyncFallbackMinutes: 5, appSyncPeerThreshold: PEER_THRESHOLD } },
+        configOverrides: { fluxapps: { appSyncListenMinutes: listenEvery(5), appSyncPeerThreshold: PEER_THRESHOLD } },
       });
       await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
       await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
@@ -254,7 +256,7 @@ describe('Orchestrator: SYNCING to READY', function () {
         nodes: 3,
         tickerAutostart: false,
         syncedNodes: [],
-        configOverrides: { fluxapps: { appSyncFallbackMinutes: 5 } },
+        configOverrides: { fluxapps: { appSyncListenMinutes: listenEvery(5) } },
       });
       await bootNodes(env, { discover: true });
     });
@@ -450,7 +452,7 @@ describe('Orchestrator: the block budget starts again after the peer set goes', 
   let env;
   dumpLogsOnFailure(() => env);
 
-  // appSyncFallbackMinutes 5 at BLOCKS_PER_MINUTE 2.
+  // Every stream listened to for 5 minutes, at BLOCKS_PER_MINUTE 2.
   const BUDGET_BLOCKS = 10;
 
   before(async function () {
@@ -464,7 +466,7 @@ describe('Orchestrator: the block budget starts again after the peer set goes', 
         // block states BOTH halves of it - the interval alone would inherit the
         // shared fleet's compressed miss count.
         peers: PARTITION_PEERS,
-        fluxapps: { appSyncFallbackMinutes: 5, appSyncMinCompletions: 6 },
+        fluxapps: { appSyncListenMinutes: listenEvery(5), appSyncMinCompletions: 6 },
       },
     });
     await bootNodes(env, { discover: true });

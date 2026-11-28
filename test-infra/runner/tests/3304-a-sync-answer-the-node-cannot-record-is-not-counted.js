@@ -119,6 +119,19 @@ FAILURES.forEach(({ what, arm }) => describe(`a sync answer the node cannot reco
     expect(asked.size, 'the peer whose answer was not recorded was counted, and nobody else was asked').to.equal(2);
   });
 
+  it('asks that other peer for the running-app stream alone', function () {
+    const events = joining.getEventBuffer();
+    const failedAt = events.find((e) => e.event === 'ephemeralSync:peerWriteFailed');
+    expect(failedAt?.data.syncTypes, 'the failure ended a stream other than the one it was recording').to.deep.equal(['apprunning']);
+    const replacements = events
+      .filter((e) => e.event === 'ephemeralSync:requested' && e.id > failedAt.id)
+      .flatMap((e) => Object.entries(e.data.streams ?? {}));
+    expect(replacements, 'nobody was asked in place of the peer whose answer was not recorded').to.have.lengthOf(1);
+    const [[peer, streams]] = replacements;
+    expect(peer).to.not.equal(failedAt.data.peer);
+    expect(streams, 'the replacement was asked for streams the first peer had already answered').to.deep.equal(['apprunning']);
+  });
+
   it('names that peer, and never counts its running-app answer', function () {
     const events = joining.getEventBuffer();
     const failedAt = events.find((e) => e.event === 'ephemeralSync:peerWriteFailed');

@@ -30,8 +30,10 @@ const {
   asyncRoute,
   cache,
   rejectQueryParameters,
-  requireAppStateReady,
   requireBootSettled,
+  requireInstallErrorsReady,
+  requireInstallingLocationsReady,
+  requireLocationsReady,
   requireRegistryReady,
 } = require('../../ZelBack/src/services/utils/routeGuards');
 
@@ -227,24 +229,24 @@ describe('route wiring', () => {
   // closed gate is never answered with a response remembered while it was open.
   describe('endpoints held until the store they read is ready', () => {
     const storeGated = [
-      { guard: requireRegistryReady, path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?' },
-      { guard: requireRegistryReady, path: '/apps/appspecifications/:appname/:decrypt?' },
-      { guard: requireRegistryReady, path: '/apps/appcomponentnames/:appname?' },
-      { guard: requireRegistryReady, path: '/apps/appowner/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/location/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/locations' },
-      { guard: requireAppStateReady, path: '/apps/installinglocation/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/installinglocations' },
-      { guard: requireAppStateReady, path: '/apps/installingerrorslocation/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/installingerrorslocations' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/appspecifications/:appname/:decrypt?' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/appcomponentnames/:appname?' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/appowner/:appname?' },
+      { guard: requireLocationsReady, name: 'requireLocationsReady', path: '/apps/location/:appname?' },
+      { guard: requireLocationsReady, name: 'requireLocationsReady', path: '/apps/locations' },
+      { guard: requireInstallingLocationsReady, name: 'requireInstallingLocationsReady', path: '/apps/installinglocation/:appname?' },
+      { guard: requireInstallingLocationsReady, name: 'requireInstallingLocationsReady', path: '/apps/installinglocations' },
+      { guard: requireInstallErrorsReady, name: 'requireInstallErrorsReady', path: '/apps/installingerrorslocation/:appname?' },
+      { guard: requireInstallErrorsReady, name: 'requireInstallErrorsReady', path: '/apps/installingerrorslocations' },
     ];
 
-    storeGated.forEach(({ guard, path }) => {
-      it(`GET ${path} is held by ${guard.name}, ahead of any cache`, () => {
+    storeGated.forEach(({ guard, name, path }) => {
+      it(`GET ${path} is held by ${name}, ahead of any cache`, () => {
         const route = table.find((entry) => entry.path === path && entry.method === 'get');
         expect(route, `${path} is not registered as a GET`).to.not.equal(undefined);
         const guardAt = route.chain.indexOf(guard);
-        expect(guardAt, `${path} does not carry ${guard.name}`).to.not.equal(-1);
+        expect(guardAt, `${path} does not carry ${name}`).to.not.equal(-1);
         const cacheAt = route.chain.findIndex((fn) => fn && fn.name === 'cache');
         if (cacheAt !== -1) expect(guardAt).to.be.lessThan(cacheAt);
       });

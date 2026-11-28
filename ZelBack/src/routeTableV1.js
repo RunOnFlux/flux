@@ -297,12 +297,12 @@ module.exports = [
   { method: 'get', path: '/apps/messagescount/:appowner?', cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'getAppsMessagesCount' },
   { method: 'get', path: '/apps/hashes', cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppHashes' },
   { method: 'get', path: '/apps/registrystatus', guards: ['rejectQueryParameters'], cache: '10 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getRegistryStatus' },
-  { method: 'get', path: '/apps/location/:appname?', guards: ['requireAppStateReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsLocation' },
-  { method: 'get', path: '/apps/locations', guards: ['requireAppStateReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsLocations' },
-  { method: 'get', path: '/apps/installinglocation/:appname?', guards: ['requireAppStateReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppInstallingLocation' },
-  { method: 'get', path: '/apps/installinglocations', guards: ['requireAppStateReady'], cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'getAppsInstallingLocations' },
-  { method: 'get', path: '/apps/installingerrorslocation/:appname?', guards: ['requireAppStateReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppInstallingErrorsLocation' },
-  { method: 'get', path: '/apps/installingerrorslocations', guards: ['requireAppStateReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsInstallingErrorsLocations' },
+  { method: 'get', path: '/apps/location/:appname?', guards: ['requireLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsLocation' },
+  { method: 'get', path: '/apps/locations', guards: ['requireLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsLocations' },
+  { method: 'get', path: '/apps/installinglocation/:appname?', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppInstallingLocation' },
+  { method: 'get', path: '/apps/installinglocations', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'getAppsInstallingLocations' },
+  { method: 'get', path: '/apps/installingerrorslocation/:appname?', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppInstallingErrorsLocation' },
+  { method: 'get', path: '/apps/installingerrorslocations', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsInstallingErrorsLocations' },
   { method: 'post', path: '/apps/calculateprice', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: appSpecHelpers, fn: 'getAppPrice' }, // returns price in flux for both new registration of app and update of app
   { method: 'post', path: '/apps/calculatefiatandfluxprice', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: appSpecHelpers, fn: 'getAppFiatAndFluxPrice' }, // returns price in usd and flux for both new registration of app and update of app
   { method: 'get', path: '/apps/whitelistedrepositories', cache: '30 seconds', auth: NO_APPROVAL, module: generalService, fn: 'whitelistedRepositories' }, // deprecated: whitelist retired, always returns []

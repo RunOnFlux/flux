@@ -497,19 +497,12 @@ function syncAnswerBatches(peer, send, label) {
 
 async function respondWithTempMessages(peer, sinceTimestamp = 0) {
   try {
-    // THE SAME INCOMPLETENESS, ON A DIFFERENT COLLECTION. A node still catching
-    // up holds SOME of the network's pending registrations and cannot say which
-    // ones it is missing, so handing them over is exactly the partial answer the
-    // three app-state types refuse to give: the asker has no way to tell a short
-    // set from the whole one, and every message in it verifying says nothing
-    // about the ones that are absent.
-    //
-    // Refusing costs a booting fleet nothing it was going to get: a node
-    // refuses all four streams or none, so a peer that would have been credited
-    // for this one was never going to be credited for the other three either,
-    // and readiness still arrives by the block fallback exactly as before.
-    if (!globalState.appStateAuthoritative) {
-      log.info(`respondWithTempMessages - Refusing ${peer.key}: this node's app state is not authoritative yet`);
+    // A node still catching up holds SOME of the network's pending
+    // registrations and cannot say which ones it is missing; the asker cannot
+    // tell a short set from the whole one, so this node refuses until it holds
+    // the whole stream.
+    if (!globalState.isSyncStreamComplete('apptemp')) {
+      log.info(`respondWithTempMessages - Refusing ${peer.key}: this node does not yet hold every pending message`);
       await sendSignedMessage({ type: 'fluxapptempsync', version: 1, messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: 'fluxapptempsync', peer: peer.key });
       return;
@@ -553,20 +546,17 @@ async function respondWithTempMessages(peer, sinceTimestamp = 0) {
   }
 }
 
-async function streamBatchedSync(peer, { sinceTimestamp, collectionName, validityMs, query, projection, messageType, label }) {
+async function streamBatchedSync(peer, {
+  stream, sinceTimestamp, collectionName, validityMs, query, projection, messageType, label,
+}) {
   try {
-    // A NODE THAT DOES NOT KNOW YET SAYS SO, rather than sending what it
-    // happens to hold. An empty response and a complete one are the same three
-    // fields on the wire, so the asker counted a booting node's nothing as one
-    // of the three surveys it needs - and three booting nodes could tell it the
-    // network was empty without one of them saying anything false.
-    //
-    // Refusing is cheaper than answering badly and it is decided here, at the
-    // moment of asking, so there is nothing cached to go stale. Older nodes
-    // send no such field, which reads as a refusal of nothing and leaves them
-    // behaving exactly as they do now.
-    if (!globalState.appStateAuthoritative) {
-      log.info(`${label} - Refusing ${peer.key}: this node's app state is not authoritative yet`);
+    // A NODE THAT DOES NOT HOLD THE STREAM YET SAYS SO, rather than sending what
+    // it happens to hold. An empty response and a complete one are the same
+    // three fields on the wire, so three booting nodes answering with what they
+    // have could tell the asker the network was empty without one of them
+    // saying anything false. Decided per stream, at the moment of asking.
+    if (!globalState.isSyncStreamComplete(stream)) {
+      log.info(`${label} - Refusing ${peer.key}: this node does not yet hold all of ${stream}`);
       await sendSignedMessage({ type: messageType, messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: messageType, peer: peer.key });
       return;
@@ -603,6 +593,7 @@ async function streamBatchedSync(peer, { sinceTimestamp, collectionName, validit
 
 async function respondWithAppRunningMessages(peer, sinceTimestamp = 0) {
   return streamBatchedSync(peer, {
+    stream: 'apprunning',
     sinceTimestamp,
     collectionName: config.database.appsglobal.collections.appStateEvents,
     validityMs: 125 * 60 * 1000,
@@ -615,6 +606,7 @@ async function respondWithAppRunningMessages(peer, sinceTimestamp = 0) {
 
 async function respondWithAppInstallingMessages(peer, sinceTimestamp = 0) {
   return streamBatchedSync(peer, {
+    stream: 'appinstalling',
     sinceTimestamp,
     collectionName: config.database.appsglobal.collections.appsInstallingBroadcasts,
     validityMs: 15 * 60 * 1000,
@@ -625,6 +617,7 @@ async function respondWithAppInstallingMessages(peer, sinceTimestamp = 0) {
 
 async function respondWithAppInstallingErrorsMessages(peer, sinceTimestamp = 0) {
   return streamBatchedSync(peer, {
+    stream: 'apperrors',
     sinceTimestamp,
     collectionName: config.database.appsglobal.collections.appsInstallingErrorsBroadcasts,
     validityMs: 24 * 60 * 60 * 1000,

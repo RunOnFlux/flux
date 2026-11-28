@@ -82,7 +82,12 @@ module.exports = {
     appSyncDegradedThreshold: 1,
     appSyncMinCompletions: 1,
     appSyncMinPeerUptime: 0,
-    appSyncFallbackMinutes: 5,
+    appSyncListenMinutes: {
+      apptemp: 5,
+      apprunning: 5,
+      appinstalling: 5,
+      apperrors: 5,
+    },
     daemonPONFork: 2,
   },
   enterprisePublicKeys: [],

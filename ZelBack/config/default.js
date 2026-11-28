@@ -465,7 +465,7 @@ module.exports = {
     appSyncDegradedThreshold: net.fluxapps.appSyncDegradedThreshold,
     appSyncMinCompletions: net.fluxapps.appSyncMinCompletions,
     appSyncMinPeerUptime: net.fluxapps.appSyncMinPeerUptime,
-    appSyncFallbackMinutes: net.fluxapps.appSyncFallbackMinutes,
+    appSyncListenMinutes: net.fluxapps.appSyncListenMinutes,
     // A NODE WHOSE PEER SET KEEPS COLLAPSING SHOULD BE TAKEN OUT OF SERVICE.
     //
     // A "dip" is the fall edge of the same hysteretic pair the rest of this

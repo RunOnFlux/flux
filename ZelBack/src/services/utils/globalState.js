@@ -11,7 +11,7 @@ const daemonReadyGate = new AsyncGate();
 const bootContainerStateSettledGate = new AsyncGate();
 const dbReadyGate = new AsyncGate();
 const policyReadyGate = new AsyncGate();
-let appStateAuthoritative = false;
+const completeSyncStreams = new Set();
 let appSyncState = 'INITIALIZING';
 let updateSyncthingRunning = false;
 let syncthingAppsFirstRun = true;
@@ -218,17 +218,21 @@ module.exports = {
   set policyReady(value) { if (value) policyReadyGate.open(); else policyReadyGate.close(); },
   waitForPolicyReady() { return policyReadyGate.wait(); },
 
-  // Whether this node's ephemeral app-state store is worth another node's
-  // survey: its own state sync completed, or it has spent the block timer
-  // taking live broadcasts. NOT dbReady, which is about globalAppsInformation
-  // and a different set of collections entirely.
+  // Whether this node holds everything still alive in one app-state sync stream
+  // (utils/syncStreams): it synced that stream from enough peers, or has heard
+  // its gossip, with its peer set up, for the stream's lifetime. Read by the sync
+  // responder, the route guards and the spawner's readiness; NOT dbReady, which
+  // is about globalAppsInformation.
   //
-  // It lives here rather than being read off the orchestrator because the only
-  // caller is the sync responder, and fluxCommunicationMessagesSender reaching
-  // back into appSyncOrchestrator is a cycle. The orchestrator owns the value
-  // and mirrors it; nothing else writes it.
-  get appStateAuthoritative() { return appStateAuthoritative; },
-  set appStateAuthoritative(value) { appStateAuthoritative = Boolean(value); },
+  // Held here because the responder and the route guards cannot require the
+  // orchestrator without a cycle. The orchestrator owns the values and mirrors
+  // them; nothing else writes them.
+  get completeSyncStreams() { return completeSyncStreams; },
+  isSyncStreamComplete(stream) { return completeSyncStreams.has(stream); },
+  setSyncStreamComplete(stream, complete) {
+    if (complete) completeSyncStreams.add(stream);
+    else completeSyncStreams.delete(stream);
+  },
 
   // The app sync orchestrator's state (INITIALIZING, SYNCING, READY, DEGRADED,
   // RESYNCING), for readers that cannot require the orchestrator without a
