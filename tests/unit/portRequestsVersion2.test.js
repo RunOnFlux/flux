@@ -155,6 +155,16 @@ describe('the sibling ports ask, version 2', () => {
       expect(res.json.firstCall.args[0].status).to.equal('error');
     });
 
+    it('refuses an ask that names no node it is for', async () => {
+      const sender = signerOf(siblingA).sender;
+      const ask = { ...sender, asking: 'portsInUse', timestamp: NOW };
+      const res = resStub();
+
+      await portManager.portsInUseApi({ body: { ...ask, signature: siblingA.sign(JSON.stringify(ask)) } }, res);
+
+      expect(res.json.firstCall.args[0].status).to.equal('error');
+    });
+
     it('names nobody when it answers on privilege a body that only claims a collateral', async () => {
       verificationHelper.verifyPrivilege.resolves(true);
       const res = resStub();
