@@ -231,6 +231,10 @@ module.exports = {
   // it while the identity is active splits the network between nodes that sign
   // only version 2 and nodes that drop it.
   runtimeKeySignsFrom: '8.26.0',
+  // The first release that accepts session grants. A node accepts them, and the
+  // revocation messages, once minimumFluxOSAllowedVersion is at least this, so every
+  // node a revocation must reach relays it (sessionGrants/sessionAuth.js).
+  sessionGrantsFrom: '8.26.0',
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in
