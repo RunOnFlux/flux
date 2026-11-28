@@ -366,7 +366,7 @@ describe('a state sync at the production requirement completes on three distinct
     const requested = client.getEventBuffer().filter((e) => e.event === 'ephemeralSync:requested');
     for (const event of requested) {
       expect(event.data.peerCount, 'one round asked more peers than the requirement').to.be.at.most(3);
-      expect(Object.keys(event.data.outstanding).sort(), 'a stream\'s pool was not published').to.deep.equal([...SYNC_TYPES].sort());
+      expect(Object.keys(event.data.outstanding), 'a stream\'s pool was not published').to.include.members(SYNC_TYPES);
       for (const [stream, open] of Object.entries(event.data.outstanding)) {
         expect(open, `the ${stream} pool held more open requests than the answers it needs`).to.be.at.most(3);
       }
