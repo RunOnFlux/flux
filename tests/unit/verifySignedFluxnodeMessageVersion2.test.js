@@ -33,7 +33,11 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
     sinon.stub(networkStateService, 'getFluxnodeByCollateral').callsFake(async (collateral) => {
       const member = listed.find((candidate) => candidate.collateral === collateral);
       return member ? {
-        ip: member.ip, pubkey: member.nodeKey, txhash: member.txhash, outidx: member.outidx,
+        ip: member.ip,
+        pubkey: member.nodeKey,
+        txhash: member.txhash,
+        outidx: member.outidx,
+        ...(member.pendingNodeKey && { identity_pending_node_pubkey: member.pendingNodeKey }),
       } : null;
     });
     sinon.stub(networkStateService, 'getFluxnodesByPubkey').rejects(new Error('a version 2 body carries no key to look up'));
@@ -91,6 +95,15 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(make())).to.equal(false);
     });
   }
+
+  it('takes a body under a certificate of the node\'s pending node key while one is pending, and not otherwise', async () => {
+    const next = nodeWithRuntimeKey(9);
+    const body = signedBody({ ports: [1] }, { cert: node.certificate(NOT_AFTER, { by: next.nodeSecret }) });
+
+    expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body)).to.equal(false);
+    listed = [{ ...node, pendingNodeKey: next.nodeKey }, other];
+    expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body)).to.equal(true);
+  });
 
   describe('the certificate\'s expiry', () => {
     const cert = node.certificate(NOW / 1000 + 10);

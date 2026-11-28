@@ -148,6 +148,36 @@ function isSigner(node, signer) {
 }
 
 /**
+ * The node keys whose certificate a listed node's runtime key may carry: the one
+ * in force, and the one the chain holds pending for it. A pending key is listed
+ * from the block that set it, a day and more before it comes into force, so
+ * every peer has it before the node signs under a certificate of it.
+ * @param {object} node A listed node.
+ * @returns {string[]}
+ */
+function nodeKeysOf(node) {
+  const pending = node.identity_pending_node_pubkey;
+  return typeof pending === 'string' && pending && pending !== node.pubkey ? [node.pubkey, pending] : [node.pubkey];
+}
+
+/**
+ * The certificate this node remembers for a collateral, where it is this one
+ * and was signed by a node key the list shows for the collateral now.
+ * @param {string} cert
+ * @param {string} from
+ * @param {string[]} nodeKeys From nodeKeysOf.
+ * @returns {{runtimeKey: string, notAfter: number}|null}
+ */
+function recallCertificate(cert, from, nodeKeys) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const nodeKey of nodeKeys) {
+    const remembered = certificateMemory.recall(cert, from, nodeKey);
+    if (remembered) return remembered;
+  }
+  return null;
+}
+
+/**
  * Whether the node `addresses` speaks for is `signer`, by the node list
  * alone. A node listed at the first address is the one it speaks for. While
  * nothing is listed there, a signer listed at another address may speak for it:
@@ -304,9 +334,10 @@ async function checkSignerListed(payload, signer, found) {
  * type speaks for is that node's.
  *
  * What is left to check is the runtime key's signature over version, collateral,
- * message and timestamp, and the certificate. A certificate this node remembers
- * for that collateral and the node key the list shows leaves the signature
- * alone, against the runtime key it certifies.
+ * message and timestamp, and the certificate, signed by a node key the list
+ * shows for the collateral (nodeKeysOf). A certificate this node remembers for
+ * that collateral and such a key leaves the signature alone, against the runtime
+ * key it certifies.
  * @param {FluxNetworkMessage} broadcast
  * @param {string} message The broadcast's data as text.
  * @returns {Promise<{refused: {result: string, reason?: string}}|{item: object}>}
@@ -325,11 +356,12 @@ async function checkVersion2BeforeSignature(broadcast, message) {
   if (refused) return { refused };
 
   const messageToVerify = version + from + message + timestamp;
-  const remembered = certificateMemory.recall(cert, from, node.pubkey);
+  const nodeKeys = nodeKeysOf(node);
+  const remembered = recallCertificate(cert, from, nodeKeys);
   const item = remembered
     ? { messageToVerify, pubKey: remembered.runtimeKey, signature }
     : {
-      messageToVerify, signature, from, cert, nodeKey: node.pubkey,
+      messageToVerify, signature, from, cert, nodeKeys,
     };
   return {
     item: {
@@ -412,7 +444,7 @@ function certificateCovers(item, signed) {
     ({ notAfter } = signed);
     certificateMemory.sizeFor(networkStateService.nodeCount());
     certificateMemory.remember({
-      cert: item.cert, from: item.from, nodeKey: item.nodeKey, runtimeKey: signed.runtimeKey, notAfter,
+      cert: item.cert, from: item.from, nodeKey: signed.nodeKey, runtimeKey: signed.runtimeKey, notAfter,
     });
   }
   return item.timestamp <= notAfter * 1000;
@@ -476,7 +508,7 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
  * The listed node whose runtime key signed `text`, by the checks a version 2
  * broadcast is held to: `from` is a listed node's collateral; the signature is a
  * runtime key's; the certificate is the one this node remembers for that key,
- * or is signed by the node key the list shows for the collateral; `time` is not
+ * or is signed by a node key the list shows for the collateral (nodeKeysOf); `time` is not
  * after the certificate's expiry. `listedAs` is asked of the node before any
  * signature work.
  * @param {{from: string, cert: string, signature: string}} signed
@@ -491,18 +523,17 @@ async function certifiedSigner({ from, cert, signature }, text, time = Date.now(
   const node = await networkStateService.getFluxnodeByCollateral(from);
   if (!node || !listedAs(node)) return null;
 
-  let certified = certificateMemory.recall(cert, from, node.pubkey);
+  const nodeKeys = nodeKeysOf(node);
+  let certified = recallCertificate(cert, from, nodeKeys);
   if (certified) {
     if (verificationHelper.verifyMessage(text, certified.runtimeKey, signature) !== true) return null;
   } else {
     certified = certifiedSignature.check({
-      messageToVerify: text, signature, from, cert, nodeKey: node.pubkey,
+      messageToVerify: text, signature, from, cert, nodeKeys,
     });
     if (!certified) return null;
     certificateMemory.sizeFor(networkStateService.nodeCount());
-    certificateMemory.remember({
-      cert, from, nodeKey: node.pubkey, ...certified,
-    });
+    certificateMemory.remember({ cert, from, ...certified });
   }
   return time <= certified.notAfter * 1000 ? node : null;
 }
