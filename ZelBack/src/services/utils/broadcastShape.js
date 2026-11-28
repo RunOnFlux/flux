@@ -89,6 +89,10 @@ const SHAPES = Object.freeze({
   fluxappremoved: appRemovedShape,
   fluxnodesigterm: fixedSize((data) => isText(data.ip)),
   fluxipchanged: fixedSize((data) => isText(data.oldIP) && isText(data.newIP)),
+  // A session revocation: a wallet-signed line and its signature (sessionGrants/sessionRevocations.js).
+  fluxsessionrevoke: fixedSize((data) => data.version === 1
+    && hasExactly(data, ['type', 'version', 'line', 'sig', 'broadcastedAt'])
+    && isText(data.line) && isText(data.sig)),
 });
 
 /**

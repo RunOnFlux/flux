@@ -70,6 +70,7 @@ const appTamperingDetectionService = require('./services/appTamperingDetectionSe
 const uplinkService = require('./services/uplinkService');
 const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
+const sessionRevocations = require('./services/sessionGrants/sessionRevocations');
 const { HEALTH_CACHE_GROUP } = nodeHealthService;
 const { REGISTRY_CACHE_GROUP } = require('./services/utils/registryCache');
 
@@ -513,6 +514,7 @@ module.exports = [
   { method: 'post', path: '/id/verifylogin', auth: NO_APPROVAL, module: idService, fn: 'verifyLogin' },
   { method: 'post', path: '/id/providesign', auth: NO_APPROVAL, module: idService, fn: 'provideSign' },
   { method: 'post', path: '/id/checkprivilege', auth: NO_APPROVAL, module: idService, fn: 'checkLoggedUser' },
+  { method: 'post', path: '/session/revoke', auth: NO_APPROVAL, module: sessionRevocations, fn: 'postRevocation' },
   { method: 'post', path: '/zelid/verifylogin', auth: NO_APPROVAL, module: idService, fn: 'verifyLogin' }, // DEPRECATED
   { method: 'post', path: '/zelid/providesign', auth: NO_APPROVAL, module: idService, fn: 'provideSign' }, // DEPRECATED
   { method: 'post', path: '/zelid/checkprivilege', auth: NO_APPROVAL, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED

@@ -161,11 +161,10 @@ async function prepareDatabaseSchema() {
     { key: { createdAt: 1 }, expireAfterSeconds: 60 },
     { key: { loginPhrase: 1 } },
   ]);
-  // Each session-grant row is keyed by _id and expires at its own expireAt.
-  await Promise.all(['sessionReplay', 'sessionRevocations', 'delegationRevocations'].map((name) => dbHelper
-    .ensureIndexes(database.collection(config.database.local.collections[name]), [
-      { key: { expireAt: 1 }, expireAfterSeconds: 0 },
-    ])));
+  // Each replay row is keyed by _id and expires at its own expireAt.
+  await dbHelper.ensureIndexes(database.collection(config.database.local.collections.sessionReplay), [
+    { key: { expireAt: 1 }, expireAfterSeconds: 0 },
+  ]);
   // legacy pre-incident-schema rows expire via detectedAt; current incident
   // documents expire via lastSeen. The tamper service purges pre-schema
   // rows at startup, so the detectedAt pair only matters where old code
@@ -297,6 +296,11 @@ async function prepareDatabaseSchema() {
     { key: { 'data.name': 1, 'data.hash': 1, 'data.ip': 1 }, unique: true, recover: dbHelper.dedupeByKey },
   ]);
   log.info('Signed app installing errors broadcasts collection prepared');
+  // Each revocation expires at its own expireAt; a sync answer reads them in the order received.
+  await dbHelper.ensureIndexes(databaseTemp.collection(config.database.appsglobal.collections.sessionRevocations), [
+    { key: { expireAt: 1 }, expireAfterSeconds: 0 },
+    { key: { receivedAt: 1 } },
+  ]);
 
   await enterpriseRows.blankStoredEnterpriseSecrets(db.db(config.database.appslocal.database).collection(config.database.appslocal.collections.appsInformation));
 
