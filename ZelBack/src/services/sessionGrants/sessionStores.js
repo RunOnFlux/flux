@@ -2,28 +2,35 @@ const config = require('config');
 const dbHelper = require('../dbHelper');
 
 /**
- * What a node remembers for session grants, in its local database.
+ * What a node remembers for session grants.
  *
- * - The replay table: each request nonce and team approval id the node has
- *   accepted. A row is written before the node acts, and the write is the check:
- *   a second write of one key is refused by its unique `_id`, so two copies of a
- *   request arriving together cannot both pass.
- * - Grant revocations: one row per Flux ID, the latest cutoff it has signed. A
- *   grant issued before it is refused.
- * - Delegation revocations: one row per revoked delegation.
+ * - The replay table, in the local database: each request nonce and team approval
+ *   id the node has accepted. A row is written before the node acts, and the write
+ *   is the check: a second write of one key is refused by its unique `_id`, so two
+ *   copies of a request arriving together cannot both pass.
+ * - Revocations, in the appsglobal database where the app-state sync streams
+ *   are served from: one row per Flux ID's latest grant cutoff (`grant <fluxid>`),
+ *   a grant issued before it refused; one row per revoked delegation
+ *   (`delegation <owner> <id>`). A row keeps the signed line and signature it was
+ *   verified from, so a peer syncing from this node verifies each one itself, and
+ *   `receivedAt`, the order a sync answer reads them in.
  *
  * Every row expires at its own `expireAt` (a TTL index, serviceManager), set to
- * when what it guards can no longer be presented. A revocation row keeps the
- * signed line and signature it was verified from, so a peer syncing from this
- * node verifies each one itself.
+ * when what it guards can no longer be presented.
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function collection(name) {
+function replayTable() {
   return dbHelper.databaseConnection()
     .db(config.database.local.database)
-    .collection(config.database.local.collections[name]);
+    .collection(config.database.local.collections.sessionReplay);
+}
+
+function revocations() {
+  return dbHelper.databaseConnection()
+    .db(config.database.appsglobal.database)
+    .collection(config.database.appsglobal.collections.sessionRevocations);
 }
 
 function isDuplicate(error) {
@@ -39,7 +46,7 @@ function isDuplicate(error) {
  */
 async function recordOnce(key, expireAt) {
   try {
-    await collection('sessionReplay').insertOne({ _id: key, expireAt: new Date(expireAt) });
+    await replayTable().insertOne({ _id: key, expireAt: new Date(expireAt) });
     return true;
   } catch (error) {
     if (isDuplicate(error)) return false;
@@ -76,7 +83,7 @@ async function recordApproval({ fluxid, id, expires }) {
  * @returns {Promise<number|null>} ms
  */
 async function revocationCutoff(fluxid) {
-  const row = await collection('sessionRevocations').findOne({ _id: fluxid }, { projection: { before: 1 } });
+  const row = await revocations().findOne({ _id: `grant ${fluxid}` }, { projection: { before: 1 } });
   return row ? row.before : null;
 }
 
@@ -90,9 +97,13 @@ async function revocationCutoff(fluxid) {
  */
 async function recordGrantRevocation(fluxid, before, { line, sig }) {
   try {
-    const result = await collection('sessionRevocations').updateOne(
-      { _id: fluxid, before: { $lt: before } },
-      { $set: { before, line, sig, expireAt: new Date(before + DAY_MS) } },
+    const result = await revocations().updateOne(
+      { _id: `grant ${fluxid}`, before: { $lt: before } },
+      {
+        $set: {
+          before, line, sig, receivedAt: new Date(), expireAt: new Date(before + DAY_MS),
+        },
+      },
       { upsert: true },
     );
     return result.modifiedCount + result.upsertedCount > 0;
@@ -111,7 +122,7 @@ async function recordGrantRevocation(fluxid, before, { line, sig }) {
  * @returns {Promise<boolean>}
  */
 async function isDelegationRevoked(owner, id) {
-  return Boolean(await collection('delegationRevocations').findOne({ _id: `${owner} ${id}` }, { projection: { _id: 1 } }));
+  return Boolean(await revocations().findOne({ _id: `delegation ${owner} ${id}` }, { projection: { _id: 1 } }));
 }
 
 /**
@@ -125,30 +136,14 @@ async function isDelegationRevoked(owner, id) {
  */
 async function recordDelegationRevocation(owner, id, expires, { line, sig }) {
   try {
-    await collection('delegationRevocations').insertOne({
-      _id: `${owner} ${id}`, line, sig, expireAt: new Date(expires),
+    await revocations().insertOne({
+      _id: `delegation ${owner} ${id}`, line, sig, receivedAt: new Date(), expireAt: new Date(expires),
     });
     return true;
   } catch (error) {
     if (isDuplicate(error)) return false;
     throw error;
   }
-}
-
-/**
- * Every revocation still in force, as the signed lines it was verified from.
- *
- * @param {number} now - ms
- * @returns {Promise<{grants: Array<{line: string, sig: string}>, delegations: Array<{line: string, sig: string}>}>}
- */
-async function revocationsInForce(now) {
-  const live = { expireAt: { $gt: new Date(now) } };
-  const projection = { _id: 0, line: 1, sig: 1 };
-  const [grants, delegations] = await Promise.all([
-    collection('sessionRevocations').find(live, { projection }).toArray(),
-    collection('delegationRevocations').find(live, { projection }).toArray(),
-  ]);
-  return { grants, delegations };
 }
 
 module.exports = {
@@ -158,5 +153,4 @@ module.exports = {
   recordGrantRevocation,
   recordNonce,
   revocationCutoff,
-  revocationsInForce,
 };

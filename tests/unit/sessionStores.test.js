@@ -6,6 +6,8 @@ const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 const WINDOW = 5 * 60 * 1000;
 const local = () => dbHelper.databaseConnection().db(config.database.local.database);
+const revocations = () => dbHelper.databaseConnection().db(config.database.appsglobal.database)
+  .collection(config.database.appsglobal.collections.sessionRevocations);
 const signed = (line) => ({ line, sig: `sig of ${line}` });
 
 describe('session grant stores', () => {
@@ -14,9 +16,8 @@ describe('session grant stores', () => {
   before(requireMongo);
 
   beforeEach(async () => {
-    const { collections } = config.database.local;
-    await Promise.all(['sessionReplay', 'sessionRevocations', 'delegationRevocations']
-      .map((name) => local().collection(collections[name]).deleteMany({})));
+    await local().collection(config.database.local.collections.sessionReplay).deleteMany({});
+    await revocations().deleteMany({});
   });
 
   it('accepts a nonce once, and refuses it again for the same key', async () => {
@@ -51,9 +52,10 @@ describe('session grant stores', () => {
     expect(await sessionStores.revocationCutoff('F')).to.equal(2000);
     expect(await sessionStores.recordGrantRevocation('F', 3000, signed('at 3000'))).to.equal(true);
     expect(await sessionStores.revocationCutoff('F')).to.equal(3000);
-    const row = await local().collection(config.database.local.collections.sessionRevocations).findOne({ _id: 'F' });
+    const row = await revocations().findOne({ _id: 'grant F' });
     expect(row.expireAt.getTime()).to.equal(3000 + 24 * 60 * 60 * 1000);
     expect(row.line).to.equal('at 3000');
+    expect(row.receivedAt).to.be.instanceOf(Date);
   });
 
   it('records a delegation revocation once and answers it until it expires', async () => {
@@ -62,14 +64,15 @@ describe('session grant stores', () => {
     expect(await sessionStores.recordDelegationRevocation('O', 'D', 5000, signed('revoke D'))).to.equal(false);
     expect(await sessionStores.isDelegationRevoked('O', 'D')).to.equal(true);
     expect(await sessionStores.isDelegationRevoked('O', 'E')).to.equal(false);
+    const row = await revocations().findOne({ _id: 'delegation O D' });
+    expect(row.expireAt.getTime()).to.equal(5000);
+    expect(row.line).to.equal('revoke D');
   });
 
-  it('lists the revocations in force as their signed lines', async () => {
-    await sessionStores.recordGrantRevocation('F', 10_000, signed('grant F'));
-    await sessionStores.recordGrantRevocation('G', 1, signed('grant G'));
-    await sessionStores.recordDelegationRevocation('O', 'D', 10_000 + 24 * 60 * 60 * 1000, signed('delegation D'));
-    const live = await sessionStores.revocationsInForce(10_000 + 24 * 60 * 60 * 1000 - 1);
-    expect(live.grants).to.deep.equal([signed('grant F')]);
-    expect(live.delegations).to.deep.equal([signed('delegation D')]);
+  it('keeps a Flux ID\'s grant cutoff and a delegation of the same name apart', async () => {
+    await sessionStores.recordGrantRevocation('O', 2000, signed('grant O'));
+    await sessionStores.recordDelegationRevocation('O', 'D', 5000, signed('delegation O D'));
+    expect(await sessionStores.revocationCutoff('O')).to.equal(2000);
+    expect(await sessionStores.isDelegationRevoked('O', 'D')).to.equal(true);
   });
 });

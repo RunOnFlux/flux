@@ -7,6 +7,7 @@ const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileg
 const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
+const sessionLog = require('../../ZelBack/src/services/sessionGrants/sessionLog');
 const configManager = require('../../ZelBack/src/services/utils/configManager');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 
@@ -34,6 +35,7 @@ describe('privileges a verified session caller holds', () => {
   beforeEach(() => {
     sinon.stub(registryManager, 'getApplicationOwner').resolves(null);
     sinon.stub(sessionStores, 'isDelegationRevoked').resolves(false);
+    sinon.stub(sessionLog, 'logStart').resolves(0);
     sinon.stub(configManager, 'getConfigValue').withArgs('initial.zelid').returns(OPERATOR);
     // ownsInstalledApp: the app is installed here for its owner
     sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
@@ -92,6 +94,17 @@ describe('privileges a verified session caller holds', () => {
     sessionStores.isDelegationRevoked.resolves(false);
     registryManager.getApplicationOwner.resolves(OPERATOR);
     expect(await verifyPrivilege(Privilege.APP_OWNER, within, { appName: APP })).to.equal(false);
+  });
+
+  it('a delegate does not act on a delegation issued before the session log starts, or before it has started', async () => {
+    registryManager.getApplicationOwner.resolves(owner.address);
+    const within = caller(delegate.address, { scope: 'control', delegationCredential: delegation });
+    sessionLog.logStart.resolves(Date.now() + 60_000);
+    expect(await verifyPrivilege(Privilege.APP_OWNER, within, { appName: APP })).to.equal(false);
+    sessionLog.logStart.resolves(null);
+    expect(await verifyPrivilege(Privilege.APP_OWNER, within, { appName: APP })).to.equal(false);
+    sessionLog.logStart.resolves(0);
+    expect(await verifyPrivilege(Privilege.APP_OWNER, within, { appName: APP }), 'a canary: the same delegation once the log started before it').to.equal(true);
   });
 
   it('owner-or-team: the team always; an owner or delegate only on an install made for the owner', async () => {

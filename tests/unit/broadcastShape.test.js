@@ -31,6 +31,9 @@ describe('broadcastShape', () => {
     'ip changed': {
       type: 'fluxipchanged', version: 1, oldIP: ip, newIP: '1.2.3.5:16127', broadcastedAt,
     },
+    'session revocation': {
+      type: 'fluxsessionrevoke', version: 1, line: 'flux-session-revoke v1 network=mainnet fluxid=F before=1', sig: 'sig', broadcastedAt,
+    },
   };
 
   it('refuses a version 1 running message, which names one app', () => {
@@ -104,6 +107,24 @@ describe('broadcastShape', () => {
       const room = FIXED_SIZE_MAX_BYTES - JSON.stringify({ ...data, padding: '' }).length;
       expect(wellFormed({ ...data, padding: 'x'.repeat(room) })).to.equal(true);
       expect(wellFormed({ ...data, padding: 'x'.repeat(room + 1) })).to.equal(false);
+    });
+  });
+
+  describe('a session revocation', () => {
+    const revocation = shapes['session revocation'];
+
+    it('refuses one with a field missing, a field more, an empty line or signature, or another version', () => {
+      expect(wellFormed(without(revocation, 'sig'))).to.equal(false);
+      expect(wellFormed({ ...revocation, extra: 1 })).to.equal(false);
+      expect(wellFormed({ ...revocation, line: '' })).to.equal(false);
+      expect(wellFormed({ ...revocation, sig: 7 })).to.equal(false);
+      expect(wellFormed({ ...revocation, version: 2 })).to.equal(false);
+    });
+
+    it('refuses one over the fixed size, and takes one at it', () => {
+      const room = FIXED_SIZE_MAX_BYTES - JSON.stringify({ ...revocation, line: '' }).length;
+      expect(wellFormed({ ...revocation, line: 'x'.repeat(room) })).to.equal(true);
+      expect(wellFormed({ ...revocation, line: 'x'.repeat(room + 1) })).to.equal(false);
     });
   });
 
