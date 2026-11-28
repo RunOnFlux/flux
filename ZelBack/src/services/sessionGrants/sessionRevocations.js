@@ -1,0 +1,89 @@
+const config = require('config');
+const log = require('../../lib/log');
+const messageHelper = require('../messageHelper');
+const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
+const { getSpec } = require('../utils/specLibs');
+const sessionStores = require('./sessionStores');
+const sessionLog = require('./sessionLog');
+
+/**
+ * Session revocations: a wallet-signed line that ends every grant a Flux ID issued
+ * before a cutoff ("log out everywhere"), or one delegation an owner signed.
+ *
+ * A revocation reaches every node by gossip (`fluxsessionrevoke`), from the node a
+ * website posted it to (POST /session/revoke). A node records and relays one
+ * whether or not its own switch admits grants, so a revocation crosses nodes
+ * still running with grants off; only accepting grants waits for the switch.
+ */
+
+const GOSSIP_TYPE = 'fluxsessionrevoke';
+
+/**
+ * Verify a revocation and record it.
+ * @param {{line: string, sig: string}} signed
+ * @returns {Promise<{outcome: 'recorded'|'held'}|{outcome: 'refused', message: string}>}
+ *   `recorded` when it is new to this node and is relayed, `held` when this node
+ *   already holds it or a later cutoff
+ */
+async function recordRevocation(signed) {
+  const { line, sig } = signed ?? {};
+  if (typeof line !== 'string' || typeof sig !== 'string') return { outcome: 'refused', message: 'A revocation is a line and its signature' };
+  if (await sessionLog.logStart() === null) return { outcome: 'refused', message: 'The session log has not started on this network' };
+  const spec = await getSpec();
+  const options = { network: config.network, now: Date.now() };
+  if (line.startsWith(`${spec.GRANT_REVOKE_LINE} `)) {
+    const result = await spec.verifyGrantRevocation(line, sig, options);
+    if (!result.ok) return { outcome: 'refused', message: result.message };
+    const recorded = await sessionStores.recordGrantRevocation(result.fluxid, result.before, { line, sig });
+    return { outcome: recorded ? 'recorded' : 'held' };
+  }
+  if (line.startsWith(`${spec.DELEGATION_REVOKE_LINE} `)) {
+    const result = await spec.verifyDelegationRevocation(line, sig, options);
+    if (!result.ok) return { outcome: 'refused', message: result.message };
+    const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, { line, sig });
+    return { outcome: recorded ? 'recorded' : 'held' };
+  }
+  return { outcome: 'refused', message: 'Not a revocation line' };
+}
+
+/**
+ * The gossip message carrying a revocation.
+ * @param {{line: string, sig: string}} signed
+ * @returns {{type: string, version: number, line: string, sig: string, broadcastedAt: number}}
+ */
+function revocationMessage({ line, sig }) {
+  return {
+    type: GOSSIP_TYPE, version: 1, line, sig, broadcastedAt: Date.now(),
+  };
+}
+
+/**
+ * POST /session/revoke, body `{line, sig}`: verify, record, and broadcast to every peer.
+ *
+ * The line carries its own wallet signature, so the route needs no caller and a
+ * repeat is harmless.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ */
+async function postRevocation(req, res) {
+  try {
+    const signed = { line: req.body?.line, sig: req.body?.sig };
+    const result = await recordRevocation(signed);
+    if (result.outcome === 'refused') {
+      res.status(400).json(messageHelper.createErrorMessage(result.message, 'BadRequest', 400));
+      return;
+    }
+    if (result.outcome === 'recorded') await fluxCommunicationMessagesSender.broadcastMessageToAll(revocationMessage(signed));
+    res.json(messageHelper.createSuccessMessage(result.outcome === 'recorded' ? 'Revocation recorded and broadcast' : 'Revocation already held'));
+  } catch (error) {
+    log.error(error);
+    res.status(503).json(messageHelper.createErrorMessage('Node could not record the revocation', 'ServiceUnavailable', 503));
+  }
+}
+
+module.exports = {
+  GOSSIP_TYPE,
+  postRevocation,
+  recordRevocation,
+  revocationMessage,
+};
