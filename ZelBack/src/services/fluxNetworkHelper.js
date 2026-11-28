@@ -652,12 +652,29 @@ async function checkFluxAvailability(req, res) {
  * we dialled one address, and what comes back has to be from the node that lives
  * there rather than a signature made by, or relayed from, somewhere else.
  *
- * @param {object} processedBody The parsed body, carrying pubKey and signature
+ * A body is in one of two forms. Version 1 carries `pubKey`, a listed node's
+ * key, and is signed by it. Version 2 carries `version: 2`, `from` (its node's
+ * collateral) and `cert`, and is signed by the runtime key the certificate
+ * names: the node is the one listed with that collateral, and `socketAddress`
+ * binds it to the address the list shows for that node. Its time, for the
+ * certificate's expiry, is its `timestamp` or `issuedAt` where it has one.
+ *
+ * @param {object} processedBody The parsed body, carrying its signer and signature
  * @param {{socketAddress?: string}} [options] The address the signer must hold
  * @returns {Promise<boolean>} True when a listed Fluxnode signed this body
  */
 async function verifySignedFluxnodeMessage(processedBody, options = {}) {
-  if (!processedBody || !processedBody.pubKey || !processedBody.signature) return false;
+  if (!processedBody || !processedBody.signature) return false;
+
+  if (processedBody.version === 2 && processedBody.cert && !processedBody.pubKey) {
+    const body = { ...processedBody };
+    delete body.signature;
+    const own = [body.timestamp, body.issuedAt].find((time) => Number.isFinite(time));
+    const atAddress = (node) => !options.socketAddress || socketAddressesMatch(node.ip, options.socketAddress);
+    return await fluxCommunicationUtils.certifiedSigner(processedBody, JSON.stringify(body), own, atAddress) !== null;
+  }
+
+  if (!processedBody.pubKey) return false;
 
   const { pubKey, signature } = processedBody;
 
