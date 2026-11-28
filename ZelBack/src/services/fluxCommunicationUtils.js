@@ -473,6 +473,41 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
 }
 
 /**
+ * The listed node whose runtime key signed `text`, by the checks a version 2
+ * broadcast is held to: `from` is a listed node's collateral; the signature is a
+ * runtime key's; the certificate is the one this node remembers for that key,
+ * or is signed by the node key the list shows for the collateral; `time` is not
+ * after the certificate's expiry. `listedAs` is asked of the node before any
+ * signature work.
+ * @param {{from: string, cert: string, signature: string}} signed
+ * @param {string} text What the signature is over.
+ * @param {number} [time] The signed thing's own time, ms; now where it has none.
+ * @param {function(object): boolean} [listedAs] What else the list must show of the node.
+ * @returns {Promise<object|null>} The node as the list shows it, or null.
+ */
+async function certifiedSigner({ from, cert, signature }, text, time = Date.now(), listedAs = () => true) {
+  if (!runtimeCertificate.parseCollateral(from) || !runtimeCertificate.parse(cert) || typeof signature !== 'string') return null;
+  await networkStateService.waitStarted();
+  const node = await networkStateService.getFluxnodeByCollateral(from);
+  if (!node || !listedAs(node)) return null;
+
+  let certified = certificateMemory.recall(cert, from, node.pubkey);
+  if (certified) {
+    if (verificationHelper.verifyMessage(text, certified.runtimeKey, signature) !== true) return null;
+  } else {
+    certified = certifiedSignature.check({
+      messageToVerify: text, signature, from, cert, nodeKey: node.pubkey,
+    });
+    if (!certified) return null;
+    certificateMemory.sizeFor(networkStateService.nodeCount());
+    certificateMemory.remember({
+      cert, from, nodeKey: node.pubkey, ...certified,
+    });
+  }
+  return time <= certified.notAfter * 1000 ? node : null;
+}
+
+/**
  * Verify one Flux broadcast, as verifyBroadcasts does.
  * @param {FluxNetworkMessage} broadcast Flux network layer message containing public key, timestamp, signature and version.
  * @returns {Promise<string>} A VerifyResult.
@@ -557,5 +592,6 @@ module.exports = {
   socketAddressInFluxList,
   getFluxnodeFromFluxList,
   verifyBroadcasts,
+  certifiedSigner,
   verifyFluxBroadcast,
 };
