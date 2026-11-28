@@ -10,7 +10,6 @@ const log = require('../lib/log');
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
 const DAEMON_EXPIRED_MS = config.confirmation.daemonExpiredMs;
 
-let ourPubkey = null;
 let daemonConfirmed = null;
 let daemonStale = false;
 let messageCapable = false;
@@ -163,12 +162,10 @@ async function readMessageCapability() {
   const prevMessageCapable = messageCapable;
   let newMessageCapable = false;
   try {
-    if (!ourPubkey) {
-      ourPubkey = await fluxNetworkHelper.getFluxNodePublicKey();
-      if (!ourPubkey || typeof ourPubkey !== 'string') {
-        ourPubkey = null;
-      }
-    }
+    // Read at each check: the node key the chain records for a node changes when
+    // its owner binds or renews its keys, and the list then shows the new one.
+    const read = await fluxNetworkHelper.getFluxNodePublicKey();
+    const ourPubkey = read && typeof read === 'string' ? read : null;
 
     // ASKED FRESH, NOT OF THE CACHE. This is the only reader here that establishes
     // whether this node can still be heard: it can when the network lists it at its

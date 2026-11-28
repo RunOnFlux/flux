@@ -39,8 +39,7 @@ function signsVersion2() {
  * Two forms. Version 2, where fluxd has certified this FluxOS's runtime key and
  * the network reads the form: the runtime key signs, and the message names the
  * node by its collateral and carries the certificate. Such a node signs with
- * nothing else, so while its certificate cannot be used (the quiet time after a
- * node key change, or past its expiry) the answer is nothing. Version 1
+ * nothing else, so past its certificate's expiry the answer is nothing. Version 1
  * everywhere else: the node key of the daemon config signs, and the message
  * carries its public half.
  *
@@ -56,7 +55,7 @@ async function nodeSigner(privatekey) {
   if (!privatekey && runtimeKey.certified() && signsVersion2()) {
     const certified = runtimeKey.signer();
     if (!certified) {
-      log.warn('nodeSigner - this node cannot sign as itself; its certificate cannot be used now');
+      log.warn('nodeSigner - this node cannot sign as itself; its certificate has expired');
       return null;
     }
     const { from, cert } = certified;
