@@ -32,6 +32,7 @@ const verificationHelper = require('./verificationHelper');
 const syncthingService = require('./syncthingService');
 const fluxEventBus = require('./utils/fluxEventBus');
 const nodeSigner = require('./utils/nodeSigner');
+const certifiedSignature = require('./utils/certifiedSignature');
 const { MAX_APP_NAME_LENGTH, MAX_COMPONENT_NAME_LENGTH, MAX_APP_COMPONENTS } = require('./utils/appConstants');
 const {
   extractIp, extractPort, normalizeSocketAddress, socketAddressesMatch,
@@ -150,12 +151,13 @@ const verdicts = new Map();
 const inFlight = new Map();
 
 /**
- * address -> the key the node list held at it when an answer from there last
- * proved itself by the list. A node dropped from the list goes on answering,
+ * address -> the key that signed when an answer from there last proved itself
+ * by the list: the node key the list held at it (`pubKey`), or the runtime key
+ * with the collateral and certificate that named it (`runtimeKey`, `from`, `cert`). A node dropped from the list goes on answering,
  * signed by that key, while it takes its apps down; its answers are its own
  * for as long as a VERIFIED verdict is held. Only the list writes here, so
  * an answer accepted by this key never extends it.
- * @type {Map<string, {pubKey: string, at: number}>}
+ * @type {Map<string, {pubKey?: string, runtimeKey?: string, from?: string, cert?: string, at: number}>}
  */
 const provenKeys = new Map();
 
@@ -167,8 +169,30 @@ const provenKeys = new Map();
 const introductions = new Map();
 
 /**
+ * Who signed a body, as an identity record holds it: its collateral in version
+ * 2, its public key in version 1.
+ * @param {object} body
+ * @returns {{from: string}|{pubKey: string}}
+ */
+function signerOf(body) {
+  return body.version === 2 && !body.pubKey ? { from: body.from } : { pubKey: body.pubKey };
+}
+
+/**
+ * The key that signed a body the list has just proven.
+ * @param {object} body
+ * @returns {{runtimeKey: string, from: string, cert: string}|{pubKey: string}}
+ */
+function signingKeyOf(body) {
+  if (body.version !== 2 || body.pubKey) return { pubKey: body.pubKey };
+  const { signature, ...signed } = body;
+  return { runtimeKey: certifiedSignature.runtimeKeyOf(JSON.stringify(signed), signature), from: body.from, cert: body.cert };
+}
+
+/**
  * This node's signed identity, addressed to the node it is about to ask, or null
- * when it cannot sign or does not know its own address.
+ * when it cannot sign, does not know its own address, or signs in version 2 and
+ * the list shows no node at `recipient` to name.
  * @param {string} recipient Normalised address of the node being asked.
  * @returns {Promise<object|null>}
  */
@@ -178,10 +202,12 @@ async function introductionFor(recipient) {
   const signer = await nodeSigner.nodeSigner();
   if (!signer) return null;
   const deviceId = await syncthingService.getDeviceId().catch(() => null);
+  const sender = await nodeSigner.senderTo(signer, recipient);
+  if (!sender) return null;
   const introduction = {
     purpose: INTRODUCTION_PURPOSE,
     socketAddress: normalizeSocketAddress(socketAddress),
-    pubKey: signer.pubKey,
+    ...sender,
     deviceId: deviceId || null,
     recipient,
     issuedAt: Date.now(),
@@ -213,11 +239,11 @@ async function acceptIntroduction(introduction) {
   if (!socketAddressesMatch(introduction.recipient, localSocketAddress)) return false;
 
   const introducer = normalizeSocketAddress(introduction.socketAddress);
-  const proven = await fluxNetworkHelper.verifySignedFluxnodeMessage(introduction, { socketAddress: introducer });
+  const proven = await fluxNetworkHelper.verifySignedFluxnodeMessage(introduction, { socketAddress: introducer, addressed: true });
   if (!proven) return false;
 
   introductions.set(introducer, {
-    identity: { socketAddress: introducer, pubKey: introduction.pubKey, deviceId: introduction.deviceId || null },
+    identity: { socketAddress: introducer, ...signerOf(introduction), deviceId: introduction.deviceId || null },
     at: monotonicMs(),
   });
   fluxEventBus.count('peerIdentity:introduced', introducer, 'accepted');
@@ -228,7 +254,8 @@ async function acceptIntroduction(introduction) {
  * What the node at `socketAddress` has proven about itself by calling in, while
  * that is recent enough to rely on.
  * @param {string} socketAddress
- * @returns {{socketAddress: string, pubKey: string, deviceId: string|null}|null}
+ * @returns {{socketAddress: string, pubKey?: string, from?: string, deviceId: string|null}|null}
+ *   `from`, the node's collateral, where it signs in version 2; `pubKey` in version 1.
  */
 function introducedPeer(socketAddress) {
   const held = introductions.get(normalizeSocketAddress(socketAddress));
@@ -261,14 +288,19 @@ async function identityAnswer(body) {
   // that needs the device asks again later.
   const deviceId = syncthingService.heldDeviceId();
 
-  await acceptIntroduction(body.introduction).catch((error) => {
+  const introduced = await acceptIntroduction(body.introduction).catch((error) => {
     log.warn(`identityAnswer - could not judge the caller's introduction: ${error.message}`);
+    return false;
   });
+  // For the caller, by its collateral, where it has proven which node it is.
+  // Never a collateral the caller only claims: this node signs no name it is handed.
+  const sender = signer.version === 2 && introduced && body.introduction.version === 2
+    ? { ...signer.sender, to: body.introduction.from } : signer.sender;
 
   const answer = {
     purpose: IDENTITY_PURPOSE,
     socketAddress: normalizeSocketAddress(socketAddress),
-    pubKey: signer.pubKey,
+    ...sender,
     deviceId: deviceId || null,
     challenge,
   };
@@ -302,7 +334,7 @@ async function signedAnswer(purpose, challenge, fields) {
     ...fields,
     purpose,
     socketAddress: normalizeSocketAddress(socketAddress),
-    pubKey: signer.pubKey,
+    ...signer.sender,
     challenge,
   };
   const signature = await signer.sign(JSON.stringify(answer));
@@ -349,7 +381,7 @@ async function identityAnswerAPI(req, res) {
  */
 async function provenByList(dialled, answer) {
   if (!await fluxNetworkHelper.verifySignedFluxnodeMessage(answer, { socketAddress: dialled })) return false;
-  provenKeys.set(dialled, { pubKey: answer.pubKey, at: monotonicMs() });
+  provenKeys.set(dialled, { ...signingKeyOf(answer), at: monotonicMs() });
   return true;
 }
 
@@ -362,11 +394,14 @@ async function provenByList(dialled, answer) {
  */
 function signedByProvenKey(dialled, answer) {
   const proven = provenKeys.get(dialled);
-  if (!proven || proven.pubKey !== answer.pubKey
-    || monotonicMs() - proven.at >= TTL_MS[IdentityVerdict.VERIFIED]) {
-    return false;
-  }
+  if (!proven || monotonicMs() - proven.at >= TTL_MS[IdentityVerdict.VERIFIED]) return false;
   const { signature, ...signed } = answer;
+  if (answer.version === 2 && !answer.pubKey) {
+    // The certificate the list proved, and the runtime key it proved it for.
+    if (!proven.cert || proven.cert !== answer.cert || proven.from !== answer.from) return false;
+    return verificationHelper.verifyMessage(JSON.stringify(signed), proven.runtimeKey, signature) === true;
+  }
+  if (!proven.pubKey || proven.pubKey !== answer.pubKey) return false;
   return verificationHelper.verifyMessage(JSON.stringify(signed), answer.pubKey, signature) === true;
 }
 
@@ -394,7 +429,7 @@ async function judgeAnswer(dialled, challenge, answer, purpose = IDENTITY_PURPOS
   if (atDialled) {
     return {
       verdict: IdentityVerdict.VERIFIED,
-      identity: { socketAddress: dialled, pubKey: answer.pubKey, deviceId: answer.deviceId || null },
+      identity: { socketAddress: dialled, ...signerOf(answer), deviceId: answer.deviceId || null },
     };
   }
 

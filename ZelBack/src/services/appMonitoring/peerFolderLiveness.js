@@ -21,7 +21,7 @@ const fluxCommunication = require('../fluxCommunication');
 const syncthingService = require('../syncthingService');
 const globalState = require('../utils/globalState');
 const { extractIp, extractPort, socketAddressesMatch } = require('../utils/socketAddressUtils');
-const { nodeSigner } = require('../utils/nodeSigner');
+const { nodeSigner, senderTo } = require('../utils/nodeSigner');
 const peerIdentityService = require('../peerIdentityService');
 const registryManager = require('../appDatabase/registryManager');
 const { SIGTERM_EXPIRY_MS } = require('../utils/appConstants');
@@ -60,14 +60,18 @@ const MIN_RESPONDING_PEER_FRACTION = 0.5;
  *
  * @param {string} socketAddr - the peer being asked
  * @param {string} challenge - this call's challenge
- * @param {object} [fields] - what the question carries, which the signature covers
- * @returns {Promise<object|null>}
+ * @param {object|function(number): object} [fields] - what the question carries, which the
+ *   signature covers; as a function, of the version it is signed in
+ * @returns {Promise<object|null>} Null when this node cannot sign, or signs in version 2
+ *   and the list shows no node at `socketAddr` to name as the recipient.
  */
 async function signedPeerRequest(socketAddr, challenge, fields = {}) {
   const signer = await nodeSigner();
   if (!signer) return null;
+  const sender = await senderTo(signer, socketAddr);
+  if (!sender) return null;
   const body = {
-    target: socketAddr, timestamp: Date.now(), pubKey: signer.pubKey, challenge, ...fields,
+    target: socketAddr, timestamp: Date.now(), ...sender, challenge, ...(typeof fields === 'function' ? fields(signer.version) : fields),
   };
   const signature = await signer.sign(JSON.stringify(body));
   if (!signature) return null;

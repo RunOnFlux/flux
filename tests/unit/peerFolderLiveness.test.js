@@ -7,7 +7,9 @@ const { makePeerIdentityDouble } = require('./peerIdentityTestDouble');
 
 const axiosMock = { get: sinon.stub(), post: sinon.stub() };
 const fluxCommunicationMock = { peerResponsiveness: sinon.stub() };
-const nodeSignerMock = { nodeSigner: sinon.stub() };
+const { senderTo, version1Signer } = require('./nodeSignerTestDouble');
+
+const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo };
 const peerIdentityMock = makePeerIdentityDouble({ post: axiosMock.post });
 
 const { createPeerFolderLiveness } = proxyquire('../../ZelBack/src/services/appMonitoring/peerFolderLiveness', {
@@ -37,7 +39,7 @@ describe('peerFolderLiveness', () => {
     axiosMock.post.reset();
     axiosMock.post.resolves(holding([]));
     nodeSignerMock.nodeSigner.reset();
-    nodeSignerMock.nodeSigner.resolves({ pubKey: 'PUB', sign: () => 'SIG' });
+    nodeSignerMock.nodeSigner.resolves(version1Signer('PUB', () => 'SIG'));
     fluxCommunicationMock.peerResponsiveness.reset();
     fluxCommunicationMock.peerResponsiveness.returns({ responding: 8, total: 8 });
   });
@@ -151,7 +153,7 @@ describe('peerFolderLiveness', () => {
     // itself - so the signed text has to be exactly that, challenge included.
     it('signs exactly the body it sends', async () => {
       const sign = sinon.stub().returns('SIG');
-      nodeSignerMock.nodeSigner.resolves({ pubKey: 'PUB', sign });
+      nodeSignerMock.nodeSigner.resolves(version1Signer('PUB', sign));
       const liveness = createPeerFolderLiveness();
 
       await liveness.read('10.0.0.2:16127');
@@ -207,7 +209,7 @@ describe('peerFolderLiveness', () => {
     });
 
     it('asks unsigned, for a signed answer, when the signature cannot be produced', async () => {
-      nodeSignerMock.nodeSigner.resolves({ pubKey: 'PUB', sign: () => null });
+      nodeSignerMock.nodeSigner.resolves(version1Signer('PUB', () => null));
 
       const liveness = createPeerFolderLiveness();
       await liveness.read('10.0.0.2:16127');

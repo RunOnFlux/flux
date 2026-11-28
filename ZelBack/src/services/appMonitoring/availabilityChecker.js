@@ -19,7 +19,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
 const { extractIp, extractPort } = require('../utils/socketAddressUtils');
-const { nodeSigner } = require('../utils/nodeSigner');
+const { nodeSigner, senderTo } = require('../utils/nodeSigner');
 
 /**
  * Ends a pass's port test: closes its test servers, removes its firewall rules
@@ -541,7 +541,8 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
     };
 
     const signer = await nodeSigner();
-    if (!signer) throw new Error('checkMyAppsAvailability - this node cannot sign the port test');
+    const sender = signer && await senderTo(signer, remoteSocketAddress);
+    if (!sender) throw new Error('checkMyAppsAvailability - this node cannot sign the port test');
 
     const localIp = extractIp(localSocketAddress);
     const localPort = extractPort(localSocketAddress);
@@ -553,7 +554,7 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       port: String(localPort),
       appname: 'appPortsTest',
       ports: [dosState.testingPort],
-      pubKey: signer.pubKey,
+      ...sender,
       // Read the port back rather than merely reach it, over this pass's protocols.
       echo: true,
       protocols,

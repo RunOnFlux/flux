@@ -3,6 +3,7 @@ const sinon = require('sinon');
 
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
 const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
 const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
@@ -94,18 +95,45 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
   describe('the certificate\'s expiry', () => {
     const cert = node.certificate(NOW / 1000 + 10);
 
-    it('is held against the body\'s own time where it has one', async () => {
-      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ timestamp: NOW + 10_000 }, { cert }))).to.equal(true);
-      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ timestamp: NOW + 10_001 }, { cert }))).to.equal(false);
-      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ issuedAt: NOW + 10_001 }, { cert }))).to.equal(false);
-    });
-
-    it('is held against this node\'s clock where the body has no time', async () => {
-      const body = signedBody({ ports: [1] }, { cert });
+    it('is held against this node\'s clock, whatever time the body states', async () => {
+      const body = signedBody({ ports: [1], timestamp: 1 }, { cert });
 
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body)).to.equal(true);
       sinon.clock.tick(10_001);
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body)).to.equal(false);
+    });
+  });
+
+  describe('who it is for', () => {
+    beforeEach(() => sinon.stub(nodeCollateral, 'own').resolves(other.collateral));
+
+    it('takes a body for this node, and refuses one for another before any signature work', async () => {
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ to: other.collateral }), { addressed: true })).to.equal(true);
+
+      checks.resetHistory();
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ to: node.collateral }))).to.equal(false);
+      sinon.assert.notCalled(checks);
+    });
+
+    it('refuses a request that names nobody, and takes an answer that names nobody', async () => {
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ ports: [1] }), { addressed: true })).to.equal(false);
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ ports: [1] }))).to.equal(true);
+    });
+
+    it('holds the recipient under the signature', async () => {
+      const body = signedBody({ to: node.collateral });
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage({ ...body, to: other.collateral }, { addressed: true })).to.equal(false);
+    });
+
+    it('refuses every addressed body while this node cannot say what its collateral is', async () => {
+      nodeCollateral.own.resolves(null);
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ to: other.collateral }), { addressed: true })).to.equal(false);
+    });
+
+    it('asks nothing of a version 1 body', async () => {
+      networkStateService.getFluxnodesByPubkey.resolves(null);
+      await fluxNetworkHelper.verifySignedFluxnodeMessage({ pubKey: 'a-key', signature: 'a-signature' }, { addressed: true });
+      sinon.assert.notCalled(nodeCollateral.own);
     });
   });
 

@@ -2,6 +2,7 @@ const config = require('config');
 
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const runtimeKey = require('../daemonService/runtimeKey');
+const nodeCollateral = require('../nodeCollateral');
 const serviceHelper = require('../serviceHelper');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
@@ -90,4 +91,19 @@ async function nodeSigner(privatekey) {
   };
 }
 
-module.exports = { nodeSigner, signsVersion2 };
+/**
+ * What a request to the node at `socketAddress` carries to say who signed it.
+ * In version 2 that names the recipient too, by its collateral (`to`), so the
+ * request is good at no other node.
+ * @param {object} signer From nodeSigner.
+ * @param {string} socketAddress The node being asked.
+ * @returns {Promise<object|null>} Null when the signer is version 2 and the list
+ *   shows no node at `socketAddress`.
+ */
+async function senderTo(signer, socketAddress) {
+  if (signer.version !== 2) return signer.sender;
+  const to = await nodeCollateral.at(socketAddress);
+  return to ? { ...signer.sender, to } : null;
+}
+
+module.exports = { nodeSigner, senderTo, signsVersion2 };

@@ -30,7 +30,7 @@ const { untilSucceeds } = require('../utils/untilSucceeds');
 const UNREADABLE_RETRY_MS = 15 * 1000;
 const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
-const { nodeSigner } = require('../utils/nodeSigner');
+const { nodeSigner, senderTo } = require('../utils/nodeSigner');
 
 // Global cache for failed nodes
 const failedNodesTestPortsCache = new Map();
@@ -749,7 +749,7 @@ async function portsInUseApi(req, res) {
     //
     // Not asked of an operator: they authenticate as themselves, and a person
     // asking by hand has no signature for anyone to capture.
-    const claimsSignature = Boolean(processedBody.pubKey && processedBody.signature);
+    const claimsSignature = Boolean((processedBody.pubKey || (processedBody.version === 2 && processedBody.from)) && processedBody.signature);
     const askedAt = claimsSignature ? Number(processedBody.timestamp) : null;
 
     if (claimsSignature) {
@@ -759,7 +759,7 @@ async function portsInUseApi(req, res) {
       }
     }
 
-    const signed = await fluxNetworkHelper.verifySignedFluxnodeMessage(processedBody);
+    const signed = await fluxNetworkHelper.verifySignedFluxnodeMessage(processedBody, { addressed: true });
     const authorized = signed
       ? true
       : await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
@@ -781,7 +781,11 @@ async function portsInUseApi(req, res) {
 
     // askedAt is the ASK's time signed back, not this answer's. It is what makes
     // the answer good for one question rather than for every later one.
-    const answer = { pubKey: signer.pubKey, ports, askedAt };
+    // For the node that asked, by its collateral, where its signature on the ask was checked.
+    const asker = signer.version === 2 && signed && processedBody.version === 2 ? { to: processedBody.from } : {};
+    const answer = {
+      ...signer.sender, ...asker, ports, askedAt,
+    };
     const signature = await signer.sign(JSON.stringify(answer));
 
     // A key this node has is not a signature it produced. An unsigned answer is
@@ -903,18 +907,21 @@ async function askSiblingsForHeldPort(appPorts, localSocketAddress) {
   // the network, for ever. It is also what binds the ANSWER to this question:
   // the sibling signs the time back, so a captured answer cannot be replayed
   // into a later ask either. One field, both directions.
-  const ask = { pubKey: signer.pubKey, asking: 'portsInUse', timestamp: Date.now() };
-  const signature = await signer.sign(JSON.stringify(ask));
-
-  if (!signature) {
-    log.warn('siblingHoldingPort - could not sign the request; no sibling was asked');
-    return null;
-  }
-
-  const signedAsk = { ...ask, signature };
+  // Signed for each sibling: an ask names the node it is for.
+  const askedAt = Date.now();
 
   const answers = await Promise.all(siblings.map(async (address) => {
     try {
+      const sender = await senderTo(signer, address);
+      if (!sender) return null;
+      const ask = { ...sender, asking: 'portsInUse', timestamp: askedAt };
+      const signature = await signer.sign(JSON.stringify(ask));
+      if (!signature) {
+        log.warn(`siblingHoldingPort - could not sign the request; ${address} was not asked`);
+        return null;
+      }
+      const signedAsk = { ...ask, signature };
+
       const response = await axios.post(
         `http://${extractIp(address)}:${extractPort(address)}/flux/portsinuse`,
         signedAsk,
@@ -1316,7 +1323,6 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
       port: localPort,
       appname: 'appPortsTest',
       ports: portsToTest,
-      pubKey: signer.pubKey,
       // Asks the peer to READ each port and hand back what it found. The token
       // it should find is deliberately not here: a peer that never learns it
       // cannot produce it without actually reaching us.
@@ -1325,10 +1331,6 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
       // is handed back.
       protocols: ['tcp', 'udp'],
     };
-    const stringData = JSON.stringify(data);
-    // eslint-disable-next-line no-await-in-loop
-    const signature = await signer.sign(stringData);
-    data.signature = signature;
     // Every attempt does one of two things: it DECIDES, or it records what it
     // learned and asks somebody else. Running out - of attempts, of peers, of
     // anyone willing to answer - is resolved once, after the loop.
@@ -1398,7 +1400,11 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
 
       // first check against our IP address
       // eslint-disable-next-line no-await-in-loop
-      const resMyAppAvailability = await axios.post(`http://${askingIP}:${askingIpPort}/flux/checkappavailability`, JSON.stringify(data), axiosConfig).catch((error) => {
+      const request = { ...data, ...(await senderTo(signer, randomSocketAddress) ?? signer.sender) };
+      // eslint-disable-next-line no-await-in-loop
+      request.signature = await signer.sign(JSON.stringify(request));
+      // eslint-disable-next-line no-await-in-loop
+      const resMyAppAvailability = await axios.post(`http://${askingIP}:${askingIpPort}/flux/checkappavailability`, JSON.stringify(request), axiosConfig).catch((error) => {
         log.error(`${askingIP} for app availability is not reachable`);
         log.error(error);
       });
@@ -1758,7 +1764,7 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
       ip: localIp,
       apiPort,
       ports,
-      pubKey: signer.pubKey,
+      ...(await senderTo(signer, randomSocketAddress) ?? signer.sender),
       timestamp: Math.floor(Date.now() / 1000),
     };
 
