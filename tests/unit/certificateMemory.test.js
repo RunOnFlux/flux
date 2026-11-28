@@ -113,17 +113,20 @@ describe('certificateMemory', () => {
 
     it('searches a full memory for expired certificates once a minute, however many ask for room', () => {
       certificateMemory.sizeFor(0);
-      for (let n = 0; n < 100; n += 1) certificateMemory.remember(entry(n, { notAfter: NOW_S + n }), NOW);
-      // The first refusal has searched. Certificates expire meanwhile, and are left until the minute is out.
+      // All kept until ten seconds from now.
+      const notAfter = NOW_S - certificateMemory.KEPT_AFTER_EXPIRY_S + 10;
+      for (let n = 0; n < 100; n += 1) certificateMemory.remember(entry(n, { notAfter }), NOW);
+      // Refused, after a search that found nothing to forget.
       certificateMemory.remember(entry(200, { notAfter: NOW_S + 86_400 }), NOW);
-      const expired = NOW + (50 + certificateMemory.KEPT_AFTER_EXPIRY_S) * 1000;
-      expect(expired - NOW).to.be.above(certificateMemory.SWEEP_EVERY_MS);
-
-      certificateMemory.remember(entry(201, { notAfter: NOW_S + 86_400 }), NOW + certificateMemory.SWEEP_EVERY_MS - 1);
       expect(certificateMemory.size()).to.equal(100);
 
-      certificateMemory.remember(entry(202, { notAfter: NOW_S + 86_400 }), expired);
-      expect(certificateMemory.size()).to.equal(51);
+      // Every one has expired, and the memory was searched within the minute: refused unsearched.
+      certificateMemory.remember(entry(201, { notAfter: NOW_S + 86_400 }), NOW + certificateMemory.SWEEP_EVERY_MS - 1);
+      expect(certificateMemory.size()).to.equal(100);
+      expect(recalled(201)).to.equal(null);
+
+      certificateMemory.remember(entry(202, { notAfter: NOW_S + 86_400 }), NOW + certificateMemory.SWEEP_EVERY_MS);
+      expect(certificateMemory.size()).to.equal(1);
       expect(recalled(202)).to.not.equal(null);
     });
   });
