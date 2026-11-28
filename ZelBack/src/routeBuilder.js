@@ -23,7 +23,8 @@ const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
  *
  * The handler is read from its module on every request, so what the module
  * exports at that moment answers. Registration refuses a route whose guard or
- * limit is unknown or whose module has no such function.
+ * limit is unknown, whose module has no such function, or whose `auth` (what it
+ * asks of a grant-authenticated caller) is missing or malformed.
  */
 
 const GUARDS = Object.freeze({
@@ -66,6 +67,22 @@ function routeName(route) {
   return `${String(route.method).toUpperCase()} ${route.path}`;
 }
 
+/** The delegation scopes an app route may admit. */
+const SCOPES = Object.freeze(['view', 'control', 'files', 'console']);
+
+/**
+ * Refuses a route whose `auth` is not a declaration routeBuilder understands.
+ * @param {object} route a route table entry
+ */
+function assertAuth(route) {
+  const { auth } = route;
+  const valid = auth && typeof auth === 'object'
+    && typeof auth.teamApproval === 'boolean'
+    && (auth.scope === undefined || SCOPES.includes(auth.scope))
+    && Object.keys(auth).every((key) => key === 'teamApproval' || key === 'scope');
+  if (!valid) throw new Error(`route ${routeName(route)} declares no valid auth`);
+}
+
 /**
  * The handler a route names, read from its module on each request.
  * @param {object} route a route table entry
@@ -86,6 +103,7 @@ function handlerFor(route) {
  * @returns {Function[]}
  */
 function chainFor(route) {
+  assertAuth(route);
   const chain = (route.guards || []).map((name) => {
     const guard = GUARDS[name];
     if (!guard) throw new Error(`route ${routeName(route)} names unknown guard ${name}`);
@@ -115,6 +133,7 @@ function registerRoutes(app, table) {
 module.exports = {
   GUARDS,
   LIMITS,
+  SCOPES,
   chainFor,
   handlerFor,
   registerRoutes,
