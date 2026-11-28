@@ -10,6 +10,8 @@ const serviceHelper = require('./serviceHelper');
 const dbHelper = require('./dbHelper');
 const configManager = require('./utils/configManager');
 const { appNameRegex } = require('./utils/appIdentity');
+const { isSessionCaller, sameIdentity } = require('./sessionGrants/sessionCaller');
+const { actsForOwner } = require('./sessionGrants/sessionDelegation');
 // Removed registryManager to avoid circular dependency - will use dynamic require where needed
 
 /**
@@ -66,13 +68,33 @@ function isFluxSupportTeamZelid(zelid) {
 }
 
 /**
+ * Whether a Flux ID is the flux team's or the support team's.
+ * @param {string} zelid
+ * @returns {boolean}
+ */
+function isFluxTeamZelid(zelid) {
+  return Boolean(zelid) && (zelid === config.fluxTeamFluxID || isFluxSupportTeamZelid(zelid));
+}
+
+/**
+ * Whether a session caller is this node's operator.
+ * @param {import('./sessionGrants/sessionCaller').SessionCaller} caller
+ * @returns {boolean}
+ */
+function isNodeOperatorCaller(caller) {
+  const operator = nodeOperatorZelid();
+  return operator !== null && sameIdentity(caller.fluxid, operator);
+}
+
+/**
  * Verifies admin session
- * @param {string|object} zelidauth - the value of the zelidauth header
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
  *
  * @returns {Promise<boolean>}
  */
 async function verifyNodeOperatorSession(zelidauth) {
   if (!zelidauth) return false;
+  if (isSessionCaller(zelidauth)) return isNodeOperatorCaller(zelidauth);
   const auth = serviceHelper.ensureObject(zelidauth);
   if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   if (auth.zelid !== nodeOperatorZelid()) return false;
@@ -101,12 +123,13 @@ async function verifyNodeOperatorSession(zelidauth) {
 
 /**
  * Verifies user session
- * @param {string|object} zelidauth - the value of the zelidauth header
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
  *
  * @returns {Promise<boolean>}
  */
 async function verifyUserSession(zelidauth) {
   if (!zelidauth) return false;
+  if (isSessionCaller(zelidauth)) return true;
   const auth = serviceHelper.ensureObject(zelidauth);
   if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
 
@@ -143,12 +166,13 @@ async function verifyUserSession(zelidauth) {
 
 /**
  * Verifies flux team session
- * @param {string|object} zelidauth - the value of the zelidauth header
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
  *
  * @returns {Promise<boolean>}
  */
 async function verifyFluxTeamSession(zelidauth) {
   if (!zelidauth) return false;
+  if (isSessionCaller(zelidauth)) return isFluxTeamZelid(zelidauth.fluxid);
   const auth = serviceHelper.ensureObject(zelidauth);
   if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   if (auth.zelid !== config.fluxTeamFluxID && !isFluxSupportTeamZelid(auth.zelid)) return false;
@@ -177,12 +201,13 @@ async function verifyFluxTeamSession(zelidauth) {
 
 /**
  * Verifies admin or flux team session
- * @param {string|object} zelidauth - the value of the zelidauth header
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
  *
  * @returns {Promise<boolean>}
  */
 async function verifyNodeOperatorOrFluxTeamSession(zelidauth) {
   if (!zelidauth) return false;
+  if (isSessionCaller(zelidauth)) return isFluxTeamZelid(zelidauth.fluxid) || isNodeOperatorCaller(zelidauth);
   const auth = serviceHelper.ensureObject(zelidauth);
   if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   if (auth.zelid !== config.fluxTeamFluxID && auth.zelid !== nodeOperatorZelid() && !isFluxSupportTeamZelid(auth.zelid)) return false; // admin is considered as fluxTeam
@@ -210,17 +235,20 @@ async function verifyNodeOperatorOrFluxTeamSession(zelidauth) {
 
 /**
  * Verifies app owner session
- * @param {string|object} zelidauth - the value of the zelidauth header
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
  *
  * @returns {Promise<boolean>}
  */
 async function verifyAppOwnerSession(zelidauth, appName) {
   if (!zelidauth || !appName) return false;
-  const auth = serviceHelper.ensureObject(zelidauth);
-  if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   // Use dynamic require to avoid circular dependency
   // eslint-disable-next-line global-require
   const registryManager = require('./appDatabase/registryManager');
+  if (isSessionCaller(zelidauth)) {
+    return actsForOwner(zelidauth, appName, await registryManager.getApplicationOwner(appName));
+  }
+  const auth = serviceHelper.ensureObject(zelidauth);
+  if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   const ownerFluxID = await registryManager.getApplicationOwner(appName);
   if (auth.zelid !== ownerFluxID) return false;
 
@@ -304,17 +332,24 @@ async function ownsInstalledApp(zelid, appName) {
  * serving the same data over an authenticated API - remote, scriptable across a
  * fleet, and exposed with the operator's zelid rather than with their machine.
  *
- * @param {string|object} zelidauth - the value of the zelidauth header
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
  * @param {string} appName
  * @returns {Promise<boolean>} authorized
  */
 async function verifyAppOwnerOrFluxTeamSession(zelidauth, appName) {
   if (!zelidauth || !appName) return false;
-  const auth = serviceHelper.ensureObject(zelidauth);
-  if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   // Use dynamic require to avoid circular dependency
   // eslint-disable-next-line global-require
   const registryManager = require('./appDatabase/registryManager');
+  if (isSessionCaller(zelidauth)) {
+    if (isFluxTeamZelid(zelidauth.fluxid)) return true;
+    const owner = await registryManager.getApplicationOwner(appName);
+    // An owner, or a delegate of the owner, acts on what is installed here only
+    // when it was installed for that owner.
+    return await actsForOwner(zelidauth, appName, owner) && ownsInstalledApp(owner, appName);
+  }
+  const auth = serviceHelper.ensureObject(zelidauth);
+  if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   const ownerFluxID = await registryManager.getApplicationOwner(appName);
   const isTeam = auth.zelid === config.fluxTeamFluxID || isFluxSupportTeamZelid(auth.zelid);
   if (auth.zelid !== ownerFluxID && !isTeam) return false;
@@ -356,6 +391,7 @@ async function verifyAppOwnerOrFluxTeamSession(zelidauth, appName) {
 
 module.exports = {
   fluxSupportTeamZelids,
+  isFluxTeamZelid,
   isFluxSupportTeamZelid,
   nodeOperatorZelid,
   verifyNodeOperatorOrFluxTeamSession,
