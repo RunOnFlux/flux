@@ -146,8 +146,7 @@ function respondSuccess(res, message) {
 
 /** A required parameter, from the path, the query string or a JSON body. */
 function requiredParam(req, name) {
-  const body = serviceHelper.ensureObject(req.body) || {};
-  const value = req.params[name] || req.query[name] || body[name];
+  const value = req.params[name] || req.query[name] || req.body[name];
   if (!value) throw new Error(`${name} parameter is mandatory`);
   return value;
 }
@@ -484,7 +483,7 @@ async function resolveOperands(req, volume) {
  * must not be read as consent to destroy something.
  */
 function overwriteRequested(req) {
-  const raw = serviceHelper.ensureObject(req.body)?.overwrite ?? req.query.overwrite;
+  const raw = req.body.overwrite ?? req.query.overwrite;
   return raw === true || raw === 'true';
 }
 

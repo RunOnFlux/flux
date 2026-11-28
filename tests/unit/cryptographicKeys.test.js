@@ -1,4 +1,5 @@
 const { expect } = require('chai');
+const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 const { EventEmitter } = require('events');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
@@ -20,21 +21,12 @@ describe('cryptographicKeys tests', () => {
     cryptographicKeys = require('../../ZelBack/src/services/appMessaging/cryptographicKeys');
   };
 
-  // Helper to call getPublicKey and wait for response
-  const callGetPublicKey = (reqObj, resObj, data) => new Promise((resolve) => {
-    cryptographicKeys.getPublicKey(reqObj, resObj);
-    setTimeout(() => {
-      if (Array.isArray(data)) {
-        // Handle data chunks
-        data.forEach((chunk) => reqObj.emit('data', chunk));
-      } else if (data) {
-        reqObj.emit('data', data);
-      }
-      reqObj.emit('end');
-      // Give the async handler time to complete
-      setTimeout(resolve, 20);
-    }, 10);
-  });
+  // Calls getPublicKey with the body the server read from what the client sent.
+  const callGetPublicKey = async (reqObj, resObj, data) => {
+    // eslint-disable-next-line no-param-reassign
+    reqObj.body = requestWithBody(data).body;
+    await cryptographicKeys.getPublicKey(reqObj, resObj);
+  };
 
   beforeEach(() => {
     req = new EventEmitter();
@@ -299,40 +291,6 @@ describe('cryptographicKeys tests', () => {
       });
     });
 
-    it('should handle request body in chunks', async () => {
-      process.env.FLUXOS_PATH = '/some/path';
-      reloadModule();
-      const mockPublicKey = 'mockKey123';
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      const ensureObjectStub = sinon.stub(serviceHelper, 'ensureObject');
-      ensureObjectStub.onFirstCall().returns('{"owner":"1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC","name":"TestApp"}');
-      ensureObjectStub.onSecondCall().returns({
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        name: 'TestApp',
-      });
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
-        status: 'success',
-        data: { synced: true, height: 2000 },
-      });
-      sinon.stub(benchmarkService, 'getPublicKey').resolves({
-        status: 'success',
-        data: JSON.stringify({
-          status: 'ok',
-          publicKey: mockPublicKey,
-        }),
-      });
-      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({
-        status: 'success',
-        data,
-      }));
-
-      // Send request body in multiple chunks
-      await callGetPublicKey(req, res, ['{"owner":"1CbErtneaX2QV', 'yUfwU7JGB7VzvPgrgc3uC","name":"T', 'estApp"}']);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('success');
-    });
 
     it('should verify user privilege level', async () => {
       process.env.FLUXOS_PATH = '/some/path';
@@ -454,18 +412,5 @@ describe('cryptographicKeys tests', () => {
       expect(res.json.firstCall.args[0].status).to.equal('error');
     });
 
-    it('should handle malformed JSON in request body', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(serviceHelper, 'ensureObject').throws(new Error('Invalid JSON'));
-      sinon.stub(messageHelper, 'createErrorMessage').callsFake((msg) => ({
-        status: 'error',
-        data: { message: msg },
-      }));
-
-      await callGetPublicKey(req, res, '{invalid json}');
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-    });
   });
 });

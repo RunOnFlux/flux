@@ -20,7 +20,6 @@ const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const enterpriseConfig = require('../utils/enterpriseConfig');
 const portManager = require('../appNetwork/portManager');
-const bodyLimit = require('../utils/bodyLimit');
 
 /**
  * Verify type correctness of application specification
@@ -1526,82 +1525,75 @@ async function verifyAppSpecifications(appSpecifications, height, liveSubmission
  * @returns {Promise<void>} Validation result
  */
 async function verifyAppRegistrationParameters(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const appSpecification = serviceHelper.ensureObject(body);
+  try {
+    const appSpecification = req.body;
 
-      const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-      if (!syncStatus.data.synced) {
-        throw new Error('Daemon not yet synced.');
-      }
-      const daemonHeight = syncStatus.data.height;
+    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+    if (!syncStatus.data.synced) {
+      throw new Error('Daemon not yet synced.');
+    }
+    const daemonHeight = syncStatus.data.height;
 
-      const isEnterprise = Boolean(
-        appSpecification.version >= 8 && appSpecification.enterprise,
-      );
+    const isEnterprise = Boolean(
+      appSpecification.version >= 8 && appSpecification.enterprise,
+    );
 
-      verifyEncryptedSpec(appSpecification);
+    verifyEncryptedSpec(appSpecification);
 
-      // Decrypt enterprise specifications if needed
-      const appSpecDecrypted = await checkAndDecryptAppSpecs(
-        appSpecification,
-        {
-          daemonHeight,
-          owner: appSpecification.owner,
-        },
-      );
+    // Decrypt enterprise specifications if needed
+    const appSpecDecrypted = await checkAndDecryptAppSpecs(
+      appSpecification,
+      {
+        daemonHeight,
+        owner: appSpecification.owner,
+      },
+    );
 
-      const appSpecFormatted = specificationFormatter(appSpecDecrypted);
+    const appSpecFormatted = specificationFormatter(appSpecDecrypted);
 
-      // parameters are now proper format and assigned. Check for their validity, if they are within limits, have propper ports, repotag exists, string lengths, specs are ok
-      await verifyAppSpecifications(appSpecFormatted, daemonHeight, true);
+    // parameters are now proper format and assigned. Check for their validity, if they are within limits, have propper ports, repotag exists, string lengths, specs are ok
+    await verifyAppSpecifications(appSpecFormatted, daemonHeight, true);
 
-      // placement feasibility at the front door, while the spec is still
-      // decrypted: an impossible spec is rejected before it is paid for, a
-      // diversity-constrained one is accepted with a warning
-      await placementFeasibility.checkPlacementFeasibility(appSpecFormatted, 'verifyAppRegistrationParameters');
+    // placement feasibility at the front door, while the spec is still
+    // decrypted: an impossible spec is rejected before it is paid for, a
+    // diversity-constrained one is accepted with a warning
+    await placementFeasibility.checkPlacementFeasibility(appSpecFormatted, 'verifyAppRegistrationParameters');
 
-      if (appSpecFormatted.version === 7 && appSpecFormatted.nodes.length > 0) {
-        // eslint-disable-next-line no-restricted-syntax
-        for (const appComponent of appSpecFormatted.compose) {
-          if (appComponent.secrets) {
-            // eslint-disable-next-line no-await-in-loop
-            await imageManager.checkAppSecrets(appSpecFormatted.name, appComponent, appSpecFormatted.owner, true);
-          }
-          if (appComponent.repoauth) {
-            // eslint-disable-next-line no-await-in-loop
-            await imageManager.checkAppRepoauth(appSpecFormatted.name, appComponent, appSpecFormatted.owner, true);
-          }
+    if (appSpecFormatted.version === 7 && appSpecFormatted.nodes.length > 0) {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const appComponent of appSpecFormatted.compose) {
+        if (appComponent.secrets) {
+          // eslint-disable-next-line no-await-in-loop
+          await imageManager.checkAppSecrets(appSpecFormatted.name, appComponent, appSpecFormatted.owner, true);
+        }
+        if (appComponent.repoauth) {
+          // eslint-disable-next-line no-await-in-loop
+          await imageManager.checkAppRepoauth(appSpecFormatted.name, appComponent, appSpecFormatted.owner, true);
         }
       }
-
-      // check if name is not yet registered
-      await registryManager.checkApplicationRegistrationNameConflicts(appSpecFormatted);
-
-      if (isEnterprise) {
-        appSpecFormatted.contacts = [];
-        appSpecFormatted.compose = [];
-      }
-
-      // app is valid and can be registered
-      // respond with formatted specifications
-      const respondPrice = messageHelper.createDataMessage(appSpecFormatted);
-      res.json(respondPrice);
-    } catch (error) {
-      log.warn(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      res.json(errorResponse);
     }
-  });
+
+    // check if name is not yet registered
+    await registryManager.checkApplicationRegistrationNameConflicts(appSpecFormatted);
+
+    if (isEnterprise) {
+      appSpecFormatted.contacts = [];
+      appSpecFormatted.compose = [];
+    }
+
+    // app is valid and can be registered
+    // respond with formatted specifications
+    const respondPrice = messageHelper.createDataMessage(appSpecFormatted);
+    res.json(respondPrice);
+  } catch (error) {
+    log.warn(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    res.json(errorResponse);
+  }
 }
 
 /**
@@ -1690,27 +1682,20 @@ async function validateAppUpdate(appSpecification) {
  * @param {object} res - Response object
  */
 async function verifyAppUpdateApi(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const appSpecification = serviceHelper.ensureObject(serviceHelper.ensureObject(body));
-      const appSpecFormatted = await validateAppUpdate(appSpecification);
-      const respondPrice = messageHelper.createDataMessage(appSpecFormatted);
-      res.json(respondPrice);
-    } catch (error) {
-      log.warn(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      res.json(errorResponse);
-    }
-  });
+  try {
+    const appSpecification = req.body;
+    const appSpecFormatted = await validateAppUpdate(appSpecification);
+    const respondPrice = messageHelper.createDataMessage(appSpecFormatted);
+    res.json(respondPrice);
+  } catch (error) {
+    log.warn(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    res.json(errorResponse);
+  }
 }
 
 module.exports = {

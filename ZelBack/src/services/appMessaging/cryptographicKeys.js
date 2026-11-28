@@ -7,7 +7,6 @@ const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const log = require('../../lib/log');
 const { Privilege, authOf } = require('../utils/privileges');
 const { verifyAppNameAndOwner } = require('../utils/appIdentity');
-const bodyLimit = require('../utils/bodyLimit');
 
 // Check if running on Arcane OS
 const isArcane = Boolean(process.env.FLUXOS_PATH);
@@ -51,46 +50,39 @@ async function getAppPublicKey(fluxID, appName, blockHeight) {
  * @returns {string} Key.
  */
 async function getPublicKey(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-      if (!authorized) {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        return res.json(errMessage);
-      }
-
-      const processedBody = serviceHelper.ensureObject(body);
-      let appSpecification = processedBody;
-      appSpecification = serviceHelper.ensureObject(appSpecification);
-      if (!appSpecification.owner || !appSpecification.name) {
-        throw new Error('Input parameters missing.');
-      }
-      verifyAppNameAndOwner(appSpecification.name, appSpecification.owner);
-      const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-      if (!syncStatus.data.synced) {
-        throw new Error('Daemon not yet synced.');
-      }
-      const daemonHeight = syncStatus.data.height;
-
-      const publicKey = await getAppPublicKey(appSpecification.owner, appSpecification.name, daemonHeight);
-      // respond with formatted specifications
-      const response = messageHelper.createDataMessage(publicKey);
-      return res.json(response);
-    } catch (error) {
-      log.error(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      return res.json(errorResponse);
+  try {
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
+    if (!authorized) {
+      const errMessage = messageHelper.errUnauthorizedMessage();
+      return res.json(errMessage);
     }
-  });
+
+    const processedBody = req.body;
+    let appSpecification = processedBody;
+    appSpecification = serviceHelper.ensureObject(appSpecification);
+    if (!appSpecification.owner || !appSpecification.name) {
+      throw new Error('Input parameters missing.');
+    }
+    verifyAppNameAndOwner(appSpecification.name, appSpecification.owner);
+    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+    if (!syncStatus.data.synced) {
+      throw new Error('Daemon not yet synced.');
+    }
+    const daemonHeight = syncStatus.data.height;
+
+    const publicKey = await getAppPublicKey(appSpecification.owner, appSpecification.name, daemonHeight);
+    // respond with formatted specifications
+    const response = messageHelper.createDataMessage(publicKey);
+    return res.json(response);
+  } catch (error) {
+    log.error(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    return res.json(errorResponse);
+  }
 }
 
 module.exports = {

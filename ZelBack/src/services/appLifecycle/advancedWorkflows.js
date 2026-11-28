@@ -75,7 +75,6 @@ const { AsyncLock } = require('../utils/asyncLock');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
 const admissionQuorum = require('../appMessaging/admissionQuorum');
 const { RemovalOutcome } = require('../utils/removalOutcome');
-const bodyLimit = require('../utils/bodyLimit');
 const { callerAddress } = require('../utils/apiSocket');
 
 const isArcane = Boolean(process.env.FLUXOS_PATH);
@@ -2433,7 +2432,7 @@ async function appendBackupTask(req, res) {
   let leaseToken = null;
   let signal = null;
   try {
-    const processedBody = serviceHelper.ensureObject(req.body);
+    const processedBody = req.body;
     log.info(processedBody);
     // eslint-disable-next-line prefer-destructuring
     appname = processedBody.appname;
@@ -2692,7 +2691,7 @@ async function appendRestoreTask(req, res) {
   let leaseToken = null;
   let signal = null;
   try {
-    const processedBody = serviceHelper.ensureObject(req.body);
+    const processedBody = req.body;
     log.info(processedBody);
     // eslint-disable-next-line prefer-destructuring
     appname = processedBody.appname;
@@ -3365,55 +3364,48 @@ async function updateAppGlobaly(params) {
  * @returns {Promise<void>} Update result
  */
 async function updateAppGlobalyApi(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-      if (!authorized) {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        res.json(errMessage);
-        return;
-      }
-      // eslint-disable-next-line global-require
-      const { peerManager } = require('../utils/peerState');
-      if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
-        throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application update');
-      }
-      if (peerManager.inboundCount < config.fluxapps.minIncoming) {
-        throw new Error('Sorry, This Flux does not have enough incoming peers for safe application update');
-      }
-      admissionQuorum.requireQuorum();
-
-      const processedBody = serviceHelper.ensureObject(body);
-      const hash = await updateAppGlobaly({
-        appSpecification: processedBody.appSpecification,
-        timestamp: processedBody.timestamp,
-        signature: processedBody.signature,
-        type: processedBody.type,
-        version: processedBody.version,
-        client: { remoteAddress: callerAddress(req), headers: req.headers },
-      });
-
-      const responseHash = messageHelper.createDataMessage(hash);
-      res.json(responseHash);
-    } catch (error) {
-      log.warn(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      // Another node may admit it: the status lets a client or balancer move on.
-      if (error instanceof admissionQuorum.AdmissionUnavailableError) res.status(503);
-      // No node of this kind ever admits it.
-      if (error instanceof admissionQuorum.AdmissionNotSupportedError) res.status(501);
-      res.json(errorResponse);
+  try {
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
+    if (!authorized) {
+      const errMessage = messageHelper.errUnauthorizedMessage();
+      res.json(errMessage);
+      return;
     }
-  });
+    // eslint-disable-next-line global-require
+    const { peerManager } = require('../utils/peerState');
+    if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
+      throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application update');
+    }
+    if (peerManager.inboundCount < config.fluxapps.minIncoming) {
+      throw new Error('Sorry, This Flux does not have enough incoming peers for safe application update');
+    }
+    admissionQuorum.requireQuorum();
+
+    const processedBody = req.body;
+    const hash = await updateAppGlobaly({
+      appSpecification: processedBody.appSpecification,
+      timestamp: processedBody.timestamp,
+      signature: processedBody.signature,
+      type: processedBody.type,
+      version: processedBody.version,
+      client: { remoteAddress: callerAddress(req), headers: req.headers },
+    });
+
+    const responseHash = messageHelper.createDataMessage(hash);
+    res.json(responseHash);
+  } catch (error) {
+    log.warn(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    // Another node may admit it: the status lets a client or balancer move on.
+    if (error instanceof admissionQuorum.AdmissionUnavailableError) res.status(503);
+    // No node of this kind ever admits it.
+    if (error instanceof admissionQuorum.AdmissionNotSupportedError) res.status(501);
+    res.json(errorResponse);
+  }
 }
 
 /**

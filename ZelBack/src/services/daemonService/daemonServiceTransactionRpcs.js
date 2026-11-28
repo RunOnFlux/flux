@@ -2,7 +2,6 @@ const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
 const daemonServiceBlockchainRpcs = require('./daemonServiceBlockchainRpcs');
-const bodyLimit = require('../utils/bodyLimit');
 
 let response = messageHelper.createErrorMessage();
 
@@ -54,41 +53,34 @@ async function createRawTransaction(req, res) {
  * @returns {object} Message.
  */
 async function createRawTransactionPost(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
+  const processedBody = req.body;
+  let { transactions } = processedBody;
+  let { addresses } = processedBody;
+  let { locktime } = processedBody;
+  locktime = locktime || 0;
+  const blockcount = await daemonServiceBlockchainRpcs.getBlockCount().catch((error) => {
+    response = messageHelper.createErrorMessage(error.message, error.name, error.code);
   });
-  req.on('end', async () => {
-    const processedBody = serviceHelper.ensureObject(body);
-    let { transactions } = processedBody;
-    let { addresses } = processedBody;
-    let { locktime } = processedBody;
-    locktime = locktime || 0;
-    const blockcount = await daemonServiceBlockchainRpcs.getBlockCount().catch((error) => {
-      response = messageHelper.createErrorMessage(error.message, error.name, error.code);
-    });
-    if (!blockcount) {
-      // getBlockCount rejected the promise - return error message
-      return res.json(response);
-    }
-    const defaultExpiryHeight = blockcount + 20;
-    let { expiryheight } = processedBody;
-    expiryheight = expiryheight || defaultExpiryHeight;
-
-    locktime = serviceHelper.ensureNumber(locktime);
-    expiryheight = serviceHelper.ensureNumber(expiryheight);
-    const rpccall = 'createRawTransaction';
-    let rpcparameters = [];
-    if (transactions && addresses) {
-      transactions = serviceHelper.ensureObject(transactions);
-      addresses = serviceHelper.ensureObject(addresses);
-      rpcparameters = [transactions, addresses, locktime, expiryheight];
-    }
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
+  if (!blockcount) {
+    // getBlockCount rejected the promise - return error message
     return res.json(response);
-  });
+  }
+  const defaultExpiryHeight = blockcount + 20;
+  let { expiryheight } = processedBody;
+  expiryheight = expiryheight || defaultExpiryHeight;
+
+  locktime = serviceHelper.ensureNumber(locktime);
+  expiryheight = serviceHelper.ensureNumber(expiryheight);
+  const rpccall = 'createRawTransaction';
+  let rpcparameters = [];
+  if (transactions && addresses) {
+    transactions = serviceHelper.ensureObject(transactions);
+    addresses = serviceHelper.ensureObject(addresses);
+    rpcparameters = [transactions, addresses, locktime, expiryheight];
+  }
+  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
+
+  return res.json(response);
 }
 
 /**
@@ -118,24 +110,17 @@ async function decodeRawTransaction(req, res) {
  * @returns {object} Message.
  */
 async function decodeRawTransactionPost(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    const processedBody = serviceHelper.ensureObject(body);
-    const { hexstring } = processedBody;
+  const processedBody = req.body;
+  const { hexstring } = processedBody;
 
-    const rpccall = 'decodeRawTransaction';
-    let rpcparameters = [];
-    if (hexstring) {
-      rpcparameters = [hexstring];
-    }
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
+  const rpccall = 'decodeRawTransaction';
+  let rpcparameters = [];
+  if (hexstring) {
+    rpcparameters = [hexstring];
+  }
+  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
 
-    return res.json(response);
-  });
+  return res.json(response);
 }
 
 /**
@@ -165,24 +150,17 @@ async function decodeScript(req, res) {
  * @returns {object} Message.
  */
 async function decodeScriptPost(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    const processedBody = serviceHelper.ensureObject(body);
-    const { hex } = processedBody;
+  const processedBody = req.body;
+  const { hex } = processedBody;
 
-    const rpccall = 'decodeScript';
-    let rpcparameters = [];
-    if (hex) {
-      rpcparameters = [hex];
-    }
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
+  const rpccall = 'decodeScript';
+  let rpcparameters = [];
+  if (hex) {
+    rpcparameters = [hex];
+  }
+  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
 
-    return res.json(response);
-  });
+  return res.json(response);
 }
 
 
@@ -240,27 +218,20 @@ async function sendRawTransaction(req, res) {
  * @returns {object} Message.
  */
 async function sendRawTransactionPost(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    const processedBody = serviceHelper.ensureObject(body);
-    const { hexstring } = processedBody;
-    let { allowhighfees } = processedBody;
-    allowhighfees = allowhighfees ?? false;
+  const processedBody = req.body;
+  const { hexstring } = processedBody;
+  let { allowhighfees } = processedBody;
+  allowhighfees = allowhighfees ?? false;
 
-    const rpccall = 'sendRawTransaction';
-    let rpcparameters = [];
-    if (hexstring) {
-      allowhighfees = serviceHelper.ensureBoolean(allowhighfees);
-      rpcparameters = [hexstring, allowhighfees];
-    }
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
+  const rpccall = 'sendRawTransaction';
+  let rpcparameters = [];
+  if (hexstring) {
+    allowhighfees = serviceHelper.ensureBoolean(allowhighfees);
+    rpcparameters = [hexstring, allowhighfees];
+  }
+  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
 
-    return res.json(response);
-  });
+  return res.json(response);
 }
 
 
