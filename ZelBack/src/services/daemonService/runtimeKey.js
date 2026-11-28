@@ -25,14 +25,10 @@ const RENEW_MS = 24 * 60 * 60 * 1000;
 // How often the certificate is looked at: whether it is due, and whether the
 // chain now records another node key than the one that signed it.
 const CHECK_MS = 60 * 1000;
-// After the node key changes, nothing is signed for this long: a peer's copy of
-// the node list may be this stale, and could not yet check the new certificate.
-const QUIET_MS = 120 * 1000;
 const RPC_METHOD_NOT_FOUND = -32601;
 
 let key = null;
 let certificate = null;
-let quietUntil = 0;
 let timer = null;
 
 /**
@@ -51,9 +47,6 @@ function runtimeKey() {
 /**
  * Asks fluxd for a certificate for the runtime key, and keeps it once it checks
  * out: signed by the node key fluxd names, for the expiry fluxd names.
- *
- * A certificate by another node key than the one before it starts the quiet
- * time.
  * @param {number} [now]
  * @returns {Promise<boolean|null>} True when a certificate was taken; false when
  *   fluxd gave none that checks out, or certifies on a socket FluxOS cannot open;
@@ -86,10 +79,7 @@ async function certify(now = Date.now()) {
     return false;
   }
 
-  if (certificate && certificate.nodeKey !== nodeKey) {
-    quietUntil = now + QUIET_MS;
-    log.info(`runtimeKey - the node key changed; signing again in ${QUIET_MS / 1000} s`);
-  }
+  if (certificate && certificate.nodeKey !== nodeKey) log.info('runtimeKey - the node key changed; the certificate is the new key\'s');
   certificate = {
     collateral, cert, nodeKey, notAfter, takenAt: now,
   };
@@ -133,11 +123,10 @@ function collateral() {
  * runtime key's signature.
  * @param {number} [now]
  * @returns {{from: string, cert: string, sign: (message: string) => string}|null}
- *   Null where there is no certificate in its life, and through the quiet time
- *   after a node key change.
+ *   Null where there is no certificate in its life.
  */
 function signer(now = Date.now()) {
-  if (!certificate || now < quietUntil || Math.floor(now / 1000) > certificate.notAfter) return null;
+  if (!certificate || Math.floor(now / 1000) > certificate.notAfter) return null;
   const { privateKey } = runtimeKey();
   return {
     from: certificate.collateral,
@@ -167,12 +156,10 @@ function stop() {
   timer = null;
   key = null;
   certificate = null;
-  quietUntil = 0;
 }
 
 module.exports = {
   CHECK_MS,
-  QUIET_MS,
   RENEW_MS,
   certified,
   certify,

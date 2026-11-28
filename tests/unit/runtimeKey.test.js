@@ -163,7 +163,7 @@ describe('runtimeKey', () => {
       clock.now = NOW + runtimeKey.RENEW_MS;
       await runtimeKey.refresh(clock.now);
       expect(certifications()).to.equal(2);
-      expect(runtimeKey.signer(clock.now), 'a renewal by the same node key has no quiet time').to.not.equal(null);
+      expect(runtimeKey.signer(clock.now)).to.not.equal(null);
     });
 
     it('keeps the certificate it has, and asks again, when a renewal fails', async () => {
@@ -178,7 +178,7 @@ describe('runtimeKey', () => {
       expect(runtimeKey.signer(later + runtimeKey.CHECK_MS).cert).to.equal(cert);
     });
 
-    it('takes a new certificate when fluxd\'s status shows another node key, and is quiet for 120 s', async () => {
+    it('takes a new certificate when fluxd\'s status shows another node key, and signs under it at once', async () => {
       await runtimeKey.refresh(NOW);
       const { cert } = runtimeKey.signer(NOW);
 
@@ -187,9 +187,7 @@ describe('runtimeKey', () => {
       await runtimeKey.refresh(changed);
 
       expect(certifications()).to.equal(2);
-      expect(runtimeKey.signer(changed)).to.equal(null);
-      expect(runtimeKey.signer(changed + runtimeKey.QUIET_MS - 1)).to.equal(null);
-      const signer = runtimeKey.signer(changed + runtimeKey.QUIET_MS);
+      const signer = runtimeKey.signer(changed);
       expect(signer.cert).to.not.equal(cert);
       expect(runtimeCertificate.signer(signer.cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey).to.equal(publicOf(nodeKeyB));
     });

@@ -17,7 +17,6 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
 const { isAppRunningEntry } = require('../utils/broadcastShape');
 const appPlacements = require('../appManagement/appPlacements');
-const { QUIET_MS } = require('../daemonService/runtimeKey');
 const { ANNOUNCE_INTERVAL_MS } = require('../utils/appConstants');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
@@ -46,12 +45,6 @@ const cycleLock = globalState.announceCycle;
 // it rather than returning while it is still running. A teardown that returns
 // before the thing is torn down is the same lie as a stop that does not stop.
 let cycleFinished = Promise.resolve();
-
-// How soon a cycle that could not sign is run again: past the time a node signs
-// nothing after its node key changes (daemonService/runtimeKey.js QUIET_MS).
-const UNSIGNED_RETRY_MS = QUIET_MS + 30 * 1000;
-// Whether the cycle that last ran announced nothing for want of a signature.
-let cycleUnsigned = false;
 
 /**
  * Schedule the next announcement so that the PERIOD is fixed, rather than the
@@ -95,13 +88,9 @@ function scheduleNextBroadcast(startedAt) {
 
   // Clamped at zero rather than scheduled into the past. A cycle that outran
   // its interval runs again immediately, which is the most the node can do.
-  // A cycle that could not sign runs again once a certificate's quiet time is
-  // over, not an interval later: the announcement it skipped is the one that
-  // keeps this node's location rows alive.
-  const interval = cycleUnsigned ? Math.min(ANNOUNCE_INTERVAL_MS, UNSIGNED_RETRY_MS) : ANNOUNCE_INTERVAL_MS;
   broadcastTimer = setTimeout(() => {
     checkAndNotifyPeersOfRunningApps();
-  }, Math.max(0, interval - elapsedMs));
+  }, Math.max(0, ANNOUNCE_INTERVAL_MS - elapsedMs));
 }
 
 /**
@@ -183,7 +172,6 @@ async function checkAndNotifyPeersOfRunningApps() {
   // Taken before any work, so the schedule below subtracts the WHOLE cycle -
   // including the paths that give up early, which cost time too.
   const startedAt = process.hrtime.bigint();
-  cycleUnsigned = false;
   let locked = false;
   try {
     // Observation only. The lock taken below is what a caller waiting on a cycle
@@ -322,7 +310,6 @@ async function checkAndNotifyPeersOfRunningApps() {
       const signer = await nodeSigner();
       if (!signer) {
         log.warn('checkAndNotifyPeersOfRunningApps - this node cannot sign as itself; its running apps are not announced');
-        cycleUnsigned = true;
         return;
       }
       // Every peer applies the same rule to the message as this store does, so a

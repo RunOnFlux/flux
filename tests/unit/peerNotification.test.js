@@ -631,36 +631,6 @@ describe('peerNotification tests', () => {
       clock = null;
     });
 
-    // A node signs nothing for two minutes after its node key changes. The
-    // announcement that falls in them is the one that keeps its rows alive.
-    it('announces 150 s after a cycle that could not sign, not an interval later, and keeps to the interval from then', async () => {
-      nodeSignerStub.resolves(null);
-      await runOneCycle({});
-      expect(sendToAllStub.callCount).to.equal(0);
-      nodeSignerStub.resolves({ pubKey: '04', sign: () => 'sig' });
-
-      await clock.tickAsync(149_999);
-      expect(sendToAllStub.callCount, 'announced before the quiet time was over').to.equal(0);
-      await clock.tickAsync(1);
-      expect(sendToAllStub.callCount, 'waited a whole interval to announce what it could not sign').to.equal(1);
-
-      await clock.tickAsync(3_599_999);
-      expect(sendToAllStub.callCount, 'went on announcing at the retry\'s pace').to.equal(1);
-      await clock.tickAsync(1);
-      expect(sendToAllStub.callCount).to.equal(2);
-    });
-
-    it('waits no longer than its interval after a cycle that could not sign, where the interval is the shorter', async () => {
-      nodeSignerStub.resolves(null);
-      await runOneCycle({ announceIntervalMs: 30000 });
-      nodeSignerStub.resolves({ pubKey: '04', sign: () => 'sig' });
-
-      await clock.tickAsync(29_999);
-      expect(sendToAllStub.callCount).to.equal(0);
-      await clock.tickAsync(1);
-      expect(sendToAllStub.callCount).to.equal(1);
-    });
-
     it('subtracts the time the cycle took from the wait for the next one', async () => {
       await runOneCycle({ announceIntervalMs: 30000, cycleMs: 20000 });
       const announced = sendToAllStub.callCount;

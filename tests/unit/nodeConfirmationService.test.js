@@ -156,6 +156,24 @@ describe('nodeConfirmationService', () => {
       expect(service.canSendMessages()).to.be.false;
     });
 
+    // An owner binds or renews the node's keys: the chain records another node
+    // key for it, fluxd reports that key, and the list comes to show it.
+    it('can be heard again once the list shows the node key the chain changed this node to', async () => {
+      setupConfirmed();
+      await service.start();
+      expect(service.canSendMessages()).to.be.true;
+
+      getFluxnodeBySocketAddressStub.resolves({ pubkey: '02thenewnodekey' });
+      listUpdated();
+      await clock.tickAsync(0);
+      expect(service.canSendMessages(), 'heard under a key the list no longer shows').to.be.false;
+
+      getFluxNodePublicKeyStub.resolves('02thenewnodekey');
+      listUpdated();
+      await clock.tickAsync(0);
+      expect(service.canSendMessages(), 'held to the key it had at start').to.be.true;
+    });
+
     it('should return false when confirmed but IP detection fails', async () => {
       getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED' } });
       getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
