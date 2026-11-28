@@ -11,8 +11,9 @@
  * verifies a grant on every route that carries one; `teamApproval` says whether
  * a caller whose authority here is the flux team's also needs a wallet-signed
  * approval for this request (the routes that change something), and `scope`
- * names the delegation scope an app route admits. A route with no scope cannot
- * be delegated.
+ * names the delegation scope an app route admits (a route with no scope cannot
+ * be delegated), and `signedUrl` that the route takes a grant in its URL, which
+ * only file downloads opened as links do.
  */
 
 const daemonServiceAddressRpcs = require('./services/daemonService/daemonServiceAddressRpcs');
@@ -83,6 +84,14 @@ const TEAM_APPROVAL = Object.freeze({ teamApproval: true });
  * @returns {{scope: string, teamApproval: boolean}}
  */
 const app = (scope, teamApproval) => Object.freeze({ scope, teamApproval });
+// A file download a browser opens as a link: it may carry its grant as a signed URL.
+const DOWNLOAD = Object.freeze({ teamApproval: false, signedUrl: true });
+/**
+ * An app file download a delegation within `scope` admits, which may carry its grant as a signed URL.
+ * @param {'view'|'control'|'files'|'console'} scope
+ * @returns {{scope: string, teamApproval: boolean, signedUrl: boolean}}
+ */
+const download = (scope) => Object.freeze({ scope, teamApproval: false, signedUrl: true });
 
 module.exports = [
   // GET PUBLIC methods
@@ -354,7 +363,7 @@ module.exports = [
   { method: 'get', path: '/backup/getremotefilesize/:fileurl?/:multiplier?/:decimal?/:number?/:appname?', auth: app('view', false), module: backupRestoreService, fn: 'getRemoteFileSize' },
   { method: 'get', path: '/backup/getlocalbackuplist/:path?/:multiplier?/:decimal?/:number?/:appname?', auth: app('view', false), module: backupRestoreService, fn: 'getLocalBackupList' },
   { method: 'get', path: '/backup/removebackupfile/:filepath?/:appname?', auth: app('files', true), module: backupRestoreService, fn: 'removeBackupFile' },
-  { method: 'get', path: '/backup/downloadlocalfile/:filepath?/:appname?', auth: app('files', false), module: backupRestoreService, fn: 'downloadLocalFile' },
+  { method: 'get', path: '/backup/downloadlocalfile/:filepath?/:appname?', auth: download('files'), module: backupRestoreService, fn: 'downloadLocalFile' },
   { method: 'post', path: '/apps/appendbackuptask', auth: app('files', true), module: advancedWorkflows, fn: 'appendBackupTask' },
   { method: 'post', path: '/apps/appendrestoretask', auth: app('files', true), module: advancedWorkflows, fn: 'appendRestoreTask' },
   { method: 'post', path: '/ioutils/fileupload/:type?/:appname?/:component?/:folder?/:filename?', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'uploadAppsFiles' },
@@ -543,7 +552,7 @@ module.exports = [
   // release let them put on the node. Read only, and the node's operator only -
   // the token that served a file to whoever held the link is gone with the rest.
   { method: 'get', path: '/apps/fluxshare/getfolder/:folder?', auth: NO_APPROVAL, module: fluxshareService, fn: 'fluxShareGetFolder' },
-  { method: 'get', path: '/apps/fluxshare/getfile/:file?', auth: NO_APPROVAL, module: fluxshareService, fn: 'fluxShareDownloadFile' },
+  { method: 'get', path: '/apps/fluxshare/getfile/:file?', auth: DOWNLOAD, module: fluxshareService, fn: 'fluxShareDownloadFile' },
   // Handing the file operation image to a node that cannot reach the registry.
   // Open to other Flux nodes rather than to an owner: it carries no app data,
   // and a node needing it has nobody to authenticate as.
@@ -587,8 +596,8 @@ module.exports = [
   { method: 'post', path: '/apps/copyobject', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'copyAppsObject' },
   { method: 'post', path: '/apps/compressobject', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'compressAppsObject' },
   { method: 'post', path: '/apps/extractobject', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'extractAppsObject' },
-  { method: 'get', path: '/apps/downloadfile/:appname?/:component?/:file?', auth: app('files', false), module: fileSystemManager, fn: 'downloadAppsFile' },
-  { method: 'get', path: '/apps/downloadfolder/:appname?/:component?/:folder?', auth: app('files', false), module: fileSystemManager, fn: 'downloadAppsFolder' },
+  { method: 'get', path: '/apps/downloadfile/:appname?/:component?/:file?', auth: download('files'), module: fileSystemManager, fn: 'downloadAppsFile' },
+  { method: 'get', path: '/apps/downloadfolder/:appname?/:component?/:folder?', auth: download('files'), module: fileSystemManager, fn: 'downloadAppsFolder' },
   { method: 'get', path: '/explorer/issynced', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'isExplorerSynced' },
   { method: 'get', path: '/flux/eventstream', auth: NO_APPROVAL, module: fluxEventBus, fn: 'sseHandler' },
   // Cadence, read rather than streamed - see the rule at the top of
