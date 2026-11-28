@@ -23,37 +23,44 @@ async function getFluxMessageSignature(message, privatekey) {
  * signer's own warning did not. A caller handed null sends nothing.
  *
  * @param {object|string} dataToBroadcast
- * @param {string} [privatekey] - an explicit key, otherwise the daemon config's
+ * @param {string} [privatekey] - an explicit node key, otherwise this node's
  * @returns {Promise<string|null>} the message to put on the wire
  */
 async function serialiseAndSignFluxBroadcast(dataToBroadcast, privatekey) {
   const signer = await nodeSigner(privatekey);
   if (!signer) return null;
 
-  const version = 1;
+  const { version } = signer;
   const timestamp = Date.now();
   const message = serviceHelper.ensureString(dataToBroadcast);
-  const signature = await signer.sign(version + message + timestamp);
+  const signature = await signer.sign(version === 2 ? version + signer.from + message + timestamp : version + message + timestamp);
   if (!signature) return null;
 
   return JSON.stringify({
     version,
     timestamp,
-    pubKey: signer.pubKey,
+    ...(version === 2 ? { from: signer.from, cert: signer.cert } : { pubKey: signer.pubKey }),
     signature,
     data: dataToBroadcast,
   });
 }
 
 /**
- * What signs a broadcast. A frame's other fields are its sender's alone, so nothing
- * a node keeps or passes on carries them.
+ * What signs a broadcast: the sender's collateral and certificate in version 2,
+ * its public key in version 1. A frame's other fields are its sender's alone, so
+ * nothing a node keeps or passes on carries them.
  * @param {object} frame
- * @returns {{version: number, timestamp: number, pubKey: string, signature: string}}
+ * @returns {{version: number, timestamp: number, pubKey: string, signature: string}
+ *   |{version: 2, timestamp: number, from: string, cert: string, signature: string}}
  */
 function envelopeOf({
-  version, timestamp, pubKey, signature,
+  version, timestamp, pubKey, from, cert, signature,
 }) {
+  if (version === 2) {
+    return {
+      version, timestamp, from, cert, signature,
+    };
+  }
   return {
     version, timestamp, pubKey, signature,
   };
