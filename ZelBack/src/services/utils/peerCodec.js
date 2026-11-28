@@ -13,6 +13,7 @@
  * Type 0x21 — requestAppRunning   [type:1][sinceTs:8]          = 9 bytes
  * Type 0x22 — requestAppInstalling [type:1][sinceTs:8]         = 9 bytes
  * Type 0x23 — requestAppInstallingErrors [type:1][sinceTs:8]  = 9 bytes
+ * Type 0x24 — requestSessionRevocations [type:1][sinceTs:8]   = 9 bytes
  * Type 0x30 — linkNonce           signed, see Link handshake below
  * Type 0x31 — linkConfirm         signed, see Link handshake below
  * Type 0x32 — linkNoConfirm       signed, see Link handshake below
@@ -34,6 +35,7 @@ const MSG_TYPE = Object.freeze({
   REQUEST_APP_RUNNING: 0x21,
   REQUEST_APP_INSTALLING: 0x22,
   REQUEST_APP_INSTALLING_ERRORS: 0x23,
+  REQUEST_SESSION_REVOCATIONS: 0x24,
   LINK_NONCE: 0x30,
   LINK_CONFIRM: 0x31,
   LINK_NO_CONFIRM: 0x32,
@@ -379,6 +381,10 @@ function encodeRequestAppInstallingErrors(sinceTimestamp, requestTimestamp, pubk
   return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, sinceTimestamp, requestTimestamp, pubkey, signature);
 }
 
+function encodeRequestSessionRevocations(sinceTimestamp, requestTimestamp, pubkey, signature) {
+  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_SESSION_REVOCATIONS, sinceTimestamp, requestTimestamp, pubkey, signature);
+}
+
 // --- Link handshake ---
 // Version 1: [type:1][timestamp:8][value:32][keyLen:1][key:var][sigLen:1][signature:var]
 // Version 2: [type:1][timestamp:8][value:32][txid:32][index:4][cert:69][signature:65]
@@ -513,6 +519,7 @@ module.exports = {
   encodeRequestAppRunning,
   encodeRequestAppInstalling,
   encodeRequestAppInstallingErrors,
+  encodeRequestSessionRevocations,
   LINK_FRAME_MAX_BYTES,
   isLinkFrame,
   encodeLinkFrame,
