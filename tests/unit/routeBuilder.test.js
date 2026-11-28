@@ -15,6 +15,8 @@ function clearCache() {
   apicache.getIndex().all.forEach((key) => apicache.clear(key));
 }
 
+const NONE = Object.freeze({ teamApproval: false });
+
 function appWith(table) {
   const app = express();
   // express logs a handler's error to stderr outside test mode
@@ -48,6 +50,7 @@ describe('routeBuilder', () => {
     const chain = chainFor({
       method: 'get',
       path: '/x',
+      auth: NONE,
       guards: ['rejectQueryParameters', 'requireBootSettled'],
       cache: '30 seconds',
       limit: 'permanentMessageQuery',
@@ -63,11 +66,11 @@ describe('routeBuilder', () => {
   });
 
   it('registers only the handler for a route with no guard, cache or limit', () => {
-    expect(chainFor({ method: 'get', path: '/x', module: handlers, fn: 'answer' })).to.have.length(1);
+    expect(chainFor({ method: 'get', path: '/x', auth: NONE, module: handlers, fn: 'answer' })).to.have.length(1);
   });
 
   it('reads the handler function from its module on every call', async () => {
-    const app = appWith([{ method: 'get', path: '/live', module: handlers, fn: 'answer' }]);
+    const app = appWith([{ method: 'get', path: '/live', auth: NONE, module: handlers, fn: 'answer' }]);
     expect((await request(app).get('/live')).body).to.deep.equal({ answered: 'answer' });
 
     handlers.answer = (req, res) => res.json({ answered: 'replaced' });
@@ -76,13 +79,13 @@ describe('routeBuilder', () => {
   });
 
   it('answers 500 for a handler that rejects, rather than dropping the promise', async () => {
-    const app = appWith([{ method: 'get', path: '/fails', module: handlers, fn: 'reject' }]);
+    const app = appWith([{ method: 'get', path: '/fails', auth: NONE, module: handlers, fn: 'reject' }]);
 
     expect((await request(app).get('/fails')).status).to.equal(500);
   });
 
   it('answers a cached route from its cache, without calling the handler again', async () => {
-    const app = appWith([{ method: 'get', path: '/cached', cache: '30 seconds', module: handlers, fn: 'answer' }]);
+    const app = appWith([{ method: 'get', path: '/cached', auth: NONE, cache: '30 seconds', module: handlers, fn: 'answer' }]);
 
     await request(app).get('/cached');
     await request(app).get('/cached');
@@ -92,7 +95,7 @@ describe('routeBuilder', () => {
 
   it('answers a route declaring its query parameters from one cached answer per value of them, and refuses any other parameter', async () => {
     const app = appWith([{
-      method: 'get', path: '/read', cache: { duration: '30 seconds', query: ['owner'] }, module: handlers, fn: 'answer',
+      method: 'get', path: '/read', auth: NONE, cache: { duration: '30 seconds', query: ['owner'] }, module: handlers, fn: 'answer',
     }]);
 
     await request(app).get('/read?owner=a').expect(200);
@@ -106,7 +109,7 @@ describe('routeBuilder', () => {
 
   it('answers a route keeping its answers in a group anew once the group changes', async () => {
     const app = appWith([{
-      method: 'get', path: '/grouped', cache: { duration: '30 seconds', group: 'routeBuilderTest' }, module: handlers, fn: 'answer',
+      method: 'get', path: '/grouped', auth: NONE, cache: { duration: '30 seconds', group: 'routeBuilderTest' }, module: handlers, fn: 'answer',
     }]);
 
     await request(app).get('/grouped');
@@ -120,21 +123,29 @@ describe('routeBuilder', () => {
 
   it('refuses to register a route whose cache names an option cache does not take, or no duration', () => {
     expect(() => chainFor({
-      method: 'get', path: '/x', cache: { duration: '30 seconds', querry: ['a'] }, module: handlers, fn: 'answer',
+      method: 'get', path: '/x', auth: NONE, cache: { duration: '30 seconds', querry: ['a'] }, module: handlers, fn: 'answer',
     })).to.throw(/GET \/x declares a cache other than a duration and its query and group/);
     expect(() => chainFor({
-      method: 'get', path: '/x', cache: { query: ['a'] }, module: handlers, fn: 'answer',
+      method: 'get', path: '/x', auth: NONE, cache: { query: ['a'] }, module: handlers, fn: 'answer',
     })).to.throw(/GET \/x declares a cache other than a duration and its query and group/);
   });
 
+  it('refuses to register a route that declares no auth, or one it does not understand', () => {
+    const route = { method: 'get', path: '/x', module: handlers, fn: 'answer' };
+    for (const auth of [undefined, {}, { teamApproval: 'yes' }, { teamApproval: false, scope: 'admin' }, { teamApproval: false, other: 1 }]) {
+      expect(() => chainFor({ ...route, auth }), JSON.stringify(auth)).to.throw(/GET \/x declares no valid auth/);
+    }
+    expect(() => chainFor({ ...route, auth: { teamApproval: true, scope: 'files' } })).to.not.throw();
+  });
+
   it('refuses to register a route naming an unknown guard, an unknown limit, or a function its module lacks', () => {
-    expect(() => chainFor({ method: 'get', path: '/x', guards: ['noSuchGuard'], module: handlers, fn: 'answer' }))
+    expect(() => chainFor({ method: 'get', path: '/x', auth: NONE, guards: ['noSuchGuard'], module: handlers, fn: 'answer' }))
       .to.throw(/GET \/x names unknown guard noSuchGuard/);
-    expect(() => chainFor({ method: 'get', path: '/x', limit: 'noSuchLimit', module: handlers, fn: 'answer' }))
+    expect(() => chainFor({ method: 'get', path: '/x', auth: NONE, limit: 'noSuchLimit', module: handlers, fn: 'answer' }))
       .to.throw(/GET \/x names unknown limit noSuchLimit/);
-    expect(() => chainFor({ method: 'post', path: '/x', module: handlers, fn: 'missing' }))
+    expect(() => chainFor({ method: 'post', path: '/x', auth: NONE, module: handlers, fn: 'missing' }))
       .to.throw(/POST \/x names missing/);
-    expect(() => chainFor({ method: 'post', path: '/x', fn: 'answer' }))
+    expect(() => chainFor({ method: 'post', path: '/x', auth: NONE, fn: 'answer' }))
       .to.throw(/POST \/x names answer/);
   });
 });
