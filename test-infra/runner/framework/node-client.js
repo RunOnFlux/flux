@@ -415,6 +415,8 @@ export function nodeClient(nodeNum) {
         'ephemeralSync:allComplete',
         // one stream synced from enough peers
         'ephemeralSync:streamComplete',
+        // a session revocation new to this node, recorded from gossip
+        'session:revocationRecorded',
         'sync:refused',
         'ephemeralSync:peerTimedOut',
         'ephemeralSync:peerUnverified',

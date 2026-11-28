@@ -3539,6 +3539,7 @@ describe('fluxCommunication tests', () => {
       ['appinstalling', 'fluxappinstallingsync', 'handleAppInstallingSyncResponse'],
       ['apperrors', 'fluxappinstallingerrorssync', 'handleAppInstallingErrorsSyncResponse'],
       ['apptemp', 'fluxapptempsync', 'handleTempSyncResponse'],
+      ['sessionrevocations', 'fluxsessionrevocationssync', 'handleSessionRevocationsSyncResponse'],
     ];
 
     cases.forEach(([syncType, wireType, fn]) => {
@@ -4220,6 +4221,58 @@ describe('fluxCommunication tests', () => {
 
       sinon.assert.notCalled(relayed);
       sinon.assert.notCalled(taken);
+    });
+  });
+
+  describe('handleSessionRevocationsSyncResponse', () => {
+    const PEER_SOCKET = { key: '10.0.0.7:16127', connectionId: 3 };
+    const answer = (messages, done = true) => ({ data: { type: 'fluxsessionrevocationssync', messages, done } });
+    let completions;
+    let writeFailures;
+    const onComplete = (stream, peerKey) => completions.push({ stream, peerKey });
+    const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
+
+    beforeEach(() => {
+      completions = [];
+      writeFailures = [];
+      sinon.stub(peerManager, 'isSyncResponseWanted').returns(true);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+    });
+
+    afterEach(() => {
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+      sinon.restore();
+    });
+
+    it('records each line it is sent, as a gossiped revocation is recorded, and counts the answer', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'A' }, { line: 'b', sig: 'B' }]), PEER_SOCKET);
+
+      expect(record.getCalls().map((call) => call.args[0])).to.deep.equal([{ line: 'a', sig: 'A' }, { line: 'b', sig: 'B' }]);
+      expect(completions).to.deep.equal([{ stream: 'sessionrevocations', peerKey: PEER_SOCKET.key }]);
+    });
+
+    it('takes the rest of an answer past a line that does not verify', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation');
+      record.onFirstCall().resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      record.onSecondCall().resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'X' }, { line: 'b', sig: 'B' }]), PEER_SOCKET);
+
+      sinon.assert.calledTwice(record);
+      expect(completions).to.have.lengthOf(1);
+    });
+
+    it('ends the request for the session log when a line could not be recorded', async () => {
+      sinon.stub(sessionRevocations, 'recordRevocation').rejects(new Error('operation exceeded time limit'));
+
+      await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'A' }]), PEER_SOCKET);
+
+      expect(writeFailures).to.deep.equal([{ stream: 'sessionrevocations', peerKey: PEER_SOCKET.key }]);
+      expect(completions).to.deep.equal([]);
     });
   });
 

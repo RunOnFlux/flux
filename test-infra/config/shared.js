@@ -2,9 +2,10 @@ module.exports = {
   testEventStream: true,
   logConsole: true,
   fluxTeamFluxID: '19J4Ef396goaQhrqgNLTFvtCXYqjFAx2Js',
-  // The session log starts below the harness chain's first block, as every gate
-  // does (framework/chain-start.cjs).
-  sessionRevocationsFromHeight: 2951000,
+  // The session log starts a few blocks after the harness chain's first block
+  // (framework/chain-start.cjs), so the fleet is running when it starts and holds it
+  // from then on, as a network does when its release sets the height ahead.
+  sessionRevocationsFromHeight: 2952005,
   daemon: { host: '25.192.0.3' },
   benchmark: { host: '25.192.0.3' },
   // upnpService builds its client at module load, and with no gateway URL the client
