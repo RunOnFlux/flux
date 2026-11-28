@@ -390,6 +390,8 @@ export function nodeClient(nodeNum) {
         'ephemeralSync:requested',
         'ephemeralSync:peerComplete',
         'ephemeralSync:allComplete',
+        // one stream synced from enough peers
+        'ephemeralSync:streamComplete',
         'sync:refused',
         'ephemeralSync:peerTimedOut',
         'ephemeralSync:peerUnverified',
