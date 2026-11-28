@@ -1096,6 +1096,25 @@ describe('appQueryService tests', () => {
         sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: collateral, asker: FROM }), { socketAddress: FROM, addressed: true });
       });
 
+      it('has its answer name the node that asked, once that node\'s signature is checked, and nobody for a caller with privilege', async () => {
+        holder();
+        const collateral = `${'c1'.repeat(32)}:0`;
+        const signed = {
+          version: 2, pubKey: undefined, from: collateral, cert: 'a-certificate', asker: FROM,
+        };
+
+        await appQueryService.folderRecords(request(signed));
+        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(collateral);
+
+        verificationHelperStub.verifyPrivilege.resolves(true);
+        await appQueryService.folderRecords(request(signed));
+        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(undefined);
+
+        verificationHelperStub.verifyPrivilege.resolves(false);
+        await appQueryService.folderRecords(request());
+        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(undefined);
+      });
+
       it('leaves out an item this node has no record of', async () => {
         holder();
         syncthingServiceStub.getDbFile.resolves({});
@@ -1356,7 +1375,8 @@ describe('appQueryService tests', () => {
 
         const result = await appQueryService.promotedFolderHoldings({ body });
 
-        sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'promoted', body);
+        // A version 1 request names no collateral for the answer to carry.
+        sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'promoted', body, undefined);
         expect(seal.firstCall.args[0]).to.have.keys('ready', 'folders', 'notLookedAt', 'heldOut', 'volumeGone', 'published', 'holding', 'seeding');
         expect(result.sealed).to.equal(true);
       });

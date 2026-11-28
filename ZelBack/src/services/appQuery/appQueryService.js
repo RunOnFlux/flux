@@ -600,6 +600,17 @@ function callerOf(body) {
   return body.version === 2 ? body.asker : body.from;
 }
 
+/**
+ * The collateral a version 2 request's signer is listed under, once the
+ * request's signature has been checked: who a signed answer to it is for.
+ * @param {object} body The request body.
+ * @param {boolean} signatureChecked Whether callerIsFluxnode took the request.
+ * @returns {string|undefined}
+ */
+function provenAsker(body, signatureChecked) {
+  return signatureChecked && body.version === 2 && !body.pubKey ? body.from : undefined;
+}
+
 async function callerHoldsFolder(req, body) {
   const { folder } = body;
   const from = callerOf(body);
@@ -664,7 +675,7 @@ async function folderRecords(req, res) {
           if (local) records[item] = { deleted: local.deleted === true, version: local.version };
         });
       }
-      const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.FOLDER_RECORDS, body);
+      const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.FOLDER_RECORDS, body, provenAsker(body, authorized !== true));
       const response = messageHelper.createDataMessage(await seal({ folder, records }));
       return res ? res.json(response) : response;
     } finally {
@@ -972,7 +983,7 @@ async function promotedFolderHoldings(req, res) {
     } = ready ? folderStates.answer(ids) : {
       holding: {}, notLookedAt: [], heldOut: [], volumeGone: [], published: {},
     };
-    const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.PROMOTED_FOLDERS, body);
+    const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.PROMOTED_FOLDERS, body, provenAsker(body, entitled && authorized !== true));
     const response = messageHelper.createDataMessage(await seal({
       ready,
       folders: ids === null ? [] : [...ids],

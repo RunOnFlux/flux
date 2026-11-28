@@ -1,8 +1,10 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
+const axios = require('axios');
 
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
+const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
@@ -200,8 +202,10 @@ describe('requests and answers between two nodes, version 2', () => {
   });
 
   describe('a sealed answer', () => {
-    it('names its signer by collateral and is bound to its question by the challenge alone', async () => {
-      const answer = await peerIdentityService.signedAnswer(peerIdentityService.AnswerPurpose.FOLDER_RECORDS, CHALLENGE, { folder: 'f' });
+    const { FOLDER_RECORDS } = peerIdentityService.AnswerPurpose;
+
+    it('names its signer by collateral and, asked by nobody proven, is bound to its question by the challenge alone', async () => {
+      const answer = await peerIdentityService.signedAnswer(FOLDER_RECORDS, CHALLENGE, { folder: 'f' });
 
       expect(answer).to.include({
         version: 2, from: a.collateral, challenge: CHALLENGE, folder: 'f',
@@ -210,6 +214,75 @@ describe('requests and answers between two nodes, version 2', () => {
       expect(answer).to.not.have.property('pubKey');
       self = b;
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(answer, { socketAddress: a.ip })).to.equal(true);
+    });
+
+    it('names the node that asked where the handler has checked that node\'s signature', async () => {
+      const seal = peerIdentityService.answerSealer(FOLDER_RECORDS, { challenge: CHALLENGE, version: 2, from: 'only-claimed' }, b.collateral);
+      const answer = await seal({ folder: 'f' });
+
+      expect(answer.to).to.equal(b.collateral);
+      self = b;
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(answer, { socketAddress: a.ip })).to.equal(true);
+      const c = { ...nodeWithRuntimeKey(3), ip: '10.0.0.3:16127' };
+      self = c;
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(answer, { socketAddress: a.ip })).to.equal(false);
+    });
+
+    it('takes no name from the request itself', async () => {
+      const seal = peerIdentityService.answerSealer(FOLDER_RECORDS, { challenge: CHALLENGE, version: 2, from: b.collateral, to: b.collateral });
+
+      expect(await seal({ folder: 'f' })).to.not.have.property('to');
+    });
+
+    it('names nobody in version 1, proven asker or not', async () => {
+      nodeSignerModule.nodeSigner.resolves(version1Signer('04key', () => 'sig'));
+
+      expect(await peerIdentityService.signedAnswer(FOLDER_RECORDS, CHALLENGE, { folder: 'f' }, b.collateral)).to.not.have.property('to');
+    });
+  });
+
+  // A node dropped from the list goes on answering while it takes its apps down.
+  describe('an answer from a node the list has just proven', () => {
+    const { HELD_COMPONENTS } = peerIdentityService.AnswerPurpose;
+    let certificateOfB;
+
+    // A asks B; B answers as itself, under the certificate it holds.
+    const bAnswers = () => sinon.stub(axios, 'post').callsFake(async (_url, body) => {
+      self = b;
+      nodeSignerModule.nodeSigner.callsFake(async () => {
+        const sender = { version: 2, from: b.collateral, cert: certificateOfB };
+        return { ...sender, sender, sign: async (text) => b.sign(text) };
+      });
+      const data = await peerIdentityService.signedAnswer(HELD_COMPONENTS, body.challenge, { held: [] });
+      self = a;
+      return { status: 200, data: { status: 'success', data } };
+    });
+
+    beforeEach(() => {
+      certificateOfB = b.certificate(NOT_AFTER);
+      sinon.stub(fluxCommunicationUtils, 'socketAddressInFluxList').callsFake(async (address) => listed.some((node) => node.ip === address));
+      bAnswers();
+    });
+
+    it('is taken, off the list, under the certificate and runtime key the list proved', async () => {
+      expect((await peerIdentityService.askSigned(b.ip, '/apps/heldcomponents', HELD_COMPONENTS)).verdict).to.equal('verified');
+
+      listed = [a];
+      certificateMemory.clear();
+
+      expect((await peerIdentityService.askSigned(b.ip, '/apps/heldcomponents', HELD_COMPONENTS)).verdict).to.equal('verified');
+    });
+
+    it('is not taken, off the list, under another certificate or by a node never proven', async () => {
+      expect((await peerIdentityService.askSigned(b.ip, '/apps/heldcomponents', HELD_COMPONENTS)).verdict).to.equal('verified');
+      listed = [a];
+      certificateOfB = b.certificate(NOT_AFTER + 1);
+
+      expect((await peerIdentityService.askSigned(b.ip, '/apps/heldcomponents', HELD_COMPONENTS)).verdict).to.not.equal('verified');
+
+      peerIdentityService.clearVerdicts();
+      certificateOfB = b.certificate(NOT_AFTER);
+      expect((await peerIdentityService.askSigned(b.ip, '/apps/heldcomponents', HELD_COMPONENTS)).verdict).to.not.equal('verified');
     });
   });
 });
