@@ -4,8 +4,8 @@
  * the streams still short.
  *
  * The node under test needs three answers for each stream (the production
- * appSyncMinCompletions) and cannot complete any stream by listening. It boots
- * with two peers: B, which holds every stream, and A, which holds appinstalling
+ * appSyncMinCompletions) and cannot complete any stream by listening. It starts
+ * its sync holding two peers, which it dials itself: B, which holds every stream, and A, which holds appinstalling
  * alone - A listens 0 minutes to appinstalling and far longer than the suite to
  * the rest, and cannot sync them itself (it needs more answers than the fleet
  * has). So the joiner asks both for every stream; A answers appinstalling and
@@ -78,7 +78,16 @@ describe('a peer holding some streams is credited for those alone', function () 
         [A]: { fluxapps: { appSyncListenMinutes: { ...NEVER, appinstalling: 0 }, appSyncMinCompletions: 10 } },
         // The production budget: its first-response deadline is 10 s, where the
         // harness's 30 s budget gives 2.5 s, less than a booting peer's first batch.
-        [JOINER]: { fluxapps: { appSyncListenMinutes: NEVER, appSyncMinCompletions: 3, syncTimeoutMs: 120000 } },
+        // A threshold of two peers, so its sync starts holding both A and B.
+        [JOINER]: {
+          fluxapps: {
+            appSyncListenMinutes: NEVER,
+            appSyncMinCompletions: 3,
+            syncTimeoutMs: 120000,
+            appSyncPeerThreshold: 2,
+            appSyncDegradedThreshold: 1,
+          },
+        },
       },
     });
     joiner = env.clients[JOINER];
@@ -102,6 +111,8 @@ describe('a peer holding some streams is credited for those alone', function () 
     // One attempt is examined from first ask to completion, however long that takes.
     await joiner.holdCheckpoint(BUDGET_SPENT);
     await env.startDiscovery(BOOTED);
+    // The ring of three need not join the joiner to both; it dials each itself.
+    for (const index of [A, B]) await askToBeDialed(env.clients[index], joiner);
     await waitFor(() => askedOf(joiner, keyOf(A)).length === STREAMS.length
       && askedOf(joiner, keyOf(B)).length === STREAMS.length, {
       timeout: 180000, interval: 1000, label: 'the joiner asked A and B for every stream',
