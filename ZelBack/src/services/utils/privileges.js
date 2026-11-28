@@ -38,7 +38,8 @@ const Privilege = Object.freeze({
 const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FLUX_TEAM]);
 
 /**
- * The auth a request carries, or null if it carries none.
+ * The auth a request carries, or null if it carries none: the session caller the
+ * route guard verified from its grant, otherwise its zelidauth header.
  *
  * A request with no zelidauth header is ordinary - it is every unauthenticated
  * call there has ever been - and answers false at the check like any other
@@ -48,8 +49,8 @@ const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FL
  * Lives here so a route reads `verifyPrivilege(Privilege.X, authOf(req))`: the
  * privilege it requires, and where the identity comes from, in one line.
  * @param {object} req - express request
- * @returns {string|null} the zelidauth header value
+ * @returns {object|string|null} the verified session caller, or the zelidauth header value
  */
-const authOf = (req) => req?.headers?.zelidauth || null;
+const authOf = (req) => req?.sessionCaller || req?.headers?.zelidauth || null;
 
 module.exports = { Privilege, APP_SCOPED, authOf };

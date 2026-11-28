@@ -6,6 +6,7 @@ const log = require('../lib/log');
 
 const verificationHelperUtils = require('./verificationHelperUtils');
 const { Privilege, APP_SCOPED } = require('./utils/privileges');
+const { isSessionCaller } = require('./sessionGrants/sessionCaller');
 
 /**
  * Which verifier answers each privilege.
@@ -27,12 +28,15 @@ const DISPATCH = Object.freeze({
 /**
  * Whether a caller holds a privilege.
  *
- * Takes the zelidauth header's value, not the request it arrived in. The check
- * reads one field, and a function that accepts the whole request can reach
- * anything else on it - including the parts the caller controls.
+ * Takes the zelidauth header's value, or the session caller the route guard
+ * verified from a grant (`authOf(req)` gives whichever the request carries), not
+ * the request it arrived in. The check reads one field, and a function that
+ * accepts the whole request can reach anything else on it - including the parts
+ * the caller controls.
  *
  * @param {string} privilege - a Privilege member
- * @param {string} zelidauth - the value of the zelidauth header
+ * @param {string|import('./sessionGrants/sessionCaller').SessionCaller} zelidauth - the value of
+ *   the zelidauth header, or a verified session caller
  * @param {{appName?: string}} [options] - carried by, and only by, an app-scoped privilege
  * @returns {Promise<boolean>} authorized
  */
@@ -46,8 +50,8 @@ async function verifyPrivilege(privilege, zelidauth, options = {}) {
   // A header value is always a string, so anything else came from our own code:
   // a request, a fabricated headers object, an already-parsed auth. Absent is
   // not in this class - it is every unauthenticated request there has ever been.
-  if (zelidauth != null && typeof zelidauth !== 'string') {
-    throw new TypeError('verifyPrivilege: takes the zelidauth header value, not the request');
+  if (zelidauth != null && typeof zelidauth !== 'string' && !isSessionCaller(zelidauth)) {
+    throw new TypeError('verifyPrivilege: takes the zelidauth header value or a verified session caller, not the request');
   }
   const scoped = APP_SCOPED.includes(privilege);
   if (!scoped && 'appName' in options) {
