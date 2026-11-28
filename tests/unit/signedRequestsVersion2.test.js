@@ -135,6 +135,39 @@ describe('requests and answers between two nodes, version 2', () => {
     });
   });
 
+  describe('a request signed for another node', () => {
+    it('is the fields, who signed it and who it is for, signed as sent', async () => {
+      const request = await nodeSignerModule.signedRequestTo(version2Signer(a), b.ip, { asking: 'portsInUse', timestamp: NOW });
+
+      expect(Object.keys(request)).to.deep.equal(['asking', 'timestamp', 'version', 'from', 'cert', 'to', 'signature']);
+      expect(request).to.include({ version: 2, from: a.collateral, to: b.collateral });
+      self = b;
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(request, { addressed: true })).to.equal(true);
+    });
+
+    it('lets no field stand where its signer and its recipient are named', async () => {
+      const request = await nodeSignerModule.signedRequestTo(version2Signer(a), b.ip, {
+        version: 9, from: 'an-address', to: 'another-node', cert: 'another-certificate', folder: 'f',
+      });
+
+      expect(request).to.include({
+        version: 2, from: a.collateral, to: b.collateral, folder: 'f',
+      });
+      expect(request.cert).to.not.equal('another-certificate');
+    });
+
+    it('is nothing where no node is listed at the address, or the signature fails', async () => {
+      expect(await nodeSignerModule.signedRequestTo(version2Signer(a), '10.0.0.9:16127', { asking: 'portsInUse' })).to.equal(null);
+      expect(await nodeSignerModule.signedRequestTo({ ...version2Signer(a), sign: async () => null }, b.ip, { asking: 'portsInUse' })).to.equal(null);
+    });
+
+    it('carries the public key and names nobody in version 1', async () => {
+      const request = await nodeSignerModule.signedRequestTo(version1Signer('04key', (text) => `signed:${text}`), b.ip, { asking: 'portsInUse' });
+
+      expect(request).to.deep.equal({ asking: 'portsInUse', pubKey: '04key', signature: 'signed:{"asking":"portsInUse","pubKey":"04key"}' });
+    });
+  });
+
   describe('the identity answer', () => {
     // B introduces itself to A as it asks.
     const introductionFromB = async (changes = {}) => {

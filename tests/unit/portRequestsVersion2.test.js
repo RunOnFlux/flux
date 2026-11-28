@@ -3,6 +3,13 @@ const sinon = require('sinon');
 const axios = require('axios');
 const proxyquire = require('proxyquire');
 
+const { EventEmitter } = require('node:events');
+
+const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
+const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+const upnpService = require('../../ZelBack/src/services/upnpService');
+const fluxHttpTestServer = require('../../ZelBack/src/services/utils/fluxHttpTestServer');
+const fluxUdpTestServer = require('../../ZelBack/src/services/utils/fluxUdpTestServer');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
@@ -10,7 +17,7 @@ const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
-const { senderTo } = require('../../ZelBack/src/services/utils/nodeSigner');
+const { senderTo, signedRequestTo } = require('../../ZelBack/src/services/utils/nodeSigner');
 const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
@@ -48,7 +55,7 @@ describe('the sibling ports ask, version 2', () => {
     listed = [us, siblingA, siblingB];
     self = us;
     portManager = proxyquire('../../ZelBack/src/services/appNetwork/portManager', {
-      '../utils/nodeSigner': { nodeSigner: async () => signerOf(self), senderTo },
+      '../utils/nodeSigner': { nodeSigner: async () => signerOf(self), senderTo, signedRequestTo },
     });
     sinon.stub(networkStateService, 'isReady').returns(true);
     sinon.stub(networkStateService, 'waitStarted').resolves();
@@ -112,6 +119,83 @@ describe('the sibling ports ask, version 2', () => {
     }
   });
 
+  // A port test asks a node elsewhere to reach this one. Each is a request, and
+  // is signed for the one node it is put to.
+  describe('the port tests', () => {
+    const observer = { ...nodeWithRuntimeKey(4), ip: '10.0.0.4:16127' };
+    const another = { ...nodeWithRuntimeKey(5), ip: '10.0.0.5:16127' };
+    const takenBy = async (node, request) => {
+      self = node;
+      const taken = await fluxNetworkHelper.verifySignedFluxnodeMessage(request, { addressed: true });
+      self = us;
+      return taken;
+    };
+
+    beforeEach(() => {
+      listed = [us, observer, another];
+      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves(us.ip);
+      sinon.stub(serviceHelper, 'delay').resolves();
+    });
+
+    it('signs the install port test for each peer it asks, in turn', async () => {
+      sinon.stub(fluxHttpTestServer, 'FluxHttpTestServer').callsFake(() => {
+        const server = new EventEmitter();
+        server.listen = () => { setImmediate(() => server.emit('listening')); return server; };
+        server.close = (callback) => { if (callback) setImmediate(callback); return server; };
+        return server;
+      });
+      sinon.stub(fluxUdpTestServer, 'FluxUdpTestServer').callsFake(() => ({ listen: sinon.stub().resolves(), allow: sinon.stub(), close: sinon.stub() }));
+      sinon.stub(fluxNetworkHelper, 'isPortBanned').returns(false);
+      sinon.stub(fluxNetworkHelper, 'isFirewallActive').resolves(false);
+      sinon.stub(upnpService, 'isUPNP').returns(false);
+      const drawn = [observer.ip, another.ip];
+      sinon.stub(networkStateService, 'getRandomExternalObserver').callsFake(async () => drawn.shift() ?? null);
+      const post = sinon.stub(axios, 'post').rejects(new Error('connect ECONNREFUSED'));
+
+      await portManager.checkInstallingAppPortAvailable([31350], 'web');
+
+      expect(post.callCount).to.equal(2);
+      const [toObserver, toAnother] = post.getCalls().map((call) => JSON.parse(call.args[1]));
+      expect(post.firstCall.args[0]).to.equal('http://10.0.0.4:16127/flux/checkappavailability');
+      expect(toObserver).to.include({
+        version: 2, from: us.collateral, to: observer.collateral, appname: 'appPortsTest',
+      });
+      expect(toObserver.ports).to.deep.equal([31350]);
+      expect(toObserver).to.not.have.property('pubKey');
+      expect(toAnother.to).to.equal(another.collateral);
+      expect(await takenBy(observer, toObserver)).to.equal(true);
+      expect(await takenBy(another, toObserver)).to.equal(false);
+      expect(await takenBy(another, toAnother)).to.equal(true);
+    });
+
+    it('signs the UPnP keep-alive for the peer it asks', async () => {
+      sinon.stub(networkStateService, 'getRandomExternalObserver').resolves(observer.ip);
+      sinon.stub(appQueryService, 'installedApps').resolves({ status: 'success', data: [{ version: 1, port: 31000 }] });
+      const post = sinon.stub(axios, 'post').resolves({});
+
+      await portManager.callOtherNodeToKeepUpnpPortsOpen();
+
+      const [url, request] = post.firstCall.args;
+      expect(url).to.equal('http://10.0.0.4:16127/flux/keepupnpportsopen');
+      expect(request).to.include({
+        version: 2, from: us.collateral, to: observer.collateral, timestamp: NOW / 1000,
+      });
+      expect(request.ports).to.include(31000);
+      expect(await takenBy(observer, request)).to.equal(true);
+      expect(await takenBy(another, request)).to.equal(false);
+    });
+
+    it('sends no keep-alive it cannot sign for the peer, where the list shows no node at the address drawn', async () => {
+      sinon.stub(networkStateService, 'getRandomExternalObserver').resolves('10.0.0.9:16127');
+      sinon.stub(appQueryService, 'installedApps').resolves({ status: 'success', data: [] });
+      const post = sinon.stub(axios, 'post').resolves({});
+
+      await portManager.callOtherNodeToKeepUpnpPortsOpen();
+
+      sinon.assert.notCalled(post);
+    });
+  });
+
   describe('answering', () => {
     const resStub = () => ({ json: sinon.stub() });
     const askFrom = async (node) => {
@@ -146,7 +230,7 @@ describe('the sibling ports ask, version 2', () => {
       const ask = await askFrom(siblingA);
       self = siblingB;
       portManager = proxyquire('../../ZelBack/src/services/appNetwork/portManager', {
-        '../utils/nodeSigner': { nodeSigner: async () => signerOf(self), senderTo },
+        '../utils/nodeSigner': { nodeSigner: async () => signerOf(self), senderTo, signedRequestTo },
       });
       const res = resStub();
 
@@ -156,7 +240,7 @@ describe('the sibling ports ask, version 2', () => {
     });
 
     it('refuses an ask that names no node it is for', async () => {
-      const sender = signerOf(siblingA).sender;
+      const { sender } = signerOf(siblingA);
       const ask = { ...sender, asking: 'portsInUse', timestamp: NOW };
       const res = resStub();
 

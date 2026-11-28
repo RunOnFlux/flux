@@ -89,9 +89,9 @@ const axiosMock = { get: sinon.stub(), post: sinon.stub() };
 // the open one on a laptop - and the suite silently covers a different path on each.
 // Pinned here, and `post` is answered by whatever a test told `get`, so every case
 // below still drives the outcome through the stub it configures.
-const { senderTo, version1Signer } = require('./nodeSignerTestDouble');
+const { senderTo, signedRequestTo, version1Signer } = require('./nodeSignerTestDouble');
 
-const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo };
+const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo, signedRequestTo };
 // this node's own connectivity - how it tells a dead peer from its own isolation
 const fluxCommunicationMock = { peerResponsiveness: sinon.stub() };
 
