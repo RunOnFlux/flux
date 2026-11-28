@@ -12,7 +12,9 @@ const peerCodec = require('../utils/peerCodec');
 const { appSyncEvents, EVENTS } = require('../utils/appSyncEvents');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
-const { SPAWNER_STREAMS, STREAMS, listenMinutes } = require('../utils/syncStreams');
+const {
+  LOG_STREAMS, SPAWNER_STREAMS, STREAMS, listenMinutes,
+} = require('../utils/syncStreams');
 
 const startupCollection = config.database.local.collections.nodeStartupTracker;
 
@@ -55,13 +57,32 @@ const BLOCKS_PER_MINUTE = 2;
 const FIRST_RESPONSE_MS = Math.max(1, Math.floor(SYNC_TIMEOUT_MS / 12));
 const STALL_MS = Math.max(1, Math.floor(SYNC_TIMEOUT_MS / 4));
 
-// How each stream is asked for: the request's wire type, its encoder, and its name in the log.
+// How each stream is asked for: the request's wire type, its encoder, its name in the
+// log, and the capability a peer advertises when it serves the stream (none: every
+// peer that syncs app state serves it).
 const STREAM_REQUESTS = Object.freeze({
   apptemp: { type: peerCodec.MSG_TYPE.REQUEST_TEMP_MESSAGES, encode: peerCodec.encodeRequestTempMessages, label: 'temp messages' },
   apprunning: { type: peerCodec.MSG_TYPE.REQUEST_APP_RUNNING, encode: peerCodec.encodeRequestAppRunning, label: 'apprunning' },
   appinstalling: { type: peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING, encode: peerCodec.encodeRequestAppInstalling, label: 'appinstalling' },
   apperrors: { type: peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, encode: peerCodec.encodeRequestAppInstallingErrors, label: 'apperrors' },
+  sessionrevocations: {
+    type: peerCodec.MSG_TYPE.REQUEST_SESSION_REVOCATIONS,
+    encode: peerCodec.encodeRequestSessionRevocations,
+    label: 'session revocations',
+    capability: 'sessionRevocationsSync',
+  },
 });
+
+/**
+ * Whether a peer serves a stream.
+ * @param {{remoteCapabilities?: Set<string>}} peer
+ * @param {string} stream
+ * @returns {boolean}
+ */
+function servesStream(peer, stream) {
+  const { capability } = STREAM_REQUESTS[stream];
+  return !capability || Boolean(peer.remoteCapabilities?.has(capability));
+}
 
 /**
  * A fresh sync of every stream: for each, the peers that have delivered it, the
@@ -173,9 +194,10 @@ class AppSyncOrchestrator {
    *
    * The budget bounds THE attempt, not one round inside an open-ended series of
    * them: when it runs out the attempt is over, listening is what carries each
-   * stream still short to completion, and nothing asks anyone anything until the
+   * stream still short to completion, and nothing is asked for those until the
    * sync genuinely starts again - which is a drop below the peer threshold and
-   * a recovery, or a restart. Without it "how long before this node gives up"
+   * a recovery, or a restart. A log stream (LOG_STREAMS), which listening cannot
+   * complete, goes on being asked of each peer that joins. Without it "how long before this node gives up"
    * has no answer, because a peer joining an hour later would open another one.
    */
   #syncBudgetSpent = false;
@@ -766,7 +788,6 @@ class AppSyncOrchestrator {
 
   async #reconcilePass() {
     if (this.#allStreamsSynced()) return;
-    if (this.#syncBudgetSpent) return;
     // IS THE PEER SET UP. Before the threshold is first crossed there is nobody
     // worth asking; once the count has fallen below the degraded level this node
     // has judged its own gossip unreliable, and a survey gathered from what it
@@ -782,7 +803,13 @@ class AppSyncOrchestrator {
     // means no other pass is running. Anything that CLOSES one in the meantime
     // marks the tables dirty on its way past, so the re-run asks for whatever
     // this pass left behind.
+    // Once the budget is spent, listening carries every other stream to completion;
+    // a log stream has no listening to fall back on, so it goes on being asked of
+    // each peer that joins.
     const deficits = this.#syncDeficits();
+    if (this.#syncBudgetSpent) {
+      Object.keys(deficits).filter((stream) => !LOG_STREAMS.includes(stream)).forEach((stream) => { delete deficits[stream]; });
+    }
     if (!Object.keys(deficits).length) return;
 
     let signer;
@@ -802,7 +829,7 @@ class AppSyncOrchestrator {
     for (const peer of this.#getEligibleSyncPeers()) {
       if (!Object.values(deficits).some((short) => short > 0)) break;
       const streams = Object.keys(deficits)
-        .filter((stream) => deficits[stream] > 0 && !this.#streams[stream].requests.has(peer.key));
+        .filter((stream) => deficits[stream] > 0 && !this.#streams[stream].requests.has(peer.key) && servesStream(peer, stream));
       if (streams.length) {
         streams.forEach((stream) => { deficits[stream] -= 1; });
         asks.push({ peer, streams });
@@ -850,7 +877,7 @@ class AppSyncOrchestrator {
       outstanding: this.#openCounts(),
     });
 
-    if (!this.#syncTimeout) {
+    if (!this.#syncTimeout && !this.#syncBudgetSpent) {
       const budget = setTimeout(async () => {
         await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPSYNC_BEFORE_BUDGET_SPENT);
         // Held at the checkpoint, the attempt may have been reset and a new one
@@ -969,6 +996,7 @@ class AppSyncOrchestrator {
         this.#budgetStalled = true;
         log.warn('AppSyncOrchestrator - Readiness budget not advancing: the peer set is below appSyncPeerThreshold, so this node cannot reach READY');
       }
+      this.#holdLogBeforeItStarts(blockHeight);
       this.#publishStreamCompleteness();
       this.#checkReadiness();
       this.#checkHashRetry(blockHeight);
@@ -1137,7 +1165,33 @@ class AppSyncOrchestrator {
    * @returns {boolean}
    */
   #heardFor(stream) {
+    if (LOG_STREAMS.includes(stream)) return false;
     return this.#blocksSinceSyncStarted >= listenMinutes(stream) * BLOCKS_PER_MINUTE;
+  }
+
+  /**
+   * Holds the session log while it has not started.
+   *
+   * Below `sessionRevocationsFromHeight` no node records a revocation, so the log
+   * is empty everywhere and a node holds all of it. A node that sees a block below
+   * that height as the chain's tip - confirmed on chain, so its daemon is at the
+   * network's tip - with its peer set up holds the log from then on by hearing
+   * every revocation, until its peer set goes; a node that starts after the height
+   * syncs the log instead.
+   * @param {number} height the tip block just processed
+   * @returns {void}
+   */
+  #holdLogBeforeItStarts(height) {
+    const sync = this.#streams.sessionrevocations;
+    if (sync.synced || !this.#canSendMessages || !this.#peersReady) return;
+    const from = config.sessionRevocationsFromHeight;
+    if (Number.isSafeInteger(from) && height >= from) return;
+    sync.synced = true;
+    sync.requests.settleAll('timedOut');
+    log.info(`AppSyncOrchestrator - the session log starts above block ${height}, so this node holds all of it`);
+    fluxEventBus.publish('ephemeralSync:streamComplete', { syncType: 'sessionrevocations', completions: 0, held: true });
+    this.#publishStreamCompleteness();
+    if (this.#allStreamsSynced()) fluxEventBus.publish('ephemeralSync:allComplete', this.#completionCounts());
   }
 
   /**

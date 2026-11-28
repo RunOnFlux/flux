@@ -22,12 +22,12 @@ const GOSSIP_TYPES = [
   'fluxapprunning', 'fluxipchanged', 'fluxappremoved', 'fluxappinstalling',
   'fluxappinstallingerror', 'fluxnodesigterm', 'fluxapprequest',
   'fluxpolicyrequest', 'fluxpolicyseq', 'fluxpolicy',
-  'fluxlinknonce', 'fluxlinkconfirm',
+  'fluxlinknonce', 'fluxlinkconfirm', 'fluxsessionrevoke',
 ];
 
 const ORDERED_TYPES = [
   'fluxapptempsync', 'fluxapprunningsync', 'fluxappinstallingsync',
-  'fluxappinstallingerrorssync',
+  'fluxappinstallingerrorssync', 'fluxsessionrevocationssync',
 ];
 
 describe('messageRoutes tests', () => {

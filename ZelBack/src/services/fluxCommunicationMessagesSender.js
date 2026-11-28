@@ -547,7 +547,7 @@ async function respondWithTempMessages(peer, sinceTimestamp = 0) {
 }
 
 async function streamBatchedSync(peer, {
-  stream, sinceTimestamp, collectionName, validityMs, query, projection, messageType, label,
+  stream, sinceTimestamp, collectionName, validityMs, query, projection, sort = { broadcastedAt: 1 }, messageType, label,
 }) {
   try {
     // A NODE THAT DOES NOT HOLD THE STREAM YET SAYS SO, rather than sending what
@@ -575,7 +575,7 @@ async function streamBatchedSync(peer, {
     const finalProjection = projection ?? { _id: 0, expireAt: 0 };
     const cursor = database.collection(collectionName)
       .find(finalQuery, { projection: finalProjection })
-      .sort({ broadcastedAt: 1 });
+      .sort(sort);
 
     const answer = syncAnswerBatches(
       peer,
@@ -627,6 +627,31 @@ async function respondWithAppInstallingErrorsMessages(peer, sinceTimestamp = 0) 
   });
 }
 
+// A revocation is held until what it refuses can no longer be presented: a day for
+// a grant cutoff, a delegation's lifetime (at most 30 days) for a delegation.
+const SESSION_REVOCATION_VALIDITY_MS = 31 * 24 * 60 * 60 * 1000;
+
+/**
+ * Every session revocation this node holds that it received after the asked time,
+ * as the signed lines a peer verifies itself.
+ * @param {object} peer
+ * @param {number} [sinceTimestamp]
+ * @returns {Promise<void>}
+ */
+async function respondWithSessionRevocations(peer, sinceTimestamp = 0) {
+  return streamBatchedSync(peer, {
+    stream: 'sessionrevocations',
+    sinceTimestamp,
+    collectionName: config.database.appsglobal.collections.sessionRevocations,
+    validityMs: SESSION_REVOCATION_VALIDITY_MS,
+    query: (min) => ({ receivedAt: { $gt: min } }),
+    projection: { _id: 0, line: 1, sig: 1 },
+    sort: { receivedAt: 1 },
+    messageType: 'fluxsessionrevocationssync',
+    label: 'respondWithSessionRevocations',
+  });
+}
+
 module.exports = {
   relay,
   announcePolicySeq,
@@ -638,6 +663,7 @@ module.exports = {
   respondWithAppRunningMessages,
   respondWithAppInstallingMessages,
   respondWithAppInstallingErrorsMessages,
+  respondWithSessionRevocations,
   serialiseAndSignFluxBroadcast,
   getFluxMessageSignature,
   broadcastMessageToOutgoingFromUser,

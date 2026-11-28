@@ -39,7 +39,9 @@ describe('AppSyncOrchestrator', () => {
   function makePeer(key) {
     nextConnectionId += 1;
     connections.set(key, nextConnectionId);
-    return { key, connectionId: nextConnectionId, send: sinon.stub() };
+    return {
+      key, connectionId: nextConnectionId, send: sinon.stub(), remoteCapabilities: new Set(['sessionRevocationsSync']),
+    };
   }
 
   function makeEligiblePeers(count) {
@@ -100,7 +102,7 @@ describe('AppSyncOrchestrator', () => {
   // handlers emit it - they have had the key all along. Distinct peers here, so
   // a test that means "three peers answered" says so rather than relying on a
   // count that three answers from one peer would also satisfy.
-  function completeAllTypes(count, types = ['apprunning', 'appinstalling', 'apperrors', 'apptemp']) {
+  function completeAllTypes(count, types = ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']) {
     for (let i = 0; i < count; i += 1) {
       for (const type of types) {
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_COMPLETE, type, `10.0.0.${i + 1}:16127`);
@@ -118,12 +120,14 @@ describe('AppSyncOrchestrator', () => {
     peerEmitter.emit('peerThresholdReached', count);
   }
 
-  const STREAMS = ['apptemp', 'apprunning', 'appinstalling', 'apperrors'];
+  const LISTENING = ['apptemp', 'apprunning', 'appinstalling', 'apperrors'];
+  const STREAMS = [...LISTENING, 'sessionrevocations'];
   const everyStreamComplete = () => STREAMS.every((stream) => globalStateStub.isSyncStreamComplete(stream));
+  const everyListeningStreamComplete = () => LISTENING.every((stream) => globalStateStub.isSyncStreamComplete(stream));
   const anyStreamComplete = () => STREAMS.some((stream) => globalStateStub.isSyncStreamComplete(stream));
   // The same listening time for every stream.
   const listenEvery = (minutes) => ({
-    appSyncListenMinutes: Object.fromEntries(STREAMS.map((stream) => [stream, minutes])),
+    appSyncListenMinutes: Object.fromEntries(LISTENING.map((stream) => [stream, minutes])),
   });
 
   function makeOrchestrator(overrides = {}) {
@@ -186,12 +190,15 @@ describe('AppSyncOrchestrator', () => {
       },
       '../utils/globalState': globalStateStub,
       '../utils/peerCodec': {
-        MSG_TYPE: { REQUEST_TEMP_MESSAGES: 0x20, REQUEST_APP_RUNNING: 0x21, REQUEST_APP_INSTALLING: 0x22, REQUEST_APP_INSTALLING_ERRORS: 0x23 },
+        MSG_TYPE: {
+          REQUEST_TEMP_MESSAGES: 0x20, REQUEST_APP_RUNNING: 0x21, REQUEST_APP_INSTALLING: 0x22, REQUEST_APP_INSTALLING_ERRORS: 0x23, REQUEST_SESSION_REVOCATIONS: 0x24,
+        },
         buildSyncSignatureMessage: sinon.stub().returns('testmsg'),
         encodeRequestTempMessages: sinon.stub().returns(Buffer.alloc(9, 0x20)),
         encodeRequestAppRunning: sinon.stub().returns(Buffer.alloc(9, 0x21)),
         encodeRequestAppInstalling: sinon.stub().returns(Buffer.alloc(9, 0x22)),
         encodeRequestAppInstallingErrors: sinon.stub().returns(Buffer.alloc(9, 0x23)),
+        encodeRequestSessionRevocations: sinon.stub().returns(Buffer.alloc(9, 0x24)),
       },
       '../utils/nodeSigner': {
         nodeSigner: async () => {
@@ -204,10 +211,11 @@ describe('AppSyncOrchestrator', () => {
       '../utils/appSyncEvents': appSyncEventsModule,
     };
 
-    loadWithConfig = (fluxappsOverrides) => {
+    loadWithConfig = (fluxappsOverrides, overrides = {}) => {
       const realConfig = require('config');
       const config = {
         ...realConfig,
+        ...overrides,
         database: realConfig.database,
         fluxapps: { ...realConfig.fluxapps, ...fluxappsOverrides },
       };
@@ -371,7 +379,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       for (const peer of peers) {
-        expect(peer.send.callCount).to.equal(4);
+        expect(peer.send.callCount).to.equal(5);
       }
     });
 
@@ -390,7 +398,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       for (const peer of peers) {
-        expect(peer.send.callCount, 'a peer that could have answered was not asked').to.equal(4);
+        expect(peer.send.callCount, 'a peer that could have answered was not asked').to.equal(5);
       }
     });
 
@@ -448,7 +456,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       for (const peer of peers) {
-        expect(peer.send.callCount).to.equal(4);
+        expect(peer.send.callCount).to.equal(5);
       }
     });
 
@@ -497,7 +505,7 @@ describe('AppSyncOrchestrator', () => {
       orchestrator.start(defaultBootContext);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
 
       // What remove() does: the mark dies with the connection, and the peer is
       // no longer eligible because it is no longer in the peer map.
@@ -510,7 +518,7 @@ describe('AppSyncOrchestrator', () => {
       peerEmitter.emit('peerConnected', joiner.key, 99);
       await clock.tickAsync(0);
 
-      expect(joiner.send.callCount, 'the peer that joined was never asked').to.equal(4);
+      expect(joiner.send.callCount, 'the peer that joined was never asked').to.equal(5);
     });
 
     it('sends nothing when a peer joins and the pool is still whole', async () => {
@@ -532,7 +540,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(joiner.send.called, 'a joining peer was asked while the pool was whole').to.equal(false);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
     });
 
     it('asks the shortfall and no more when several peers are available', async () => {
@@ -556,7 +564,7 @@ describe('AppSyncOrchestrator', () => {
 
       const asked = joiners.filter((p) => p.send.called);
       expect(asked.length, 'asked a different number of peers than were missing').to.equal(2);
-      expect(peers[2].send.callCount, 'the peer still outstanding was asked twice').to.equal(4);
+      expect(peers[2].send.callCount, 'the peer still outstanding was asked twice').to.equal(5);
     });
 
     it('asks nobody once the state sync is complete', async () => {
@@ -612,17 +620,17 @@ describe('AppSyncOrchestrator', () => {
       orchestrator.start(defaultBootContext);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
 
       const joiner = makePeer('10.0.0.9:16127');
       getEligibleSyncPeersStub.returns([...peers, joiner]);
       peerEmitter.emit('peerConnected', joiner.key, 99);
       await clock.tickAsync(0);
 
-      for (const peer of peers) expect(peer.send.callCount, 'an outstanding request was sent twice').to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount, 'an outstanding request was sent twice').to.equal(5);
 
       for (const peer of [...peers, joiner]) {
-        expect(peer.send.callCount, 'the fleet reached three eligible peers and still asked nobody').to.equal(4);
+        expect(peer.send.callCount, 'the fleet reached three eligible peers and still asked nobody').to.equal(5);
       }
     });
   });
@@ -832,7 +840,7 @@ describe('AppSyncOrchestrator', () => {
       appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apprunning', makeEligiblePeers(3)[0].key);
       await clock.tickAsync(0);
 
-      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'apptemp']);
+      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']);
       await clock.tickAsync(0);
 
       expect(orchestrator.state, 'a peer was credited after its request had ended').to.equal(STATES.SYNCING);
@@ -843,7 +851,7 @@ describe('AppSyncOrchestrator', () => {
     it('a canary: the same completions with every request open complete the sync', async () => {
       const orchestrator = await driveToRequests(makeEligiblePeers(3));
 
-      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'apptemp']);
+      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']);
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(STATES.READY);
@@ -891,12 +899,91 @@ describe('AppSyncOrchestrator', () => {
       expect(orchestrator.isSyncArrivalWanted(peers[0])).to.equal(true);
 
       appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_COMPLETE, 'apptemp', peers[0].key);
+      appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_COMPLETE, 'sessionrevocations', peers[0].key);
       await clock.tickAsync(0);
 
       expect(
         orchestrator.isSyncResponseWanted(peers[0]),
         'a peer that had delivered everything was still being waited on',
       ).to.equal(false);
+      await orchestrator.stop();
+    });
+  });
+
+  // THE SESSION LOG IS HELD, NOT HEARD. Below sessionRevocationsFromHeight no
+  // revocation exists anywhere, so a confirmed node that sees such a block as the
+  // tip with its peer set up holds the whole log from then on; above it, a node
+  // holds the log only by syncing it, and loses it with its peer set.
+  describe('the session log', () => {
+    const FROM = 2555010;
+    async function nodeAt(options = {}) {
+      const mod = loadWithConfig({}, { sessionRevocationsFromHeight: FROM });
+      const orchestrator = new mod.AppSyncOrchestrator({ blockEmitter, ...makePeerOptions() });
+      orchestrator.onMessageCapabilityChange(options.confirmed ?? true);
+      await orchestrator.start(defaultBootContext);
+      if (options.peers ?? true) peersUp();
+      await clock.tickAsync(0);
+      return { mod, orchestrator };
+    }
+    const holds = () => globalStateStub.isSyncStreamComplete('sessionrevocations');
+
+    it('is held once a confirmed node with its peers sees a tip below the height', async () => {
+      await nodeAt();
+      expect(holds(), 'held before any block').to.equal(false);
+      blockEmitter.emit('blocksProcessed', FROM - 1);
+      await clock.tickAsync(0);
+      expect(holds()).to.equal(true);
+      blockEmitter.emit('blocksProcessed', FROM + 5);
+      await clock.tickAsync(0);
+      expect(holds(), 'the log was let go as the chain passed the height').to.equal(true);
+    });
+
+    it('is not held from a tip at or above the height', async () => {
+      await nodeAt();
+      blockEmitter.emit('blocksProcessed', FROM);
+      await clock.tickAsync(0);
+      expect(holds()).to.equal(false);
+    });
+
+    it('is not held by a node without its peers', async () => {
+      await nodeAt({ peers: false });
+      blockEmitter.emit('blocksProcessed', FROM - 1);
+      await clock.tickAsync(0);
+      expect(holds(), 'held with nobody to hear revocations from').to.equal(false);
+    });
+
+    it('is not held by a node not confirmed on chain, whose daemon may be behind the network', async () => {
+      await nodeAt({ confirmed: false });
+      blockEmitter.emit('blocksProcessed', FROM - 1);
+      await clock.tickAsync(0);
+      expect(holds()).to.equal(false);
+    });
+
+    it('is let go with the peer set, and not held again above the height', async () => {
+      await nodeAt();
+      blockEmitter.emit('blocksProcessed', FROM - 1);
+      await clock.tickAsync(0);
+      expect(holds()).to.equal(true);
+      peerEmitter.emit('peersBelowThreshold', 1);
+      await clock.tickAsync(0);
+      expect(holds(), 'kept the log while not hearing revocations').to.equal(false);
+      peersUp();
+      blockEmitter.emit('blocksProcessed', FROM + 1);
+      await clock.tickAsync(0);
+      expect(holds(), 'held the log again without syncing it').to.equal(false);
+    });
+
+    it('is asked only of peers that serve it', async () => {
+      const peers = makeEligiblePeers(3);
+      peers[0].remoteCapabilities = new Set();
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peersUp();
+      await clock.tickAsync(0);
+      const asked = (peer) => peer.send.getCalls().map((call) => call.args[0][0]);
+      expect(asked(peers[0]), 'a peer that does not serve the log was asked for it').to.not.include(0x24);
+      expect(asked(peers[1])).to.include(0x24);
       await orchestrator.stop();
     });
   });
@@ -914,7 +1001,7 @@ describe('AppSyncOrchestrator', () => {
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
 
-      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors']);
+      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'sessionrevocations']);
       completeAllTypes(2, ['apptemp']);
       await clock.tickAsync(0);
       expect(orchestrator.isSyncResponseWanted(peers[2], 'apptemp')).to.equal(true);
@@ -943,7 +1030,7 @@ describe('AppSyncOrchestrator', () => {
       orchestrator.start(defaultBootContext);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
 
       // Declining takes it out of the eligible list, exactly as the flag on the
       // socket takes it out of getEligibleSyncPeers.
@@ -979,7 +1066,7 @@ describe('AppSyncOrchestrator', () => {
 
       expect(late.send.callCount, 'a peer asked for apprunning was not then asked for apptemp').to.equal(2);
       expect(late.send.secondCall.args[0][0]).to.equal(0x20);
-      expect(peers[0].send.callCount, 'a peer was asked twice for one stream').to.equal(4);
+      expect(peers[0].send.callCount, 'a peer was asked twice for one stream').to.equal(5);
     });
 
     it('does not start a second round for a refusal from a peer it never asked', async () => {
@@ -999,7 +1086,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(spare.send.called).to.equal(false);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
     });
 
     it('replaces a peer once however many types it declines', async () => {
@@ -1015,7 +1102,7 @@ describe('AppSyncOrchestrator', () => {
       // A node refuses every stream when it refuses any, and the passes after
       // the first find the pool already topped up.
       getEligibleSyncPeersStub.returns([peers[1], peers[2], ...spares]);
-      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp']) {
+      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']) {
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_REFUSED, type, peers[0].key);
       }
       await clock.tickAsync(0);
@@ -1329,7 +1416,7 @@ describe('AppSyncOrchestrator', () => {
 
       await orchestrator.start(defaultBootContext);
 
-      expect(everyStreamComplete(), 'a node told to wait no blocks still declined').to.equal(true);
+      expect(everyListeningStreamComplete(), 'a node told to wait no blocks still declined').to.equal(true);
     });
 
     it('is not authoritative at start on the production budget', async () => {
@@ -1362,7 +1449,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(mod.STATES.READY);
-      expect(everyStreamComplete()).to.equal(true);
+      expect(everyListeningStreamComplete()).to.equal(true);
     });
 
     it('completes apptemp by listening only once what is held has been checked', async () => {
@@ -1389,7 +1476,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(mod.STATES.READY);
-      expect(everyStreamComplete()).to.equal(true);
+      expect(everyListeningStreamComplete()).to.equal(true);
     });
   });
 
@@ -1410,7 +1497,7 @@ describe('AppSyncOrchestrator', () => {
       for (let i = 0; i < count; i += 1) blockEmitter.emit('blocksProcessed', from + i);
       await clock.tickAsync(0);
     }
-    const complete = () => STREAMS.filter((stream) => globalStateStub.isSyncStreamComplete(stream));
+    const complete = () => LISTENING.filter((stream) => globalStateStub.isSyncStreamComplete(stream));
 
     it('completes each stream when it has been heard for its own minutes', async () => {
       await listeningNode({
@@ -1424,7 +1511,8 @@ describe('AppSyncOrchestrator', () => {
       await driveBlocks(2555004, 2);
       expect(complete()).to.deep.equal(['apptemp', 'apprunning', 'appinstalling']);
       await driveBlocks(2555006, 2);
-      expect(complete()).to.deep.equal(STREAMS);
+      expect(complete()).to.deep.equal(LISTENING);
+      expect(globalStateStub.isSyncStreamComplete('sessionrevocations'), 'the session log was held by listening').to.equal(false);
     });
 
     it('is ready once the spawner\'s streams are heard, with apperrors still short', async () => {
@@ -1660,7 +1748,7 @@ describe('AppSyncOrchestrator', () => {
 
       await driveBlocks(2555000, FALLBACK_BLOCKS);
       expect(orchestrator.state).to.equal(mod.STATES.READY);
-      expect(everyStreamComplete()).to.equal(true);
+      expect(everyListeningStreamComplete()).to.equal(true);
 
       peerEmitter.emit('peersBelowThreshold', 2);
       await clock.tickAsync(0);
@@ -1697,7 +1785,7 @@ describe('AppSyncOrchestrator', () => {
       const asked = peers.filter((p) => p.send.called);
       expect(asked.length, 'a boot asked more peers than the pool holds').to.equal(3);
       for (const peer of asked) {
-        expect(peer.send.callCount, 'a peer was sent the same four requests twice').to.equal(4);
+        expect(peer.send.callCount, 'a peer was sent the same requests twice').to.equal(5);
       }
       await orchestrator.stop();
     });
@@ -1714,7 +1802,7 @@ describe('AppSyncOrchestrator', () => {
       blockEmitter.emit('blocksProcessed', 2555000);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
 
       // Degrading throws the sync progress away, so every peer is a candidate
       // again and a pass that ran would re-ask them. Asserted on THAT rather
@@ -1730,7 +1818,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       for (const peer of peers) {
-        expect(peer.send.callCount, 'a degraded node asked its remaining peers for state').to.equal(4);
+        expect(peer.send.callCount, 'a degraded node asked its remaining peers for state').to.equal(5);
       }
       expect(joiner.send.called, 'a degraded node asked a joining peer for state').to.equal(false);
       expect(anyStreamComplete(), 'a degraded node still claimed authority').to.equal(false);
@@ -1757,7 +1845,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       for (const peer of recovered) {
-        expect(peer.send.callCount, 'a node that recovered its peers never asked again').to.equal(4);
+        expect(peer.send.callCount, 'a node that recovered its peers never asked again').to.equal(5);
       }
       await orchestrator.stop();
     });
@@ -1808,7 +1896,7 @@ describe('AppSyncOrchestrator', () => {
       orchestrator.start(defaultBootContext);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
 
       // The second key fetch is the one for the top-up below. While it is in
       // flight a second peer goes, so the deficit when the fetch returns is two
@@ -1847,7 +1935,7 @@ describe('AppSyncOrchestrator', () => {
       peerEmitter.emit('peerConnected', peers[0].key, 99);
       await clock.tickAsync(0);
 
-      for (const peer of peers) expect(peer.send.callCount, 'a peer was left marked asked by a pass that sent nothing').to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount, 'a peer was left marked asked by a pass that sent nothing').to.equal(5);
       await orchestrator.stop();
     });
 
@@ -1892,14 +1980,14 @@ describe('AppSyncOrchestrator', () => {
         await clock.tickAsync(0);
         return { orchestrator, peers };
       }
-      const answer = (peerKey, types = ['apprunning', 'appinstalling', 'apperrors', 'apptemp']) => types
+      const answer = (peerKey, types = ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']) => types
         .forEach((type) => appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_COMPLETE, type, peerKey));
 
       it('lets queued work finish when it runs out, and credits it', async () => {
         const { orchestrator, peers } = await askedPeers();
         answer(peers[1].key);
         answer(peers[2].key);
-        answer(peers[0].key, ['apptemp', 'appinstalling', 'apperrors']);
+        answer(peers[0].key, ['apptemp', 'appinstalling', 'apperrors', 'sessionrevocations']);
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_BUSY, peers[0].key);
         await clock.tickAsync(SYNC_TIMEOUT_MS + 1);
 
@@ -1954,7 +2042,7 @@ describe('AppSyncOrchestrator', () => {
     // this node to readiness, and nobody is asked anything more. Without that,
     // "how long before it gives up" has no answer - a peer arriving an hour
     // later would open another round with its own budget.
-    it('asks nobody once the budget has been spent, however many peers arrive', async () => {
+    it('asks nobody for a listening stream once the budget has been spent, however many peers arrive', async () => {
       const peers = makeEligiblePeers(3);
       const untried = makePeer('10.9.9.1:16127');
       getEligibleSyncPeersStub = sinon.stub().callsFake(() => [...peers, untried]);
@@ -1966,16 +2054,43 @@ describe('AppSyncOrchestrator', () => {
 
       // Nobody answers, so the deadlines take everyone and the budget runs out.
       await clock.tickAsync(SYNC_TIMEOUT_MS + 1000);
-      const spent = [...peers, untried].reduce((n, p) => n + p.send.callCount, 0);
-
+      const all = () => [...peers, untried, joiner];
       const joiner = makePeer('10.9.9.2:16127');
-      getEligibleSyncPeersStub.callsFake(() => [...peers, untried, joiner]);
+      const before = new Map(all().map((p) => [p.key, p.send.callCount]));
+
+      getEligibleSyncPeersStub.callsFake(() => all());
       peerEmitter.emit('peerConnected', joiner.key, 99);
       await clock.tickAsync(0);
 
-      expect(joiner.send.called, 'a peer that joined after the budget was asked').to.equal(false);
-      expect([...peers, untried].reduce((n, p) => n + p.send.callCount, 0),
-        'the budget ran out and it went on asking').to.equal(spent);
+      const askedSince = all().flatMap((p) => p.send.getCalls().slice(before.get(p.key)).map((call) => call.args[0][0]));
+      expect(askedSince.filter((type) => type !== 0x24), 'the budget ran out and it went on asking for a listening stream').to.deep.equal([]);
+      await orchestrator.stop();
+    });
+
+    // The session log has no listening to fall back on, so it goes on being asked
+    // for, and only it, after the budget is spent.
+    it('goes on asking for the session log after the budget is spent', async () => {
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().callsFake(() => peers);
+
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'apptemp']);
+      await clock.tickAsync(SYNC_TIMEOUT_MS + 1000);
+      expect(orchestrator.syncAttempt()).to.equal('budgetSpent');
+
+      const joiner = makePeer('10.9.9.3:16127');
+      const all = [...peers, joiner];
+      const before = new Map(all.map((p) => [p.key, p.send.callCount]));
+      getEligibleSyncPeersStub.callsFake(() => all);
+      peerEmitter.emit('peerConnected', joiner.key, 98);
+      await clock.tickAsync(0);
+
+      const askedSince = all.flatMap((p) => p.send.getCalls().slice(before.get(p.key)).map((call) => call.args[0][0]));
+      expect(askedSince, 'the session log was not asked for after the budget').to.include(0x24);
+      expect(new Set(askedSince)).to.deep.equal(new Set([0x24]));
       await orchestrator.stop();
     });
 
@@ -2107,7 +2222,7 @@ describe('AppSyncOrchestrator', () => {
 
       expect(orchestrator.isSyncResponseWanted(oldConnection), 'a dead connection could still complete the sync').to.equal(false);
       expect(reconnected.send.called, 'a peer that dropped mid-attempt was asked again on its new connection').to.equal(false);
-      expect(spare.send.callCount, 'the slot the dropped peer freed was never refilled').to.equal(4);
+      expect(spare.send.callCount, 'the slot the dropped peer freed was never refilled').to.equal(5);
       await orchestrator.stop();
     });
 
@@ -2121,12 +2236,12 @@ describe('AppSyncOrchestrator', () => {
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
 
-      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp']) {
+      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']) {
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_REFUSED, type, peers[0].key);
       }
       await clock.tickAsync(0);
 
-      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp']) {
+      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']) {
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_REFUSED, type, peers[0].key);
       }
       await clock.tickAsync(0);
@@ -2134,8 +2249,8 @@ describe('AppSyncOrchestrator', () => {
       const declines = logStub.info.getCalls()
         .map((c) => String(c.args[0]))
         .filter((m) => m.includes(peers[0].key) && m.includes('declined'));
-      expect(declines, 'a stream declined twice was reported twice, or one was not reported').to.have.lengthOf(4);
-      expect(new Set(declines).size).to.equal(4);
+      expect(declines, 'a stream declined twice was reported twice, or one was not reported').to.have.lengthOf(5);
+      expect(new Set(declines).size).to.equal(5);
       await orchestrator.stop();
     });
   });
@@ -2164,7 +2279,7 @@ describe('AppSyncOrchestrator', () => {
       orchestrator.start(defaultBootContext);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      for (const peer of peers) expect(peer.send.callCount).to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount).to.equal(5);
 
       // The manager offers every capable peer it holds, asked or not - which is
       // what it does in production now that no record of asking lives there.
@@ -2183,7 +2298,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(FIRST_RESPONSE_MS + 1);
 
       expect(extra.filter((p) => p.send.called).length, 'silent peers were never replaced').to.equal(3);
-      for (const peer of peers) expect(peer.send.callCount, 'a silent peer was asked twice').to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount, 'a silent peer was asked twice').to.equal(5);
     });
 
     it('runs no clock against a peer while this node works through what it sent', async () => {
@@ -2251,7 +2366,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(1);
 
       expect(orchestrator.isSyncResponseWanted(peers[0]), 'a peer delivering steadily was written off').to.equal(true);
-      expect(peers[0].send.callCount, 'a peer delivering steadily was asked again').to.equal(4);
+      expect(peers[0].send.callCount, 'a peer delivering steadily was asked again').to.equal(5);
     });
 
     // A closed socket is a fact. Waiting out a deadline for something already
@@ -2268,7 +2383,7 @@ describe('AppSyncOrchestrator', () => {
     it('holds no slot for a peer that has answered in full', async () => {
       const { extra } = await askThree();
 
-      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp']) {
+      for (const type of ['apprunning', 'appinstalling', 'apperrors', 'apptemp', 'sessionrevocations']) {
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_COMPLETE, type, '10.0.0.1:16127');
       }
       await clock.tickAsync(FIRST_RESPONSE_MS + 1);
