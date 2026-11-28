@@ -317,9 +317,12 @@ async function identityAnswer(body) {
  * @param {string} purpose One of AnswerPurpose.
  * @param {string} challenge 32 lowercase hex characters.
  * @param {object} fields The answer.
+ * @param {string} [provenAsker] The collateral of the node that asked, where its
+ *   signature on the question was checked: a version 2 answer then names it (`to`).
+ *   Never a collateral the caller only claims.
  * @returns {Promise<object>} The signed answer.
  */
-async function signedAnswer(purpose, challenge, fields) {
+async function signedAnswer(purpose, challenge, fields, provenAsker) {
   if (typeof challenge !== 'string' || !CHALLENGE_PATTERN.test(challenge)) {
     throw new Error('challenge must be 32 lowercase hex characters');
   }
@@ -335,6 +338,7 @@ async function signedAnswer(purpose, challenge, fields) {
     purpose,
     socketAddress: normalizeSocketAddress(socketAddress),
     ...signer.sender,
+    ...(signer.version === 2 && provenAsker ? { to: provenAsker } : {}),
     challenge,
   };
   const signature = await signer.sign(JSON.stringify(answer));
@@ -349,11 +353,12 @@ async function signedAnswer(purpose, challenge, fields) {
  *
  * @param {string} purpose One of AnswerPurpose.
  * @param {object} body The request body.
+ * @param {string} [provenAsker] As signedAnswer takes it.
  * @returns {function(object): Promise<object>}
  */
-function answerSealer(purpose, body) {
+function answerSealer(purpose, body, provenAsker) {
   const challenge = body?.challenge;
-  return async (fields) => (challenge === undefined ? fields : signedAnswer(purpose, challenge, fields));
+  return async (fields) => (challenge === undefined ? fields : signedAnswer(purpose, challenge, fields, provenAsker));
 }
 
 /**
