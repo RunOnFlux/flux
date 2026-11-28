@@ -1,5 +1,4 @@
 const http = require('node:http');
-const { EventEmitter } = require('node:events');
 const { expect } = require('chai');
 const config = require('config');
 const sinon = require('sinon');
@@ -229,17 +228,13 @@ describe('checkAppAvailability probes the address that asked', () => {
   });
 
   const ask = (body, remoteAddress) => {
-    const req = new EventEmitter();
-    req.socket = { remoteAddress };
-    req.headers = {};
+    const req = { body, socket: { remoteAddress }, headers: {} };
 
     let answer;
     const answered = new Promise((resolve) => { answer = resolve; });
     const res = { json: (payload) => answer(payload) };
 
     fluxNetworkHelper.checkAppAvailability(req, res);
-    req.emit('data', JSON.stringify(body));
-    req.emit('end');
 
     return answered;
   };

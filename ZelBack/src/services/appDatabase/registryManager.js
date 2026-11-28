@@ -39,7 +39,6 @@ const { collateralOutpoint } = require('../utils/nodePinning');
 const {
   DEFAULT_API_PORT, extractIp, extractPort, ipsMatch, normalizeSocketAddress,
 } = require('../utils/socketAddressUtils');
-const bodyLimit = require('../utils/bodyLimit');
 const { callerAddress } = require('../utils/apiSocket');
 const { registryOperation, registryWritten } = require('../utils/registryCache');
 
@@ -2119,161 +2118,154 @@ async function registerAppGlobalyApi(req, res) {
 
   const isArcane = Boolean(process.env.FLUXOS_PATH);
 
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-      if (!authorized) {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        res.json(errMessage);
-        return;
-      }
-      // first check if this node is available for application registration
-      if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
-        throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application registration');
-      }
-      if (peerManager.inboundCount < config.fluxapps.minIncoming) {
-        throw new Error('Sorry, This Flux does not have enough incoming peers for safe application registration');
-      }
-      admissionQuorum.requireQuorum();
-      const processedBody = serviceHelper.ensureObject(body);
-      // Note. Actually signature, timestamp is not needed. But we require it only to verify that user indeed has access to the private key of the owner zelid.
-      // name and port HAVE to be unique for application. Check if they don't exist in global database
-      // first let's check if all fields are present and have proper format except tiered and tiered specifications and those can be omitted
-      let { appSpecification, timestamp, signature } = processedBody;
-      let messageType = processedBody.type; // determines how data is treated in the future
-      let typeVersion = processedBody.version; // further determines how data is treated in the future
-      if (!appSpecification || !timestamp || !signature || !messageType || !typeVersion) {
-        throw new Error('Incomplete message received. Check if appSpecification, type, version, timestamp and signature are provided.');
-      }
-      if (messageType !== 'zelappregister' && messageType !== 'fluxappregister') {
-        throw new Error('Invalid type of message');
-      }
-      if (typeVersion !== 1) {
-        throw new Error('Invalid version of message');
-      }
-      appSpecification = serviceHelper.ensureObject(appSpecification);
-      timestamp = serviceHelper.ensureNumber(timestamp);
-      signature = serviceHelper.ensureString(signature);
-      messageType = serviceHelper.ensureString(messageType);
-      typeVersion = serviceHelper.ensureNumber(typeVersion);
+  try {
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
+    if (!authorized) {
+      const errMessage = messageHelper.errUnauthorizedMessage();
+      res.json(errMessage);
+      return;
+    }
+    // first check if this node is available for application registration
+    if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
+      throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application registration');
+    }
+    if (peerManager.inboundCount < config.fluxapps.minIncoming) {
+      throw new Error('Sorry, This Flux does not have enough incoming peers for safe application registration');
+    }
+    admissionQuorum.requireQuorum();
+    const processedBody = req.body;
+    // Note. Actually signature, timestamp is not needed. But we require it only to verify that user indeed has access to the private key of the owner zelid.
+    // name and port HAVE to be unique for application. Check if they don't exist in global database
+    // first let's check if all fields are present and have proper format except tiered and tiered specifications and those can be omitted
+    let { appSpecification, timestamp, signature } = processedBody;
+    let messageType = processedBody.type; // determines how data is treated in the future
+    let typeVersion = processedBody.version; // further determines how data is treated in the future
+    if (!appSpecification || !timestamp || !signature || !messageType || !typeVersion) {
+      throw new Error('Incomplete message received. Check if appSpecification, type, version, timestamp and signature are provided.');
+    }
+    if (messageType !== 'zelappregister' && messageType !== 'fluxappregister') {
+      throw new Error('Invalid type of message');
+    }
+    if (typeVersion !== 1) {
+      throw new Error('Invalid version of message');
+    }
+    appSpecification = serviceHelper.ensureObject(appSpecification);
+    timestamp = serviceHelper.ensureNumber(timestamp);
+    signature = serviceHelper.ensureString(signature);
+    messageType = serviceHelper.ensureString(messageType);
+    typeVersion = serviceHelper.ensureNumber(typeVersion);
 
-      const timestampNow = Date.now();
-      if (timestamp < timestampNow - 1000 * 3600) {
-        throw new Error('Message timestamp is over 1 hour old, not valid. Check if your computer clock is synced and restart the registration process.');
-      } else if (timestamp > timestampNow + 1000 * 60 * 5) {
-        throw new Error('Message timestamp from future, not valid. Check if your computer clock is synced and restart the registration process.');
-      }
+    const timestampNow = Date.now();
+    if (timestamp < timestampNow - 1000 * 3600) {
+      throw new Error('Message timestamp is over 1 hour old, not valid. Check if your computer clock is synced and restart the registration process.');
+    } else if (timestamp > timestampNow + 1000 * 60 * 5) {
+      throw new Error('Message timestamp from future, not valid. Check if your computer clock is synced and restart the registration process.');
+    }
 
-      const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-      if (!syncStatus.data.synced) {
-        throw new Error('Daemon not yet synced.');
-      }
-      const daemonHeight = syncStatus.data.height;
+    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+    if (!syncStatus.data.synced) {
+      throw new Error('Daemon not yet synced.');
+    }
+    const daemonHeight = syncStatus.data.height;
 
-      verifyEncryptedSpec(appSpecification);
+    verifyEncryptedSpec(appSpecification);
 
-      const appSpecDecrypted = await checkAndDecryptAppSpecs(
-        appSpecification,
-        {
-          daemonHeight,
-          owner: appSpecification.owner,
-        },
-      );
+    const appSpecDecrypted = await checkAndDecryptAppSpecs(
+      appSpecification,
+      {
+        daemonHeight,
+        owner: appSpecification.owner,
+      },
+    );
 
-      const appSpecFormatted = await appUtilities.specificationFormatter(appSpecDecrypted);
+    const appSpecFormatted = await appUtilities.specificationFormatter(appSpecDecrypted);
 
-      // parameters are now proper format and assigned. Check for their validity, if they are within limits, have propper ports, repotag exists, string lengths, specs are ok
-      await appValidator.verifyAppSpecifications(appSpecFormatted, daemonHeight, true);
+    // parameters are now proper format and assigned. Check for their validity, if they are within limits, have propper ports, repotag exists, string lengths, specs are ok
+    await appValidator.verifyAppSpecifications(appSpecFormatted, daemonHeight, true);
 
-      // placement feasibility at the front door, while the spec is still
-      // decrypted: an impossible spec is rejected before it is paid for, a
-      // diversity-constrained one is accepted with a warning
-      await placementFeasibility.checkPlacementFeasibility(appSpecFormatted, 'registerAppGlobalyApi');
+    // placement feasibility at the front door, while the spec is still
+    // decrypted: an impossible spec is rejected before it is paid for, a
+    // diversity-constrained one is accepted with a warning
+    await placementFeasibility.checkPlacementFeasibility(appSpecFormatted, 'registerAppGlobalyApi');
 
-      if (appSpecFormatted.version === 7 && appSpecFormatted.nodes.length > 0) {
-        // eslint-disable-next-line no-restricted-syntax
-        for (const appComponent of appSpecFormatted.compose) {
-          if (appComponent.secrets) {
-            // eslint-disable-next-line no-await-in-loop
-            await imageManager.checkAppSecrets(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
-          }
-          if (appComponent.repoauth) {
-            // eslint-disable-next-line no-await-in-loop
-            await imageManager.checkAppRepoauth(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
-          }
+    if (appSpecFormatted.version === 7 && appSpecFormatted.nodes.length > 0) {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const appComponent of appSpecFormatted.compose) {
+        if (appComponent.secrets) {
+          // eslint-disable-next-line no-await-in-loop
+          await imageManager.checkAppSecrets(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
+        }
+        if (appComponent.repoauth) {
+          // eslint-disable-next-line no-await-in-loop
+          await imageManager.checkAppRepoauth(appSpecFormatted.name, appComponent, appSpecFormatted.owner);
         }
       }
-
-      // check if name is not yet registered
-      await checkApplicationRegistrationNameConflicts(appSpecFormatted);
-
-      const isEnterprise = Boolean(
-        appSpecification.version >= 8 && appSpecification.enterprise,
-      );
-
-      const toVerify = isEnterprise
-        ? await appUtilities.specificationFormatter(appSpecification)
-        : appSpecFormatted;
-
-      // check if zelid owner is correct ( done in message verification )
-      // if signature is not correct, then specifications are not correct type or bad message received. Respond with 'Received message is invalid';
-      await messageVerifier.verifyAppMessageSignature(messageType, typeVersion, toVerify, timestamp, signature);
-
-      if (isEnterprise) {
-        appSpecFormatted.contacts = [];
-        appSpecFormatted.compose = [];
-      }
-
-      // if all ok, then sha256 hash of entire message = message + timestamp + signature. We are hashing all to have always unique value.
-      // If hashing just specificiations, if application goes back to previous specifications, it may pose some issues if we have indeed correct state
-      // We respond with a hash that is supposed to go to transaction.
-      const message = messageType + typeVersion + JSON.stringify(appSpecFormatted) + timestamp + signature;
-      const messageHASH = await generalService.messageHash(message);
-
-      // A message the network already holds is answered with its hash, before
-      // the allowance counts it a second time.
-      if (await admissionQuorum.alreadyAdmitted(messageHASH)) {
-        res.json(messageHelper.createDataMessage(messageHASH));
-        return;
-      }
-
-      const tag = await unpaidAdmission.tagSubmission(
-        { remoteAddress: callerAddress(req), headers: req.headers },
-        daemonHeight,
-      );
-
-      // As every node rebuilds it to check this node's signature on it.
-      const temporaryAppMessage = unpaidAdmission.admittedMessage({
-        type: messageType,
-        version: typeVersion,
-        appSpecifications: appSpecFormatted,
-        hash: messageHASH,
-        timestamp,
-        signature,
-        arcaneSender: isArcane,
-        ...tag,
-      });
-      await admissionQuorum.admit(temporaryAppMessage, { daemonHeight });
-      res.json(messageHelper.createDataMessage(messageHASH));
-    } catch (error) {
-      log.warn(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      // Another node may admit it: the status lets a client or balancer move on.
-      if (error instanceof admissionQuorum.AdmissionUnavailableError) res.status(503);
-      // No node of this kind ever admits it.
-      if (error instanceof admissionQuorum.AdmissionNotSupportedError) res.status(501);
-      res.json(errorResponse);
     }
-  });
+
+    // check if name is not yet registered
+    await checkApplicationRegistrationNameConflicts(appSpecFormatted);
+
+    const isEnterprise = Boolean(
+      appSpecification.version >= 8 && appSpecification.enterprise,
+    );
+
+    const toVerify = isEnterprise
+      ? await appUtilities.specificationFormatter(appSpecification)
+      : appSpecFormatted;
+
+    // check if zelid owner is correct ( done in message verification )
+    // if signature is not correct, then specifications are not correct type or bad message received. Respond with 'Received message is invalid';
+    await messageVerifier.verifyAppMessageSignature(messageType, typeVersion, toVerify, timestamp, signature);
+
+    if (isEnterprise) {
+      appSpecFormatted.contacts = [];
+      appSpecFormatted.compose = [];
+    }
+
+    // if all ok, then sha256 hash of entire message = message + timestamp + signature. We are hashing all to have always unique value.
+    // If hashing just specificiations, if application goes back to previous specifications, it may pose some issues if we have indeed correct state
+    // We respond with a hash that is supposed to go to transaction.
+    const message = messageType + typeVersion + JSON.stringify(appSpecFormatted) + timestamp + signature;
+    const messageHASH = await generalService.messageHash(message);
+
+    // A message the network already holds is answered with its hash, before
+    // the allowance counts it a second time.
+    if (await admissionQuorum.alreadyAdmitted(messageHASH)) {
+      res.json(messageHelper.createDataMessage(messageHASH));
+      return;
+    }
+
+    const tag = await unpaidAdmission.tagSubmission(
+      { remoteAddress: callerAddress(req), headers: req.headers },
+      daemonHeight,
+    );
+
+    // As every node rebuilds it to check this node's signature on it.
+    const temporaryAppMessage = unpaidAdmission.admittedMessage({
+      type: messageType,
+      version: typeVersion,
+      appSpecifications: appSpecFormatted,
+      hash: messageHASH,
+      timestamp,
+      signature,
+      arcaneSender: isArcane,
+      ...tag,
+    });
+    await admissionQuorum.admit(temporaryAppMessage, { daemonHeight });
+    res.json(messageHelper.createDataMessage(messageHASH));
+  } catch (error) {
+    log.warn(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    // Another node may admit it: the status lets a client or balancer move on.
+    if (error instanceof admissionQuorum.AdmissionUnavailableError) res.status(503);
+    // No node of this kind ever admits it.
+    if (error instanceof admissionQuorum.AdmissionNotSupportedError) res.status(501);
+    res.json(errorResponse);
+  }
 }
 
 /**

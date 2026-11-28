@@ -14,7 +14,6 @@ const { supportedArchitectures, globalAppsMessages, globalAppsInformation } = re
 const fluxCaching = require('../utils/cacheManager').default;
 const { Privilege, authOf } = require('../utils/privileges');
 const { RemovalOutcome } = require('../utils/removalOutcome');
-const bodyLimit = require('../utils/bodyLimit');
 
 /**
  * Classify error type and determine appropriate cache TTL
@@ -551,39 +550,32 @@ async function checkApplicationImagesCompliance(appSpecs) {
  * @returns {Promise<void>} Docker accessibility result
  */
 async function checkDockerAccessibility(req, res) {
-  let body = '';
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body);
-  });
-  req.on('end', async () => {
-    try {
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-      if (!authorized) {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        return res.json(errMessage);
-      }
-      // check repotag if available for download
-      const processedBody = serviceHelper.ensureObject(body);
-
-      if (!processedBody.repotag) {
-        throw new Error('No repotag specifiec');
-      }
-
-      const message = messageHelper.createSuccessMessage('deprecated');
-      // await verifyRepository(processedBody.repotag);
-      // const message = messageHelper.createSuccessMessage('Repotag is accessible');
-      return res.json(message);
-    } catch (error) {
-      log.warn(error);
-      const errorResponse = messageHelper.createErrorMessage(
-        error.message || error,
-        error.name,
-        error.code,
-      );
-      return res.json(errorResponse);
+  try {
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
+    if (!authorized) {
+      const errMessage = messageHelper.errUnauthorizedMessage();
+      return res.json(errMessage);
     }
-  });
+    // check repotag if available for download
+    const processedBody = req.body;
+
+    if (!processedBody.repotag) {
+      throw new Error('No repotag specifiec');
+    }
+
+    const message = messageHelper.createSuccessMessage('deprecated');
+    // await verifyRepository(processedBody.repotag);
+    // const message = messageHelper.createSuccessMessage('Repotag is accessible');
+    return res.json(message);
+  } catch (error) {
+    log.warn(error);
+    const errorResponse = messageHelper.createErrorMessage(
+      error.message || error,
+      error.name,
+      error.code,
+    );
+    return res.json(errorResponse);
+  }
 }
 
 /**

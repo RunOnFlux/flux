@@ -6,7 +6,6 @@ const { EventEmitter } = require('node:events');
 
 const axios = require('axios');
 const config = require('config');
-const qs = require('qs');
 const { XMLParser } = require('fast-xml-parser');
 
 const { AsyncLock } = require('./utils/asyncLock');
@@ -24,6 +23,7 @@ const messageHelper = require('./messageHelper');
 const serviceHelper = require('./serviceHelper');
 const verificationHelper = require('./verificationHelper');
 const { Privilege, authOf } = require('./utils/privileges');
+const { queryString } = require('./utils/queryString');
 
 const syncthingURL = `http://${config.syncthing.ip}:${config.syncthing.port}`;
 
@@ -708,7 +708,7 @@ async function getFolderIdErrors(folderid) {
  */
 async function getDbCompletion({ folder, device } = {}) {
   let apiPath = '/rest/db/completion';
-  const query = qs.stringify({ folder, device });
+  const query = queryString({ folder, device });
   if (query) apiPath += `?${query}`;
   return request('get', apiPath);
 }
@@ -905,7 +905,7 @@ async function getDbLocalChanged(folder, page = 1, perpage = LOCAL_CHANGED_PAGE_
  * @returns {Promise<object>} syncthing's `progress`, `queued` and `rest` lists, or `files`
  */
 async function getDbRemoteNeed(folder, device, page = 1, perpage = LOCAL_CHANGED_PAGE_SIZE) {
-  return request('get', `/rest/db/remoteneed?${qs.stringify({
+  return request('get', `/rest/db/remoteneed?${queryString({
     folder, device, page, perpage,
   })}`);
 }
@@ -918,7 +918,7 @@ async function getDbRemoteNeed(folder, device, page = 1, perpage = LOCAL_CHANGED
  * @returns {Promise<{local: object, global: object, availability: Array<object>}>}
  */
 async function getDbFile(folder, file) {
-  return request('get', `/rest/db/file?${qs.stringify({ folder, file })}`);
+  return request('get', `/rest/db/file?${queryString({ folder, file })}`);
 }
 
 /**
@@ -1111,7 +1111,7 @@ async function getEvents({
   events, since, limit, timeout, signal,
 } = {}) {
   let apiPath = '/rest/events';
-  const query = qs.stringify({
+  const query = queryString({
     events, since, limit, timeout,
   });
   if (query) apiPath += `?${query}`;
