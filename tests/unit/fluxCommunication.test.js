@@ -27,6 +27,7 @@ const messageVerifier = require('../../ZelBack/src/services/appMessaging/message
 const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissionQuorum');
 const arcaneLink = require('../../ZelBack/src/services/arcaneLink');
 const tempMessageHold = require('../../ZelBack/src/services/appMessaging/tempMessageHold');
+const sessionRevocations = require('../../ZelBack/src/services/sessionGrants/sessionRevocations');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const generalService = require('../../ZelBack/src/services/generalService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -4219,6 +4220,56 @@ describe('fluxCommunication tests', () => {
 
       sinon.assert.notCalled(relayed);
       sinon.assert.notCalled(taken);
+    });
+  });
+
+  describe('handleSessionRevocation', () => {
+    const message = {
+      version: 1,
+      timestamp: Date.now(),
+      pubKey: '04peer',
+      signature: 'sig',
+      data: {
+        type: 'fluxsessionrevoke', version: 1, line: 'flux-session-revoke v1 network=mainnet fluxid=F before=1', sig: 'walletsig', broadcastedAt: Date.now(),
+      },
+    };
+    let relayed;
+
+    beforeEach(() => {
+      sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+      relayed = sinon.stub(peerManager, 'broadcastHash');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('records the line and its signature, and passes on a revocation new to this node', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledOnceWithExactly(record, { line: message.data.line, sig: message.data.sig });
+      sinon.assert.calledOnce(relayed);
+    });
+
+    it('does not pass on a revocation it already holds, or one it refused', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'held' });
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+      record.resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledTwice(record);
+      sinon.assert.notCalled(relayed);
+    });
+
+    it('does not pass on a revocation whose broadcast is outside the relay window', async () => {
+      sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'recorded' });
+      fluxCommunicationUtils.verifyTimestampInFluxBroadcast.returns(false);
+
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.notCalled(relayed);
     });
   });
 

@@ -7,6 +7,7 @@ const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
 const verificationHelperUtils = require('../verificationHelperUtils');
 const { getSpec } = require('../utils/specLibs');
 const sessionStores = require('./sessionStores');
+const sessionLog = require('./sessionLog');
 const { SessionCaller, sameIdentity } = require('./sessionCaller');
 
 /**
@@ -29,8 +30,9 @@ const { SessionCaller, sameIdentity } = require('./sessionCaller');
  * or nothing, is what the route's privilege check reads.
  *
  * Grants are accepted only once the network's version floor reaches
- * `sessionGrantsFrom`, and only once this node holds the revocations in force
- * (`setRevocationsReady`).
+ * `sessionGrantsFrom`, once the network's session log has started (sessionLog),
+ * and only once this node holds the revocations in force (`setRevocationsReady`).
+ * A grant or delegation issued before the log starts is refused.
  */
 
 let revocationsReady = false;
@@ -108,7 +110,8 @@ function authenticateFor(route) {
       return;
     }
     const ownTarget = normalizeSocketAddress(fluxNetworkHelper.getKnownLocalSocketAddress());
-    if (!revocationsReady || !ownTarget) {
+    const issuedFrom = await sessionLog.logStart().catch(() => null);
+    if (!revocationsReady || !ownTarget || issuedFrom === null) {
       res.setHeader('Retry-After', '30');
       refuse(res, 503, 'Node is not yet ready to accept session grants', 'ServiceUnavailable');
       return;
@@ -124,6 +127,7 @@ function authenticateFor(route) {
           form,
           teamIds: teamFluxIds(),
           revocationCutoff: sessionStores.revocationCutoff,
+          issuedFrom,
           deferDelegation: true,
           requireApproval: route.auth.teamApproval && presentsTeamGrant(spec, req, form),
         },

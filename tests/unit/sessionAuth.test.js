@@ -8,6 +8,7 @@ const { registerRoutes } = require('../../ZelBack/src/routeBuilder');
 const { requestBody } = require('../../ZelBack/src/services/utils/requestBody');
 const sessionAuth = require('../../ZelBack/src/services/sessionGrants/sessionAuth');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
+const sessionLog = require('../../ZelBack/src/services/sessionGrants/sessionLog');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const verificationHelperUtils = require('../../ZelBack/src/services/verificationHelperUtils');
@@ -53,6 +54,7 @@ describe('the session grant route guard', () => {
     sinon.stub(sessionStores, 'recordNonce').resolves(true);
     sinon.stub(sessionStores, 'recordApproval').resolves(true);
     sinon.stub(sessionStores, 'revocationCutoff').resolves(null);
+    sinon.stub(sessionLog, 'logStart').resolves(0);
     sessionAuth.setRevocationsReady(true);
   });
 
@@ -104,6 +106,17 @@ describe('the session grant route guard', () => {
     sessionAuth.setRevocationsReady(true);
     fluxNetworkHelper.getKnownLocalSocketAddress.returns(null);
     expect((await send('get', '/read', await signed({ target: '/read' }))).status).to.equal(503);
+  });
+
+  it('refuses a grant while the session log has not started, and one issued before the log starts', async () => {
+    sessionLog.logStart.resolves(null);
+    const notStarted = await send('get', '/read', await signed({ target: '/read' }));
+    expect(notStarted.status).to.equal(503);
+    sessionLog.logStart.resolves(Date.now() + 60_000);
+    const before = await send('get', '/read', await signed({ target: '/read' }));
+    expect(before.status).to.equal(401);
+    expect(before.body.data.message).to.match(/before this network's session log starts/);
+    sinon.assert.notCalled(sessionStores.recordNonce);
   });
 
   it('refuses a request for another node, and a repeat of one already received', async () => {
