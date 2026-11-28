@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const express = require('express');
+const getRawBody = require('raw-body');
 const messageHelper = require('../messageHelper');
 
 /**
@@ -16,23 +16,29 @@ const messageHelper = require('../messageHelper');
  *     send it, otherwise form fields;
  *   - `multipart/*`: not read. The route reads its own stream (an upload).
  *
- * Any other content type is refused with 415, a body that does not parse with
- * 400, and one over the limit with 413: at once, unread and with the connection
- * closed, when its declared length is over it. A route with no body sees `{}`.
+ * Any other content type, and a compressed body, is refused with 415, a body that
+ * does not parse with 400. A body over the limit is refused with 413 and one that
+ * stops arriving for BODY_IDLE_MS with 408, each with the connection closed and
+ * nothing more of the body read: a declared length over the limit is refused
+ * before any of it is read. A route with no body sees `{}`.
  */
 
 /** The largest body a route takes whole: an app specification or a raw transaction, with room. */
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 
-const EMPTY_DIGEST = crypto.createHash('sha256').digest();
+/** How long a body may go without any of it arriving (nginx's client_body_timeout default). */
+const BODY_IDLE_MS = 60 * 1000;
 
-const readRaw = express.raw({
-  limit: MAX_BODY_BYTES,
-  type: (req) => !req.is('multipart/*'),
-});
+const EMPTY_DIGEST = crypto.createHash('sha256').digest();
 
 function refuse(res, status, message, name) {
   res.status(status).json(messageHelper.createErrorMessage(message, name, status));
+}
+
+// Answers, and closes the connection rather than reading the rest of the body.
+function refuseAndClose(res, status, message, name) {
+  res.set('Connection', 'close');
+  refuse(res, status, message, name);
 }
 
 /**
@@ -73,7 +79,7 @@ function kindOf(req) {
 }
 
 /**
- * Parses what readRaw read.
+ * Parses what readBody read.
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  * @param {Function} next
@@ -113,49 +119,63 @@ function parseBody(req, res, next) {
 }
 
 /**
- * Refuses a body whose declared length is over the limit, before any of it is
- * read: 413, and the connection closed rather than the body read to its end. A
- * multipart body is its route's to stream, and passes.
+ * Reads a body whole, up to MAX_BODY_BYTES, into `req.body` as a Buffer. A
+ * multipart body is its route's to stream and is not read.
+ *
+ * Refused, with the connection closed and no more of the body read: a declared
+ * length over the limit (before any of it is read), a body that passes the limit,
+ * and one that stops arriving for BODY_IDLE_MS. A compressed body is refused.
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  * @param {Function} next
  */
-function refuseDeclaredOversize(req, res, next) {
-  const declared = Number(req.headers['content-length']);
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES && kindOf(req) !== 'stream') {
-    res.set('Connection', 'close');
-    refuse(res, 413, `A request body is at most ${MAX_BODY_BYTES} bytes`, 'PayloadTooLarge');
+function readBody(req, res, next) {
+  if (kindOf(req) === 'stream') {
+    next();
     return;
   }
-  next();
+  const encoding = (req.headers['content-encoding'] || 'identity').toLowerCase();
+  if (encoding !== 'identity') {
+    refuseAndClose(res, 415, 'A request body is not compressed', 'UnsupportedMediaType');
+    return;
+  }
+  // raw-body refuses a declared length over the limit before reading any of it.
+  const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
+  let answered = false;
+  let idle;
+  const armIdle = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => {
+      answered = true;
+      refuseAndClose(res, 408, `No part of the request body arrived for ${BODY_IDLE_MS / 1000} s`, 'RequestTimeout');
+      req.pause();
+    }, BODY_IDLE_MS);
+  };
+  armIdle();
+  req.on('data', armIdle);
+  getRawBody(req, { length: declared, limit: MAX_BODY_BYTES }).then((raw) => {
+    clearTimeout(idle);
+    req.removeListener('data', armIdle);
+    if (answered) return;
+    req.body = raw;
+    next();
+  }, (error) => {
+    clearTimeout(idle);
+    req.removeListener('data', armIdle);
+    if (answered) return;
+    if (error.type === 'entity.too.large') {
+      refuseAndClose(res, 413, `A request body is at most ${MAX_BODY_BYTES} bytes`, 'PayloadTooLarge');
+      return;
+    }
+    refuseAndClose(res, error.status || 400, error.message, 'BadRequest');
+  });
 }
 
-/**
- * Answers a body readRaw refused: 413 for one over the limit, 400 otherwise.
- * @param {Error} error
- * @param {import('express').Request} req
- * @param {import('express').Response} res
- * @param {Function} next
- */
-function answerReadError(error, req, res, next) {
-  if (error.type === 'entity.too.large') {
-    refuse(res, 413, `A request body is at most ${MAX_BODY_BYTES} bytes`, 'PayloadTooLarge');
-    return;
-  }
-  if ((error.type && error.type.startsWith('entity.')) || error.type === 'request.aborted' || error.type === 'encoding.unsupported') {
-    refuse(res, error.status || 400, error.message, 'BadRequest');
-    return;
-  }
-  next(error);
-}
-
-/**
- * The middleware, in order: refuse a declared length over the limit, read, then
- * parse; a read error is answered.
- */
-const requestBody = [refuseDeclaredOversize, readRaw, parseBody, answerReadError];
+/** The middleware, in order: read, then parse. */
+const requestBody = [readBody, parseBody];
 
 module.exports = {
+  BODY_IDLE_MS,
   MAX_BODY_BYTES,
   parseText,
   requestBody,

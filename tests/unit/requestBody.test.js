@@ -4,9 +4,10 @@ const http = require('node:http');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { expect } = require('chai');
+const sinon = require('sinon');
 const express = require('express');
 const request = require('supertest');
-const { requestBody, MAX_BODY_BYTES } = require('../../ZelBack/src/services/utils/requestBody');
+const { requestBody, MAX_BODY_BYTES, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
@@ -80,15 +81,12 @@ describe('requestBody', () => {
     expect(charset.status).to.equal(415);
   });
 
-  // One byte is sent of the length the request declares; the answer comes without
-  // waiting for the rest.
-  const declaring = (server, path, length, contentType) => new Promise((resolve, reject) => {
+  // A request whose body is never finished: `send` writes what it writes, and the
+  // answer is whatever the server says without the rest.
+  const unfinished = (server, path, headers, send) => new Promise((resolve, reject) => {
     server.listen(0, () => {
       const req = http.request({
-        port: server.address().port,
-        method: 'POST',
-        path,
-        headers: { 'Content-Type': contentType, 'Content-Length': length },
+        port: server.address().port, method: 'POST', path, headers,
       }, (res) => {
         res.resume();
         res.on('end', () => {
@@ -98,8 +96,100 @@ describe('requestBody', () => {
         });
       });
       req.on('error', (error) => { server.close(); reject(error); });
-      req.write(' ');
+      send(req);
     });
+  });
+  // One byte of the length a request declares.
+  const declaring = (server, path, length, contentType) => unfinished(
+    server,
+    path,
+    { 'Content-Type': contentType, 'Content-Length': length },
+    (req) => req.write(' '),
+  );
+
+  it('refuses a body with no declared length that passes the limit with 413, without reading the rest, and closes the connection', async () => {
+    const chunk = Buffer.alloc(1024 * 1024, 0x20);
+    const res = await unfinished(
+      http.createServer(app),
+      '/echo',
+      { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' },
+      (req) => { for (let i = 0; i <= MAX_BODY_BYTES / chunk.length; i += 1) req.write(chunk); },
+    );
+    expect(res).to.deep.equal({ status: 413, connection: 'close' });
+  });
+
+  // The server's side of the next request it takes: the reader has set its timer by
+  // the time this resolves (express runs the middleware as the request arrives).
+  const nextRequest = (server) => new Promise((resolve) => { server.once('request', resolve); });
+  const nextData = (incoming) => new Promise((resolve) => { incoming.once('data', resolve); });
+
+  describe('a body that does not keep arriving', () => {
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it('is refused with 408 once BODY_IDLE_MS pass with none of it, and the connection closed', async () => {
+      const server = http.createServer(app);
+      const arrived = nextRequest(server);
+      let answer = null;
+      const pending = unfinished(
+        server,
+        '/echo',
+        { 'Content-Type': 'application/json', 'Content-Length': 100 },
+        (req) => req.flushHeaders(),
+      ).then((res) => { answer = res; });
+      await arrived;
+      await clock.tickAsync(BODY_IDLE_MS - 1);
+      expect(answer, 'refused before a whole idle period had passed').to.equal(null);
+      await clock.tickAsync(1);
+      await pending;
+      expect(answer).to.deep.equal({ status: 408, connection: 'close' });
+    });
+
+    it('is read whole while each part arrives within BODY_IDLE_MS, however long it takes in all', async () => {
+      const server = http.createServer(app);
+      const arrived = nextRequest(server);
+      let req;
+      const answer = new Promise((resolve, reject) => {
+        server.listen(0, () => {
+          req = http.request({
+            port: server.address().port,
+            method: 'POST',
+            path: '/echo',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': 4 },
+          }, (res) => {
+            let text = '';
+            res.on('data', (chunk) => { text += chunk; });
+            res.on('end', () => { server.close(); resolve({ status: res.statusCode, body: JSON.parse(text).body }); });
+          });
+          req.on('error', reject);
+          req.flushHeaders();
+        });
+      });
+      const incoming = await arrived;
+      for (const part of ['[', ' ', ' ']) {
+        const landed = nextData(incoming);
+        req.write(part);
+        // eslint-disable-next-line no-await-in-loop
+        await landed;
+        // eslint-disable-next-line no-await-in-loop
+        await clock.tickAsync(BODY_IDLE_MS - 1000);
+      }
+      req.end(']');
+      expect(await answer).to.deep.equal({ status: 200, body: [] });
+    });
+  });
+
+  it('refuses a compressed body with 415', async () => {
+    const res = await request(app).post('/echo').set('Content-Type', 'application/json').set('Content-Encoding', 'gzip')
+      .send('{}');
+    expect(res.status).to.equal(415);
   });
 
   it('refuses a body declared over the limit with 413 before reading it, and closes the connection', async () => {
@@ -125,8 +215,10 @@ describe('request bodies in the source', () => {
   const files = execFileSync('git', ['-C', root, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
     .split('\n').filter((f) => f.endsWith('.js'));
 
+  // requestBody.js is the reader every body goes through.
   it('no handler reads the request stream for its body', () => {
-    const readers = files.filter((f) => /\breq\.on\('(data|end)'/.test(fs.readFileSync(path.join(root, f), 'utf8')));
+    const readers = files.filter((f) => f !== 'ZelBack/src/services/utils/requestBody.js')
+      .filter((f) => /\breq\.on\('(data|end)'/.test(fs.readFileSync(path.join(root, f), 'utf8')));
     expect(readers).to.deep.equal([]);
   });
 
