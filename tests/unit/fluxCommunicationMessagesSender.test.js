@@ -318,7 +318,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
   // A node that does not know yet says so instead, decided at the moment of
   // asking so there is nothing cached to go stale.
   describe('a node that does not hold a stream declines a request for it', () => {
-    const STREAMS = ['apptemp', 'apprunning', 'appinstalling', 'apperrors'];
+    const STREAMS = ['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations'];
     let wasComplete;
     let peer;
     let findStub;
@@ -354,6 +354,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
       ['respondWithAppRunningMessages', 'apprunning', 'fluxapprunningsync', {}],
       ['respondWithAppInstallingMessages', 'appinstalling', 'fluxappinstallingsync', {}],
       ['respondWithAppInstallingErrorsMessages', 'apperrors', 'fluxappinstallingerrorssync', {}],
+      ['respondWithSessionRevocations', 'sessionrevocations', 'fluxsessionrevocationssync', {}],
       ['respondWithTempMessages', 'apptemp', 'fluxapptempsync', { version: 1 }],
     ];
 

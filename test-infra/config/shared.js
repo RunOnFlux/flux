@@ -2,9 +2,10 @@ module.exports = {
   testEventStream: true,
   logConsole: true,
   fluxTeamFluxID: '19J4Ef396goaQhrqgNLTFvtCXYqjFAx2Js',
-  // The session log starts below the harness chain's first block, as every gate
-  // does (framework/chain-start.cjs).
-  sessionRevocationsFromHeight: 2951000,
+  // The session log starts a few blocks after the harness chain's first block
+  // (framework/chain-start.cjs), so the fleet is running when it starts and holds it
+  // from then on, as a network does when its release sets the height ahead.
+  sessionRevocationsFromHeight: 2952005,
   // The silence a node takes as announcements having stopped is four of the
   // ticker's blocks, as production's is four of the chain's.
   daemon: { host: '25.192.0.3', subscriptions: { silenceThresholdMs: 20000 } },
