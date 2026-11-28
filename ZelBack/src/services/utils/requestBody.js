@@ -17,7 +17,8 @@ const messageHelper = require('../messageHelper');
  *   - `multipart/*`: not read. The route reads its own stream (an upload).
  *
  * Any other content type is refused with 415, a body that does not parse with
- * 400, and one over the limit with 413. A route with no body sees `{}`.
+ * 400, and one over the limit with 413: at once, unread and with the connection
+ * closed, when its declared length is over it. A route with no body sees `{}`.
  */
 
 /** The largest body a route takes whole: an app specification or a raw transaction, with room. */
@@ -112,6 +113,24 @@ function parseBody(req, res, next) {
 }
 
 /**
+ * Refuses a body whose declared length is over the limit, before any of it is
+ * read: 413, and the connection closed rather than the body read to its end. A
+ * multipart body is its route's to stream, and passes.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+function refuseDeclaredOversize(req, res, next) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES && kindOf(req) !== 'stream') {
+    res.set('Connection', 'close');
+    refuse(res, 413, `A request body is at most ${MAX_BODY_BYTES} bytes`, 'PayloadTooLarge');
+    return;
+  }
+  next();
+}
+
+/**
  * Answers a body readRaw refused: 413 for one over the limit, 400 otherwise.
  * @param {Error} error
  * @param {import('express').Request} req
@@ -130,8 +149,11 @@ function answerReadError(error, req, res, next) {
   next(error);
 }
 
-/** The middleware, in order: read, then parse; a read error is answered. */
-const requestBody = [readRaw, parseBody, answerReadError];
+/**
+ * The middleware, in order: refuse a declared length over the limit, read, then
+ * parse; a read error is answered.
+ */
+const requestBody = [refuseDeclaredOversize, readRaw, parseBody, answerReadError];
 
 module.exports = {
   MAX_BODY_BYTES,

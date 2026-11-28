@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { expect } = require('chai');
@@ -66,7 +67,7 @@ describe('requestBody', () => {
     expect(res.body.received).to.include('file content');
   });
 
-  it('refuses a body that does not parse, a JSON value that is not an object or array, another type, another charset, or one too large', async () => {
+  it('refuses a body that does not parse, a JSON value that is not an object or array, another type, or another charset', async () => {
     const bad = await request(app).post('/echo').set('Content-Type', 'application/json').send('{"a":');
     expect(bad.status).to.equal(400);
     const scalar = await request(app).post('/echo').set('Content-Type', 'application/json').send('"text"');
@@ -77,8 +78,43 @@ describe('requestBody', () => {
     expect(type.status).to.equal(415);
     const charset = await request(app).post('/echo').set('Content-Type', 'application/json; charset=latin1').send(json);
     expect(charset.status).to.equal(415);
-    const large = await request(app).post('/echo').set('Content-Type', 'application/json').send(Buffer.alloc(MAX_BODY_BYTES + 1, 0x20));
-    expect(large.status).to.equal(413);
+  });
+
+  // One byte is sent of the length the request declares; the answer comes without
+  // waiting for the rest.
+  const declaring = (server, path, length, contentType) => new Promise((resolve, reject) => {
+    server.listen(0, () => {
+      const req = http.request({
+        port: server.address().port,
+        method: 'POST',
+        path,
+        headers: { 'Content-Type': contentType, 'Content-Length': length },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => {
+          req.destroy();
+          server.close();
+          resolve({ status: res.statusCode, connection: res.headers.connection });
+        });
+      });
+      req.on('error', (error) => { server.close(); reject(error); });
+      req.write(' ');
+    });
+  });
+
+  it('refuses a body declared over the limit with 413 before reading it, and closes the connection', async () => {
+    const res = await declaring(http.createServer(app), '/echo', MAX_BODY_BYTES + 1, 'application/json');
+    expect(res).to.deep.equal({ status: 413, connection: 'close' });
+  });
+
+  // A route that answers without reading its stream, so the answer shows only what
+  // the middleware did with the declared length.
+  it('leaves a multipart body declared over the limit to its route', async () => {
+    const answering = express();
+    answering.use(requestBody);
+    answering.post('/upload', (req, res) => res.json({ reached: true }));
+    const res = await declaring(http.createServer(answering), '/upload', MAX_BODY_BYTES + 1, 'multipart/form-data; boundary=x');
+    expect(res.status, 'a multipart body was refused for a length its route streams').to.equal(200);
   });
 });
 
