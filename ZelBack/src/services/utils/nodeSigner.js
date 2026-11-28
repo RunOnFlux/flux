@@ -1,7 +1,20 @@
+const config = require('config');
+
 const fluxNetworkHelper = require('../fluxNetworkHelper');
-const daemonNodeKey = require('../daemonService/daemonNodeKey');
+const runtimeKey = require('../daemonService/runtimeKey');
+const serviceHelper = require('../serviceHelper');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
+
+/**
+ * Whether this node signs in the version 2 form: every node it speaks to reads
+ * it once minimumFluxOSAllowedVersion is at least runtimeKeySignsFrom, the first
+ * release that does.
+ * @returns {boolean}
+ */
+function signsVersion2() {
+  return serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, config.runtimeKeySignsFrom);
+}
 
 /**
  * This node's identity, ready to sign - or nothing, when it has none to hand.
@@ -22,25 +35,54 @@ const log = require('../../lib/log');
  * answers null and its callers say so; a key that exists is not the same as a
  * signing operation that worked.
  *
- * The key is the daemon config's. Beside a fluxd that holds the node key there
- * is none to read, and nothing is signed with a node key here.
+ * Two forms. Version 2, where fluxd has certified this FluxOS's runtime key and
+ * the network reads the form: the runtime key signs, and the message names the
+ * node by its collateral and carries the certificate. Such a node signs with
+ * nothing else, so while its certificate cannot be used (the quiet time after a
+ * node key change, or past its expiry) the answer is nothing. Version 1
+ * everywhere else: the node key of the daemon config signs, and the message
+ * carries its public half.
  *
- * @param {string} [privatekey] - an explicit key, otherwise this node's
- * @returns {Promise<{pubKey: string, sign: (message: string) => Promise<string|null>}|null>}
+ * `sender` is what a signed body carries to say who signed it.
+ *
+ * @param {string} [privatekey] - an explicit node key, otherwise this node's
+ * @returns {Promise<
+ *   {version: 1, pubKey: string, sender: {pubKey: string}, sign: (message: string) => Promise<string|null>}
+ *   |{version: 2, from: string, cert: string, sender: {version: 2, from: string, cert: string}, sign: (message: string) => Promise<string|null>}
+ *   |null>}
  */
 async function nodeSigner(privatekey) {
-  if (!privatekey && await daemonNodeKey.publicKey()) return null;
+  if (!privatekey && runtimeKey.certified() && signsVersion2()) {
+    const certified = runtimeKey.signer();
+    if (!certified) {
+      log.warn('nodeSigner - this node cannot sign as itself; its certificate cannot be used now');
+      return null;
+    }
+    const { from, cert } = certified;
+    return {
+      version: 2,
+      from,
+      cert,
+      sender: { version: 2, from, cert },
+      sign: async (message) => {
+        const signature = certified.sign(message);
+        return typeof signature === 'string' && signature ? signature : null;
+      },
+    };
+  }
 
-  const pubKey = await fluxNetworkHelper.getFluxNodePublicKey(privatekey);
   const privKey = await fluxNetworkHelper.getFluxNodePrivateKey(privatekey);
+  const pubKey = privKey && typeof privKey === 'string' ? await fluxNetworkHelper.getFluxNodePublicKey(privKey) : null;
 
-  if (!pubKey || typeof pubKey !== 'string' || !privKey || typeof privKey !== 'string') {
+  if (!pubKey || typeof pubKey !== 'string') {
     log.warn('nodeSigner - this node cannot sign as itself; its key is unavailable');
     return null;
   }
 
   return {
+    version: 1,
     pubKey,
+    sender: { pubKey },
     sign: async (message) => {
       const signature = verificationHelper.signMessage(message, privKey);
       return typeof signature === 'string' && signature ? signature : null;
@@ -48,4 +90,4 @@ async function nodeSigner(privatekey) {
   };
 }
 
-module.exports = { nodeSigner };
+module.exports = { nodeSigner, signsVersion2 };

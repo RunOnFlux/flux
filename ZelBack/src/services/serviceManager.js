@@ -58,6 +58,7 @@ const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSend
 const appQueryService = require('./appQuery/appQueryService');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const runtimeKey = require('./daemonService/runtimeKey');
 const paymentPositions = require('./migrations/paymentPositions');
 const placements = require('./migrations/placements');
 const appMessageHashes = require('./migrations/appMessageHashes');
@@ -477,6 +478,10 @@ async function startFluxFunctions() {
     // is making cannot report a fault - see syncthingService's health stamps.
     syncthingService.startSyncthingSentinel();
     log.info('Syncthing service started');
+
+    // Not waited for: fluxd certifies before its chain is loaded, and nothing
+    // here depends on the certificate.
+    runtimeKey.start();
 
     // Wait for fluxd, and for what it reports about itself — manageAppsOnBoot
     // (above) is fire-and-forget and gates on waitForDaemonReady() internally

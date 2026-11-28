@@ -113,6 +113,14 @@ async function refresh(now = Date.now()) {
 }
 
 /**
+ * Whether fluxd has certified this FluxOS's key.
+ * @returns {boolean}
+ */
+function certified() {
+  return certificate !== null;
+}
+
+/**
  * What signs a message as this node: its collateral, the certificate, and the
  * runtime key's signature.
  * @param {number} [now]
@@ -158,6 +166,7 @@ module.exports = {
   CHECK_MS,
   QUIET_MS,
   RENEW_MS,
+  certified,
   certify,
   refresh,
   runtimeKey,

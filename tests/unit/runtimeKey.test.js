@@ -86,7 +86,9 @@ describe('runtimeKey', () => {
     });
 
     it('takes a certificate the node key signed for this key, and signs under it', async () => {
+      expect(runtimeKey.certified()).to.equal(false);
       expect(await runtimeKey.certify(NOW)).to.equal(true);
+      expect(runtimeKey.certified()).to.equal(true);
 
       const signer = runtimeKey.signer(NOW);
       expect(signer.from).to.equal(COLLATERAL);
@@ -100,6 +102,7 @@ describe('runtimeKey', () => {
       fluxd.certifies = false;
       expect(await runtimeKey.certify(NOW)).to.equal(null);
       expect(runtimeKey.signer(NOW)).to.equal(null);
+      expect(runtimeKey.certified()).to.equal(false);
     });
 
     it('answers false, not null, when fluxd certifies on a socket FluxOS cannot open', async () => {
