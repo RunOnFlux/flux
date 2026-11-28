@@ -1,4 +1,4 @@
-const { EventEmitter } = require('events');
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
@@ -2582,17 +2582,14 @@ describe('registryManager registerAppGlobalyApi tests', () => {
 
   let statusCode;
   const register = (appSpecification) => new Promise((resolve) => {
-    const req = new EventEmitter();
     statusCode = 200;
     const res = {
       json: (response) => resolve(response),
       status(code) { statusCode = code; return this; },
     };
-    registryManager.registerAppGlobalyApi(req, res);
-    req.emit('data', JSON.stringify({
+    registryManager.registerAppGlobalyApi(requestWithBody({
       appSpecification, timestamp: Date.now(), signature: 'sig', type: 'fluxappregister', version: 1,
-    }));
-    req.emit('end');
+    }), res);
   });
 
   beforeEach(() => {

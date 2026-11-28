@@ -1,8 +1,6 @@
 const chai = require('chai');
+const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
-const { EventEmitter } = require('events');
-const { PassThrough } = require('stream');
-const qs = require('qs');
 
 const paymentRelayService = require('../../ZelBack/src/services/paymentRelayService');
 const cacheManager = require('../../ZelBack/src/services/utils/cacheManager').default;
@@ -27,18 +25,10 @@ const generateResponse = () => {
   return res;
 };
 
-/** A request that emits `body` once a listener is attached. */
-const generateRequest = (body, query = {}) => {
-  const req = new PassThrough();
-  req.query = query;
-  setTimeout(() => {
-    if (body !== undefined) req.emit('data', body);
-    req.emit('end');
-  }, 0);
-  return req;
-};
+/** A request whose body the server has read: `body` as the wallet sent it. */
+const generateRequest = (body, query = {}) => requestWithBody(body, { query });
 
-/** Runs a handler that answers from a stream event, and resolves on res.json. */
+/** Runs the callback handler, and resolves on res.json. */
 const callWithBody = (body, query) => new Promise((resolve) => {
   const res = generateResponse();
   res.json = sinon.fake((param) => {
@@ -206,31 +196,6 @@ describe('paymentRelayService tests', () => {
       expect(pending.get(paymentId)).to.deep.equal({ txid: 'abc123', ip: lastIssuedIp });
     });
 
-    // express.json is mounted globally, so a JSON callback arrives parsed with
-    // its stream already spent. Waiting on 'end' for one waits forever: no
-    // answer is written, the connection is held open, and the browser on the
-    // socket waits out the full timeout for a transaction id that was
-    // delivered to the node and dropped.
-    it('answers a callback whose body a parser already took', async () => {
-      const paymentId = issueId();
-      const res = generateResponse();
-      const req = new PassThrough();
-      req.query = { paymentid: paymentId };
-      req.body = { txid: 'parsed-by-express' };
-      req.push(null);
-      req.resume();
-      // awaited, not left in a listener: an assertion that runs after the test
-      // has returned is an assertion the test never made
-      await new Promise((resolve) => { req.on('end', resolve); });
-      expect(req.readableEnded, 'the stream was not spent, so this is not the case under test').to.equal(true);
-
-      paymentRelayService.receivePaymentCallback(req, res);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('success');
-      expect(pending.get(paymentId)).to.deep.equal({ txid: 'parsed-by-express', ip: lastIssuedIp });
-    });
-
     it('refuses an id nothing is waiting on, and leaves nothing behind', async () => {
       const unknown = `${Date.now()}_deadbeefdeadbeefdeadbeefdeadbeef`;
 
@@ -261,49 +226,15 @@ describe('paymentRelayService tests', () => {
       expect(pending.get(paymentId).txid).to.equal(null);
     });
 
-    it('answers a body that overruns across several chunks exactly once', async () => {
+    it('answers a body over its limit exactly once, with 413', async () => {
       const paymentId = issueId();
-      const res = generateResponse();
-      const req = new PassThrough();
-      req.query = { paymentid: paymentId };
 
-      paymentRelayService.receivePaymentCallback(req, res);
-      req.emit('data', 'a'.repeat(9000));
-      req.emit('data', 'b'.repeat(9000));
-      req.emit('data', 'c'.repeat(9000));
-      req.emit('end');
+      const { res, body } = await callWithBody('a'.repeat(9000) + 'b'.repeat(9000), { paymentid: paymentId });
 
       sinon.assert.calledOnce(res.json);
       sinon.assert.calledOnceWithExactly(res.status, 413);
+      expect(body.status).to.equal('error');
       expect(pending.get(paymentId).txid).to.equal(null);
-    });
-
-    // A write to a destroyed socket is discarded without complaint, so
-    // destroying first leaves the caller a connection reset in place of the
-    // refusal. The socket goes only once the refusal has been written.
-    it('writes the refusal before it takes the socket away', () => {
-      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-      try {
-        const paymentId = issueId();
-        const res = generateResponse();
-        const req = new PassThrough();
-        req.query = { paymentid: paymentId };
-        req.socket = new EventEmitter();
-        req.destroy = sinon.fake();
-
-        paymentRelayService.receivePaymentCallback(req, res);
-        req.emit('data', 'a'.repeat(20000));
-
-        sinon.assert.calledWith(res.status, 413);
-        sinon.assert.notCalled(req.destroy);
-
-        res.finish();
-        sinon.assert.notCalled(req.destroy);
-        clock.tick(1000);
-        sinon.assert.calledOnce(req.destroy);
-      } finally {
-        clock.restore();
-      }
     });
 
     it('takes a callback just under its limit', async () => {
@@ -334,7 +265,7 @@ describe('paymentRelayService tests', () => {
 
       paymentRelayService.wsRespondPayment(ws, paymentId);
 
-      const sent = qs.parse(ws.send.firstCall.args[0]);
+      const sent = JSON.parse(ws.send.firstCall.args[0]);
       expect(sent.status).to.equal('success');
       expect(sent.data.txid).to.equal('abc123');
       sinon.assert.calledWith(ws.close, 4012);
@@ -352,7 +283,7 @@ describe('paymentRelayService tests', () => {
       expect(pending.has(paymentId)).to.equal(false);
       const ws2 = fakeSocket();
       paymentRelayService.wsRespondPayment(ws2, paymentId);
-      expect(qs.parse(ws2.send.firstCall.args[0]).status).to.equal('error');
+      expect(JSON.parse(ws2.send.firstCall.args[0]).status).to.equal('error');
     });
 
     it('carries nothing the wallet claimed beyond the transaction id', () => {
@@ -362,7 +293,7 @@ describe('paymentRelayService tests', () => {
 
       paymentRelayService.wsRespondPayment(ws, paymentId);
 
-      const sent = qs.parse(ws.send.firstCall.args[0]);
+      const sent = JSON.parse(ws.send.firstCall.args[0]);
       expect(Object.keys(sent.data).sort()).to.deep.equal(['message', 'paymentId', 'txid']);
     });
 
@@ -371,7 +302,7 @@ describe('paymentRelayService tests', () => {
 
       paymentRelayService.wsRespondPayment(ws, `${Date.now()}_deadbeefdeadbeefdeadbeefdeadbeef`);
 
-      const sent = qs.parse(ws.send.firstCall.args[0]);
+      const sent = JSON.parse(ws.send.firstCall.args[0]);
       expect(sent.status).to.equal('error');
       expect(sent.data.message).to.equal('Payment request is no longer valid. Please request a new one.');
       sinon.assert.calledWith(ws.close, undefined);
@@ -390,7 +321,7 @@ describe('paymentRelayService tests', () => {
         pending.set(paymentId, { txid: 'late-arrival' });
         clock.tick(500);
 
-        const sent = qs.parse(ws.send.firstCall.args[0]);
+        const sent = JSON.parse(ws.send.firstCall.args[0]);
         expect(sent.data.txid).to.equal('late-arrival');
         sinon.assert.calledWith(ws.close, 4012);
       } finally {
@@ -414,7 +345,7 @@ describe('paymentRelayService tests', () => {
         pending.delete(paymentId);
         clock.tick(500);
 
-        const sent = qs.parse(ws.send.firstCall.args[0]);
+        const sent = JSON.parse(ws.send.firstCall.args[0]);
         expect(sent.status).to.equal('error');
         expect(sent.data.message).to.include('no longer valid');
       } finally {

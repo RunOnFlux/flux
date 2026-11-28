@@ -3258,7 +3258,7 @@ describe('fluxService tests', () => {
 
     it('should return 400 if Fluxnode is behind a proxy', async () => {
       const res = generateResponse();
-      const req = { socket: { remoteAddress: '' } };
+      const req = { socket: { remoteAddress: '' }, body: {} };
 
       await fluxService.streamChain(req, res);
 
@@ -3269,7 +3269,7 @@ describe('fluxService tests', () => {
 
     it('should return 403 if request if from a public IP address', async () => {
       const res = generateResponse();
-      const req = { socket: { remoteAddress: '1.2.3.4' } };
+      const req = { socket: { remoteAddress: '1.2.3.4' }, body: {} };
 
       await fluxService.streamChain(req, res);
 
@@ -3281,7 +3281,7 @@ describe('fluxService tests', () => {
     for (const containerAddress of ['172.23.5.9', '::ffff:172.23.5.200']) {
       it(`should return 403 if the request comes from an app container's address ${containerAddress}`, async () => {
         const res = generateResponse();
-        const req = { socket: { remoteAddress: containerAddress } };
+        const req = { socket: { remoteAddress: containerAddress }, body: {} };
 
         await fluxService.streamChain(req, res);
 
@@ -3293,7 +3293,7 @@ describe('fluxService tests', () => {
 
     it('should not refuse a private address in the range of the app networks that is none of them', async () => {
       const res = generateResponse();
-      const req = { socket: { remoteAddress: '172.23.200.9' } };
+      const req = { socket: { remoteAddress: '172.23.200.9' }, body: {} };
 
       await fluxService.streamChain(req, res);
 
@@ -3303,7 +3303,7 @@ describe('fluxService tests', () => {
     it('should turn a private address away for now, not let it through, when docker cannot be asked', async () => {
       dockerService.getFluxDockerNetworkSubnets.rejects(new Error('docker is down'));
       const res = generateResponse();
-      const req = { socket: { remoteAddress: '172.23.5.9' } };
+      const req = { socket: { remoteAddress: '172.23.5.9' }, body: {} };
 
       await fluxService.streamChain(req, res);
 
@@ -3317,7 +3317,7 @@ describe('fluxService tests', () => {
       try {
         dockerService.getFluxDockerNetworkSubnets.returns(new Promise(() => {}));
         const res = generateResponse();
-        const req = { socket: { remoteAddress: '10.20.30.40' } };
+        const req = { socket: { remoteAddress: '10.20.30.40' }, body: {} };
 
         const pending = fluxService.streamChain(req, res);
         await clock.tickAsync(3000);
@@ -3332,7 +3332,7 @@ describe('fluxService tests', () => {
 
     it('should return 500 if any chain folders are missing', async () => {
       const res = generateResponse();
-      const req = { socket: { remoteAddress: '10.20.30.40' } };
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: {} };
 
       osStub.returns('/home/testuser');
 
@@ -3451,7 +3451,7 @@ describe('fluxService tests', () => {
 
     it('should return 503 when fluxd still running when in safe mode', async () => {
       const res = generateResponse();
-      const req = { socket: { remoteAddress: '10.20.30.40' } };
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: {} };
 
       osStub.returns('/home/testuser');
       fsPromisesStubs.stat.resolves({ isDirectory: () => true });
@@ -3467,7 +3467,7 @@ describe('fluxService tests', () => {
     it('takes a fluxd that publishes no RPC port for one that is not running', async () => {
       const res = generateResponse();
       res.setHeader = sinon.stub();
-      const req = { socket: { remoteAddress: '10.20.30.40' } };
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: {} };
 
       osStub.returns('/home/testuser');
       fsPromisesStubs.stat.resolves({ isDirectory: () => true });
@@ -3487,7 +3487,7 @@ describe('fluxService tests', () => {
     it('should set Approx-Content-Length response header with expected value', async () => {
       const received = [];
 
-      const req = { socket: { remoteAddress: '10.20.30.40' } };
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: {} };
 
       const res = new Writable({
         write(chunk, encoding, done) {
@@ -3550,7 +3550,7 @@ describe('fluxService tests', () => {
     it('should stream chain uncompressed when no compression requested', async () => {
       const received = [];
 
-      const req = { socket: { remoteAddress: '10.20.30.40' } };
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: {} };
       const daemonServiceError = new Error();
       daemonServiceError.code = 'ECONNREFUSED';
 

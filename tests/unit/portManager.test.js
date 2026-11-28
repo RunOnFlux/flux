@@ -1485,11 +1485,8 @@ describe('portManager tests', () => {
   // judge - and one that is old, broken or lying cannot manufacture a token it
   // never saw.
   describe('portsInUseApi tests', () => {
-    // It must ANSWER. The first version read the raw request stream, and
-    // express.json() is global - so for a JSON content type the body was already
-    // consumed, the 'end' event had been and gone, and the handler waited for it
-    // forever. Nothing failed; the caller timed out. A stubbed res is enough to
-    // catch that, and nothing was calling this function at all before.
+    // It must ANSWER: a handler that never writes leaves its caller to time out,
+    // and a stubbed res is enough to catch that.
     const resStub = () => { const r = { json: sinon.stub() }; return r; };
 
     // The answer is signed, so a handler that can answer at all must be able to
