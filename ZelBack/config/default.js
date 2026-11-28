@@ -101,6 +101,14 @@ module.exports = {
         // a login's signature, read by the login websocket for the first minute
         // after the login; a login row never holds it
         loginSignatures: 'loginsignatures',
+        // session grants: request nonces and team approval ids a node has accepted,
+        // each held until it can no longer be presented
+        sessionReplay: 'sessionreplay',
+        // the latest "log out everywhere" cutoff per Flux ID, held until every
+        // grant issued before it has expired
+        sessionRevocations: 'sessionrevocations',
+        // revoked delegations, held until the delegation would have expired
+        delegationRevocations: 'delegationrevocations',
         geolocation: 'geolocation',
         benchmark: 'benchmark',
         appTamperingEvents: 'apptamperingevents',
