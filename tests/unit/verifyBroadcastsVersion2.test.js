@@ -1,0 +1,207 @@
+const { expect } = require('chai');
+const sinon = require('sinon');
+
+const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
+const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
+const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
+const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
+const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
+
+const { VerifyResult } = fluxCommunicationUtils;
+
+// A broadcast signed by a runtime key: what a receiver checks, and in what order.
+describe('verifyBroadcasts, version 2', () => {
+  const NOW = 1_800_000_000_000;
+  const NOT_AFTER = NOW / 1000 + 6 * 86_400;
+  const node = { ...nodeWithRuntimeKey(1), ip: '10.0.0.1:16127' };
+  const other = { ...nodeWithRuntimeKey(2), ip: '10.0.0.2:16127' };
+  let listed;
+  let checks;
+
+  const listing = (member) => ({
+    ip: member.ip, pubkey: member.nodeKey, txhash: member.txhash, outidx: member.outidx,
+  });
+
+  const broadcast = (data, {
+    by = node, from = by.collateral, cert = by.certificate(NOT_AFTER), timestamp = NOW, signedText,
+  } = {}) => ({
+    version: 2,
+    timestamp,
+    from,
+    cert,
+    signature: by.sign(signedText ?? `2${from}${JSON.stringify(data)}${timestamp}`),
+    data,
+  });
+  const running = (ip = node.ip) => ({ type: 'fluxapprunning', ip, apps: [] });
+  const verdict = async (message) => (await fluxCommunicationUtils.verifyBroadcasts([message]))[0].result;
+
+  beforeEach(() => {
+    sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
+    certificateMemory.clear();
+    listed = [node, other];
+    sinon.stub(networkStateService, 'nodeCount').returns(2);
+    sinon.stub(networkStateService, 'getFluxnodeByCollateral').callsFake(async (collateral) => {
+      const member = listed.find((candidate) => candidate.collateral === collateral);
+      return member ? listing(member) : null;
+    });
+    sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').callsFake(async (address) => {
+      const member = listed.find((candidate) => candidate.ip === address);
+      return member ? listing(member) : null;
+    });
+    sinon.stub(networkStateService, 'getFluxnodesByPubkey').rejects(new Error('a version 2 broadcast carries no key to look up'));
+    checks = sinon.spy(certifiedSignature, 'check');
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    certificateMemory.clear();
+  });
+
+  it('takes a broadcast its node\'s runtime key signed, under a certificate by the node key the list shows', async () => {
+    expect(await verdict(broadcast(running()))).to.equal(VerifyResult.OK);
+  });
+
+  it('takes a broadcast whose type names no address from a listed collateral', async () => {
+    expect(await verdict(broadcast({ type: 'fluxappregister', hash: 'abc' }))).to.equal(VerifyResult.OK);
+  });
+
+  describe('its shape', () => {
+    const malformed = {
+      'a collateral that is not one': { from: '10.0.0.1:16127' },
+      'a certificate that is not 69 bytes': { cert: 'AAAA' },
+      'no certificate': { cert: undefined },
+    };
+    for (const [what, changes] of Object.entries(malformed)) {
+      it(`refuses ${what} as malformed, before the node list is read`, async () => {
+        expect(await verdict({ ...broadcast(running()), ...changes })).to.equal(VerifyResult.MALFORMED);
+        sinon.assert.notCalled(networkStateService.getFluxnodeByCollateral);
+      });
+    }
+  });
+
+  describe('the node list, before any signature work', () => {
+    it('refuses a collateral that is not listed, without a mark against the sender', async () => {
+      listed = [other];
+
+      expect(await verdict(broadcast(running()))).to.equal(VerifyResult.NODE_NOT_FOUND);
+      sinon.assert.notCalled(checks);
+    });
+
+    it('refuses a broadcast about an address another node is listed at', async () => {
+      expect(await verdict(broadcast(running(other.ip)))).to.equal(VerifyResult.PUBKEY_MISMATCH);
+      sinon.assert.notCalled(checks);
+    });
+
+    it('refuses a broadcast about an address nobody is listed at', async () => {
+      expect(await verdict(broadcast(running('10.0.0.9:16127')))).to.equal(VerifyResult.NODE_NOT_FOUND);
+      sinon.assert.notCalled(checks);
+    });
+
+    it('does not find the node by the node key: two nodes of one key are two senders', async () => {
+      const twin = { ...nodeWithRuntimeKey(3), ip: '10.0.0.3:16127' };
+      twin.nodeKey = node.nodeKey;
+      listed = [node, twin];
+
+      // The twin's own collateral, a certificate the shared node key signed for it, and node's address.
+      const cert = twin.certificate(NOT_AFTER, { by: node.nodeSecret });
+      expect(await verdict(broadcast(running(node.ip), { by: twin, cert }))).to.equal(VerifyResult.PUBKEY_MISMATCH);
+      expect(await verdict(broadcast(running(twin.ip), { by: twin, cert }))).to.equal(VerifyResult.OK);
+    });
+  });
+
+  describe('the signature and the certificate count against the sender', () => {
+    const bad = {
+      'a signature over another text': () => broadcast(running(), { signedText: 'another text' }),
+      'a signature over the version 1 text, without the collateral': () => broadcast(running(), { signedText: `2${JSON.stringify(running())}${NOW}` }),
+      'a certificate another node key signed': () => broadcast(running(), { cert: node.certificate(NOT_AFTER, { by: other.nodeSecret }) }),
+      'another node\'s certificate': () => broadcast(running(), { cert: other.certificate(NOT_AFTER) }),
+      'a listed node naming another listed node': () => broadcast(running(), { by: other, from: node.collateral, cert: other.certificate(NOT_AFTER) }),
+      'the node key signing the message itself': () => ({ ...broadcast(running()), signature: node.sign(`2${node.collateral}${JSON.stringify(running())}${NOW}`, node.nodeSecret) }),
+      'a time after the certificate\'s expiry': () => broadcast(running(), { cert: node.certificate(NOW / 1000 - 1) }),
+    };
+    for (const [what, make] of Object.entries(bad)) {
+      it(`refuses ${what}`, async () => {
+        expect(await verdict(make())).to.equal(VerifyResult.BAD_SIGNATURE);
+      });
+    }
+
+    it('takes a broadcast timed at the certificate\'s last second, and refuses one a millisecond after', async () => {
+      const cert = node.certificate(NOW / 1000);
+
+      expect(await verdict(broadcast(running(), { cert }))).to.equal(VerifyResult.OK);
+      certificateMemory.clear();
+      sinon.clock.tick(1);
+      expect(await verdict(broadcast(running(), { cert, timestamp: NOW + 1 }))).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+
+    it('refuses a certificate once the list shows another node key for the collateral', async () => {
+      const message = broadcast(running());
+      expect(await verdict(message)).to.equal(VerifyResult.OK);
+
+      listed = [{ ...node, nodeKey: other.nodeKey }, { ...other, nodeKey: node.nodeKey }];
+
+      expect(await verdict(message)).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+  });
+
+  describe('a remembered certificate', () => {
+    it('is not checked again: the next broadcast is one signature check against the runtime key', async () => {
+      const verify = sinon.spy(verificationHelper, 'verifyMessage');
+      const cert = node.certificate(NOT_AFTER);
+      expect(await verdict(broadcast(running(), { cert }))).to.equal(VerifyResult.OK);
+      sinon.assert.calledOnce(checks);
+      sinon.assert.notCalled(verify);
+
+      expect(await verdict(broadcast({ ...running(), apps: ['one'] }, { cert }))).to.equal(VerifyResult.OK);
+      sinon.assert.calledOnce(checks);
+      sinon.assert.calledOnce(verify);
+      expect(verify.firstCall.args[1]).to.equal(node.runtimeKey);
+    });
+
+    it('still refuses another key\'s signature beside it, and a time past its expiry', async () => {
+      const cert = node.certificate(NOW / 1000 + 10);
+      expect(await verdict(broadcast(running(), { cert }))).to.equal(VerifyResult.OK);
+
+      expect(await verdict(broadcast(running(), { by: other, from: node.collateral, cert }))).to.equal(VerifyResult.BAD_SIGNATURE);
+      sinon.clock.tick(11_000);
+      expect(await verdict(broadcast(running(), { cert, timestamp: NOW + 11_000 }))).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+
+    it('is not what a refused certificate becomes', async () => {
+      expect(await verdict(broadcast(running(), { cert: node.certificate(NOT_AFTER, { by: other.nodeSecret }) }))).to.equal(VerifyResult.BAD_SIGNATURE);
+      expect(certificateMemory.size()).to.equal(0);
+    });
+  });
+
+  it('hands a batch\'s signature work to the checker it is given, and reads what that answers', async () => {
+    const good = broadcast(running());
+    const forged = broadcast(running(), { signedText: 'another text' });
+    const verifySignatures = sinon.spy((items) => items.map((item) => certifiedSignature.check(item)));
+
+    const verdicts = await fluxCommunicationUtils.verifyBroadcasts([good, forged], { verifySignatures });
+
+    expect(verdicts.map(({ result }) => result)).to.deep.equal([VerifyResult.OK, VerifyResult.BAD_SIGNATURE]);
+    expect(verifySignatures.firstCall.args[0][0]).to.include({
+      from: node.collateral, cert: good.cert, nodeKey: node.nodeKey, signature: good.signature,
+    });
+    expect(certificateMemory.collateralOf(node.runtimeKey)).to.equal(node.collateral);
+  });
+
+  it('judges a move by the collateral: the chain moved that node between the two addresses', async () => {
+    // Listed at the new address only, as after the move's confirmation was mined.
+    const moved = { ...node, ip: '10.0.0.7:16127' };
+    listed = [moved, other];
+    const move = { type: 'fluxipchanged', oldIP: '10.0.0.1:16127', newIP: moved.ip };
+    // eslint-disable-next-line global-require
+    const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
+    sinon.stub(fluxnodeAddressRecord, 'whenRecorded').resolves(true);
+    const movedBetween = sinon.stub(fluxnodeAddressRecord, 'movedBetween').resolves(true);
+
+    expect(await verdict(broadcast(move))).to.equal(VerifyResult.OK);
+    sinon.assert.calledWithExactly(movedBetween, node.collateral, move.oldIP, move.newIP);
+
+    // Another listed node cannot move this one.
+    expect(await verdict(broadcast(move, { by: other }))).to.equal(VerifyResult.PUBKEY_MISMATCH);
+  });
+});
