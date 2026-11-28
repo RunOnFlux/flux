@@ -1209,14 +1209,14 @@ describe('FluxPeerManager tests', () => {
       expect(manager.isSyncResponseWanted(peer)).to.equal(false);
     });
 
-    it('puts the question to whoever owns the requests, socket and all', () => {
+    it('puts the question to whoever owns the requests, socket and stream and all', () => {
       const ws = createMockWs('10.0.0.1', '16127');
       const peer = manager.add(ws, '10.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
       const owner = sinon.stub().returns(true);
       manager.syncResponseWanted = owner;
 
-      expect(manager.isSyncResponseWanted(peer)).to.equal(true);
-      expect(owner.calledOnceWithExactly(peer), 'the socket is what was asked about').to.equal(true);
+      expect(manager.isSyncResponseWanted(peer, 'apprunning')).to.equal(true);
+      expect(owner.calledOnceWithExactly(peer, 'apprunning'), 'the socket and stream are what was asked about').to.equal(true);
     });
 
     it('takes the owner\'s no for an answer', () => {

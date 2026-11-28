@@ -3742,10 +3742,9 @@ describe('fluxCommunication tests', () => {
       sinon.restore();
     });
 
-    // All four streams a request asks for. The peer is credited once every one
-    // of them has ended, so each has to name the peer it came from and each has
-    // to tell a refusal from an empty survey - the temp stream included, which
-    // used to report neither and left the peer credited on three.
+    // Every stream a peer can be asked for. Each is credited by itself, so each
+    // has to name the peer it came from, tell a refusal from an empty survey, and
+    // ask whether a response for its own stream is still wanted.
     const cases = [
       ['apprunning', 'fluxapprunningsync', 'handleAppRunningSyncResponse'],
       ['appinstalling', 'fluxappinstallingsync', 'handleAppInstallingSyncResponse'],
@@ -3758,6 +3757,20 @@ describe('fluxCommunication tests', () => {
         await fluxCommunication[fn]({ data: { type: wireType, messages: [], done: true } }, PEER_SOCKET);
 
         expect(completions).to.deep.equal([{ syncType, peerKey: PEER }]);
+      });
+
+      it(`asks whether a response for ${syncType} is still wanted`, async () => {
+        await fluxCommunication[fn]({ data: { type: wireType, messages: [], done: true } }, PEER_SOCKET);
+
+        sinon.assert.calledWith(peerManager.isSyncResponseWanted, PEER_SOCKET, syncType);
+      });
+
+      it(`counts nothing when the ${syncType} request has ended, though the peer's other streams are open`, async () => {
+        peerManager.isSyncResponseWanted.callsFake((socket, stream) => socket === PEER_SOCKET && stream !== syncType);
+
+        await fluxCommunication[fn]({ data: { type: wireType, messages: [], done: true } }, PEER_SOCKET);
+
+        expect(completions).to.deep.equal([]);
       });
 
       it(`says nothing until the ${syncType} response is done`, async () => {
@@ -3899,7 +3912,7 @@ describe('fluxCommunication tests', () => {
       // request ends at the message whose writes failed, wherever it falls.
       describe('ends the peer\'s request at a message before its last', () => {
         let writeFailures;
-        const onWriteFailed = (peerKey) => writeFailures.push(peerKey);
+        const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
         const running = () => ({
           type: 'apprunning',
           envelope: { version: 1, timestamp: Date.now(), pubKey: '04key', signature: 'sig' },
@@ -3926,7 +3939,7 @@ describe('fluxCommunication tests', () => {
             await fluxCommunication[handler]({ data: { type, messages: [event()], done: false } }, PEER_SOCKET);
 
             expect(messageStore[store].called, 'the fixture never reached the store').to.be.true;
-            expect(writeFailures).to.deep.equal([PEER]);
+            expect(writeFailures).to.deep.equal([{ stream: syncType, peerKey: PEER }]);
           });
 
           it(`a canary: a ${syncType} message written in full ends nothing`, async () => {
@@ -3947,7 +3960,7 @@ describe('fluxCommunication tests', () => {
     describe('a response whose calls threw', () => {
       let writeFailures;
       let verdict;
-      const onWriteFailed = (peerKey) => writeFailures.push(peerKey);
+      const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
       const envelope = () => ({ version: 1, timestamp: Date.now(), pubKey: '04key', signature: 'sig' });
       const broadcast = () => ({ ...envelope(), data: { ip: '1.2.3.4:16127', name: 'a', broadcastedAt: Date.now() } });
       const running = () => ({
@@ -3982,7 +3995,7 @@ describe('fluxCommunication tests', () => {
 
           await respond(handler, type, [event()], true);
 
-          expect(writeFailures, 'a response the node could not verify left the request open').to.deep.equal([PEER]);
+          expect(writeFailures, 'a response the node could not verify left the request open').to.deep.equal([{ stream: syncType, peerKey: PEER }]);
           expect(completions, 'a response the node could not verify was counted').to.deep.equal([]);
         });
 
@@ -3999,7 +4012,7 @@ describe('fluxCommunication tests', () => {
 
         await respond('handleAppInstallingSyncResponse', 'fluxappinstallingsync', [broadcast()], true);
 
-        expect(writeFailures).to.deep.equal([PEER]);
+        expect(writeFailures).to.deep.equal([{ stream: 'appinstalling', peerKey: PEER }]);
         expect(completions).to.deep.equal([]);
       });
 
@@ -4009,7 +4022,7 @@ describe('fluxCommunication tests', () => {
         await respond('handleAppRunningSyncResponse', 'fluxapprunningsync', [running()], true);
 
         expect(messageStore.pruneAppRunningLocations.called, 'the fixture never reached the prune').to.be.true;
-        expect(writeFailures).to.deep.equal([PEER]);
+        expect(writeFailures).to.deep.equal([{ stream: 'apprunning', peerKey: PEER }]);
         expect(completions).to.deep.equal([]);
       });
 
@@ -4019,7 +4032,7 @@ describe('fluxCommunication tests', () => {
         await respond('handleAppRunningSyncResponse', 'fluxapprunningsync', [running(), sigterm()], true);
 
         expect(messageStore.storeAppStateEvent.called, 'the fixture never reached the state event').to.be.true;
-        expect(writeFailures).to.deep.equal([PEER]);
+        expect(writeFailures).to.deep.equal([{ stream: 'apprunning', peerKey: PEER }]);
         expect(completions).to.deep.equal([]);
       });
 
@@ -4041,7 +4054,7 @@ describe('fluxCommunication tests', () => {
 
           await respond('handleTempSyncResponse', 'fluxapptempsync', [temp(), temp()], true);
 
-          expect(writeFailures, 'a response the node could not keep left the request open').to.deep.equal([PEER]);
+          expect(writeFailures, 'a response the node could not keep left the request open').to.deep.equal([{ stream: 'apptemp', peerKey: PEER }]);
           expect(completions, 'a response the node could not keep was counted').to.deep.equal([]);
         });
 

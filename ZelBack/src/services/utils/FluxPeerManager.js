@@ -980,11 +980,12 @@ class FluxPeerManager extends EventEmitter {
    * Closed by default. An unsolicited sync response is dropped, which is what
    * happens before anything registers an answer here.
    * @param {FluxPeerSocket} peerSocket
+   * @param {string} [stream] The utils/syncStreams stream the response carries; any stream when absent.
    * @returns {boolean}
    */
-  isSyncResponseWanted(peerSocket) {
+  isSyncResponseWanted(peerSocket, stream) {
     if (!this.syncResponseWanted) return false;
-    return this.syncResponseWanted(peerSocket);
+    return this.syncResponseWanted(peerSocket, stream);
   }
 
   /**
