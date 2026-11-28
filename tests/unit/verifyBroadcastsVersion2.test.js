@@ -20,7 +20,11 @@ describe('verifyBroadcasts, version 2', () => {
   let checks;
 
   const listing = (member) => ({
-    ip: member.ip, pubkey: member.nodeKey, txhash: member.txhash, outidx: member.outidx,
+    ip: member.ip,
+    pubkey: member.nodeKey,
+    txhash: member.txhash,
+    outidx: member.outidx,
+    ...(member.pendingNodeKey && { identity_pending_node_pubkey: member.pendingNodeKey }),
   });
 
   const broadcast = (data, {
@@ -145,6 +149,52 @@ describe('verifyBroadcasts, version 2', () => {
     });
   });
 
+  // The owner has set the node new keys. The chain holds them pending, the list
+  // shows the pending node key, and the node's FluxOS has a certificate of each.
+  describe('a change of the node\'s keys', () => {
+    const next = nodeWithRuntimeKey(9);
+    const byPending = () => node.certificate(NOT_AFTER, { by: next.nodeSecret });
+
+    it('takes a certificate of the node key in force and one of the pending node key, while one is pending', async () => {
+      listed = [{ ...node, pendingNodeKey: next.nodeKey }, other];
+
+      expect(await verdict(broadcast(running()))).to.equal(VerifyResult.OK);
+      expect(await verdict(broadcast(running(), { cert: byPending() }))).to.equal(VerifyResult.OK);
+    });
+
+    it('refuses a certificate of a key that is not pending for that node', async () => {
+      expect(await verdict(broadcast(running(), { cert: byPending() }))).to.equal(VerifyResult.BAD_SIGNATURE);
+      // Pending for another node is not pending for this one.
+      listed = [node, { ...other, pendingNodeKey: next.nodeKey }];
+      expect(await verdict(broadcast(running(), { cert: byPending() }))).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+
+    it('takes the new key\'s certificate and refuses the old key\'s from the block the new keys come into force', async () => {
+      listed = [{ ...node, pendingNodeKey: next.nodeKey }, other];
+      const underOld = broadcast(running());
+      const underNew = broadcast(running(), { cert: byPending() });
+      expect(await verdict(underOld)).to.equal(VerifyResult.OK);
+      expect(await verdict(underNew)).to.equal(VerifyResult.OK);
+
+      listed = [{ ...node, nodeKey: next.nodeKey }, other];
+
+      expect(await verdict(underNew)).to.equal(VerifyResult.OK);
+      expect(await verdict(underOld)).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+
+    it('remembers each certificate under the node key that signed it', async () => {
+      listed = [{ ...node, pendingNodeKey: next.nodeKey }, other];
+      const cert = byPending();
+      expect(await verdict(broadcast(running(), { cert }))).to.equal(VerifyResult.OK);
+      expect(await verdict(broadcast({ ...running(), apps: ['one'] }, { cert }))).to.equal(VerifyResult.OK);
+      sinon.assert.calledOnce(checks);
+
+      // The pending keys are cancelled: the certificate is no listed key's, remembered or not.
+      listed = [node, other];
+      expect(await verdict(broadcast({ ...running(), apps: ['two'] }, { cert }))).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+  });
+
   describe('a remembered certificate', () => {
     it('is not checked again: the next broadcast is one signature check against the runtime key', async () => {
       const verify = sinon.spy(verificationHelper, 'verifyMessage');
@@ -183,8 +233,9 @@ describe('verifyBroadcasts, version 2', () => {
 
     expect(verdicts.map(({ result }) => result)).to.deep.equal([VerifyResult.OK, VerifyResult.BAD_SIGNATURE]);
     expect(verifySignatures.firstCall.args[0][0]).to.include({
-      from: node.collateral, cert: good.cert, nodeKey: node.nodeKey, signature: good.signature,
+      from: node.collateral, cert: good.cert, signature: good.signature,
     });
+    expect(verifySignatures.firstCall.args[0][0].nodeKeys).to.deep.equal([node.nodeKey]);
     expect(certificateMemory.collateralOf(node.runtimeKey)).to.equal(node.collateral);
   });
 

@@ -8,9 +8,9 @@ const runtimeCertificate = require('./runtimeCertificate');
  * key speaks for.
  *
  * Nothing here reads the node list or keeps anything: the caller names the node
- * key the list shows for the collateral, and is told the runtime key that
- * signed and until when it is certified. It runs in the verify workers as it
- * does inline.
+ * keys the list shows for the collateral, the one in force and the one pending,
+ * and is told the runtime key that signed, which of them certified it and until
+ * when. It runs in the verify workers as it does inline.
  */
 
 /**
@@ -34,19 +34,20 @@ function runtimeKeyOf(text, signature) {
 
 /**
  * Whether `signature` over `messageToVerify` is by a runtime key that `cert`
- * certifies for the collateral `from`, signed by `nodeKey`.
- * @param {{messageToVerify: string, signature: string, from: string, cert: string, nodeKey: string}} item
- * @returns {{runtimeKey: string, notAfter: number}|false} The key that signed
- *   and the certificate's last second, Unix time.
+ * certifies for the collateral `from`, signed by one of `nodeKeys`.
+ * @param {{messageToVerify: string, signature: string, from: string, cert: string, nodeKeys: string[]}} item
+ * @returns {{runtimeKey: string, notAfter: number, nodeKey: string}|false} The key
+ *   that signed, the certificate's last second, Unix time, and the node key that
+ *   signed the certificate.
  */
 function check({
-  messageToVerify, signature, from, cert, nodeKey,
+  messageToVerify, signature, from, cert, nodeKeys,
 }) {
   const runtimeKey = runtimeKeyOf(messageToVerify, signature);
   if (!runtimeKey) return false;
   const certified = runtimeCertificate.signer(cert, from, runtimeKey);
-  if (!certified || certified.nodeKey !== nodeKey) return false;
-  return { runtimeKey, notAfter: certified.notAfter };
+  if (!certified || !nodeKeys.includes(certified.nodeKey)) return false;
+  return { runtimeKey, notAfter: certified.notAfter, nodeKey: certified.nodeKey };
 }
 
 module.exports = { check, runtimeKeyOf };

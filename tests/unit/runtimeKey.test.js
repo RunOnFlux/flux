@@ -1,3 +1,6 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const createHash = require('create-hash');
@@ -32,10 +35,17 @@ describe('runtimeKey', () => {
   };
   let clock;
 
+  // FluxOS's run directory: memory on a node, a directory of this test's here.
+  let runDir;
+  let envRunDir;
+
   beforeEach(() => {
     runtimeKey.stop();
+    envRunDir = process.env.RUNTIME_DIRECTORY;
+    runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxos-run-'));
+    process.env.RUNTIME_DIRECTORY = runDir;
     Object.assign(fluxd, {
-      secret: nodeKeyA, calls: [], certifies: true, answer: null, statusKey: undefined,
+      secret: nodeKeyA, calls: [], certifies: true, answer: null, statusKey: undefined, pending: null, height: 1000,
     });
     clock = { now: NOW };
     sinon.stub(daemonServiceUtils, 'followFluxd').resolves();
@@ -43,15 +53,31 @@ describe('runtimeKey', () => {
     sinon.stub(daemonServiceUtils, 'executeCall').callsFake(async (method, params) => {
       fluxd.calls.push(method);
       if (method === 'getfluxnodestatus') {
-        return { status: 'success', data: { node_pubkey: fluxd.statusKey ?? publicOf(fluxd.secret) } };
+        return {
+          status: 'success',
+          data: {
+            node_pubkey: fluxd.statusKey ?? publicOf(fluxd.secret),
+            ...(fluxd.pending && { identity_pending_node_pubkey: publicOf(fluxd.pending.secret) }),
+          },
+        };
       }
+      if (method === 'getblockcount') return { status: 'success', data: fluxd.height };
       if (fluxd.answer) return fluxd.answer(params[0]);
       if (!fluxd.certifies) return { status: 'error', data: { code: -32601, message: 'Method not found' } };
       const notAfter = Math.floor(clock.now / 1000) + WEEK_S;
       return {
         status: 'success',
         data: {
-          collateral: COLLATERAL, node_pubkey: publicOf(fluxd.secret), not_after: notAfter, certificate: certifyAs(fluxd.secret, params[0], notAfter),
+          collateral: COLLATERAL,
+          node_pubkey: publicOf(fluxd.secret),
+          not_after: notAfter,
+          certificate: certifyAs(fluxd.secret, params[0], notAfter),
+          // A change of the node's keys this machine holds: a certificate of the pending node key too.
+          ...(fluxd.pending?.held && {
+            pending_node_pubkey: publicOf(fluxd.pending.secret),
+            pending_certificate: certifyAs(fluxd.pending.secret, params[0], notAfter),
+            pending_since: fluxd.pending.since,
+          }),
         },
       };
     });
@@ -60,6 +86,9 @@ describe('runtimeKey', () => {
   afterEach(() => {
     sinon.restore();
     runtimeKey.stop();
+    fs.rmSync(runDir, { recursive: true, force: true });
+    if (envRunDir === undefined) delete process.env.RUNTIME_DIRECTORY;
+    else process.env.RUNTIME_DIRECTORY = envRunDir;
   });
 
   const certifications = () => fluxd.calls.filter((method) => method === 'certifyruntimekey').length;
@@ -71,10 +100,46 @@ describe('runtimeKey', () => {
       expect(runtimeKey.runtimeKey().publicKey).to.equal(publicKey);
     });
 
-    it('is another after a stop, as after a restart', () => {
+    it('is the same after a restart of FluxOS: the run directory keeps it, for FluxOS alone', () => {
+      const { publicKey } = runtimeKey.runtimeKey();
+      const file = path.join(runDir, 'runtime.key');
+      expect(fs.readFileSync(file)).to.have.length(32);
+      expect(fs.statSync(file).mode & 0o777).to.equal(0o600);
+
+      runtimeKey.stop();
+
+      expect(runtimeKey.runtimeKey().publicKey).to.equal(publicKey);
+      expect(fs.readdirSync(runDir)).to.deep.equal(['runtime.key']);
+    });
+
+    it('is another after a reboot, which empties the run directory', () => {
       const { publicKey } = runtimeKey.runtimeKey();
       runtimeKey.stop();
+      fs.rmSync(path.join(runDir, 'runtime.key'));
+
       expect(runtimeKey.runtimeKey().publicKey).to.not.equal(publicKey);
+    });
+
+    it('is another where the file holds what is no key', () => {
+      fs.writeFileSync(path.join(runDir, 'runtime.key'), Buffer.alloc(32));
+      expect(runtimeKey.runtimeKey().publicKey).to.match(/^0[23][0-9a-f]{64}$/);
+      fs.writeFileSync(path.join(runDir, 'runtime.key'), 'short');
+      runtimeKey.stop();
+      expect(runtimeKey.runtimeKey().publicKey).to.match(/^0[23][0-9a-f]{64}$/);
+    });
+
+    // A node just set up: its run directory is made after FluxOS has started.
+    it('is kept once the run directory exists, and is the key the node has signed with since it started', async () => {
+      fs.rmSync(runDir, { recursive: true });
+      const { publicKey } = runtimeKey.runtimeKey();
+      await runtimeKey.refresh(NOW);
+      expect(fs.existsSync(runDir)).to.equal(false);
+
+      fs.mkdirSync(runDir);
+      await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+      runtimeKey.stop();
+
+      expect(runtimeKey.runtimeKey().publicKey).to.equal(publicKey);
     });
   });
 
@@ -190,6 +255,111 @@ describe('runtimeKey', () => {
       const signer = runtimeKey.signer(changed);
       expect(signer.cert).to.not.equal(cert);
       expect(runtimeCertificate.signer(signer.cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey).to.equal(publicOf(nodeKeyB));
+    });
+
+    // The owner changes the keys of a node that is running. The chain holds the new
+    // set pending, and fluxd certifies with each node key.
+    describe('while a change of the node\'s keys is pending', () => {
+      const setPending = (since = 1000) => { fluxd.pending = { secret: nodeKeyB, since, held: true }; };
+      const signedBy = (cert) => runtimeCertificate.signer(cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey;
+
+      it('takes a certificate of the pending node key when fluxd\'s status shows one', async () => {
+        await runtimeKey.refresh(NOW);
+        setPending();
+
+        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+
+        expect(certifications()).to.equal(2);
+        expect(fluxd.calls).to.include('getblockcount');
+      });
+
+      it('signs under the certificate of the key in force until the pending key has been listed for 20 blocks, and under the pending key\'s from then', async () => {
+        await runtimeKey.refresh(NOW);
+        setPending(1000);
+        fluxd.height = 1019;
+        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+        expect(signedBy(runtimeKey.signer(NOW + runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+
+        fluxd.height = 1020;
+        await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
+
+        const signer = runtimeKey.signer(NOW + 2 * runtimeKey.CHECK_MS);
+        expect(signedBy(signer.cert)).to.equal(publicOf(nodeKeyB));
+        expect(signer.from).to.equal(COLLATERAL);
+        // Asked of fluxd once for the pending key, not at every look.
+        expect(certifications()).to.equal(2);
+      });
+
+      it('goes on under the new node key\'s certificate when the keys come into force', async () => {
+        await runtimeKey.refresh(NOW);
+        setPending(1000);
+        fluxd.height = 1020;
+        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+
+        fluxd.secret = nodeKeyB;
+        fluxd.pending = null;
+        fluxd.height = 4000;
+        await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
+
+        expect(signedBy(runtimeKey.signer(NOW + 2 * runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyB));
+      });
+
+      it('goes back to the key in force when the pending keys are cancelled', async () => {
+        await runtimeKey.refresh(NOW);
+        setPending(1000);
+        fluxd.height = 1020;
+        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+
+        fluxd.pending = null;
+        await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
+
+        expect(signedBy(runtimeKey.signer(NOW + 2 * runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+      });
+
+      // The pending keys are another machine's: this fluxd has no certificate to give.
+      it('asks fluxd once about a pending key fluxd does not hold, and signs on under the key in force', async () => {
+        await runtimeKey.refresh(NOW);
+        fluxd.pending = { secret: nodeKeyB, since: 1000, held: false };
+        fluxd.height = 5000;
+
+        for (let look = 1; look <= 5; look += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await runtimeKey.refresh(NOW + look * runtimeKey.CHECK_MS);
+        }
+
+        expect(certifications()).to.equal(2);
+        expect(signedBy(runtimeKey.signer(NOW + 5 * runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+      });
+
+      it('takes no certificate of the pending key that is not that key\'s', async () => {
+        await runtimeKey.refresh(NOW);
+        setPending(1000);
+        fluxd.height = 1020;
+        daemonServiceUtils.executeCall.callsFake(async (method, params) => {
+          if (method === 'getblockcount') return { status: 'success', data: fluxd.height };
+          if (method === 'getfluxnodestatus') {
+            return { status: 'success', data: { node_pubkey: publicOf(nodeKeyA), identity_pending_node_pubkey: publicOf(nodeKeyB) } };
+          }
+          const notAfter = Math.floor(clock.now / 1000) + WEEK_S;
+          return {
+            status: 'success',
+            data: {
+              collateral: COLLATERAL,
+              node_pubkey: publicOf(nodeKeyA),
+              not_after: notAfter,
+              certificate: certifyAs(nodeKeyA, params[0], notAfter),
+              pending_node_pubkey: publicOf(nodeKeyB),
+              // Signed by the key in force, and called the pending key's.
+              pending_certificate: certifyAs(nodeKeyA, params[0], notAfter),
+              pending_since: 1000,
+            },
+          };
+        });
+
+        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+
+        expect(signedBy(runtimeKey.signer(NOW + runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+      });
     });
 
     it('leaves the certificate alone while fluxd\'s status shows the key that signed it, or none', async () => {

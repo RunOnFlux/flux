@@ -133,7 +133,7 @@ describe('verifyPool tests', () => {
   it('answers a runtime key\'s signature with the key and its certificate\'s expiry, beside a key\'s own', async () => {
     const node = nodeWithRuntimeKey(1);
     const certified = {
-      messageToVerify: 'a message', signature: node.sign('a message'), from: node.collateral, cert: node.certificate(1_800_600_000), nodeKey: node.nodeKey,
+      messageToVerify: 'a message', signature: node.sign('a message'), from: node.collateral, cert: node.certificate(1_800_600_000), nodeKeys: [node.nodeKey],
     };
 
     const results = await verifyPool.verify([
@@ -142,7 +142,7 @@ describe('verifyPool tests', () => {
       { ...certified, messageToVerify: 'another message' },
     ]);
 
-    expect(results).to.deep.equal([{ runtimeKey: node.runtimeKey, notAfter: 1_800_600_000 }, true, false]);
+    expect(results).to.deep.equal([{ runtimeKey: node.runtimeKey, notAfter: 1_800_600_000, nodeKey: node.nodeKey }, true, false]);
   });
 
   it('should handle empty input', async () => {
