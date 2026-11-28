@@ -7,9 +7,9 @@ const { makePeerIdentityDouble } = require('./peerIdentityTestDouble');
 
 const axiosMock = { get: sinon.stub(), post: sinon.stub() };
 const fluxCommunicationMock = { peerResponsiveness: sinon.stub() };
-const { senderTo, version1Signer } = require('./nodeSignerTestDouble');
+const { senderTo, signedRequestTo, version1Signer } = require('./nodeSignerTestDouble');
 
-const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo };
+const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo, signedRequestTo };
 const peerIdentityMock = makePeerIdentityDouble({ post: axiosMock.post });
 
 const { createPeerFolderLiveness } = proxyquire('../../ZelBack/src/services/appMonitoring/peerFolderLiveness', {

@@ -21,7 +21,7 @@ const fluxCommunication = require('../fluxCommunication');
 const syncthingService = require('../syncthingService');
 const globalState = require('../utils/globalState');
 const { extractIp, extractPort, socketAddressesMatch } = require('../utils/socketAddressUtils');
-const { nodeSigner, senderTo } = require('../utils/nodeSigner');
+const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 const peerIdentityService = require('../peerIdentityService');
 const registryManager = require('../appDatabase/registryManager');
 const { SIGTERM_EXPIRY_MS } = require('../utils/appConstants');
@@ -68,14 +68,9 @@ const MIN_RESPONDING_PEER_FRACTION = 0.5;
 async function signedPeerRequest(socketAddr, challenge, fields = {}) {
   const signer = await nodeSigner();
   if (!signer) return null;
-  const sender = await senderTo(signer, socketAddr);
-  if (!sender) return null;
-  const body = {
-    target: socketAddr, timestamp: Date.now(), ...sender, challenge, ...(typeof fields === 'function' ? fields(signer.version) : fields),
-  };
-  const signature = await signer.sign(JSON.stringify(body));
-  if (!signature) return null;
-  return { ...body, signature };
+  return signedRequestTo(signer, socketAddr, {
+    target: socketAddr, timestamp: Date.now(), challenge, ...(typeof fields === 'function' ? fields(signer.version) : fields),
+  });
 }
 
 /**

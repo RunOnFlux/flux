@@ -1,4 +1,4 @@
-const { senderTo } = require('../../ZelBack/src/services/utils/nodeSigner');
+const { senderTo, signedRequestTo } = require('../../ZelBack/src/services/utils/nodeSigner');
 
 /**
  * A signer as nodeSigner answers one for a node that signs with its node key.
@@ -12,4 +12,4 @@ function version1Signer(pubKey, sign) {
   };
 }
 
-module.exports = { senderTo, version1Signer };
+module.exports = { senderTo, signedRequestTo, version1Signer };

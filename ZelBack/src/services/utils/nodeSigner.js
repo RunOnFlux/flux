@@ -106,4 +106,25 @@ async function senderTo(signer, socketAddress) {
   return to ? { ...signer.sender, to } : null;
 }
 
-module.exports = { nodeSigner, senderTo, signsVersion2 };
+/**
+ * `fields` as a request this node signs for the node at `socketAddress`: the
+ * fields, then who signed it and, in version 2, who it is for, then the
+ * signature over all of that as JSON. What says who signed comes after the
+ * fields, so no field takes its place.
+ * @param {object} signer From nodeSigner.
+ * @param {string} socketAddress The node being asked.
+ * @param {object} fields What the request carries.
+ * @returns {Promise<object|null>} Null when the signer is version 2 and the list
+ *   shows no node at `socketAddress`, or the signature fails.
+ */
+async function signedRequestTo(signer, socketAddress, fields) {
+  const sender = await senderTo(signer, socketAddress);
+  if (!sender) return null;
+  const request = { ...fields, ...sender };
+  const signature = await signer.sign(JSON.stringify(request));
+  return signature ? { ...request, signature } : null;
+}
+
+module.exports = {
+  nodeSigner, senderTo, signedRequestTo, signsVersion2,
+};

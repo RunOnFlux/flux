@@ -19,7 +19,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
 const { extractIp, extractPort } = require('../utils/socketAddressUtils');
-const { nodeSigner, senderTo } = require('../utils/nodeSigner');
+const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
 /**
  * Ends a pass's port test: closes its test servers, removes its firewall rules
@@ -541,8 +541,7 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
     };
 
     const signer = await nodeSigner();
-    const sender = signer && await senderTo(signer, remoteSocketAddress);
-    if (!sender) throw new Error('checkMyAppsAvailability - this node cannot sign the port test');
+    if (!signer) throw new Error('checkMyAppsAvailability - this node cannot sign the port test');
 
     const localIp = extractIp(localSocketAddress);
     const localPort = extractPort(localSocketAddress);
@@ -554,20 +553,18 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       port: String(localPort),
       appname: 'appPortsTest',
       ports: [dosState.testingPort],
-      ...sender,
       // Read the port back rather than merely reach it, over this pass's protocols.
       echo: true,
       protocols,
     };
 
-    const signature = await signer.sign(JSON.stringify(data));
-    if (!signature) throw new Error('checkMyAppsAvailability - the port test could not be signed');
-    data.signature = signature;
+    const request = await signedRequestTo(signer, remoteSocketAddress, data);
+    if (!request) throw new Error('checkMyAppsAvailability - the port test could not be signed');
 
     if (udpTestServer) udpTestServer.allow(remoteIp);
 
     const resMyAppAvailability = await axios
-      .post(`http://${remoteIp}:${remotePort}/flux/checkappavailability`, JSON.stringify(data), axiosConfig)
+      .post(`http://${remoteIp}:${remotePort}/flux/checkappavailability`, JSON.stringify(request), axiosConfig)
       .catch(() => {
         log.error(`checkMyAppsAvailability - ${remoteSocketAddress} for app availability is not reachable`);
         // eslint-disable-next-line no-param-reassign

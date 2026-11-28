@@ -202,18 +202,13 @@ async function introductionFor(recipient) {
   const signer = await nodeSigner.nodeSigner();
   if (!signer) return null;
   const deviceId = await syncthingService.getDeviceId().catch(() => null);
-  const sender = await nodeSigner.senderTo(signer, recipient);
-  if (!sender) return null;
-  const introduction = {
+  return nodeSigner.signedRequestTo(signer, recipient, {
     purpose: INTRODUCTION_PURPOSE,
     socketAddress: normalizeSocketAddress(socketAddress),
-    ...sender,
     deviceId: deviceId || null,
     recipient,
     issuedAt: Date.now(),
-  };
-  const signature = await signer.sign(JSON.stringify(introduction));
-  return signature ? { ...introduction, signature } : null;
+  });
 }
 
 /**

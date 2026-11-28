@@ -30,7 +30,7 @@ const { untilSucceeds } = require('../utils/untilSucceeds');
 const UNREADABLE_RETRY_MS = 15 * 1000;
 const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
-const { nodeSigner, senderTo } = require('../utils/nodeSigner');
+const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
 // Global cache for failed nodes
 const failedNodesTestPortsCache = new Map();
@@ -912,15 +912,12 @@ async function askSiblingsForHeldPort(appPorts, localSocketAddress) {
 
   const answers = await Promise.all(siblings.map(async (address) => {
     try {
-      const sender = await senderTo(signer, address);
-      if (!sender) return null;
-      const ask = { ...sender, asking: 'portsInUse', timestamp: askedAt };
-      const signature = await signer.sign(JSON.stringify(ask));
-      if (!signature) {
+      const ask = { asking: 'portsInUse', timestamp: askedAt };
+      const signedAsk = await signedRequestTo(signer, address, ask);
+      if (!signedAsk) {
         log.warn(`siblingHoldingPort - could not sign the request; ${address} was not asked`);
         return null;
       }
-      const signedAsk = { ...ask, signature };
 
       const response = await axios.post(
         `http://${extractIp(address)}:${extractPort(address)}/flux/portsinuse`,
@@ -1400,9 +1397,10 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
 
       // first check against our IP address
       // eslint-disable-next-line no-await-in-loop
-      const request = { ...data, ...(await senderTo(signer, randomSocketAddress) ?? signer.sender) };
+      // A request that could not be signed for this peer is sent as it is, and
+      // refused there: the peer's refusal is read as any other.
       // eslint-disable-next-line no-await-in-loop
-      request.signature = await signer.sign(JSON.stringify(request));
+      const request = await signedRequestTo(signer, randomSocketAddress, data) ?? data;
       // eslint-disable-next-line no-await-in-loop
       const resMyAppAvailability = await axios.post(`http://${askingIP}:${askingIpPort}/flux/checkappavailability`, JSON.stringify(request), axiosConfig).catch((error) => {
         log.error(`${askingIP} for app availability is not reachable`);
@@ -1764,19 +1762,16 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
       ip: localIp,
       apiPort,
       ports,
-      ...(await senderTo(signer, randomSocketAddress) ?? signer.sender),
       timestamp: Math.floor(Date.now() / 1000),
     };
-
-    const stringData = JSON.stringify(dataUPNP);
-    const signature = await signer.sign(stringData);
-    dataUPNP.signature = signature;
+    const request = await signedRequestTo(signer, randomSocketAddress, dataUPNP);
+    if (!request) throw new Error('Unable to sign the UPnP request');
 
     const logMsg = `callOtherNodeToKeepUpnpPortsOpen - calling ${askingIP}:${askingIpPort} to test ports: ${ports}`;
     log.info(logMsg);
 
     const url = `http://${askingIP}:${askingIpPort}/flux/keepupnpportsopen`;
-    await axios.post(url, dataUPNP, axiosConfig).catch(() => {
+    await axios.post(url, request, axiosConfig).catch(() => {
       // callOtherNodeToKeepUpnpPortsOpen();
     });
   } catch (error) {
