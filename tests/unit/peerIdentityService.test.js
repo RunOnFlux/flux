@@ -12,6 +12,7 @@ const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunica
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const nodeSignerModule = require('../../ZelBack/src/services/utils/nodeSigner');
+const { version1Signer } = require('./nodeSignerTestDouble');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const { MAX_APP_NAME_LENGTH, MAX_COMPONENT_NAME_LENGTH, MAX_APP_COMPONENTS } = require('../../ZelBack/src/services/utils/appConstants');
@@ -74,10 +75,7 @@ describe('peerIdentityService', () => {
     peerIdentityService.clearVerdicts();
     // This node is A.
     sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1');
-    sinon.stub(nodeSignerModule, 'nodeSigner').resolves({
-      pubKey: pub.a,
-      sign: (message) => verificationHelper.signMessage(message, KEYS.a),
-    });
+    sinon.stub(nodeSignerModule, 'nodeSigner').resolves(version1Signer(pub.a, (message) => verificationHelper.signMessage(message, KEYS.a)));
     sinon.stub(syncthingService, 'heldDeviceId').returns('DEVICE-A');
     sinon.stub(syncthingService, 'getDeviceId').resolves('DEVICE-A');
     list = new Map([[pub.a, [ADDR.a]], [pub.b, [ADDR.b]], [pub.c, [ADDR.c]]]);
@@ -180,7 +178,7 @@ describe('peerIdentityService', () => {
     });
 
     it('refuses rather than answer unsigned when the signature fails', async () => {
-      nodeSignerModule.nodeSigner.resolves({ pubKey: pub.a, sign: () => null });
+      nodeSignerModule.nodeSigner.resolves(version1Signer(pub.a, () => null));
 
       let thrown;
       try {

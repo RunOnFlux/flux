@@ -24,7 +24,11 @@ describe('strandedIndex tests', () => {
     return strandedIndex.repairIfStranded(FOLDER, PRIMARY, SELF);
   };
 
+  // The version the node signs its requests in.
+  let signedIn;
+
   beforeEach(() => {
+    signedIn = 1;
     syncthing = {
       refetchesDroppedDevices: sinon.stub().resolves(true),
       getDbStatus: sinon.stub().resolves({ state: 'idle', needTotalItems: 0 }),
@@ -50,7 +54,7 @@ describe('strandedIndex tests', () => {
       '../syncthingService': syncthing,
       '../peerIdentityService': identity,
       './syncthingFolderWrites': writes,
-      './peerFolderLiveness': { signedPeerRequest: sinon.stub().callsFake(async (_ip, challenge, fields) => ({ challenge, ...fields })) },
+      './peerFolderLiveness': { signedPeerRequest: sinon.stub().callsFake(async (_ip, challenge, fields) => ({ challenge, ...fields(signedIn) })) },
       '../utils/socketAddressUtils': { socketAddressesMatch: (a, b) => a === b },
     });
   });
@@ -118,6 +122,17 @@ describe('strandedIndex tests', () => {
     expect(purpose).to.equal('fluxnodeFolderRecords');
     expect(await body('c0ffee')).to.deep.equal({
       challenge: 'c0ffee', folder: FOLDER, items: [ITEM, DIR], from: SELF,
+    });
+  });
+
+  // A version 2 request's `from` is its signer's collateral.
+  it('names its own address as `asker` in a request signed in version 2', async () => {
+    signedIn = 2;
+    await twoPasses();
+
+    const body = identity.askSigned.firstCall.args[3];
+    expect(await body('c0ffee')).to.deep.equal({
+      challenge: 'c0ffee', folder: FOLDER, items: [ITEM, DIR], asker: SELF,
     });
   });
 

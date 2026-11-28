@@ -22,7 +22,9 @@ const policyStore = require('../../ZelBack/src/services/policyStore');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
 
-const signer = { pubKey: 'pubkey', sign: () => 'signature' };
+const { senderTo, version1Signer } = require('./nodeSignerTestDouble');
+
+const signer = version1Signer('pubkey', () => 'signature');
 // The test server's own close, for a server whose listen is stubbed: it ends
 // what the server's 'listening' started, and answers the callback as the close
 // of a server that bound its port does.
@@ -34,12 +36,12 @@ function closeUnbound(callback) {
 
 // the check with a node that can sign its port test
 const signingAvailabilityChecker = proxyquire('../../ZelBack/src/services/appMonitoring/availabilityChecker', {
-  '../utils/nodeSigner': { nodeSigner: async () => signer },
+  '../utils/nodeSigner': { nodeSigner: async () => signer, senderTo },
 });
 
 // the check with a node that cannot sign its port test: it throws once it is listening
 const unsignedAvailabilityChecker = proxyquire('../../ZelBack/src/services/appMonitoring/availabilityChecker', {
-  '../utils/nodeSigner': { nodeSigner: async () => null },
+  '../utils/nodeSigner': { nodeSigner: async () => null, senderTo },
 });
 
 describe('availabilityChecker tests', () => {

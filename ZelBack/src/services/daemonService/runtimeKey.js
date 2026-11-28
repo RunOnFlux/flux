@@ -121,6 +121,14 @@ function certified() {
 }
 
 /**
+ * The collateral fluxd certified this FluxOS's key for.
+ * @returns {string|null}
+ */
+function collateral() {
+  return certificate?.collateral ?? null;
+}
+
+/**
  * What signs a message as this node: its collateral, the certificate, and the
  * runtime key's signature.
  * @param {number} [now]
@@ -168,6 +176,7 @@ module.exports = {
   RENEW_MS,
   certified,
   certify,
+  collateral,
   refresh,
   runtimeKey,
   signer,

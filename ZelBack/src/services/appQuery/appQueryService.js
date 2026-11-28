@@ -590,8 +590,19 @@ async function promotedFolders(req, res) {
  * @param {object} body The request body.
  * @returns {Promise<boolean>}
  */
+/**
+ * The address a folder request says it comes from: `asker` in a version 2
+ * request, whose `from` is its signer's collateral, and `from` in version 1.
+ * @param {object} body The request body.
+ * @returns {*}
+ */
+function callerOf(body) {
+  return body.version === 2 ? body.asker : body.from;
+}
+
 async function callerHoldsFolder(req, body) {
-  const { from, folder } = body;
+  const { folder } = body;
+  const from = callerOf(body);
   if (typeof from !== 'string' || typeof folder !== 'string') return false;
   const source = bareIp(callerAddress(req));
   if (!source || source !== extractIp(from)) return false;
@@ -631,7 +642,7 @@ async function folderRecords(req, res) {
       || !items.every((item) => typeof item === 'string')) {
       throw new Error('folder and between 1 and 101 items are required');
     }
-    const caller = authorized === true ? null : normalizeSocketAddress(body.from);
+    const caller = authorized === true ? null : normalizeSocketAddress(callerOf(body));
     if (caller && folderRecordsAnswering.has(caller)) {
       const busy = messageHelper.createErrorMessage(`A folder records request from ${caller} is already being answered`, 'TooManyRequests', 429);
       return res ? res.json(busy) : busy;
@@ -854,7 +865,7 @@ async function getAppsMessagesCount(req, res) {
  * @returns {Promise<boolean>}
  */
 async function callerIsFluxnode(body, options = {}) {
-  if (!body || !body.pubKey || !body.signature || !body.target) return false;
+  if (!body || !(body.pubKey || (body.version === 2 && body.from)) || !body.signature || !body.target) return false;
 
   // Required here rather than at the top: fluxNetworkHelper reaches back into the
   // application services, and this module is on that path.
@@ -878,7 +889,7 @@ async function callerIsFluxnode(body, options = {}) {
   if (!fluxCommunicationUtils.verifyTimestampInFluxBroadcast(body, now)) return false;
   if (body.timestamp > now + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS) return false;
 
-  const verified = await fluxNetworkHelper.verifySignedFluxnodeMessage(body, options);
+  const verified = await fluxNetworkHelper.verifySignedFluxnodeMessage(body, { ...options, addressed: true });
   if (verified !== true) return false;
 
   const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();

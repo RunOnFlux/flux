@@ -4,20 +4,24 @@ const config = require('config');
  * The certificates this node has checked, so that a node's next message costs
  * one signature check and not two.
  *
- * An entry is a certificate that passed: this runtime key, for this collateral,
- * signed by this node key, until this time. It is found by the certificate's
- * text, and by the runtime key for a reader that has a signature and nothing
- * else. Nothing depends on an entry being here: without one the certificate is
- * checked again.
+ * One certificate is kept for a collateral: the latest to pass, with the runtime
+ * key it names and the node key that signed it. A node can have fluxd certify
+ * any number of runtime keys, so the memory is the node's one slot and never a
+ * key's: what one node sends changes nothing remembered of another. Nothing
+ * depends on an entry being here: without one the certificate is checked again.
  */
 
 // A signed broadcast is kept and handed on for this long, so a certificate is
 // remembered this long past its expiry.
 const KEPT_AFTER_EXPIRY_S = config.fluxapps.locationTtlS ?? 7500;
+// A full memory is searched for expired certificates no more often than this.
+const SWEEP_EVERY_MS = 60 * 1000;
 
-const byCertificate = new Map();
+const byCollateral = new Map();
+// runtime key -> the collateral it is remembered for.
 const byRuntimeKey = new Map();
 let capacity = 0;
+let sweptAt = -Infinity;
 
 /**
  * How many certificates are kept: a little above the number of listed nodes.
@@ -27,51 +31,59 @@ function sizeFor(listedNodes) {
   capacity = Math.ceil(listedNodes * 1.1) + 100;
 }
 
-function forget(entry) {
-  byCertificate.delete(entry.cert);
-  if (byRuntimeKey.get(entry.runtimeKey) === entry) byRuntimeKey.delete(entry.runtimeKey);
+function forget(from) {
+  const entry = byCollateral.get(from);
+  if (!entry) return;
+  byCollateral.delete(from);
+  if (byRuntimeKey.get(entry.runtimeKey) === from) byRuntimeKey.delete(entry.runtimeKey);
 }
 
-function forgetExpired(nowS) {
-  byCertificate.forEach((entry) => {
-    if (nowS > entry.notAfter + KEPT_AFTER_EXPIRY_S) forget(entry);
+function forgetExpired(now) {
+  if (now - sweptAt < SWEEP_EVERY_MS) return;
+  sweptAt = now;
+  const nowS = Math.floor(now / 1000);
+  byCollateral.forEach((entry, from) => {
+    if (nowS > entry.notAfter + KEPT_AFTER_EXPIRY_S) forget(from);
   });
 }
 
 /**
- * Keeps a certificate that has been checked. Not kept when the memory is full
- * of certificates still in their life.
+ * Keeps a certificate that has been checked, in place of the one kept for its
+ * collateral unless that one lasts longer under the same node key. A collateral
+ * with none kept is not given a slot while the memory is full of certificates
+ * still in their life.
  * @param {{cert: string, from: string, nodeKey: string, runtimeKey: string, notAfter: number}} certificate
  * @param {number} [now]
  */
 function remember({
   cert, from, nodeKey, runtimeKey, notAfter,
 }, now = Date.now()) {
-  const nowS = Math.floor(now / 1000);
-  if (nowS > notAfter + KEPT_AFTER_EXPIRY_S) return;
-  if (byCertificate.size >= capacity) forgetExpired(nowS);
-  if (byCertificate.size >= capacity) return;
-  const entry = {
-    cert, from, nodeKey, runtimeKey, notAfter,
-  };
-  // A runtime key's renewed certificate takes the place of the one before it.
-  const earlier = byRuntimeKey.get(runtimeKey);
-  if (earlier && earlier.notAfter <= notAfter) forget(earlier);
-  byCertificate.set(cert, entry);
-  if (!byRuntimeKey.has(runtimeKey)) byRuntimeKey.set(runtimeKey, entry);
+  if (Math.floor(now / 1000) > notAfter + KEPT_AFTER_EXPIRY_S) return;
+  const kept = byCollateral.get(from);
+  if (kept) {
+    if (kept.nodeKey === nodeKey && kept.notAfter > notAfter) return;
+    forget(from);
+  } else {
+    if (byCollateral.size >= capacity) forgetExpired(now);
+    if (byCollateral.size >= capacity) return;
+  }
+  byCollateral.set(from, {
+    cert, nodeKey, runtimeKey, notAfter,
+  });
+  byRuntimeKey.set(runtimeKey, from);
 }
 
 /**
- * The remembered certificate with this text, where it was checked for this
- * collateral and this node key.
+ * The certificate remembered for a collateral, where it is this one and was
+ * checked against this node key.
  * @param {string} cert
  * @param {string} from
  * @param {string} nodeKey The node key the list shows for the collateral now.
  * @returns {{runtimeKey: string, notAfter: number}|null}
  */
 function recall(cert, from, nodeKey) {
-  const entry = byCertificate.get(cert);
-  if (!entry || entry.from !== from || entry.nodeKey !== nodeKey) return null;
+  const entry = byCollateral.get(from);
+  if (!entry || entry.cert !== cert || entry.nodeKey !== nodeKey) return null;
   return { runtimeKey: entry.runtimeKey, notAfter: entry.notAfter };
 }
 
@@ -81,20 +93,22 @@ function recall(cert, from, nodeKey) {
  * @returns {string|null}
  */
 function collateralOf(runtimeKey) {
-  return byRuntimeKey.get(runtimeKey)?.from ?? null;
+  return byRuntimeKey.get(runtimeKey) ?? null;
 }
 
 function size() {
-  return byCertificate.size;
+  return byCollateral.size;
 }
 
 function clear() {
-  byCertificate.clear();
+  byCollateral.clear();
   byRuntimeKey.clear();
+  sweptAt = -Infinity;
 }
 
 module.exports = {
   KEPT_AFTER_EXPIRY_S,
+  SWEEP_EVERY_MS,
   clear,
   collateralOf,
   recall,

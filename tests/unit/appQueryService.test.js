@@ -1080,7 +1080,20 @@ describe('appQueryService tests', () => {
 
         await appQueryService.folderRecords(request());
 
-        sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: FROM }), { socketAddress: FROM });
+        sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: FROM }), { socketAddress: FROM, addressed: true });
+      });
+
+      // A version 2 request's `from` is its signer's collateral: its address is `asker`.
+      it('reads a version 2 request\'s address from `asker`, and requires the request to be for this node', async () => {
+        holder();
+        const collateral = `${'c1'.repeat(32)}:0`;
+
+        const answer = await appQueryService.folderRecords(request({
+          version: 2, pubKey: undefined, from: collateral, cert: 'a-certificate', asker: FROM,
+        }));
+
+        expect(answer.folder).to.equal('fluxweb_a');
+        sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: collateral, asker: FROM }), { socketAddress: FROM, addressed: true });
       });
 
       it('leaves out an item this node has no record of', async () => {
@@ -1095,7 +1108,7 @@ describe('appQueryService tests', () => {
         ['a request naming no address', () => {}, () => request({ from: undefined })],
         ['a request from another IP than the address it names', () => {}, () => request({}, '::ffff:10.0.0.6')],
         ['a request from no known IP', () => {}, () => request({}, null)],
-        ['a key that does not own the node at the address it names', () => fluxNetworkHelperStub.verifySignedFluxnodeMessage.withArgs(sinon.match.any, { socketAddress: FROM }).resolves(false), request],
+        ['a key that does not own the node at the address it names', () => fluxNetworkHelperStub.verifySignedFluxnodeMessage.withArgs(sinon.match.any, { socketAddress: FROM, addressed: true }).resolves(false), request],
         ['a caller the network lists holding no app installed here', () => registryManagerStub.appsListedAt.withArgs(FROM).resolves([]), request],
         ['a folder of no component of the apps the caller holds', () => {}, () => request({ folder: 'fluxweb_b' })],
         ['a folder of an app whose specification cannot be read', () => dbHelperStub.findInDatabase.resolves([]), request],
