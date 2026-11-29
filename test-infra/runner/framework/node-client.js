@@ -606,6 +606,7 @@ export function nodeClient(nodeNum) {
 
   return {
     get ip() { return ip; },
+    get port() { return port; },
     get url() { return url; },
     followTo,
     num: nodeNum,
