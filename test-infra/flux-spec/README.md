@@ -1,8 +1,8 @@
 # flux-spec pairing for the test harness
 
-flux-spec is not published to npm, so `package.json` consumes it as a path dependency (`file:../flux-spec/packages/*`). The node image needs a copy of it, and nothing about a copy says which commit it is. This directory declares the commit this branch pairs with, and the harness refuses to boot a fleet unless the host vendor and the node image both carry it.
+flux-spec is not published to npm, so `package.json` consumes it as a path dependency (`file:../flux-spec/packages/*`). The runner signs grant-authenticated requests with `@runonflux/flux-spec-crypto` from the vendored copy (`test-infra/runner/package.json`, `file:../flux-spec/dist/packages/spec-crypto`), so `vendor.sh` runs before the runner's `npm install`. The node image needs a copy of it, and nothing about a copy says which commit it is. This directory declares the commit this branch pairs with, and the harness refuses to boot a fleet unless the host vendor and the node image both carry it.
 
-All of it goes once flux-spec is published: `package.json` names registry versions, and this directory, the Dockerfile's `/flux-spec` lines, `framework/flux-spec-vendor.js` and its call in `createTestEnv` are removed together.
+All of it goes once flux-spec is published: `package.json` and `test-infra/runner/package.json` name registry versions, and this directory, the Dockerfile's `/flux-spec` lines, `framework/flux-spec-vendor.js` and its call in `createTestEnv` are removed together.
 
 ## Files
 
