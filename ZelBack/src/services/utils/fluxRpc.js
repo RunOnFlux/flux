@@ -74,13 +74,8 @@ class FluxRpc {
       ['setgenerate', null],
       // == Mining ==
       ['getblocksubsidy', null],
-      ['getblocktemplate', null],
-      ['getlocalsolps', null],
       ['getmininginfo', null],
-      ['getnetworkhashps', null],
-      ['getnetworksolps', null],
       ['prioritisetransaction', null],
-      ['submitblock', null],
       // == Network ==
       ['addnode', null],
       ['clearbanned', null],

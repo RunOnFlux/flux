@@ -43,7 +43,6 @@ const ROUTES = [
   '/daemon/getblockhashes',
   '/daemon/getspentinfo',
   '/daemon/sendrawtransaction',
-  '/daemon/submitblock',
   '/daemon/verifymessage',
   '/flux/broadcastmessage',
   '/flux/checkappavailability',
