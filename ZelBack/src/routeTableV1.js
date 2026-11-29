@@ -100,11 +100,7 @@ module.exports = [
   { method: 'get', path: '/daemon/verifytxoutproof/:proof?', cache: { duration: '30 seconds', query: ['proof'] }, module: daemonServiceBlockchainRpcs, fn: 'verifyTxOutProof' },
   { method: 'get', path: '/daemon/getspentinfo/:txid?/:index?', cache: { duration: '30 seconds', query: ['index', 'txid'] }, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfo' },
   { method: 'get', path: '/daemon/getblocksubsidy/:height?', cache: { duration: '30 seconds', query: ['height'] }, module: daemonServiceMiningRpcs, fn: 'getBlockSubsidy' },
-  { method: 'get', path: '/daemon/getblocktemplate/:jsonrequestobject?', cache: { duration: '30 seconds', query: ['jsonrequestobject'] }, module: daemonServiceMiningRpcs, fn: 'getBlockTemplate' },
-  { method: 'get', path: '/daemon/getlocalsolps', cache: '30 seconds', module: daemonServiceMiningRpcs, fn: 'getLocalSolPs' },
   { method: 'get', path: '/daemon/getmininginfo', cache: '30 seconds', module: daemonServiceMiningRpcs, fn: 'getMiningInfo' },
-  { method: 'get', path: '/daemon/getnetworkhashps/:blocks?/:height?', cache: { duration: '30 seconds', query: ['blocks', 'height'] }, module: daemonServiceMiningRpcs, fn: 'getNetworkHashPs' },
-  { method: 'get', path: '/daemon/getnetworksolps/:blocks?/:height?', cache: { duration: '30 seconds', query: ['blocks', 'height'] }, module: daemonServiceMiningRpcs, fn: 'getNetworkSolPs' },
   { method: 'get', path: '/daemon/getconnectioncount', cache: '30 seconds', module: daemonServiceNetworkRpcs, fn: 'getConnectionCount' },
   { method: 'get', path: '/daemon/getdeprecationinfo', cache: '30 seconds', module: daemonServiceNetworkRpcs, fn: 'getDeprecationInfo' },
   { method: 'get', path: '/daemon/getnettotals', cache: '30 seconds', module: daemonServiceNetworkRpcs, fn: 'getNetTotals' },
@@ -322,7 +318,6 @@ module.exports = [
   // GET PROTECTED API - Node operator or flux team level
   { method: 'get', path: '/daemon/prioritisetransaction/:txid?/:prioritydelta?/:feedelta?', module: daemonServiceMiningRpcs, fn: 'prioritiseTransaction' },
   // GET PROTECTED API - User level
-  { method: 'get', path: '/daemon/submitblock/:hexdata?/:jsonparametersobject?', module: daemonServiceMiningRpcs, fn: 'submitBlock' },
   { method: 'get', path: '/id/loggedsessions', module: idService, fn: 'loggedSessions' },
   { method: 'get', path: '/id/logoutcurrentsession', module: idService, fn: 'logoutCurrentSession' },
   { method: 'get', path: '/id/logoutallsessions', module: idService, fn: 'logoutAllSessions' },
@@ -514,7 +509,6 @@ module.exports = [
   // POST PROTECTED API - USER LEVEL
   { method: 'post', path: '/id/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // requires the knowledge of a session loginPhrase so users level is sufficient and user cannot logout another user as he does not know the loginPhrase.
   { method: 'post', path: '/zelid/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
-  { method: 'post', path: '/daemon/submitblock', module: daemonServiceMiningRpcs, fn: 'submitBlockPost' },
   { method: 'post', path: '/apps/checkdockerexistance', guards: ['refuseBannedCaller'], module: imageManager, fn: 'checkDockerAccessibility' },
   { method: 'post', path: '/apps/appregister', guards: ['refuseBannedCaller'], module: registryManager, fn: 'registerAppGlobalyApi' },
   { method: 'post', path: '/apps/appupdate', guards: ['refuseBannedCaller'], module: advancedWorkflows, fn: 'updateAppGlobalyApi' },
