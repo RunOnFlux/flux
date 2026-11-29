@@ -51,6 +51,8 @@ class FluxRpc {
       ['getfluxnodecount', null],
       ['getfluxnodeoutputs', null],
       ['getfluxnodestatus', null],
+      ['getidentitykey', null],
+      ['getidentitystate', null],
       ['getmigrationcount', null],
       ['getstartlist', null],
       ['getzelnodecount', null],

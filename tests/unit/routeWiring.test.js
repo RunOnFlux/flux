@@ -816,6 +816,8 @@ describe('route wiring', () => {
       'get /daemon/getfluxnodecount',
       'get /daemon/getfluxnodeoutputs',
       'get /daemon/getfluxnodestatus',
+      'get /daemon/getidentitykey/:txid?/:index?/:height?',
+      'get /daemon/getidentitystate/:txid?/:index?',
       'get /daemon/getinfo',
       'get /daemon/getlocalsolps',
       'get /daemon/getmempoolinfo',

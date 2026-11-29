@@ -122,6 +122,74 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
     });
   });
 
+  describe('getIdentityKey tests', () => {
+    const TXID = '1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d0';
+    let daemonServiceUtilsStub;
+
+    beforeEach(() => {
+      daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('asks fluxd for the collateral named in the path, its index as a number', async () => {
+      daemonServiceUtilsStub.returns('success');
+      const res = generateResponse();
+
+      const result = await daemonServiceFluxnodeRpcs.getIdentityKey({ params: { txid: TXID, index: '3' }, query: {} }, res);
+
+      expect(result).to.equal('Response: success');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getidentitykey', [TXID, 3]);
+    });
+
+    it('passes a height as a number', async () => {
+      daemonServiceUtilsStub.returns('success');
+
+      await daemonServiceFluxnodeRpcs.getIdentityKey({ params: { txid: TXID, index: '0', height: '412' }, query: {} });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getidentitykey', [TXID, 0, 412]);
+    });
+
+    it('asks fluxd nothing for an index or height that is not a number', async () => {
+      for (const params of [{ txid: TXID }, { txid: TXID, index: '01' }, { txid: TXID, index: 'x' }, { txid: TXID, index: '0', height: '-1' }]) {
+        // eslint-disable-next-line no-await-in-loop
+        const result = await daemonServiceFluxnodeRpcs.getIdentityKey({ params, query: {} });
+        expect(result.status).to.equal('error');
+      }
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+    });
+  });
+
+  describe('getIdentityState tests', () => {
+    const TXID = '1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d0';
+    let daemonServiceUtilsStub;
+
+    beforeEach(() => {
+      daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('asks fluxd for the collateral named in the query, its index as a number', async () => {
+      daemonServiceUtilsStub.returns('success');
+
+      await daemonServiceFluxnodeRpcs.getIdentityState({ params: {}, query: { txid: TXID, index: '1' } });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getidentitystate', [TXID, 1]);
+    });
+
+    it('asks fluxd nothing for an index out of range', async () => {
+      const result = await daemonServiceFluxnodeRpcs.getIdentityState({ params: { txid: TXID, index: '4294967296' }, query: {} });
+
+      expect(result.status).to.equal('error');
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+    });
+  });
+
   describe('getDOSList tests', () => {
     let daemonServiceUtilsStub;
 
