@@ -116,6 +116,12 @@ module.exports = (app) => {
   app.get('/daemon/listfluxnodedelegates/:txid?/:index?', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.listFluxNodeDelegates(req, res);
   }));
+  app.get('/daemon/getidentitykey/:txid?/:index?/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.getIdentityKey(req, res);
+  }));
+  app.get('/daemon/getidentitystate/:txid?/:index?', cache('30 seconds'), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.getIdentityState(req, res);
+  }));
   app.get('/daemon/getfluxnodecount', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.getFluxNodeCount(req, res);
   }));
