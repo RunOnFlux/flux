@@ -4,8 +4,8 @@
 // FLUX_NODE_IP:16259).
 //
 // It answers as flux-upnpd does:
-// - GET /events: the state first (identity, apiPort, mapping, mappings with forSeconds), then
-//   each event after it.
+// - GET /events: the state first (identity, upnp, protocol, apiPort, mapping, mappings with
+//   forSeconds), then each event after it.
 // - PUT /desired {ports: [{port, description, protocols}]}: the whole set; a port left out is no
 //   longer wanted.
 // - POST /map {port, description, protocols}: {ticket}; the port joins the set, and `mapped` with
@@ -93,6 +93,8 @@ function refresh() {
 function status() {
   return {
     identity: 'harness:0',
+    upnp: true,
+    protocol: 5,
     apiPort: Number(process.env.FLUX_API_PORT || 16127),
     mapping: true,
     mappings: [...states.values()].map((entry) => mappingStatus(entry, true)),
