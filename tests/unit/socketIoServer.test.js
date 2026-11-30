@@ -9,6 +9,7 @@ const handlerB = sinon.stub();
 const handlers = { a: handlerA, b: handlerB };
 
 const io = require('../../ZelBack/src/lib/socketIoServer');
+const { corsPolicy } = require('../../ZelBack/src/lib/corsPolicy');
 
 // Stands in for a connected socket. Registration and removal go through a real
 // emitter, so what the guard does to a listener is visible in what the emitter
@@ -53,7 +54,7 @@ describe('FluxSocketServer tests', () => {
     const errorHandlers = ioServer.io.listeners('error');
 
     expect(ioServer.io.opts.transports).to.deep.equal(['websocket', 'polling', 'flashsocket']);
-    expect(ioServer.io.opts.cors).to.deep.equal({ origin: '*', methods: ['GET', 'POST'] });
+    expect(ioServer.io.opts.cors).to.deep.equal(corsPolicy);
     expect(errorHandlers.length).to.equal(1);
   });
 
