@@ -1661,6 +1661,24 @@ control.post('/node-key/:ip/in-force', (req, res) => {
   res.json({ ip, node_pubkey: pending.pubkey, height: currentHeight });
 });
 
+// The node's key is replaced with no pending phase, as a fluxd whose key change
+// wait is 0 does: {privkey} is the key the list shows from now on.
+control.post('/node-key/:ip/replace', (req, res) => {
+  const { ip } = req.params;
+  const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === ip);
+  const privkey = typeof req.body?.privkey === 'string' ? Buffer.from(req.body.privkey, 'hex') : null;
+  if (!node || !privkey || !secp256k1.privateKeyVerify(privkey)) {
+    res.status(400).json({ error: 'a listed node and a private key are needed' });
+    return;
+  }
+  const pubkey = Buffer.from(secp256k1.publicKeyCreate(privkey, true)).toString('hex');
+  privateKeyOf.set(pubkey, privkey);
+  pendingNodeKeys.delete(ip);
+  // Replaced, not edited: the entry is shared with the list /reset restores.
+  deterministicNodeList = deterministicNodeList.map((n) => (n === node ? { ...n, pubkey } : n));
+  res.json({ ip, node_pubkey: pubkey, height: currentHeight });
+});
+
 control.post('/reset', (req, res) => {
   nodeStatusOverrides.clear();
   certifyingNodes.clear();
