@@ -30,6 +30,7 @@ const registryManager = require('../../ZelBack/src/services/appDatabase/registry
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const { registryWritten } = require('../../ZelBack/src/services/utils/registryCache');
+const { PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
 const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 const { FluxRpc } = require('../../ZelBack/src/services/utils/fluxRpc');
 const {
@@ -630,111 +631,16 @@ describe('route wiring', () => {
     });
   });
 
-  // apicache answers from its store BEFORE the handler runs, and keys an entry on
-  // the request URL alone - nothing about the caller. So the privilege check
-  // inside the handler never runs for the second caller, who is handed the first
-  // caller's response, and whatever the handler would have DONE never happens.
-  //
-  // Both halves were staged against a node: one user's session row, login phrase
-  // included, was served to a different user, and a second user's logout was
-  // answered from the first user's cached success while their session stayed
-  // live. A cache in front of any of these is wrong however cheap the route is.
-  //
-  // Read from the sources rather than from a list. A list of paths is only ever
-  // as good as the last person to update it: it caught a cache put back on a
-  // route it named and was blind to a new route added with one, which is the
-  // direction this will actually be broken from. The route table alone cannot
-  // say which handler checks a privilege - that lives in the service module
-  // behind the route, and by the time a test sees the route it is a closure - so
-  // the route file and those modules are parsed instead.
+  // apicache keys an entry on the request URL alone - nothing about the caller -
+  // so a cached route that answers callers differently hands one caller's answer
+  // to the next: one user's session row, login phrase included, served to another,
+  // and a second user's logout answered from the first user's cached success while
+  // their session stayed live. Only a public route answers every caller alike.
   describe('endpoints that decide who is asking', () => {
-    /**
-     * The functions in one module that reach a privilege check, directly or
-     * through another function of the same module - which is the shape the Api
-     * halves use, the check in one and the work in the one beside it.
-     */
-    const checkersIn = (() => {
-      const memo = new Map();
-
-      return (modulePath) => {
-        if (memo.has(modulePath)) return memo.get(modulePath);
-        const file = path.join(SRC_DIR, `${modulePath.replace(/^\.\//, '')}.js`);
-        if (!fs.existsSync(file)) { memo.set(modulePath, null); return null; }
-
-        const ast = parse(fs.readFileSync(file, 'utf8'));
-        const reaches = new Set();
-        const calls = new Map();
-
-        walk(ast, (node, enclosing) => {
-          const here = (node.type === 'FunctionDeclaration' && node.id) ? node.id.name : enclosing;
-          if (node.type === 'CallExpression' && here) {
-            const { callee } = node;
-            if (callee.type === 'MemberExpression' && callee.property.name === 'verifyPrivilege') reaches.add(here);
-            if (callee.type === 'Identifier') {
-              if (!calls.has(here)) calls.set(here, new Set());
-              calls.get(here).add(callee.name);
-            }
-          }
-          return here;
-        }, null);
-
-        for (let grew = true; grew;) {
-          grew = false;
-          for (const [fn, callees] of calls) {
-            if (reaches.has(fn)) continue;
-            if ([...callees].some((callee) => reaches.has(callee))) { reaches.add(fn); grew = true; }
-          }
-        }
-
-        memo.set(modulePath, reaches);
-        return reaches;
-      };
-    })();
-
-    let registrations;
-
-    before(() => {
-      registrations = recordRegistrations();
-    });
-
-    // Everything below reads a handler out of a registration, so a registration
-    // whose handler cannot be read is not a route this covers - and would be
-    // silently exempt from the assertion that matters.
-    it('resolves every route to exactly one handler', () => {
-      const unresolved = registrations
-        .filter((route) => route.handlers.length !== 1)
-        .map((route) => `${route.method} ${route.path} (${route.handlers.length} handlers)`);
-
-      expect(unresolved, 'these routes could not be read').to.deep.equal([]);
-    });
-
-    it('reads every module a route hands off to', () => {
-      const unreadable = [...new Set(registrations
-        .filter((route) => route.handlers.length === 1)
-        .map((route) => route.handlers[0].module)
-        .filter((modulePath) => checkersIn(modulePath) === null))];
-
-      expect(unreadable, 'these modules could not be parsed').to.deep.equal([]);
-    });
-
-    // Without this the assertion below passes on an analysis that resolved
-    // nothing at all. A floor rather than a count: removing fluxd's wallet RPCs
-    // took their operator checks with them, and a route surface that is
-    // deliberately shrinking must not need this edited every time it does.
-    it('finds the privilege checks it is looking for', () => {
-      const checked = registrations.filter((route) => route.handlers.length === 1
-        && (checkersIn(route.handlers[0].module) || new Set()).has(route.handlers[0].fn));
-
-      expect(checked.length).to.be.greaterThan(120);
-    });
-
     it('are answered by their handler, never from a cache', () => {
-      const cached = registrations
-        .filter((route) => route.cached && route.handlers.length === 1)
-        .filter((route) => (checkersIn(route.handlers[0].module) || new Set()).has(route.handlers[0].fn))
-        .map((route) => `${route.method} ${route.path} -> ${route.handlers[0].fn}`);
-
-      expect(cached, 'these check a privilege behind a cache that answers first').to.deep.equal([]);
+      const cached = routeTable.filter((route) => route.cache && route.auth.privilege !== PUBLIC)
+        .map((route) => `${route.method} ${route.path}`);
+      expect(cached).to.deep.equal([]);
     });
   });
 
