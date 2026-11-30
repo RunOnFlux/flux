@@ -1,5 +1,5 @@
 const verificationHelper = require('../../services/verificationHelper');
-const { Privilege } = require('../../services/utils/privileges');
+const { Privilege, authOfSocket } = require('../../services/utils/privileges');
 const dockerService = require('../../services/dockerService');
 const logFeed = require('../../services/utils/logFeed');
 const logCursor = require('../../services/utils/logCursor');
@@ -411,7 +411,6 @@ async function appLogsHandler(socket) {
     }
     // A grant-authenticated connection's caller is the one its handshake proved
     // (sessionSockets); any other carries zelidauth with each event.
-    const caller = socket.data?.sessionCaller ?? zelidauth;
     if (!socket.data?.sessionCaller && typeof zelidauth !== 'string') {
       socket.emit('error', 'Not authorized.', nameOrId);
       return;
@@ -475,7 +474,7 @@ async function appLogsHandler(socket) {
       // so this stream carries a privilege a sweep can find.
       const authorized = await verificationHelper.verifyPrivilege(
         Privilege.APP_OWNER_OR_FLUX_TEAM,
-        caller,
+        authOfSocket(socket, zelidauth),
         { appName: mainAppName },
       );
       if (authorized !== true) {

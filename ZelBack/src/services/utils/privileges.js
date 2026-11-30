@@ -53,4 +53,15 @@ const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FL
  */
 const authOf = (req) => req?.sessionCaller || req?.headers?.zelidauth || null;
 
-module.exports = { Privilege, APP_SCOPED, authOf };
+/**
+ * The identity a socket event carries: the caller a grant-authenticated connection
+ * proved in its handshake (sessionSockets), else the zelidauth the event sent.
+ * @param {object} socket - a socket.io socket
+ * @param {*} zelidauth - the event's zelidauth argument
+ * @returns {object|string|null}
+ */
+const authOfSocket = (socket, zelidauth) => socket?.data?.sessionCaller || zelidauth || null;
+
+module.exports = {
+  Privilege, APP_SCOPED, authOf, authOfSocket,
+};
