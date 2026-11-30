@@ -63,6 +63,7 @@ const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
 const { Privilege, authOf } = require('../utils/privileges');
 const appSwapPoolService = require('./appSwapPoolService');
+const { callerFluxId } = require('../sessionGrants/sessionCaller');
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -1197,7 +1198,7 @@ async function testAppInstall(req, res) {
       // message, addressed by its message hash. The flux team may test any.
       const tempMessage = await messageVerifier.checkAppTemporaryMessageExistence(appname);
       if (tempMessage) {
-        const caller = serviceHelper.ensureObject(authOf(req))?.zelid;
+        const caller = callerFluxId(authOf(req));
         const signer = await pendingMessageSigner(tempMessage);
         const mayTest = (Boolean(caller) && caller === signer)
           || await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
