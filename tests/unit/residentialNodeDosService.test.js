@@ -1038,6 +1038,16 @@ describe('residentialNodeDosService tests', () => {
     const TURNS = 2000;
     const holder = (collateral, key) => ({ collateral, key });
 
+    it('gives every turn to exactly one holder', () => {
+      const holders = [
+        holder('tx-a:0', 'key-a'), holder('tx-b:0', 'key-b'), holder('tx-c:0', 'key-a'), holder('tx-d:0', 'key-c'),
+      ];
+      for (let turn = 0; turn < TURNS; turn += 1) {
+        const owners = holders.filter((each) => service.ownsTurn(holders, each, turn));
+        expect(owners.length, `turn ${turn}`).to.equal(1);
+      }
+    });
+
     it('gives a turn to at most one of the holders that share a signing key', () => {
       const holders = ['tx-a:0', 'tx-b:0', 'tx-c:0'].map((collateral) => holder(collateral, 'key-shared'));
       for (let turn = 0; turn < TURNS; turn += 1) {

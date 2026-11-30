@@ -1,9 +1,9 @@
 /*
  * Evacuating holders of one app hand it back in turns every node computes the same.
  *
- * A turn is cut from block time and belongs to the holder whose collateral hashes lowest with the
- * turn number, when its signing key also does among the holders' keys; the holders are the nodes
- * the app's signed announcements name. A
+ * A turn is cut from block time and belongs to the signing key that hashes lowest with the turn
+ * number among the holders' keys, and on it to the holder whose collateral hashes lowest; the
+ * holders are the nodes the app's signed announcements name. A
  * holder acts only on the second pass of a turn it owns, and not once the chain has reached the
  * next pass; it tells the network before it tears the app down. Each test here moves one input a
  * holder could otherwise disagree on - when a holder started counting, a restart, a late pass, an

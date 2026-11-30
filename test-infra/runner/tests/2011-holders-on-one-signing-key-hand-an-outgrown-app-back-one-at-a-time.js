@@ -9,10 +9,10 @@
  * 228 usable, 203 reserved). The owner's update asks for 30 GB of disk, which a
  * nimbus's 376 GB holds. A node's cpu and ram are the host's on every harness
  * node, so disk is what tells the tiers apart. Node 1 takes the update; nodes 2 and 3 keep the app at the
- * specification they run and give it up as OUTGROWN, each only in a turn it owns
- * by its collateral and by its key. Counted by key, the app has two holders and
- * neither leaves; turned by key alone, nodes 2 and 3 own the same turns and both
- * leave in one.
+ * specification they run and give it up as OUTGROWN, each only in a turn it owns:
+ * its key's turn, and on that key its collateral's. Counted by key, the app has
+ * two holders and neither leaves; turned by key alone, nodes 2 and 3 own the same
+ * turns and both leave in one.
  *
  * Once one has left the app is short of its count, and nothing can refill it:
  * node 1 already holds it and no other node can take it. The other cumulus node

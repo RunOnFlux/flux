@@ -1,12 +1,13 @@
-// Whose turn it is to hand an app back. Turns are cut from block time, and a
-// turn belongs to the holder with the lowest hash of the turn number and its
-// collateral: inputs every node reads the same and no holder can move. A
-// signing key does not name a node - one operator signs for many nodes with
-// one key - so a key alone can neither count holders nor tell them apart.
+// Whose turn it is to hand an app back. Turns are cut from block time. A turn
+// belongs first to a signing key, the one with the lowest hash of the turn
+// number and the key among the holders' keys, and then to the holder on that
+// key with the lowest hash of the turn number and its collateral: inputs every
+// node reads the same and no holder can move. Every turn has one owner. A key
+// does not name a node - one operator signs for many nodes with one key - and
+// the collateral tells the holders on one key apart.
 //
-// A holder also needs the turn by its signing key, the rule FluxOS releases
-// before this one pick turns by: a holder judging by key alone then never owns
-// the turn a holder judging by both rules acts in.
+// FluxOS releases before this one pick turns by key alone, so a holder on one
+// of them never acts in a turn a holder on another key owns.
 //
 // A turn is the app's, whatever the holder's reason for leaving: holders
 // leaving for different reasons take turns with each other, so one turn
@@ -46,17 +47,19 @@ function turnOwner(ids, turn) {
 }
 
 /**
- * Whether a holder owns a turn: by its collateral among the holders'
- * collaterals, and by its signing key among their keys.
+ * Whether a holder owns a turn: its signing key owns the turn among the
+ * holders' keys, and its collateral among the collaterals of the holders on
+ * that key.
  * @param {Array<{collateral: string, key: string}>} holders The app's holders.
  * @param {{collateral: string, key: string}} own The holder asking.
  * @param {number} turn
  * @returns {boolean}
  */
 function ownsTurn(holders, own, turn) {
-  const collaterals = holders.map((holder) => holder.collateral);
-  const keys = [...new Set(holders.map((holder) => holder.key))];
-  return turnOwner(collaterals, turn) === own.collateral && turnOwner(keys, turn) === own.key;
+  const key = turnOwner([...new Set(holders.map((holder) => holder.key))], turn);
+  if (key !== own.key) return false;
+  const onKey = holders.filter((holder) => holder.key === key).map((holder) => holder.collateral);
+  return turnOwner(onKey, turn) === own.collateral;
 }
 
 /**
