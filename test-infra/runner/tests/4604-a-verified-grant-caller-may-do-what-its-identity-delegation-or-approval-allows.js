@@ -1,0 +1,234 @@
+/*
+ * A grant says who the caller is; what they may then do is the route's: an app's owner
+ * acts on their app and nobody else does, the flux team reads without an approval and
+ * changes a node only with a wallet-signed approval naming that request and that node,
+ * used once there; a delegate acts within the scopes and the app its delegation names,
+ * until it is revoked on every node; and a download a browser opens as a link carries
+ * its grant in the URL, once, on download routes only.
+ *
+ * The app is installed on A and B, so each refusal on either comes from the caller and
+ * not from an app the node does not hold. The owner route is GET /apps/componentstates
+ * (view scope), the control route GET /apps/appstop (control scope, refused before it
+ * acts), the team change GET /apps/checkhashes, which only queues a hash check. Node C
+ * holds no app and is named by no approval. A file job a grant caller starts is theirs:
+ * another owner reading it is told it does not exist.
+ */
+import { describe, it, before } from 'mocha';
+import { expect } from 'chai';
+import { createTestEnv } from '../framework/test-env.js';
+import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import { buildSeedableApp } from '../framework/seed-helper.js';
+import { execInContainer } from '../framework/container.js';
+import { volumeRoot } from '../framework/volume-fixture.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { afterTeardown } from '../framework/teardown-hook.js';
+import { controlFetch } from '../framework/control-fetch.js';
+import { appOwnerKey, fluxTeamKey, otherOwnerKeys } from '../framework/keys.js';
+import {
+  postRevocation, sessionFor, sessionGrantsConfig, startSessionLog,
+} from '../framework/session-grants.js';
+
+const UNAUTHORISED = 'Unauthorized. Access denied.';
+const HASH_CHECK = '/apps/checkhashes';
+const HASH_CHECK_QUEUED = 'Sync on missing application messages queued';
+
+// Never index 0 (every backward arc wraps onto it).
+const A = 1;
+const B = 2;
+const C = 3;
+
+const messageOf = (res) => res.data?.data?.message;
+
+describe('what a verified grant caller may do', function () {
+  let env;
+  let owner;
+  let stranger;
+  let team;
+  let delegate;
+  let viewOnly;
+  const grants = sessionGrantsConfig();
+  const appName = `e2egrant${Date.now()}`;
+  const fileContent = `a file in ${appName}`;
+  const statesPath = `/apps/componentstates/${appName}`;
+  dumpLogsOnFailure(() => env);
+
+  const get = (s, index, path, opts) => s.request(env.clients[index], 'GET', path, opts);
+  const authorisedOnStates = (res) => res.status === 200 && res.data?.status === 'success';
+
+  before(async function () {
+    this.timeout(900000);
+    env = await createTestEnv({ hookCtx: this, nodes: 4, configOverrides: grants });
+    await bootAndPeer(env);
+    const app = await buildSeedableApp({ name: appName, env, instances: 2 });
+    await installOnNodes(env, app, [A, B]);
+    const write = await execInContainer(env.clients[A].container,
+      `mkdir -p ${volumeRoot(appName)}/appdata && printf '%s' '${fileContent}' > ${volumeRoot(appName)}/appdata/grant.txt`
+      + ` && printf job > ${volumeRoot(appName)}/appdata/job.txt`);
+    expect(write.exitCode, write.output).to.equal(0);
+    await startSessionLog(env.clients, grants);
+
+    owner = sessionFor(appOwnerKey());
+    stranger = sessionFor(otherOwnerKeys()[0]);
+    team = sessionFor(fluxTeamKey());
+    delegate = sessionFor(otherOwnerKeys()[1]);
+    viewOnly = owner.delegation({ to: delegate.fluxid, app: appName, scopes: ['view'] });
+  });
+
+  afterTeardown(async function () {
+    await env?.teardown();
+  });
+
+  describe('an app\'s owner', function () {
+    it('reads their app', async function () {
+      this.timeout(30000);
+      const res = await get(owner, A, statesPath);
+      expect(authorisedOnStates(res), JSON.stringify(res.data)).to.equal(true);
+    });
+
+    it('is the only identity that does: another owner\'s grant is refused', async function () {
+      this.timeout(30000);
+      const res = await get(stranger, A, statesPath);
+      expect(res.status).to.equal(200);
+      expect(messageOf(res)).to.equal(UNAUTHORISED);
+    });
+
+    it('owns the file job they start, which another owner cannot read', async function () {
+      this.timeout(60000);
+      const started = await owner.request(env.clients[A], 'POST', '/apps/moveobject', {
+        body: {
+          appname: appName, component: appName, source: 'appdata/job.txt', destination: 'appdata/job-moved.txt',
+        },
+      });
+      expect([200, 202], JSON.stringify(started.data)).to.include(started.status);
+      const { jobId } = started.data.data;
+      expect(jobId, JSON.stringify(started.data)).to.be.a('string');
+      const mine = await get(owner, A, `/apps/operations/${jobId}`);
+      expect(mine.status, JSON.stringify(mine.data)).to.equal(200);
+      expect(mine.data.data.jobId).to.equal(jobId);
+      const theirs = await get(stranger, A, `/apps/operations/${jobId}`);
+      expect(theirs.status).to.equal(404);
+      expect(messageOf(theirs)).to.equal('Operation not found');
+    });
+
+    it('cannot make a team change', async function () {
+      this.timeout(30000);
+      const res = await get(owner, A, HASH_CHECK);
+      expect(res.status).to.equal(200);
+      expect(messageOf(res)).to.equal(UNAUTHORISED);
+    });
+  });
+
+  describe('the flux team', function () {
+    let approvalOn;
+
+    it('reads an app without an approval', async function () {
+      this.timeout(30000);
+      const res = await get(team, A, statesPath);
+      expect(authorisedOnStates(res), JSON.stringify(res.data)).to.equal(true);
+    });
+
+    it('is refused a change that carries no approval', async function () {
+      this.timeout(30000);
+      const res = await get(team, A, HASH_CHECK);
+      expect(res.status).to.equal(403);
+      expect(messageOf(res)).to.equal('a team change needs a wallet-signed approval');
+    });
+
+    it('makes a change on each node its approval names', async function () {
+      this.timeout(30000);
+      approvalOn = team.approval({ method: 'GET', path: HASH_CHECK, nodes: [env.clients[A], env.clients[B]] });
+      for (const index of [A, B]) {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await get(team, index, HASH_CHECK, { approval: approvalOn(env.clients[index]) });
+        expect(res.status, `node ${index}`).to.equal(200);
+        expect(messageOf(res), `node ${index}`).to.equal(HASH_CHECK_QUEUED);
+      }
+    });
+
+    it('is refused the change on a node its approval does not name', async function () {
+      this.timeout(30000);
+      const res = await get(team, C, HASH_CHECK, { approval: approvalOn(env.clients[A]) });
+      expect(res.status).to.equal(401);
+      expect(messageOf(res)).to.equal('the approval does not name this node');
+    });
+
+    it('is refused a second use of an approval on a node', async function () {
+      this.timeout(30000);
+      const res = await get(team, A, HASH_CHECK, { approval: approvalOn(env.clients[A]) });
+      expect(res.status).to.equal(403);
+      expect(messageOf(res)).to.equal('This approval has already been used on this node');
+    });
+
+    it('is refused a change its approval does not name', async function () {
+      this.timeout(30000);
+      const other = team.approval({ method: 'GET', path: `${HASH_CHECK}?again=1`, nodes: [env.clients[A]] });
+      const res = await get(team, A, HASH_CHECK, { approval: other(env.clients[A]) });
+      expect(res.status).to.equal(401);
+      expect(messageOf(res)).to.equal('the approval is for another request');
+    });
+  });
+
+  describe('a delegate', function () {
+    it('reads the app on each node that holds it, within its view scope', async function () {
+      this.timeout(30000);
+      for (const index of [A, B]) {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await get(delegate, index, statesPath, { delegation: viewOnly.credential });
+        expect(authorisedOnStates(res), `node ${index}: ${JSON.stringify(res.data)}`).to.equal(true);
+      }
+    });
+
+    it('is refused a route outside its scopes', async function () {
+      this.timeout(30000);
+      const res = await get(delegate, A, `/apps/appstop/${appName}`, { delegation: viewOnly.credential });
+      expect(res.status).to.equal(200);
+      expect(messageOf(res)).to.equal(UNAUTHORISED);
+    });
+
+    it('is refused an app its delegation does not name', async function () {
+      this.timeout(30000);
+      const elsewhere = owner.delegation({ to: delegate.fluxid, app: `${appName}other`, scopes: ['view'] });
+      const res = await get(delegate, A, statesPath, { delegation: elsewhere.credential });
+      expect(res.status).to.equal(200);
+      expect(messageOf(res)).to.equal(UNAUTHORISED);
+    });
+
+    it('is refused on every node once its delegation is revoked', async function () {
+      this.timeout(60000);
+      const marks = env.clients.map((c) => c.getLastEventId());
+      const posted = await postRevocation(env.clients[A], viewOnly.revocation);
+      expect(messageOf(posted)).to.equal('Revocation recorded and broadcast');
+      await env.clients[B].waitForEvent(
+        'session:revocationRecorded', (data) => data?.line === viewOnly.revocation.line, 30000, { afterId: marks[B] },
+      );
+      for (const index of [A, B]) {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await get(delegate, index, statesPath, { delegation: viewOnly.credential });
+        expect(messageOf(res), `node ${index}`).to.equal(UNAUTHORISED);
+      }
+    });
+  });
+
+  describe('a signed download URL', function () {
+    const downloadPath = () => `/apps/downloadfile/${appName}/${appName}?file=${encodeURIComponent('appdata/grant.txt')}`;
+
+    it('downloads the file once', async function () {
+      this.timeout(30000);
+      const url = await owner.signedUrl(env.clients[A], downloadPath());
+      const first = await controlFetch(url);
+      expect(first.status).to.equal(200);
+      expect(await first.text()).to.equal(fileContent);
+      const again = await controlFetch(url);
+      expect(again.status).to.equal(401);
+      expect((await again.json()).data?.message).to.equal('This request has already been received');
+    });
+
+    it('is no credential on a route that takes none in its URL', async function () {
+      this.timeout(30000);
+      const url = await owner.signedUrl(env.clients[A], statesPath);
+      const res = await controlFetch(url);
+      expect(res.status).to.equal(200);
+      expect((await res.json()).data?.message).to.equal(UNAUTHORISED);
+    });
+  });
+});
