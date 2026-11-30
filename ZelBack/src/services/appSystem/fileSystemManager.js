@@ -50,7 +50,6 @@
 // name is free. Compress writes a single file, so its overwrite is a file-over-
 // file replace. A merge is not atomic (it is a sequence of renames), which is the
 // trade for overlaying rather than replacing an occupied directory.
-const crypto = require('crypto');
 const config = require('config');
 const archiver = require('archiver');
 const { PassThrough } = require('stream');
@@ -66,6 +65,7 @@ const { isReservedName, reachesReservedName } = require('./volumeReservedNames')
 const { openVolume, SPACE_HEADROOM } = require('./volumeSession');
 const { sendFile } = require('../utils/fileTransfer');
 const executor = require('./volumeExecutor');
+const { hashStream } = require('../utils/requestBody');
 const jobRegistry = require('../utils/jobRegistry');
 const operationsController = require('../appManagement/operationsController');
 const { Privilege, authOf } = require('../utils/privileges');
@@ -1083,7 +1083,7 @@ async function uploadAppsFiles(req, res) {
   // The SHA-256 a grant-authenticated request signed for its body (sessionAuth),
   // the hash of the body as it arrives, and the files held until the two agree.
   const signedDigest = req.sessionContentDigest ?? null;
-  const bodyHash = signedDigest ? crypto.createHash('sha256') : null;
+  let bodyDigest = null;
   const held = [];
 
   const receiveOne = async (file, incoming) => {
@@ -1099,7 +1099,7 @@ async function uploadAppsFiles(req, res) {
       const name = validateFilename(uploadNames.get(file));
       const destination = await volume.resolve(path.posix.join(folder, name));
       const staging = volume.staging();
-      const landing = bodyHash ? volume.staging() : destination;
+      const landing = signedDigest ? volume.staging() : destination;
 
       await executor.run(volume, [], {
         input: incoming,
@@ -1113,7 +1113,7 @@ async function uploadAppsFiles(req, res) {
         status: 'Uploading...',
       });
 
-      if (bodyHash) {
+      if (signedDigest) {
         held.push({ name, landing, destination });
         return;
       }
@@ -1158,8 +1158,8 @@ async function uploadAppsFiles(req, res) {
   // first. Missing one of them leaks the app's operation slot for as long as
   // FluxOS runs, which takes that app's whole file browser with it.
   const publishHeld = async () => {
-    if (!bodyHash) return;
-    if (!bodyHash.digest().equals(Buffer.from(signedDigest))) {
+    if (!signedDigest) return;
+    if (!bodyDigest().equals(Buffer.from(signedDigest))) {
       const error = new Error('The upload is not the body its signature covers');
       error.name = 'Unauthorized';
       error.code = 401;
@@ -1255,7 +1255,7 @@ async function uploadAppsFiles(req, res) {
   // unhandled, that rejection takes the process down; routed to abandon, which
   // settles once whichever reports first, it also covers a failure that never
   // reaches the event, such as headers the parser refuses.
-  if (bodyHash) req.on('data', (chunk) => bodyHash.update(chunk));
+  if (signedDigest) bodyDigest = hashStream(req);
   form.parse(req).catch(abandon);
 }
 
