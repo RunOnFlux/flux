@@ -67,6 +67,17 @@ function envelopeOf({
 }
 
 /**
+ * The name a signed message's sender signs under: its collateral in version 2,
+ * its public key in version 1. A signer from utils/nodeSigner.js is named the
+ * same way.
+ * @param {{version: number, pubKey?: string, from?: string}} signed
+ * @returns {string|undefined}
+ */
+function signerName(signed) {
+  return signed.version === 2 ? signed.from : signed.pubKey;
+}
+
+/**
  * A broadcast as a node holds and passes it on: what is signed, and the path it took.
  * @param {object} frame
  * @returns {object}
@@ -77,6 +88,7 @@ function signedBroadcast(frame) {
 
 module.exports = {
   envelopeOf,
+  signerName,
   signedBroadcast,
   serialiseAndSignFluxBroadcast,
   getFluxMessageSignature,

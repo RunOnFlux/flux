@@ -42,7 +42,9 @@ function nodeAuthRequest(text) {
 /**
  * The text both ends of a link have fluxbench encrypt. Each pair is sorted, so
  * both derive one value; hashed, so fluxbench encrypts a fixed 64 characters.
- * @param {{localNonce: string, peerNonce: string, localPubKey: string, peerPubKey: string,
+ * Each signer is the name its frames sign under: a public key in version 1, a
+ * collateral in version 2.
+ * @param {{localNonce: string, peerNonce: string, localSigner: string, peerSigner: string,
  *   localIp: string, peerIp: string}} link Each IP as its own end knows it: its
  *   listed address, and the address the socket comes from.
  * @returns {string}
@@ -52,7 +54,7 @@ function transcript(link) {
   const text = [
     NONCE_TYPE, 1,
     sorted(link.localNonce, link.peerNonce),
-    sorted(link.localPubKey, link.peerPubKey),
+    sorted(link.localSigner, link.peerSigner),
     sorted(link.localIp, link.peerIp),
   ].join('|');
   return crypto.createHash('sha256').update(text).digest('hex');
