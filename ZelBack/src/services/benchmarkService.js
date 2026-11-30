@@ -328,28 +328,6 @@ async function help(req, res) {
   return res.json(response);
 }
 
-/**
- * To stop node benchmarks. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function stop(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-
-  let response;
-
-  if (authorized === true) {
-    const rpccall = 'stop';
-
-    response = await executeCall(rpccall);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
-
-  return res ? res.json(response) : response;
-}
-
 // == Fluxnode ==
 /**
  * To show status of benchmarks.
@@ -446,7 +424,6 @@ module.exports = {
 
   // == Control ==
   help,
-  stop,
 
   // == Fluxnode ==
   getBenchmarks,

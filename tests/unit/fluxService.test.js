@@ -3815,7 +3815,7 @@ describe('fluxService tests', () => {
 
     afterEach(() => { sinon.restore(); });
 
-    ['stopDaemon', 'stopBenchmark', 'startBenchmarkByDaemon', 'stopBenchmarkByDaemon'].forEach((endpoint) => {
+    ['startBenchmarkByDaemon', 'stopBenchmarkByDaemon'].forEach((endpoint) => {
       it(`${endpoint} is refused`, async () => {
         const res = generateResponse();
         await fluxServiceOnArcane[endpoint]({}, res);

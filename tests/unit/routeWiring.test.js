@@ -820,7 +820,6 @@ describe('route wiring', () => {
       'get /daemon/sendrawtransaction/:hexstring?/:allowhighfees?',
       'get /daemon/start',
       'get /daemon/startbenchmark',
-      'get /daemon/stop',
       'get /daemon/stopbenchmark',
       'get /daemon/validateaddress/:fluxaddress?',
       'get /daemon/verifymessage/:fluxaddress?/:signature?/:message?',
