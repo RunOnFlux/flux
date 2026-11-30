@@ -13,6 +13,7 @@ const { specificationFormatter, updateToLatestAppSpecifications } = require('../
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const { withRegistryWrite } = require('./registryWriteLock');
 const appMessageChain = require('../utils/appMessageChain');
+const appInstructionStore = require('../appInstructions/appInstructionStore');
 const mountParser = require('../utils/mountParser');
 const signatureVerifier = require('../signatureVerifier');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
@@ -1711,6 +1712,8 @@ async function expireGlobalApplications() {
           registryWritten();
           log.info(`Expiring application ${app.name}`);
           expired.push(app.name);
+          // eslint-disable-next-line no-await-in-loop
+          await appInstructionStore.appEnded(app.name);
 
           const queryDeleteAppErrors = { name: app.name };
           // eslint-disable-next-line no-await-in-loop
@@ -1823,6 +1826,16 @@ async function governingAppMessage(appName) {
 }
 
 /**
+ * The hash of the registration message an app descends from (appMessageChain.registrationThatCounts),
+ * or null when no message of the name counts. An app instruction names it.
+ * @param {string} appName
+ * @returns {Promise<string|null>}
+ */
+async function appRegistration(appName) {
+  return appMessageChain.registrationThatCounts(await appMessagesThatCount(appName))?.hash ?? null;
+}
+
+/**
  * Whether a permanent message is the one that governs its app: the newest that counts
  * (appMessageChain). A message fetched late (missing-hash sync) must not end an app that a newer
  * message keeps alive, and another owner's registration of a held name governs nothing.
@@ -1887,6 +1900,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     if (held && held.hash === appSpecs.hash && held.height === appSpecs.height) return decide('alreadyHeld', governingHash, currentHeight);
     await dbHelper.replaceOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, appSpecs, { upsert: true });
     registryWritten();
+    await appInstructionStore.appChanged(appSpecs.name, { registration: await appRegistration(appSpecs.name), owner: appSpecs.owner });
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });
@@ -1928,6 +1942,11 @@ async function rebuildRegistry() {
 
   log.info('Reindexing of global application list finished.');
   tell(onRegistryRebuilt);
+
+  await appInstructionStore.settleWithRegistry(async (appName) => {
+    const held = await dbHelper.findOneInDatabase(appsGlobalDb, globalAppsInformation, { name: appName }, { projection: { _id: 0, owner: 1 } });
+    return held ? { registration: await appRegistration(appName), owner: held.owner } : null;
+  });
 
   appsToRemove.forEach((appName) => {
     log.warn(`Application ${appName} is expired, removing`);
@@ -2519,6 +2538,7 @@ module.exports = {
   checkApplicationRegistrationNameConflicts,
   storeAppSpecificationInForce,
   appMessagesThatCount,
+  appRegistration,
   governingAppMessage,
   isGoverningAppMessage,
   getInstalledApps,
