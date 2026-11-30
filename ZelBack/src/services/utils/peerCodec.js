@@ -211,95 +211,14 @@ function decodePeerUpdate(buf) {
   return { addOutbound, addInbound, rm };
 }
 
-// --- Sync Requests ---
-// Signed format: [type:1][sinceTs:8][requestTs:8][pubkeyLen:1][pubkey:var][sigLen:1][signature:var]
+// --- Version 2 signers ---
+// A version 2 frame names a node by collateral, `<txid>:<index>`, as 36 bytes (the txid as
+// its hex reads, the index big-endian), and carries the signer's 69-byte certificate and
+// its runtime key's 65-byte signature.
 
-function encodeSignedSyncRequest(type, sinceTimestamp, requestTimestamp, pubkey, signature) {
-  // The decoder refuses an empty key or signature, so an unsigned request is
-  // refused by every node it reaches. A caller holding neither skipped a
-  // check, so this throws rather than answering null.
-  if (!pubkey || typeof pubkey !== 'string') throw new Error('peerCodec - a signed sync request needs a public key');
-  if (!signature || typeof signature !== 'string') throw new Error('peerCodec - a signed sync request needs a signature');
-
-  const pubkeyBuf = Buffer.from(pubkey, 'hex');
-  const sigBuf = Buffer.from(signature, 'base64');
-  const buf = Buffer.allocUnsafe(1 + 8 + 8 + 1 + pubkeyBuf.length + 1 + sigBuf.length);
-  let offset = 0;
-  buf[offset] = type; offset += 1;
-  buf.writeBigUInt64BE(BigInt(sinceTimestamp), offset); offset += 8;
-  buf.writeBigUInt64BE(BigInt(requestTimestamp), offset); offset += 8;
-  buf[offset] = pubkeyBuf.length; offset += 1;
-  pubkeyBuf.copy(buf, offset); offset += pubkeyBuf.length;
-  buf[offset] = sigBuf.length; offset += 1;
-  sigBuf.copy(buf, offset);
-  return buf;
-}
-
-function decodeSignedSyncRequest(buf) {
-  if (buf.length < 19) return null;
-  const type = buf[0];
-  let offset = 1;
-  const sinceTimestamp = Number(buf.readBigUInt64BE(offset)); offset += 8;
-  const requestTimestamp = Number(buf.readBigUInt64BE(offset)); offset += 8;
-  const pubkeyLen = buf[offset]; offset += 1;
-  if (buf.length < offset + pubkeyLen + 1) return null;
-  const pubkey = buf.slice(offset, offset + pubkeyLen).toString('hex'); offset += pubkeyLen;
-  const sigLen = buf[offset]; offset += 1;
-  if (buf.length < offset + sigLen) return null;
-  const signature = buf.slice(offset, offset + sigLen).toString('base64');
-  if (!pubkeyLen || !sigLen) return null;
-  return { type, sinceTimestamp, requestTimestamp, pubkey, signature };
-}
-
-function buildSyncSignatureMessage(type, sinceTimestamp, requestTimestamp) {
-  return `${type}${sinceTimestamp}${requestTimestamp}`;
-}
-
-function encodeRequestTempMessages(sinceTimestamp, requestTimestamp, pubkey, signature) {
-  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_TEMP_MESSAGES, sinceTimestamp, requestTimestamp, pubkey, signature);
-}
-
-function encodeRequestAppRunning(sinceTimestamp, requestTimestamp, pubkey, signature) {
-  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_RUNNING, sinceTimestamp, requestTimestamp, pubkey, signature);
-}
-
-function encodeRequestAppInstalling(sinceTimestamp, requestTimestamp, pubkey, signature) {
-  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_INSTALLING, sinceTimestamp, requestTimestamp, pubkey, signature);
-}
-
-function encodeRequestAppInstallingErrors(sinceTimestamp, requestTimestamp, pubkey, signature) {
-  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, sinceTimestamp, requestTimestamp, pubkey, signature);
-}
-
-// --- Link handshake ---
-// Version 1: [type:1][timestamp:8][value:32][keyLen:1][key:var][sigLen:1][signature:var]
-// Version 2: [type:1][timestamp:8][value:32][txid:32][index:4][cert:69][signature:65]
-// The value is a nonce, a confirm's MAC, or for linkNoConfirm the nonce of the handshake it
-// gives up, so it speaks for that link alone. Version 2 names its node by collateral (the
-// txid as its hex reads, the index big-endian) and carries the certificate in place of a
-// public key. The frame decodes to the Flux broadcast that was signed, so it is verified
-// as one.
-
-const LINK_VALUE_BYTES = 32;
-const LINK_HEADER_BYTES = 1 + 8;
-const LINK_KEY_MAX_BYTES = 65;
-const LINK_SIGNATURE_MAX_BYTES = 65;
-const LINK_FRAME_MAX_BYTES = LINK_HEADER_BYTES + LINK_VALUE_BYTES + 1 + LINK_KEY_MAX_BYTES + 1 + LINK_SIGNATURE_MAX_BYTES;
 const COLLATERAL_BYTES = 32 + 4;
 const CERTIFICATE_BYTES = 69;
 const SIGNATURE_BYTES = 65;
-const LINK_FRAME_V2_BYTES = LINK_HEADER_BYTES + LINK_VALUE_BYTES + COLLATERAL_BYTES + CERTIFICATE_BYTES + SIGNATURE_BYTES;
-
-const LINK_TYPES = {
-  1: { nonce: MSG_TYPE.LINK_NONCE, confirm: MSG_TYPE.LINK_CONFIRM, noConfirm: MSG_TYPE.LINK_NO_CONFIRM },
-  2: { nonce: MSG_TYPE.LINK_NONCE_V2, confirm: MSG_TYPE.LINK_CONFIRM_V2, noConfirm: MSG_TYPE.LINK_NO_CONFIRM_V2 },
-};
-const LINK_VERSION_OF = new Map(Object.entries(LINK_TYPES)
-  .flatMap(([version, types]) => Object.values(types).map((type) => [type, Number(version)])));
-
-function isLinkFrame(buf) {
-  return LINK_VERSION_OF.has(buf[0]);
-}
 
 /**
  * A collateral, `<txid>:<index>`, as 36 bytes.
@@ -332,6 +251,159 @@ function encodeCertified(cert, signature) {
     throw new Error('peerCodec - a version 2 frame carries a 69-byte certificate and a 65-byte signature');
   }
   return Buffer.concat([certBuf, sigBuf]);
+}
+
+// --- Sync Requests ---
+// Version 1: [type:1][sinceTs:8][requestTs:8][pubkeyLen:1][pubkey:var][sigLen:1][signature:var]
+// Version 2: [type:1][sinceTs:8][requestTs:8][0:1][2:1][from:36][to:36][cert:69][signature:65]
+// Version 2 names its sender and its recipient by collateral (as a version 2 link frame
+// does) and carries the sender's certificate. Its key length of 0 is what a version 1
+// decoder refuses, so a node that reads only version 1 takes none of it.
+
+function encodeSignedSyncRequest(type, sinceTimestamp, requestTimestamp, pubkey, signature) {
+  // The decoder refuses an empty key or signature, so an unsigned request is
+  // refused by every node it reaches. A caller holding neither skipped a
+  // check, so this throws rather than answering null.
+  if (!pubkey || typeof pubkey !== 'string') throw new Error('peerCodec - a signed sync request needs a public key');
+  if (!signature || typeof signature !== 'string') throw new Error('peerCodec - a signed sync request needs a signature');
+
+  const pubkeyBuf = Buffer.from(pubkey, 'hex');
+  const sigBuf = Buffer.from(signature, 'base64');
+  const buf = Buffer.allocUnsafe(1 + 8 + 8 + 1 + pubkeyBuf.length + 1 + sigBuf.length);
+  let offset = 0;
+  buf[offset] = type; offset += 1;
+  buf.writeBigUInt64BE(BigInt(sinceTimestamp), offset); offset += 8;
+  buf.writeBigUInt64BE(BigInt(requestTimestamp), offset); offset += 8;
+  buf[offset] = pubkeyBuf.length; offset += 1;
+  pubkeyBuf.copy(buf, offset); offset += pubkeyBuf.length;
+  buf[offset] = sigBuf.length; offset += 1;
+  sigBuf.copy(buf, offset);
+  return buf;
+}
+
+/**
+ * @param {Buffer} buf
+ * @returns {{type: number, sinceTimestamp: number, requestTimestamp: number, pubkey: string, signature: string}
+ *   |{type: number, sinceTimestamp: number, requestTimestamp: number, version: 2, from: string, to: string,
+ *   cert: string, signature: string}|null}
+ */
+function decodeSignedSyncRequest(buf) {
+  if (buf.length < 19) return null;
+  if (buf[17] === 0) return decodeSignedSyncRequestV2(buf);
+  const type = buf[0];
+  let offset = 1;
+  const sinceTimestamp = Number(buf.readBigUInt64BE(offset)); offset += 8;
+  const requestTimestamp = Number(buf.readBigUInt64BE(offset)); offset += 8;
+  const pubkeyLen = buf[offset]; offset += 1;
+  if (buf.length < offset + pubkeyLen + 1) return null;
+  const pubkey = buf.slice(offset, offset + pubkeyLen).toString('hex'); offset += pubkeyLen;
+  const sigLen = buf[offset]; offset += 1;
+  if (buf.length < offset + sigLen) return null;
+  const signature = buf.slice(offset, offset + sigLen).toString('base64');
+  if (!pubkeyLen || !sigLen) return null;
+  return { type, sinceTimestamp, requestTimestamp, pubkey, signature };
+}
+
+function buildSyncSignatureMessage(type, sinceTimestamp, requestTimestamp) {
+  return `${type}${sinceTimestamp}${requestTimestamp}`;
+}
+
+const SYNC_HEADER_BYTES = 1 + 8 + 8;
+const SYNC_REQUEST_V2_BYTES = SYNC_HEADER_BYTES + 2 + COLLATERAL_BYTES * 2 + CERTIFICATE_BYTES + SIGNATURE_BYTES;
+
+/**
+ * A sync request signed in version 2, for the node it names.
+ * @param {number} type
+ * @param {number} sinceTimestamp
+ * @param {number} requestTimestamp
+ * @param {{from: string, to: string, cert: string}} sender The signer's collateral and
+ *   certificate, and the recipient's collateral.
+ * @param {string} signature Base64, over buildSyncSignatureMessageV2.
+ * @returns {Buffer}
+ */
+function encodeSignedSyncRequestV2(type, sinceTimestamp, requestTimestamp, { from, to, cert }, signature) {
+  const header = Buffer.allocUnsafe(SYNC_HEADER_BYTES + 2);
+  header[0] = type;
+  header.writeBigUInt64BE(BigInt(sinceTimestamp), 1);
+  header.writeBigUInt64BE(BigInt(requestTimestamp), 9);
+  header[17] = 0;
+  header[18] = 2;
+  return Buffer.concat([header, encodeCollateral(from), encodeCollateral(to), encodeCertified(cert, signature)]);
+}
+
+/**
+ * The text a version 2 sync request is signed over: its version, who signed it, who it is
+ * for, then what version 1 signs.
+ * @param {number} type
+ * @param {number} sinceTimestamp
+ * @param {number} requestTimestamp
+ * @param {string} from
+ * @param {string} to
+ * @returns {string}
+ */
+function buildSyncSignatureMessageV2(type, sinceTimestamp, requestTimestamp, from, to) {
+  return `2${from}${to}${type}${sinceTimestamp}${requestTimestamp}`;
+}
+
+function decodeSignedSyncRequestV2(buf) {
+  if (buf.length !== SYNC_REQUEST_V2_BYTES || buf[17] !== 0 || buf[18] !== 2) return null;
+  let offset = SYNC_HEADER_BYTES + 2;
+  const from = decodeCollateral(buf.subarray(offset, offset + COLLATERAL_BYTES)); offset += COLLATERAL_BYTES;
+  const to = decodeCollateral(buf.subarray(offset, offset + COLLATERAL_BYTES)); offset += COLLATERAL_BYTES;
+  const cert = buf.subarray(offset, offset + CERTIFICATE_BYTES).toString('base64'); offset += CERTIFICATE_BYTES;
+  return {
+    type: buf[0],
+    sinceTimestamp: Number(buf.readBigUInt64BE(1)),
+    requestTimestamp: Number(buf.readBigUInt64BE(9)),
+    version: 2,
+    from,
+    to,
+    cert,
+    signature: buf.subarray(offset).toString('base64'),
+  };
+}
+
+function encodeRequestTempMessages(sinceTimestamp, requestTimestamp, pubkey, signature) {
+  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_TEMP_MESSAGES, sinceTimestamp, requestTimestamp, pubkey, signature);
+}
+
+function encodeRequestAppRunning(sinceTimestamp, requestTimestamp, pubkey, signature) {
+  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_RUNNING, sinceTimestamp, requestTimestamp, pubkey, signature);
+}
+
+function encodeRequestAppInstalling(sinceTimestamp, requestTimestamp, pubkey, signature) {
+  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_INSTALLING, sinceTimestamp, requestTimestamp, pubkey, signature);
+}
+
+function encodeRequestAppInstallingErrors(sinceTimestamp, requestTimestamp, pubkey, signature) {
+  return encodeSignedSyncRequest(MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, sinceTimestamp, requestTimestamp, pubkey, signature);
+}
+
+// --- Link handshake ---
+// Version 1: [type:1][timestamp:8][value:32][keyLen:1][key:var][sigLen:1][signature:var]
+// Version 2: [type:1][timestamp:8][value:32][txid:32][index:4][cert:69][signature:65]
+// The value is a nonce, a confirm's MAC, or for linkNoConfirm the nonce of the handshake it
+// gives up, so it speaks for that link alone. Version 2 names its node by collateral (the
+// txid as its hex reads, the index big-endian) and carries the certificate in place of a
+// public key. The frame decodes to the Flux broadcast that was signed, so it is verified
+// as one.
+
+const LINK_VALUE_BYTES = 32;
+const LINK_HEADER_BYTES = 1 + 8;
+const LINK_KEY_MAX_BYTES = 65;
+const LINK_SIGNATURE_MAX_BYTES = 65;
+const LINK_FRAME_MAX_BYTES = LINK_HEADER_BYTES + LINK_VALUE_BYTES + 1 + LINK_KEY_MAX_BYTES + 1 + LINK_SIGNATURE_MAX_BYTES;
+const LINK_FRAME_V2_BYTES = LINK_HEADER_BYTES + LINK_VALUE_BYTES + COLLATERAL_BYTES + CERTIFICATE_BYTES + SIGNATURE_BYTES;
+
+const LINK_TYPES = {
+  1: { nonce: MSG_TYPE.LINK_NONCE, confirm: MSG_TYPE.LINK_CONFIRM, noConfirm: MSG_TYPE.LINK_NO_CONFIRM },
+  2: { nonce: MSG_TYPE.LINK_NONCE_V2, confirm: MSG_TYPE.LINK_CONFIRM_V2, noConfirm: MSG_TYPE.LINK_NO_CONFIRM_V2 },
+};
+const LINK_VERSION_OF = new Map(Object.entries(LINK_TYPES)
+  .flatMap(([version, types]) => Object.values(types).map((type) => [type, Number(version)])));
+
+function isLinkFrame(buf) {
+  return LINK_VERSION_OF.has(buf[0]);
 }
 
 /**
@@ -435,6 +507,8 @@ module.exports = {
   encodeSignedSyncRequest,
   decodeSignedSyncRequest,
   buildSyncSignatureMessage,
+  buildSyncSignatureMessageV2,
+  encodeSignedSyncRequestV2,
   encodeRequestTempMessages,
   encodeRequestAppRunning,
   encodeRequestAppInstalling,

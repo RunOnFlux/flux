@@ -365,6 +365,50 @@ describe('AppSyncOrchestrator', () => {
       }
     });
 
+    it('should sign each version 2 request for the peer it goes to, and ask no peer the list does not show', async () => {
+      // eslint-disable-next-line global-require
+      const codec = require('../../ZelBack/src/services/utils/peerCodec');
+      const FROM = `${'0f'.repeat(32)}:3`;
+      const CERT = Buffer.alloc(69, 9).toString('base64');
+      const SIGNATURE = Buffer.alloc(65, 8).toString('base64');
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const listedAt = new Map([[peers[0].key, `${'01'.repeat(32)}:0`], [peers[1].key, `${'02'.repeat(32)}:1`]]);
+      const signedTexts = [];
+      ({ AppSyncOrchestrator } = proxyquire('../../ZelBack/src/services/appMessaging/appSyncOrchestrator', {
+        ...proxyquireMap,
+        '../utils/peerCodec': codec,
+        '../utils/nodeSigner': {
+          nodeSigner: async () => ({
+            version: 2,
+            from: FROM,
+            cert: CERT,
+            sign: async (text) => { signedTexts.push(text); return SIGNATURE; },
+          }),
+        },
+        '../nodeCollateral': { at: async (key) => listedAt.get(key) ?? null },
+      }));
+
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+
+      expect(peers[2].send.called, 'a peer the list shows nothing at was asked').to.equal(false);
+      for (const peer of peers.slice(0, 2)) {
+        expect(peer.send.callCount).to.equal(4);
+        const types = peer.send.args.map(([frame]) => {
+          const decoded = codec.decodeSignedSyncRequest(frame);
+          expect(decoded).to.include({
+            version: 2, from: FROM, to: listedAt.get(peer.key), cert: CERT, signature: SIGNATURE,
+          });
+          expect(signedTexts).to.include(codec.buildSyncSignatureMessageV2(decoded.type, 0, decoded.requestTimestamp, FROM, decoded.to));
+          return decoded.type;
+        });
+        expect(types).to.have.members([0x20, 0x21, 0x22, 0x23]);
+      }
+    });
+
     // A pool that cannot be filled yet is still worth part-filling. Waiting for
     // enough candidates to arrive before asking ANY of them was a road out of
     // the request path that sent nothing at all, and the answers it declined to

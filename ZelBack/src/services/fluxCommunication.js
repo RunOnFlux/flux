@@ -13,6 +13,7 @@ const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const policyStore = require('./policyStore');
 const fluxCommunicationUtils = require('./fluxCommunicationUtils');
+const nodeCollateral = require('./nodeCollateral');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const arcaneLink = require('./arcaneLink');
 const messageHelper = require('./messageHelper');
@@ -52,7 +53,7 @@ const {
 } = require('./utils/FluxPeerManager');
 const { NetworkStateManager } = require('./utils/networkStateManager');
 const { arrivedAuthenticated } = require('./utils/FluxPeerSocket');
-const { NAK_REASON, buildSyncSignatureMessage } = require('./utils/peerCodec');
+const { NAK_REASON, buildSyncSignatureMessage, buildSyncSignatureMessageV2 } = require('./utils/peerCodec');
 const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
 const networkPath = require('./utils/networkPath');
@@ -1542,12 +1543,33 @@ announcementFetch.wire({
 });
 peerManager.on('peerDisconnected', (key) => announcementFetch.peerGone(key));
 peerManager.syncResponseDispatcher = dispatchSyncResponse;
+/**
+ * Whether a peer's sync request is signed by a listed node. A version 2 request must
+ * be for this node, by its collateral, and be signed by a runtime key the list's node
+ * key for its sender certified; a version 1 request by a key the list carries.
+ * @param {object} peer
+ * @param {object} decoded From peerCodec.decodeSignedSyncRequest.
+ * @returns {Promise<boolean>}
+ */
 async function verifySyncRequest(peer, decoded) {
   const { requestTimestamp, pubkey, signature, sinceTimestamp } = decoded;
   const now = Date.now();
   if (Math.abs(now - requestTimestamp) > 120_000) {
     log.warn(`Sync request from ${peer.key} rejected: timestamp too far (${now - requestTimestamp}ms)`);
     return false;
+  }
+  if (decoded.version === 2) {
+    const own = await nodeCollateral.own();
+    if (!own || decoded.to !== own) {
+      log.warn(`Sync request from ${peer.key} rejected: it is for ${decoded.to}, not this node`);
+      return false;
+    }
+    const text = buildSyncSignatureMessageV2(decoded.type, sinceTimestamp, requestTimestamp, decoded.from, decoded.to);
+    if (!await fluxCommunicationUtils.certifiedSigner(decoded, text)) {
+      log.warn(`Sync request from ${peer.key} rejected: not signed under a certificate of ${decoded.from}'s listed node key`);
+      return false;
+    }
+    return true;
   }
   const nodes = await networkStateService.getFluxnodesByPubkey(pubkey);
   if (!nodes) {
@@ -2787,6 +2809,7 @@ function logSocketsEvery(intervalMs) {
 
 module.exports = {
   handleAppProposal,
+  verifySyncRequest,
   noteFetchMiss,
   getNetworkPaths,
   dispatchLinkMessage,
