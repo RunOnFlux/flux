@@ -1,7 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const { load } = require('@runonflux/flux-spec-cjs');
+const { buildDelegation, p2pkhAddressOf, signLine } = require('@runonflux/flux-spec-crypto');
 const { verifyPrivilege } = require('../../ZelBack/src/services/verificationHelper');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
@@ -15,21 +15,19 @@ const APP = 'myapp';
 const OPERATOR = '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa';
 
 describe('privileges a verified session caller holds', () => {
-  let spec;
   let owner;
   let delegate;
   let delegation;
 
-  before(async () => {
-    spec = await load();
+  before(() => {
     owner = { kind: 'btc', privateKey: new Uint8Array(32).fill(11) };
-    owner.address = spec.p2pkhAddressOf(owner.privateKey);
+    owner.address = p2pkhAddressOf(owner.privateKey);
     delegate = { kind: 'btc', privateKey: new Uint8Array(32).fill(12) };
-    delegate.address = spec.p2pkhAddressOf(delegate.privateKey);
-    const built = spec.buildDelegation({
+    delegate.address = p2pkhAddressOf(delegate.privateKey);
+    const built = buildDelegation({
       network: config.network, fluxid: owner.address, to: delegate.address, app: APP, scopes: ['view', 'control'], lifetimeMs: 86_400_000,
     });
-    delegation = { delegation: built.line, 'delegation-sig': spec.signLine(built.line, owner) };
+    delegation = { delegation: built.line, 'delegation-sig': signLine(built.line, owner) };
   });
 
   beforeEach(() => {

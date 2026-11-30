@@ -3,7 +3,7 @@ const sinon = require('sinon');
 const config = require('config');
 const express = require('express');
 const request = require('supertest');
-const { load } = require('@runonflux/flux-spec-cjs');
+const { SessionClient, approvalFor, buildApproval, buildDelegation, buildGrant, newNonce, p2pkhAddressOf, rawSessionSigner, signLine, signSessionRequest } = require('@runonflux/flux-spec-crypto');
 const { registerRoutes } = require('../../ZelBack/src/routeBuilder');
 const { requestBody } = require('../../ZelBack/src/services/utils/requestBody');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
@@ -17,7 +17,6 @@ const NODE = '203.0.113.7:16127';
 const OTHER = '203.0.113.8:16127';
 
 describe('the session grant route guard', () => {
-  let spec;
   let owner;
   let team;
   let signer;
@@ -26,13 +25,12 @@ describe('the session grant route guard', () => {
 
   const NONE = Object.freeze({ teamApproval: false });
 
-  before(async () => {
-    spec = await load();
+  before(() => {
     owner = { kind: 'btc', privateKey: new Uint8Array(32).fill(21) };
-    owner.address = spec.p2pkhAddressOf(owner.privateKey);
+    owner.address = p2pkhAddressOf(owner.privateKey);
     team = { kind: 'btc', privateKey: new Uint8Array(32).fill(22) };
-    team.address = spec.p2pkhAddressOf(team.privateKey);
-    signer = spec.rawSessionSigner('Ed25519', new Uint8Array(32).fill(23));
+    team.address = p2pkhAddressOf(team.privateKey);
+    signer = rawSessionSigner('Ed25519', new Uint8Array(32).fill(23));
   });
 
   beforeEach(() => {
@@ -64,16 +62,16 @@ describe('the session grant route guard', () => {
   });
 
   const grantFor = (wallet) => {
-    const { line } = spec.buildGrant({ network: config.network, fluxid: wallet.address, keyid: signer.keyid, lifetimeMs: 1_800_000 });
-    return { grant: line, sig: spec.signLine(line, wallet) };
+    const { line } = buildGrant({ network: config.network, fluxid: wallet.address, keyid: signer.keyid, lifetimeMs: 1_800_000 });
+    return { grant: line, sig: signLine(line, wallet) };
   };
 
   const signed = async ({
     method = 'GET', target, body, fluxTarget = NODE, wallet = owner, extra = {},
-  }) => spec.signSessionRequest(
+  }) => signSessionRequest(
     { method, target, body: body === undefined ? undefined : Buffer.from(body), fluxTarget },
     {
-      signer, created: Math.floor(Date.now() / 1000), nonce: spec.newNonce(), credential: { ...grantFor(wallet), ...extra },
+      signer, created: Math.floor(Date.now() / 1000), nonce: newNonce(), credential: { ...grantFor(wallet), ...extra },
     },
   );
 
@@ -143,10 +141,10 @@ describe('the session grant route guard', () => {
     const without = await send('get', '/change', await signed({ target: '/change', wallet: team }));
     expect(without.status).to.equal(403);
 
-    const approval = spec.buildApproval({
+    const approval = buildApproval({
       network: config.network, fluxid: team.address, keyid: signer.keyid, method: 'GET', target: '/change', targets: [NODE, OTHER],
     });
-    const extra = spec.approvalFor(approval, spec.signLine(approval.line, team), NODE);
+    const extra = approvalFor(approval, signLine(approval.line, team), NODE);
     const approved = await send('get', '/change', await signed({ target: '/change', wallet: team, extra }));
     expect(approved.status, JSON.stringify(approved.body)).to.equal(200);
     expect(approved.body.caller.team).to.equal(true);
@@ -161,11 +159,11 @@ describe('the session grant route guard', () => {
 
   it('carries a delegation and the route\'s scope to the privilege check', async () => {
     const delegate = { kind: 'btc', privateKey: new Uint8Array(32).fill(24) };
-    delegate.address = spec.p2pkhAddressOf(delegate.privateKey);
-    const d = spec.buildDelegation({
+    delegate.address = p2pkhAddressOf(delegate.privateKey);
+    const d = buildDelegation({
       network: config.network, fluxid: owner.address, to: delegate.address, app: 'myapp', scopes: ['control'], lifetimeMs: 86_400_000,
     });
-    const extra = { delegation: d.line, 'delegation-sig': spec.signLine(d.line, owner) };
+    const extra = { delegation: d.line, 'delegation-sig': signLine(d.line, owner) };
     const res = await send('get', '/apps/x/myapp', await signed({ target: '/apps/x/myapp', wallet: delegate, extra }));
     expect(res.status, JSON.stringify(res.body)).to.equal(200);
     expect(res.body.caller.scope).to.equal('control');
@@ -173,7 +171,7 @@ describe('the session grant route guard', () => {
   });
 
   it('takes a signed URL only on a route that admits one', async () => {
-    const client = new spec.SessionClient({ signer, ...grantFor(owner), fetch: async () => {} });
+    const client = new SessionClient({ signer, ...grantFor(owner), fetch: async () => {} });
     const download = await client.signedUrl('/download', { target: NODE });
     const ok = await request(app).get(download);
     expect(ok.status, JSON.stringify(ok.body)).to.equal(200);
