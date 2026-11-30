@@ -1,7 +1,9 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const crypto = require('node:crypto');
 const { Readable, PassThrough, Writable } = require('node:stream');
+const { contentDigestFromHash } = require('@runonflux/flux-spec');
 const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
 
 // Receiving an upload, driven through a REAL multipart body and a real parser.
@@ -52,6 +54,7 @@ describe('fileSystemManager upload tests', () => {
     };
     req.query = {};
     req.body = {};
+    req.rawBody = body;
     return req;
   };
 
@@ -123,6 +126,58 @@ describe('fileSystemManager upload tests', () => {
   });
 
   afterEach(() => sinon.restore());
+
+  describe('a grant-authenticated upload, which signed its body', () => {
+    const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest();
+    let held;
+
+    beforeEach(() => {
+      held = 0;
+      sessionStub.staging = sinon.stub().callsFake(() => {
+        held += 1;
+        return volumePath(`.flux-op-${held}`);
+      });
+    });
+
+    const signed = (req, bytes) => Object.assign(req, { sessionContentDigest: contentDigestFromHash(sha256(bytes)) });
+    const publishedTo = () => executorStub.run.getCalls()
+      .map(({ args: [, , options] }) => options.publish?.destination?.relative)
+      .filter(Boolean);
+
+    it('holds its files until the body matches the digest it signed, then publishes each', async () => {
+      const req = multipartRequest({ 'a.txt': 'x', 'b.txt': 'y' });
+      signed(req, req.rawBody);
+      const done = concluded();
+      await fileSystemManager.uploadAppsFiles(req, res);
+      await done;
+
+      const calls = executorStub.run.getCalls().map(({ args: [, argv, options] }) => ({ argv, publish: options.publish }));
+      expect(calls.slice(0, 2).every(({ publish }) => publish.destination.relative.startsWith('.flux-op-')),
+        'a file reached its destination before the body was checked').to.equal(true);
+      expect(calls.slice(2).map(({ publish }) => [publish.source.relative, publish.destination.relative]))
+        .to.deep.equal([[calls[0].publish.destination.relative, 'photos/a.txt'], [calls[1].publish.destination.relative, 'photos/b.txt']]);
+      expect(calls.some(({ argv }) => argv[0] === 'rm'), 'a published file was removed').to.equal(false);
+      expect(res.write.calledWith('a.txt') && res.write.calledWith('b.txt')).to.equal(true);
+      expect(release.called).to.equal(true);
+    });
+
+    it('publishes none of its files when the body is not the one it signed, and removes what it held', async () => {
+      const req = multipartRequest({ 'a.txt': 'x', 'b.txt': 'y' });
+      signed(req, Buffer.from('another body'));
+      const done = concluded();
+      await fileSystemManager.uploadAppsFiles(req, res);
+      await done;
+
+      expect(publishedTo().filter((relative) => relative.startsWith('photos/')), 'a file was published').to.deep.equal([]);
+      const removed = executorStub.run.getCalls()
+        .filter(({ args: [, argv] }) => argv[0] === 'rm')
+        .map(({ args: [, argv] }) => argv[2].relative);
+      expect(removed).to.deep.equal(publishedTo());
+      expect(res.write.calledWith('a.txt') || res.write.calledWith('b.txt'), 'a file was reported stored').to.equal(false);
+      expect(JSON.stringify([...res.json.args, ...res.write.args])).to.include('The upload is not the body its signature covers');
+      expect(release.called).to.equal(true);
+    });
+  });
 
   it('receives a file and publishes it through the executor', async () => {
     const done = concluded();

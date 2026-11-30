@@ -50,11 +50,13 @@
 // name is free. Compress writes a single file, so its overwrite is a file-over-
 // file replace. A merge is not atomic (it is a sequence of renames), which is the
 // trade for overlaying rather than replacing an occupied directory.
+const crypto = require('crypto');
 const config = require('config');
 const archiver = require('archiver');
 const { PassThrough } = require('stream');
 const path = require('path');
 const { formidable } = require('formidable');
+const { contentDigestFromHash } = require('@runonflux/flux-spec');
 const messageHelper = require('../messageHelper');
 const verificationHelper = require('../verificationHelper');
 const serviceHelper = require('../serviceHelper');
@@ -989,6 +991,10 @@ function uploadFolder(req) {
  * Each file is published atomically on its own, so one that fails leaves the
  * others alone and leaves nothing half-written at its destination.
  *
+ * A grant-authenticated request has signed the digest of its whole body. Its
+ * files are held in staging until the body has ended and hashes to that digest,
+ * then each is published; otherwise every held file is removed and none is.
+ *
  * The request holds ONE operation slot however many files it carries, and the
  * files are handled one at a time inside it. A slot per file would refuse the
  * second one; a slot per file with no serialisation would put an unbounded
@@ -1075,6 +1081,11 @@ async function uploadAppsFiles(req, res) {
   // can settle the operation waiting on it rather than leaving a container
   // holding an input nothing will ever close.
   let receiving = null;
+  // The digest a grant-authenticated request signed for its body (sessionAuth),
+  // the hash of the body as it arrives, and the files held until the two agree.
+  const signedDigest = req.sessionContentDigest ?? null;
+  const bodyHash = signedDigest ? crypto.createHash('sha256') : null;
+  const held = [];
 
   const receiveOne = async (file, incoming) => {
     if (failure) {
@@ -1089,10 +1100,11 @@ async function uploadAppsFiles(req, res) {
       const name = validateFilename(uploadNames.get(file));
       const destination = await volume.resolve(path.posix.join(folder, name));
       const staging = volume.staging();
+      const landing = bodyHash ? volume.staging() : destination;
 
       await executor.run(volume, [], {
         input: incoming,
-        publish: { staging, destination },
+        publish: { staging, destination: landing },
         maxBytes: ceiling,
         slotHeld: true,
         inheritOwner: true,
@@ -1102,6 +1114,10 @@ async function uploadAppsFiles(req, res) {
         status: 'Uploading...',
       });
 
+      if (bodyHash) {
+        held.push({ name, landing, destination });
+        return;
+      }
       res.write(serviceHelper.ensureString(name));
       if (res.flush) res.flush();
     } catch (error) {
@@ -1142,6 +1158,33 @@ async function uploadAppsFiles(req, res) {
   // client went away - and it has to run exactly once from whichever arrives
   // first. Missing one of them leaks the app's operation slot for as long as
   // FluxOS runs, which takes that app's whole file browser with it.
+  const publishHeld = async () => {
+    if (!bodyHash) return;
+    if (contentDigestFromHash(bodyHash.digest()) !== signedDigest) {
+      const error = new Error('The upload is not the body its signature covers');
+      error.name = 'Unauthorized';
+      error.code = 401;
+      throw error;
+    }
+    while (held.length) {
+      const { name, landing, destination } = held.shift();
+      // eslint-disable-next-line no-await-in-loop
+      await executor.run(volume, [], {
+        publish: { source: landing, destination }, slotHeld: true, parents: true, status: 'Uploading...',
+      });
+      res.write(serviceHelper.ensureString(name));
+      if (res.flush) res.flush();
+    }
+  };
+  // Whatever is still held when the upload settles was never published.
+  const discardHeld = async () => {
+    while (held.length) {
+      const { landing } = held.shift();
+      // eslint-disable-next-line no-await-in-loop
+      await executor.run(volume, ['rm', '-rf', landing], { slotHeld: true }).catch((error) => log.error(error));
+    }
+  };
+
   let settled = false;
   // Cumulative bytes the parser has received, and the floor watching them. A
   // held slot must always see bytes at the floor rate - see startSlotFloor.
@@ -1154,6 +1197,11 @@ async function uploadAppsFiles(req, res) {
     // After the queue, not before: the last container is still running long
     // after the parser has finished with the request.
     queue
+      .then(() => (failure ? undefined : publishHeld()))
+      .catch((error) => {
+        failure = failure || error;
+      })
+      .then(discardHeld)
       .then(() => {
         releaseSlot();
         if (failure) fail(failure);
@@ -1208,6 +1256,7 @@ async function uploadAppsFiles(req, res) {
   // unhandled, that rejection takes the process down; routed to abandon, which
   // settles once whichever reports first, it also covers a failure that never
   // reaches the event, such as headers the parser refuses.
+  if (bodyHash) req.on('data', (chunk) => bodyHash.update(chunk));
   form.parse(req).catch(abandon);
 }
 
