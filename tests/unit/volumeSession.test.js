@@ -4,6 +4,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 const os = require('node:os');
 const nodePath = require('node:path');
 const realFs = require('node:fs/promises');
@@ -197,6 +198,16 @@ describe('volumeSession tests', () => {
       // on null. Production is safe only because this assignment holds.
       const req = reqFor();
       req.headers = { zelidauth: { zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC' } };
+
+      const vol = await volumeSession.openVolume(req);
+
+      expect(vol.owner).to.equal('1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC');
+    });
+
+    it('carries a session caller\'s Flux ID as the session owner', async () => {
+      const req = reqFor();
+      req.headers = {};
+      req.sessionCaller = new SessionCaller({ fluxid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', team: false });
 
       const vol = await volumeSession.openVolume(req);
 
