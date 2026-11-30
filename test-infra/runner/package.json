@@ -10,6 +10,7 @@
   "dependencies": {
     "@noble/hashes": "^1.7.2",
     "@noble/secp256k1": "^2.2.3",
+    "@runonflux/flux-spec": "^1.0.0",
     "@runonflux/flux-spec-crypto": "^1.0.0",
     "axios": "^1.7.9",
     "chai": "^6.2.2",
