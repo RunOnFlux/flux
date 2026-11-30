@@ -69,6 +69,14 @@ describe('privilege call shape', () => {
     expect(sites.map(({ where }) => where.split(':')[0])).to.include('ZelBack/src/routeBuilder.js');
   });
 
+  // Who may call a route or raise a socket event is declared in its table and
+  // checked by the router or the socket server, before the handler runs; nothing
+  // else asks.
+  it('is asked by the router and the socket server alone', () => {
+    const askers = [...new Set(sites.map(({ where }) => where.split(':')[0]))].sort();
+    expect(askers).to.deep.equal(['ZelBack/src/lib/socketIoServer.js', 'ZelBack/src/routeBuilder.js']);
+  });
+
   it('names a privilege by its member, never by the string behind it', () => {
     const wrong = sites.filter(({ args, text }) => {
       const first = args[0];
