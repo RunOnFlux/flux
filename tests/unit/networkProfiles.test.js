@@ -157,6 +157,12 @@ describe('network profiles', () => {
       expect(lab.analytics.url).to.equal('');
     });
 
+    it('holds each network at the FluxOS floor its profile names', () => {
+      expect(resolveFor({}).minimumFluxOSAllowedVersion).to.equal('8.22.0');
+      expect(resolveFor({ network: 'labnet' }).minimumFluxOSAllowedVersion).to.equal(labnet.minimumFluxOSAllowedVersion);
+      expect(labnet.minimumFluxOSAllowedVersion).to.not.equal(mainnet.minimumFluxOSAllowedVersion);
+    });
+
     it('holds the inbound limit at a network\'s floor, and leaves mainnet\'s calculation alone', () => {
       expect(resolveFor({}).fluxapps.incomingCapFloor).to.equal(0);
       expect(resolveFor({ network: 'labnet' }).fluxapps.incomingCapFloor).to.equal(32);
