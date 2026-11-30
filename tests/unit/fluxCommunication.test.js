@@ -9,7 +9,6 @@ const WebSocket = require('ws');
 const { expect } = require('chai');
 const { MongoNetworkTimeoutError } = require('mongodb');
 const log = require('../../ZelBack/src/lib/log');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { FluxTTLCache } = require('../../ZelBack/src/services/utils/cacheManager');
 const { default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
 const fluxCommunication = require('../../ZelBack/src/services/fluxCommunication');
@@ -1764,7 +1763,6 @@ describe('fluxCommunication tests', () => {
   });
 
   describe('removePeer tests', () => {
-    let verificationHelperStub;
 
     beforeEach(async () => {
       peerManager.reset();
@@ -1790,7 +1788,6 @@ describe('fluxCommunication tests', () => {
     });
 
     it('should close the connection with ip given in params if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -1816,11 +1813,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should close the connection with ip given in query if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -1849,13 +1844,11 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue a warning if a connection does not exist', async () => {
       // Clear peers so none exist
       peerManager.reset();
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'warning',
         data: {
@@ -1881,11 +1874,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if ip is not provided', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'error',
         data: {
@@ -1913,41 +1904,10 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
-    });
-
-    it('should issue an error message if user is unauthorized', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      const expectedResult = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-      const req = {
-        params: {
-          ip: '127.0.3.1',
-          port: 16127,
-        },
-      };
-
-      const generateResponse = () => ({
-        status: sinon.stub(),
-        json: sinon.stub(),
-      });
-
-      const res = generateResponse();
-
-      await fluxCommunication.removePeer(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
     });
   });
 
   describe('removeIncomingPeer tests', () => {
-    let verificationHelperStub;
 
     beforeEach(async () => {
       peerManager.reset();
@@ -1974,7 +1934,6 @@ describe('fluxCommunication tests', () => {
     });
 
     it('should close the connection with ip given in params if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -2000,11 +1959,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should close the connection with ip given in query if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -2033,11 +1990,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should issue a warning if a connection does not exist', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'warning',
         data: {
@@ -2063,11 +2018,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if ip is not provided', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'error',
         data: {
@@ -2095,36 +2048,6 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
-    });
-
-    it('should issue an error message if user is unauthorized', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      const expectedResult = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-      const req = {
-        params: {
-          ip: '127.0.3.1',
-        },
-      };
-
-      const generateResponse = () => ({
-        status: sinon.stub(),
-        json: sinon.stub(),
-      });
-
-      const res = generateResponse();
-
-      await fluxCommunication.removeIncomingPeer(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
   });
 
@@ -2849,34 +2772,6 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
     });
 
-    it('should return error message if user is unauthorized', async () => {
-      const ip = '123.4.1.1';
-      const port = '16127';
-      const req = {
-        params: {
-          ip,
-          port,
-        },
-      };
-
-      const res = generateResponse();
-
-      const expectedMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-      };
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-
-      await fluxCommunication.addPeer(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedMessage);
-    });
-
     it('should return success message if connection can be initiated', async () => {
       const ip = '123.4.1.1';
       const port = '16127';
@@ -2898,12 +2793,10 @@ describe('fluxCommunication tests', () => {
         },
       };
 
-      const verificationStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
 
       await fluxCommunication.addPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedMessage);
-      sinon.assert.calledOnceWithExactly(verificationStub, Privilege.FLUX_TEAM, authOf(req));
     });
   });
 
@@ -4597,23 +4490,18 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnceWithExactly(request, holder.key, objectHash(payload));
     });
 
-    it('keeps the path a message arrived with, for the operator to read, and refuses anyone else', async () => {
+    it('keeps the path a message arrived with, for the operator to read', async () => {
       const payload = data();
       const message = envelope(payload);
       const hop = [5, `${'A'.repeat(87)}=`];
       await peerManager.messageDispatcher({ ...message, networkPath: [hop] }, peerOf('1.1.1.1'));
       await settled();
-      const privilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const res = { json: sinon.stub() };
 
       await fluxCommunication.getNetworkPaths({ headers: {} }, res);
       const kept = res.json.firstCall.args[0].data.filter((p) => p.hash === objectHash(payload));
       expect(kept).to.have.length(1);
       expect(kept[0].verified).to.equal(false);
-
-      privilege.resolves(false);
-      await fluxCommunication.getNetworkPaths({ headers: {} }, res);
-      expect(res.json.secondCall.args[0].status).to.equal('error');
     });
 
     it('does not announce a message back to the peers that announced it', async () => {

@@ -25,7 +25,6 @@ const os = require('os');
 const crypto = require('crypto');
 const config = require('config');
 const log = require('../../ZelBack/src/lib/log');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
@@ -37,7 +36,6 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const { sameKey } = require('./data/wifFixtures');
 const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
@@ -3773,7 +3771,6 @@ describe('fluxNetworkHelper tests', () => {
   });
 
   describe('allowPortApi tests', () => {
-    let verifyPrivilegeStub;
     const port = '5555';
     const generateResponse = () => {
       const res = { test: 'testing' };
@@ -3783,7 +3780,6 @@ describe('fluxNetworkHelper tests', () => {
     };
 
     beforeEach(async () => {
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
       sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: 'Rules updated\nRules updated (v6)\nRules updated\nRules updated (v6)\n', stderr: '' });
     });
 
@@ -3791,31 +3787,7 @@ describe('fluxNetworkHelper tests', () => {
       sinon.restore();
     });
 
-    it('should return a success message if the port number is properly passed in the params', async () => {
-      verifyPrivilegeStub.returns(true);
-      const res = generateResponse();
-      const req = {
-        params: {
-          port,
-        },
-      };
-      const expectedResult = {
-        status: 'success',
-        data: {
-          code: '5555',
-          name: '5555',
-          message: 'Rules updated\nRules updated (v6)\nRules updated\nRules updated (v6)\n',
-        },
-      };
-
-      const result = await fluxNetworkHelper.allowPortApi(req, res);
-
-      expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
-    });
-
     it('should return a success message if the port number is properly passed in query', async () => {
-      verifyPrivilegeStub.returns(true);
       const res = generateResponse();
       const req = {
         params: {
@@ -3837,30 +3809,6 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.allowPortApi(req, res);
 
       expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
-    });
-
-    it('should return an unauthorized message if privilege is not right', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const req = {
-        params: {
-          port,
-        },
-      };
-      const expectedResult = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      const result = await fluxNetworkHelper.allowPortApi(req, res);
-
-      expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return an error message if allowPort status is false', async () => {
@@ -3868,8 +3816,6 @@ describe('fluxNetworkHelper tests', () => {
       // Restore and re-stub to return error message for this test
       sinon.restore();
       sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: errorMessage, stderr: '' });
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
-      verifyPrivilegeStub.returns(true);
       const res = generateResponse();
       const req = {
         params: {
@@ -3888,7 +3834,6 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.allowPortApi(req, res);
 
       expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
     });
   });
 

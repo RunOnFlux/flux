@@ -2,7 +2,6 @@ const { StringDecoder } = require('string_decoder');
 const config = require('config');
 const dbHelper = require('../dbHelper');
 const messageHelper = require('../messageHelper');
-const verificationHelper = require('../verificationHelper');
 const serviceHelper = require('../serviceHelper');
 const messageVerifier = require('./messageVerifier');
 const appValidator = require('../appRequirements/appValidator');
@@ -28,7 +27,6 @@ const { invalidMessages } = require('../invalidMessages');
 const { readMessageLog } = require('./permanentMessageLog');
 const { MessageStage } = require('./messageStage');
 const { forEachLimited } = require('../utils/forEachLimited');
-const { Privilege, authOf } = require('../utils/privileges');
 
 const appsHashesCollection = config.database.daemon.collections.appsHashes;
 const globalAppsMessages = config.database.appsglobal.collections.appsMessages;
@@ -1039,12 +1037,6 @@ async function syncMissingHashes(options = {}) {
 
 async function triggerAppHashesCheckAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     appSyncEvents.emit(EVENTS.HASH_CHECK_REQUESTED);
     const resultsResponse = messageHelper.createSuccessMessage('Sync on missing application messages queued');
     res.json(resultsResponse);

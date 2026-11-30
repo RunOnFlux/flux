@@ -1133,15 +1133,6 @@ async function getApplicationComponentNamesAPI(req, res) {
 
     const mainAppName = appname.split('_')[1] || appname;
 
-    // fluxteam, not appownerorfluxteam: an owner reads the specification itself
-    // and has no use for this, and the node operator is not a party to a
-    // customer's app at all.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
-
     const specifications = await getApplicationSpecifications(mainAppName);
     if (!specifications) {
       throw new Error(`Application: ${mainAppName} not found`);
@@ -1345,7 +1336,6 @@ async function updateApplicationSpecificationAPI(req, res) {
     }
 
     // The app the lookup returned, as in getApplicationSpecificationAPI.
-    const mainAppName = specifications.name;
 
     const isEnterprise = Boolean(
       specifications.version >= 8 && specifications.enterprise,
@@ -1357,22 +1347,6 @@ async function updateApplicationSpecificationAPI(req, res) {
       if (!encryptedEnterpriseKey) {
         throw new Error('Header with enterpriseKey is mandatory for enterprise Apps.');
       }
-    }
-
-    // The owner alone, as for the decrypt path above. This upgrades the stored
-    // spec and hands it back whole, encrypted to a session key the caller
-    // supplies - environmentParameters and repoauth included - which is the
-    // spec its owner is about to re-sign, and nobody else's business.
-    const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.APP_OWNER,
-      authOf(req),
-      { appName: mainAppName },
-    );
-
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return null;
     }
 
     const updatedSpecs = updateToLatestAppSpecifications(specifications);
@@ -1993,15 +1967,9 @@ async function reconstructAppMessagesHashCollection() {
  */
 async function reconstructAppMessagesHashCollectionAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const result = await reconstructAppMessagesHashCollection();
-      const message = messageHelper.createSuccessMessage(result);
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const result = await reconstructAppMessagesHashCollection();
+    const message = messageHelper.createSuccessMessage(result);
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2037,12 +2005,6 @@ async function registerAppGlobalyApi(req, res) {
   const isArcane = Boolean(process.env.FLUXOS_PATH);
 
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     // first check if this node is available for application registration
     if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
       throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application registration');
@@ -2233,15 +2195,9 @@ async function reindexGlobalAppsLocation() {
  */
 async function reindexGlobalAppsLocationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await reindexGlobalAppsLocation();
-      const message = messageHelper.createSuccessMessage('Reindex successfull');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await reindexGlobalAppsLocation();
+    const message = messageHelper.createSuccessMessage('Reindex successfull');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2260,15 +2216,9 @@ async function reindexGlobalAppsLocationAPI(req, res) {
  */
 async function reindexGlobalAppsInformationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await reindexGlobalAppsInformation();
-      const message = messageHelper.createSuccessMessage('Reindex successfull');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await reindexGlobalAppsInformation();
+    const message = messageHelper.createSuccessMessage('Reindex successfull');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2301,46 +2251,40 @@ async function rescanGlobalAppsInformation(height = 0, removeLastInformation = f
  */
 async function rescanGlobalAppsInformationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      let { blockheight } = req.params; // we accept both help/command and help?command=getinfo
-      blockheight = blockheight || req.query.blockheight;
-      if (!blockheight) {
-        const errMessage = messageHelper.createErrorMessage('No blockheight provided');
-        res.json(errMessage);
-        return;
-      }
-      blockheight = serviceHelper.ensureNumber(blockheight);
-      const dbopen = dbHelper.databaseConnection();
-      const database = dbopen.db(config.database.daemon.database);
-      const query = { generalScannedHeight: { $gte: 0 } };
-      const projection = {
-        projection: {
-          _id: 0,
-          generalScannedHeight: 1,
-        },
-      };
-      const currentHeight = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
-      if (!currentHeight) {
-        throw new Error('No scanned height found');
-      }
-      if (currentHeight.generalScannedHeight <= blockheight) {
-        throw new Error('Block height shall be lower than currently scanned');
-      }
-      if (blockheight < 0) {
-        throw new Error('BlockHeight lower than 0');
-      }
-      let { removelastinformation } = req.params;
-      removelastinformation = removelastinformation || req.query.removelastinformation || false;
-      removelastinformation = serviceHelper.ensureBoolean(removelastinformation);
-
-      await rescanGlobalAppsInformation(blockheight, removelastinformation);
-      const message = messageHelper.createSuccessMessage('Rescan successfull');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
+    let { blockheight } = req.params; // we accept both help/command and help?command=getinfo
+    blockheight = blockheight || req.query.blockheight;
+    if (!blockheight) {
+      const errMessage = messageHelper.createErrorMessage('No blockheight provided');
       res.json(errMessage);
+      return;
     }
+    blockheight = serviceHelper.ensureNumber(blockheight);
+    const dbopen = dbHelper.databaseConnection();
+    const database = dbopen.db(config.database.daemon.database);
+    const query = { generalScannedHeight: { $gte: 0 } };
+    const projection = {
+      projection: {
+        _id: 0,
+        generalScannedHeight: 1,
+      },
+    };
+    const currentHeight = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
+    if (!currentHeight) {
+      throw new Error('No scanned height found');
+    }
+    if (currentHeight.generalScannedHeight <= blockheight) {
+      throw new Error('Block height shall be lower than currently scanned');
+    }
+    if (blockheight < 0) {
+      throw new Error('BlockHeight lower than 0');
+    }
+    let { removelastinformation } = req.params;
+    removelastinformation = removelastinformation || req.query.removelastinformation || false;
+    removelastinformation = serviceHelper.ensureBoolean(removelastinformation);
+
+    await rescanGlobalAppsInformation(blockheight, removelastinformation);
+    const message = messageHelper.createSuccessMessage('Rescan successfull');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(

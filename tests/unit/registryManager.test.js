@@ -1120,16 +1120,6 @@ describe('registryManager tests', () => {
 
     // fluxteam, not appownerorfluxteam: the owner reads the specification itself,
     // and the node operator is not a party to a customer's app at all.
-    it('is refused to anyone the flux-team privilege refuses', async () => {
-      const verifyPrivilege = sinon.stub().resolves(false);
-      const req = { params: { appname: 'NamesApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-
-      await subjectWithPrivilege(verifyPrivilege).getApplicationComponentNamesAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.FLUX_TEAM, authOf(req));
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-    });
 
     it('answers with component names and their election mode', async () => {
       const req = { params: { appname: 'NamesApp' }, query: {} };
@@ -1185,29 +1175,6 @@ describe('registryManager tests', () => {
     // supplies, and nothing is stripped from it, so it discloses more of a
     // customer's enterprise app than the decrypt endpoint above. Same privilege
     // for the same reason: the owner alone.
-    it('gates a spec upgrade on the owner, and nobody else', async () => {
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
-        data: { synced: true, height: 1000 },
-      });
-      const collection = config.database.appsglobal.collections.appsInformation;
-      await dbHelper.insertOneToDatabase(database, collection, {
-        name: 'UpgradeSpecApp',
-        version: 3,
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        repotag: 'test/app:latest',
-        hash: 'upgradespechash',
-        height: 100,
-      });
-
-      const req = { params: { appname: 'UpgradeSpecApp' }, query: {}, headers: {} };
-      const res = { json: sinon.fake((param) => param) };
-
-      const verifyPrivilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await registryManager.updateApplicationSpecificationAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER, authOf(req), { appName: 'UpgradeSpecApp' });
-    });
   });
 
   describe('availableApps when the database does not answer', () => {

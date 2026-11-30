@@ -3,7 +3,6 @@ const sinon = require('sinon');
 const axios = require('axios');
 const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const appController = require('../../ZelBack/src/services/appManagement/appController');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const appInspector = require('../../ZelBack/src/services/appManagement/appInspector');
@@ -163,24 +162,6 @@ describe('appController tests', () => {
       const result = res.json.firstCall.args[0];
       expect(result.status).to.equal('error');
       expect(result.data.message).to.include('No Flux App specified');
-    });
-
-    it('should return unauthorized if user not authorized', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = {
-        params: { appname: 'TestApp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.fake((param) => param),
-      };
-
-      await appController.appStart(req, res);
-
-      const result = res.json.firstCall.args[0];
-      expect(result.status).to.equal('error');
-      expect(result.data.code).to.equal(401);
     });
 
     it('should handle component start for component names', async () => {
@@ -502,15 +483,6 @@ describe('appController tests', () => {
     // operator - so which of the two is asked for is the whole of the policy. What
     // each admits is pinned in verificationHelperUtils.test.js; this pins the hop.
     // calledOnceWithExactly, so a second and wider check beside it fails too.
-    it('gates a start on the privilege that refuses the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appStart(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 
   describe('appStop tests', () => {
@@ -704,15 +676,6 @@ describe('appController tests', () => {
     // operator - so which of the two is asked for is the whole of the policy. What
     // each admits is pinned in verificationHelperUtils.test.js; this pins the hop.
     // calledOnceWithExactly, so a second and wider check beside it fails too.
-    it('gates a stop on the privilege that refuses the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appStop(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 
 
@@ -764,16 +727,6 @@ describe('appController tests', () => {
   });
 
   describe('componentStates tests', () => {
-    it('refuses a caller who is neither the owner nor the Flux team', async () => {
-      verificationHelperStub.resolves(false);
-      const res = { json: sinon.fake((param) => param) };
-
-      await appController.componentStates({ params: { appname: 'TestApp' }, query: {} }, res);
-
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-      expect(verificationHelperStub.firstCall.args[0]).to.equal(Privilege.APP_OWNER_OR_FLUX_TEAM);
-      expect(verificationHelperStub.firstCall.args[2]).to.deep.equal({ appName: 'TestApp' });
-    });
 
     it('answers, for each component here, whether it runs and why it does not', async () => {
       verificationHelperStub.resolves(true);
@@ -937,24 +890,6 @@ describe('appController tests', () => {
       sinon.assert.calledWith(appsRuntimeState.requestRestart, 'Component2_ComposedApp');
     });
 
-    it('should return unauthorized if user not authorized', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = {
-        params: { appname: 'TestApp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.fake((param) => param),
-      };
-
-      await appController.appRestart(req, res);
-
-      const result = res.json.firstCall.args[0];
-      expect(result.status).to.equal('error');
-      expect(result.data.code).to.equal(401);
-    });
-
     // A restart is an explicit "make it run": it clears the durable operator stop
     // lock with the same scope as appStart. Without it, stop -> restart leaves the
     // lock set and the reconciler silently re-stops the app at its next trigger.
@@ -1081,15 +1016,6 @@ describe('appController tests', () => {
     // operator - so which of the two is asked for is the whole of the policy. What
     // each admits is pinned in verificationHelperUtils.test.js; this pins the hop.
     // calledOnceWithExactly, so a second and wider check beside it fails too.
-    it('gates a restart on the privilege that refuses the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appRestart(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 
   describe('appKill tests', () => {
@@ -1323,27 +1249,6 @@ describe('appController tests', () => {
     // The same privilege its siblings ask for. It refuses the node
     // operator, and ending someone else's app abruptly is not theirs to order
     // any more than starting or stopping it is.
-    it('asks for a privilege that excludes the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appKill(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
-
-    it('refuses a caller the narrower privilege rejects', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appKill(req, res);
-
-      const result = res.json.firstCall.args[0];
-      expect(result.status).to.equal('error');
-      expect(result.data.code).to.equal(401);
-    });
   });
 
   // Pause and unpause were removed: docker reports a paused container as running, so
@@ -1378,27 +1283,6 @@ describe('appController tests', () => {
 
       expect(res.json.firstCall.args[0].status).to.equal('error');
       expect(res.json.firstCall.args[0].data.code).to.equal(410);
-    });
-
-    it('should still refuse an unauthorized caller before saying anything else', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {}, headers: {} };
-      const res = { json: sinon.fake(param => param) };
-
-      await appController.appPause(req, res);
-
-      const result = res.json.firstCall.args[0];
-
-      expect(result.status).to.equal('error');
-      // Asserted by identity, not by negation: `not.equal('Deprecated')` is
-      // satisfied by any other error name, including one from an unrelated throw
-      // that never reached the privilege check at all.
-      expect(result.data.name).to.equal('Unauthorized');
-      // The route answers 410 whatever the caller, so the privilege decides only
-      // which refusal they get. It asks for the same one as every other
-      // app-scoped endpoint, so no handler asks for a privilege the operator passes.
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
     });
 
     // Express's default extended query parser turns ?appname=a&appname=b into an

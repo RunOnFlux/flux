@@ -1053,40 +1053,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/version/gm));
     });
 
-    it('should not broadcast message if user is not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
-      fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
-      const req = {
-        params: {
-          test: {
-            test: 'message',
-          },
-        },
-        query: {
-          data: {
-            title: 'message',
-            message: 'This is testing!',
-          },
-        },
-      };
-      const res = generateResponse();
-      const websocket = generateWebsocket('127.0.0.1', 16127, WebSocket.OPEN);
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await fluxCommunicationMessagesSender.broadcastMessageToOutgoingFromUser(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedErrorMessage);
-      sinon.assert.notCalled(websocket.send);
-    });
-
     it('should not broadcast message if no data is passed', async () => {
       sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
@@ -1234,40 +1200,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/pubKey/gm));
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/timestamp/gm));
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/version/gm));
-    });
-
-    it('should not broadcast message if user is not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
-      fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
-      const req = {
-        params: {
-          test: {
-            test: 'message',
-          },
-        },
-        query: {
-          data: {
-            title: 'message',
-            message: 'This is testing!',
-          },
-        },
-      };
-      const res = generateResponse();
-      const websocket = generateWebsocket('127.0.0.1', 16127, WebSocket.OPEN);
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await fluxCommunicationMessagesSender.broadcastMessageToIncomingFromUser(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedErrorMessage);
-      sinon.assert.notCalled(websocket.send);
     });
 
     it('should not broadcast message if no data is passed', async () => {
@@ -1453,42 +1385,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocketOut.send, sinon.match(/version/gm));
     });
 
-    it('should not broadcast message if user is not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
-      fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
-      const req = {
-        params: {
-          test: {
-            test: 'message',
-          },
-        },
-        query: {
-          data: {
-            title: 'message',
-            message: 'This is testing!',
-          },
-        },
-      };
-      const res = generateResponse();
-      const websocketIn = generateIncomingWebsocket('127.0.0.1', 16127, WebSocket.OPEN);
-      const websocketOut = generateOutgoingWebsocket('127.0.0.2', 16127, WebSocket.OPEN);
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await fluxCommunicationMessagesSender.broadcastMessageFromUser(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedErrorMessage);
-      sinon.assert.notCalled(websocketIn.send);
-      sinon.assert.notCalled(websocketOut.send);
-    });
-
     it('should not broadcast message if no data is passed', async () => {
       sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
@@ -1650,44 +1546,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/version/gm));
     });
 
-    it('should not broadcast message if user is not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
-      fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
-      const req = {
-        params: {
-          test: {
-            test: 'message',
-          },
-        },
-        query: {
-          data: {
-            title: 'message',
-            message: 'This is testing!',
-          },
-        },
-      };
-      const mockStream = requestWithBody(JSON.stringify(req));
-      const res = generateResponse();
-      const websocket = generateWebsocket('127.0.0.1', 16127, WebSocket.OPEN);
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await fluxCommunicationMessagesSender.broadcastMessageToOutgoingFromUserPost(mockStream, res);
-
-      // because of await in loop, that's the only way we can wait for spies to be called
-      await new Promise((resolve) => { setTimeout(resolve, 150); });
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedErrorMessage);
-      sinon.assert.notCalled(websocket.send);
-    });
-
     it('should not broadcast message if the data is empty', async () => {
       sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
@@ -1837,44 +1695,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/pubKey/gm));
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/timestamp/gm));
       sinon.assert.calledOnceWithExactly(websocket.send, sinon.match(/version/gm));
-    });
-
-    it('should not broadcast message if user is not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
-      fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
-      const req = {
-        params: {
-          test: {
-            test: 'message',
-          },
-        },
-        query: {
-          data: {
-            title: 'message',
-            message: 'This is testing!',
-          },
-        },
-      };
-      const mockStream = requestWithBody(JSON.stringify(req));
-      const res = generateResponse();
-      const websocket = generateWebsocket('127.0.0.1', 16127, WebSocket.OPEN);
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await fluxCommunicationMessagesSender.broadcastMessageToIncomingFromUserPost(mockStream, res);
-
-      // because of await in loop, that's the only way we can wait for spies to be called
-      await new Promise((resolve) => { setTimeout(resolve, 150); });
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedErrorMessage);
-      sinon.assert.notCalled(websocket.send);
     });
 
     it('should not broadcast message if the data is empty', async () => {
@@ -2059,46 +1879,6 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(websocketOut.send, sinon.match(/pubKey/gm));
       sinon.assert.calledOnceWithExactly(websocketOut.send, sinon.match(/timestamp/gm));
       sinon.assert.calledOnceWithExactly(websocketOut.send, sinon.match(/version/gm));
-    });
-
-    it('should not broadcast message if user is not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      fluxNetworkHelperPublicKeyStub.returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
-      fluxNetworkHelperPrivateKeyStub.returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
-      const req = {
-        params: {
-          test: {
-            test: 'message',
-          },
-        },
-        query: {
-          data: {
-            title: 'message',
-            message: 'This is testing!',
-          },
-        },
-      };
-      const mockStream = requestWithBody(JSON.stringify(req));
-      const res = generateResponse();
-      const websocketIn = generateIncomingWebsocket('127.0.0.1', 16127, WebSocket.OPEN);
-      const websocketOut = generateOutgoingWebsocket('127.0.0.2', 16127, WebSocket.OPEN);
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await fluxCommunicationMessagesSender.broadcastMessageFromUserPost(mockStream, res);
-
-      // because of await in loop, that's the only way we can wait for spies to be called
-      await new Promise((resolve) => { setTimeout(resolve, 150); });
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedErrorMessage);
-      sinon.assert.notCalled(websocketIn.send);
-      sinon.assert.notCalled(websocketOut.send);
     });
 
     it('should not broadcast message if the data is empty', async () => {

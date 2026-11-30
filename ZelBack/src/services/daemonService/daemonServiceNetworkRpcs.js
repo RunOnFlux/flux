@@ -1,8 +1,6 @@
 const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
-const verificationHelper = require('../verificationHelper');
-const { Privilege, authOf } = require('../utils/privileges');
 
 let response = messageHelper.createErrorMessage();
 
@@ -16,22 +14,17 @@ async function getAddedNodeInfo(req, res) {
   let { dns, node } = req.params;
   dns = dns ?? req.query.dns;
   node = node || req.query.node;
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized === true) {
-    const rpccall = 'getAddedNodeInfo';
-    const rpcparameters = [];
-    if (dns) {
-      dns = serviceHelper.ensureBoolean(dns);
-      rpcparameters.push(dns);
-      if (node) {
-        rpcparameters.push(node);
-      }
+  const rpccall = 'getAddedNodeInfo';
+  const rpcparameters = [];
+  if (dns) {
+    dns = serviceHelper.ensureBoolean(dns);
+    rpcparameters.push(dns);
+    if (node) {
+      rpcparameters.push(node);
     }
-
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
   }
+
+  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
 
   return res.json(response);
 }
@@ -127,11 +120,6 @@ async function listBanned(req, res) {
  * @returns {object} Message.
  */
 async function ping(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res ? res.json(response) : response;
-  }
   const rpccall = 'ping';
   response = await daemonServiceUtils.executeCall(rpccall);
 

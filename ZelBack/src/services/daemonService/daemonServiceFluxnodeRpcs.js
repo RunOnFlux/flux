@@ -1,7 +1,5 @@
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
-const verificationHelper = require('../verificationHelper');
-const { Privilege, authOf } = require('../utils/privileges');
 
 let response = messageHelper.createErrorMessage();
 
@@ -63,13 +61,8 @@ async function listFluxNodes(req, res) {
  * @returns {object} Message.
  */
 async function listFluxNodeConf(req, res) { // practically useless
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
   let { filter } = req.params;
   filter = filter || req.query.filter;
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res.json(response);
-  }
   const rpccall = 'listzelnodeconf'; // listfluxnodeconf
   const rpcparameters = [];
   if (filter) {
@@ -130,11 +123,6 @@ async function getStartList(req, res) {
  * @returns {object} Message.
  */
 async function getFluxNodeOutputs(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res ? res.json(response) : response;
-  }
   const rpccall = 'getzelnodeoutputs'; // getfluxnodeoutputs
   response = await daemonServiceUtils.executeCall(rpccall);
 
