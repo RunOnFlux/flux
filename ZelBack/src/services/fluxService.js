@@ -81,8 +81,6 @@ function controlOffArcane(control, req, res) {
   return isArcane ? res.json(daemonControlRefusal()) : control(req, res);
 }
 
-const stopDaemon = (req, res) => controlOffArcane(daemonServiceControlRpcs.stop, req, res);
-const stopBenchmark = (req, res) => controlOffArcane(benchmarkService.stop, req, res);
 const startBenchmarkByDaemon = (req, res) => controlOffArcane(daemonServiceBenchmarkRpcs.startBenchmarkD, req, res);
 const stopBenchmarkByDaemon = (req, res) => controlOffArcane(daemonServiceBenchmarkRpcs.stopBenchmarkD, req, res);
 
@@ -2287,9 +2285,7 @@ async function isArcaneOs(req, res) {
 module.exports = {
   runNewCode,
   startBenchmarkByDaemon,
-  stopBenchmark,
   stopBenchmarkByDaemon,
-  stopDaemon,
   ensurePm2KillTimeout,
   PM2_KILL_TIMEOUT_MS,
   PM2_LIST_TIMEOUT_MS,

@@ -36,7 +36,6 @@ class FluxRpc {
       // == Control ==
       ['getinfo', null],
       ['help', null],
-      ['stop', null],
       // == Fluxnode ==
       ['certifyruntimekey', null],
       ['createconfirmationtransaction', null],
@@ -95,12 +94,10 @@ class FluxRpc {
     fluxbenchd: new Map([
       ['getstatus', null],
       ['restartnodebenchmarks', null],
-      ['signzelnodetransaction', null],
       ['getbenchmarks', null],
       ['getpublicip', null],
       ['startmultiportbench', null],
       ['help', null],
-      ['stop', null],
       ['getinfo', null],
       ['decryptmessage', null],
       ['getpublickey', null],
