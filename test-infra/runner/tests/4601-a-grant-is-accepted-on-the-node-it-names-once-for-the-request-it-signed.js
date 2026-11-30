@@ -1,7 +1,8 @@
 /*
  * A grant-authenticated request is accepted by the node it names, once, for the body it
  * signed, while its grant is genuine, current and for this network; anything else is
- * refused before its route runs.
+ * refused before its route runs. A browser on another origin may send a grant's headers:
+ * the node's CORS preflight answer allows them.
  *
  * The route is POST /apps/getpublickey, which any signed-in user may call: past its
  * privilege check an empty body answers "Input parameters missing.", before it
@@ -25,6 +26,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import { authenticate } from '../auth.js';
+import { controlFetch } from '../framework/control-fetch.js';
 import { appOwnerKey, otherOwnerKeys } from '../framework/keys.js';
 import {
   holdsRevocationLog, resend, sessionFor, sessionGrantsConfig, startSessionLog, strayKey,
@@ -69,6 +71,25 @@ describe('a grant is accepted on the node it names, once', function () {
       expect(res.status, `node ${index}`).to.equal(200);
       expect(messageOf(res), `node ${index}`).to.equal(AUTHORISED);
     }
+  });
+
+  it('lets a browser on another origin send a grant\'s headers, and keep that answer for two hours', async function () {
+    this.timeout(30000);
+    const res = await controlFetch(`${env.clients[A].url}${ROUTE}`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://home.runonflux.io',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization,signature,signature-input,content-digest,flux-target,content-type',
+      },
+    });
+    expect(res.status).to.equal(204);
+    expect(res.headers.get('access-control-allow-origin')).to.equal('*');
+    expect(res.headers.get('access-control-allow-headers').split(','))
+      .to.include.members(['authorization', 'signature', 'signature-input', 'content-digest', 'flux-target', 'content-type']);
+    expect(res.headers.get('access-control-max-age')).to.equal('7200');
+    const answer = await controlFetch(`${env.clients[A].url}/flux/version`, { headers: { Origin: 'https://home.runonflux.io' } });
+    expect(answer.headers.get('access-control-expose-headers').split(',')).to.include('retry-after');
   });
 
   it('leaves a request carrying no credential to the route, which refuses it', async function () {

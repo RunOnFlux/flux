@@ -1,4 +1,5 @@
 const socketio = require('socket.io');
+const { corsPolicy } = require('./corsPolicy');
 
 const log = require('./log');
 
@@ -88,7 +89,7 @@ class FluxSocketIoServer {
 
   static defaultTransports = ['websocket', 'polling', 'flashsocket'];
 
-  static defaultCors = { origin: '*', methods: ['GET', 'POST'] };
+  static defaultCors = corsPolicy;
 
   constructor(httpServer, options = {}) {
     this.handlers = options.handlers || {};
