@@ -5025,6 +5025,10 @@ describe('advancedWorkflows tests', () => {
       // about. mayTearDownToRebuild declines while the gate is shut, and afterEach
       // closes it again.
       globalState.policyReady = true;
+      // The node's tier, which a redeploy reads before it builds; unstubbed it is the
+      // benchmark's answer, which never comes under the fake clock these tests run on.
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/generalService'), 'nodeTier').resolves('cumulus');
 
       // Setup database connection stub
       sinon.stub(dbHelper, 'databaseConnection').returns({
