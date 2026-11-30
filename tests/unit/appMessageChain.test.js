@@ -107,6 +107,23 @@ describe('appMessageChain tests', () => {
     });
   });
 
+  describe('registrationThatCounts', () => {
+    const msg = (hash, type) => ({ hash, type, appSpecifications: { name: 'app' } });
+
+    it('names the registration an app\'s later updates descend from', () => {
+      expect(appMessageChain.registrationThatCounts([msg('r', 'fluxappregister'), msg('u1', 'fluxappupdate'), msg('u2', 'fluxappupdate')]).hash).to.equal('r');
+    });
+
+    it('names the newest registration when the name is registered again', () => {
+      expect(appMessageChain.registrationThatCounts([msg('first', 'zelappregister'), msg('u', 'zelappupdate'), msg('again', 'fluxappregister')]).hash).to.equal('again');
+    });
+
+    it('names none when no registration counts', () => {
+      expect(appMessageChain.registrationThatCounts([])).to.equal(null);
+      expect(appMessageChain.registrationThatCounts([msg('u', 'fluxappupdate')])).to.equal(null);
+    });
+  });
+
   describe('registeredByAnotherAfterTerm', () => {
     const h = fork + 1000;
     const msg = (hash, type, owner, height, expire = 100_000) => ({
