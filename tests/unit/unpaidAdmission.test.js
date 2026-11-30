@@ -11,6 +11,9 @@ const TAG = 'a'.repeat(64);
 const OTHER_TAG = 'b'.repeat(64);
 const ENTRY_KEY = '04entry';
 const RELAY_KEY = '04relay';
+const ENTRY_COLLATERAL = `${'c'.repeat(64)}:1`;
+// 69 bytes in their one base64 spelling: the shape runtimeCertificate.parse takes.
+const CERT = Buffer.alloc(69, 7).toString('base64');
 
 const VerifyResult = Object.freeze({
   OK: 'ok', MALFORMED: 'malformed', BAD_SIGNATURE: 'badSignature', UNREADABLE: 'unreadable',
@@ -44,6 +47,10 @@ describe('unpaidAdmission tests', () => {
     version: 1, timestamp: 1793351627000, pubKey, signature: `${pubKey}-sig`, ...fields,
   });
   const frameOf = (data, pubKey = ENTRY_KEY) => ({ ...originBy(pubKey), data });
+  // A version 2 origin: the admitting node named by its collateral, with its runtime key's certificate.
+  const originV2 = (fields = {}) => ({
+    version: 2, timestamp: 1793351627000, from: ENTRY_COLLATERAL, cert: CERT, signature: 'runtime-sig', ...fields,
+  });
 
   beforeEach(() => {
     process.env.FLUXOS_PATH = '/dat/usr/lib/fluxos';
@@ -77,7 +84,8 @@ describe('unpaidAdmission tests', () => {
       '../utils/unpaidAllowances': { allowances: () => allowed, submitterCap },
       '../dbHelper': dbHelper,
       '../fluxCommunicationUtils': { verifyBroadcasts, VerifyResult },
-      '../fluxNetworkHelper': { getFluxNodePublicKey },
+      '../utils/nodeSigner': { ownSignerName: () => getFluxNodePublicKey() },
+      '../utils/fluxBroadcastHelper': { signerName: (signed) => (signed.version === 2 ? signed.from : signed.pubKey) },
       '../utils/clientTag': { clientTagFor, tagHeightIsCurrent },
       '../utils/appConstants': { globalAppsTempMessages: 'temp', appsHashesCollection: 'hashes' },
     });
@@ -135,6 +143,25 @@ describe('unpaidAdmission tests', () => {
         clientTag: TAG, clientTagHeight: TAG_HEIGHT, origin: originBy(), originKey: ENTRY_KEY,
       });
       sinon.assert.notCalled(verifyBroadcasts);
+    });
+
+    it('takes a frame its admitting node signed in version 2, naming that node by its collateral', async () => {
+      const data = tagged();
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(), data }, daemonHeight: TIP });
+
+      expect(admission.fields).to.deep.equal({
+        clientTag: TAG, clientTagHeight: TAG_HEIGHT, origin: originV2(), originKey: ENTRY_COLLATERAL,
+      });
+    });
+
+    it('refuses a version 2 frame without a collateral or a certificate in its one form', async () => {
+      const data = tagged();
+      const refusals = await Promise.all([
+        { from: 'c'.repeat(64) }, { cert: `${CERT.slice(0, -1)}A` }, { cert: undefined }, { pubKey: ENTRY_KEY, from: undefined },
+      ].map((fields) => unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(fields), data }, daemonHeight: TIP })));
+
+      refusals.forEach((admission) => expect(admission).to.deep.equal({ refused: 'its admitting frame is malformed' }));
     });
 
     it('keeps the signature and nothing else of the frame', async () => {
@@ -500,6 +527,15 @@ describe('unpaidAdmission tests', () => {
 
       const [[{ data }]] = verifyBroadcasts.firstCall.args;
       expect(JSON.stringify(data)).to.equal(JSON.stringify(tagged()));
+    });
+
+    it('checks a version 2 origin as the broadcast it is, and counts it against its node\'s collateral', async () => {
+      const reply = tagged({ origin: originV2() });
+
+      const admission = await unpaidAdmission.admitUnpaid(reply, { daemonHeight: TIP });
+
+      expect(admission.fields.originKey).to.equal(ENTRY_COLLATERAL);
+      sinon.assert.calledOnceWithExactly(verifyBroadcasts, [{ ...originV2(), data: tagged() }]);
     });
 
     it('takes a signature carried in a sync batch, which has no frame of its own', async () => {
