@@ -56,7 +56,7 @@ describe('below the floor a certified node signs as the release before, and both
     await installOnNodes(env, app, [announcer]);
     await Promise.all(REAL.filter((i) => i !== announcer).map((i) => env.clients[i].waitForEvent(
       'network:apprunning',
-      (d) => d.ip?.split(':')[0] === subnet.nodeIp(announcer + 1) && (d.apps ?? []).some((a) => a?.name === app.name),
+      (d) => d.ip?.split(':')[0] === subnet.nodeIp(announcer + 1) && (d.apps ?? []).some((a) => a?.name === app.spec.name),
       180000,
       { afterId: marks[i] },
     )));
