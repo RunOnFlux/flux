@@ -123,6 +123,7 @@ module.exports = {
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts',
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts',
         sessionRevocations: 'sessionrevocations',
+        appInstructions: 'appinstructions',
       },
     },
     chainparams: {
