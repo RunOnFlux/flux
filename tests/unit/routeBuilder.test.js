@@ -11,6 +11,8 @@ const cacheGroups = require('../../ZelBack/src/services/utils/cacheGroups');
 const sinon = require('sinon');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { Privilege, PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
+const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
+const { NodeForm } = require('../../ZelBack/src/services/nodeRequests/nodeRequest');
 
 // apicache.clear() with no target empties the store but leaves each entry's
 // expiry timer armed; clearing entry by entry stops both.
@@ -150,6 +152,90 @@ describe('routeBuilder', () => {
       registerRoutes(app, [{ method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' }]);
       expect((await request(app).post('/bybody?appname=shop').send({ appname: 'shop' })).body).to.deep.equal({ answered: 'answer' });
       expect(verify.firstCall.args[2]).to.deep.equal({ appName: 'shop' });
+    });
+
+    describe('a route a Flux node calls', () => {
+      const NODE = Object.freeze({
+        privilege: [Privilege.FLUX_TEAM, Privilege.FLUX_NODE], nodeForms: [NodeForm.ADDRESSED], teamApproval: false,
+      });
+      const HOLDS = Object.freeze({ ...NODE, nodeHolds: 'folder' });
+
+      beforeEach(() => {
+        handlers.admittedAs = (req, res) => res.json({ admittedAs: req.admittedAs });
+      });
+
+      it('identifies the node after the session grant check and before authorising', () => {
+        const chain = chainFor({
+          method: 'post', path: '/x', auth: NODE, module: handlers, fn: 'answer',
+        });
+        expect(chain.map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'identifyFluxNode', 'authorise', chain[3].name]);
+      });
+
+      it('asks FLUX_NODE of the node caller the router identified, and leaves on the request what admitted it', async () => {
+        const verify = sinon.stub(verificationHelper, 'verifyPrivilege').callsFake(async (privilege) => privilege === Privilege.FLUX_NODE);
+        const app = appWith([{
+          method: 'post', path: '/node', auth: NODE, module: handlers, fn: 'admittedAs',
+        }]);
+
+        expect((await request(app).post('/node')).body).to.deep.equal({ admittedAs: Privilege.FLUX_NODE });
+        sinon.assert.calledWithExactly(verify, Privilege.FLUX_NODE, null);
+      });
+
+      it('refuses a node that does not hold what the route names, without running the handler', async () => {
+        sinon.stub(verificationHelper, 'verifyPrivilege').callsFake(async (privilege) => privilege === Privilege.FLUX_NODE);
+        sinon.stub(appQueryService, 'nodeHoldsFolder').resolves(false);
+        const app = appWith([{
+          method: 'post', path: '/holds', auth: HOLDS, module: handlers, fn: 'answer',
+        }]);
+
+        const res = await request(app).post('/holds');
+
+        expect(res.body.data.message).to.equal('Unauthorized. Access denied.');
+        expect(handlers.calls, 'the handler ran').to.equal(0);
+      });
+
+      it('admits a node that holds what the route names', async () => {
+        sinon.stub(verificationHelper, 'verifyPrivilege').callsFake(async (privilege) => privilege === Privilege.FLUX_NODE);
+        sinon.stub(appQueryService, 'nodeHoldsFolder').resolves(true);
+        const app = appWith([{
+          method: 'post', path: '/holds', auth: HOLDS, module: handlers, fn: 'admittedAs',
+        }]);
+
+        expect((await request(app).post('/holds')).body).to.deep.equal({ admittedAs: Privilege.FLUX_NODE });
+      });
+
+      it('does not ask the flux team what it holds', async () => {
+        sinon.stub(verificationHelper, 'verifyPrivilege').callsFake(async (privilege) => privilege === Privilege.FLUX_TEAM);
+        const holds = sinon.stub(appQueryService, 'nodeHoldsFolder').resolves(false);
+        const app = appWith([{
+          method: 'post', path: '/holds', auth: HOLDS, module: handlers, fn: 'admittedAs',
+        }]);
+
+        expect((await request(app).post('/holds')).body).to.deep.equal({ admittedAs: Privilege.FLUX_TEAM });
+        sinon.assert.notCalled(holds);
+      });
+
+      it('identifies a node on a public route that names node forms, and refuses nobody', () => {
+        const chain = chainFor({
+          method: 'post', path: '/x', auth: { privilege: PUBLIC, nodeForms: [NodeForm.ADDRESSED], teamApproval: false }, module: handlers, fn: 'answer',
+        });
+        expect(chain.map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'identifyFluxNode', chain[2].name]);
+      });
+
+      it('refuses to register a node declaration it does not understand', () => {
+        const route = { method: 'post', path: '/x', module: handlers, fn: 'answer' };
+        [
+          { ...NODE, nodeForms: undefined },
+          { ...NODE, nodeForms: [NodeForm.UNSTAMPED] },
+          { ...NODE, nodeForms: [NodeForm.ADDRESSED, NodeForm.UNSTAMPED, NodeForm.SECONDS] },
+          { ...NODE, nodeForms: [NodeForm.ADDRESSED, 'other'] },
+          { privilege: Privilege.FLUX_TEAM, nodeForms: [NodeForm.ADDRESSED], teamApproval: false },
+          { ...NODE, nodeHolds: 'app' },
+          { privilege: PUBLIC, nodeForms: [NodeForm.ADDRESSED], nodeHolds: 'folder', teamApproval: false },
+        ].forEach((auth) => {
+          expect(() => chainFor({ ...route, auth }), JSON.stringify(auth)).to.throw(/declares no valid auth/);
+        });
+      });
     });
 
     it('lets anyone call a public route, checking nothing', async () => {

@@ -2,16 +2,15 @@ const { expect } = require('chai');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const { NodeCaller } = require('../../ZelBack/src/services/nodeRequests/nodeCaller');
+const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const appReconciler = require('../../ZelBack/src/services/appMonitoring/appReconciler');
 const primaryRoleChanges = require('../../ZelBack/src/services/appLifecycle/primaryRoleChanges');
 
 describe('appQueryService tests', () => {
   let appQueryService;
-  let verificationHelperStub;
-  let fluxNetworkHelperStub;
   let fluxCommunicationUtilsStub;
-  let networkStateServiceStub;
   let dbHelperStub;
   let messageHelperStub;
   let peerIdentityServiceStub;
@@ -125,16 +124,7 @@ describe('appQueryService tests', () => {
     };
 
     // Proxy require
-    verificationHelperStub = { verifyPrivilege: sinon.stub().resolves(false) };
-    fluxNetworkHelperStub = {
-      getLocalSocketAddress: sinon.stub().resolves('10.0.0.9:16127'),
-      verifySignedFluxnodeMessage: sinon.stub().resolves(false),
-    };
-    fluxCommunicationUtilsStub = {
-      verifyTimestampInFluxBroadcast: sinon.stub().returns(true),
-      BROADCAST_CLOCK_SKEW_MS: 120_000,
-    };
-    networkStateServiceStub = { isReady: sinon.stub().returns(true) };
+    fluxCommunicationUtilsStub = { deterministicFluxList: sinon.stub().resolves([]) };
     syncthingServiceStub = { getConfigFolders: sinon.stub().resolves([]), getDbFile: sinon.stub() };
     appQueryService = proxyquire('../../ZelBack/src/services/appQuery/appQueryService', {
       config: configStub,
@@ -146,10 +136,7 @@ describe('appQueryService tests', () => {
       '../utils/appSpecHelpers': appSpecHelpersStub,
       '../utils/cacheManager': cacheManagerStub,
       '../../lib/log': logStub,
-      '../verificationHelper': verificationHelperStub,
-      '../fluxNetworkHelper': fluxNetworkHelperStub,
       '../fluxCommunicationUtils': fluxCommunicationUtilsStub,
-      '../networkStateService': networkStateServiceStub,
       '../peerIdentityService': peerIdentityServiceStub,
       '../syncthingService': syncthingServiceStub,
       '../utils/appConstants': proxyquire('../../ZelBack/src/services/utils/appConstants', {
@@ -1051,10 +1038,21 @@ describe('appQueryService tests', () => {
       const body = (over = {}) => ({
         target: '10.0.0.9:16127', timestamp: Date.now(), pubKey: 'PUB', signature: 'SIG', folder: 'fluxweb_a', items: ['x.sav'], from: FROM, ...over,
       });
-      const request = (over = {}, remoteAddress = '::ffff:10.0.0.5') => ({ body: body(over), socket: { remoteAddress } });
+      const COLLATERAL = `${'c1'.repeat(32)}:0`;
+      // The address the router read from the request it verified: `from` here.
+      const request = (over = {}, remoteAddress = '::ffff:10.0.0.5') => ({
+        body: body(over),
+        socket: { remoteAddress },
+        nodeCaller: new NodeCaller({ pubKey: 'PUB', address: Object.hasOwn(over, 'from') ? over.from : FROM }),
+        admittedAs: Privilege.FLUX_NODE,
+      });
+      const version2Request = (over = {}) => ({
+        ...request(over),
+        nodeCaller: new NodeCaller({ collateral: COLLATERAL, address: FROM }),
+      });
       const holder = () => {
         dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('appsDatabase') });
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
+        fluxCommunicationUtilsStub.deterministicFluxList.resolves([{ ip: FROM }]);
         registryManagerStub.appsListedAt.withArgs(FROM).resolves(['a']);
         dbHelperStub.findInDatabase.resolves([{ name: 'a', version: 7, compose: [{ name: 'web' }, { name: 'db' }] }]);
         syncthingServiceStub.getDbFile.resolves({ local: { deleted: true, version: ['LSS:773'], size: 0 } });
@@ -1063,56 +1061,15 @@ describe('appQueryService tests', () => {
       beforeEach(() => {
         messageHelperStub.createDataMessage.returnsArg(0);
         messageHelperStub.createErrorMessage.returnsArg(0);
-        messageHelperStub.errUnauthorizedMessage.returns('UNAUTHORIZED');
       });
 
-      it('answers a node that holds the folder\'s app with this node\'s record of each item', async () => {
+      it('answers with this node\'s record of each item', async () => {
         holder();
 
         const result = await appQueryService.folderRecords(request());
 
         expect(result.records).to.deep.equal({ 'x.sav': { deleted: true, version: ['LSS:773'] } });
         expect(result.folder).to.equal('fluxweb_a');
-      });
-
-      it('requires the signing key to own the node at the address the request names', async () => {
-        holder();
-
-        await appQueryService.folderRecords(request());
-
-        sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: FROM }), { socketAddress: FROM, addressed: true });
-      });
-
-      // A version 2 request's `from` is its signer's collateral: its address is `asker`.
-      it('reads a version 2 request\'s address from `asker`, and requires the request to be for this node', async () => {
-        holder();
-        const collateral = `${'c1'.repeat(32)}:0`;
-
-        const answer = await appQueryService.folderRecords(request({
-          version: 2, pubKey: undefined, from: collateral, cert: 'a-certificate', asker: FROM,
-        }));
-
-        expect(answer.folder).to.equal('fluxweb_a');
-        sinon.assert.calledWithExactly(fluxNetworkHelperStub.verifySignedFluxnodeMessage, sinon.match({ from: collateral, asker: FROM }), { socketAddress: FROM, addressed: true });
-      });
-
-      it('has its answer name the node that asked, once that node\'s signature is checked, and nobody for a caller with privilege', async () => {
-        holder();
-        const collateral = `${'c1'.repeat(32)}:0`;
-        const signed = {
-          version: 2, pubKey: undefined, from: collateral, cert: 'a-certificate', asker: FROM,
-        };
-
-        await appQueryService.folderRecords(request(signed));
-        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(collateral);
-
-        verificationHelperStub.verifyPrivilege.resolves(true);
-        await appQueryService.folderRecords(request(signed));
-        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(undefined);
-
-        verificationHelperStub.verifyPrivilege.resolves(false);
-        await appQueryService.folderRecords(request());
-        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(undefined);
       });
 
       it('leaves out an item this node has no record of', async () => {
@@ -1122,32 +1079,23 @@ describe('appQueryService tests', () => {
         expect((await appQueryService.folderRecords(request())).records).to.deep.equal({});
       });
 
-      [
-        ['a caller that is not a node', () => fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(false), request],
-        ['a request naming no address', () => {}, () => request({ from: undefined })],
-        ['a request from another IP than the address it names', () => {}, () => request({}, '::ffff:10.0.0.6')],
-        ['a request from no known IP', () => {}, () => request({}, null)],
-        ['a key that does not own the node at the address it names', () => fluxNetworkHelperStub.verifySignedFluxnodeMessage.withArgs(sinon.match.any, { socketAddress: FROM, addressed: true }).resolves(false), request],
-        ['a caller the network lists holding no app installed here', () => registryManagerStub.appsListedAt.withArgs(FROM).resolves([]), request],
-        ['a folder of no component of the apps the caller holds', () => {}, () => request({ folder: 'fluxweb_b' })],
-        ['a folder of an app whose specification cannot be read', () => dbHelperStub.findInDatabase.resolves([]), request],
-      ].forEach(([name, arrange, build]) => {
-        it(`refuses ${name}, asking syncthing nothing`, async () => {
-          holder();
-          arrange();
+      it('seals its answer for a version 2 node by its collateral, and for no one else', async () => {
+        holder();
 
-          const result = await appQueryService.folderRecords(build());
+        await appQueryService.folderRecords(version2Request());
+        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(COLLATERAL);
 
-          expect(result).to.equal('UNAUTHORIZED');
-          sinon.assert.notCalled(syncthingServiceStub.getDbFile);
-        });
+        await appQueryService.folderRecords(request());
+        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(undefined);
+
+        await appQueryService.folderRecords({ body: body({ from: undefined }), admittedAs: Privilege.FLUX_TEAM });
+        expect(peerIdentityServiceStub.answerSealer.lastCall.args[2]).to.equal(undefined);
       });
 
       it('answers the Flux team without an address', async () => {
         holder();
-        verificationHelperStub.verifyPrivilege.resolves(true);
 
-        const result = await appQueryService.folderRecords({ body: body({ from: undefined }) });
+        const result = await appQueryService.folderRecords({ body: body({ from: undefined }), admittedAs: Privilege.FLUX_TEAM });
 
         expect(result.folder).to.equal('fluxweb_a');
       });
@@ -1196,17 +1144,53 @@ describe('appQueryService tests', () => {
 
         sinon.assert.notCalled(syncthingServiceStub.getDbFile);
       });
+
+      describe('whether the calling node holds the folder', () => {
+        it('holds it when the node at the address it names holds the folder\'s app', async () => {
+          holder();
+
+          expect(await appQueryService.nodeHoldsFolder(request())).to.equal(true);
+          sinon.assert.calledWithExactly(fluxCommunicationUtilsStub.deterministicFluxList, { filter: 'PUB' });
+        });
+
+        // The router checked a version 2 signature against the node listed at the address.
+        it('holds it for a version 2 node at the address it asks from, without looking the address up again', async () => {
+          holder();
+
+          expect(await appQueryService.nodeHoldsFolder(version2Request())).to.equal(true);
+          sinon.assert.notCalled(fluxCommunicationUtilsStub.deterministicFluxList);
+          sinon.assert.calledWith(registryManagerStub.appsListedAt, FROM);
+        });
+
+        it('does not hold it for a version 2 node asking from another IP than its address', async () => {
+          holder();
+
+          expect(await appQueryService.nodeHoldsFolder({ ...version2Request(), socket: { remoteAddress: '::ffff:10.0.0.6' } })).to.equal(false);
+        });
+
+        [
+          ['a caller that is not a node', () => {}, () => ({ ...request(), nodeCaller: null })],
+          ['a request naming no address', () => {}, () => request({ from: undefined })],
+          ['a request from another IP than the address it names', () => {}, () => request({}, '::ffff:10.0.0.6')],
+          ['a request from no known IP', () => {}, () => request({}, null)],
+          ['a key that does not own the node at the address it names', () => fluxCommunicationUtilsStub.deterministicFluxList.resolves([{ ip: '10.0.0.7:16127' }]), request],
+          ['a caller the network lists holding no app installed here', () => registryManagerStub.appsListedAt.withArgs(FROM).resolves([]), request],
+          ['a folder of no component of the apps the caller holds', () => {}, () => request({ folder: 'fluxweb_b' })],
+          ['a folder of an app whose specification cannot be read', () => dbHelperStub.findInDatabase.resolves([]), request],
+        ].forEach(([name, arrange, build]) => {
+          it(`does not hold it for ${name}`, async () => {
+            holder();
+            arrange();
+
+            expect(await appQueryService.nodeHoldsFolder(build())).to.equal(false);
+          });
+        });
+      });
     });
 
     // `holding` is a size and a last-write time per app, so it is the tenant's and not
-    // the open answer's. A caller proves itself as a node on the deterministic list, or
-    // as the Flux team; anything else is answered WITHOUT it rather than refused, since
-    // a peer too old to sign is not a peer doing something wrong.
+    // the open answer's.
     describe('holdings', () => {
-      const signed = (over = {}) => ({
-        target: '10.0.0.9:16127', timestamp: Date.now(), pubKey: 'PUB', signature: 'SIG', ...over,
-      });
-
       beforeEach(() => {
         globalState.promotedFolderIds = new Set(['fluxw_w']);
         globalState.folderStates.set('fluxa_a', { state: 'measured', bytes: 5821604997, newestModified: 200 });
@@ -1221,10 +1205,8 @@ describe('appQueryService tests', () => {
         globalState.seedMarks.clear();
       });
 
-      it('serves the holdings to a node on the deterministic list', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-
-        const result = await appQueryService.promotedFolderHoldings({ body: signed() });
+      it('serves the holdings', async () => {
+        const result = await appQueryService.promotedFolderHoldings({ body: {} });
 
         expect(result.holding).to.deep.equal({ fluxa_a: { bytes: 5821604997, newestModified: 200 } });
       });
@@ -1232,146 +1214,31 @@ describe('appQueryService tests', () => {
       // Where this node stands in deciding a cold-start seed carries the same figures
       // as its holdings, so it goes where they go.
       it('serves this node\'s seed marks beside the holdings', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
         globalState.seedMarks.set('fluxb_b', { stage: 'deciding', bytes: 10, newestModified: 5 });
 
-        const result = await appQueryService.promotedFolderHoldings({ body: signed() });
+        const result = await appQueryService.promotedFolderHoldings({ body: {} });
 
         expect(result.seeding).to.deep.equal({ fluxb_b: { stage: 'deciding', bytes: 10, newestModified: 5 } });
       });
 
-      it('serves the holdings to the flux team', async () => {
-        verificationHelperStub.verifyPrivilege.resolves(true);
-
-        const result = await appQueryService.promotedFolderHoldings({ body: {}, headers: { zelidauth: 'x' } });
+      it('serves the holdings on the older route to a node the router identified', async () => {
+        const result = await appQueryService.promotedFoldersSigned({ body: {}, nodeCaller: new NodeCaller({ pubKey: 'PUB' }) });
 
         expect(result.holding).to.deep.equal({ fluxa_a: { bytes: 5821604997, newestModified: 200 } });
       });
 
-      // Each of these is a caller that is not entitled. The answer still carries the
-      // open half, so nothing a peer already relied on regresses.
-      [
-        ['nothing is signed', {}],
-        ['the signature does not verify', signed()],
-      ].forEach(([what, body]) => {
-        it(`withholds the holdings when ${what}`, async () => {
-          const result = await appQueryService.promotedFolderHoldings({ body });
+      it('answers anyone else on the older route without the holdings', async () => {
+        const result = await appQueryService.promotedFoldersSigned({ body: {} });
 
-          expect(result.holding, 'holdings went to a caller that proved nothing').to.equal(undefined);
-          expect(result).to.deep.equal({
-            ready: true, folders: ['fluxw_w'], notLookedAt: [], heldOut: [], volumeGone: [],
-          });
-        });
-      });
-
-      // A request stamped for next year is not stale, so the freshness check passes it
-      // forever. That is the one a node can mint on purpose: signed once against a
-      // chosen target, the body itself authorises whoever holds it, so publishing it
-      // hands out what this endpoint exists to keep to nodes. Skew is bounded; choosing
-      // when your own request expires is not skew.
-      it('withholds the holdings from a request stamped beyond the clock-skew bound', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-
-        const result = await appQueryService.promotedFolderHoldings({
-          body: signed({ timestamp: Date.now() + (365 * 24 * 60 * 60 * 1000) }),
-        });
-
-        expect(result.holding, 'a body dated in the future served as a credential').to.equal(undefined);
         expect(result).to.deep.equal({
           ready: true, folders: ['fluxw_w'], notLookedAt: [], heldOut: [], volumeGone: [],
         });
-      });
-
-      // The bound is the fleet's clocks disagreeing, which is honest and must still work.
-      it('serves a request from a node whose clock runs a little ahead', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-
-        const result = await appQueryService.promotedFolderHoldings({
-          body: signed({ timestamp: Date.now() + 60_000 }),
-        });
-
-        expect(result.holding, 'a peer 60s ahead is skew, not a forged expiry').to.deep.equal({
-          fluxa_a: { bytes: 5821604997, newestModified: 200 },
-        });
-      });
-
-      // A node that cannot yet say who its peers are refuses, and says so at once. The
-      // open shape has no way to express it: `ready` there is syncthing's first pass,
-      // set by a different pass from this one, so this node can be syncthing-ready and
-      // still unable to identify anybody - and a peer would read that answer as this
-      // node holding nothing, which is a claim rather than a deferral.
-      it('refuses while the network state has not started, rather than waiting for it', async () => {
-        networkStateServiceStub.isReady.returns(false);
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-        messageHelperStub.createErrorMessage.returnsArg(0);
-        const res = { status: sinon.stub().returnsThis(), json: sinon.stub().returnsArg(0) };
-
-        await appQueryService.promotedFolderHoldings({ body: signed() }, res);
-
-        sinon.assert.calledWith(res.status, 503);
-        // and it never reached the list read that would have parked the request
-        sinon.assert.notCalled(fluxNetworkHelperStub.verifySignedFluxnodeMessage);
-      });
-
-      // The route is open, so the ORDER the checks run in is part of its contract: a
-      // caller that has proved nothing gets nothing done on its behalf. Own-address is
-      // the first thing here that reaches outside the body, and the value behind it is
-      // cached with an expiry - so whoever is at the door when it lapses should be a
-      // caller that verified. Asserted on the call rather than the verdict, because the
-      // verdict is the same under either order and only this separates them.
-      it('looks nothing up about itself for a caller that did not verify', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(false);
-
-        const result = await appQueryService.promotedFolderHoldings({ body: signed() });
-
-        expect(result.holding).to.equal(undefined);
-        sinon.assert.called(fluxNetworkHelperStub.verifySignedFluxnodeMessage);
-        sinon.assert.notCalled(fluxNetworkHelperStub.getLocalSocketAddress);
-      });
-
-      // The signature VERIFIES here, so the address is the only thing that can refuse
-      // it - which is the whole of what binding to a recipient buys: a body captured in
-      // flight is a valid signature by a real node, and must still not work elsewhere.
-      it('withholds the holdings when the request is addressed to another node', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-
-        const result = await appQueryService.promotedFolderHoldings({ body: signed({ target: '10.0.0.8:16127' }) });
-
-        expect(result.holding, 'a signature captured in flight worked on another node').to.equal(undefined);
-        expect(result).to.deep.equal({
-          ready: true, folders: ['fluxw_w'], notLookedAt: [], heldOut: [], volumeGone: [],
-        });
-      });
-
-      it('withholds the holdings when this node does not know its own address', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-        fluxNetworkHelperStub.getLocalSocketAddress.resolves(null);
-
-        const result = await appQueryService.promotedFolderHoldings({ body: signed() });
-
-        expect(result.holding, 'a node that cannot say who it is accepted a request naming anyone').to.equal(undefined);
-      });
-
-      it('withholds the holdings when the request is too old to be fresh', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-        fluxCommunicationUtilsStub.verifyTimestampInFluxBroadcast.returns(false);
-
-        const result = await appQueryService.promotedFolderHoldings({ body: signed() });
-
-        expect(result.holding, 'a captured request stayed usable').to.equal(undefined);
-      });
-
-      it('does not ask whether a caller with no signature is a node', async () => {
-        await appQueryService.promotedFolderHoldings({ body: { target: '10.0.0.9:16127' } });
-
-        expect(fluxNetworkHelperStub.verifySignedFluxnodeMessage.called).to.equal(false);
       });
 
       it('signs the whole answer, holdings and seed marks included, as promoted folders over the request', async () => {
-        fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
         const seal = sinon.stub().callsFake(async (fields) => ({ ...fields, sealed: true }));
         peerIdentityServiceStub.answerSealer.returns(seal);
-        const body = signed({ challenge: 'c'.repeat(32) });
+        const body = { challenge: 'c'.repeat(32) };
 
         const result = await appQueryService.promotedFolderHoldings({ body });
 
@@ -1384,24 +1251,20 @@ describe('appQueryService tests', () => {
       // An install its monitor has not reached: a peer about to seed waits on it rather
       // than read this node as holding nothing.
       describe('the folders it has not yet looked at', () => {
-        beforeEach(() => {
-          fluxNetworkHelperStub.verifySignedFluxnodeMessage.resolves(true);
-        });
-
         it('lists a folder not yet looked at, to any caller, and claims nothing of it', async () => {
           globalState.folderStates.set('fluxb_b', { state: 'notLookedAt' });
 
-          const open = await appQueryService.promotedFolderHoldings({ body: {} });
-          const signedAnswer = await appQueryService.promotedFolderHoldings({ body: signed() });
+          const open = await appQueryService.promotedFoldersSigned({ body: {} });
+          const holdings = await appQueryService.promotedFolderHoldings({ body: {} });
 
           expect(open.notLookedAt).to.deep.equal(['fluxb_b']);
-          expect(signedAnswer.holding).to.not.have.property('fluxb_b');
+          expect(holdings.holding).to.not.have.property('fluxb_b');
         });
 
         it('answers no claim for a folder it could not read and one it has sent', async () => {
           globalState.folderStates.set('fluxn_n', { state: 'noClaim' });
 
-          const result = await appQueryService.promotedFolderHoldings({ body: signed() });
+          const result = await appQueryService.promotedFolderHoldings({ body: {} });
 
           expect(result.notLookedAt).to.deep.equal([]);
           expect(result.holding).to.deep.equal({
@@ -1414,18 +1277,18 @@ describe('appQueryService tests', () => {
           globalState.folderStates.set('fluxh_h', { state: 'heldOut' });
           globalState.folderStates.set('fluxg_g', { state: 'volumeGone' });
 
-          const open = await appQueryService.promotedFolderHoldings({ body: {} });
-          const signedAnswer = await appQueryService.promotedFolderHoldings({ body: signed() });
+          const open = await appQueryService.promotedFoldersSigned({ body: {} });
+          const holdings = await appQueryService.promotedFolderHoldings({ body: {} });
 
           expect(open.heldOut).to.deep.equal(['fluxh_h']);
           expect(open.volumeGone).to.deep.equal(['fluxg_g']);
-          expect(signedAnswer.holding).to.not.have.any.keys('fluxh_h', 'fluxg_g');
+          expect(holdings.holding).to.not.have.any.keys('fluxh_h', 'fluxg_g');
         });
 
         it('leaves a writable folder out of both, whatever its state', async () => {
           globalState.folderStates.set('fluxw_w', { state: 'notLookedAt' });
 
-          const result = await appQueryService.promotedFolderHoldings({ body: signed() });
+          const result = await appQueryService.promotedFolderHoldings({ body: {} });
 
           expect(result.notLookedAt).to.deep.equal([]);
           expect(result.holding).to.not.have.property('fluxw_w');
@@ -1446,7 +1309,7 @@ describe('appQueryService tests', () => {
         messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
         peerIdentityServiceStub.answerSealer.returns(() => Promise.reject(new Error('This node cannot sign as itself')));
 
-        const result = await appQueryService.promotedFolderHoldings({ body: signed() });
+        const result = await appQueryService.promotedFolderHoldings({ body: {} });
 
         expect(result).to.deep.equal({ status: 'error', data: { message: 'This node cannot sign as itself' } });
       });

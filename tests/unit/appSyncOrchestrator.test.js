@@ -423,7 +423,7 @@ describe('AppSyncOrchestrator', () => {
 
       expect(peers[2].send.called, 'a peer the list shows nothing at was asked').to.equal(false);
       for (const peer of peers.slice(0, 2)) {
-        expect(peer.send.callCount).to.equal(4);
+        expect(peer.send.callCount).to.equal(5);
         const types = peer.send.args.map(([frame]) => {
           const decoded = codec.decodeSignedSyncRequest(frame);
           expect(decoded).to.include({
@@ -432,7 +432,7 @@ describe('AppSyncOrchestrator', () => {
           expect(signedTexts).to.include(codec.buildSyncSignatureMessageV2(decoded.type, 0, decoded.requestTimestamp, FROM, decoded.to));
           return decoded.type;
         });
-        expect(types).to.have.members([0x20, 0x21, 0x22, 0x23]);
+        expect(types).to.have.members([0x20, 0x21, 0x22, 0x23, 0x24]);
       }
     });
 
@@ -2039,7 +2039,7 @@ describe('AppSyncOrchestrator', () => {
       peerEmitter.emit('peerConnected', peers[0].key, 99);
       await clock.tickAsync(0);
 
-      for (const peer of peers) expect(peer.send.callCount, 'a peer was left marked asked by a pass that sent nothing').to.equal(4);
+      for (const peer of peers) expect(peer.send.callCount, 'a peer was left marked asked by a pass that sent nothing').to.equal(5);
       await orchestrator.stop();
     });
 

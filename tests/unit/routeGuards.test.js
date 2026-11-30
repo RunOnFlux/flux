@@ -29,6 +29,7 @@ const {
   requireInstallErrorsReady,
   requireInstallingLocationsReady,
   requireLocationsReady,
+  requireNetworkState,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
@@ -38,6 +39,7 @@ const {
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const bootDeadline = require('../../ZelBack/src/services/utils/bootDeadline');
 const upnpd = require('../../ZelBack/src/services/upnpd');
+const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 
@@ -468,6 +470,42 @@ describe('routeGuards', () => {
     it('answers once the node holds policy it may act on', async () => {
       globalState.policyReady = true;
       const res = await get('/apps/redeploy/myapp');
+      expect(res.status).to.equal(200);
+      expect(handlerCalls).to.equal(1);
+    });
+  });
+
+  describe('requireNetworkState', () => {
+    let app;
+    let handlerCalls;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      app = express();
+      app.post('/apps/folderrecords', requireNetworkState, (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success' });
+      });
+    });
+
+    afterEach(() => sinon.restore());
+
+    // A peer reads a request held open past its timeout as this node being gone.
+    it('answers 503 with a Retry-After at once, before the node list has arrived', async () => {
+      sinon.stub(networkStateService, 'isReady').returns(false);
+
+      const res = await request(app).post('/apps/folderrecords');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.match(/^\d+$/);
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('lets the request through once the node list has arrived', async () => {
+      sinon.stub(networkStateService, 'isReady').returns(true);
+
+      const res = await request(app).post('/apps/folderrecords');
+
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);
     });
