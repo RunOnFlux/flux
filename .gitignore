@@ -404,5 +404,3 @@ ZelBack/config/local.js
 ZelBack/config/local-*.js
 # static busybox for app containers a suite needs tools inside (built via test-infra/busybox-fixture/build.sh)
 test-infra/busybox-fixture/busybox
-# flux-spec vendored for harness image builds (test-infra/flux-spec/vendor.sh)
-test-infra/flux-spec/dist/
