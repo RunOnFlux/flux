@@ -12,7 +12,8 @@
  * (view scope), the control route GET /apps/appstop (control scope, refused before it
  * acts), the team change GET /apps/checkhashes, which only queues a hash check. Node C
  * holds no app and is named by no approval. A file job a grant caller starts is theirs:
- * another owner reading it is told it does not exist.
+ * another owner reading it is told it does not exist. A global command an owner's grant
+ * sends to A stops the app on A and is sent nowhere else.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -22,7 +23,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { execInContainer } from '../framework/container.js';
 import { volumeRoot } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { waitFor } from '../framework/wait.js';
+import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import { controlFetch } from '../framework/control-fetch.js';
 import { appOwnerKey, fluxTeamKey, otherOwnerKeys } from '../framework/keys.js';
@@ -122,6 +123,27 @@ describe('what a verified grant caller may do', function () {
       const res = await get(owner, A, HASH_CHECK);
       expect(res.status).to.equal(200);
       expect(messageOf(res)).to.equal(UNAUTHORISED);
+    });
+
+    // Its grant is signed for one node, so a global command runs there and is sent to
+    // no other node holding the app; its client signs one request per node.
+    it('runs a global command on the node it signed for, and on no other', async function () {
+      this.timeout(180000);
+      const identifier = `${appName}_${appName}`;
+      const stoppedHere = (d) => d.identifier === identifier && d.action === 'stopped';
+      const markA = env.clients[A].getLastEventId();
+      const markB = env.clients[B].getLastEventId();
+
+      const res = await get(owner, A, `/apps/appstop/${appName}/true`);
+      expect(res.status, JSON.stringify(res.data)).to.equal(200);
+
+      await env.clients[A].waitForEvent('reconciler:actuated', stoppedHere, 60000, { afterId: markA });
+      await assertNoEvent(env.clients[B], 'reconciler:actuated', stoppedHere, 20000, { afterId: markB });
+
+      const markStart = env.clients[A].getLastEventId();
+      await get(owner, A, `/apps/appstart/${appName}`);
+      await env.clients[A].waitForEvent('reconciler:actuated',
+        (d) => d.identifier === identifier && d.action === 'started', 60000, { afterId: markStart });
     });
   });
 
