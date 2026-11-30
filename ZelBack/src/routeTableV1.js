@@ -337,6 +337,11 @@ module.exports = [
   // environmentParameters and repoauth included, encrypted to a session key the
   // caller supplies.
   { method: 'get', path: '/apps/updatetolatestspecs/:appname', auth: APP_OWNER, module: registryManager, fn: 'updateApplicationSpecificationAPI' },
+  // An enterprise app's specification decrypted is its owner's alone: a partly
+  // redacted one written back as an update would blank its secrets. Registered ahead
+  // of the route below, which never decrypts. The `/true` path flag is to become an
+  // endpoint of its own, with the frontend, both MCP servers and games-website.
+  { method: 'get', path: '/apps/appspecifications/:appname/true', guards: ['requireRegistryReady'], auth: APP_OWNER, module: registryManager, fn: 'getApplicationSpecificationDecryptedAPI' },
   { method: 'get', path: '/apps/appspecifications/:appname/:decrypt?', guards: ['requireRegistryReady'], auth: ANYONE, module: registryManager, fn: 'getApplicationSpecificationAPI' },
   // Component names and their election mode, for the flux team: an owner reads
   // the specification itself, and the node operator is not a party to a

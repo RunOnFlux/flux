@@ -131,6 +131,7 @@ const POLICY = {
   'GET /apps/globalappsspecifications/:hash?/:owner?/:appname?': 'public',
   'GET /apps/latestspecificationversion': 'public',
   'GET /apps/updatetolatestspecs/:appname': 'appowner app=appname',
+  'GET /apps/appspecifications/:appname/true': 'appowner app=appname',
   'GET /apps/appspecifications/:appname/:decrypt?': 'public',
   'GET /apps/appcomponentnames/:appname?': 'fluxteam',
   'GET /apps/appowner/:appname?': 'public',
