@@ -253,6 +253,7 @@ async function prepareDatabaseSchema() {
     // an app's holders by their signed announcements, and each holder's own events
     { key: { 'data.apps.name': 1 }, name: 'announcements by the apps they name', partialFilterExpression: { type: 'apprunning' } },
     { key: { 'envelope.pubKey': 1, type: 1 }, name: 'events by signing key' },
+    { key: { 'envelope.from': 1, type: 1 }, name: 'events by signing collateral' },
     // the events of a type at given addresses
     { key: { type: 1, ip: 1, expireAt: 1 }, name: 'events of a type at addresses, by expiry' },
     // the reports and removals of one app, by its name lowercased

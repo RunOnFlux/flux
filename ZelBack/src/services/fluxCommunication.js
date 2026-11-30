@@ -58,7 +58,7 @@ const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
 const networkPath = require('./utils/networkPath');
 const { nodeSigner } = require('./utils/nodeSigner');
-const { signedBroadcast, signerName } = require('./utils/fluxBroadcastHelper');
+const { envelopeOf, signedBroadcast, signerName } = require('./utils/fluxBroadcastHelper');
 const { wellFormed } = require('./utils/broadcastShape');
 const globalState = require('./utils/globalState');
 const verifyPool = require('./utils/verifyPool');
@@ -701,11 +701,8 @@ async function recordOwnAddressMove(oldIp, newIp, broadcastedAt) {
     log.warn(`recordOwnAddressMove - this node cannot sign as itself; its move from ${oldIp} to ${newIp} is not recorded`);
     return;
   }
-  const {
-    version, timestamp, pubKey, signature,
-  } = JSON.parse(signed);
   await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, {
-    message: move, envelope: { version, timestamp, pubKey, signature },
+    message: move, envelope: envelopeOf(JSON.parse(signed)),
   });
   await messageStore.storeIPChangedMessage(move);
 }
@@ -775,12 +772,13 @@ function dropExpiredOwnMoves() {
 async function loadRecordedOwnMoves() {
   try {
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
-    const ownKey = await fluxNetworkHelper.getFluxNodePublicKey();
-    if (!ownKey) return;
+    // This node's moves were signed under its key in version 1, its collateral in version 2.
+    const own = [await fluxNetworkHelper.getFluxNodePublicKey(), await nodeCollateral.own()].filter(Boolean);
+    if (!own.length) return;
     const recorded = await registryManager.addressMovesTo(localSocketAddr);
     // eslint-disable-next-line no-restricted-syntax
     for (const [oldIp, { to, at, signer }] of recorded) {
-      if (signer === ownKey) addPendingOwnMove(oldIp, to, at);
+      if (own.includes(signer)) addPendingOwnMove(oldIp, to, at);
     }
     // Only a completed read counts: until then each connecting peer asks again.
     recordedLoaded = true;
@@ -941,7 +939,7 @@ function announceRecordedOwnMovesWhenConnected() {
 async function handleIPChangedMessage(message, fromIP, port) {
   try {
     noteOwnMoveHeardBack(hash(message.data));
-    const envelope = { version: message.version, timestamp: message.timestamp, pubKey: message.pubKey, signature: message.signature };
+    const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, { message: message.data, envelope });
     // storeIPChangedMessage answers true, false for a move too old to apply, or an
     // Error for one it refused - only true is a move worth passing on
@@ -970,7 +968,7 @@ async function handleAppRemovedMessage(message, fromIP, port) {
   try {
     // check if we have it any app running on that location and if yes, delete that information
     // rebroadcast message to the network if it's valid
-    const envelope = { version: message.version, timestamp: message.timestamp, pubKey: message.pubKey, signature: message.signature };
+    const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPREMOVED, { message: message.data, envelope });
     // storeAppRemovedMessage answers true, false for a removal too old to apply, or
     // an Error for one it refused - only true is a removal worth passing on
@@ -1016,7 +1014,7 @@ async function handleNodeSigtermMessage(message, fromIP, port) {
 
     log.info(`Found ${appsOnNode.length} apps for node ${ip}, updating expiration and rebroadcasting sigterm`);
 
-    const envelope = { version: message.version, timestamp: message.timestamp, pubKey: message.pubKey, signature: message.signature };
+    const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.SIGTERM, { message: message.data, envelope });
     fluxEventBus.publish('network:sigterm', { ip });
 
@@ -1181,9 +1179,11 @@ async function getNetworkPaths(req, res) {
 async function dispatchFluxMessage(msgObj, peerSocket) {
   const codes = peerSocket.closeCodes;
   const {
-    pubKey, timestamp, signature, version, data,
+    timestamp, signature, version, data,
     messageHashPresent, requestMessageHash,
   } = msgObj;
+  // Who signed it: a public key in version 1, a collateral with its certificate in version 2.
+  const signer = version === 2 && !msgObj.cert ? undefined : signerName(msgObj);
 
   if (messageHashPresent) {
     if (typeof messageHashPresent !== 'string' || messageHashPresent.length !== 40) {
@@ -1215,7 +1215,7 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     setImmediate(() => handleRequestMessageHash(requestMessageHash, peerSocket.ip, peerSocket.port));
     return;
   }
-  if (!pubKey || !timestamp || !signature || !version || !data) {
+  if (!signer || !timestamp || !signature || !version || !data) {
     try {
       log.info(`Invalid received from ${peerSocket.direction} peer ${peerSocket.key}. Closing connection`);
       peerSocket.close(codes.invalidMsg, 'Message not valid, disconnect');
@@ -1333,8 +1333,8 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Originator's node is not in the deterministic list — stale list or node went offline.
     // The relay peer is not at fault. Drop the message, don't punish the relay.
-    log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator pubkey ${pubKey} not found in node list`);
-    fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, pubKey, relay: peerSocket.key });
+    log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator ${signer} not found in node list`);
+    fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, signer, relay: peerSocket.key });
   } else {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);

@@ -1141,7 +1141,7 @@ async function moveHereAwaitsChain(ip) {
   for (const [from, { at, signer }] of moves) {
     // eslint-disable-next-line no-await-in-loop
     const node = await networkStateService.getFluxnodeBySocketAddress(from);
-    if (Date.now() - at < ADDRESS_MOVE_WAIT_MS && node && (!signer || node.pubkey === signer)) return true;
+    if (Date.now() - at < ADDRESS_MOVE_WAIT_MS && node && (!signer || registryManager.signedByNode(signer, node))) return true;
   }
   return false;
 }

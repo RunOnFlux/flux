@@ -21,6 +21,7 @@ const portReconciler = require('../portReconciler');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const messageStore = require('../appMessaging/messageStore');
+const { envelopeOf } = require('../utils/fluxBroadcastHelper');
 const nodeConfirmationService = require('../nodeConfirmationService');
 const { availableApps } = require('../appDatabase/registryManager');
 const { checkAndDecryptAppSpecs } = require('../utils/enterpriseHelper');
@@ -118,11 +119,8 @@ async function sendRemoval(message) {
   try {
     const signed = await fluxCommunicationMessagesSender.signBroadcast(message);
     if (!signed) return false;
-    const {
-      version, timestamp, pubKey, signature,
-    } = signed.message;
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPREMOVED, {
-      message, envelope: { version, timestamp, pubKey, signature },
+      message, envelope: envelopeOf(signed.message),
     });
     await messageStore.storeAppRemovedMessage(message);
     await fluxCommunicationMessagesSender.sendToAll(signed.serialised);

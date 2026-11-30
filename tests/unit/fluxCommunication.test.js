@@ -4164,6 +4164,8 @@ describe('fluxCommunication tests', () => {
       sinon.stub(registryManager, 'addressMovesTo').resolves(new Map());
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves(NEW);
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves('04own');
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/nodeCollateral'), 'own').resolves('tx-own:0');
     });
 
     afterEach(() => {
@@ -4281,6 +4283,15 @@ describe('fluxCommunication tests', () => {
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      heardBack('10.0.0.1:16127');
+    });
+
+    it('at startup, sends a recorded move this node signed in version 2, under its collateral', async () => {
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: 'tx-own:0' }]]));
+
+      fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       heardBack('10.0.0.1:16127');
@@ -4609,5 +4620,54 @@ describe('verifySyncRequest in version 2', () => {
     sinon.stub(fluxCommunicationUtils, 'certifiedSigner').resolves(null);
 
     expect(await fluxCommunication.verifySyncRequest(peer, request())).to.equal(false);
+  });
+});
+
+describe('a version 2 message from a peer', () => {
+  // eslint-disable-next-line global-require
+  const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
+  const peerSocket = () => ({
+    direction: 'inbound',
+    key: '10.0.0.9:16127',
+    ip: '10.0.0.9',
+    port: '16127',
+    closeCodes: { invalidMsg: 4016 },
+    close: sinon.spy(),
+    msgMap: new Map(),
+  });
+  const message = (fields = {}) => ({
+    version: 2,
+    timestamp: Date.now(),
+    from: `${'0b'.repeat(32)}:2`,
+    cert: Buffer.alloc(69, 1).toString('base64'),
+    signature: Buffer.alloc(65, 2).toString('base64'),
+    data: { type: 'fluxpolicyseq', version: 1, seq: 4 },
+    ...fields,
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('is verified as the broadcast it is, and does not close the connection for carrying no public key', async () => {
+    const verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast')
+      .resolves(fluxCommunicationUtils.VerifyResult.NODE_NOT_FOUND);
+    const socket = peerSocket();
+
+    await peerManager.messageDispatcher(message(), socket);
+
+    expect(verify.calledOnce).to.equal(true);
+    expect(socket.close.called).to.equal(false);
+  });
+
+  it('closes the connection when it names no certificate', async () => {
+    const verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast')
+      .resolves(fluxCommunicationUtils.VerifyResult.NODE_NOT_FOUND);
+    const socket = peerSocket();
+
+    await peerManager.messageDispatcher(message({ cert: undefined }), socket);
+
+    expect(verify.called).to.equal(false);
+    expect(socket.close.calledWith(4016)).to.equal(true);
   });
 });
