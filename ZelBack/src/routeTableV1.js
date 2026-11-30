@@ -78,6 +78,8 @@ const { NodeForm } = require('./services/nodeRequests/nodeRequest');
 // from a grant-authenticated team caller; a route a browser opens as a link (signedUrl)
 // may carry its grant in its URL.
 const ANYONE = Object.freeze({ privilege: PUBLIC, teamApproval: false });
+// A route anyone may call that answers which privilege its caller holds (routeBuilder).
+const REPORTS_PRIVILEGE = Object.freeze({ privilege: PUBLIC, reportsPrivilege: true, teamApproval: false });
 const SIGNED_IN = Object.freeze({ privilege: Privilege.USER, teamApproval: false });
 const OPERATOR = Object.freeze({ privilege: Privilege.NODE_OPERATOR, teamApproval: false });
 const OPERATOR_DOWNLOAD = Object.freeze({ privilege: Privilege.NODE_OPERATOR, teamApproval: false, signedUrl: true });
@@ -530,11 +532,11 @@ module.exports = [
   // POST PUBLIC methods route
   { method: 'post', path: '/id/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' },
   { method: 'post', path: '/id/providesign', auth: ANYONE, module: idService, fn: 'provideSign' },
-  { method: 'post', path: '/id/checkprivilege', auth: ANYONE, module: idService, fn: 'checkLoggedUser' },
+  { method: 'post', path: '/id/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' },
   { method: 'post', path: '/session/revoke', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
   { method: 'post', path: '/zelid/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' }, // DEPRECATED
   { method: 'post', path: '/zelid/providesign', auth: ANYONE, module: idService, fn: 'provideSign' }, // DEPRECATED
-  { method: 'post', path: '/zelid/checkprivilege', auth: ANYONE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
+  { method: 'post', path: '/zelid/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
   // The rendezvous a wallet posts to, addressed by the sites that open it.
   { method: 'get', path: '/payment/paymentrequest', auth: ANYONE, module: paymentRelayService, fn: 'paymentRequest' },
   { method: 'post', path: '/payment/verifypayment', bodyLimit: paymentRelayService.MAX_BODY_SIZE, auth: ANYONE, module: paymentRelayService, fn: 'receivePaymentCallback' },

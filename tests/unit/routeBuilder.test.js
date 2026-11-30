@@ -288,6 +288,70 @@ describe('routeBuilder', () => {
       });
     });
 
+    describe('a route that reports which privilege its caller holds', () => {
+      const REPORTS = Object.freeze({ privilege: PUBLIC, reportsPrivilege: true, teamApproval: false });
+      const LOGIN = { zelid: '1Caller', loginPhrase: 'p', signature: 's' };
+
+      beforeEach(() => {
+        handlers.privilege = (req, res) => res.json({ privilege: req.callerPrivilege });
+      });
+
+      const app = (prepare) => {
+        const reporting = express();
+        reporting.set('env', 'test');
+        if (prepare) reporting.use(prepare);
+        registerRoutes(reporting, [{
+          method: 'post', path: '/priv', auth: REPORTS, module: handlers, fn: 'privilege',
+        }]);
+        return reporting;
+      };
+      const holding = (held, credential) => sinon.stub(verificationHelper, 'verifyPrivilege')
+        .callsFake(async (privilege, auth) => held.includes(privilege) && auth === credential);
+
+      it('reads the login an older frontend sends in its body', async () => {
+        holding([Privilege.FLUX_TEAM], JSON.stringify(LOGIN));
+        const res = await request(app()).post('/priv').type('form').send(new URLSearchParams(LOGIN).toString());
+        expect(res.body).to.deep.equal({ privilege: Privilege.FLUX_TEAM });
+      });
+
+      it('reads a zelidauth header ahead of a login in the body', async () => {
+        holding([Privilege.USER], 'zelid=1Header&loginPhrase=p&signature=s');
+        const res = await request(app()).post('/priv').set('zelidauth', 'zelid=1Header&loginPhrase=p&signature=s')
+          .type('form').send(new URLSearchParams(LOGIN).toString());
+        expect(res.body).to.deep.equal({ privilege: Privilege.USER });
+      });
+
+      it('reads the caller a session grant verified', async () => {
+        const caller = new SessionCaller({ fluxid: '1Grant', team: false });
+        holding([Privilege.USER], caller);
+        const res = await request(app((req, _res, next) => {
+          req.sessionCaller = caller;
+          req.sessionContentDigest = crypto.createHash('sha256').digest();
+          next();
+        })).post('/priv');
+        expect(res.body).to.deep.equal({ privilege: Privilege.USER });
+      });
+
+      it('reports the highest privilege the caller holds', async () => {
+        holding([Privilege.USER, Privilege.FLUX_TEAM, Privilege.NODE_OPERATOR], JSON.stringify(LOGIN));
+        const res = await request(app()).post('/priv').type('form').send(new URLSearchParams(LOGIN).toString());
+        expect(res.body).to.deep.equal({ privilege: Privilege.NODE_OPERATOR });
+      });
+
+      it('reports none for a login missing a field, asking nothing', async () => {
+        const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+        const res = await request(app()).post('/priv').type('form').send('zelid=1Caller&loginPhrase=p');
+        expect(res.body).to.deep.equal({ privilege: null });
+        sinon.assert.notCalled(verify);
+      });
+
+      it('refuses to register it on a route that is not public', () => {
+        expect(() => chainFor({
+          method: 'post', path: '/x', auth: { privilege: Privilege.USER, reportsPrivilege: true, teamApproval: false }, module: handlers, fn: 'answer',
+        })).to.throw(/declares no valid auth/);
+      });
+    });
+
     describe('a route a Flux node calls', () => {
       const NODE = Object.freeze({
         privilege: [Privilege.FLUX_TEAM, Privilege.FLUX_NODE], nodeForms: [NodeForm.ADDRESSED], teamApproval: false,
