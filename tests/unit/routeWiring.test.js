@@ -178,6 +178,13 @@ describe('route wiring', () => {
     expect(table.length).to.be.greaterThan(100);
   });
 
+  // Deny by default: a route that does not say who may call it is refused at startup.
+  it('declares who may call every route', () => {
+    const undeclared = routeTable.filter((route) => route.auth?.privilege === undefined)
+      .map((route) => `${route.method} ${route.path}`);
+    expect(undeclared).to.deep.equal([]);
+  });
+
   describe('the ports a node holds', () => {
     // A POST rather than a guarded GET, and that is the point rather than an
     // oversight: it carries a signature, so the question is a body. Answering it
