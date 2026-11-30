@@ -5,7 +5,10 @@ const serviceHelper = require('../serviceHelper');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
 const verificationHelperUtils = require('../verificationHelperUtils');
-const { getSpec } = require('../utils/specLibs');
+const {
+  GRANT_LINE, SESSION_LIMITS, parseAuthorization, parseLine, splitSignedUrl,
+} = require('@runonflux/flux-spec');
+const { verifySessionRequest } = require('@runonflux/flux-spec-backend');
 const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
 const globalState = require('../utils/globalState');
@@ -71,16 +74,15 @@ function refuse(res, status, message, name = 'Unauthorized') {
  * Whether the grant a request carries is a team Flux ID's, read before the
  * request is verified so the verification knows whether to ask for an approval.
  * An unreadable credential answers false; the verification then refuses it.
- * @param {object} spec the flux-spec namespace
  * @param {import('express').Request} req
  * @param {'header'|'url'} form
  * @returns {boolean}
  */
-function presentsTeamGrant(spec, req, form) {
+function presentsTeamGrant(req, form) {
   const credential = form === 'header'
-    ? spec.parseAuthorization(req.headers.authorization)
-    : spec.splitSignedUrl(req.originalUrl)?.credential;
-  const grant = credential && spec.parseLine(credential.grant, spec.GRANT_LINE);
+    ? parseAuthorization(req.headers.authorization)
+    : splitSignedUrl(req.originalUrl)?.credential;
+  const grant = credential && parseLine(credential.grant, GRANT_LINE);
   return Boolean(grant) && teamFluxIds().some((id) => sameIdentity(id, grant.fields.fluxid));
 }
 
@@ -108,8 +110,7 @@ function authenticateFor(route) {
       return;
     }
     try {
-      const spec = await getSpec();
-      const result = await spec.verifySessionRequest(
+      const result = await verifySessionRequest(
         { method: req.method, target: req.originalUrl, headers: req.headers },
         {
           now: Date.now(),
@@ -120,14 +121,14 @@ function authenticateFor(route) {
           revocationCutoff: sessionStores.revocationCutoff,
           issuedFrom,
           deferDelegation: true,
-          requireApproval: route.auth.teamApproval && presentsTeamGrant(spec, req, form),
+          requireApproval: route.auth.teamApproval && presentsTeamGrant(req, form),
         },
       );
       if (!result.ok) {
         refuse(res, STATUS_FOR[result.reason] || 401, result.message);
         return;
       }
-      if (!await sessionStores.recordNonce(result.replayKey, spec.SESSION_LIMITS.window)) {
+      if (!await sessionStores.recordNonce(result.replayKey, SESSION_LIMITS.window)) {
         refuse(res, 401, 'This request has already been received');
         return;
       }

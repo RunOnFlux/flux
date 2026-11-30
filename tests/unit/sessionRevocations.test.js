@@ -1,23 +1,22 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const { load } = require('@runonflux/flux-spec-cjs');
+const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE, parseLine } = require('@runonflux/flux-spec');
+const { buildDelegationRevocation, buildGrant, buildGrantRevocation, newNonce, p2pkhAddressOf, rawSessionSigner, signLine } = require('@runonflux/flux-spec-crypto');
 const sessionRevocations = require('../../ZelBack/src/services/sessionGrants/sessionRevocations');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
 const sessionLog = require('../../ZelBack/src/services/sessionGrants/sessionLog');
 const fluxCommunicationMessagesSender = require('../../ZelBack/src/services/fluxCommunicationMessagesSender');
 
 describe('session revocations', () => {
-  let spec;
   let owner;
   let other;
 
-  before(async () => {
-    spec = await load();
+  before(() => {
     owner = { kind: 'btc', privateKey: new Uint8Array(32).fill(31) };
-    owner.address = spec.p2pkhAddressOf(owner.privateKey);
+    owner.address = p2pkhAddressOf(owner.privateKey);
     other = { kind: 'btc', privateKey: new Uint8Array(32).fill(32) };
-    other.address = spec.p2pkhAddressOf(other.privateKey);
+    other.address = p2pkhAddressOf(other.privateKey);
   });
 
   beforeEach(() => {
@@ -31,14 +30,14 @@ describe('session revocations', () => {
   });
 
   const grantRevocation = (wallet = owner, signer = wallet) => {
-    const line = spec.buildGrantRevocation({ network: config.network, fluxid: wallet.address });
-    return { line, sig: spec.signLine(line, signer) };
+    const line = buildGrantRevocation({ network: config.network, fluxid: wallet.address });
+    return { line, sig: signLine(line, signer) };
   };
   const delegationRevocation = () => {
-    const line = spec.buildDelegationRevocation({
-      network: config.network, fluxid: owner.address, id: spec.newNonce(), expires: Date.now() + 86_400_000,
+    const line = buildDelegationRevocation({
+      network: config.network, fluxid: owner.address, id: newNonce(), expires: Date.now() + 86_400_000,
     });
-    return { line, sig: spec.signLine(line, owner) };
+    return { line, sig: signLine(line, owner) };
   };
 
   describe('recordRevocation', () => {
@@ -48,13 +47,13 @@ describe('session revocations', () => {
       sinon.assert.calledOnce(sessionStores.recordGrantRevocation);
       const [fluxid, before, kept] = sessionStores.recordGrantRevocation.firstCall.args;
       expect(fluxid).to.equal(owner.address);
-      expect(before).to.equal(spec.parseLine(signed.line, spec.GRANT_REVOKE_LINE).fields.before);
+      expect(before).to.equal(parseLine(signed.line, GRANT_REVOKE_LINE).fields.before);
       expect(kept).to.deep.equal(signed);
     });
 
     it('records a delegation revocation under its owner, id and expiry', async () => {
       const signed = delegationRevocation();
-      const { fields } = spec.parseLine(signed.line, spec.DELEGATION_REVOKE_LINE);
+      const { fields } = parseLine(signed.line, DELEGATION_REVOKE_LINE);
       expect(await sessionRevocations.recordRevocation(signed)).to.deep.equal({ outcome: 'recorded' });
       sinon.assert.calledOnceWithExactly(sessionStores.recordDelegationRevocation, owner.address, fields.id, fields.expires, signed);
     });
@@ -78,11 +77,11 @@ describe('session revocations', () => {
     });
 
     it('refuses a line that is not a revocation, and a body that is not a line and signature', async () => {
-      const { keyid } = spec.rawSessionSigner('Ed25519', new Uint8Array(32).fill(33));
-      const grant = spec.buildGrant({
+      const { keyid } = rawSessionSigner('Ed25519', new Uint8Array(32).fill(33));
+      const grant = buildGrant({
         network: config.network, fluxid: owner.address, keyid, lifetimeMs: 60_000,
       }).line;
-      expect((await sessionRevocations.recordRevocation({ line: grant, sig: spec.signLine(grant, owner) })).outcome).to.equal('refused');
+      expect((await sessionRevocations.recordRevocation({ line: grant, sig: signLine(grant, owner) })).outcome).to.equal('refused');
       expect((await sessionRevocations.recordRevocation({ line: 42 })).outcome).to.equal('refused');
       expect((await sessionRevocations.recordRevocation(undefined)).outcome).to.equal('refused');
     });
