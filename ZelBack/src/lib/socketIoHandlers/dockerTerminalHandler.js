@@ -92,9 +92,9 @@ async function dockerTerminalHandler(socket) {
   };
 
   socket.on('exec', async (zelidauth, nameOrId, dockerCmd, dockerEnv, dockerUser) => {
-    // Ahead of everything, because this namespace takes no middleware: the five
-    // arguments are whatever an unauthenticated client serialised, and nothing
-    // upstream makes them strings the way node's http parser does for a header.
+    // Ahead of everything: the five arguments are whatever the client serialised,
+    // and nothing upstream makes them strings the way node's http parser does for
+    // a header.
     //
     // nameOrId is split to name the app below, and a throw in an async socket.io
     // listener is a rejection nobody handles - it reached apiServer's
@@ -108,10 +108,16 @@ async function dockerTerminalHandler(socket) {
       socket.emit('error', 'No container specified.');
       return;
     }
-    if (typeof zelidauth !== 'string') {
+    // A grant-authenticated connection's caller is the one its handshake proved
+    // (sessionSockets); any other carries zelidauth with each event.
+    const caller = socket.data?.sessionCaller ?? zelidauth;
+    if (!socket.data?.sessionCaller && typeof zelidauth !== 'string') {
       socket.emit('error', 'Not authorized.');
       return;
     }
+    // Analytics takes the zelidauth this event was authorised by, and none from a
+    // grant-authenticated connection, whose argument nothing verifies.
+    const analyticsAuth = socket.data?.sessionCaller ? null : zelidauth;
     if (session.claimed) {
       socket.emit('error', 'This connection already has a terminal.');
       return;
@@ -146,7 +152,7 @@ async function dockerTerminalHandler(socket) {
       // hid an interactive root shell from a search for the privilege it needed.
       const authorized = await verificationHelper.verifyPrivilege(
         Privilege.APP_OWNER_OR_FLUX_TEAM,
-        zelidauth,
+        caller,
         { appName: mainAppName },
       );
       if (authorized !== true) {
@@ -176,8 +182,8 @@ async function dockerTerminalHandler(socket) {
         return;
       }
 
-      trackTerminalSession(zelidauth, analyticsAppName, 'open', clientIp, component);
-      session.opened = { zelidauth, appName: analyticsAppName, component };
+      trackTerminalSession(analyticsAuth, analyticsAppName, 'open', clientIp, component);
+      session.opened = { zelidauth: analyticsAuth, appName: analyticsAppName, component };
 
       const cmd = {
         AttachStdout: true,

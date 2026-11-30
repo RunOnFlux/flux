@@ -427,9 +427,9 @@ async function appLogsHandler(socket) {
   });
 
   socket.on('subscribe', async (zelidauth, nameOrId) => {
-    // Ahead of everything, because this namespace takes no middleware: both
-    // arguments are whatever an unauthenticated client serialised, and nothing
-    // upstream makes them strings the way node's http parser does for a header.
+    // Ahead of everything: both arguments are whatever the client serialised, and
+    // nothing upstream makes them strings the way node's http parser does for a
+    // header.
     //
     // zelidauth is refused here rather than at verifyPrivilege, which throws a
     // TypeError for a non-string on purpose: that TypeError says our own code
@@ -439,7 +439,10 @@ async function appLogsHandler(socket) {
       socket.emit('error', 'No container specified.');
       return;
     }
-    if (typeof zelidauth !== 'string') {
+    // A grant-authenticated connection's caller is the one its handshake proved
+    // (sessionSockets); any other carries zelidauth with each event.
+    const caller = socket.data?.sessionCaller ?? zelidauth;
+    if (!socket.data?.sessionCaller && typeof zelidauth !== 'string') {
       socket.emit('error', 'Not authorized.', nameOrId);
       return;
     }
@@ -502,7 +505,7 @@ async function appLogsHandler(socket) {
       // so this stream carries a privilege a sweep can find.
       const authorized = await verificationHelper.verifyPrivilege(
         Privilege.APP_OWNER_OR_FLUX_TEAM,
-        zelidauth,
+        caller,
         { appName: mainAppName },
       );
       if (authorized !== true) {
