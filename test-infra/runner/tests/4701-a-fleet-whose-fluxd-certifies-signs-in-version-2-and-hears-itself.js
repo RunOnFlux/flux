@@ -10,6 +10,10 @@
  * network whose floor has reached the release does. Every node is Arcane, so its
  * links authenticate and every message after the handshake is sealed.
  *
+ * An app is registered through the subject's own door, unpaid: its admitting frame
+ * is signed in version 2, and every node stores the message under the subject's
+ * collateral.
+ *
  * The forgery is a real runtime key's signature under a well-formed certificate
  * for a listed node's collateral, made by a key that is not that node's: it fails
  * only at the certificate's signer, the check this property rests on. It arrives
@@ -24,6 +28,9 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
+import { buildAppSpec, registerApp } from '../framework/app-helper.js';
+import { nodeKey } from '../framework/keys.js';
+import { dbClient } from '../framework/db-client.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { freshKey, version2Broadcast } from '../framework/runtime-key.js';
 import { waitFor } from '../framework/wait.js';
@@ -135,6 +142,22 @@ describe('a fleet whose fluxd certifies signs in version 2 and hears itself', fu
       expect(events.some((e) => e.event === 'peers:linkAuthenticated'), `node ${i} authenticated a link`).to.equal(true);
       const closedForWhatItGot = events.filter((e) => e.event === 'peers:removed' && INVALID_MSG.includes(e.data?.closeCode));
       expect(closedForWhatItGot, `node ${i} closed a connection for a message`).to.deep.equal([]);
+    });
+  });
+
+  it('an app registered through a node is admitted under that node\'s collateral, and every node holds it', async function () {
+    this.timeout(120000);
+    const spec = buildAppSpec({ name: `e2erkreg${Date.now()}` });
+    const result = await registerApp(env.clients[SUBJECT].url, nodeKey(1), spec);
+    expect(result.status, JSON.stringify(result.data)).to.equal('success');
+    let rows = [];
+    await waitFor(async () => {
+      rows = await Promise.all(REAL.map((i) => dbClient(i + 1).pendingMessage(result.data)));
+      return rows.every(Boolean);
+    }, { timeout: 60000, interval: 2000, label: 'every node holds the pending message' });
+    rows.forEach((row, i) => {
+      expect(row.originKey, `node ${i}`).to.equal(collateralOf(SUBJECT));
+      expect(row.origin, `node ${i}`).to.include({ version: 2, from: collateralOf(SUBJECT) });
     });
   });
 
