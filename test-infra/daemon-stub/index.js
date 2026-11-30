@@ -144,6 +144,10 @@ try {
 }
 // Node IPs whose fluxd certifies.
 const certifyingNodes = new Set();
+// By node IP: how long the certificates fluxd gives it last, in seconds, where not CERTIFICATE_LIFE_S.
+const certificateLives = new Map();
+// Node IPs whose fluxd refuses to certify, as one whose key store will not sign does.
+const certifyRefused = new Set();
 // A node key set but not yet in force, by node IP: {pubkey, privkey, since}.
 const pendingNodeKeys = new Map();
 
@@ -401,10 +405,11 @@ const rpcHandlers = {
     if (typeof runtimeKey !== 'string' || !/^0[23][0-9a-f]{64}$/.test(runtimeKey)) {
       throw rpcError(-8, 'not a compressed public key');
     }
+    if (certifyRefused.has(ip)) throw rpcError(-1, 'the key store did not sign');
     const node = nodeBySourceIp(sourceIp);
     const privateKey = node && privateKeyOf.get(node.pubkey);
     if (!privateKey) throw rpcError(-1, 'this daemon holds no node key');
-    const notAfter = Math.floor(Date.now() / 1000) + CERTIFICATE_LIFE_S;
+    const notAfter = Math.floor(Date.now() / 1000) + (certificateLives.get(ip) ?? CERTIFICATE_LIFE_S);
     const answer = {
       collateral: `${node.txhash}:${Number(node.outidx)}`,
       node_pubkey: node.pubkey,
@@ -1630,6 +1635,23 @@ control.post('/certifying', (req, res) => {
   res.json({ certifying: [...certifyingNodes] });
 });
 
+// The certificates the node's fluxd gives last {seconds}; null restores the default.
+control.post('/certificate-life/:ip', (req, res) => {
+  const { ip } = req.params;
+  const seconds = req.body?.seconds;
+  if (seconds === null || seconds === undefined) certificateLives.delete(ip);
+  else certificateLives.set(ip, Number(seconds));
+  res.json({ ip, seconds: certificateLives.get(ip) ?? CERTIFICATE_LIFE_S });
+});
+
+// The node's fluxd refuses to certify ({refused: true}) or certifies again ({refused: false}).
+control.post('/certify-refused/:ip', (req, res) => {
+  const { ip } = req.params;
+  if (req.body?.refused) certifyRefused.add(ip);
+  else certifyRefused.delete(ip);
+  res.json({ ip, refused: certifyRefused.has(ip) });
+});
+
 // A node's owner sets new keys: {privkey} becomes the node's pending node key, listed
 // from this height, and certifies beside the key in force until it comes into force.
 control.post('/node-key/:ip/pending', (req, res) => {
@@ -1682,6 +1704,8 @@ control.post('/node-key/:ip/replace', (req, res) => {
 control.post('/reset', (req, res) => {
   nodeStatusOverrides.clear();
   certifyingNodes.clear();
+  certificateLives.clear();
+  certifyRefused.clear();
   pendingNodeKeys.clear();
   daemonsBehind.clear();
   reportedAddresses.clear();

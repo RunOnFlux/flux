@@ -430,6 +430,27 @@ export async function bringNodeKeyIntoForce(ip) {
 }
 
 /**
+ * The certificates the node at `ip`'s fluxd gives last `seconds`; null restores fluxd's seven days.
+ * @param {string} ip
+ * @param {number|null} seconds
+ * @returns {Promise<{ip: string, seconds: number}>}
+ */
+export async function setCertificateLife(ip, seconds) {
+  return post(`/certificate-life/${ip}`, { seconds });
+}
+
+/**
+ * The node at `ip`'s fluxd refuses to certify, as one whose key store will not sign does, or
+ * certifies again.
+ * @param {string} ip
+ * @param {boolean} refused
+ * @returns {Promise<{ip: string, refused: boolean}>}
+ */
+export async function setCertifyRefused(ip, refused) {
+  return post(`/certify-refused/${ip}`, { refused });
+}
+
+/**
  * The node at `ip`'s key is replaced with no pending phase, as a fluxd whose key
  * change wait is 0 does: the list shows `privkey`'s public key from now on.
  * @param {string} ip
