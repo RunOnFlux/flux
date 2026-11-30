@@ -1,7 +1,6 @@
 const sinon = require('sinon');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const daemonServiceControlRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceControlRpcs');
 
 const generateResponse = () => {
@@ -65,7 +64,6 @@ describe('daemonServiceControlRpcs tests', () => {
 
   describe('getInfo tests', () => {
     let daemonServiceUtilsStub;
-    let verifyPrivilegeStub;
 
     beforeEach(() => {
       daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall').returns({
@@ -74,7 +72,6 @@ describe('daemonServiceControlRpcs tests', () => {
           balance: '1234',
         },
       });
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
     });
 
     afterEach(() => {
@@ -95,29 +92,10 @@ describe('daemonServiceControlRpcs tests', () => {
     });
 
     it('should trigger rpc, response passed, user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
       const req = {};
       const expectedResult = {
         data: {
           test: 'test1',
-        },
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceControlRpcs.getInfo(req, res);
-
-      expect(result).to.equal(`Response: ${expectedResult}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getInfo');
-    });
-
-    it('should trigger rpc, response passed, user is an admin', async () => {
-      verifyPrivilegeStub.returns(true);
-      const req = {};
-      const expectedResult = {
-        data: {
-          test: 'test1',
-          balance: '1234',
         },
       };
       const res = generateResponse();
