@@ -14,6 +14,11 @@ const {
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
 const { authenticateFor } = require('./services/sessionGrants/sessionAuth');
+const verificationHelper = require('./services/verificationHelper');
+const messageHelper = require('./services/messageHelper');
+const {
+  Privilege, APP_SCOPED, PUBLIC, authOf,
+} = require('./services/utils/privileges');
 
 /**
  * Registers a route table on an express app or router.
@@ -21,8 +26,13 @@ const { authenticateFor } = require('./services/sessionGrants/sessionAuth');
  * A route is data: its method and path, its guards by name, its cache, its
  * limit by name, and its handler as a service module and the name of the
  * function in it. Each route is registered as its guards in order, then the
- * session grant check (sessionAuth), then the cache, then the limit, then the
- * handler, so a cached answer is served without taking a place under the limit.
+ * session grant check (sessionAuth), then its authorisation, then the cache, then
+ * the limit, then the handler, so no handler runs for a caller its route does not
+ * admit and a cached answer is served without taking a place under the limit.
+ *
+ * A route's `auth` declares who may call it: `privilege`, one Privilege, a list of
+ * them (any admits), or PUBLIC; for an app-scoped privilege, `app` names the field
+ * (URL, query or body) that names the app. A route that declares none is refused.
  *
  * The handler is read from its module on every request, so what the module
  * exports at that moment answers. Registration refuses a route whose guard or
@@ -75,6 +85,18 @@ function routeName(route) {
 /** The delegation scopes an app route may admit. */
 const SCOPES = Object.freeze(['view', 'control', 'files', 'console']);
 
+const PRIVILEGES = new Set(Object.values(Privilege));
+
+/**
+ * The privileges a route declares, as a list; empty for a public route.
+ * @param {object} auth a route's `auth`
+ * @returns {string[]}
+ */
+function privilegesOf(auth) {
+  if (auth.privilege === PUBLIC) return [];
+  return Array.isArray(auth.privilege) ? auth.privilege : [auth.privilege];
+}
+
 /**
  * Refuses a route whose `auth` is not a declaration routeBuilder understands.
  * @param {object} route a route table entry
@@ -85,8 +107,48 @@ function assertAuth(route) {
     && typeof auth.teamApproval === 'boolean'
     && (auth.scope === undefined || SCOPES.includes(auth.scope))
     && (auth.signedUrl === undefined || auth.signedUrl === true)
-    && Object.keys(auth).every((key) => ['teamApproval', 'scope', 'signedUrl'].includes(key));
+    && (auth.privilege === PUBLIC
+      || (privilegesOf(auth).length > 0 && privilegesOf(auth).every((privilege) => PRIVILEGES.has(privilege))))
+    && (auth.app === undefined || auth.app === 'appname')
+    && privilegesOf(auth).some((privilege) => APP_SCOPED.includes(privilege)) === (auth.app !== undefined)
+    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl'].includes(key));
   if (!valid) throw new Error(`route ${routeName(route)} declares no valid auth`);
+}
+
+/**
+ * The app a request names in `field` (its URL, query or body), a container name
+ * (`flux<component>_<app>`) reduced to the app.
+ * @param {import('express').Request} req
+ * @param {string} field
+ * @returns {string}
+ */
+function appNameOf(req, field) {
+  const named = req.params?.[field] || req.query?.[field] || req.body?.[field] || '';
+  if (typeof named !== 'string') return '';
+  return named.split('_')[1] || named;
+}
+
+/**
+ * The authorisation step of a route that is not public: the caller must hold one of
+ * its privileges, against the app the request names where the privilege is the app's.
+ * @param {object} route a route table entry
+ * @returns {Function|null} express middleware, or null for a public route
+ */
+function authoriseFor(route) {
+  const privileges = privilegesOf(route.auth);
+  if (!privileges.length) return null;
+  return async function authorise(req, res, next) {
+    const auth = authOf(req);
+    for (const privilege of privileges) {
+      const options = APP_SCOPED.includes(privilege) ? { appName: appNameOf(req, route.auth.app) } : {};
+      // eslint-disable-next-line no-await-in-loop
+      if (await verificationHelper.verifyPrivilege(privilege, auth, options) === true) {
+        next();
+        return;
+      }
+    }
+    res.json(messageHelper.errUnauthorizedMessage());
+  };
 }
 
 /**
@@ -116,6 +178,8 @@ function chainFor(route) {
     return guard;
   });
   chain.push(authenticateFor(route));
+  const authorise = authoriseFor(route);
+  if (authorise) chain.push(authorise);
   if (route.cache) chain.push(cache(route.cache));
   if (route.limit) {
     const limit = LIMITS[route.limit];

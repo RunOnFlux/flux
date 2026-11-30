@@ -71,129 +71,138 @@ const uplinkService = require('./services/uplinkService');
 const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 const sessionRevocations = require('./services/sessionGrants/sessionRevocations');
+const { Privilege, PUBLIC } = require('./services/utils/privileges');
 
-// A team caller needs no approval here.
-const NO_APPROVAL = Object.freeze({ teamApproval: false });
-// A change: a team caller makes it only with a wallet-signed approval.
-const TEAM_APPROVAL = Object.freeze({ teamApproval: true });
+// Who may call each route. A team change (teamApproval) needs a wallet-signed approval
+// from a grant-authenticated team caller; a route a browser opens as a link (signedUrl)
+// may carry its grant in its URL.
+const ANYONE = Object.freeze({ privilege: PUBLIC, teamApproval: false });
+const SIGNED_IN = Object.freeze({ privilege: Privilege.USER, teamApproval: false });
+const OPERATOR = Object.freeze({ privilege: Privilege.NODE_OPERATOR, teamApproval: false });
+const OPERATOR_DOWNLOAD = Object.freeze({ privilege: Privilege.NODE_OPERATOR, teamApproval: false, signedUrl: true });
+const OPERATOR_OR_TEAM = Object.freeze({ privilege: Privilege.NODE_OPERATOR_OR_FLUX_TEAM, teamApproval: false });
+const TEAM = Object.freeze({ privilege: Privilege.FLUX_TEAM, teamApproval: false });
+const TEAM_CHANGE = Object.freeze({ privilege: Privilege.FLUX_TEAM, teamApproval: true });
+const APP_OWNER = Object.freeze({ privilege: Privilege.APP_OWNER, app: 'appname', teamApproval: false });
 /**
- * An app route a delegation within `scope` admits.
- * @param {'view'|'control'|'files'|'console'} scope
+ * A route on the app its `appname` names, for its owner or the flux team, and for a
+ * delegate within `scope` where one is given.
+ * @param {'view'|'control'|'files'|'console'|undefined} scope
  * @param {boolean} teamApproval
- * @returns {{scope: string, teamApproval: boolean}}
+ * @returns {object}
  */
-const app = (scope, teamApproval) => Object.freeze({ scope, teamApproval });
-// A file download a browser opens as a link: it may carry its grant as a signed URL.
-const DOWNLOAD = Object.freeze({ teamApproval: false, signedUrl: true });
+const app = (scope, teamApproval) => Object.freeze({
+  privilege: Privilege.APP_OWNER_OR_FLUX_TEAM, app: 'appname', ...(scope ? { scope } : {}), teamApproval,
+});
 /**
  * An app file download a delegation within `scope` admits, which may carry its grant as a signed URL.
  * @param {'view'|'control'|'files'|'console'} scope
- * @returns {{scope: string, teamApproval: boolean, signedUrl: boolean}}
+ * @returns {object}
  */
-const download = (scope) => Object.freeze({ scope, teamApproval: false, signedUrl: true });
+const download = (scope) => Object.freeze({ ...app(scope, false), signedUrl: true });
 
 module.exports = [
   // GET PUBLIC methods
-  { method: 'get', path: '/daemon/help/:command?', cache: '1 hour', auth: NO_APPROVAL, module: daemonServiceControlRpcs, fn: 'help' }, // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
-  { method: 'get', path: '/daemon/getinfo', auth: NO_APPROVAL, module: daemonServiceControlRpcs, fn: 'getInfo' },
-  { method: 'get', path: '/daemon/getfluxnodestatus', cache: '60 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' },
-  { method: 'get', path: '/daemon/getzelnodestatus', cache: '60 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' }, // DEPRECATED
-  { method: 'get', path: '/daemon/listfluxnodes/:filter?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
-  { method: 'get', path: '/daemon/listzelnodes/:filter?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
-  { method: 'get', path: '/daemon/viewdeterministicfluxnodelist/:filter?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
-  { method: 'get', path: '/daemon/viewdeterministiczelnodelist/:filter?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
-  { method: 'get', path: '/daemon/getfluxnodecount', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' },
-  { method: 'get', path: '/daemon/getzelnodecount', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' }, // DEPRECATED
-  { method: 'get', path: '/daemon/getdoslist', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getDOSList' },
-  { method: 'get', path: '/daemon/getstartlist', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getStartList' },
-  { method: 'get', path: '/daemon/fluxnodecurrentwinner', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'fluxNodeCurrentWinner' },
-  { method: 'get', path: '/daemon/getbestblockhash', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBestBlockHash' },
-  { method: 'get', path: '/daemon/getblock/:hashheight?/:verbosity?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlock' },
-  { method: 'get', path: '/daemon/getblockchaininfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockchainInfo' },
-  { method: 'get', path: '/daemon/getblockcount', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockCount' },
-  { method: 'get', path: '/daemon/getblockdeltas/:hash?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockDeltas' },
-  { method: 'get', path: '/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashes' },
-  { method: 'get', path: '/daemon/getblockhash/:index?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockHash' },
-  { method: 'get', path: '/daemon/getblockheader/:hash?/:verbose?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockHeader' },
-  { method: 'get', path: '/daemon/getdifficulty', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getDifficulty' },
-  { method: 'get', path: '/daemon/getmempoolinfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getMempoolInfo' },
-  { method: 'get', path: '/daemon/getrawmempool/:verbose?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getRawMemPool' },
-  { method: 'get', path: '/daemon/gettxout/:txid?/:n?/:includemempool?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getTxOut' },
-  { method: 'get', path: '/daemon/gettxoutproof/:txids?/:blockhash?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getTxOutProof' }, // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
-  { method: 'get', path: '/daemon/gettxoutsetinfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getTxOutSetInfo' },
-  { method: 'get', path: '/daemon/verifytxoutproof/:proof?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'verifyTxOutProof' },
-  { method: 'get', path: '/daemon/getspentinfo/:txid?/:index?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfo' },
-  { method: 'get', path: '/daemon/getblocksubsidy/:height?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceMiningRpcs, fn: 'getBlockSubsidy' },
-  { method: 'get', path: '/daemon/getmininginfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceMiningRpcs, fn: 'getMiningInfo' },
-  { method: 'get', path: '/daemon/getconnectioncount', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getConnectionCount' },
-  { method: 'get', path: '/daemon/getdeprecationinfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getDeprecationInfo' },
-  { method: 'get', path: '/daemon/getnettotals', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getNetTotals' },
-  { method: 'get', path: '/daemon/getnetworkinfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getNetworkInfo' },
-  { method: 'get', path: '/daemon/getpeerinfo', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getPeerInfo' },
-  { method: 'get', path: '/daemon/listbanned', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'listBanned' },
-  { method: 'get', path: '/daemon/createrawtransaction/:transactions?/:addresses?/:locktime?/:expiryheight?', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'createRawTransaction' },
-  { method: 'get', path: '/daemon/decoderawtransaction/:hexstring?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransaction' },
-  { method: 'get', path: '/daemon/decodescript/:hex?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'decodeScript' },
-  { method: 'get', path: '/daemon/getrawtransaction/:txid?/:verbose?', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'getRawTransaction' },
-  { method: 'get', path: '/daemon/sendrawtransaction/:hexstring?/:allowhighfees?', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'sendRawTransaction' },
-  { method: 'get', path: '/daemon/getaddresstxids/:address?/:start?/:end?', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getSingleAddresssTxids' },
-  { method: 'get', path: '/daemon/getaddressbalance/:address?', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getSingleAddressBalance' },
-  { method: 'get', path: '/daemon/getaddressdeltas/:address?/:start?/:end?/:chaininfo?', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getSingleAddressDeltas' },
-  { method: 'get', path: '/daemon/getaddressutxos/:address?/:chaininfo?', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getSingleAddressUtxos' },
-  { method: 'get', path: '/daemon/getaddressmempool/:address?', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getSingleAddressMempool' },
-  { method: 'get', path: '/daemon/createmultisig/:n?/:keys?', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'createMultiSig' },
-  { method: 'get', path: '/daemon/estimatefee/:nblocks?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'estimateFee' },
-  { method: 'get', path: '/daemon/estimatepriority/:nblocks?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'estimatePriority' },
-  { method: 'get', path: '/daemon/validateaddress/:fluxaddress?', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'validateAddress' },
-  { method: 'get', path: '/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'verifyMessage' },
-  { method: 'get', path: '/daemon/zvalidateaddress/:zaddr?', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'zValidateAddress' },
-  { method: 'get', path: '/daemon/getbenchmarks', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBenchmarkRpcs, fn: 'getBenchmarks' },
-  { method: 'get', path: '/daemon/getbenchstatus', cache: '30 seconds', auth: NO_APPROVAL, module: daemonServiceBenchmarkRpcs, fn: 'getBenchStatus' },
-  { method: 'get', path: '/id/loginphrase', auth: NO_APPROVAL, module: idService, fn: 'loginPhrase' },
-  { method: 'get', path: '/id/emergencyphrase', auth: NO_APPROVAL, module: idService, fn: 'emergencyPhrase' },
-  { method: 'get', path: '/zelid/loginphrase', auth: NO_APPROVAL, module: idService, fn: 'loginPhrase' }, // DEPRECATED
-  { method: 'get', path: '/zelid/emergencyphrase', auth: NO_APPROVAL, module: idService, fn: 'emergencyPhrase' }, // DEPRECATED
-  { method: 'get', path: '/flux/nodetier', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getNodeTier' },
-  { method: 'get', path: '/flux/info', guards: ['requireDatabase'], cache: '60 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxInfo' },
-  { method: 'get', path: '/flux/timezone', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxTimezone' },
-  { method: 'get', path: '/flux/version', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxVersion' },
-  { method: 'get', path: '/flux/nodejsversions', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getNodeJsVersions' },
-  { method: 'get', path: '/flux/ip', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxIP' },
-  { method: 'get', path: '/flux/staticip', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'isStaticIPapi' },
-  { method: 'get', path: '/flux/geolocation', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxGeolocation' },
+  { method: 'get', path: '/daemon/help/:command?', cache: '1 hour', auth: ANYONE, module: daemonServiceControlRpcs, fn: 'help' }, // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
+  { method: 'get', path: '/daemon/getinfo', auth: ANYONE, module: daemonServiceControlRpcs, fn: 'getInfo' },
+  { method: 'get', path: '/daemon/getfluxnodestatus', cache: '60 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' },
+  { method: 'get', path: '/daemon/getzelnodestatus', cache: '60 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeStatusApi' }, // DEPRECATED
+  { method: 'get', path: '/daemon/listfluxnodes/:filter?', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
+  { method: 'get', path: '/daemon/listzelnodes/:filter?', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
+  { method: 'get', path: '/daemon/viewdeterministicfluxnodelist/:filter?', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' },
+  { method: 'get', path: '/daemon/viewdeterministiczelnodelist/:filter?', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'listFluxNodes' }, // DEPRECATED
+  { method: 'get', path: '/daemon/getfluxnodecount', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' },
+  { method: 'get', path: '/daemon/getzelnodecount', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getFluxNodeCount' }, // DEPRECATED
+  { method: 'get', path: '/daemon/getdoslist', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getDOSList' },
+  { method: 'get', path: '/daemon/getstartlist', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'getStartList' },
+  { method: 'get', path: '/daemon/fluxnodecurrentwinner', cache: '30 seconds', auth: ANYONE, module: daemonServiceNodeRpcs, fn: 'fluxNodeCurrentWinner' },
+  { method: 'get', path: '/daemon/getbestblockhash', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBestBlockHash' },
+  { method: 'get', path: '/daemon/getblock/:hashheight?/:verbosity?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlock' },
+  { method: 'get', path: '/daemon/getblockchaininfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockchainInfo' },
+  { method: 'get', path: '/daemon/getblockcount', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockCount' },
+  { method: 'get', path: '/daemon/getblockdeltas/:hash?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockDeltas' },
+  { method: 'get', path: '/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashes' },
+  { method: 'get', path: '/daemon/getblockhash/:index?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHash' },
+  { method: 'get', path: '/daemon/getblockheader/:hash?/:verbose?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHeader' },
+  { method: 'get', path: '/daemon/getdifficulty', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getDifficulty' },
+  { method: 'get', path: '/daemon/getmempoolinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getMempoolInfo' },
+  { method: 'get', path: '/daemon/getrawmempool/:verbose?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getRawMemPool' },
+  { method: 'get', path: '/daemon/gettxout/:txid?/:n?/:includemempool?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOut' },
+  { method: 'get', path: '/daemon/gettxoutproof/:txids?/:blockhash?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutProof' }, // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
+  { method: 'get', path: '/daemon/gettxoutsetinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getTxOutSetInfo' },
+  { method: 'get', path: '/daemon/verifytxoutproof/:proof?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'verifyTxOutProof' },
+  { method: 'get', path: '/daemon/getspentinfo/:txid?/:index?', cache: '30 seconds', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfo' },
+  { method: 'get', path: '/daemon/getblocksubsidy/:height?', cache: '30 seconds', auth: ANYONE, module: daemonServiceMiningRpcs, fn: 'getBlockSubsidy' },
+  { method: 'get', path: '/daemon/getmininginfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceMiningRpcs, fn: 'getMiningInfo' },
+  { method: 'get', path: '/daemon/getconnectioncount', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getConnectionCount' },
+  { method: 'get', path: '/daemon/getdeprecationinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getDeprecationInfo' },
+  { method: 'get', path: '/daemon/getnettotals', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getNetTotals' },
+  { method: 'get', path: '/daemon/getnetworkinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getNetworkInfo' },
+  { method: 'get', path: '/daemon/getpeerinfo', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'getPeerInfo' },
+  { method: 'get', path: '/daemon/listbanned', cache: '30 seconds', auth: ANYONE, module: daemonServiceNetworkRpcs, fn: 'listBanned' },
+  { method: 'get', path: '/daemon/createrawtransaction/:transactions?/:addresses?/:locktime?/:expiryheight?', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'createRawTransaction' },
+  { method: 'get', path: '/daemon/decoderawtransaction/:hexstring?', cache: '30 seconds', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransaction' },
+  { method: 'get', path: '/daemon/decodescript/:hex?', cache: '30 seconds', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeScript' },
+  { method: 'get', path: '/daemon/getrawtransaction/:txid?/:verbose?', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'getRawTransaction' },
+  { method: 'get', path: '/daemon/sendrawtransaction/:hexstring?/:allowhighfees?', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'sendRawTransaction' },
+  { method: 'get', path: '/daemon/getaddresstxids/:address?/:start?/:end?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddresssTxids' },
+  { method: 'get', path: '/daemon/getaddressbalance/:address?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddressBalance' },
+  { method: 'get', path: '/daemon/getaddressdeltas/:address?/:start?/:end?/:chaininfo?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddressDeltas' },
+  { method: 'get', path: '/daemon/getaddressutxos/:address?/:chaininfo?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddressUtxos' },
+  { method: 'get', path: '/daemon/getaddressmempool/:address?', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getSingleAddressMempool' },
+  { method: 'get', path: '/daemon/createmultisig/:n?/:keys?', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'createMultiSig' },
+  { method: 'get', path: '/daemon/estimatefee/:nblocks?', cache: '30 seconds', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'estimateFee' },
+  { method: 'get', path: '/daemon/estimatepriority/:nblocks?', cache: '30 seconds', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'estimatePriority' },
+  { method: 'get', path: '/daemon/validateaddress/:fluxaddress?', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'validateAddress' },
+  { method: 'get', path: '/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache: '30 seconds', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'verifyMessage' },
+  { method: 'get', path: '/daemon/zvalidateaddress/:zaddr?', cache: '30 seconds', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'zValidateAddress' },
+  { method: 'get', path: '/daemon/getbenchmarks', cache: '30 seconds', auth: ANYONE, module: daemonServiceBenchmarkRpcs, fn: 'getBenchmarks' },
+  { method: 'get', path: '/daemon/getbenchstatus', cache: '30 seconds', auth: ANYONE, module: daemonServiceBenchmarkRpcs, fn: 'getBenchStatus' },
+  { method: 'get', path: '/id/loginphrase', auth: ANYONE, module: idService, fn: 'loginPhrase' },
+  { method: 'get', path: '/id/emergencyphrase', auth: ANYONE, module: idService, fn: 'emergencyPhrase' },
+  { method: 'get', path: '/zelid/loginphrase', auth: ANYONE, module: idService, fn: 'loginPhrase' }, // DEPRECATED
+  { method: 'get', path: '/zelid/emergencyphrase', auth: ANYONE, module: idService, fn: 'emergencyPhrase' }, // DEPRECATED
+  { method: 'get', path: '/flux/nodetier', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getNodeTier' },
+  { method: 'get', path: '/flux/info', guards: ['requireDatabase'], cache: '60 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxInfo' },
+  { method: 'get', path: '/flux/timezone', auth: ANYONE, module: fluxService, fn: 'getFluxTimezone' },
+  { method: 'get', path: '/flux/version', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxVersion' },
+  { method: 'get', path: '/flux/nodejsversions', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getNodeJsVersions' },
+  { method: 'get', path: '/flux/ip', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxIP' },
+  { method: 'get', path: '/flux/staticip', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'isStaticIPapi' },
+  { method: 'get', path: '/flux/geolocation', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxGeolocation' },
   // Uncached: the answer depends on who is asking.
-  { method: 'get', path: '/flux/uplink', guards: ['rejectQueryParameters'], auth: TEAM_APPROVAL, module: uplinkService, fn: 'uplinkAPI' },
-  { method: 'get', path: '/flux/kernel', guards: ['rejectQueryParameters'], cache: '60 seconds', auth: NO_APPROVAL, module: kernelService, fn: 'kernelAPI' },
-  { method: 'get', path: '/flux/zelid', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxZelID' }, // DEPERCATED
-  { method: 'get', path: '/flux/id', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxZelID' },
-  { method: 'get', path: '/flux/fluxids', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxIds' },
-  { method: 'get', path: '/flux/pgp', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxPGPidentity' },
-  { method: 'get', path: '/flux/kadena', cache: '30 seconds', auth: NO_APPROVAL, module: fluxService, fn: 'getFluxKadena' },
-  { method: 'get', path: '/flux/routerip', cache: '1 day', auth: NO_APPROVAL, module: fluxService, fn: 'getRouterIP' },
-  { method: 'get', path: '/flux/apiport', auth: NO_APPROVAL, module: fluxService, fn: 'getAPIPort' },
-  { method: 'get', path: '/flux/enterpriseappowners', cache: '1 hour', auth: NO_APPROVAL, module: fluxService, fn: 'getEnterpriseAppOwners' },
-  { method: 'get', path: '/flux/marketplaceurl', cache: '1 day', auth: NO_APPROVAL, module: fluxService, fn: 'getMarketplaceURL' },
-  { method: 'get', path: '/flux/restart', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartFluxOS' },
-  { method: 'get', path: '/flux/dosstate', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'getDOSState' },
-  { method: 'get', path: '/flux/health', cache: '30 seconds', auth: NO_APPROVAL, module: nodeHealthService, fn: 'nodeHealth' },
-  { method: 'post', path: '/flux/dosstate', auth: TEAM_APPROVAL, module: fluxNetworkHelper, fn: 'setDOSStateApi' },
+  { method: 'get', path: '/flux/uplink', guards: ['rejectQueryParameters'], auth: TEAM_CHANGE, module: uplinkService, fn: 'uplinkAPI' },
+  { method: 'get', path: '/flux/kernel', guards: ['rejectQueryParameters'], cache: '60 seconds', auth: ANYONE, module: kernelService, fn: 'kernelAPI' },
+  { method: 'get', path: '/flux/zelid', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxZelID' }, // DEPERCATED
+  { method: 'get', path: '/flux/id', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxZelID' },
+  { method: 'get', path: '/flux/fluxids', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxIds' },
+  { method: 'get', path: '/flux/pgp', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxPGPidentity' },
+  { method: 'get', path: '/flux/kadena', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxKadena' },
+  { method: 'get', path: '/flux/routerip', cache: '1 day', auth: ANYONE, module: fluxService, fn: 'getRouterIP' },
+  { method: 'get', path: '/flux/apiport', auth: ANYONE, module: fluxService, fn: 'getAPIPort' },
+  { method: 'get', path: '/flux/enterpriseappowners', cache: '1 hour', auth: ANYONE, module: fluxService, fn: 'getEnterpriseAppOwners' },
+  { method: 'get', path: '/flux/marketplaceurl', cache: '1 day', auth: ANYONE, module: fluxService, fn: 'getMarketplaceURL' },
+  { method: 'get', path: '/flux/restart', auth: TEAM_CHANGE, module: fluxService, fn: 'restartFluxOS' },
+  { method: 'get', path: '/flux/dosstate', cache: '30 seconds', auth: ANYONE, module: fluxNetworkHelper, fn: 'getDOSState' },
+  { method: 'get', path: '/flux/health', cache: '30 seconds', auth: ANYONE, module: nodeHealthService, fn: 'nodeHealth' },
+  { method: 'post', path: '/flux/dosstate', auth: TEAM_CHANGE, module: fluxNetworkHelper, fn: 'setDOSStateApi' },
   // New peer endpoints
-  { method: 'get', path: '/flux/peers/:filter?', cache: '30 seconds', auth: NO_APPROVAL, module: fluxCommunication, fn: 'getPeers' },
-  { method: 'get', path: '/flux/unstablenodes', cache: '30 seconds', auth: NO_APPROVAL, module: fluxCommunication, fn: 'getUnstableNodes' },
-  { method: 'get', path: '/flux/peerhistory', auth: NO_APPROVAL, module: fluxCommunication, fn: 'getPeerHistory' },
-  { method: 'get', path: '/flux/topology', cache: '5 seconds', auth: NO_APPROVAL, module: fluxCommunication, fn: 'getTopology' },
-  { method: 'get', path: '/flux/networkhealth', cache: '5 seconds', auth: NO_APPROVAL, module: fluxCommunication, fn: 'getNetworkHealth' },
-  { method: 'get', path: '/flux/networkpaths', auth: NO_APPROVAL, module: fluxCommunication, fn: 'getNetworkPaths' },
+  { method: 'get', path: '/flux/peers/:filter?', cache: '30 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getPeers' },
+  { method: 'get', path: '/flux/unstablenodes', cache: '30 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getUnstableNodes' },
+  { method: 'get', path: '/flux/peerhistory', auth: OPERATOR_OR_TEAM, module: fluxCommunication, fn: 'getPeerHistory' },
+  { method: 'get', path: '/flux/topology', cache: '5 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getTopology' },
+  { method: 'get', path: '/flux/networkhealth', cache: '5 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getNetworkHealth' },
+  { method: 'get', path: '/flux/networkpaths', auth: OPERATOR_OR_TEAM, module: fluxCommunication, fn: 'getNetworkPaths' },
   // Deprecated peer endpoints — kept for backward compatibility
-  { method: 'get', path: '/flux/connectedpeers', cache: '30 seconds', auth: NO_APPROVAL, module: fluxCommunication, fn: 'connectedPeers' },
-  { method: 'get', path: '/flux/connectedpeersinfo', cache: '30 seconds', auth: NO_APPROVAL, module: fluxCommunication, fn: 'connectedPeersInfo' },
-  { method: 'get', path: '/flux/incomingconnections', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'getIncomingConnections' },
-  { method: 'get', path: '/flux/incomingconnectionsinfo', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'getIncomingConnectionsInfo' },
+  { method: 'get', path: '/flux/connectedpeers', cache: '30 seconds', auth: ANYONE, module: fluxCommunication, fn: 'connectedPeers' },
+  { method: 'get', path: '/flux/connectedpeersinfo', cache: '30 seconds', auth: ANYONE, module: fluxCommunication, fn: 'connectedPeersInfo' },
+  { method: 'get', path: '/flux/incomingconnections', cache: '30 seconds', auth: ANYONE, module: fluxNetworkHelper, fn: 'getIncomingConnections' },
+  { method: 'get', path: '/flux/incomingconnectionsinfo', cache: '30 seconds', auth: ANYONE, module: fluxNetworkHelper, fn: 'getIncomingConnectionsInfo' },
   // Not cached: the answer is whether this node lists the address and reaches it
   // now, and the nodes that ask act on it.
-  { method: 'get', path: '/flux/checkfluxavailability/:ip?/:port?', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'checkFluxAvailability' },
-  { method: 'post', path: '/flux/checkappavailability', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'checkAppAvailability' },
-  { method: 'post', path: '/flux/keepupnpportsopen', auth: TEAM_APPROVAL, module: fluxNetworkHelper, fn: 'keepUPNPPortsOpen' },
+  { method: 'get', path: '/flux/checkfluxavailability/:ip?/:port?', auth: ANYONE, module: fluxNetworkHelper, fn: 'checkFluxAvailability' },
+  { method: 'post', path: '/flux/checkappavailability', auth: TEAM, module: fluxNetworkHelper, fn: 'checkAppAvailability' },
+  { method: 'post', path: '/flux/keepupnpportsopen', auth: TEAM_CHANGE, module: fluxNetworkHelper, fn: 'keepUPNPPortsOpen' },
   // POST because the ask carries a signature, which makes it a body and not a
   // URL. No cache() follows from that: apicache keys on the URL alone, so it
   // would answer every different ask alike and answer it before the handler ran
@@ -203,15 +212,15 @@ module.exports = [
   //
   // What this endpoint is for, who may call it and why it is signed is on
   // portsInUseApi, with the code that enforces it.
-  { method: 'post', path: '/flux/portsinuse', auth: NO_APPROVAL, module: portManager, fn: 'portsInUseApi' },
+  { method: 'post', path: '/flux/portsinuse', auth: ANYONE, module: portManager, fn: 'portsInUseApi' },
   // Which node this is, signed over the caller's challenge. POST because the
   // challenge is a body, and uncached because every answer is to one challenge:
   // a cached one would be a recording, which is what the challenge exists to
   // refuse.
-  { method: 'post', path: '/flux/identity', auth: NO_APPROVAL, module: peerIdentityService, fn: 'identityAnswerAPI' },
+  { method: 'post', path: '/flux/identity', auth: ANYONE, module: peerIdentityService, fn: 'identityAnswerAPI' },
   // Whether this node's calls to other nodes reach them. Served from the state
   // the scheduled check holds, so a request does no work.
-  { method: 'get', path: '/flux/outboundpath', guards: ['rejectQueryParameters'], auth: NO_APPROVAL, module: outboundPathService, fn: 'outboundPathAPI' },
+  { method: 'get', path: '/flux/outboundpath', guards: ['rejectQueryParameters'], auth: ANYONE, module: outboundPathService, fn: 'outboundPathAPI' },
   // Apps routes - now directly calling modular services
   //
   // Several names below say "apps" and mean something else. listrunningapps and
@@ -231,7 +240,7 @@ module.exports = [
   // on the container, so no caller can derive this list from the one below. FDM's
   // checkAppRunning reads it for every app and matches on Names[0] alone, so dropping a
   // container from here takes that app out of routing.
-  { method: 'get', path: '/apps/listrunningapps', cache: '15 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'listRunningAppsApi' },
+  { method: 'get', path: '/apps/listrunningapps', cache: '15 seconds', auth: ANYONE, module: appQueryService, fn: 'listRunningAppsApi' },
   // Read by peers mid-election. Both are unauthenticated, and the API has no rate
   // limiting, so neither may do unbounded backend work per request.
   //
@@ -243,78 +252,78 @@ module.exports = [
   // tens of seconds this exists to cover. The cache keys on the request URL, so
   // that bound holds only while the URL is the endpoint and nothing else: without
   // the guard a caller varies a parameter and every request is a fresh miss.
-  { method: 'get', path: '/apps/heldcomponents', guards: ['rejectQueryParameters'], cache: '1 second', auth: NO_APPROVAL, module: appQueryService, fn: 'heldComponents' },
+  { method: 'get', path: '/apps/heldcomponents', guards: ['rejectQueryParameters'], cache: '1 second', auth: ANYONE, module: appQueryService, fn: 'heldComponents' },
   // The same list signed for the caller, over the challenge its body carries, so
   // the caller can show that the node it dialled is the node that answered. Not
   // cached here: each answer is for one call, and the handler bounds the docker
   // read behind it instead.
-  { method: 'post', path: '/apps/heldcomponents', auth: NO_APPROVAL, module: appQueryService, fn: 'heldComponentsAnswer' },
+  { method: 'post', path: '/apps/heldcomponents', auth: ANYONE, module: appQueryService, fn: 'heldComponentsAnswer' },
   // promotedfolders needs no cache: it is served from the set the syncthing monitor
   // already refreshes each pass, so the request touches nothing. Guarded on the
   // same terms as its neighbour - it takes no parameters either, and the two are
   // read by the same callers on the same path.
-  { method: 'get', path: '/apps/promotedfolders', guards: ['rejectQueryParameters'], auth: NO_APPROVAL, module: appQueryService, fn: 'promotedFolders' },
+  { method: 'get', path: '/apps/promotedfolders', guards: ['rejectQueryParameters'], auth: ANYONE, module: appQueryService, fn: 'promotedFolders' },
   // The same answer with what each receive-only folder HOLDS, which is a size and a
   // last-write time per app and therefore the tenant's. A caller signs as a node on the
   // deterministic list, or holds Flux team privilege; one that does neither is answered
   // without it rather than refused, because a peer too old to sign is not doing anything
   // wrong. POST because a signature needs a body to be over. Signed back over the
   // challenge the body carries, as heldcomponents is.
-  { method: 'post', path: '/apps/promotedfolders', auth: NO_APPROVAL, module: appQueryService, fn: 'promotedFolderHoldings' },
+  { method: 'post', path: '/apps/promotedfolders', auth: TEAM, module: appQueryService, fn: 'promotedFolderHoldings' },
   // Answers a node or the Flux team, on the terms of the holdings above, so it takes no
   // cache either.
-  { method: 'post', path: '/apps/folderrecords', auth: NO_APPROVAL, module: appQueryService, fn: 'folderRecords' },
-  { method: 'get', path: '/apps/listallapps', cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'listAllAppsApi' },
+  { method: 'post', path: '/apps/folderrecords', auth: TEAM, module: appQueryService, fn: 'folderRecords' },
+  { method: 'get', path: '/apps/listallapps', cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'listAllAppsApi' },
   // Answers the flux team, so it takes no cache: apicache keys an entry on the
   // request URL alone and serves it before the handler runs, which would hand
   // one authorised answer to every caller after it.
-  { method: 'get', path: '/apps/listappsimages', auth: NO_APPROVAL, module: appInspector, fn: 'listAppsImagesApi' },
-  { method: 'get', path: '/apps/installedapps/:appname?', cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'installedApps' },
-  { method: 'get', path: '/apps/availableapps', cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'availableApps' },
-  { method: 'get', path: '/apps/fluxusage', cache: '30 seconds', auth: NO_APPROVAL, module: resourceQueryService, fn: 'fluxUsage' },
-  { method: 'get', path: '/apps/appsresources', cache: '30 seconds', auth: NO_APPROVAL, module: resourceQueryService, fn: 'appsResourcesApi' },
-  { method: 'get', path: '/apps/registrationinformation', cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'registrationInformation' },
-  { method: 'get', path: '/apps/temporarymessages/:hash?', cache: '5 seconds', auth: NO_APPROVAL, module: messageVerifier, fn: 'getAppsTemporaryMessages' },
-  { method: 'get', path: '/apps/permanentmessages/:hash?/:owner?/:appname?', cache: '2 minutes', limit: 'permanentMessageQuery', auth: NO_APPROVAL, module: messageVerifier, fn: 'getAppsPermanentMessages' },
+  { method: 'get', path: '/apps/listappsimages', auth: TEAM, module: appInspector, fn: 'listAppsImagesApi' },
+  { method: 'get', path: '/apps/installedapps/:appname?', cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'installedApps' },
+  { method: 'get', path: '/apps/availableapps', cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'availableApps' },
+  { method: 'get', path: '/apps/fluxusage', cache: '30 seconds', auth: ANYONE, module: resourceQueryService, fn: 'fluxUsage' },
+  { method: 'get', path: '/apps/appsresources', cache: '30 seconds', auth: ANYONE, module: resourceQueryService, fn: 'appsResourcesApi' },
+  { method: 'get', path: '/apps/registrationinformation', cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'registrationInformation' },
+  { method: 'get', path: '/apps/temporarymessages/:hash?', cache: '5 seconds', auth: ANYONE, module: messageVerifier, fn: 'getAppsTemporaryMessages' },
+  { method: 'get', path: '/apps/permanentmessages/:hash?/:owner?/:appname?', cache: '2 minutes', limit: 'permanentMessageQuery', auth: ANYONE, module: messageVerifier, fn: 'getAppsPermanentMessages' },
   // Streamed from the database as it is read, so it takes no cache: an entry would hold the whole
   // body in memory.
-  { method: 'get', path: '/apps/permanentmessagesbyheight', limit: 'permanentMessageLog', auth: NO_APPROVAL, module: permanentMessageLog, fn: 'getPermanentMessagesByHeightAPI' },
-  { method: 'get', path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?', guards: ['requireRegistryReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getGlobalAppsSpecifications' },
-  { method: 'get', path: '/apps/latestspecificationversion', cache: '5 minutes', auth: NO_APPROVAL, module: appQueryService, fn: 'getlatestApplicationSpecificationAPI' },
+  { method: 'get', path: '/apps/permanentmessagesbyheight', limit: 'permanentMessageLog', auth: ANYONE, module: permanentMessageLog, fn: 'getPermanentMessagesByHeightAPI' },
+  { method: 'get', path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?', guards: ['requireRegistryReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getGlobalAppsSpecifications' },
+  { method: 'get', path: '/apps/latestspecificationversion', cache: '5 minutes', auth: ANYONE, module: appQueryService, fn: 'getlatestApplicationSpecificationAPI' },
   // Not cached. apicache keys an entry on the URL alone and answers from it
   // before the handler runs, so a privilege-checked route behind one hands the
   // first caller's response to the next without checking them at all. This
   // route's response is also built for one caller in particular - the payload is
   // encrypted to a session key they supply in a header - so there is nothing in
   // it another caller could use even if it were shared.
-  { method: 'get', path: '/apps/updatetolatestspecs/:appname', auth: NO_APPROVAL, module: registryManager, fn: 'updateApplicationSpecificationAPI' },
-  { method: 'get', path: '/apps/appspecifications/:appname/:decrypt?', guards: ['requireRegistryReady'], auth: NO_APPROVAL, module: registryManager, fn: 'getApplicationSpecificationAPI' },
+  { method: 'get', path: '/apps/updatetolatestspecs/:appname', auth: APP_OWNER, module: registryManager, fn: 'updateApplicationSpecificationAPI' },
+  { method: 'get', path: '/apps/appspecifications/:appname/:decrypt?', guards: ['requireRegistryReady'], auth: ANYONE, module: registryManager, fn: 'getApplicationSpecificationAPI' },
   // Component names and their election mode, for the flux team. Not cached: the
   // answer depends on who is asking, and a shared cache in front of a
   // privilege-checked route serves one caller's answer to the next.
-  { method: 'get', path: '/apps/appcomponentnames/:appname?', guards: ['requireRegistryReady'], auth: NO_APPROVAL, module: registryManager, fn: 'getApplicationComponentNamesAPI' },
-  { method: 'get', path: '/apps/appowner/:appname?', guards: ['requireRegistryReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getApplicationOwnerAPI' },
-  { method: 'get', path: '/apps/apporiginalowner/:appname?', cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'getApplicationOriginalOwner' },
-  { method: 'get', path: '/apps/messagescount/:appowner?', cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'getAppsMessagesCount' },
-  { method: 'get', path: '/apps/hashes', cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppHashes' },
-  { method: 'get', path: '/apps/registrystatus', guards: ['rejectQueryParameters'], cache: '10 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getRegistryStatus' },
-  { method: 'get', path: '/apps/location/:appname?', guards: ['requireLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsLocation' },
-  { method: 'get', path: '/apps/locations', guards: ['requireLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsLocations' },
-  { method: 'get', path: '/apps/installinglocation/:appname?', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppInstallingLocation' },
-  { method: 'get', path: '/apps/installinglocations', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: appQueryService, fn: 'getAppsInstallingLocations' },
-  { method: 'get', path: '/apps/installingerrorslocation/:appname?', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppInstallingErrorsLocation' },
-  { method: 'get', path: '/apps/installingerrorslocations', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: NO_APPROVAL, module: registryManager, fn: 'getAppsInstallingErrorsLocations' },
-  { method: 'post', path: '/apps/calculateprice', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: appSpecHelpers, fn: 'getAppPrice' }, // returns price in flux for both new registration of app and update of app
-  { method: 'post', path: '/apps/calculatefiatandfluxprice', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: appSpecHelpers, fn: 'getAppFiatAndFluxPrice' }, // returns price in usd and flux for both new registration of app and update of app
-  { method: 'get', path: '/apps/whitelistedrepositories', cache: '30 seconds', auth: NO_APPROVAL, module: generalService, fn: 'whitelistedRepositories' }, // deprecated: whitelist retired, always returns []
-  { method: 'post', path: '/apps/verifyappregistrationspecifications', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: appValidator, fn: 'verifyAppRegistrationParameters' }, // returns formatted app specifications
-  { method: 'post', path: '/apps/verifyappupdatespecifications', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: appValidator, fn: 'verifyAppUpdateApi' }, // returns formatted app specifications
-  { method: 'post', path: '/apps/placementfeasibility', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: placementFeasibility, fn: 'placementFeasibilityAPI' }, // fault domains and per-domain instance share for a prospective spec
-  { method: 'get', path: '/apps/placementlocations', guards: ['rejectQueryParameters'], cache: '30 seconds', auth: NO_APPROVAL, module: placementFeasibility, fn: 'placementLocationsAPI' }, // node, fault-domain and tier counts per continent/country
-  { method: 'get', path: '/apps/deploymentinformation', cache: '30 seconds', auth: NO_APPROVAL, module: deploymentInfoService, fn: 'deploymentInformation' },
-  { method: 'get', path: '/apps/enterprisenodes', cache: '30 seconds', auth: NO_APPROVAL, module: enterpriseNodesService, fn: 'getEnterpriseNodesAPI' },
-  { method: 'get', path: '/apps/getappspecsusdprice', cache: '30 minutes', auth: NO_APPROVAL, module: deploymentInfoService, fn: 'getAppSpecsUSDPrice' },
-  { method: 'get', path: '/apps/tamperingevents/:appname?', cache: '30 seconds', auth: NO_APPROVAL, module: appTamperingDetectionService, fn: 'getEvents' },
+  { method: 'get', path: '/apps/appcomponentnames/:appname?', guards: ['requireRegistryReady'], auth: TEAM, module: registryManager, fn: 'getApplicationComponentNamesAPI' },
+  { method: 'get', path: '/apps/appowner/:appname?', guards: ['requireRegistryReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getApplicationOwnerAPI' },
+  { method: 'get', path: '/apps/apporiginalowner/:appname?', cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'getApplicationOriginalOwner' },
+  { method: 'get', path: '/apps/messagescount/:appowner?', cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'getAppsMessagesCount' },
+  { method: 'get', path: '/apps/hashes', cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppHashes' },
+  { method: 'get', path: '/apps/registrystatus', guards: ['rejectQueryParameters'], cache: '10 seconds', auth: ANYONE, module: registryManager, fn: 'getRegistryStatus' },
+  { method: 'get', path: '/apps/location/:appname?', guards: ['requireLocationsReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppsLocation' },
+  { method: 'get', path: '/apps/locations', guards: ['requireLocationsReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppsLocations' },
+  { method: 'get', path: '/apps/installinglocation/:appname?', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppInstallingLocation' },
+  { method: 'get', path: '/apps/installinglocations', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'getAppsInstallingLocations' },
+  { method: 'get', path: '/apps/installingerrorslocation/:appname?', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppInstallingErrorsLocation' },
+  { method: 'get', path: '/apps/installingerrorslocations', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppsInstallingErrorsLocations' },
+  { method: 'post', path: '/apps/calculateprice', guards: ['refuseBannedCaller'], auth: ANYONE, module: appSpecHelpers, fn: 'getAppPrice' }, // returns price in flux for both new registration of app and update of app
+  { method: 'post', path: '/apps/calculatefiatandfluxprice', guards: ['refuseBannedCaller'], auth: ANYONE, module: appSpecHelpers, fn: 'getAppFiatAndFluxPrice' }, // returns price in usd and flux for both new registration of app and update of app
+  { method: 'get', path: '/apps/whitelistedrepositories', cache: '30 seconds', auth: ANYONE, module: generalService, fn: 'whitelistedRepositories' }, // deprecated: whitelist retired, always returns []
+  { method: 'post', path: '/apps/verifyappregistrationspecifications', guards: ['refuseBannedCaller'], auth: ANYONE, module: appValidator, fn: 'verifyAppRegistrationParameters' }, // returns formatted app specifications
+  { method: 'post', path: '/apps/verifyappupdatespecifications', guards: ['refuseBannedCaller'], auth: ANYONE, module: appValidator, fn: 'verifyAppUpdateApi' }, // returns formatted app specifications
+  { method: 'post', path: '/apps/placementfeasibility', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: placementFeasibility, fn: 'placementFeasibilityAPI' }, // fault domains and per-domain instance share for a prospective spec
+  { method: 'get', path: '/apps/placementlocations', guards: ['rejectQueryParameters'], cache: '30 seconds', auth: ANYONE, module: placementFeasibility, fn: 'placementLocationsAPI' }, // node, fault-domain and tier counts per continent/country
+  { method: 'get', path: '/apps/deploymentinformation', cache: '30 seconds', auth: ANYONE, module: deploymentInfoService, fn: 'deploymentInformation' },
+  { method: 'get', path: '/apps/enterprisenodes', cache: '30 seconds', auth: ANYONE, module: enterpriseNodesService, fn: 'getEnterpriseNodesAPI' },
+  { method: 'get', path: '/apps/getappspecsusdprice', cache: '30 minutes', auth: ANYONE, module: deploymentInfoService, fn: 'getAppSpecsUSDPrice' },
+  { method: 'get', path: '/apps/tamperingevents/:appname?', cache: '30 seconds', auth: ANYONE, module: appTamperingDetectionService, fn: 'getEvents' },
   // app.get('/explorer/allutxos', (req, res) => {
   //   explorerService.getAllUtxos(req, res);
   // });
@@ -324,29 +333,29 @@ module.exports = [
   // app.get('/explorer/alladdresses', (req, res) => {
   //   explorerService.getAllAddresses(req, res);
   // });
-  { method: 'get', path: '/explorer/utxo/:address?', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'getAddressUtxos' },
-  { method: 'get', path: '/explorer/transactions/:address?', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'getAddressTransactions' },
-  { method: 'get', path: '/explorer/balance/:address?', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'getAddressBalance' },
-  { method: 'get', path: '/explorer/scannedheight', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'getScannedHeight' },
+  { method: 'get', path: '/explorer/utxo/:address?', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'getAddressUtxos' },
+  { method: 'get', path: '/explorer/transactions/:address?', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'getAddressTransactions' },
+  { method: 'get', path: '/explorer/balance/:address?', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'getAddressBalance' },
+  { method: 'get', path: '/explorer/scannedheight', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'getScannedHeight' },
   // app.get('/explorer/fusion/coinbase/all', cache('30 seconds'), (req, res) => {
   //   explorerService.getAllFusionCoinbase(req, res);
   // });
-  { method: 'get', path: '/explorer/fusion/coinbase/:address?', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'getAddressFusionCoinbase' }, // deprecated
+  { method: 'get', path: '/explorer/fusion/coinbase/:address?', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'getAddressFusionCoinbase' }, // deprecated
   // GET PROTECTED API - Node operator or flux team level
-  { method: 'get', path: '/daemon/prioritisetransaction/:txid?/:prioritydelta?/:feedelta?', auth: TEAM_APPROVAL, module: daemonServiceMiningRpcs, fn: 'prioritiseTransaction' },
+  { method: 'get', path: '/daemon/prioritisetransaction/:txid?/:prioritydelta?/:feedelta?', auth: TEAM_CHANGE, module: daemonServiceMiningRpcs, fn: 'prioritiseTransaction' },
   // GET PROTECTED API - User level
-  { method: 'get', path: '/id/loggedsessions', auth: NO_APPROVAL, module: idService, fn: 'loggedSessions' },
-  { method: 'get', path: '/id/logoutcurrentsession', auth: NO_APPROVAL, module: idService, fn: 'logoutCurrentSession' },
-  { method: 'get', path: '/id/logoutallsessions', auth: NO_APPROVAL, module: idService, fn: 'logoutAllSessions' },
-  { method: 'get', path: '/zelid/loggedsessions', auth: NO_APPROVAL, module: idService, fn: 'loggedSessions' }, // DEPRECATED
-  { method: 'get', path: '/zelid/logoutcurrentsession', auth: NO_APPROVAL, module: idService, fn: 'logoutCurrentSession' }, // DEPRECATED
-  { method: 'get', path: '/zelid/logoutallsessions', auth: NO_APPROVAL, module: idService, fn: 'logoutAllSessions' }, // DEPRECATED
-  { method: 'get', path: '/benchmark/getstatus', cache: '30 seconds', auth: NO_APPROVAL, module: benchmarkService, fn: 'getStatus' },
-  { method: 'get', path: '/benchmark/help/:command?', cache: '1 hour', auth: NO_APPROVAL, module: benchmarkService, fn: 'help' },
-  { method: 'get', path: '/benchmark/getbenchmarks', cache: '30 seconds', auth: NO_APPROVAL, module: benchmarkService, fn: 'getBenchmarks' },
-  { method: 'get', path: '/benchmark/getstoredbenchmark', cache: '1 hour', auth: NO_APPROVAL, module: benchmarkService, fn: 'getStoredBenchmark' },
-  { method: 'get', path: '/benchmark/getinfo', cache: '30 seconds', auth: NO_APPROVAL, module: benchmarkService, fn: 'getInfo' },
-  { method: 'get', path: '/syncthing/deviceid', cache: '30 seconds', auth: NO_APPROVAL, module: syncthingService, fn: 'getDeviceIdApi' },
+  { method: 'get', path: '/id/loggedsessions', auth: SIGNED_IN, module: idService, fn: 'loggedSessions' },
+  { method: 'get', path: '/id/logoutcurrentsession', auth: SIGNED_IN, module: idService, fn: 'logoutCurrentSession' },
+  { method: 'get', path: '/id/logoutallsessions', auth: SIGNED_IN, module: idService, fn: 'logoutAllSessions' },
+  { method: 'get', path: '/zelid/loggedsessions', auth: SIGNED_IN, module: idService, fn: 'loggedSessions' }, // DEPRECATED
+  { method: 'get', path: '/zelid/logoutcurrentsession', auth: SIGNED_IN, module: idService, fn: 'logoutCurrentSession' }, // DEPRECATED
+  { method: 'get', path: '/zelid/logoutallsessions', auth: SIGNED_IN, module: idService, fn: 'logoutAllSessions' }, // DEPRECATED
+  { method: 'get', path: '/benchmark/getstatus', cache: '30 seconds', auth: ANYONE, module: benchmarkService, fn: 'getStatus' },
+  { method: 'get', path: '/benchmark/help/:command?', cache: '1 hour', auth: ANYONE, module: benchmarkService, fn: 'help' },
+  { method: 'get', path: '/benchmark/getbenchmarks', cache: '30 seconds', auth: ANYONE, module: benchmarkService, fn: 'getBenchmarks' },
+  { method: 'get', path: '/benchmark/getstoredbenchmark', cache: '1 hour', auth: ANYONE, module: benchmarkService, fn: 'getStoredBenchmark' },
+  { method: 'get', path: '/benchmark/getinfo', cache: '30 seconds', auth: ANYONE, module: benchmarkService, fn: 'getInfo' },
+  { method: 'get', path: '/syncthing/deviceid', cache: '30 seconds', auth: ANYONE, module: syncthingService, fn: 'getDeviceIdApi' },
   // BACKUP & RESTORE
   { method: 'get', path: '/backup/getvolumedataofcomponent/:appname?/:component?/:multiplier?/:decimal?/:fields?', auth: app('view', false), module: backupRestoreService, fn: 'getVolumeDataOfComponent' },
   { method: 'get', path: '/backup/getremotefilesize/:fileurl?/:multiplier?/:decimal?/:number?/:appname?', auth: app('view', false), module: backupRestoreService, fn: 'getRemoteFileSize' },
@@ -357,84 +366,84 @@ module.exports = [
   { method: 'post', path: '/apps/appendrestoretask', auth: app('files', true), module: advancedWorkflows, fn: 'appendRestoreTask' },
   { method: 'post', path: '/ioutils/fileupload/:type?/:appname?/:component?/:folder?/:filename?', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'uploadAppsFiles' },
   // GET PROTECTED API - Fluxnode Owner
-  { method: 'get', path: '/daemon/listfluxnodeconf/:filter?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' },
-  { method: 'get', path: '/daemon/listzelnodeconf/:filter?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' }, // DEPRECATED
-  { method: 'get', path: '/daemon/getfluxnodeoutputs', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' },
-  { method: 'get', path: '/daemon/getzelnodeoutputs', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' }, // DEPRECATED
-  { method: 'get', path: '/daemon/getaddednodeinfo/:dns?/:node?', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getAddedNodeInfo' },
-  { method: 'get', path: '/id/loggedusers', auth: NO_APPROVAL, module: idService, fn: 'loggedUsers' },
-  { method: 'get', path: '/id/activeloginphrases', auth: NO_APPROVAL, module: idService, fn: 'activeLoginPhrases' },
-  { method: 'get', path: '/id/logoutallusers', auth: NO_APPROVAL, module: idService, fn: 'logoutAllUsers' },
-  { method: 'get', path: '/zelid/loggedusers', auth: NO_APPROVAL, module: idService, fn: 'loggedUsers' }, // DEPRECATED
-  { method: 'get', path: '/zelid/activeloginphrases', auth: NO_APPROVAL, module: idService, fn: 'activeLoginPhrases' }, // DEPRECATED
-  { method: 'get', path: '/zelid/logoutallusers', auth: NO_APPROVAL, module: idService, fn: 'logoutAllUsers' }, // DEPRECATED
+  { method: 'get', path: '/daemon/listfluxnodeconf/:filter?', auth: OPERATOR, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' },
+  { method: 'get', path: '/daemon/listzelnodeconf/:filter?', auth: OPERATOR, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' }, // DEPRECATED
+  { method: 'get', path: '/daemon/getfluxnodeoutputs', auth: OPERATOR, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' },
+  { method: 'get', path: '/daemon/getzelnodeoutputs', auth: OPERATOR, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' }, // DEPRECATED
+  { method: 'get', path: '/daemon/getaddednodeinfo/:dns?/:node?', auth: OPERATOR, module: daemonServiceNetworkRpcs, fn: 'getAddedNodeInfo' },
+  { method: 'get', path: '/id/loggedusers', auth: OPERATOR, module: idService, fn: 'loggedUsers' },
+  { method: 'get', path: '/id/activeloginphrases', auth: OPERATOR, module: idService, fn: 'activeLoginPhrases' },
+  { method: 'get', path: '/id/logoutallusers', auth: OPERATOR, module: idService, fn: 'logoutAllUsers' },
+  { method: 'get', path: '/zelid/loggedusers', auth: OPERATOR, module: idService, fn: 'loggedUsers' }, // DEPRECATED
+  { method: 'get', path: '/zelid/activeloginphrases', auth: OPERATOR, module: idService, fn: 'activeLoginPhrases' }, // DEPRECATED
+  { method: 'get', path: '/zelid/logoutallusers', auth: OPERATOR, module: idService, fn: 'logoutAllUsers' }, // DEPRECATED
   // GET PROTECTED API - FluxTeam
-  { method: 'get', path: '/daemon/start', auth: TEAM_APPROVAL, module: fluxService, fn: 'startDaemon' },
-  { method: 'get', path: '/daemon/restart', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartDaemon' },
-  { method: 'get', path: '/daemon/ping', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'ping' }, // we do not want this to be issued by anyone.
-  { method: 'get', path: '/daemon/startbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'startBenchmarkByDaemon' },
-  { method: 'get', path: '/daemon/stopbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'stopBenchmarkByDaemon' },
-  { method: 'get', path: '/flux/startbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'startBenchmark' },
-  { method: 'get', path: '/flux/restartbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartBenchmark' },
-  { method: 'get', path: '/flux/startdaemon', auth: TEAM_APPROVAL, module: fluxService, fn: 'startDaemon' },
-  { method: 'get', path: '/flux/restartdaemon', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartDaemon' },
+  { method: 'get', path: '/daemon/start', auth: TEAM_CHANGE, module: fluxService, fn: 'startDaemon' },
+  { method: 'get', path: '/daemon/restart', auth: TEAM_CHANGE, module: fluxService, fn: 'restartDaemon' },
+  { method: 'get', path: '/daemon/ping', auth: OPERATOR_OR_TEAM, module: daemonServiceNetworkRpcs, fn: 'ping' }, // we do not want this to be issued by anyone.
+  { method: 'get', path: '/daemon/startbenchmark', auth: TEAM_CHANGE, module: fluxService, fn: 'startBenchmarkByDaemon' },
+  { method: 'get', path: '/daemon/stopbenchmark', auth: TEAM_CHANGE, module: fluxService, fn: 'stopBenchmarkByDaemon' },
+  { method: 'get', path: '/flux/startbenchmark', auth: TEAM_CHANGE, module: fluxService, fn: 'startBenchmark' },
+  { method: 'get', path: '/flux/restartbenchmark', auth: TEAM_CHANGE, module: fluxService, fn: 'restartBenchmark' },
+  { method: 'get', path: '/flux/startdaemon', auth: TEAM_CHANGE, module: fluxService, fn: 'startDaemon' },
+  { method: 'get', path: '/flux/restartdaemon', auth: TEAM_CHANGE, module: fluxService, fn: 'restartDaemon' },
   // What this node reports it is running, read from the working tree it was deployed
   // from. A diagnostic for whoever switches the branch below, and only that: it is the
   // node's own account of itself, so it answers what is on disk rather than settling
   // whether that is what should be there.
-  { method: 'get', path: '/flux/currentbranch', auth: NO_APPROVAL, module: fluxService, fn: 'getCurrentBranchApi' },
-  { method: 'get', path: '/flux/currentcommitid', auth: NO_APPROVAL, module: fluxService, fn: 'getCurrentCommitIdApi' },
-  { method: 'get', path: '/flux/entermaster', auth: TEAM_APPROVAL, module: fluxService, fn: 'enterMasterApi' },
-  { method: 'get', path: '/flux/enterdevelopment', auth: TEAM_APPROVAL, module: fluxService, fn: 'enterDevelopmentApi' },
-  { method: 'get', path: '/flux/updateflux', auth: TEAM_APPROVAL, module: fluxService, fn: 'updateFlux' }, // method shall be called only if flux version is obsolete.
-  { method: 'get', path: '/flux/softupdateflux', auth: TEAM_APPROVAL, module: fluxService, fn: 'softUpdateFluxApi' }, // method shall be called only if flux version is obsolete.
-  { method: 'get', path: '/flux/softupdatefluxinstall', auth: TEAM_APPROVAL, module: fluxService, fn: 'softUpdateFluxInstallApi' }, // method shall be called only if flux version is obsolete.
-  { method: 'get', path: '/flux/hardupdateflux', auth: TEAM_APPROVAL, module: fluxService, fn: 'hardUpdateFlux' }, // method shall be called only if flux version is obsolete and updatezeflux is not working correctly
-  { method: 'get', path: '/flux/rebuildui', auth: TEAM_APPROVAL, module: fluxService, fn: 'rebuildUi' },
-  { method: 'get', path: '/flux/updatedaemon', auth: TEAM_APPROVAL, module: fluxService, fn: 'updateDaemon' }, // method shall be called only if daemon version is obsolete
-  { method: 'get', path: '/flux/updatebenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'updateBenchmark' }, // method shall be called only if benchamrk version is obsolete
-  { method: 'get', path: '/flux/daemondebug', auth: NO_APPROVAL, module: fluxService, fn: 'daemonDebug' },
-  { method: 'get', path: '/flux/benchmarkdebug', auth: NO_APPROVAL, module: fluxService, fn: 'benchmarkDebug' },
-  { method: 'get', path: '/flux/taildaemondebug', auth: NO_APPROVAL, module: fluxService, fn: 'tailDaemonDebug' },
-  { method: 'get', path: '/flux/tailbenchmarkdebug', auth: NO_APPROVAL, module: fluxService, fn: 'tailBenchmarkDebug' },
-  { method: 'get', path: '/flux/errorlog', auth: NO_APPROVAL, module: fluxService, fn: 'fluxErrorLog' },
-  { method: 'get', path: '/flux/warnlog', auth: NO_APPROVAL, module: fluxService, fn: 'fluxWarnLog' },
-  { method: 'get', path: '/flux/debuglog', auth: NO_APPROVAL, module: fluxService, fn: 'fluxDebugLog' },
-  { method: 'get', path: '/flux/infolog', auth: NO_APPROVAL, module: fluxService, fn: 'fluxInfoLog' },
-  { method: 'get', path: '/flux/tailerrorlog', auth: NO_APPROVAL, module: fluxService, fn: 'tailFluxErrorLog' },
-  { method: 'get', path: '/flux/tailwarnlog', auth: NO_APPROVAL, module: fluxService, fn: 'tailFluxWarnLog' },
-  { method: 'get', path: '/flux/taildebuglog', auth: NO_APPROVAL, module: fluxService, fn: 'tailFluxDebugLog' },
-  { method: 'get', path: '/flux/tailinfolog', auth: NO_APPROVAL, module: fluxService, fn: 'tailFluxInfoLog' },
-  { method: 'get', path: '/flux/broadcastmessage/:data?', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUser' },
-  { method: 'get', path: '/flux/broadcastmessagetooutgoing/:data?', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToOutgoingFromUser' },
-  { method: 'get', path: '/flux/broadcastmessagetoincoming/:data?', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToIncomingFromUser' },
-  { method: 'get', path: '/flux/addpeer/:ip?', auth: TEAM_APPROVAL, module: fluxCommunication, fn: 'addPeer' },
-  { method: 'get', path: '/flux/removepeer/:ip?', auth: TEAM_APPROVAL, module: fluxCommunication, fn: 'removePeer' },
-  { method: 'get', path: '/flux/addoutgoingpeer/:ip?', auth: NO_APPROVAL, module: fluxCommunication, fn: 'addOutgoingPeer' },
-  { method: 'get', path: '/flux/removeincomingpeer/:ip?', auth: TEAM_APPROVAL, module: fluxCommunication, fn: 'removeIncomingPeer' },
-  { method: 'get', path: '/flux/startdiscovery', auth: TEAM_APPROVAL, module: fluxCommunication, fn: 'startDiscoveryApi' },
-  { method: 'get', path: '/flux/allowport/:port?', auth: TEAM_APPROVAL, module: fluxNetworkHelper, fn: 'allowPortApi' },
-  { method: 'get', path: '/flux/checkcommunication', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'isCommunicationEstablished' },
-  { method: 'get', path: '/flux/uptime', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'fluxUptime' },
-  { method: 'get', path: '/flux/systemuptime', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'fluxSystemUptime' },
-  { method: 'get', path: '/flux/clockdrift', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'clockDrift' },
-  { method: 'get', path: '/flux/backendfolder', guards: ['isLocal'], auth: NO_APPROVAL, module: fluxService, fn: 'fluxBackendFolder' },
-  { method: 'get', path: '/flux/mapport/:port?', auth: TEAM_APPROVAL, module: upnpService, fn: 'mapPortApi' },
-  { method: 'get', path: '/flux/unmapport/:port?', auth: TEAM_APPROVAL, module: upnpService, fn: 'removeMapPortApi' },
-  { method: 'get', path: '/flux/getmap', auth: NO_APPROVAL, module: upnpService, fn: 'getMapApi' },
-  { method: 'get', path: '/flux/getip', auth: NO_APPROVAL, module: upnpService, fn: 'getIpApi' },
-  { method: 'get', path: '/flux/getgateway', auth: NO_APPROVAL, module: upnpService, fn: 'getGatewayApi' },
-  { method: 'get', path: '/flux/isarcaneos', cache: '1 day', auth: NO_APPROVAL, module: fluxService, fn: 'isArcaneOs' },
-  { method: 'get', path: '/benchmark/start', auth: TEAM_APPROVAL, module: fluxService, fn: 'startBenchmark' },
-  { method: 'get', path: '/benchmark/restart', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartBenchmark' },
-  { method: 'get', path: '/benchmark/restartnodebenchmarks', auth: TEAM_APPROVAL, module: benchmarkService, fn: 'restartNodeBenchmarks' },
-  { method: 'get', path: '/explorer/reindex/:reindexapps?', auth: TEAM_APPROVAL, module: explorerService, fn: 'reindexExplorer' },
-  { method: 'get', path: '/explorer/start', auth: TEAM_APPROVAL, module: explorerService, fn: 'startBlockProcessing' },
-  { method: 'get', path: '/explorer/restart', auth: TEAM_APPROVAL, module: explorerService, fn: 'restartBlockProcessing' },
-  { method: 'get', path: '/explorer/stop', auth: TEAM_APPROVAL, module: explorerService, fn: 'stopBlockProcessing' },
-  { method: 'get', path: '/explorer/rescan/:blockheight?/:rescanapps?', auth: TEAM_APPROVAL, module: explorerService, fn: 'rescanExplorer' },
-  { method: 'get', path: '/apps/checkhashes', auth: TEAM_APPROVAL, module: appHashSyncService, fn: 'triggerAppHashesCheckAPI' },
-  { method: 'get', path: '/apps/requestmessage/:hash', auth: TEAM_APPROVAL, module: messageVerifier, fn: 'requestAppMessageAPI' },
+  { method: 'get', path: '/flux/currentbranch', auth: TEAM, module: fluxService, fn: 'getCurrentBranchApi' },
+  { method: 'get', path: '/flux/currentcommitid', auth: TEAM, module: fluxService, fn: 'getCurrentCommitIdApi' },
+  { method: 'get', path: '/flux/entermaster', auth: TEAM_CHANGE, module: fluxService, fn: 'enterMasterApi' },
+  { method: 'get', path: '/flux/enterdevelopment', auth: TEAM_CHANGE, module: fluxService, fn: 'enterDevelopmentApi' },
+  { method: 'get', path: '/flux/updateflux', auth: TEAM_CHANGE, module: fluxService, fn: 'updateFlux' }, // method shall be called only if flux version is obsolete.
+  { method: 'get', path: '/flux/softupdateflux', auth: TEAM_CHANGE, module: fluxService, fn: 'softUpdateFluxApi' }, // method shall be called only if flux version is obsolete.
+  { method: 'get', path: '/flux/softupdatefluxinstall', auth: TEAM_CHANGE, module: fluxService, fn: 'softUpdateFluxInstallApi' }, // method shall be called only if flux version is obsolete.
+  { method: 'get', path: '/flux/hardupdateflux', auth: TEAM_CHANGE, module: fluxService, fn: 'hardUpdateFlux' }, // method shall be called only if flux version is obsolete and updatezeflux is not working correctly
+  { method: 'get', path: '/flux/rebuildui', auth: TEAM_CHANGE, module: fluxService, fn: 'rebuildUi' },
+  { method: 'get', path: '/flux/updatedaemon', auth: TEAM_CHANGE, module: fluxService, fn: 'updateDaemon' }, // method shall be called only if daemon version is obsolete
+  { method: 'get', path: '/flux/updatebenchmark', auth: TEAM_CHANGE, module: fluxService, fn: 'updateBenchmark' }, // method shall be called only if benchamrk version is obsolete
+  { method: 'get', path: '/flux/daemondebug', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'daemonDebug' },
+  { method: 'get', path: '/flux/benchmarkdebug', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'benchmarkDebug' },
+  { method: 'get', path: '/flux/taildaemondebug', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'tailDaemonDebug' },
+  { method: 'get', path: '/flux/tailbenchmarkdebug', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'tailBenchmarkDebug' },
+  { method: 'get', path: '/flux/errorlog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'fluxErrorLog' },
+  { method: 'get', path: '/flux/warnlog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'fluxWarnLog' },
+  { method: 'get', path: '/flux/debuglog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'fluxDebugLog' },
+  { method: 'get', path: '/flux/infolog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'fluxInfoLog' },
+  { method: 'get', path: '/flux/tailerrorlog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'tailFluxErrorLog' },
+  { method: 'get', path: '/flux/tailwarnlog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'tailFluxWarnLog' },
+  { method: 'get', path: '/flux/taildebuglog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'tailFluxDebugLog' },
+  { method: 'get', path: '/flux/tailinfolog', auth: OPERATOR_OR_TEAM, module: fluxService, fn: 'tailFluxInfoLog' },
+  { method: 'get', path: '/flux/broadcastmessage/:data?', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUser' },
+  { method: 'get', path: '/flux/broadcastmessagetooutgoing/:data?', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToOutgoingFromUser' },
+  { method: 'get', path: '/flux/broadcastmessagetoincoming/:data?', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToIncomingFromUser' },
+  { method: 'get', path: '/flux/addpeer/:ip?', auth: TEAM_CHANGE, module: fluxCommunication, fn: 'addPeer' },
+  { method: 'get', path: '/flux/removepeer/:ip?', auth: TEAM_CHANGE, module: fluxCommunication, fn: 'removePeer' },
+  { method: 'get', path: '/flux/addoutgoingpeer/:ip?', auth: ANYONE, module: fluxCommunication, fn: 'addOutgoingPeer' },
+  { method: 'get', path: '/flux/removeincomingpeer/:ip?', auth: TEAM_CHANGE, module: fluxCommunication, fn: 'removeIncomingPeer' },
+  { method: 'get', path: '/flux/startdiscovery', auth: TEAM_CHANGE, module: fluxCommunication, fn: 'startDiscoveryApi' },
+  { method: 'get', path: '/flux/allowport/:port?', auth: TEAM_CHANGE, module: fluxNetworkHelper, fn: 'allowPortApi' },
+  { method: 'get', path: '/flux/checkcommunication', auth: ANYONE, module: fluxNetworkHelper, fn: 'isCommunicationEstablished' },
+  { method: 'get', path: '/flux/uptime', cache: '30 seconds', auth: ANYONE, module: fluxNetworkHelper, fn: 'fluxUptime' },
+  { method: 'get', path: '/flux/systemuptime', cache: '30 seconds', auth: ANYONE, module: fluxNetworkHelper, fn: 'fluxSystemUptime' },
+  { method: 'get', path: '/flux/clockdrift', cache: '30 seconds', auth: ANYONE, module: fluxNetworkHelper, fn: 'clockDrift' },
+  { method: 'get', path: '/flux/backendfolder', guards: ['isLocal'], auth: ANYONE, module: fluxService, fn: 'fluxBackendFolder' },
+  { method: 'get', path: '/flux/mapport/:port?', auth: TEAM_CHANGE, module: upnpService, fn: 'mapPortApi' },
+  { method: 'get', path: '/flux/unmapport/:port?', auth: TEAM_CHANGE, module: upnpService, fn: 'removeMapPortApi' },
+  { method: 'get', path: '/flux/getmap', auth: OPERATOR_OR_TEAM, module: upnpService, fn: 'getMapApi' },
+  { method: 'get', path: '/flux/getip', auth: OPERATOR_OR_TEAM, module: upnpService, fn: 'getIpApi' },
+  { method: 'get', path: '/flux/getgateway', auth: OPERATOR_OR_TEAM, module: upnpService, fn: 'getGatewayApi' },
+  { method: 'get', path: '/flux/isarcaneos', cache: '1 day', auth: ANYONE, module: fluxService, fn: 'isArcaneOs' },
+  { method: 'get', path: '/benchmark/start', auth: TEAM_CHANGE, module: fluxService, fn: 'startBenchmark' },
+  { method: 'get', path: '/benchmark/restart', auth: TEAM_CHANGE, module: fluxService, fn: 'restartBenchmark' },
+  { method: 'get', path: '/benchmark/restartnodebenchmarks', auth: TEAM_CHANGE, module: benchmarkService, fn: 'restartNodeBenchmarks' },
+  { method: 'get', path: '/explorer/reindex/:reindexapps?', auth: TEAM_CHANGE, module: explorerService, fn: 'reindexExplorer' },
+  { method: 'get', path: '/explorer/start', auth: TEAM_CHANGE, module: explorerService, fn: 'startBlockProcessing' },
+  { method: 'get', path: '/explorer/restart', auth: TEAM_CHANGE, module: explorerService, fn: 'restartBlockProcessing' },
+  { method: 'get', path: '/explorer/stop', auth: TEAM_CHANGE, module: explorerService, fn: 'stopBlockProcessing' },
+  { method: 'get', path: '/explorer/rescan/:blockheight?/:rescanapps?', auth: TEAM_CHANGE, module: explorerService, fn: 'rescanExplorer' },
+  { method: 'get', path: '/apps/checkhashes', auth: TEAM_CHANGE, module: appHashSyncService, fn: 'triggerAppHashesCheckAPI' },
+  { method: 'get', path: '/apps/requestmessage/:hash', auth: TEAM_CHANGE, module: messageVerifier, fn: 'requestAppMessageAPI' },
   // Whether each component of an app runs here, and why one does not.
   { method: 'get', path: '/apps/componentstates/:appname?', auth: app('view', false), module: appController, fn: 'componentStates' },
   // App-control routes run alwaysRespond before requireBootSettled, so the boot
@@ -446,8 +455,8 @@ module.exports = [
   // its siblings' above: every run-state verb asks for appownerorfluxteam, so
   // the node operator can order none of them on an app they only host.
   { method: 'get', path: '/apps/appkill/:appname?', guards: ['alwaysRespond', 'requireBootSettled'], auth: app('control', true), module: appController, fn: 'appKill' },
-  { method: 'get', path: '/apps/apppause/:appname?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: TEAM_APPROVAL, module: appController, fn: 'appPause' },
-  { method: 'get', path: '/apps/appunpause/:appname?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: TEAM_APPROVAL, module: appController, fn: 'appUnpause' },
+  { method: 'get', path: '/apps/apppause/:appname?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: app(undefined, true), module: appController, fn: 'appPause' },
+  { method: 'get', path: '/apps/appunpause/:appname?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: app(undefined, true), module: appController, fn: 'appUnpause' },
   { method: 'get', path: '/apps/apptop/:appname?', auth: app('view', false), module: appInspector, fn: 'appTop' },
   { method: 'get', path: '/apps/applog/:appname?/:lines?', auth: app('view', false), module: appInspector, fn: 'appLog' },
   { method: 'get', path: '/apps/applogpolling/:appname?/:lines?/:since?', auth: app('view', false), module: appInspector, fn: 'appLogPolling' },
@@ -457,74 +466,74 @@ module.exports = [
   { method: 'get', path: '/apps/appchanges/:appname?', auth: app('view', false), module: appInspector, fn: 'appChanges' },
   { method: 'post', path: '/apps/appexec', auth: app('console', true), module: appInspector, fn: 'appExec' },
   { method: 'get', path: '/apps/appremove/:appname?/:force?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: app('control', true), module: appUninstaller, fn: 'removeAppLocallyApi' },
-  { method: 'get', path: '/apps/installapplocally/:appname?', guards: ['requireBootSettled', 'requirePolicyReady'], auth: TEAM_APPROVAL, module: appInstaller, fn: 'installAppLocally' },
-  { method: 'get', path: '/apps/testappinstall/:appname?', guards: ['refuseBannedCaller', 'requireBootSettled', 'requirePolicyReady'], auth: NO_APPROVAL, module: appInstaller, fn: 'testAppInstall' },
-  { method: 'get', path: '/apps/createfluxnetwork', auth: TEAM_APPROVAL, module: systemIntegration, fn: 'createFluxNetworkAPI' },
-  { method: 'get', path: '/apps/rescanglobalappsinformation/:blockheight?/:removelastinformation?', auth: TEAM_APPROVAL, module: registryManager, fn: 'rescanGlobalAppsInformationAPI' },
-  { method: 'get', path: '/apps/reindexglobalappsinformation', auth: TEAM_APPROVAL, module: registryManager, fn: 'reindexGlobalAppsInformationAPI' },
-  { method: 'get', path: '/apps/reindexglobalappslocation', auth: TEAM_APPROVAL, module: registryManager, fn: 'reindexGlobalAppsLocationAPI' },
+  { method: 'get', path: '/apps/installapplocally/:appname?', guards: ['requireBootSettled', 'requirePolicyReady'], auth: TEAM_CHANGE, module: appInstaller, fn: 'installAppLocally' },
+  { method: 'get', path: '/apps/testappinstall/:appname?', guards: ['refuseBannedCaller', 'requireBootSettled', 'requirePolicyReady'], auth: SIGNED_IN, module: appInstaller, fn: 'testAppInstall' },
+  { method: 'get', path: '/apps/createfluxnetwork', auth: TEAM_CHANGE, module: systemIntegration, fn: 'createFluxNetworkAPI' },
+  { method: 'get', path: '/apps/rescanglobalappsinformation/:blockheight?/:removelastinformation?', auth: TEAM_CHANGE, module: registryManager, fn: 'rescanGlobalAppsInformationAPI' },
+  { method: 'get', path: '/apps/reindexglobalappsinformation', auth: TEAM_CHANGE, module: registryManager, fn: 'reindexGlobalAppsInformationAPI' },
+  { method: 'get', path: '/apps/reindexglobalappslocation', auth: TEAM_CHANGE, module: registryManager, fn: 'reindexGlobalAppsLocationAPI' },
   { method: 'get', path: '/apps/redeploy/:appname?/:force?/:global?', guards: ['alwaysRespond', 'requireBootSettled', 'requirePolicyReady'], auth: app('control', true), module: advancedWorkflows, fn: 'redeployAPI' },
   { method: 'get', path: '/apps/redeploycomponent/:appname?/:component?/:force?', guards: ['alwaysRespond', 'requireBootSettled', 'requirePolicyReady'], auth: app('control', true), module: advancedWorkflows, fn: 'redeployComponentAPI' },
-  { method: 'get', path: '/apps/reconstructhashes', auth: TEAM_APPROVAL, module: registryManager, fn: 'reconstructAppMessagesHashCollectionAPI' },
+  { method: 'get', path: '/apps/reconstructhashes', auth: TEAM_CHANGE, module: registryManager, fn: 'reconstructAppMessagesHashCollectionAPI' },
   // alwaysRespond, like the other retired routes: the body is byte-identical on
   // every call, so express fingerprints it with a strong ETag and any caller that
   // revalidates gets an empty 304 from the second call on. Explaining why the
   // endpoint stopped working is the only job these routes have left, and a repeat
   // caller could never read the explanation.
-  { method: 'get', path: '/apps/startmonitoring/:appname?', guards: ['alwaysRespond'], auth: NO_APPROVAL, module: monitoringOrchestrator, fn: 'startAppMonitoringAPI' },
-  { method: 'get', path: '/apps/stopmonitoring/:appname?/:deletedata?', guards: ['alwaysRespond'], auth: NO_APPROVAL, module: monitoringOrchestrator, fn: 'stopAppMonitoringAPI' },
-  { method: 'get', path: '/apps/appmonitorstream/:appname?', guards: ['alwaysRespond'], auth: NO_APPROVAL, module: monitoringOrchestrator, fn: 'appMonitorStreamAPI' },
-  { method: 'get', path: '/syncthing/metrics', auth: NO_APPROVAL, module: syncthingService, fn: 'getSyncthingMetrics' },
-  { method: 'get', path: '/syncthing/metrics/health', auth: NO_APPROVAL, module: syncthingService, fn: 'getSyncthingHealthSummary' },
-  { method: 'get', path: '/syncthing/metrics/history/:limit?', auth: NO_APPROVAL, module: syncthingService, fn: 'getSyncthingMetricsHistory' },
-  { method: 'get', path: '/syncthing/peer/diagnostics', auth: NO_APPROVAL, module: syncthingService, fn: 'getPeerSyncDiagnosticsApi' },
+  { method: 'get', path: '/apps/startmonitoring/:appname?', guards: ['alwaysRespond'], auth: ANYONE, module: monitoringOrchestrator, fn: 'startAppMonitoringAPI' },
+  { method: 'get', path: '/apps/stopmonitoring/:appname?/:deletedata?', guards: ['alwaysRespond'], auth: ANYONE, module: monitoringOrchestrator, fn: 'stopAppMonitoringAPI' },
+  { method: 'get', path: '/apps/appmonitorstream/:appname?', guards: ['alwaysRespond'], auth: ANYONE, module: monitoringOrchestrator, fn: 'appMonitorStreamAPI' },
+  { method: 'get', path: '/syncthing/metrics', auth: TEAM, module: syncthingService, fn: 'getSyncthingMetrics' },
+  { method: 'get', path: '/syncthing/metrics/health', auth: TEAM, module: syncthingService, fn: 'getSyncthingHealthSummary' },
+  { method: 'get', path: '/syncthing/metrics/history/:limit?', auth: TEAM, module: syncthingService, fn: 'getSyncthingMetricsHistory' },
+  { method: 'get', path: '/syncthing/peer/diagnostics', auth: TEAM, module: syncthingService, fn: 'getPeerSyncDiagnosticsApi' },
   // POST PUBLIC methods route
-  { method: 'post', path: '/id/verifylogin', auth: NO_APPROVAL, module: idService, fn: 'verifyLogin' },
-  { method: 'post', path: '/id/providesign', auth: NO_APPROVAL, module: idService, fn: 'provideSign' },
-  { method: 'post', path: '/id/checkprivilege', auth: NO_APPROVAL, module: idService, fn: 'checkLoggedUser' },
-  { method: 'post', path: '/session/revoke', auth: NO_APPROVAL, module: sessionRevocations, fn: 'postRevocation' },
-  { method: 'post', path: '/zelid/verifylogin', auth: NO_APPROVAL, module: idService, fn: 'verifyLogin' }, // DEPRECATED
-  { method: 'post', path: '/zelid/providesign', auth: NO_APPROVAL, module: idService, fn: 'provideSign' }, // DEPRECATED
-  { method: 'post', path: '/zelid/checkprivilege', auth: NO_APPROVAL, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
+  { method: 'post', path: '/id/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' },
+  { method: 'post', path: '/id/providesign', auth: ANYONE, module: idService, fn: 'provideSign' },
+  { method: 'post', path: '/id/checkprivilege', auth: ANYONE, module: idService, fn: 'checkLoggedUser' },
+  { method: 'post', path: '/session/revoke', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
+  { method: 'post', path: '/zelid/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' }, // DEPRECATED
+  { method: 'post', path: '/zelid/providesign', auth: ANYONE, module: idService, fn: 'provideSign' }, // DEPRECATED
+  { method: 'post', path: '/zelid/checkprivilege', auth: ANYONE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
   // The rendezvous a wallet posts to, addressed by the sites that open it.
-  { method: 'get', path: '/payment/paymentrequest', auth: NO_APPROVAL, module: paymentRelayService, fn: 'paymentRequest' },
-  { method: 'post', path: '/payment/verifypayment', auth: NO_APPROVAL, module: paymentRelayService, fn: 'receivePaymentCallback' },
-  { method: 'post', path: '/daemon/createrawtransaction', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'createRawTransactionPost' },
-  { method: 'post', path: '/daemon/decoderawtransaction', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransactionPost' },
-  { method: 'post', path: '/daemon/decodescript', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'decodeScriptPost' },
-  { method: 'post', path: '/daemon/sendrawtransaction', auth: NO_APPROVAL, module: daemonServiceTransactionRpcs, fn: 'sendRawTransactionPost' },
-  { method: 'post', path: '/daemon/createmultisig', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'createMultiSigPost' },
-  { method: 'post', path: '/daemon/verifymessage', auth: NO_APPROVAL, module: daemonServiceUtilityRpcs, fn: 'verifyMessagePost' },
-  { method: 'post', path: '/daemon/getblockhashes', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashesPost' },
-  { method: 'post', path: '/daemon/getspentinfo', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfoPost' },
-  { method: 'post', path: '/daemon/getaddresstxids', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getAddressTxids' },
-  { method: 'post', path: '/daemon/getaddressbalance', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getAddressBalance' },
-  { method: 'post', path: '/daemon/getaddressdeltas', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getAddressDeltas' },
-  { method: 'post', path: '/daemon/getaddressutxos', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getAddressUtxos' },
-  { method: 'post', path: '/daemon/getaddressmempool', auth: NO_APPROVAL, module: daemonServiceAddressRpcs, fn: 'getAddressMempool' },
-  { method: 'get', path: '/flux/streamchainpreparation', auth: NO_APPROVAL, module: fluxService, fn: 'streamChainPreparation' },
-  { method: 'post', path: '/flux/streamchain', auth: NO_APPROVAL, module: fluxService, fn: 'streamChain' },
+  { method: 'get', path: '/payment/paymentrequest', auth: ANYONE, module: paymentRelayService, fn: 'paymentRequest' },
+  { method: 'post', path: '/payment/verifypayment', auth: ANYONE, module: paymentRelayService, fn: 'receivePaymentCallback' },
+  { method: 'post', path: '/daemon/createrawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'createRawTransactionPost' },
+  { method: 'post', path: '/daemon/decoderawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransactionPost' },
+  { method: 'post', path: '/daemon/decodescript', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeScriptPost' },
+  { method: 'post', path: '/daemon/sendrawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'sendRawTransactionPost' },
+  { method: 'post', path: '/daemon/createmultisig', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'createMultiSigPost' },
+  { method: 'post', path: '/daemon/verifymessage', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'verifyMessagePost' },
+  { method: 'post', path: '/daemon/getblockhashes', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashesPost' },
+  { method: 'post', path: '/daemon/getspentinfo', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getSpentInfoPost' },
+  { method: 'post', path: '/daemon/getaddresstxids', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getAddressTxids' },
+  { method: 'post', path: '/daemon/getaddressbalance', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getAddressBalance' },
+  { method: 'post', path: '/daemon/getaddressdeltas', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getAddressDeltas' },
+  { method: 'post', path: '/daemon/getaddressutxos', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getAddressUtxos' },
+  { method: 'post', path: '/daemon/getaddressmempool', auth: ANYONE, module: daemonServiceAddressRpcs, fn: 'getAddressMempool' },
+  { method: 'get', path: '/flux/streamchainpreparation', auth: ANYONE, module: fluxService, fn: 'streamChainPreparation' },
+  { method: 'post', path: '/flux/streamchain', auth: ANYONE, module: fluxService, fn: 'streamChain' },
   // POST PROTECTED API - USER LEVEL
-  { method: 'post', path: '/id/logoutspecificsession', auth: NO_APPROVAL, module: idService, fn: 'logoutSpecificSession' }, // requires the knowledge of a session loginPhrase so users level is sufficient and user cannot logout another user as he does not know the loginPhrase.
-  { method: 'post', path: '/zelid/logoutspecificsession', auth: NO_APPROVAL, module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
-  { method: 'post', path: '/apps/checkdockerexistance', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: imageManager, fn: 'checkDockerAccessibility' },
-  { method: 'post', path: '/apps/appregister', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: registryManager, fn: 'registerAppGlobalyApi' },
-  { method: 'post', path: '/apps/appupdate', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: advancedWorkflows, fn: 'updateAppGlobalyApi' },
-  { method: 'post', path: '/apps/getpublickey', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: cryptographicKeys, fn: 'getPublicKey' },
+  { method: 'post', path: '/id/logoutspecificsession', auth: SIGNED_IN, module: idService, fn: 'logoutSpecificSession' }, // requires the knowledge of a session loginPhrase so users level is sufficient and user cannot logout another user as he does not know the loginPhrase.
+  { method: 'post', path: '/zelid/logoutspecificsession', auth: SIGNED_IN, module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
+  { method: 'post', path: '/apps/checkdockerexistance', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: imageManager, fn: 'checkDockerAccessibility' },
+  { method: 'post', path: '/apps/appregister', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: registryManager, fn: 'registerAppGlobalyApi' },
+  { method: 'post', path: '/apps/appupdate', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: advancedWorkflows, fn: 'updateAppGlobalyApi' },
+  { method: 'post', path: '/apps/getpublickey', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: cryptographicKeys, fn: 'getPublicKey' },
   // POST PROTECTED API - FluxNode owner level
   // POST PROTECTED API - FluxTeam
-  { method: 'post', path: '/flux/broadcastmessage', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUserPost' },
-  { method: 'post', path: '/flux/broadcastmessagetooutgoing', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToOutgoingFromUserPost' },
-  { method: 'post', path: '/flux/broadcastmessagetoincoming', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToIncomingFromUserPost' },
+  { method: 'post', path: '/flux/broadcastmessage', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUserPost' },
+  { method: 'post', path: '/flux/broadcastmessagetooutgoing', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToOutgoingFromUserPost' },
+  { method: 'post', path: '/flux/broadcastmessagetoincoming', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToIncomingFromUserPost' },
   // What is left of FluxShare: an operator collects the files a previous
   // release let them put on the node. Read only, and the node's operator only -
   // the token that served a file to whoever held the link is gone with the rest.
-  { method: 'get', path: '/apps/fluxshare/getfolder/:folder?', auth: NO_APPROVAL, module: fluxshareService, fn: 'fluxShareGetFolder' },
-  { method: 'get', path: '/apps/fluxshare/getfile/:file?', auth: DOWNLOAD, module: fluxshareService, fn: 'fluxShareDownloadFile' },
+  { method: 'get', path: '/apps/fluxshare/getfolder/:folder?', auth: OPERATOR, module: fluxshareService, fn: 'fluxShareGetFolder' },
+  { method: 'get', path: '/apps/fluxshare/getfile/:file?', auth: OPERATOR_DOWNLOAD, module: fluxshareService, fn: 'fluxShareDownloadFile' },
   // Handing the file operation image to a node that cannot reach the registry.
   // Open to other Flux nodes rather than to an owner: it carries no app data,
   // and a node needing it has nobody to authenticate as.
-  { method: 'get', path: '/apps/fileoperationimage/:imageid', auth: NO_APPROVAL, module: volumeExecutor, fn: 'serveImageToPeer' },
+  { method: 'get', path: '/apps/fileoperationimage/:imageid', auth: ANYONE, module: volumeExecutor, fn: 'serveImageToPeer' },
   // Volume Browser
   { method: 'get', path: '/apps/getfolderinfo/:appname?/:component?/:folder?', auth: app('files', false), module: fileQueryService, fn: 'getAppsFolder' },
   { method: 'get', path: '/apps/createfolder/:appname?/:component?/:folder?', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'createAppsFolder' },
@@ -533,8 +542,8 @@ module.exports = [
   // Every endpoint that answers 202 points here: one status resource, one
   // status enum, one error shape, so a client polls the same way whatever it
   // started.
-  { method: 'get', path: '/apps/operations/:jobId', auth: NO_APPROVAL, module: operationsController, fn: 'getOperation' },
-  { method: 'delete', path: '/apps/operations/:jobId', auth: NO_APPROVAL, module: operationsController, fn: 'cancelOperation' },
+  { method: 'get', path: '/apps/operations/:jobId', auth: SIGNED_IN, module: operationsController, fn: 'getOperation' },
+  { method: 'delete', path: '/apps/operations/:jobId', auth: SIGNED_IN, module: operationsController, fn: 'cancelOperation' },
   // POST, with the operands in a JSON body:
   //   { appname, component, source, destination, overwrite? }
   //
@@ -566,15 +575,15 @@ module.exports = [
   { method: 'post', path: '/apps/extractobject', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'extractAppsObject' },
   { method: 'get', path: '/apps/downloadfile/:appname?/:component?/:file?', auth: download('files'), module: fileSystemManager, fn: 'downloadAppsFile' },
   { method: 'get', path: '/apps/downloadfolder/:appname?/:component?/:folder?', auth: download('files'), module: fileSystemManager, fn: 'downloadAppsFolder' },
-  { method: 'get', path: '/explorer/issynced', cache: '30 seconds', auth: NO_APPROVAL, module: explorerService, fn: 'isExplorerSynced' },
-  { method: 'get', path: '/flux/eventstream', auth: NO_APPROVAL, module: fluxEventBus, fn: 'sseHandler' },
+  { method: 'get', path: '/explorer/issynced', cache: '30 seconds', auth: ANYONE, module: explorerService, fn: 'isExplorerSynced' },
+  { method: 'get', path: '/flux/eventstream', auth: ANYONE, module: fluxEventBus, fn: 'sseHandler' },
   // Cadence, read rather than streamed - see the rule at the top of
   // fluxEventBus.js. 404s in production, like the stream above.
-  { method: 'get', path: '/flux/testcounters', auth: NO_APPROVAL, module: fluxEventBus, fn: 'countersHandler' },
+  { method: 'get', path: '/flux/testcounters', auth: ANYONE, module: fluxEventBus, fn: 'countersHandler' },
   // Pauses a named code path while a test holds a window open - see
   // checkpoint() in fluxEventBus.js. 404s in production, like the counters.
-  { method: 'post', path: '/flux/testcheckpoints', auth: NO_APPROVAL, module: fluxEventBus, fn: 'checkpointsHandler' },
+  { method: 'post', path: '/flux/testcheckpoints', auth: ANYONE, module: fluxEventBus, fn: 'checkpointsHandler' },
   // State, read at the moment of asking - see the rule at the top of
   // fluxEventBus.js. Uncached by design. 404s in production, like the routes above.
-  { method: 'get', path: '/flux/teststate/:name', auth: NO_APPROVAL, module: fluxEventBus, fn: 'snapshotHandler' },
+  { method: 'get', path: '/flux/teststate/:name', auth: ANYONE, module: fluxEventBus, fn: 'snapshotHandler' },
 ];
