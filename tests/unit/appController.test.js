@@ -108,6 +108,16 @@ describe('appController tests', () => {
       sinon.assert.calledOnceWithExactly(appsRuntimeState.setRestoreUnfinished, 'TestApp', false);
     });
 
+    it('dates the owner\'s start by this node\'s clock, the time an app instruction dated earlier does not override', async () => {
+      sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+      verificationHelperStub.resolves(true);
+      stubInstalledApp({ name: 'TestApp', version: 3 });
+
+      await appController.appStart({ params: { appname: 'TestApp' }, query: {} }, { json: sinon.fake() });
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'TestApp', false, { force: false, at: 1_800_000_000_000 });
+    });
+
     it('leaves no record behind on a start when there was none', async () => {
       verificationHelperStub.resolves(true);
       stubInstalledApp({ name: 'TestApp', version: 3 });
@@ -269,7 +279,7 @@ describe('appController tests', () => {
 
         await appController.appStart({ params: { appname: 'GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp');
+        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp', { at: sinon.match.number });
         expect(appsRuntimeState.setOperatorStopped.args.map((args) => args[0]), 'locks lifted by the start').to.deep.equal(['db_GApp', 'web_GApp']);
         const intents = publish.args.filter(([name]) => name === 'app:operatorIntent').map(([, data]) => [data.identifier, data.awaitsElection]);
         expect(intents).to.deep.equal([['db_GApp', false], ['game_GApp', true], ['web_GApp', false]]);
@@ -281,8 +291,8 @@ describe('appController tests', () => {
 
         await appController.appStart({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp');
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', false, { force: false });
+        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp', { at: sinon.match.number });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', false, { force: false, at: sinon.match.number });
       });
 
       it('leaves the lock of a v1-3 g: app to the election too', async () => {
@@ -290,7 +300,7 @@ describe('appController tests', () => {
 
         await appController.appStart({ params: { appname: 'OldG' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'OldG');
+        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'OldG', { at: sinon.match.number });
         sinon.assert.notCalled(appsRuntimeState.setOperatorStopped);
       });
 
@@ -321,7 +331,7 @@ describe('appController tests', () => {
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
         sinon.assert.notCalled(requestOperatorStart);
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       it('takes the lock as the primary\'s on a node committed to running it whose container is down', async () => {
@@ -332,7 +342,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       it('takes the lock as the primary\'s on a node becoming the primary, before it is committed', async () => {
@@ -344,7 +354,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       it('takes the lock as not the primary\'s on a node that neither runs it nor is committed to', async () => {
@@ -355,7 +365,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: false });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: false, at: sinon.match.number });
       });
 
       it('records nothing about the primary on the components the election does not decide', async () => {
@@ -364,9 +374,11 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
+        const { at } = appsRuntimeState.setOperatorStopped.firstCall.args[2];
+        expect(at).to.be.a('number');
         const options = Object.fromEntries(appsRuntimeState.setOperatorStopped.args.map(([id, , opts]) => [id, opts]));
         expect(options).to.deep.equal({
-          web_GApp: { force: false }, game_GApp: { force: false, asPrimary: true }, db_GApp: { force: false },
+          web_GApp: { force: false, at }, game_GApp: { force: false, asPrimary: true, at }, db_GApp: { force: false, at },
         });
       });
     });
@@ -405,9 +417,11 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'Twin' }, query: {} }, { json: sinon.fake((param) => param) });
 
+        const { at } = appsRuntimeState.setOperatorStopped.firstCall.args[2];
+        expect(at).to.be.a('number');
         const options = Object.fromEntries(appsRuntimeState.setOperatorStopped.args.map(([id, , opts]) => [id, opts]));
         expect(options).to.deep.equal({
-          db_Twin: { force: false, asPrimary: true }, cache_Twin: { force: false }, web_Twin: { force: false, asPrimary: true },
+          db_Twin: { force: false, asPrimary: true, at }, cache_Twin: { force: false, at }, web_Twin: { force: false, asPrimary: true, at },
         });
       });
 
@@ -419,7 +433,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'web_Twin' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       // Canary for the test above: on a node holding none of the app the same
@@ -432,7 +446,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'web_Twin' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: false });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: false, at: sinon.match.number });
       });
     });
 
@@ -632,7 +646,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appStop(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: false, at: sinon.match.number });
       sinon.assert.notCalled(dockerService.appDockerStop);
     });
 
@@ -931,7 +945,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'TestApp', false, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'TestApp', false, { force: false, at: sinon.match.number });
       // Both land inside one applyIntent slot, so a pass can never read the
       // cleared lock without the raised generation and leave the container alone.
       sinon.assert.callOrder(setOperatorStopped, appsRuntimeState.requestRestart);
@@ -951,8 +965,8 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', false, { force: false });
-      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', false, { force: false });
+      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', false, { force: false, at: sinon.match.number });
+      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', false, { force: false, at: sinon.match.number });
     });
 
     it('clears only the named component lock on a component restart', async () => {
@@ -964,7 +978,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component1_ComposedApp', false, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component1_ComposedApp', false, { force: false, at: sinon.match.number });
     });
 
     // A synced component the election holds elsewhere still gets its lock lifted -
@@ -978,7 +992,7 @@ describe('appController tests', () => {
 
       await appController.appRestart({ params: { appname: 'GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-      sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp');
+      sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp', { at: sinon.match.number });
       sinon.assert.notCalled(setOperatorStopped);
       sinon.assert.calledOnceWithExactly(appsRuntimeState.requestRestart, 'game_GApp');
     });
@@ -1001,7 +1015,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Gcomp_ComposedApp', false, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Gcomp_ComposedApp', false, { force: false, at: sinon.match.number });
       const result = res.json.firstCall.args[0];
       expect(result.data).to.equal('Application Gcomp_ComposedApp will be restarted: waiting for the election');
       sinon.assert.notCalled(dockerService.appDockerRestart);
@@ -1070,7 +1084,7 @@ describe('appController tests', () => {
       // A kill is the same desired state as a stop carrying a mode, so the choice
       // of signal sits with the reconciler that stops the container rather than
       // in a handler racing it.
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: true });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: true, at: sinon.match.number });
       sinon.assert.notCalled(dockerService.appDockerKill);
     });
 
@@ -1123,8 +1137,8 @@ describe('appController tests', () => {
       expect(result.status).to.equal('success');
       // Force reaches every component: a composed app half-killed and half-drained
       // is the failure this covers.
-      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', true, { force: true });
-      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', true, { force: true });
+      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', true, { force: true, at: sinon.match.number });
+      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', true, { force: true, at: sinon.match.number });
       // A kill goes down in the same reverse order as a stop - it is the same
       // shutdown, without the drain.
       expect(setOperatorStopped.firstCall.args[0]).to.equal('Component2_ComposedApp');
@@ -1195,7 +1209,7 @@ describe('appController tests', () => {
 
       const result = res.json.firstCall.args[0];
       expect(result.data, 'the component must not be refused as uninstalled').to.equal('Application api_EntApp stopped');
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'api_EntApp', true, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'api_EntApp', true, { force: false, at: sinon.match.number });
     });
 
     // An installed app whose parts cannot be worked out - the spec will not
