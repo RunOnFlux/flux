@@ -6,6 +6,7 @@ const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE } = require('@runonflux/flux-s
 const { verifyDelegationRevocation, verifyGrantRevocation } = require('@runonflux/flux-spec-backend');
 const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
+const sessionSockets = require('./sessionSockets');
 
 /**
  * Session revocations: a wallet-signed line that ends every grant a Flux ID issued
@@ -15,6 +16,7 @@ const sessionLog = require('./sessionLog');
  * website posted it to (POST /session/revoke). A node records and relays one
  * whether or not its own switch admits grants, so a revocation crosses nodes
  * still running with grants off; only accepting grants waits for the switch.
+ * Recording one closes the open connections it covers (sessionSockets).
  */
 
 const GOSSIP_TYPE = 'fluxsessionrevoke';
@@ -35,12 +37,14 @@ async function recordRevocation(signed) {
     const result = await verifyGrantRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     const recorded = await sessionStores.recordGrantRevocation(result.fluxid, result.before, { line, sig });
+    if (recorded) sessionSockets.closeRevokedGrants(result.fluxid, result.before);
     return { outcome: recorded ? 'recorded' : 'held' };
   }
   if (line.startsWith(`${DELEGATION_REVOKE_LINE} `)) {
     const result = await verifyDelegationRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, { line, sig });
+    if (recorded) sessionSockets.closeRevokedDelegation(result.owner, result.id);
     return { outcome: recorded ? 'recorded' : 'held' };
   }
   return { outcome: 'refused', message: 'Not a revocation line' };
