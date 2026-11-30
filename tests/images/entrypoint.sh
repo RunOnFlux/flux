@@ -47,7 +47,7 @@ if [[ -n $MANUAL_TEST ]]; then
   exit
 fi
 
-npx mocha --require ./tests/unit/databaseLeftovers.js --require ./tests/unit/timerLeftovers.js --require ./tests/unit/realCommands.js --require ./tests/unit/fluxSpecLoaded.mjs "$@" --exit
+npx mocha --require ./tests/unit/databaseLeftovers.js --require ./tests/unit/timerLeftovers.js --require ./tests/unit/realCommands.js "$@" --exit
 status=$?
 rm -f {debug,info,warn,error}.log
 exit $status
