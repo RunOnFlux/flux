@@ -214,9 +214,19 @@ function collateral() {
 }
 
 /**
- * What signs a message as this node: its collateral, the certificate, and the
- * runtime key's signature. The certificate is the pending node key's once that
- * key has been listed for KEY_CHANGE_SPREAD_BLOCKS.
+ * The certificate this node signs under: the pending node key's once that key
+ * has been listed for KEY_CHANGE_SPREAD_BLOCKS, the key in force's until then.
+ * @returns {{cert: string, nodeKey: string}|null} Null where there is no certificate.
+ */
+function signingCertificate() {
+  if (!certificate) return null;
+  const spread = pending !== null && height !== null && height >= pending.since + KEY_CHANGE_SPREAD_BLOCKS;
+  return spread ? { cert: pending.cert, nodeKey: pending.nodeKey } : { cert: certificate.cert, nodeKey: certificate.nodeKey };
+}
+
+/**
+ * What signs a message as this node: its collateral, the certificate
+ * (signingCertificate), and the runtime key's signature.
  * @param {number} [now]
  * @returns {{from: string, cert: string, sign: (message: string) => string}|null}
  *   Null where there is no certificate in its life.
@@ -224,10 +234,9 @@ function collateral() {
 function signer(now = Date.now()) {
   if (!certificate || Math.floor(now / 1000) > certificate.notAfter) return null;
   const { privateKey } = runtimeKey();
-  const spread = pending !== null && height !== null && height >= pending.since + KEY_CHANGE_SPREAD_BLOCKS;
   return {
     from: certificate.collateral,
-    cert: spread ? pending.cert : certificate.cert,
+    cert: signingCertificate().cert,
     sign: (message) => bitcoinMessage.sign(message, privateKey, true, randomBytes(32)).toString('base64'),
   };
 }
@@ -260,16 +269,13 @@ function stop() {
   height = null;
 }
 
-fluxEventBus.snapshot('runtimeKey', () => {
-  const spread = pending !== null && height !== null && height >= pending.since + KEY_CHANGE_SPREAD_BLOCKS;
-  return {
-    certified: certificate !== null,
-    nodeKey: certificate?.nodeKey ?? null,
-    notAfter: certificate?.notAfter ?? null,
-    pendingNodeKey: pending?.nodeKey ?? null,
-    signsUnder: certificate === null ? null : (spread ? pending.nodeKey : certificate.nodeKey),
-  };
-});
+fluxEventBus.snapshot('runtimeKey', () => ({
+  certified: certificate !== null,
+  nodeKey: certificate?.nodeKey ?? null,
+  notAfter: certificate?.notAfter ?? null,
+  pendingNodeKey: pending?.nodeKey ?? null,
+  signsUnder: signingCertificate()?.nodeKey ?? null,
+}));
 
 module.exports = {
   CHECK_MS,
