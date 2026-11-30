@@ -5,6 +5,7 @@ const cacheGroups = require('./cacheGroups');
 
 const messageHelper = require('../messageHelper');
 const dbHelper = require('../dbHelper');
+const networkStateService = require('../networkStateService');
 const globalState = require('./globalState');
 const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
@@ -245,6 +246,22 @@ function requireOwnIdentityHoldingNothingWhenOut(held) {
 function requireRegistryReady(req, res, next) {
   if (globalState.dbReady) return next();
   return serviceUnavailable(res, 'Node application registry is not current', BOOT_RETRY_AFTER_SECONDS);
+}
+
+/**
+ * Refuse a call that needs the deterministic node list before this node has it.
+ *
+ * Identifying a Flux node caller reads the list, and its accessors wait for it to
+ * arrive. A peer asks on its own monitor pass and reads a request held open past its
+ * timeout as this node being gone, so it is told now that this node is starting.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), or a 503 carrying a Retry-After
+ */
+function requireNetworkState(req, res, next) {
+  if (networkStateService.isReady()) return next();
+  return serviceUnavailable(res, 'Network state is not ready', BOOT_RETRY_AFTER_SECONDS);
 }
 
 /**
@@ -536,6 +553,7 @@ module.exports = {
   requireInstallErrorsReady,
   requireInstallingLocationsReady,
   requireLocationsReady,
+  requireNetworkState,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,

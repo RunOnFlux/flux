@@ -5,7 +5,6 @@ const dbHelper = require('../dbHelper');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { extractIp, extractPort } = require('../utils/socketAddressUtils');
 const networkStateService = require('../networkStateService');
-const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
 const upnpService = require('../upnpService');
 const portReconciler = require('../portReconciler');
@@ -20,7 +19,6 @@ const fluxUdpTestServer = require('../utils/fluxUdpTestServer');
 const portClaims = require('./portClaims');
 const { localAppsInformation, globalAppsInformation } = require('../utils/appConstants');
 const appUtilities = require('../utils/appUtilities');
-const { Privilege, authOf } = require('../utils/privileges');
 const fluxCaching = require('../utils/cacheManager');
 const globalState = require('../utils/globalState');
 const { untilSucceeds } = require('../utils/untilSucceeds');
@@ -31,6 +29,7 @@ const UNREADABLE_RETRY_MS = 15 * 1000;
 const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
 const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
+const { nodeCallerOf } = require('../utils/privileges');
 
 // Global cache for failed nodes
 const failedNodesTestPortsCache = new Map();
@@ -710,18 +709,6 @@ async function portsInUse() {
  * one address cannot both be reached, whichever applications they are - which
  * is why the answer is ports alone and names no application.
  *
- * SIGNED, not open - and answered to any listed Fluxnode, not to siblings alone.
- * Which ports a node holds is a fact about that node, and a sibling is one
- * caller for it. What it discloses is small: port numbers, no application
- * identity, and a port scan of the address finds most of it anyway. The reason
- * for the signature is the other half. Answering means reading this node's own
- * specifications, decrypting the enterprise ones, and signing the answer, and
- * an anonymous caller could ask for that as often as it liked. It is the check
- * /flux/checkappavailability makes - same list, same signature.
- *
- * An operator asking by hand is accepted on the usual privilege, so the endpoint
- * stays usable directly.
- *
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {Promise<void>}
@@ -729,36 +716,8 @@ async function portsInUse() {
 async function portsInUseApi(req, res) {
   try {
     const processedBody = req.body;
-
-    // A signed ask is good for its window and no longer, and the window is
-    // checked before the signature is: an ask outside it costs nothing to
-    // refuse, whoever sent it. Refused as STALE rather than as unauthentic,
-    // because the two want different fixes and a node whose clock has drifted
-    // should be able to read which from one line.
-    //
-    // Inside the window a captured ask is answered. What a replay yields is the
-    // port list below, signed to the ask's own time - and nothing else.
-    //
-    // Not asked of an operator: they authenticate as themselves, and a person
-    // asking by hand has no signature for anyone to capture.
-    const claimsSignature = Boolean((processedBody.pubKey || (processedBody.version === 2 && processedBody.from)) && processedBody.signature);
-    const askedAt = claimsSignature ? Number(processedBody.timestamp) : null;
-
-    if (claimsSignature) {
-      const drift = Math.abs(Date.now() - askedAt);
-      if (!Number.isFinite(askedAt) || drift > config.fluxapps.siblingAskValidityMs) {
-        throw new Error('Request is stale or carries no timestamp');
-      }
-    }
-
-    const signed = await fluxNetworkHelper.verifySignedFluxnodeMessage(processedBody, { addressed: true });
-    const authorized = signed
-      ? true
-      : await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-
-    if (signed !== true && authorized !== true) {
-      throw new Error('Unable to verify request authenticity');
-    }
+    // The ask's own time, signed back so the answer is good for this question only.
+    const askedAt = processedBody.timestamp === undefined ? null : Number(processedBody.timestamp);
 
     const ports = await portsInUse();
 
@@ -773,8 +732,9 @@ async function portsInUseApi(req, res) {
 
     // askedAt is the ASK's time signed back, not this answer's. It is what makes
     // the answer good for one question rather than for every later one.
-    // For the node that asked, by its collateral, where its signature on the ask was checked.
-    const asker = signer.version === 2 && signed && processedBody.version === 2 ? { to: processedBody.from } : {};
+    // For the node that asked, by its collateral, where the router checked its signature on the ask.
+    const collateral = nodeCallerOf(req)?.collateral;
+    const asker = signer.version === 2 && collateral ? { to: collateral } : {};
     const answer = {
       ...signer.sender, ...asker, ports, askedAt,
     };
@@ -894,20 +854,18 @@ async function askSiblingsForHeldPort(appPorts, localSocketAddress) {
     log.warn('siblingHoldingPort - this node cannot sign the request; no sibling was asked');
     return null;
   }
-  // Timestamped. Without it the body is constant - a key and a fixed word - so
-  // one captured signature is a bearer token for this endpoint on every node in
-  // the network, for ever. It is also what binds the ANSWER to this question:
-  // the sibling signs the time back, so a captured answer cannot be replayed
-  // into a later ask either. One field, both directions.
-  // Signed for each sibling: an ask names the node it is for.
-  const askedAt = Date.now();
+  // Timestamped and addressed to one sibling, so a captured ask is good at that
+  // node for one moment. The time also binds the ANSWER to this question: the
+  // sibling signs it back, so a captured answer cannot be replayed into a later
+  // ask either.
+  const timestamp = Date.now();
 
   const answers = await Promise.all(siblings.map(async (address) => {
     try {
-      const ask = { asking: 'portsInUse', timestamp: askedAt };
+      const ask = { asking: 'portsInUse', target: address, timestamp };
       const signedAsk = await signedRequestTo(signer, address, ask);
       if (!signedAsk) {
-        log.warn(`siblingHoldingPort - could not sign the request; ${address} was not asked`);
+        log.warn(`siblingHoldingPort - could not sign the request to ${address}; it was not asked`);
         return null;
       }
 
@@ -936,7 +894,7 @@ async function askSiblingsForHeldPort(appPorts, localSocketAddress) {
 
       // The answer names the question it answers. An answer signed for some other
       // ask is a recording, and a recording says what was true then.
-      if (answer.askedAt !== ask.timestamp) {
+      if (answer.askedAt !== timestamp) {
         log.warn(`siblingHoldingPort - ${address} answered a question other than the one asked; ignoring it`);
         return null;
       }
@@ -1387,12 +1345,13 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
       asked.push(randomSocketAddress);
       udpTestServers.forEach((udpTestServer) => udpTestServer.allow(askingIP));
 
+      // Addressed to this peer and stamped now, so the request is good there and
+      // nowhere else. A request that could not be signed for this peer is sent as it
+      // is, and refused there: the peer's refusal is read as any other.
+      // eslint-disable-next-line no-await-in-loop
+      const request = await signedRequestTo(signer, randomSocketAddress, { ...data, target: randomSocketAddress, timestamp: Date.now() }) ?? data;
+
       // first check against our IP address
-      // eslint-disable-next-line no-await-in-loop
-      // A request that could not be signed for this peer is sent as it is, and
-      // refused there: the peer's refusal is read as any other.
-      // eslint-disable-next-line no-await-in-loop
-      const request = await signedRequestTo(signer, randomSocketAddress, data) ?? data;
       // eslint-disable-next-line no-await-in-loop
       const resMyAppAvailability = await axios.post(`http://${askingIP}:${askingIpPort}/flux/checkappavailability`, JSON.stringify(request), axiosConfig).catch((error) => {
         log.error(`${askingIP} for app availability is not reachable`);
@@ -1754,7 +1713,8 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
       ip: localIp,
       apiPort,
       ports,
-      timestamp: Math.floor(Date.now() / 1000),
+      target: `${askingIP}:${askingIpPort}`,
+      timestamp: Date.now(),
     };
     const request = await signedRequestTo(signer, randomSocketAddress, dataUPNP);
     if (!request) throw new Error('Unable to sign the UPnP request');
