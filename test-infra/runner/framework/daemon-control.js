@@ -411,6 +411,17 @@ export async function bringNodeKeyIntoForce(ip) {
   return post(`/node-key/${ip}/in-force`);
 }
 
+/**
+ * The node at `ip`'s key is replaced with no pending phase, as a fluxd whose key
+ * change wait is 0 does: the list shows `privkey`'s public key from now on.
+ * @param {string} ip
+ * @param {string} privkey
+ * @returns {Promise<{ip: string, node_pubkey: string, height: number}>}
+ */
+export async function replaceNodeKey(ip, privkey) {
+  return post(`/node-key/${ip}/replace`, { privkey });
+}
+
 export async function setNodeTier(ip, tier) {
   return post(`/node-tier/${ip}`, { tier });
 }
