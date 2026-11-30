@@ -167,13 +167,13 @@ function nodeKeysOf(node) {
  * @param {string} cert
  * @param {string} from
  * @param {string[]} nodeKeys From nodeKeysOf.
- * @returns {{runtimeKey: string, notAfter: number}|null}
+ * @returns {{runtimeKey: string, notAfter: number, nodeKey: string}|null}
  */
 function recallCertificate(cert, from, nodeKeys) {
   // eslint-disable-next-line no-restricted-syntax
   for (const nodeKey of nodeKeys) {
     const remembered = certificateMemory.recall(cert, from, nodeKey);
-    if (remembered) return remembered;
+    if (remembered) return { ...remembered, nodeKey };
   }
   return null;
 }
@@ -366,7 +366,7 @@ async function checkVersion2BeforeSignature(broadcast, message) {
     };
   return {
     item: {
-      ...item, signer, proveAt, timestamp, notAfter: remembered?.notAfter,
+      ...item, signer, proveAt, timestamp, notAfter: remembered?.notAfter, certifiedBy: remembered?.nodeKey, inForceKey: node.pubkey,
     },
   };
 }
@@ -503,6 +503,12 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
     }
   }));
   verdicts.forEach((verdict, i) => fluxEventBus.count('broadcast:verified', `v${broadcasts[i]?.version === 2 ? 2 : 1}`, verdict.result));
+  // Which of its node's listed keys certified each version 2 broadcast taken, by collateral.
+  unsigned.forEach((item, i) => {
+    if (!item.inForceKey || verdicts[item.index].result !== VerifyResult.OK) return;
+    const nodeKey = item.cert ? signed[i].nodeKey : item.certifiedBy;
+    fluxEventBus.count('broadcast:certifiedBy', item.signer.from, nodeKey === item.inForceKey ? 'inForce' : 'pending');
+  });
   return verdicts;
 }
 
