@@ -525,10 +525,13 @@ const rpcHandlers = {
 
   getbestblockhash: (params, sourceIp) => hashAt(localHeightFor(sourceIp)),
 
-  getblockhash: (params) => {
+  // A height above the asking node's chain is refused as fluxd refuses it.
+  getblockhash: (params, sourceIp) => {
     const height = params[0];
     const pending = pendingBlocks.find((b) => b.height === height);
-    return pending?.hash ?? hashAt(height);
+    if (pending) return pending.hash;
+    if (height > localHeightFor(sourceIp)) throw rpcError(-8, 'Block height out of range');
+    return hashAt(height);
   },
 
   // A height above the asking node's chain is refused as fluxd refuses it.
