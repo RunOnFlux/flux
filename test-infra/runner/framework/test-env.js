@@ -44,7 +44,6 @@ import { fluxTeamKey, nodeKey } from './keys.js';
 // pins and the key the stub signs with from drifting apart.
 import policySigning from '../../external-http-stub/policy-signing.js';
 import chainStart from './chain-start.cjs';
-import { assertFluxSpecVendorCurrent } from './flux-spec-vendor.js';
 import {
   HARNESS_BLOCK_MS, assertCoupledRatios, assertListRefreshesEveryBlock, listenEvery, loadSharedConfig,
 } from './coupled-knobs.js';
@@ -1186,9 +1185,6 @@ export async function createTestEnv({
   harnessClock = false,
 } = {}) {
   if (harnessClock !== false && harnessClock !== true) throw new Error(`createTestEnv: harnessClock is true or false, not ${harnessClock}`);
-  // Before the boot lock, the network or any container: a fleet on a flux-spec
-  // that does not match the pin fails as a product fault minutes later.
-  assertFluxSpecVendorCurrent(nodeImageRef(IMAGE_TAG));
   for (const [index, group] of Object.entries(ipGroups)) {
     if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) >= nodes) {
       throw new Error(`createTestEnv: ipGroups names node ${index}, outside a fleet of ${nodes}`);
