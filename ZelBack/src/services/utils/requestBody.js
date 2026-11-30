@@ -174,9 +174,22 @@ function readBody(req, res, next) {
 /** The middleware, in order: read, then parse. */
 const requestBody = [readBody, parseBody];
 
+/**
+ * The SHA-256 of a streamed body (multipart), taken as its route reads it. Called
+ * in the same tick as the route starts reading, so no chunk passes before it.
+ * @param {import('express').Request} req
+ * @returns {() => Buffer} the digest, once the body has ended
+ */
+function hashStream(req) {
+  const hash = crypto.createHash('sha256');
+  req.on('data', (chunk) => hash.update(chunk));
+  return () => hash.digest();
+}
+
 module.exports = {
   BODY_IDLE_MS,
   MAX_BODY_BYTES,
+  hashStream,
   parseText,
   requestBody,
 };

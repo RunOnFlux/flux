@@ -87,7 +87,8 @@ describe('privilege call shape', () => {
   it('hands over the auth a request carries, never the request', () => {
     const wrong = sites.filter(({ args, text }) => {
       const second = text(args[1]);
-      return !/^authOf\((req|request)\)$/.test(second) && second !== 'zelidauth' && second !== 'authDetails';
+      return !/^authOf\((req|request)\)$/.test(second) && second !== 'authOfSocket(socket, zelidauth)'
+        && second !== 'zelidauth' && second !== 'authDetails';
     }).map(({ where, args, text }) => `${where}  ${text(args[1])}`);
     expect(wrong).to.deep.equal([]);
   });
