@@ -4,8 +4,9 @@ const request = require('supertest');
 const apicache = require('apicache');
 
 const {
-  registerRoutes, chainFor, LIMITS,
+  registerRoutes, chainFor, LIMITS, NODE_BODY_BYTES,
 } = require('../../ZelBack/src/routeBuilder');
+const { MAX_BODY_BYTES } = require('../../ZelBack/src/services/utils/requestBody');
 const { requireBootSettled, rejectQueryParameters } = require('../../ZelBack/src/services/utils/routeGuards');
 const cacheGroups = require('../../ZelBack/src/services/utils/cacheGroups');
 const sinon = require('sinon');
@@ -51,7 +52,7 @@ describe('routeBuilder', () => {
     clearCache();
   });
 
-  it('registers the guards in order, then the session grant check, then the cache, then the limit, then the handler', () => {
+  it('registers the guards in order, then the session grant check, then the body, then the cache, then the limit, then the handler', () => {
     const chain = chainFor({
       method: 'get',
       path: '/x',
@@ -63,18 +64,84 @@ describe('routeBuilder', () => {
       fn: 'answer',
     });
 
-    expect(chain).to.have.length(6);
+    expect(chain).to.have.length(8);
     expect(chain[0]).to.equal(rejectQueryParameters);
     expect(chain[1]).to.equal(requireBootSettled);
-    expect(chain[2].name).to.equal('authenticateSessionGrant');
-    expect(chain[3].name).to.equal('cache');
-    expect(chain[4]).to.equal(LIMITS.permanentMessageQuery);
+    expect(chain.slice(2, 5).map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'noBody', 'checkSignedBody']);
+    expect(chain[5].name).to.equal('cache');
+    expect(chain[6]).to.equal(LIMITS.permanentMessageQuery);
   });
 
-  it('registers only the session grant check and the handler for a route with no guard, cache or limit', () => {
+  it('registers only the session grant check, no body and the handler for a GET with no guard, cache or limit', () => {
     const chain = chainFor({ method: 'get', path: '/x', auth: NONE, module: handlers, fn: 'answer' });
-    expect(chain).to.have.length(2);
-    expect(chain[0].name).to.equal('authenticateSessionGrant');
+    expect(chain.slice(0, -1).map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'noBody', 'checkSignedBody']);
+  });
+
+  describe('the body', () => {
+    afterEach(() => sinon.restore());
+
+    const OVER = 'x'.repeat(MAX_BODY_BYTES + 1);
+    const TEAM_ROUTE = Object.freeze({ privilege: Privilege.FLUX_TEAM, teamApproval: false });
+    const OWNER_ROUTE = Object.freeze({ privilege: Privilege.APP_OWNER_OR_FLUX_TEAM, app: 'appname', teamApproval: false });
+
+    it('is read on a POST after the headers have decided who may call it', () => {
+      const chain = chainFor({
+        method: 'post', path: '/x', auth: TEAM_ROUTE, module: handlers, fn: 'answer',
+      });
+      expect(chain.slice(0, -1).map((step) => step.name))
+        .to.deep.equal(['authenticateSessionGrant', 'authorise', 'readBody', 'parseBody', 'checkSignedBody']);
+    });
+
+    it('is not read for a caller its route refuses', async () => {
+      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+      const app = appWith([{
+        method: 'post', path: '/team', auth: TEAM_ROUTE, module: handlers, fn: 'answer',
+      }]);
+
+      const res = await request(app).post('/team').set('Content-Type', 'application/json').send(JSON.stringify({ a: OVER }));
+
+      expect(res.status, 'the body was read before the caller was refused').to.equal(200);
+      expect(res.body.data.message).to.equal('Unauthorized. Access denied.');
+    });
+
+    it('is read before a POST naming its app is authorised, once the caller is signed in', () => {
+      const chain = chainFor({
+        method: 'post', path: '/x', auth: OWNER_ROUTE, module: handlers, fn: 'answer',
+      });
+      expect(chain.slice(0, -1).map((step) => step.name))
+        .to.deep.equal(['authenticateSessionGrant', 'authoriseFromHeaders', 'readBody', 'parseBody', 'checkSignedBody', 'authorise']);
+    });
+
+    it('is not read for a caller who is not signed in, on a POST naming its app', async () => {
+      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+      const app = appWith([{
+        method: 'post', path: '/owner', auth: OWNER_ROUTE, module: handlers, fn: 'answer',
+      }]);
+
+      const res = await request(app).post('/owner').set('Content-Type', 'application/json').send(JSON.stringify({ appname: 'shop', a: OVER }));
+
+      expect(res.status, 'the body was read before the caller was refused').to.equal(200);
+      expect(res.body.data.message).to.equal('Unauthorized. Access denied.');
+      expect(verify.getCalls().map((call) => call.args[0])).to.deep.equal([Privilege.USER]);
+    });
+
+    it('is read up to the limit a route declares', async () => {
+      const app = appWith([{
+        method: 'post', path: '/small', bodyLimit: 100, auth: NONE, module: handlers, fn: 'answer',
+      }]);
+
+      expect((await request(app).post('/small').send({ a: 'x'.repeat(200) })).status).to.equal(413);
+      expect((await request(app).post('/small').send({ a: 'x' })).body).to.deep.equal({ answered: 'answer' });
+    });
+
+    it('is read up to NODE_BODY_BYTES on a route a Flux node calls', async () => {
+      const app = appWith([{
+        method: 'post', path: '/node', auth: { privilege: PUBLIC, nodeForms: [NodeForm.ADDRESSED], teamApproval: false }, module: handlers, fn: 'answer',
+      }]);
+
+      const res = await request(app).post('/node').set('Content-Type', 'application/json').send(JSON.stringify({ a: 'x'.repeat(NODE_BODY_BYTES) }));
+      expect(res.status).to.equal(413);
+    });
   });
 
   describe('authorisation', () => {
@@ -86,7 +153,7 @@ describe('routeBuilder', () => {
       const chain = chainFor({
         method: 'get', path: '/x', auth: { privilege: Privilege.USER, teamApproval: false }, cache: '30 seconds', module: handlers, fn: 'answer',
       });
-      expect(chain.map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'authorise', 'cache', chain[3].name]);
+      expect(chain.slice(0, -1).map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'authorise', 'noBody', 'checkSignedBody', 'cache']);
     });
 
     it('refuses a caller its route does not admit, without running the handler', async () => {
@@ -113,7 +180,6 @@ describe('routeBuilder', () => {
       const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const app = express();
       app.set('env', 'test');
-      app.use(express.json());
       registerRoutes(app, [
         { method: 'get', path: '/apps/:appname', auth: OWNER, module: handlers, fn: 'answer' },
         { method: 'get', path: '/byquery', auth: OWNER, module: handlers, fn: 'answer' },
@@ -122,14 +188,14 @@ describe('routeBuilder', () => {
       await request(app).get('/apps/fluxweb_shop');
       await request(app).get('/byquery?appname=shop');
       await request(app).post('/bybody').send({ appname: 'shop' });
-      expect(verify.getCalls().map((call) => call.args[2])).to.deep.equal([{ appName: 'shop' }, { appName: 'shop' }, { appName: 'shop' }]);
+      const appChecks = verify.getCalls().filter((call) => call.args[0] === Privilege.APP_OWNER_OR_FLUX_TEAM);
+      expect(appChecks.map((call) => call.args[2])).to.deep.equal([{ appName: 'shop' }, { appName: 'shop' }, { appName: 'shop' }]);
     });
 
-    it('refuses a request naming its app in two places with different values, without checking or running the handler', async () => {
+    it('refuses a request naming its app in two places with different values, without checking the app or running the handler', async () => {
       const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const app = express();
       app.set('env', 'test');
-      app.use(express.json());
       registerRoutes(app, [
         { method: 'get', path: '/apps/:appname', auth: OWNER, module: handlers, fn: 'answer' },
         { method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' },
@@ -140,7 +206,7 @@ describe('routeBuilder', () => {
         await request(app).get('/apps/fluxweb_shop?appname=shop'),
       ];
       answers.forEach((res) => expect(res.body.data.message).to.equal('Unauthorized. Access denied.'));
-      sinon.assert.notCalled(verify);
+      sinon.assert.neverCalledWith(verify, Privilege.APP_OWNER_OR_FLUX_TEAM);
       expect(handlers.calls, 'the handler ran').to.equal(0);
     });
 
@@ -148,10 +214,9 @@ describe('routeBuilder', () => {
       const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const app = express();
       app.set('env', 'test');
-      app.use(express.json());
       registerRoutes(app, [{ method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' }]);
       expect((await request(app).post('/bybody?appname=shop').send({ appname: 'shop' })).body).to.deep.equal({ answered: 'answer' });
-      expect(verify.firstCall.args[2]).to.deep.equal({ appName: 'shop' });
+      sinon.assert.calledWith(verify, Privilege.APP_OWNER_OR_FLUX_TEAM, sinon.match.any, { appName: 'shop' });
     });
 
     describe('a route a Flux node calls', () => {
@@ -164,11 +229,12 @@ describe('routeBuilder', () => {
         handlers.admittedAs = (req, res) => res.json({ admittedAs: req.admittedAs });
       });
 
-      it('identifies the node after the session grant check and before authorising', () => {
+      it('identifies the node from the body it read, then authorises', () => {
         const chain = chainFor({
           method: 'post', path: '/x', auth: NODE, module: handlers, fn: 'answer',
         });
-        expect(chain.map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'identifyFluxNode', 'authorise', chain[3].name]);
+        expect(chain.slice(0, -1).map((step) => step.name))
+          .to.deep.equal(['authenticateSessionGrant', 'readBody', 'parseBody', 'checkSignedBody', 'identifyFluxNode', 'authorise']);
       });
 
       it('asks FLUX_NODE of the node caller the router identified, and leaves on the request what admitted it', async () => {
@@ -219,7 +285,7 @@ describe('routeBuilder', () => {
         const chain = chainFor({
           method: 'post', path: '/x', auth: { privilege: PUBLIC, nodeForms: [NodeForm.ADDRESSED], teamApproval: false }, module: handlers, fn: 'answer',
         });
-        expect(chain.map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'identifyFluxNode', chain[2].name]);
+        expect(chain.slice(0, -1).map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'readBody', 'parseBody', 'checkSignedBody', 'identifyFluxNode']);
       });
 
       it('refuses to register a node declaration it does not understand', () => {
