@@ -137,18 +137,12 @@ describe('a port another Flux node at this address holds', function () {
   // the enterprise ones. Open, an anonymous caller could ask for that as often
   // as it liked, so the question has to come from a Fluxnode that signed it or
   // an operator entitled to ask.
-  //
-  // This replaces a test that asserted the endpoint took no query parameters.
-  // That guard existed because the route was an unauthenticated cached GET, and
-  // it went when the route did - a POST has no URL to vary and no response cache
-  // to poison. Asserting the guard that exists now rather than deleting the test
-  // and leaving the new contract uncovered.
   it('refuses a caller that neither signed nor is entitled to ask', async function () {
     this.timeout(30000);
     const answer = await env.clients[1].post('/flux/portsinuse', {});
 
     expect(answer.status).to.equal('error');
-    expect(answer.data.message).to.match(/verify request authenticity/i);
+    expect(answer.data.message).to.equal('Unauthorized. Access denied.');
   });
 
   // The keep-alive is the availability endpoint's twin: a signed peer asks this
