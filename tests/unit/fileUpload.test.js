@@ -3,7 +3,6 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const crypto = require('node:crypto');
 const { Readable, PassThrough, Writable } = require('node:stream');
-const { contentDigestFromHash } = require('@runonflux/flux-spec');
 const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
 
 // Receiving an upload, driven through a REAL multipart body and a real parser.
@@ -139,7 +138,8 @@ describe('fileSystemManager upload tests', () => {
       });
     });
 
-    const signed = (req, bytes) => Object.assign(req, { sessionContentDigest: contentDigestFromHash(sha256(bytes)) });
+    // The guard hands the route the signed SHA-256 as its 32 bytes, as flux-spec's verifier answers it.
+    const signed = (req, bytes) => Object.assign(req, { sessionContentDigest: new Uint8Array(sha256(bytes)) });
     const publishedTo = () => executorStub.run.getCalls()
       .map(({ args: [, , options] }) => options.publish?.destination?.relative)
       .filter(Boolean);
