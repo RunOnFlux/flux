@@ -6,6 +6,7 @@ const nodeCollateral = require('../nodeCollateral');
 const serviceHelper = require('../serviceHelper');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
+const fluxEventBus = require('./fluxEventBus');
 
 /**
  * Whether this node signs in the version 2 form: every node it speaks to reads
@@ -59,6 +60,7 @@ async function nodeSigner(privatekey) {
       return null;
     }
     const { from, cert } = certified;
+    fluxEventBus.count('signer:version', '2');
     return {
       version: 2,
       from,
@@ -79,6 +81,7 @@ async function nodeSigner(privatekey) {
     return null;
   }
 
+  fluxEventBus.count('signer:version', '1');
   return {
     version: 1,
     pubKey,

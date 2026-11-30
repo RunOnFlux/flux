@@ -6,6 +6,7 @@ const secp256k1 = require('secp256k1');
 const daemonServiceUtils = require('./daemonServiceUtils');
 const bitcoinMessage = require('../utils/bitcoinMessage');
 const runtimeCertificate = require('../utils/runtimeCertificate');
+const fluxEventBus = require('../utils/fluxEventBus');
 const runtimePaths = require('../../../runtimePaths');
 const log = require('../../lib/log');
 
@@ -161,6 +162,7 @@ async function certify(now = Date.now()) {
       log.error('runtimeKey - fluxd\'s certificate under the pending node key is not that key\'s for this key and time');
     }
   }
+  fluxEventBus.publish('runtimeKey:certified', { nodeKey, notAfter, pendingNodeKey: pending?.nodeKey ?? null });
   return true;
 }
 
@@ -257,6 +259,17 @@ function stop() {
   askedPending = null;
   height = null;
 }
+
+fluxEventBus.snapshot('runtimeKey', () => {
+  const spread = pending !== null && height !== null && height >= pending.since + KEY_CHANGE_SPREAD_BLOCKS;
+  return {
+    certified: certificate !== null,
+    nodeKey: certificate?.nodeKey ?? null,
+    notAfter: certificate?.notAfter ?? null,
+    pendingNodeKey: pending?.nodeKey ?? null,
+    signsUnder: certificate === null ? null : (spread ? pending.nodeKey : certificate.nodeKey),
+  };
+});
 
 module.exports = {
   CHECK_MS,

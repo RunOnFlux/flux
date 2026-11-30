@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const express = require('express');
+const secp256k1 = require('secp256k1');
 const fs = require('fs');
 const path = require('path');
 
@@ -115,6 +116,62 @@ try {
   }
 } catch (e) {
   console.error('Failed to load deterministic list:', e.message);
+}
+
+// -- Node keys and runtime key certificates --
+//
+// fluxd holds each node's node key and certifies the key FluxOS signs with
+// (`certifyruntimekey`): "this key speaks for this collateral until this time",
+// signed by the node key in use, under the label FLUXRTK1. A node certifies only
+// while the suite says its fluxd does: a fluxd before the identity release has no
+// such command, and a node beside it signs with its configured key.
+//
+// Real fluxd answers certifyruntimekey on fluxos.sock alone; here it is answered
+// over the RPC port, the one a harness node reaches fluxd on.
+const RUNTIME_KEY_LABEL = Buffer.from('FLUXRTK1', 'ascii');
+// fluxd's certificate life.
+const CERTIFICATE_LIFE_S = 7 * 24 * 60 * 60;
+// Each key fixture's private key, by its public key.
+const privateKeyOf = new Map();
+try {
+  const keysDir = path.join(fixturesDir, 'keys');
+  for (const file of fs.readdirSync(keysDir)) {
+    const key = JSON.parse(fs.readFileSync(path.join(keysDir, file), 'utf-8'));
+    if (key.pubkey && key.privkey) privateKeyOf.set(key.pubkey, Buffer.from(key.privkey, 'hex'));
+  }
+} catch (e) {
+  console.error('Failed to load key fixtures:', e.message);
+}
+// Node IPs whose fluxd certifies.
+const certifyingNodes = new Set();
+// A node key set but not yet in force, by node IP: {pubkey, privkey, since}.
+const pendingNodeKeys = new Map();
+
+function sha256(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest();
+}
+
+/**
+ * fluxd's certificate for a runtime key: the expiry (uint32 little-endian), then the
+ * node key's compact signature over SHA256d(FLUXRTK1 || SHA256(txid reversed ||
+ * index uint32LE || runtime key || expiry)).
+ * @param {{txhash: string, outidx: string|number}} node
+ * @param {string} runtimeKey Compressed, hex.
+ * @param {Buffer} privateKey The node key.
+ * @param {number} notAfter Unix seconds.
+ * @returns {string} Base64, 69 bytes.
+ */
+function runtimeCertificate(node, runtimeKey, privateKey, notAfter) {
+  const index = Buffer.alloc(4);
+  index.writeUInt32LE(Number(node.outidx));
+  const expiry = Buffer.alloc(4);
+  expiry.writeUInt32LE(notAfter);
+  const covered = sha256(Buffer.concat([
+    Buffer.from(node.txhash, 'hex').reverse(), index, Buffer.from(runtimeKey, 'hex'), expiry,
+  ]));
+  const digest = sha256(sha256(Buffer.concat([RUNTIME_KEY_LABEL, covered])));
+  const { signature, recid } = secp256k1.ecdsaSign(digest, privateKey);
+  return Buffer.concat([expiry, Buffer.from([31 + recid]), Buffer.from(signature)]).toString('base64');
 }
 
 function nodeBySourceIp(sourceIp) {
@@ -289,7 +346,10 @@ function publishedNodeList(sourceIp) {
 function publishReported(list) {
   return list.map((n) => {
     const listedAt = listedAddressFor(n.ip.split(':')[0]);
-    const entry = withLastConfirmed(n);
+    const pending = pendingNodeKeys.get(n.ip.split(':')[0]);
+    const entry = pending
+      ? { ...withLastConfirmed(n), identity_pending_node_pubkey: pending.pubkey }
+      : withLastConfirmed(n);
     return listedAt ? { ...entry, ip: listedAt } : entry;
   });
 }
@@ -334,6 +394,32 @@ function localHeightFor(sourceIp) {
 }
 
 const rpcHandlers = {
+  certifyruntimekey: (params, sourceIp) => {
+    const ip = sourceIp.replace('::ffff:', '');
+    if (!certifyingNodes.has(ip)) throw rpcError(-32601, 'Method not found');
+    const runtimeKey = params[0];
+    if (typeof runtimeKey !== 'string' || !/^0[23][0-9a-f]{64}$/.test(runtimeKey)) {
+      throw rpcError(-8, 'not a compressed public key');
+    }
+    const node = nodeBySourceIp(sourceIp);
+    const privateKey = node && privateKeyOf.get(node.pubkey);
+    if (!privateKey) throw rpcError(-1, 'this daemon holds no node key');
+    const notAfter = Math.floor(Date.now() / 1000) + CERTIFICATE_LIFE_S;
+    const answer = {
+      collateral: `${node.txhash}:${Number(node.outidx)}`,
+      node_pubkey: node.pubkey,
+      not_after: notAfter,
+      certificate: runtimeCertificate(node, runtimeKey, privateKey, notAfter),
+    };
+    const pending = pendingNodeKeys.get(node.ip.split(':')[0]);
+    if (pending) {
+      answer.pending_node_pubkey = pending.pubkey;
+      answer.pending_since = pending.since;
+      answer.pending_certificate = runtimeCertificate(node, runtimeKey, pending.privkey, notAfter);
+    }
+    return answer;
+  },
+
   // headers is the chain's tip whatever the daemon holds: a daemon behind it
   // knows the headers before it has the blocks.
   getblockchaininfo: (params, sourceIp) => ({
@@ -495,6 +581,10 @@ const rpcHandlers = {
       lastpaid: node ? String(node.lastpaid) : String(Math.floor(Date.now() / 1000) - 3600),
       amount: '1000.00',
       rank: node ? node.rank : 1,
+      node_pubkey: node ? node.pubkey : 'stub-pubkey',
+      ...(node && pendingNodeKeys.has(node.ip.split(':')[0])
+        ? { identity_pending_node_pubkey: pendingNodeKeys.get(node.ip.split(':')[0]).pubkey }
+        : {}),
     };
   },
 
@@ -1533,8 +1623,48 @@ control.post('/daemon-behind/:ip', (req, res) => {
   res.json({ node: key, height: daemonsBehind.get(key) ?? null, tip: currentHeight });
 });
 
+// A node's fluxd certifies its runtime key: {ips: [...]}.
+control.post('/certifying', (req, res) => {
+  const ips = Array.isArray(req.body?.ips) ? req.body.ips : [];
+  ips.forEach((ip) => certifyingNodes.add(ip));
+  res.json({ certifying: [...certifyingNodes] });
+});
+
+// A node's owner sets new keys: {privkey} becomes the node's pending node key, listed
+// from this height, and certifies beside the key in force until it comes into force.
+control.post('/node-key/:ip/pending', (req, res) => {
+  const { ip } = req.params;
+  const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === ip);
+  const privkey = typeof req.body?.privkey === 'string' ? Buffer.from(req.body.privkey, 'hex') : null;
+  if (!node || !privkey || !secp256k1.privateKeyVerify(privkey)) {
+    res.status(400).json({ error: 'a listed node and a private key are needed' });
+    return;
+  }
+  const pubkey = Buffer.from(secp256k1.publicKeyCreate(privkey, true)).toString('hex');
+  privateKeyOf.set(pubkey, privkey);
+  pendingNodeKeys.set(ip, { pubkey, privkey, since: currentHeight });
+  res.json({ ip, pending_node_pubkey: pubkey, since: currentHeight });
+});
+
+// The node's pending key comes into force: the list shows it from now on.
+control.post('/node-key/:ip/in-force', (req, res) => {
+  const { ip } = req.params;
+  const pending = pendingNodeKeys.get(ip);
+  const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === ip);
+  if (!pending || !node) {
+    res.status(400).json({ error: 'no pending key for a listed node at this address' });
+    return;
+  }
+  // Replaced, not edited: the entry is shared with the list /reset restores.
+  deterministicNodeList = deterministicNodeList.map((n) => (n === node ? { ...n, pubkey: pending.pubkey } : n));
+  pendingNodeKeys.delete(ip);
+  res.json({ ip, node_pubkey: pending.pubkey, height: currentHeight });
+});
+
 control.post('/reset', (req, res) => {
   nodeStatusOverrides.clear();
+  certifyingNodes.clear();
+  pendingNodeKeys.clear();
   daemonsBehind.clear();
   reportedAddresses.clear();
   formerReportedAddresses.clear();

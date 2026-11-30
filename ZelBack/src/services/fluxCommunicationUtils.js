@@ -5,6 +5,7 @@ const networkStateService = require('./networkStateService');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
 const certificateMemory = require('./utils/certificateMemory');
 const certifiedSignature = require('./utils/certifiedSignature');
+const fluxEventBus = require('./utils/fluxEventBus');
 const runtimeCertificate = require('./utils/runtimeCertificate');
 
 /**
@@ -501,6 +502,7 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
       verdicts[index] = proveAt ? await chainMoveVerdict(proveAt.oldIP, proveAt.newIP, signer) : { result: VerifyResult.OK };
     }
   }));
+  verdicts.forEach((verdict, i) => fluxEventBus.count('broadcast:verified', `v${broadcasts[i]?.version === 2 ? 2 : 1}`, verdict.result));
   return verdicts;
 }
 
