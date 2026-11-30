@@ -213,7 +213,7 @@ module.exports = {
     zmqport: 16123,
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
-  minimumFluxOSAllowedVersion: '8.25.0',
+  minimumFluxOSAllowedVersion: net.minimumFluxOSAllowedVersion,
   // The first release that reads a message signed by a runtime key (version 2:
   // the sender's collateral and fluxd's certificate in place of a public key).
   // Once minimumFluxOSAllowedVersion is at least this, a node whose fluxd

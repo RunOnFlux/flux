@@ -30,6 +30,10 @@ module.exports = {
     port: 16225,
     rpcport: 16224,
   },
+  // The oldest FluxOS this network accepts. A peer below it reads as out of
+  // date, and each wire change gated on a release (default.js `...From`
+  // versions) is sent once this floor reaches that release.
+  minimumFluxOSAllowedVersion: '8.25.0',
   fluxTeamFluxID: '1hjy4bCYBJr4mny4zCE85J94RXa8W6q37',
   // A list, so support can be granted to (or revoked from) an identity without
   // touching every privilege check. A bare string is still read as a one entry
