@@ -33,7 +33,7 @@ const {
 } = require('./utils/messageRoutes');
 
 const {
-  announcementSeen, announcementStore, announcementPeers, wsPeerCache,
+  announcementSeen, announcementStore, announcementPeers,
 } = cacheManager;
 // The hashes of app messages being handled from copies that cannot settle them (see
 // dispatchFluxMessage), each only while its copy is handled.
@@ -1123,18 +1123,13 @@ function noteFetchMiss(peerSocket) {
 }
 
 /**
- * Whether a link handshake frame may be handled: its peer is not blocked, it is
- * signed by a listed node, and it is inside the broadcast window.
+ * Whether a link handshake frame may be handled: it is signed by a listed node,
+ * and it is inside the broadcast window.
  * @param {object} msgObj
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peerSocket
  * @returns {Promise<boolean>}
  */
 async function verifyHandshakeFrame(msgObj, peerSocket) {
-  if (wsPeerCache.has(msgObj.pubKey)) {
-    log.info(`Closing ${peerSocket.direction} connection, peer is on blockedList`);
-    peerSocket.close(peerSocket.closeCodes.blocked, 'blocked list');
-    return false;
-  }
   const now = Date.now();
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
@@ -1273,19 +1268,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     else unsettledInHand.delete(messageHash);
   };
 
-  // check blocked list
-  if (wsPeerCache.has(pubKey)) {
-    try {
-      log.info(`Closing ${peerSocket.direction} connection, peer is on blockedList`);
-      peerSocket.close(codes.blocked, 'blocked list');
-    } catch (e) {
-      log.error(e);
-    }
-    // Nothing here judged the message; the peer is what was refused.
-    releaseSlot();
-    if (claimedSlot) announcementFetch.rejected(messageHash);
-    return;
-  }
   const currentTimeStamp = Date.now();
   const { VerifyResult } = fluxCommunicationUtils;
   if (claimedSlot) announcementFetch.verifyingCopy(messageHash);

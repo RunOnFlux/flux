@@ -71,12 +71,10 @@ const CLOSE_CODES = Object.freeze({
   PRIVATE_IP: 4002,
 
   // Policy violations — inbound
-  BLOCKED_INBOUND: 4003,
   BAD_ORIGIN_INBOUND: 4004,
   BLOCKED_ORIGIN_INBOUND: 4005,
 
   // Policy violations — outbound
-  BLOCKED_OUTBOUND: 4006,
   BAD_ORIGIN_OUTBOUND: 4007,
   BLOCKED_ORIGIN_OUTBOUND: 4008,
 
@@ -239,11 +237,11 @@ class FluxPeerSocket {
   get closeCodes() {
     return this.direction === DIRECTION.INBOUND
       ? {
-        invalidMsg: CLOSE_CODES.INVALID_MSG_INBOUND, blocked: CLOSE_CODES.BLOCKED_INBOUND,
+        invalidMsg: CLOSE_CODES.INVALID_MSG_INBOUND,
         badOrigin: CLOSE_CODES.BAD_ORIGIN_INBOUND, blockedOrigin: CLOSE_CODES.BLOCKED_ORIGIN_INBOUND,
       }
       : {
-        invalidMsg: CLOSE_CODES.INVALID_MSG_OUTBOUND, blocked: CLOSE_CODES.BLOCKED_OUTBOUND,
+        invalidMsg: CLOSE_CODES.INVALID_MSG_OUTBOUND,
         badOrigin: CLOSE_CODES.BAD_ORIGIN_OUTBOUND, blockedOrigin: CLOSE_CODES.BLOCKED_ORIGIN_OUTBOUND,
       };
   }
