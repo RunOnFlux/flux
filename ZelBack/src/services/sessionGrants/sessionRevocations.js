@@ -2,7 +2,8 @@ const config = require('config');
 const log = require('../../lib/log');
 const messageHelper = require('../messageHelper');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
-const { getSpec } = require('../utils/specLibs');
+const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE } = require('@runonflux/flux-spec');
+const { verifyDelegationRevocation, verifyGrantRevocation } = require('@runonflux/flux-spec-backend');
 const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
 
@@ -29,16 +30,15 @@ async function recordRevocation(signed) {
   const { line, sig } = signed ?? {};
   if (typeof line !== 'string' || typeof sig !== 'string') return { outcome: 'refused', message: 'A revocation is a line and its signature' };
   if (await sessionLog.logStart() === null) return { outcome: 'refused', message: 'The session log has not started on this network' };
-  const spec = await getSpec();
   const options = { network: config.network, now: Date.now() };
-  if (line.startsWith(`${spec.GRANT_REVOKE_LINE} `)) {
-    const result = await spec.verifyGrantRevocation(line, sig, options);
+  if (line.startsWith(`${GRANT_REVOKE_LINE} `)) {
+    const result = await verifyGrantRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     const recorded = await sessionStores.recordGrantRevocation(result.fluxid, result.before, { line, sig });
     return { outcome: recorded ? 'recorded' : 'held' };
   }
-  if (line.startsWith(`${spec.DELEGATION_REVOKE_LINE} `)) {
-    const result = await spec.verifyDelegationRevocation(line, sig, options);
+  if (line.startsWith(`${DELEGATION_REVOKE_LINE} `)) {
+    const result = await verifyDelegationRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, { line, sig });
     return { outcome: recorded ? 'recorded' : 'held' };
