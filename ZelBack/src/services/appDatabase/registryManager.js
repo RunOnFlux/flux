@@ -187,8 +187,30 @@ async function appLocation(appname) {
 // anything checks them, so only a version 1 move between two different
 // addresses counts.
 const MOVE_PROJECTION = Object.freeze({
-  _id: 0, ip: 1, broadcastedAt: 1, 'data.newIP': 1, 'data.version': 1, 'envelope.pubKey': 1,
+  _id: 0, ip: 1, broadcastedAt: 1, 'data.newIP': 1, 'data.version': 1, 'envelope.version': 1, 'envelope.pubKey': 1, 'envelope.from': 1,
 });
+
+/**
+ * What a stored event was signed under: its public key in version 1, its
+ * collateral in version 2 (utils/fluxBroadcastHelper.js `signerName`).
+ * @param {object} [envelope]
+ * @returns {string|null}
+ */
+function signerOfEnvelope(envelope) {
+  return (envelope?.version === 2 ? envelope.from : envelope?.pubKey) || null;
+}
+
+/**
+ * Whether `signer` (signerOfEnvelope) is the node the list shows: its key, or in
+ * version 2 its collateral.
+ * @param {string|null} signer
+ * @param {{pubkey: string, txhash: string, outidx: string|number}|null} node
+ * @returns {boolean}
+ */
+function signedByNode(signer, node) {
+  if (!signer || !node) return false;
+  return signer === node.pubkey || signer === `${node.txhash}:${Number(node.outidx)}`;
+}
 
 /**
  * Add a stored ipchanged event to `moves` when it is a move: version 1, between
@@ -202,7 +224,7 @@ function addMove(moves, event) {
   const to = typeof event.data?.newIP === 'string' ? normalizeSocketAddress(event.data.newIP) : null;
   const at = new Date(event.broadcastedAt).getTime();
   if (event.data?.version !== 1 || !from || !to || to === from || !Number.isFinite(at)) return null;
-  moves.set(from, { to, at, signer: event.envelope?.pubKey ?? null });
+  moves.set(from, { to, at, signer: signerOfEnvelope(event.envelope) });
   return to;
 }
 
@@ -478,7 +500,7 @@ async function signedHoldersOf(appName, atMs, nodeAt) {
   const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
   const standing = { $gt: new Date(atMs) };
   const projection = {
-    _id: 0, ip: 1, broadcastedAt: 1, expireAt: 1, 'data.apps.name': 1, 'envelope.pubKey': 1,
+    _id: 0, ip: 1, broadcastedAt: 1, expireAt: 1, 'data.apps.name': 1, 'envelope.version': 1, 'envelope.pubKey': 1, 'envelope.from': 1,
   };
   const naming = await dbHelper.findInDatabase(database, globalAppStateEvents, {
     type: 'apprunning',
@@ -538,7 +560,7 @@ async function signedHoldersOf(appName, atMs, nodeAt) {
   const holders = [];
   standingHolders.forEach(([address, event], index) => {
     const node = listed[index];
-    if (!node || !event.envelope?.pubKey || node.pubkey !== event.envelope.pubKey) return;
+    if (!signedByNode(signerOfEnvelope(event.envelope), node)) return;
     if (madeAt(event) < activeSinceMs(node)) return;
     holders.push({
       collateral: collateralOutpoint({ txhash: node.txhash, txindex: Number(node.outidx) }),
@@ -2530,6 +2552,7 @@ module.exports = {
   appLocation,
   addressMovesFrom,
   addressMovesTo,
+  signedByNode,
   addressesMovedFromIp,
   currentAddressesOf,
   addressesLeadingTo,
