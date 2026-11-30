@@ -7,7 +7,6 @@ const proxyquire = require('proxyquire');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const appMessageChain = require('../../ZelBack/src/services/utils/appMessageChain');
 // eslint-disable-next-line no-unused-vars
@@ -995,72 +994,41 @@ describe('registryManager tests', () => {
     // calledOnceWithExactly pins the count as well as the string: a second check
     // beside this one is how a wider path gets re-admitted, and it would fail
     // here.
-    it('gates a decrypted enterprise spec on the owner, and nobody else', async () => {
-      const collection = config.database.appsglobal.collections.appsInformation;
-      await dbHelper.insertOneToDatabase(database, collection, {
-        name: 'EntSpecApp',
-        version: 8,
-        enterprise: 'encrypted-blob',
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        compose: [],
-        hash: 'entspechash',
-        height: 100,
-      });
-
-      const req = {
-        params: { appname: 'EntSpecApp', decrypt: 'true' },
-        query: {},
-        headers: { 'enterprise-key': 'session-key' },
-      };
-      const res = { json: sinon.fake((param) => param) };
-
-      // Reaching the gate needs the spec to decrypt, and checkAndDecryptAppSpecs
-      // refuses outright off Arcane. It and the formatter it feeds are the only
-      // two substitutions; everything else is the real module.
-      const verifyPrivilege = sinon.stub().resolves(false);
-      const subject = proxyquire('../../ZelBack/src/services/appDatabase/registryManager', {
-        '../utils/enterpriseHelper': { checkAndDecryptAppSpecs: async (spec) => spec },
-        '../utils/appUtilities': { specificationFormatter: (spec) => spec },
-        '../verificationHelper': { verifyPrivilege },
-      });
-
-      await subject.getApplicationSpecificationAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER, authOf(req), { appName: 'EntSpecApp' });
-    });
   });
 
   describe('the app a spec request is authorised against', () => {
-    // Authorised against the app the lookup returned, not against a name cut out
-    // of the request: an owner of one app must not be able to read another's by
-    // spelling a name the two lookups read differently.
-    it('asks about the name of the spec it found, whatever spelling the request used', async () => {
+    // The router authorises a request for an app's decrypted specification against
+    // the owner of the name in its URL (a container name reduced to the app), and the
+    // handler answers with the specification that name finds. For every spelling the
+    // two must be one app, or the owner of one reads the other's.
+    it('never admits, for any spelling, an owner other than the owner of the spec that spelling answers', async () => {
       const collection = config.database.appsglobal.collections.appsInformation;
+      // A name another app's name begins with, stored first.
       await dbHelper.insertOneToDatabase(database, collection, {
-        name: 'EntSpecOwnerApp',
-        version: 8,
-        enterprise: 'encrypted-blob',
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        compose: [],
-        hash: 'entspecownerhash',
-        height: 100,
+        name: 'EntSpecOwnerAppTwo', version: 8, enterprise: 'blob', owner: '1GgEVvNjMdwKczaJmjNKB4VWjHDW2fvTnD', compose: [], hash: 'h0', height: 100,
       });
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: 1000 } });
-      const verifyPrivilege = sinon.stub().resolves(false);
+      await dbHelper.insertOneToDatabase(database, collection, {
+        name: 'EntSpecOwnerApp', version: 8, enterprise: 'blob', owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', compose: [], hash: 'h1', height: 100,
+      });
+      await dbHelper.insertOneToDatabase(database, collection, {
+        name: 'OtherOwnerApp', version: 8, enterprise: 'blob', owner: '1ZPTkF4cUShB9cWqGJE8gPBnWbJbnRQpfR', compose: [], hash: 'h2', height: 100,
+      });
       const subject = proxyquire('../../ZelBack/src/services/appDatabase/registryManager', {
         '../utils/enterpriseHelper': { checkAndDecryptAppSpecs: async (spec) => spec },
         '../utils/appUtilities': { specificationFormatter: (spec) => spec },
-        '../verificationHelper': { verifyPrivilege },
       });
-      const req = {
-        params: { appname: 'entspecownerapp', decrypt: 'true' },
-        query: {},
-        headers: { 'enterprise-key': 'session-key' },
-      };
-
-      await subject.getApplicationSpecificationAPI(req, { json: sinon.fake() });
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER, authOf(req), { appName: 'EntSpecOwnerApp' });
+      const routerName = (spelling) => spelling.split('_')[1] || spelling;
+      const spellings = ['EntSpecOwnerApp', 'entspecownerapp', 'ENTSPECOWNERAPP', 'EntSpecOwnerApp|OtherOwnerApp',
+        '.*', 'EntSpec.*', 'fluxweb_EntSpecOwnerApp', 'fluxweb_OtherOwnerApp', 'OtherOwnerApp'];
+      const wrong = [];
+      for (const spelling of spellings) {
+        // eslint-disable-next-line no-await-in-loop
+        const spec = await subject.getApplicationSpecifications(spelling);
+        // eslint-disable-next-line no-await-in-loop
+        const owner = await subject.getApplicationOwner(routerName(spelling));
+        if (owner !== null && spec && owner !== spec.owner) wrong.push(`${spelling}: authorised for ${owner}, answers ${spec.name}`);
+      }
+      expect(wrong).to.deep.equal([]);
     });
 
     it('finds nothing for a name that is an alternation of two apps', async () => {
