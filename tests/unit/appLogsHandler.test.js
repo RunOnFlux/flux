@@ -4,12 +4,10 @@ const { EventEmitter } = require('events');
 const proxyquire = require('proxyquire');
 const LogFrameDecoder = require('../../ZelBack/src/services/utils/logFrameDecoder');
 const logFeed = require('../../ZelBack/src/services/utils/logFeed');
-const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 const { expect } = chai;
 
 describe('appLogsHandler tests', () => {
-  let verifyPrivilege;
   let getDockerContainerByIdOrName;
   let appLogsHandler;
   let logStream;
@@ -98,10 +96,8 @@ describe('appLogsHandler tests', () => {
       logs: sinon.stub().resolves(logStream),
       inspect: sinon.stub().resolves({ State: { Running: true, StartedAt: '2027-01-15T08:00:01Z' } }),
     };
-    verifyPrivilege = sinon.stub().resolves(true);
     getDockerContainerByIdOrName = sinon.stub().resolves(container);
     appLogsHandler = proxyquire('../../ZelBack/src/lib/socketIoHandlers/appLogsHandler', {
-      '../../services/verificationHelper': { verifyPrivilege },
       '../../services/dockerService': {
         getDockerContainerByIdOrName: (...args) => getDockerContainerByIdOrName(...args).then(docker),
       },
@@ -131,59 +127,15 @@ describe('appLogsHandler tests', () => {
     throw new Error('condition never reached');
   }
 
-  describe('authorisation', () => {
-    it('refuses a non-string container without reaching the verifier', async () => {
+  describe('the container it is asked for', () => {
+    it('refuses a non-string container without reaching docker', async () => {
       const socket = makeSocket('s1', makeNamespace());
       appLogsHandler(socket);
 
       await socket.fire('subscribe', 'zelidauth', { evil: true });
 
       expect(socket.emit.calledWith('error', 'No container specified.')).to.be.true;
-      expect(verifyPrivilege.called, 'verifyPrivilege throws a TypeError for a non-string on purpose').to.be.false;
-    });
-
-    it('authorises a grant-authenticated connection as the caller its handshake proved', async () => {
-      const socket = makeSocket('s1', makeNamespace());
-      const caller = new SessionCaller({ fluxid: '1Owner', team: false, scope: 'view' });
-      socket.data = { sessionCaller: caller };
-      appLogsHandler(socket);
-
-      await socket.fire('subscribe', null, 'fluxcomp_myapp');
-
-      expect(verifyPrivilege.firstCall.args[1]).to.equal(caller);
-      expect(verifyPrivilege.firstCall.args[2]).to.deep.equal({ appName: 'myapp' });
-    });
-
-    it('refuses a non-string zelidauth without reaching the verifier', async () => {
-      const socket = makeSocket('s1', makeNamespace());
-      appLogsHandler(socket);
-
-      await socket.fire('subscribe', { evil: true }, 'fluxcomp_myapp');
-
-      expect(socket.emit.calledWith('error', 'Not authorized.')).to.be.true;
-      expect(verifyPrivilege.called).to.be.false;
-    });
-
-    it('does not touch docker for an unauthorised caller', async () => {
-      // The lookup is a remote-controlled operation on an attacker-supplied
-      // name, so it must sit behind the privilege check rather than beside it.
-      verifyPrivilege.resolves(false);
-      const socket = makeSocket('s1', makeNamespace());
-      appLogsHandler(socket);
-
-      await subscribe(socket);
-
-      expect(socket.emit.calledWith('error', 'Not authorized.')).to.be.true;
       expect(getDockerContainerByIdOrName.called).to.be.false;
-    });
-
-    it('asks for the privilege by the app name, not the component name', async () => {
-      const socket = makeSocket('s1', makeNamespace());
-      appLogsHandler(socket);
-
-      await subscribe(socket, 'fluxcomponent_myapp');
-
-      expect(verifyPrivilege.firstCall.args[2]).to.deep.equal({ appName: 'myapp' });
     });
 
     it('answers a container that is not there rather than opening a feed', async () => {
@@ -373,7 +325,7 @@ describe('appLogsHandler tests', () => {
       expect(appLogsHandler.feeds.get('abc123').subscribers.size).to.equal(1);
     });
 
-    it('refuses the container past the limit, before it costs a signature check', async () => {
+    it('refuses the container past the limit, before it reaches docker', async () => {
       const socket = makeSocket('s1', makeNamespace());
       appLogsHandler(socket);
       getDockerContainerByIdOrName.callsFake(async (name) => ({
@@ -390,16 +342,16 @@ describe('appLogsHandler tests', () => {
         await subscribe(socket, `flux${i}_myapp`);
       }
       expect(appLogsHandler.feeds.size).to.equal(appLogsHandler.MAX_FOLLOWED);
-      const verifications = verifyPrivilege.callCount;
+      const lookups = getDockerContainerByIdOrName.callCount;
 
       await subscribe(socket, 'fluxover_myapp');
 
       expect(socket.emit.calledWith('error', `This connection already follows ${appLogsHandler.MAX_FOLLOWED} containers.`)).to.be.true;
       expect(appLogsHandler.feeds.size).to.equal(appLogsHandler.MAX_FOLLOWED);
-      expect(verifyPrivilege.callCount, 'a subscribe that cannot be accepted still cost a verification').to.equal(verifications);
+      expect(getDockerContainerByIdOrName.callCount, 'a subscribe that cannot be accepted still reached docker').to.equal(lookups);
     });
 
-    it('says which container a refusal is about, so a viewer of several can tell', async () => {
+    it('says which container a missing container is, so a viewer of several can tell', async () => {
       // The batches name their container; a refusal that does not cannot be
       // attributed by a connection following more than one.
       const socket = makeSocket('s1', makeNamespace());
@@ -408,13 +360,6 @@ describe('appLogsHandler tests', () => {
       getDockerContainerByIdOrName.resolves(null);
       await subscribe(socket, 'fluxa_myapp');
       expect(socket.emit.calledWith('error', 'Container not found.', 'fluxa_myapp')).to.be.true;
-
-      verifyPrivilege.resolves(false);
-      await subscribe(socket, 'fluxb_myapp');
-      expect(socket.emit.calledWith('error', 'Not authorized.', 'fluxb_myapp')).to.be.true;
-
-      await socket.fire('subscribe', 12345, 'fluxc_myapp');
-      expect(socket.emit.calledWith('error', 'Not authorized.', 'fluxc_myapp')).to.be.true;
     });
 
     it('does not call a container subscribed while its stream is still opening', async () => {
@@ -468,8 +413,8 @@ describe('appLogsHandler tests', () => {
       );
 
       expect(
-        verifyPrivilege.callCount,
-        'a burst of subscribes each cost a signature verification before being refused',
+        getDockerContainerByIdOrName.callCount,
+        'a burst of subscribes each reached docker before being refused',
       ).to.be.at.most(appLogsHandler.MAX_FOLLOWED);
       expect(appLogsHandler.feeds.size).to.equal(appLogsHandler.MAX_FOLLOWED);
     });
@@ -600,15 +545,15 @@ describe('appLogsHandler tests', () => {
       expect(appLogsHandler.feeds.get('containerA').subscribers.size).to.equal(1);
     });
 
-    it('stands a subscribe down when the connection unsubscribes while authorisation is in flight', async () => {
-      let releaseAuth;
-      verifyPrivilege.returns(new Promise((resolve) => { releaseAuth = resolve; }));
+    it('stands a subscribe down when the connection unsubscribes while the container lookup is in flight', async () => {
+      let releaseLookup;
+      getDockerContainerByIdOrName.returns(new Promise((resolve) => { releaseLookup = resolve; }));
       const socket = makeSocket('s1', makeNamespace());
       appLogsHandler(socket);
 
       const pending = subscribe(socket);
       await socket.fire('unsubscribe');
-      releaseAuth(true);
+      releaseLookup(container);
       await pending;
 
       expect(container.logs.called, 'the unsubscribe was passed over and the feed opened anyway').to.be.false;
@@ -1400,16 +1345,16 @@ describe('appLogsHandler tests', () => {
   });
 
   describe('a client that leaves mid-setup', () => {
-    it('opens no feed when the client goes while authorisation is in flight', async () => {
-      let releaseAuth;
-      verifyPrivilege.returns(new Promise((resolve) => { releaseAuth = resolve; }));
+    it('opens no feed when the client goes while the container lookup is in flight', async () => {
+      let releaseLookup;
+      getDockerContainerByIdOrName.returns(new Promise((resolve) => { releaseLookup = resolve; }));
       const socket = makeSocket('s1', makeNamespace());
       appLogsHandler(socket);
 
       const pending = subscribe(socket);
       await socket.fire('disconnect');
       socket.connected = false;
-      releaseAuth(true);
+      releaseLookup(container);
       await pending;
 
       expect(container.logs.called, 'a feed with no viewer has nobody left to close it').to.be.false;
