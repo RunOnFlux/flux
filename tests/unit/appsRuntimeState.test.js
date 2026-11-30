@@ -328,6 +328,25 @@ describe('appsRuntimeState tests', () => {
   // the election has decided: the lock is what holds the component on this node
   // while it is stopped, and lifted at the start it would be held by nothing
   // until the election next ran.
+  describe('when the owner last changed the lock', () => {
+    it('is kept from the time a change gives, and left as it is by a write that gives none', async () => {
+      await appsRuntimeState.setOperatorStopped('www_App', true, { at: 100 });
+      expect(store.get('www_App').operatorChangedAt).to.equal(100);
+      await appsRuntimeState.setOperatorStopped('www_App', false);
+      expect(store.get('www_App')).to.include({ operatorStopped: false, operatorChangedAt: 100 });
+      await appsRuntimeState.setOperatorStopped('www_App', true, { at: 300 });
+      expect(store.get('www_App').operatorChangedAt).to.equal(300);
+    });
+
+    it('is the time the owner asked for a start the election decides, which the election\'s lift keeps', async () => {
+      await appsRuntimeState.setOperatorStopped('www_App', true, { at: 100 });
+      await appsRuntimeState.requestOperatorStart('www_App', { at: 200 });
+      expect(store.get('www_App').operatorChangedAt).to.equal(200);
+      await appsRuntimeState.releaseOperatorStart('www_App');
+      expect(store.get('www_App')).to.include({ operatorStopped: false, operatorChangedAt: 200 });
+    });
+  });
+
   describe('an operator start the election decides', () => {
     it('records the start on a locked component and keeps the lock, still held on the node that was its primary', async () => {
       await appsRuntimeState.setOperatorStopped('www_App', true, { asPrimary: true });

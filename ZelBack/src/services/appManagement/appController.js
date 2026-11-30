@@ -297,13 +297,17 @@ function asOwnerAction(appname, action) {
  * @param {boolean} [options.awaitPass] hold until the reconcile pass has run
  * @param {boolean} [options.force] a stop is a hard kill, not a graceful stop
  * @param {boolean} [options.alsoRestart] raise the restart generation with the lock
+ * @param {number} [options.at] when the owner made the change, ms; this node's clock
+ *   when the command is to this node (appsRuntimeState.setOperatorStopped)
  * @returns {Promise<{ids: string[], actuated: boolean, appName: string}>}
  */
 function setAppOperatorStopped(appname, stopped, options = {}) {
   return asOwnerAction(appname, () => writeOperatorStopped(appname, stopped, options));
 }
 
-async function writeOperatorStopped(appname, stopped, { awaitPass = false, force = false, alsoRestart = false } = {}) {
+async function writeOperatorStopped(appname, stopped, {
+  awaitPass = false, force = false, alsoRestart = false, at = Date.now(),
+} = {}) {
   const { ids, appName, electedIds } = await operatorTargetIds(appname);
   // Components come up in compose order and go down in the reverse of it, so a
   // dependency outlives what writes to it: the database stops after the server it
@@ -330,12 +334,12 @@ async function writeOperatorStopped(appname, stopped, { awaitPass = false, force
       // would be held by nothing until the election next ran, and a standby
       // could take it in between. See appsRuntimeState.requestOperatorStart.
       const elected = electedIds.includes(id);
-      awaitsElection = !stopped && elected && await appsRuntimeState.requestOperatorStart(id);
+      awaitsElection = !stopped && elected && await appsRuntimeState.requestOperatorStart(id, { at });
       // Read inside the slot, so no pass moves the container between this read
       // and the lock. A container docker cannot read is not one known to run.
       const lockOptions = stopped && elected
-        ? { force, asPrimary: await holdsElectedApp(electedIds) }
-        : { force };
+        ? { force, asPrimary: await holdsElectedApp(electedIds), at }
+        : { force, at };
       if (!awaitsElection) await appsRuntimeState.setOperatorStopped(id, stopped, lockOptions);
       // A start is the owner accepting the component's data as it is, including
       // a folder a restore left half-replaced. A restart is not: it is what a
