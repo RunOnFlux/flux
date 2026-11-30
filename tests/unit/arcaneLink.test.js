@@ -6,7 +6,7 @@ const proxyquire = require('proxyquire').noCallThru();
 const proxyquireCallThru = require('proxyquire');
 
 const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
-const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
+const nodeSignerModule = require('../../ZelBack/src/services/utils/nodeSigner');
 const messagesSender = require('../../ZelBack/src/services/fluxCommunicationMessagesSender');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
@@ -19,10 +19,13 @@ const MODULE_PATH = '../../ZelBack/src/services/arcaneLink';
 const ARCANE_KEY = 'arcane-node-auth';
 const arcaneEncrypt = async (text) => crypto.createHmac('sha256', ARCANE_KEY).update(text).digest('base64');
 
-// The node list every node reads: socket address to the key listed there.
+// The node list every node reads: socket address to the node listed there.
 const listed = new Map();
 const listListeners = new Set();
-const listAt = (ip, pubKey) => listed.set(`${ip}:16127`, pubKey);
+const listAt = (ip, pubKey, collateral = `${'cd'.repeat(32)}:0`) => {
+  const [txhash, outidx] = collateral.split(':');
+  listed.set(`${ip}:16127`, { pubkey: pubKey, txhash, outidx });
+};
 const updateList = () => listListeners.forEach((listener) => listener());
 
 const settle = async () => {
@@ -37,12 +40,17 @@ const settle = async () => {
  * `send(message, peer)` is wired by `connect`.
  */
 function makeNode({
-  ip, pubKey, encrypt = arcaneEncrypt, arcane = true, list = true,
+  ip, pubKey, collateral, encrypt = arcaneEncrypt, arcane = true, list = true,
 }) {
+  // A node with a collateral signs in version 2, under a certificate; one without, in
+  // version 1, under its public key.
+  const signer = collateral
+    ? { version: 2, from: collateral, cert: 'certificate' }
+    : { version: 1, pubKey };
   const node = {
-    ip, pubKey, peers: new Map(), routes: new Map(), encryptCalls: 0, linksLost: [], linksGained: [],
+    ip, pubKey, signer, peers: new Map(), routes: new Map(), encryptCalls: 0, linksLost: [], linksGained: [],
   };
-  if (list) listAt(ip, pubKey);
+  if (list) listAt(ip, pubKey, collateral);
   const before = process.env.FLUXOS_PATH;
   if (arcane) process.env.FLUXOS_PATH = '/flux';
   else delete process.env.FLUXOS_PATH;
@@ -53,15 +61,15 @@ function makeNode({
         return encrypt(text);
       },
     },
-    './fluxNetworkHelper': { getFluxNodePublicKey: async () => node.pubKey },
+    './utils/nodeSigner': { nodeSigner: async () => node.signer },
     './fluxCommunicationMessagesSender': {
       sendSignedMessage: async (message, peer) => {
         const deliver = node.routes.get(peer);
-        if (deliver) setImmediate(() => deliver({ pubKey: node.pubKey, data: message }));
+        if (deliver) setImmediate(() => deliver({ ...node.signer, data: message }));
       },
     },
     './networkStateService': {
-      getFluxnodeBySocketAddress: async (address) => (listed.has(address) ? { pubkey: listed.get(address) } : null),
+      getFluxnodeBySocketAddress: async (address) => listed.get(address) ?? null,
       onUpdated: (listener) => { listListeners.add(listener); return () => listListeners.delete(listener); },
     },
     './utils/peerState': {
@@ -124,7 +132,7 @@ describe('arcaneLink tests', () => {
 
   it('should stub only names the real modules export', () => {
     expect(benchmarkService.nodeAuthEncrypt).to.be.a('function');
-    expect(fluxNetworkHelper.getFluxNodePublicKey).to.be.a('function');
+    expect(nodeSignerModule.nodeSigner).to.be.a('function');
     expect(messagesSender.sendSignedMessage).to.be.a('function');
     expect(peerManager.getOwnSocketAddress).to.be.a('function');
     expect(peerManager.getUnauthenticatedPeers).to.be.a('function');
@@ -229,6 +237,59 @@ describe('arcaneLink tests', () => {
 
       expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
       expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+    });
+  });
+
+  describe('two Arcane nodes signing in version 2', () => {
+    const COLLATERAL_A = `${'aa'.repeat(32)}:1`;
+    const COLLATERAL_B = `${'bb'.repeat(32)}:2`;
+
+    it('should authenticate a link whose ends are named by collateral, whatever key the list shows', async () => {
+      // A bound node's listed key is one only its fluxd holds: nothing FluxOS signs carries it.
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyHeldByFluxdA', collateral: COLLATERAL_A });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyHeldByFluxdB', collateral: COLLATERAL_B });
+      const peers = connect(a, b);
+
+      await handshake(a, b, peers);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
+      expect(b.mod.isAuthenticated(peers.bPeer)).to.equal(true);
+      expect(peers.aPeer.link.peerSigner).to.equal(COLLATERAL_B);
+      expect(peers.bPeer.link.peerSigner).to.equal(COLLATERAL_A);
+    });
+
+    it('should refuse a peer whose collateral is not the one listed at its address, without a fluxbench call', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA', collateral: COLLATERAL_A });
+      const b = makeNode({
+        ip: '10.0.0.2', pubKey: 'keyB', collateral: COLLATERAL_B, list: false,
+      });
+      listAt('10.0.0.2', 'keyB', `${'ee'.repeat(32)}:2`);
+      const peers = connect(a, b);
+
+      await handshake(a, b, peers);
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(false);
+      expect(peers.aPeer.link.failed).to.equal(a.mod.FAILURE.NOT_LISTED_HERE);
+      expect(a.encryptCalls).to.equal(0);
+    });
+
+    it('should take a give-up only from the collateral the peer\'s nonce came under', async () => {
+      const a = makeNode({ ip: '10.0.0.1', pubKey: 'keyA', collateral: COLLATERAL_A });
+      const b = makeNode({ ip: '10.0.0.2', pubKey: 'keyB', collateral: COLLATERAL_B });
+      const peers = connect(a, b);
+      await handshake(a, b, peers);
+
+      a.mod.handleConfirm({
+        version: 2,
+        from: `${'ee'.repeat(32)}:2`,
+        cert: 'certificate',
+        data: {
+          type: a.mod.CONFIRM_TYPE, version: 1, mac: null, nonce: peers.aPeer.link.localNonce,
+        },
+      }, peers.aPeer);
+      await settle();
+
+      expect(a.mod.isAuthenticated(peers.aPeer)).to.equal(true);
     });
   });
 

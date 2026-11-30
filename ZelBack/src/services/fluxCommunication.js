@@ -57,7 +57,7 @@ const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
 const networkPath = require('./utils/networkPath');
 const { nodeSigner } = require('./utils/nodeSigner');
-const { signedBroadcast } = require('./utils/fluxBroadcastHelper');
+const { signedBroadcast, signerName } = require('./utils/fluxBroadcastHelper');
 const { wellFormed } = require('./utils/broadcastShape');
 const globalState = require('./utils/globalState');
 const verifyPool = require('./utils/verifyPool');
@@ -432,7 +432,7 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
       } else if (event.type === 'ipchanged') {
         await messageStore.storeAppStateEvent(event.type, { message: event.data, envelope: event.envelope });
         if (await messageStore.storeIPChangedMessage(event.data) === true) {
-          await arcaneLink.noteMoveTaken(event.data.newIP, event.envelope.pubKey, event.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
+          await arcaneLink.noteMoveTaken(event.data.newIP, signerName(event.envelope), event.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
         }
       }
     }
@@ -947,7 +947,7 @@ async function handleIPChangedMessage(message, fromIP, port) {
     const rebroadcastToPeers = await messageStore.storeIPChangedMessage(message.data);
     if (rebroadcastToPeers === true) {
       fluxEventBus.publish('network:ipchanged', { oldIP: message.data.oldIP, newIP: message.data.newIP });
-      await arcaneLink.noteMoveTaken(message.data.newIP, message.pubKey, message.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
+      await arcaneLink.noteMoveTaken(message.data.newIP, signerName(message), message.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
     }
     const currentTimeStamp = Date.now();
     const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp, 240000);

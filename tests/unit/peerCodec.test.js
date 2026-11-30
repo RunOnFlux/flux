@@ -375,6 +375,47 @@ describe('peerCodec', () => {
       expect(decodeLinkFrame(noSig)).to.equal(null);
     });
 
+    describe('version 2', () => {
+      const signedV2 = (data) => ({
+        version: 2,
+        timestamp: 1793820000000,
+        from: `${'a1'.repeat(32)}:4294967295`,
+        cert: Buffer.alloc(69, 3).toString('base64'),
+        signature: Buffer.alloc(65, 7).toString('base64'),
+        data,
+      });
+
+      [['a nonce', nonce], ['a confirm', confirm], ['a confirm with no MAC', noConfirm]].forEach(([name, data]) => {
+        it(`decodes ${name} to the broadcast that was signed, key order included`, () => {
+          const decoded = decodeLinkFrame(encodeLinkFrame(signedV2(data)));
+
+          expect(decoded).to.deep.equal(signedV2(data));
+          expect(JSON.stringify(decoded.data)).to.equal(JSON.stringify(data));
+        });
+      });
+
+      it('is a link frame of its own types, distinct from version 1\'s', () => {
+        [nonce, confirm, noConfirm].forEach((data) => {
+          const v2 = encodeLinkFrame(signedV2(data));
+          expect(isLinkFrame(v2)).to.equal(true);
+          expect(v2[0]).to.not.equal(encodeLinkFrame(signed(data))[0]);
+        });
+      });
+
+      it('decodes nothing with bytes left over or missing', () => {
+        const buf = encodeLinkFrame(signedV2(nonce));
+
+        expect(decodeLinkFrame(Buffer.concat([buf, Buffer.alloc(1)]))).to.equal(null);
+        expect(decodeLinkFrame(buf.subarray(0, buf.length - 1))).to.equal(null);
+      });
+
+      it('refuses to encode without a collateral, a 69-byte certificate and a 65-byte signature', () => {
+        expect(() => encodeLinkFrame({ ...signedV2(nonce), from: 'not a collateral' })).to.throw();
+        expect(() => encodeLinkFrame({ ...signedV2(nonce), cert: Buffer.alloc(68).toString('base64') })).to.throw();
+        expect(() => encodeLinkFrame({ ...signedV2(nonce), signature: Buffer.alloc(64).toString('base64') })).to.throw();
+      });
+    });
+
     it('refuses to encode a value that is not 32 bytes of hex', () => {
       expect(() => encodeLinkFrame(signed({ type: 'fluxlinknonce', version: 1, nonce: 'ab' }))).to.throw();
       expect(() => encodeLinkFrame(signed({ type: 'fluxlinknonce', version: 1, nonce: null }))).to.throw();
