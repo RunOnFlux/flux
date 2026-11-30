@@ -14,6 +14,7 @@ const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const spawnerControl = require('../../ZelBack/src/services/utils/spawnerControl');
 const { GeoVerdict, GeoSource } = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 // what portReconciler.want answers for a port mapped, and for one the router refused
 const MAPPED = {
@@ -695,6 +696,19 @@ describe('appInstaller tests', () => {
 
       expect(pastTheGate()).to.equal(true);
       expect(res.json.calledWithMatch({ data: { message: 'Unauthorized' } })).to.equal(false);
+    });
+
+    it('lets the owner test it through a session grant', async () => {
+      const req = {
+        params: { appname: 'temphash' }, query: {}, headers: {}, sessionCaller: new SessionCaller({ fluxid: owner, team: false }),
+      };
+      const res = response();
+      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
+      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
+
+      await appInstaller.testAppInstall(req, res);
+
+      expect(pastTheGate()).to.equal(true);
     });
 
     it('refuses another logged-in user', async () => {
