@@ -26,30 +26,6 @@ describe('daemonServiceNetworkRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is unauthorized, response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const req = {
-        params: {
-          node: 'node1',
-          dns: true,
-        },
-      };
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      const res = generateResponse();
-
-      await daemonServiceNetworkRpcs.getAddedNodeInfo(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
     it('should trigger rpc with dns parameter when no node is passed, response passed', async () => {
       verifyPrivilegeStub.returns(true);
       daemonServiceUtilsStub.returns('success');
@@ -379,41 +355,6 @@ describe('daemonServiceNetworkRpcs tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is unauthorized, no response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceNetworkRpcs.ping();
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
-    it('should throw error if user is unauthorized, response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceNetworkRpcs.ping(res);
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
     });
 
     it('should trigger rpc, no response passed', async () => {

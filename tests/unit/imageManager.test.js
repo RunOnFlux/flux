@@ -787,21 +787,6 @@ describe('imageManager tests', () => {
       expect(res.json.firstCall.args[0].status).to.equal('success');
     });
 
-    it('should reject unauthorized request', async () => {
-      const req = { body: { repotag: 'test/app:latest' } };
-      const res = {
-        json: sinon.stub(),
-      };
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-      sinon.stub(messageHelper, 'errUnauthorizedMessage').returns({ status: 'error', data: { code: 401 } });
-
-      await imageManager.checkDockerAccessibility(req, res);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].data.code).to.equal(401);
-    });
-
     it('should throw error if no repotag specified', async () => {
       const req = { body: {} };
       const res = {

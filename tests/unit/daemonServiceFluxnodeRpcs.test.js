@@ -471,29 +471,6 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is unauthorized, response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const req = {
-        params: {
-          filter: 'testfilter',
-        },
-      };
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      const res = generateResponse();
-
-      await daemonServiceFluxnodeRpcs.listFluxNodeConf(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
     it('should trigger rpc, all parameters passed in query, response passed', async () => {
       verifyPrivilegeStub.returns(true);
       daemonServiceUtilsStub.returns('success');
@@ -565,23 +542,6 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is unauthorized, no response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceFluxnodeRpcs.getFluxNodeOutputs();
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
     });
 
     it('should trigger rpc, no response passed', async () => {

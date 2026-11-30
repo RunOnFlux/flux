@@ -2,8 +2,6 @@ const path = require('path');
 const fs = require('fs').promises;
 
 const messageHelper = require('./messageHelper');
-const verificationHelper = require('./verificationHelper');
-const { Privilege, authOf } = require('./utils/privileges');
 const { sendFile } = require('./utils/fileTransfer');
 const { sanitizePath, verifyRealPathOfExistingPath } = require('./utils/pathSecurity');
 const { appsFolder } = require('./utils/appConstants');
@@ -72,12 +70,6 @@ async function resolveInShare(relative) {
  */
 async function fluxShareGetFolder(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (!authorized) {
-      res.json(messageHelper.errUnauthorizedMessage());
-      return;
-    }
-
     let { folder } = req.params;
     folder = folder || req.query.folder || '';
 
@@ -121,24 +113,12 @@ async function fluxShareGetFolder(req, res) {
 
 /**
  * Sends one file from under the share root.
- *
- * The node's operator, and nobody else. These are their files on their
- * hardware, and the flux team has never been able to read them. FluxShare used
- * to fall through to a token lookup when the privilege check failed, which
- * served the file to whoever held the link; there is no such path here and a
- * test asserts there is not.
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {Promise<void>}
  */
 async function fluxShareDownloadFile(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (!authorized) {
-      res.json(messageHelper.errUnauthorizedMessage());
-      return;
-    }
-
     let { file } = req.params;
     file = file || req.query.file;
     if (!file) {

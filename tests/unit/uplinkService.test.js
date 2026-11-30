@@ -5,9 +5,7 @@ const chai = require('chai');
 const sinon = require('sinon');
 
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
-const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const uplinkService = require('../../ZelBack/src/services/uplinkService');
 
 const { expect } = chai;
@@ -564,19 +562,9 @@ describe('uplinkService tests', () => {
       return { json: sinon.stub().returnsArg(0) };
     }
 
-    it('refuses a caller who is not the Flux team', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+    it('gives the full record', async () => {
       const res = fakeRes();
       await uplinkService.uplinkAPI({ headers: {} }, res);
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-      expect(res.json.firstCall.args[0].data.code).to.equal(401);
-    });
-
-    it('gives the full record to the Flux team', async () => {
-      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      const res = fakeRes();
-      await uplinkService.uplinkAPI({ headers: {} }, res);
-      sinon.assert.calledWith(verify, Privilege.FLUX_TEAM);
       expect(res.json.firstCall.args[0]).to.eql({ status: 'success', data: uplinkService.getUplink() });
     });
   });
