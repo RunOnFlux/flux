@@ -3412,11 +3412,6 @@ async function setDOSStateApi(req, res) {
   if (!config.has('testEventStream') || config.get('testEventStream') !== true) {
     return res.status(404).json({ status: 'error', data: { message: 'Not available' } });
   }
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
   let { body } = req;
   if (typeof body !== 'object') {
     try { body = JSON.parse(body); } catch { body = {}; }
@@ -3432,7 +3427,6 @@ async function setDOSStateApi(req, res) {
     dosMessage: nodeDosState.getRawDosMessage(),
   }));
 }
-
 
 /**
  * To allow a port.
@@ -3662,21 +3656,15 @@ async function allowPortApi(req, res) {
     const errMessage = messageHelper.createErrorMessage('No Port address specified.');
     return res.json(errMessage);
   }
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
   let message;
 
-  if (authorized === true) {
-    const portResponseOK = await allowPort(port);
-    if (portResponseOK.status === true) {
-      message = messageHelper.createSuccessMessage(portResponseOK.message, port, port);
-    } else if (portResponseOK.status === false) {
-      message = messageHelper.createErrorMessage(portResponseOK.message, port, port);
-    } else {
-      message = messageHelper.createErrorMessage(`Unknown error while opening port ${port}`);
-    }
+  const portResponseOK = await allowPort(port);
+  if (portResponseOK.status === true) {
+    message = messageHelper.createSuccessMessage(portResponseOK.message, port, port);
+  } else if (portResponseOK.status === false) {
+    message = messageHelper.createErrorMessage(portResponseOK.message, port, port);
   } else {
-    message = messageHelper.errUnauthorizedMessage();
+    message = messageHelper.createErrorMessage(`Unknown error while opening port ${port}`);
   }
   return res.json(message);
 }

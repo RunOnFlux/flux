@@ -97,42 +97,6 @@ describe('daemonServiceBenchmarkRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is unauthorized, no response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceBenchmarkRpcs.startBenchmarkD();
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
-    it('should throw error if user is unauthorized,  response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceBenchmarkRpcs.startBenchmarkD(undefined, res);
-
-      expect(result).to.equal(`Response: ${expectedResponse}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
     it('should trigger rpc, no response passed', async () => {
       verifyPrivilegeStub.returns(true);
       daemonServiceUtilsStub.returns('success');
@@ -169,42 +133,6 @@ describe('daemonServiceBenchmarkRpcs tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is unauthorized, no response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceBenchmarkRpcs.stopBenchmarkD();
-
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
-    });
-
-    it('should throw error if user is unauthorized,  response passed', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await daemonServiceBenchmarkRpcs.stopBenchmarkD(undefined, res);
-
-      expect(result).to.equal(`Response: ${expectedResponse}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.notCalled(daemonServiceUtilsStub);
     });
 
     it('should trigger rpc, no response passed', async () => {

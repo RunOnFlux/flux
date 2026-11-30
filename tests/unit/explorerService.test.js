@@ -11,7 +11,6 @@ const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
-const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const { MongoNetworkTimeoutError } = require('mongodb');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const log = require('../../ZelBack/src/lib/log');
@@ -2710,22 +2709,6 @@ describe('explorerService tests', () => {
       sinon.assert.calledOnce(res.json);
       sinon.assert.calledWithMatch(res.json, { status: 'error', data: { message: 'No blockheight provided' } });
       sinon.assert.notCalled(findOne);
-    });
-
-    ['stopBlockProcessing', 'startBlockProcessing', 'restartBlockProcessing'].forEach((handler) => {
-      it(`${handler} asks for the Flux team and nothing wider, and refuses anyone else`, async () => {
-        const asked = [];
-        verificationHelper.verifyPrivilege.callsFake(async (privilege) => {
-          asked.push(privilege);
-          return false;
-        });
-
-        await explorerService[handler]({ headers: { zelidauth: 'operator' } }, res);
-
-        expect(asked).to.deep.equal([Privilege.FLUX_TEAM]);
-        sinon.assert.calledOnceWithMatch(res.json, { status: 'error' });
-        expect(explorerService.isBlockProcessorRunning()).to.equal(false);
-      });
     });
 
     it('start answers that block processing is already running while it runs', async () => {

@@ -89,6 +89,11 @@ const APP_OWNER = Object.freeze({ privilege: Privilege.APP_OWNER, app: 'appname'
 /**
  * A route on the app its `appname` names, for its owner or the flux team, and for a
  * delegate within `scope` where one is given.
+ *
+ * Never the node operator: hosting an app is not owning it. These routes read what
+ * is the customer's - argv, the container's environment, logs, files - or decide
+ * whether the app runs, which an operator could script against every install to keep
+ * a customer's app off their node.
  * @param {'view'|'control'|'files'|'console'|undefined} scope
  * @param {boolean} teamApproval
  * @returns {object}
@@ -302,17 +307,14 @@ module.exports = [
   { method: 'get', path: '/apps/permanentmessagesbyheight', limit: 'permanentMessageLog', auth: ANYONE, module: permanentMessageLog, fn: 'getPermanentMessagesByHeightAPI' },
   { method: 'get', path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?', guards: ['requireRegistryReady'], cache: { duration: '15 minutes', query: ['appname', 'hash', 'owner'], group: REGISTRY_CACHE_GROUP }, auth: ANYONE, module: registryManager, fn: 'getGlobalAppsSpecifications' },
   { method: 'get', path: '/apps/latestspecificationversion', cache: '5 minutes', auth: ANYONE, module: appQueryService, fn: 'getlatestApplicationSpecificationAPI' },
-  // Not cached. apicache keys an entry on the URL alone and answers from it
-  // before the handler runs, so a privilege-checked route behind one hands the
-  // first caller's response to the next without checking them at all. This
-  // route's response is also built for one caller in particular - the payload is
-  // encrypted to a session key they supply in a header - so there is nothing in
-  // it another caller could use even if it were shared.
+  // The owner alone: it hands back the whole stored specification,
+  // environmentParameters and repoauth included, encrypted to a session key the
+  // caller supplies.
   { method: 'get', path: '/apps/updatetolatestspecs/:appname', auth: APP_OWNER, module: registryManager, fn: 'updateApplicationSpecificationAPI' },
   { method: 'get', path: '/apps/appspecifications/:appname/:decrypt?', guards: ['requireRegistryReady'], auth: ANYONE, module: registryManager, fn: 'getApplicationSpecificationAPI' },
-  // Component names and their election mode, for the flux team. Not cached: the
-  // answer depends on who is asking, and a shared cache in front of a
-  // privilege-checked route serves one caller's answer to the next.
+  // Component names and their election mode, for the flux team: an owner reads
+  // the specification itself, and the node operator is not a party to a
+  // customer's app.
   { method: 'get', path: '/apps/appcomponentnames/:appname?', guards: ['requireRegistryReady'], auth: TEAM, module: registryManager, fn: 'getApplicationComponentNamesAPI' },
   { method: 'get', path: '/apps/appowner/:appname?', guards: ['requireRegistryReady'], cache: { duration: '15 minutes', query: ['appname'], group: REGISTRY_CACHE_GROUP }, auth: ANYONE, module: registryManager, fn: 'getApplicationOwnerAPI' },
   { method: 'get', path: '/apps/apporiginalowner/:appname?', cache: { duration: '15 minutes', query: ['appname'], group: REGISTRY_CACHE_GROUP }, auth: ANYONE, module: appQueryService, fn: 'getApplicationOriginalOwner' },
@@ -478,6 +480,9 @@ module.exports = [
   { method: 'get', path: '/apps/appchanges/:appname?', auth: app('view', false), module: appInspector, fn: 'appChanges' },
   { method: 'post', path: '/apps/appexec', auth: app('console', true), module: appInspector, fn: 'appExec' },
   { method: 'get', path: '/apps/appremove/:appname?/:force?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: app('control', true), module: appUninstaller, fn: 'removeAppLocallyApi' },
+  // Placing an app is the spawner's decision, not the node operator's. An app not
+  // yet paid for is tried through testappinstall, which tears it down again and
+  // never announces it.
   { method: 'get', path: '/apps/installapplocally/:appname?', guards: ['requireBootSettled', 'requirePolicyReady', 'requireUpnpKnown'], auth: TEAM_CHANGE, module: appInstaller, fn: 'installAppLocally' },
   { method: 'get', path: '/apps/testappinstall/:appname?', guards: ['refuseBannedCaller', 'requireBootSettled', 'requirePolicyReady', 'requireUpnpKnown'], auth: SIGNED_IN, module: appInstaller, fn: 'testAppInstall' },
   { method: 'get', path: '/apps/createfluxnetwork', auth: TEAM_CHANGE, module: systemIntegration, fn: 'createFluxNetworkAPI' },
@@ -540,6 +545,7 @@ module.exports = [
   // What is left of FluxShare: an operator collects the files a previous
   // release let them put on the node. Read only, and the node's operator only -
   // the token that served a file to whoever held the link is gone with the rest.
+  // The node operator's own files on their hardware: never the flux team.
   { method: 'get', path: '/apps/fluxshare/getfolder/:folder?', auth: OPERATOR, module: fluxshareService, fn: 'fluxShareGetFolder' },
   { method: 'get', path: '/apps/fluxshare/getfile/:file?', auth: OPERATOR_DOWNLOAD, module: fluxshareService, fn: 'fluxShareDownloadFile' },
   // Handing the file operation image to a node that cannot reach the registry.

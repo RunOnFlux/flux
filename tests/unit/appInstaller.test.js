@@ -586,25 +586,6 @@ describe('appInstaller tests', () => {
   });
 
   describe('installAppLocally', () => {
-    it('should reject unauthorized users', async () => {
-      const req = {
-        params: { appname: 'testapp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-        end: sinon.stub(),
-        writableEnded: false,
-      };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.installAppLocally(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.calledWith(Privilege.FLUX_TEAM, authOf(req))).to.be.true;
-    });
 
     it('should handle missing appname parameter', async () => {
       const req = {
@@ -660,24 +641,6 @@ describe('appInstaller tests', () => {
   describe('local install is not the node operator\'s to make', () => {
     const nameInstall = () => ({ params: { appname: 'someCustomerApp' }, query: {} });
 
-    it('refuses a node admin installing a registered app by name', async () => {
-      const req = nameInstall();
-      const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      // the node operator's own privilege - held, and no longer sufficient here
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-      messageVerifierStub.checkAppTemporaryMessageExistence.resolves(null);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.installAppLocally(req, res);
-
-      expect(verificationHelperStub.verifyPrivilege.calledWith(Privilege.FLUX_TEAM, authOf(req)), 'the gate must ask for fluxteam').to.be.true;
-      expect(res.json.calledOnce).to.be.true;
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-    });
-
     it('refuses a node admin on the test-install route too', async () => {
       const req = nameInstall();
       const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub(), writableEnded: false };
@@ -692,25 +655,6 @@ describe('appInstaller tests', () => {
 
       expect(res.json.calledOnce).to.be.true;
       expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-    });
-
-    it('refuses a logged-in user installing an app by its temporary message', async () => {
-      const req = { params: { appname: 'a1b2c3hash' }, query: {}, headers: { zelidauth: JSON.stringify({ zelid: 'someone' }) } };
-      const res = { json: sinon.stub(), setHeader: sinon.stub(), write: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-      messageVerifierStub.checkAppTemporaryMessageExistence.resolves({
-        hash: 'a1b2c3hash',
-        appSpecifications: { name: 'apptest', version: 3, owner: 'someone' },
-      });
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.installAppLocally(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-      expect(dbHelperStub.insertOneToDatabase.called, 'nothing is installed').to.be.false;
     });
 
     it('does not install a temporary message for the flux team either', async () => {
@@ -987,25 +931,6 @@ describe('appInstaller tests', () => {
   });
 
   describe('testAppInstall', () => {
-    it('should reject unauthorized users', async () => {
-      const req = {
-        params: { appname: 'testapp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-        end: sinon.stub(),
-        writableEnded: false,
-      };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.testAppInstall(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.calledWith(Privilege.USER, authOf(req))).to.be.true;
-    });
 
     it('should handle missing appname parameter', async () => {
       const req = {

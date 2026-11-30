@@ -4,7 +4,6 @@ const EventEmitter = require('node:events');
 const log = require('../lib/log');
 const serviceHelper = require('./serviceHelper');
 const dbHelper = require('./dbHelper');
-const verificationHelper = require('./verificationHelper');
 const messageHelper = require('./messageHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceAddressRpcs = require('./daemonService/daemonServiceAddressRpcs');
@@ -23,7 +22,6 @@ const fluxEventBus = require('./utils/fluxEventBus');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
 const globalState = require('./utils/globalState');
 const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
-const { Privilege, authOf } = require('./utils/privileges');
 const { BlockCadence } = require('./utils/blockCadence');
 const { FluxController } = require('./utils/fluxController');
 const { registryOperation } = require('./utils/registryCache');
@@ -80,7 +78,6 @@ const blockEmitter = new EventEmitter();
 function getBlockEmitter() {
   return blockEmitter;
 }
-
 
 /**
  * To get the details of a verbose block.
@@ -1578,11 +1575,6 @@ async function getScannedHeight(req, res) {
  * @param {object} res Response.
  */
 async function stopBlockProcessing(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    res.json(messageHelper.errUnauthorizedMessage());
-    return;
-  }
   await stopBlockProcessor();
   res.json(messageHelper.createSuccessMessage('Block processing is stopped'));
 }
@@ -1593,11 +1585,6 @@ async function stopBlockProcessing(req, res) {
  * @param {object} res Response.
  */
 async function startBlockProcessing(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    res.json(messageHelper.errUnauthorizedMessage());
-    return;
-  }
   if (!initiateBlockProcessor(true, false)) {
     res.json(messageHelper.createErrorMessage('Block processing is already running'));
     return;
@@ -1611,11 +1598,6 @@ async function startBlockProcessing(req, res) {
  * @param {object} res Response.
  */
 async function restartBlockProcessing(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    res.json(messageHelper.errUnauthorizedMessage());
-    return;
-  }
   await stopBlockProcessor();
   initiateBlockProcessor(true, false);
   res.json(messageHelper.createSuccessMessage('Block processing initiated'));
@@ -1646,39 +1628,33 @@ function refuseAppsFlag(res) {
  * @param {object} res Response.
  */
 async function reindexExplorer(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized === true) {
-    const { reindexapps } = req?.params || {};
-    if (serviceHelper.ensureBoolean(reindexapps ?? req?.query?.rescanapps ?? false)) {
-      refuseAppsFlag(res);
-      return;
-    }
-    if (operationBlocked) {
-      res.json(messageHelper.createErrorMessage('Operation blocked'));
-      return;
-    }
-    operationBlocked = true;
-    await stopBlockProcessor();
-    try {
-      const dbopen = dbHelper.databaseConnection();
-      const database = dbopen.db(config.database.daemon.database);
-      await dbHelper.dropCollection(database, scannedHeightCollection).catch((error) => {
-        // A collection that is already gone is the reindex's starting point.
-        if (error.message !== 'ns not found') throw error;
-      });
-    } catch (error) {
-      log.error(error);
-      res.json(messageHelper.createErrorMessage(error.message, error.name, error.code));
-      return;
-    } finally {
-      operationBlocked = false;
-      initiateBlockProcessor(true, false);
-    }
-    res.json(messageHelper.createSuccessMessage('Explorer database reindex initiated'));
-  } else {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    res.json(errMessage);
+  const { reindexapps } = req?.params || {};
+  if (serviceHelper.ensureBoolean(reindexapps ?? req?.query?.rescanapps ?? false)) {
+    refuseAppsFlag(res);
+    return;
   }
+  if (operationBlocked) {
+    res.json(messageHelper.createErrorMessage('Operation blocked'));
+    return;
+  }
+  operationBlocked = true;
+  await stopBlockProcessor();
+  try {
+    const dbopen = dbHelper.databaseConnection();
+    const database = dbopen.db(config.database.daemon.database);
+    await dbHelper.dropCollection(database, scannedHeightCollection).catch((error) => {
+      // A collection that is already gone is the reindex's starting point.
+      if (error.message !== 'ns not found') throw error;
+    });
+  } catch (error) {
+    log.error(error);
+    res.json(messageHelper.createErrorMessage(error.message, error.name, error.code));
+    return;
+  } finally {
+    operationBlocked = false;
+    initiateBlockProcessor(true, false);
+  }
+  res.json(messageHelper.createSuccessMessage('Explorer database reindex initiated'));
 }
 
 /**
@@ -1690,62 +1666,56 @@ async function reindexExplorer(req, res) {
  */
 async function rescanExplorer(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      const { rescanapps } = req?.params || {};
-      if (serviceHelper.ensureBoolean(rescanapps ?? req?.query?.rescanapps ?? false)) {
-        refuseAppsFlag(res);
-        return;
-      }
-      // since what blockheight
-      let { blockheight } = req?.params || {}; // we accept both help/command and help?command=getinfo
-      blockheight = blockheight || req?.query?.blockheight;
-      if (!blockheight) {
-        const errMessage = messageHelper.createErrorMessage('No blockheight provided');
-        res.json(errMessage);
-        return;
-      }
-      blockheight = serviceHelper.ensureNumber(blockheight);
-      const dbopen = dbHelper.databaseConnection();
-      const database = dbopen.db(config.database.daemon.database);
-      const query = { generalScannedHeight: { $gte: 0 } };
-      const projection = {
-        projection: {
-          _id: 0,
-          generalScannedHeight: 1,
-        },
-      };
-      const currentHeight = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
-      if (!currentHeight) {
-        throw new Error('No scanned height found');
-      }
-      if (currentHeight.generalScannedHeight <= blockheight) {
-        throw new Error('Block height shall be lower than currently scanned');
-      }
-      if (blockheight < 0) {
-        throw new Error('BlockHeight lower than 0');
-      }
-      if (operationBlocked) {
-        res.json(messageHelper.createErrorMessage('Operation blocked'));
-        return;
-      }
-      operationBlocked = true;
-      await stopBlockProcessor();
-      try {
-        await setScannedHeight(database, blockheight);
-      } catch (error) {
-        log.error(error);
-        res.json(messageHelper.createErrorMessage(error.message, error.name, error.code));
-        return;
-      } finally {
-        operationBlocked = false;
-        initiateBlockProcessor(true, false);
-      }
-      res.json(messageHelper.createSuccessMessage(`Explorer rescan from blockheight ${blockheight} initiated`));
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    const { rescanapps } = req?.params || {};
+    if (serviceHelper.ensureBoolean(rescanapps ?? req?.query?.rescanapps ?? false)) {
+      refuseAppsFlag(res);
+      return;
     }
+    // since what blockheight
+    let { blockheight } = req?.params || {}; // we accept both help/command and help?command=getinfo
+    blockheight = blockheight || req?.query?.blockheight;
+    if (!blockheight) {
+      const errMessage = messageHelper.createErrorMessage('No blockheight provided');
+      res.json(errMessage);
+      return;
+    }
+    blockheight = serviceHelper.ensureNumber(blockheight);
+    const dbopen = dbHelper.databaseConnection();
+    const database = dbopen.db(config.database.daemon.database);
+    const query = { generalScannedHeight: { $gte: 0 } };
+    const projection = {
+      projection: {
+        _id: 0,
+        generalScannedHeight: 1,
+      },
+    };
+    const currentHeight = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
+    if (!currentHeight) {
+      throw new Error('No scanned height found');
+    }
+    if (currentHeight.generalScannedHeight <= blockheight) {
+      throw new Error('Block height shall be lower than currently scanned');
+    }
+    if (blockheight < 0) {
+      throw new Error('BlockHeight lower than 0');
+    }
+    if (operationBlocked) {
+      res.json(messageHelper.createErrorMessage('Operation blocked'));
+      return;
+    }
+    operationBlocked = true;
+    await stopBlockProcessor();
+    try {
+      await setScannedHeight(database, blockheight);
+    } catch (error) {
+      log.error(error);
+      res.json(messageHelper.createErrorMessage(error.message, error.name, error.code));
+      return;
+    } finally {
+      operationBlocked = false;
+      initiateBlockProcessor(true, false);
+    }
+    res.json(messageHelper.createSuccessMessage(`Explorer rescan from blockheight ${blockheight} initiated`));
   } catch (error) {
     operationBlocked = false;
     log.error(error);
