@@ -157,13 +157,13 @@ describe('daemonServiceMiningRpcs tests', () => {
       sinon.assert.notCalled(daemonServiceUtilsStub);
     });
 
-    it('asks for the node operator or the flux team, not any user', async () => {
+    it('asks for the flux team, not the node operator', async () => {
       verifyPrivilegeStub.returns(false);
       const req = { params: { txid: 'ABC212345F09848', prioritydelta: '45', feedelta: '5' } };
 
       await daemonServiceMiningRpcs.prioritiseTransaction(req, generateResponse());
 
-      expect(verifyPrivilegeStub.firstCall.args[0]).to.equal(Privilege.NODE_OPERATOR_OR_FLUX_TEAM);
+      expect(verifyPrivilegeStub.firstCall.args[0]).to.equal(Privilege.FLUX_TEAM);
     });
 
     it('should trigger rpc with dns parameter when no txid is passed, response passed', async () => {

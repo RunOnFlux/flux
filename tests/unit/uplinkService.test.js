@@ -564,7 +564,7 @@ describe('uplinkService tests', () => {
       return { json: sinon.stub().returnsArg(0) };
     }
 
-    it('refuses a caller who is neither the node operator nor the Flux team', async () => {
+    it('refuses a caller who is not the Flux team', async () => {
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
       const res = fakeRes();
       await uplinkService.uplinkAPI({ headers: {} }, res);
@@ -572,11 +572,11 @@ describe('uplinkService tests', () => {
       expect(res.json.firstCall.args[0].data.code).to.equal(401);
     });
 
-    it('gives the full record to the node operator or the Flux team', async () => {
+    it('gives the full record to the Flux team', async () => {
       const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const res = fakeRes();
       await uplinkService.uplinkAPI({ headers: {} }, res);
-      sinon.assert.calledWith(verify, Privilege.NODE_OPERATOR_OR_FLUX_TEAM);
+      sinon.assert.calledWith(verify, Privilege.FLUX_TEAM);
       expect(res.json.firstCall.args[0]).to.eql({ status: 'success', data: uplinkService.getUplink() });
     });
   });

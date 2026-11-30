@@ -204,7 +204,7 @@ async function getStatus(req, res) {
  * @returns {object} Message.
  */
 async function restartNodeBenchmarks(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
 
   let response;
 
@@ -217,59 +217,6 @@ async function restartNodeBenchmarks(req, res) {
   }
 
   return res ? res.json(response) : response;
-}
-
-/**
- * To sign Flux transaction. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function signFluxTransaction(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  let { hexstring } = req.params;
-  hexstring = hexstring || req.query.hexstring;
-
-  let response;
-
-  if (authorized === true) {
-    const rpccall = 'signzelnodetransaction';
-    const rpcparameters = [];
-    if (hexstring) {
-      rpcparameters.push(hexstring);
-    }
-
-    response = await executeCall(rpccall, rpcparameters);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
-
-  return res.json(response);
-}
-
-/**
- * To ensure that a request is an object and sign Flux transaction. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function signFluxTransactionPost(req, res) {
-  const processedBody = req.body;
-  const { hexstring } = processedBody;
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-
-  let response;
-
-  if (authorized === true) {
-    const rpccall = 'signzelnodetransaction';
-    const rpcparameters = [];
-    if (hexstring) {
-      rpcparameters.push(hexstring);
-    }
-    response = await executeCall(rpccall, rpcparameters);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
-  return res.json(response);
 }
 
 /**
@@ -495,8 +442,6 @@ module.exports = {
   // == Benchmarks ==
   getStatus,
   restartNodeBenchmarks,
-  signFluxTransaction,
-  signFluxTransactionPost,
   startMultiPortBench,
 
   // == Control ==
