@@ -1258,6 +1258,15 @@ control.post('/node-list/remove/:ip', (req, res) => {
   res.json({ ip, removed: deterministicNodeList.length < before, nodeCount: deterministicNodeList.length });
 });
 
+control.post('/node-list/add', (req, res) => {
+  const node = req.body ?? {};
+  if (!node.ip || !node.pubkey || !node.txhash) return res.status(400).json({ error: 'a node needs an ip, a pubkey and a txhash' });
+  const ip = node.ip.split(':')[0];
+  if (deterministicNodeList.some((n) => n.ip.split(':')[0] === ip)) return res.status(409).json({ error: `${ip} is already listed` });
+  deterministicNodeList.push(node);
+  return res.json({ ip, nodeCount: deterministicNodeList.length });
+});
+
 control.post('/node-list/restore/:ip', (req, res) => {
   const ip = req.params.ip;
   const original = originalNodeList.find((n) => n.ip.split(':')[0] === ip);

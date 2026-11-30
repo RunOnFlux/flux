@@ -15,6 +15,7 @@ import { expect } from 'chai';
 import { dbClient } from '../framework/db-client.js';
 import {
   advanceBlock, driveUntil, getState, startTicker, stopTicker, clearSystemSecure, setSystemSecure,
+  addFixtureNodeToList, removeFromNodeList,
 } from '../framework/daemon-control.js';
 import { waitFor } from '../framework/wait.js';
 import { sleepUnlessInfraDead } from '../framework/infra-death.js';
@@ -282,7 +283,7 @@ describe('handback turns are the same on every node', function () {
     expect([...judged.data.holders].sort()).to.eql([...HOLDERS].sort());
   });
 
-  it('a holder whose address moves is counted once, under its key', async function () {
+  it('a holder announcing from an address it is not listed at is counted once', async function () {
     this.timeout(900000);
     const one = env.clients[TARGET - 1];
     await seedAndEvacuate(env, 'moveapp', [TARGET]);
@@ -303,14 +304,19 @@ describe('handback turns are the same on every node', function () {
     const one = env.clients[TARGET - 1];
     await seedAndEvacuate(env, 'spareapp', [TARGET]);
     const now = Date.now();
-    // A sixth holder, signed by a node outside the fleet.
-    await dbClient(TARGET).seedAppStateEvent(await apprunningEvent({
-      nodeNum: 6, apps: ['spareapp'], broadcastedAt: now, expireAt: now + 60000,
-    }));
+    // A sixth holder: a node the chain lists, outside the fleet.
+    await addFixtureNodeToList(6);
     const anchor = one.getLastEventId();
     const above = () => eventsOf(one, 'giveUp:considered',
       (d) => d.appName === 'spareapp' && d.code === 'ABOVE_INSTANCE_COUNT', anchor);
-    await driveUntil(one, async () => above().length > 0, { timeoutMs: RESIDENTIAL_PACING.residentialEvacuationIntervalMs + 4 * PASS_MS });
+    try {
+      await dbClient(TARGET).seedAppStateEvent(await apprunningEvent({
+        nodeNum: 6, apps: ['spareapp'], broadcastedAt: now, expireAt: now + 60000,
+      }));
+      await driveUntil(one, async () => above().length > 0, { timeoutMs: RESIDENTIAL_PACING.residentialEvacuationIntervalMs + 4 * PASS_MS });
+    } finally {
+      await removeFromNodeList(subnet.nodeIp(6));
+    }
     await startTicker();
 
     expect(above()).to.not.be.empty;

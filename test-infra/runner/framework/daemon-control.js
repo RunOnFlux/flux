@@ -1,5 +1,14 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getSubnetConfig } from './subnet-config.js';
 import { loadSharedConfig } from './coupled-knobs.js';
+import { nodeKey } from './keys.js';
+
+const deterministicList = JSON.parse(readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'fixtures', 'deterministic-list.json'),
+  'utf-8',
+));
 
 const CONTROL = process.env.DAEMON_CONTROL || `http://${getSubnetConfig().daemon}:18232`;
 
@@ -348,6 +357,14 @@ export async function getNodeStatusOverrides() {
 // from an empty list.
 export async function setNodeList(nodes) {
   return post('/set-node-list', { nodes });
+}
+
+// List fixture node `num` at its fleet address under its own key and collateral,
+// as the chain lists a node the fleet does not run. Not part of the restore/reset
+// baseline: removeFromNodeList takes it out again.
+export async function addFixtureNodeToList(num) {
+  const listed = deterministicList[num - 1];
+  return post('/node-list/add', { ...listed, ip: getSubnetConfig().nodeIp(num), pubkey: nodeKey(num).pubkey });
 }
 
 export async function removeFromNodeList(ip) {
