@@ -37,6 +37,8 @@ const FLOOR = '8.22.0';
 // KEY_CHANGE_SPREAD_BLOCKS of the harness's 5 s blocks.
 const CERTIFICATE_LOOK_MS = 60 * 1000;
 const SPREAD_MS = 20 * 5 * 1000;
+// How long every other node has to take one of the subject's announcements.
+const HEARD_MS = 180000;
 
 describe('a running node whose keys change is heard through the change, unrestarted', function () {
   let env;
@@ -65,8 +67,8 @@ describe('a running node whose keys change is heard through the change, unrestar
     await installOnNodes(env, app, [SUBJECT]);
     await Promise.all(REAL.filter((i) => i !== SUBJECT).map((i) => env.clients[i].waitForEvent(
       'network:apprunning',
-      (d) => d.ip?.split(':')[0] === subjectIp && (d.apps ?? []).some((a) => a?.name === app.name),
-      180000,
+      (d) => d.ip?.split(':')[0] === subjectIp && (d.apps ?? []).some((a) => a?.name === app.spec.name),
+      HEARD_MS,
       { afterId: marks[i] },
     )));
   };
@@ -93,7 +95,7 @@ describe('a running node whose keys change is heard through the change, unrestar
   });
 
   it('a pending node key is certified beside the one in force, and the node still signs under the one in force', async function () {
-    this.timeout(CERTIFICATE_LOOK_MS * 3);
+    this.timeout(CERTIFICATE_LOOK_MS * 2 + HEARD_MS + 30000);
     await setPendingNodeKey(subjectIp, newKey.privkey);
     await waitFor(async () => (await state())?.pendingNodeKey === newKey.pubkey, {
       timeout: CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject holds the pending key\'s certificate',
@@ -103,7 +105,7 @@ describe('a running node whose keys change is heard through the change, unrestar
   });
 
   it('once the pending key has been listed for twenty blocks the node signs under it, and every peer takes it', async function () {
-    this.timeout(SPREAD_MS + CERTIFICATE_LOOK_MS * 4);
+    this.timeout(SPREAD_MS + CERTIFICATE_LOOK_MS * 2 + HEARD_MS + 30000);
     await waitFor(async () => (await state())?.signsUnder === newKey.pubkey, {
       timeout: SPREAD_MS + CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject signs under the pending key',
     });
@@ -111,7 +113,7 @@ describe('a running node whose keys change is heard through the change, unrestar
   });
 
   it('once the key comes into force the node keeps signing under it, unrestarted, and every peer takes it', async function () {
-    this.timeout(CERTIFICATE_LOOK_MS * 5);
+    this.timeout(CERTIFICATE_LOOK_MS * 2 + HEARD_MS + 30000);
     await bringNodeKeyIntoForce(subjectIp);
     await waitFor(async () => {
       const s = await state();
