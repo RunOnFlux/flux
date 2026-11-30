@@ -31,8 +31,9 @@ const log = require('../../lib/log');
  * answers nothing: such a node signs with the node key of its configuration.
  */
 
-// A certificate is asked for again this long after it was given. It lasts seven
-// days, so one in use has six left for a failing renewal to be mended in.
+// A certificate is asked for again this long after it was given, and once its
+// expiry, fluxd's to set, is nearer than this. fluxd gives seven days, so one in
+// use has six left for a failing renewal to be mended in.
 const RENEW_MS = 24 * 60 * 60 * 1000;
 // How often the certificate is looked at: whether it is due, and whether the
 // chain now records another node key, in force or pending, than fluxd certified with.
@@ -162,13 +163,15 @@ async function certify(now = Date.now()) {
       log.error('runtimeKey - fluxd\'s certificate under the pending node key is not that key\'s for this key and time');
     }
   }
-  fluxEventBus.publish('runtimeKey:certified', { nodeKey, notAfter, pendingNodeKey: pending?.nodeKey ?? null });
+  fluxEventBus.publish('runtimeKey:certified', {
+    nodeKey, notAfter, pendingNodeKey: pending?.nodeKey ?? null, takenAt: now,
+  });
   return true;
 }
 
 /**
- * Takes a certificate when there is none, when the one held is due for renewal,
- * or when fluxd's status shows another node key, in force or pending, than the
+ * Takes a certificate when there is none, when the one held is due for renewal
+ * (RENEW_MS after it was taken, or RENEW_MS before its expiry), or when fluxd's status shows another node key, in force or pending, than the
  * certificates held are signed by. Notes the chain's height while a change is
  * pending.
  * @param {number} [now]
@@ -176,7 +179,7 @@ async function certify(now = Date.now()) {
  */
 async function refresh(now = Date.now()) {
   keepKey();
-  if (!certificate || now - certificate.takenAt >= RENEW_MS) {
+  if (!certificate || now - certificate.takenAt >= RENEW_MS || certificate.notAfter * 1000 - now < RENEW_MS) {
     await certify(now);
   } else {
     const status = await daemonServiceUtils.executeCall('getfluxnodestatus', [], { useCache: false });

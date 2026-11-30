@@ -22,7 +22,7 @@ describe('runtimeKey', () => {
   const publicOf = (secret) => Buffer.from(secp256k1.publicKeyCreate(secret, true)).toString('hex');
 
   // fluxd: certifies the key it is handed with the node key it holds, for a week.
-  const fluxd = { secret: nodeKeyA, calls: [], certifies: true };
+  const fluxd = { secret: nodeKeyA, calls: [], certifies: true, lifeS: WEEK_S };
   const certifyAs = (secret, runtimePublicKey, notAfter) => {
     const expiry = Buffer.alloc(4);
     expiry.writeUInt32LE(notAfter);
@@ -45,7 +45,7 @@ describe('runtimeKey', () => {
     runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxos-run-'));
     process.env.RUNTIME_DIRECTORY = runDir;
     Object.assign(fluxd, {
-      secret: nodeKeyA, calls: [], certifies: true, answer: null, statusKey: undefined, pending: null, height: 1000,
+      secret: nodeKeyA, calls: [], certifies: true, answer: null, statusKey: undefined, pending: null, height: 1000, lifeS: WEEK_S,
     });
     clock = { now: NOW };
     sinon.stub(daemonServiceUtils, 'followFluxd').resolves();
@@ -64,7 +64,7 @@ describe('runtimeKey', () => {
       if (method === 'getblockcount') return { status: 'success', data: fluxd.height };
       if (fluxd.answer) return fluxd.answer(params[0]);
       if (!fluxd.certifies) return { status: 'error', data: { code: -32601, message: 'Method not found' } };
-      const notAfter = Math.floor(clock.now / 1000) + WEEK_S;
+      const notAfter = Math.floor(clock.now / 1000) + fluxd.lifeS;
       return {
         status: 'success',
         data: {
@@ -229,6 +229,14 @@ describe('runtimeKey', () => {
       await runtimeKey.refresh(clock.now);
       expect(certifications()).to.equal(2);
       expect(runtimeKey.signer(clock.now)).to.not.equal(null);
+    });
+
+    it('asks again once the certificate it holds ends within a day, however lately it was taken', async () => {
+      fluxd.lifeS = 2 * 60 * 60;
+      await runtimeKey.refresh(NOW);
+      clock.now = NOW + runtimeKey.CHECK_MS;
+      await runtimeKey.refresh(clock.now);
+      expect(certifications()).to.equal(2);
     });
 
     it('keeps the certificate it has, and asks again, when a renewal fails', async () => {

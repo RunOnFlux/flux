@@ -56,6 +56,7 @@ async function nodeSigner(privatekey) {
   if (!privatekey && runtimeKey.certified() && signsVersion2()) {
     const certified = runtimeKey.signer();
     if (!certified) {
+      fluxEventBus.count('signer:version', 'none');
       log.warn('nodeSigner - this node cannot sign as itself; its certificate has expired');
       return null;
     }
