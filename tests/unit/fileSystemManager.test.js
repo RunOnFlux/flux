@@ -124,7 +124,6 @@ describe('fileSystemManager tests', () => {
 
     fileSystemManager = proxyquire('../../ZelBack/src/services/appSystem/fileSystemManager', {
       '../messageHelper': messageHelperStub,
-      '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
       '../serviceHelper': serviceHelperStub,
       '../IOUtils': { getVolumeInfo: sinon.stub() },
       '../../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },
@@ -992,7 +991,6 @@ describe('fileSystemManager tests', () => {
 
     const subjectWithRealChecks = (getVolumeInfo) => proxyquire('../../ZelBack/src/services/appSystem/fileSystemManager', {
       '../messageHelper': messageHelperStub,
-      '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
       '../serviceHelper': serviceHelperStub,
       '../IOUtils': { getVolumeInfo },
       '../../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },
@@ -1158,7 +1156,6 @@ describe('fileSystemManager tests', () => {
 
     const subjectWith = (overrides) => proxyquire('../../ZelBack/src/services/appSystem/fileSystemManager', {
       '../messageHelper': messageHelperStub,
-      '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
       '../serviceHelper': serviceHelperStub,
       '../IOUtils': { getVolumeInfo: sinon.stub().resolves({ error: null, mounts: [{ mount: MOUNT }] }) },
       '../../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },

@@ -3,7 +3,6 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const deviceHelper = require('../deviceHelper');
 const syncthingService = require('../syncthingService');
-const verificationHelper = require('../verificationHelper');
 const {
   sanitizePath, verifyRealPath, verifyRealPathOfExistingPath, realLandingPath,
 } = require('../utils/pathSecurity');
@@ -12,7 +11,7 @@ const {
   STAGING_ROOT, stagingRelative, isReservedName, isSyncedRootName,
 } = require('./volumeReservedNames');
 const { measureTree, BLOCK_UNIT } = require('../utils/treeSize');
-const { Privilege, authOf } = require('../utils/privileges');
+const { authOf } = require('../utils/privileges');
 const { callerFluxId } = require('../sessionGrants/sessionCaller');
 const log = require('../../lib/log');
 
@@ -679,69 +678,28 @@ async function isReadOnlyCopy(identifier) {
 }
 
 /**
- * The authorised way to reach an app's volume from a request.
+ * A session on the volume of the app and component a request names.
  *
- * --- Why authorisation lives here and not in each handler ---
+ * The router has already admitted the caller for that app (the route table's
+ * `app` declaration): it reads the app from the same place, and a request naming
+ * it twice differently is refused, so the volume opened is the app authorised.
  *
- * The check this makes is OBJECT-level - "is this caller the owner of THIS
- * app" - not route-level - "is this caller logged in". The industry splits
- * those deliberately, and puts them in different places:
- *
- *   route-level   middleware, above the handler (express middleware, rails
- *                 before_action, spring security filters)
- *   object-level  fused with the lookup that fetches the object, so the
- *                 unauthorised object cannot be obtained at all (django's
- *                 get_object_or_404 over a user-scoped queryset, rails
- *                 pundit's policy_scope)
- *
- * Object-level checks are fused because the failure mode of scattering them is
- * that one gets forgotten, and that omission is invisible - the endpoint works
- * perfectly for its author. It is the most commonly missed check in the field:
- * Broken Object Level Authorization is number one on the OWASP API Security
- * Top 10.
- *
- * --- Why two functions rather than one with a flag ---
- *
- * resolveVolumeMount exists unauthorised for callers that genuinely have no
- * user: backup, restore, the reconciler, the boot sweep. Serving both from one
- * function would mean a `skipAuth` argument, and a guarantee that can be
- * switched off by a boolean is weaker than no guarantee at all, because it
- * reads as safe. Two names, one of which is the only thing request paths may
- * use, is the same shape django and rails settled on.
+ * resolveVolumeMount serves the callers with no request - backup, restore, the
+ * reconciler, the boot sweep - and this, the only one request paths use, carries
+ * the identity the router admitted.
  *
  * @param {object} req - express request. appname and component are read from
  *   the JSON body for the endpoints that POST one, and from params or query for
  *   the older GET endpoints that still take them there.
- * @param {{privilege?: string}} [options]
  * @returns {Promise<VolumeSession>}
  */
-async function openVolume(req, options = {}) {
-  // This default is the gate on eight endpoints that write to a customer's app
-  // volume - create, rename, move, copy, compress, extract, upload and remove -
-  // and no caller overrides it. appownerorfluxteam refuses the node operator,
-  // because uploading into, rewriting or deleting the data of an app you only
-  // host is not the node operator's to do.
-  const { privilege = Privilege.APP_OWNER_OR_FLUX_TEAM } = options;
-
+async function openVolume(req) {
   const { body } = req;
   const appname = req.params.appname || req.query.appname || body.appname || '';
   const component = req.params.component || req.query.component || body.component || '';
 
-  const authorized = await verificationHelper.verifyPrivilege(privilege, authOf(req), { appName: appname });
-  if (!authorized) {
-    // Carries the code so this reaches a client as the body
-    // messageHelper.errUnauthorizedMessage() has always produced. Handlers used
-    // to call that directly; they now throw, and dropping the 401 here would
-    // silently change what every existing caller reads.
-    const error = new Error('Unauthorized. Access denied.');
-    error.name = 'Unauthorized';
-    error.code = 401;
-    throw error;
-  }
-
   const { mount, availableBytes, identifier } = await resolveVolumeMount(appname, component);
   const readOnlyCopy = await isReadOnlyCopy(identifier);
-  // Read after authorisation succeeded, so this is the identity that passed it.
   const owner = callerFluxId(authOf(req));
   return new VolumeSession(mount, availableBytes, identifier, owner, VolumeSession, readOnlyCopy);
 }

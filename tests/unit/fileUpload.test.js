@@ -71,7 +71,6 @@ describe('fileSystemManager upload tests', () => {
       createErrorMessage: sinon.stub().callsFake((message) => ({ status: 'error', data: { message } })),
       errUnauthorizedMessage: sinon.stub().returns({ status: 'error', data: { message: 'Unauthorized' } }),
     },
-    '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
     '../serviceHelper': {
       ensureString: sinon.stub().callsFake((v) => (typeof v === 'string' ? v : JSON.stringify(v))),
       ensureObject: sinon.stub().callsFake((v) => (typeof v === 'object' && v !== null ? v : {})),
@@ -341,7 +340,6 @@ describe('fileSystemManager upload tests', () => {
             source: '/dev/loop3', target: mount, fstype: 'ext4', sizeBytes: 2e9, usedBytes: 1e9, availableBytes: 1e9, usePercent: 50,
           }]),
         },
-        '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
         '../utils/pathSecurity': pathSecurity,
         '../utils/appConstants': {
           appsFolder: `${tmpRoot}/`,
@@ -357,7 +355,6 @@ describe('fileSystemManager upload tests', () => {
           createErrorMessage: sinon.stub().callsFake((message, name, code) => ({ status: 'error', data: { message, name, code } })),
           errUnauthorizedMessage: sinon.stub(),
         },
-        '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
         '../serviceHelper': {
           ensureString: sinon.stub().callsFake((v) => (typeof v === 'string' ? v : JSON.stringify(v))),
           ensureObject: sinon.stub().callsFake((v) => (typeof v === 'object' && v !== null ? v : {})),
@@ -495,36 +492,6 @@ describe('fileSystemManager upload tests', () => {
     } finally {
       process.removeListener('unhandledRejection', onRejection);
     }
-  });
-
-  it('refuses before taking a slot when the caller is not the owner', async () => {
-    fileSystemManager = proxyquire('../../ZelBack/src/services/appSystem/fileSystemManager', {
-      config: { fluxapps: { volumeOperations: { minUploadBitsPerSecond: 64 * 1000, stallTimeoutMs: 10 * 60 * 1000 } } },
-      '../messageHelper': {
-        createErrorMessage: sinon.stub().callsFake((message, name, code) => ({ status: 'error', data: { message, name, code } })),
-        createSuccessMessage: sinon.stub(),
-        errUnauthorizedMessage: sinon.stub(),
-      },
-      '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(false) },
-      '../serviceHelper': {
-        ensureString: sinon.stub().callsFake((v) => JSON.stringify(v)),
-        ensureObject: sinon.stub().callsFake((v) => (typeof v === 'object' && v !== null ? v : {})),
-      },
-      '../IOUtils': { getVolumeInfo: sinon.stub() },
-      '../../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },
-      '../utils/pathSecurity': require('../../ZelBack/src/services/utils/pathSecurity'),
-      './volumeSession': require('../../ZelBack/src/services/appSystem/volumeSession'),
-      './volumeExecutor': executorStub,
-      '../utils/fileTransfer': { sendFile: sinon.stub().resolves() },
-      archiver: sinon.stub(),
-    });
-
-    const done = concluded();
-    await fileSystemManager.uploadAppsFiles(multipartRequest({ 'sneaky.txt': 'x' }), res);
-    await done;
-
-    expect(executorStub.acquireSlot.called, 'a refused caller took a slot').to.equal(false);
-    expect(res.json.firstCall.args[0].data.code).to.equal(401);
   });
 
   // The slot floor: the executor's rate floor only governs a file part's body,
