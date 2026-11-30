@@ -50,6 +50,23 @@ function teamFluxIds() {
   return [config.fluxTeamFluxID, ...verificationHelperUtils.fluxSupportTeamZelids()].filter(Boolean);
 }
 
+/**
+ * Whether this node accepts a grant now, and what it verifies one against.
+ * @returns {Promise<{ready: true, ownTarget: string, issuedFrom: number}
+ *   |{ready: false, status: 401|503, message: string}>}
+ */
+async function grantReadiness() {
+  if (!grantsSwitchedOn()) {
+    return { ready: false, status: 401, message: `Session grants are accepted from FluxOS ${config.sessionGrantsFrom} as the network's minimum version` };
+  }
+  const ownTarget = normalizeSocketAddress(fluxNetworkHelper.getKnownLocalSocketAddress());
+  const issuedFrom = await sessionLog.logStart().catch(() => null);
+  if (!globalState.isSyncStreamComplete('sessionrevocations') || !ownTarget || issuedFrom === null) {
+    return { ready: false, status: 503, message: 'Node is not yet ready to accept session grants' };
+  }
+  return { ready: true, ownTarget, issuedFrom };
+}
+
 const AUTH_SCHEME = /^\s*fluxgrant\s/i;
 
 /**
@@ -98,17 +115,13 @@ function authenticateFor(route) {
       next();
       return;
     }
-    if (!grantsSwitchedOn()) {
-      refuse(res, 401, `Session grants are accepted from FluxOS ${config.sessionGrantsFrom} as the network's minimum version`);
+    const readiness = await grantReadiness();
+    if (!readiness.ready) {
+      if (readiness.status === 503) res.setHeader('Retry-After', '30');
+      refuse(res, readiness.status, readiness.message, readiness.status === 503 ? 'ServiceUnavailable' : 'Unauthorized');
       return;
     }
-    const ownTarget = normalizeSocketAddress(fluxNetworkHelper.getKnownLocalSocketAddress());
-    const issuedFrom = await sessionLog.logStart().catch(() => null);
-    if (!globalState.isSyncStreamComplete('sessionrevocations') || !ownTarget || issuedFrom === null) {
-      res.setHeader('Retry-After', '30');
-      refuse(res, 503, 'Node is not yet ready to accept session grants', 'ServiceUnavailable');
-      return;
-    }
+    const { ownTarget, issuedFrom } = readiness;
     try {
       const result = await verifySessionRequest(
         { method: req.method, target: req.originalUrl, headers: req.headers },
@@ -161,5 +174,7 @@ function authenticateFor(route) {
 
 module.exports = {
   authenticateFor,
+  grantReadiness,
   grantsSwitchedOn,
+  teamFluxIds,
 };
