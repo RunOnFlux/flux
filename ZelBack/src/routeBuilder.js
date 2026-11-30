@@ -23,6 +23,8 @@ const {
 } = require('./services/utils/requestBody');
 const { NodeForm, identifyNodeFor } = require('./services/nodeRequests/nodeRequest');
 const appQueryService = require('./services/appQuery/appQueryService');
+const appInstaller = require('./services/appLifecycle/appInstaller');
+const { callerFluxId } = require('./services/sessionGrants/sessionCaller');
 const verificationHelper = require('./services/verificationHelper');
 const messageHelper = require('./services/messageHelper');
 const {
@@ -60,6 +62,8 @@ const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.he
  * (URL, query or body) that names the app. A route that admits a Flux node names the
  * signed forms it accepts in `nodeForms`, and `nodeHolds` what the node must hold;
  * a public route with `nodeForms` identifies a node caller and refuses nobody. A
+ * route that admits a signed-in caller only for a pending app message they sign
+ * names the field addressing the message in `signs`. A
  * route that declares none is refused. The privilege that admitted the caller is
  * left on the request as `admittedAs`.
  *
@@ -175,6 +179,19 @@ const NODE_HOLDINGS = Object.freeze({
 });
 
 /**
+ * Whether the signed-in caller signs the pending (unpaid) app message the request
+ * addresses in `field`: the owner a registration names, or for an update the app's
+ * owner (appInstaller.pendingMessageSignerOf).
+ * @param {import('express').Request} req
+ * @param {string} field
+ * @returns {Promise<boolean>}
+ */
+async function signsPendingMessage(req, field) {
+  const signer = await appInstaller.pendingMessageSignerOf(req.params?.[field] || req.query?.[field]);
+  return Boolean(signer) && callerFluxId(authOf(req)) === signer;
+}
+
+/**
  * The privileges a route declares, as a list; empty for a public route.
  * @param {object} auth a route's `auth`
  * @returns {string[]}
@@ -205,7 +222,8 @@ function assertAuth(route) {
     && (privilegesOf(auth).includes(Privilege.FLUX_NODE) || auth.privilege === PUBLIC || auth.nodeForms === undefined)
     && (!privilegesOf(auth).includes(Privilege.FLUX_NODE) || auth.nodeForms !== undefined)
     && (auth.nodeHolds === undefined || (auth.nodeHolds in NODE_HOLDINGS && privilegesOf(auth).includes(Privilege.FLUX_NODE)))
-    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl', 'nodeForms', 'nodeHolds'].includes(key));
+    && (auth.signs === undefined || (auth.signs === 'appname' && privilegesOf(auth).includes(Privilege.USER)))
+    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl', 'nodeForms', 'nodeHolds', 'signs'].includes(key));
   if (!valid) throw new Error(`route ${routeName(route)} declares no valid auth`);
 }
 
@@ -249,6 +267,9 @@ function authoriseFor(route) {
       if (privilege === Privilege.FLUX_NODE) {
         admitted = await verificationHelper.verifyPrivilege(privilege, nodeCallerOf(req)) === true
           && (!route.auth.nodeHolds || await NODE_HOLDINGS[route.auth.nodeHolds](req) === true);
+      } else if (privilege === Privilege.USER && route.auth.signs) {
+        admitted = await verificationHelper.verifyPrivilege(privilege, authOf(req)) === true
+          && await signsPendingMessage(req, route.auth.signs);
       } else if (APP_SCOPED.includes(privilege)) {
         admitted = await verificationHelper.verifyPrivilege(privilege, authOf(req), { appName }) === true;
       } else {
