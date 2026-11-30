@@ -1993,7 +1993,7 @@ async function reconstructAppMessagesHashCollection() {
  */
 async function reconstructAppMessagesHashCollectionAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     if (authorized) {
       const result = await reconstructAppMessagesHashCollection();
       const message = messageHelper.createSuccessMessage(result);
@@ -2260,7 +2260,7 @@ async function reindexGlobalAppsLocationAPI(req, res) {
  */
 async function reindexGlobalAppsInformationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     if (authorized === true) {
       await reindexGlobalAppsInformation();
       const message = messageHelper.createSuccessMessage('Reindex successfull');
@@ -2301,7 +2301,7 @@ async function rescanGlobalAppsInformation(height = 0, removeLastInformation = f
  */
 async function rescanGlobalAppsInformationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     if (authorized === true) {
       let { blockheight } = req.params; // we accept both help/command and help?command=getinfo
       blockheight = blockheight || req.query.blockheight;

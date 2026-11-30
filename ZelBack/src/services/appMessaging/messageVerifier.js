@@ -465,7 +465,7 @@ async function requestAppsMessage(apps, incoming) {
 async function requestAppMessageAPI(req, res) {
   try {
     // only flux team and node owner can do this
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     if (!authorized) {
       const errMessage = messageHelper.errUnauthorizedMessage();
       res.json(errMessage);

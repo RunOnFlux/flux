@@ -34,7 +34,6 @@ class FluxRpc {
       ['gettxout', null],
       ['gettxoutproof', null],
       ['gettxoutsetinfo', null],
-      ['verifychain', null],
       ['verifytxoutproof', null],
       // == Control ==
       ['getinfo', null],
@@ -42,9 +41,7 @@ class FluxRpc {
       ['stop', null],
       // == Fluxnode ==
       ['createconfirmationtransaction', null],
-      ['createfluxnodekey', null],
       ['createp2shstarttx', null],
-      ['createzelnodekey', null],
       ['fluxnodecurrentwinner', null],
       ['getdoslist', null],
       ['getfluxnodecount', null],
@@ -61,10 +58,6 @@ class FluxRpc {
       ['listzelnodes', null],
       ['sendp2shstarttx', null],
       ['signp2shstarttx', null],
-      ['startdeterministicfluxnode', null],
-      ['startdeterministiczelnode', null],
-      ['startfluxnode', null],
-      ['startzelnode', null],
       ['viewdeterministicfluxnodelist', null],
       ['viewdeterministiczelnodelist', null],
       ['zelnodecurrentwinner', null],
@@ -77,9 +70,6 @@ class FluxRpc {
       ['getmininginfo', null],
       ['prioritisetransaction', null],
       // == Network ==
-      ['addnode', null],
-      ['clearbanned', null],
-      ['disconnectnode', null],
       ['getaddednodeinfo', null],
       ['getconnectioncount', null],
       ['getdeprecationinfo', null],
@@ -88,7 +78,6 @@ class FluxRpc {
       ['getpeerinfo', null],
       ['listbanned', null],
       ['ping', null],
-      ['setban', null],
       // == Rawtransactions ==
       ['createrawtransaction', null],
       ['decoderawblock', null],

@@ -1783,7 +1783,7 @@ async function removePeer(req, res) {
     let { ip } = req.params;
     ip = ip || req.query.ip;
 
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
 
     if (authorized !== true) {
       const message = messageHelper.errUnauthorizedMessage();
@@ -1827,7 +1827,7 @@ async function removeIncomingPeer(req, res) {
     let { ip } = req.params;
     ip = ip || req.query.ip;
 
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
 
     if (authorized !== true) {
       const message = messageHelper.errUnauthorizedMessage();
@@ -2124,7 +2124,7 @@ async function addPeer(req, res) {
     ip = ip || req.query.ip;
 
     const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.NODE_OPERATOR_OR_FLUX_TEAM,
+      Privilege.FLUX_TEAM,
       authOf(req),
     );
 

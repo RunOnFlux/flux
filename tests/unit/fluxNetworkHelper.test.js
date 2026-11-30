@@ -3811,7 +3811,7 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.allowPortApi(req, res);
 
       expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return a success message if the port number is properly passed in query', async () => {
@@ -3837,7 +3837,7 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.allowPortApi(req, res);
 
       expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return an unauthorized message if privilege is not right', async () => {
@@ -3860,7 +3860,7 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.allowPortApi(req, res);
 
       expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return an error message if allowPort status is false', async () => {
@@ -3888,7 +3888,7 @@ describe('fluxNetworkHelper tests', () => {
       const result = await fluxNetworkHelper.allowPortApi(req, res);
 
       expect(result).to.eql(expectedResult);
-      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verifyPrivilegeStub, Privilege.FLUX_TEAM, authOf(req));
     });
   });
 
