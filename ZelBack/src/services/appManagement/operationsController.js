@@ -1,9 +1,9 @@
 const messageHelper = require('../messageHelper');
-const serviceHelper = require('../serviceHelper');
 const verificationHelper = require('../verificationHelper');
 const jobRegistry = require('../utils/jobRegistry');
 const log = require('../../lib/log');
 const { Privilege, authOf } = require('../utils/privileges');
+const { callerFluxId } = require('../sessionGrants/sessionCaller');
 
 // The one status resource for every long-running operation this node accepts.
 // Endpoints that start work answer 202 with a job handle and point here; this
@@ -14,11 +14,10 @@ const { Privilege, authOf } = require('../utils/privileges');
  * owner are only readable by that identity; jobs registered without one treat
  * the jobId itself as the capability.
  */
-async function callerFluxId(req) {
+async function authenticatedFluxId(req) {
   const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
   if (!authorized) return null;
-  const auth = serviceHelper.ensureObject(authOf(req));
-  return auth ? auth.zelid : null;
+  return callerFluxId(authOf(req));
 }
 
 /**
@@ -118,7 +117,7 @@ async function getOperation(req, res) {
       return res.status(400).json(messageHelper.createErrorMessage('Missing jobId'));
     }
 
-    const view = jobRegistry.get(jobId, await callerFluxId(req), { sinceSeq: readCursor(req) });
+    const view = jobRegistry.get(jobId, await authenticatedFluxId(req), { sinceSeq: readCursor(req) });
     // Unknown, expired and not-yours are one answer: a jobId must not tell a
     // caller whether someone else has an operation running.
     if (!view) {
@@ -152,7 +151,7 @@ async function cancelOperation(req, res) {
       return res.status(400).json(messageHelper.createErrorMessage('Missing jobId'));
     }
 
-    const owner = await callerFluxId(req);
+    const owner = await authenticatedFluxId(req);
     const view = jobRegistry.get(jobId, owner);
     if (!view) {
       return res.status(404).json(messageHelper.createErrorMessage('Operation not found'));

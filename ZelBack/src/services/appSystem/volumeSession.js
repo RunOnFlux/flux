@@ -2,7 +2,6 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const deviceHelper = require('../deviceHelper');
-const serviceHelper = require('../serviceHelper');
 const syncthingService = require('../syncthingService');
 const verificationHelper = require('../verificationHelper');
 const {
@@ -14,6 +13,7 @@ const {
 } = require('./volumeReservedNames');
 const { measureTree, BLOCK_UNIT } = require('../utils/treeSize');
 const { Privilege, authOf } = require('../utils/privileges');
+const { callerFluxId } = require('../sessionGrants/sessionCaller');
 const log = require('../../lib/log');
 
 /**
@@ -742,8 +742,7 @@ async function openVolume(req, options = {}) {
   const { mount, availableBytes, identifier } = await resolveVolumeMount(appname, component);
   const readOnlyCopy = await isReadOnlyCopy(identifier);
   // Read after authorisation succeeded, so this is the identity that passed it.
-  const auth = serviceHelper.ensureObject(authOf(req));
-  const owner = (auth && auth.zelid) || null;
+  const owner = callerFluxId(authOf(req));
   return new VolumeSession(mount, availableBytes, identifier, owner, VolumeSession, readOnlyCopy);
 }
 
