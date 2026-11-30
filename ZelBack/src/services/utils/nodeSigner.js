@@ -127,6 +127,18 @@ async function signedRequestTo(signer, socketAddress, fields) {
   return signature ? { ...request, signature } : null;
 }
 
+/**
+ * What names this node as the signer of what it signs now: its collateral in
+ * version 2, its node key's public half in version 1 (fluxBroadcastHelper
+ * signerName of its messages).
+ * @returns {Promise<string|null>}
+ */
+async function ownSignerName() {
+  if (runtimeKey.certified() && signsVersion2()) return runtimeKey.collateral();
+  const pubKey = await fluxNetworkHelper.getFluxNodePublicKey();
+  return typeof pubKey === 'string' && pubKey ? pubKey : null;
+}
+
 module.exports = {
-  nodeSigner, senderTo, signedRequestTo, signsVersion2,
+  nodeSigner, ownSignerName, senderTo, signedRequestTo, signsVersion2,
 };
