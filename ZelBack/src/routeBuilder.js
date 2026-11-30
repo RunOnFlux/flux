@@ -132,14 +132,20 @@ function assertAuth(route) {
 /**
  * The app a request names in `field` (its URL, query or body), a container name
  * (`flux<component>_<app>`) reduced to the app.
+ *
+ * Null when the request names it in more than one place with different values: a
+ * handler reads `field` from one place of its own choosing, and the app it acts on
+ * must be the app authorised here.
  * @param {import('express').Request} req
  * @param {string} field
- * @returns {string}
+ * @returns {string|null}
  */
 function appNameOf(req, field) {
-  const named = req.params?.[field] || req.query?.[field] || req.body?.[field] || '';
-  if (typeof named !== 'string') return '';
-  return named.split('_')[1] || named;
+  const named = [req.params?.[field], req.query?.[field], req.body?.[field]]
+    .filter((value) => value !== undefined && value !== null && value !== '');
+  if (named.some((value) => value !== named[0])) return null;
+  if (typeof named[0] !== 'string') return '';
+  return named[0].split('_')[1] || named[0];
 }
 
 /**
@@ -153,8 +159,13 @@ function authoriseFor(route) {
   if (!privileges.length) return null;
   return async function authorise(req, res, next) {
     const auth = authOf(req);
+    const appName = route.auth.app ? appNameOf(req, route.auth.app) : undefined;
+    if (appName === null) {
+      res.json(messageHelper.errUnauthorizedMessage());
+      return;
+    }
     for (const privilege of privileges) {
-      const options = APP_SCOPED.includes(privilege) ? { appName: appNameOf(req, route.auth.app) } : {};
+      const options = APP_SCOPED.includes(privilege) ? { appName } : {};
       // eslint-disable-next-line no-await-in-loop
       if (await verificationHelper.verifyPrivilege(privilege, auth, options) === true) {
         next();
