@@ -56,7 +56,6 @@ const { zipFolder } = require('../utils/folderZip');
 const { PassThrough } = require('stream');
 const path = require('path');
 const { formidable } = require('formidable');
-const { contentDigestFromHash } = require('@runonflux/flux-spec');
 const messageHelper = require('../messageHelper');
 const verificationHelper = require('../verificationHelper');
 const serviceHelper = require('../serviceHelper');
@@ -1076,7 +1075,7 @@ async function uploadAppsFiles(req, res) {
   // can settle the operation waiting on it rather than leaving a container
   // holding an input nothing will ever close.
   let receiving = null;
-  // The digest a grant-authenticated request signed for its body (sessionAuth),
+  // The SHA-256 a grant-authenticated request signed for its body (sessionAuth),
   // the hash of the body as it arrives, and the files held until the two agree.
   const signedDigest = req.sessionContentDigest ?? null;
   const bodyHash = signedDigest ? crypto.createHash('sha256') : null;
@@ -1155,7 +1154,7 @@ async function uploadAppsFiles(req, res) {
   // FluxOS runs, which takes that app's whole file browser with it.
   const publishHeld = async () => {
     if (!bodyHash) return;
-    if (contentDigestFromHash(bodyHash.digest()) !== signedDigest) {
+    if (!bodyHash.digest().equals(Buffer.from(signedDigest))) {
       const error = new Error('The upload is not the body its signature covers');
       error.name = 'Unauthorized';
       error.code = 401;
