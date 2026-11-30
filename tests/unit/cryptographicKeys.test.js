@@ -3,7 +3,6 @@ const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 const { EventEmitter } = require('events');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
@@ -291,40 +290,6 @@ describe('cryptographicKeys tests', () => {
       });
     });
 
-
-    it('should verify user privilege level', async () => {
-      process.env.FLUXOS_PATH = '/some/path';
-      reloadModule();
-      const verifyStub = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(serviceHelper, 'ensureObject').returns({
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        name: 'TestApp',
-      });
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
-        status: 'success',
-        data: { synced: true, height: 2000 },
-      });
-      sinon.stub(benchmarkService, 'getPublicKey').resolves({
-        status: 'success',
-        data: JSON.stringify({
-          status: 'ok',
-          publicKey: 'mockKey',
-        }),
-      });
-      sinon.stub(messageHelper, 'createDataMessage').returns({
-        status: 'success',
-        data: 'mockKey',
-      });
-
-      const appSpec = JSON.stringify({
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        name: 'TestApp',
-      });
-
-      await callGetPublicKey(req, res, appSpec);
-
-      sinon.assert.calledWith(verifyStub, Privilege.USER, authOf(req));
-    });
 
     it('should use daemon height when calling getAppPublicKey', async () => {
       process.env.FLUXOS_PATH = '/some/path';

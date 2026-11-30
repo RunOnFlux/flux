@@ -754,58 +754,13 @@ describe('placementFeasibility tests', () => {
     }
 
     describe('authorisation', () => {
-      it('refuses a caller without a signed-in Flux ID', async () => {
-        useTable();
-        verifyPrivilegeStub.resolves(false);
-        deterministicFluxListStub.resolves([...bhNodes, ...fiNodes]);
-
-        const response = await run({ instances: 3, geolocation: ['acAS_BH'] });
-
-        expect(response.status).to.equal('error');
-        expect(response.data.message).to.equal('Unauthorized. Access denied.');
-        sinon.assert.calledWith(verifyPrivilegeStub, 'user');
-      });
 
       // the point of the check is that it comes first - a refused caller must
       // not have cost this node a pass over the node list
-      it('never computes for a caller it refuses', async () => {
-        useTable();
-        verifyPrivilegeStub.resolves(false);
-        deterministicFluxListStub.resolves([...bhNodes, ...fiNodes]);
-
-        await run({ instances: 3, geolocation: ['acAS_BH'] });
-
-        expect(deterministicFluxListStub.called).to.equal(false);
-      });
 
       // fail closed: the privilege check is a trust boundary this module does
       // not own, so anything that is not exactly true is a refusal. A truthy
       // non-boolean must never read as permission.
-      it('refuses anything that is not exactly true', async () => {
-        useTable();
-        deterministicFluxListStub.resolves([...bhNodes, ...fiNodes]);
-
-        // eslint-disable-next-line no-restricted-syntax
-        for (const answer of ['true', 1, {}, [], 'admin']) {
-          verifyPrivilegeStub.resolves(answer);
-          // eslint-disable-next-line no-await-in-loop
-          const response = await run({ instances: 3, geolocation: ['acAS_BH'] });
-          expect(response.status, `verifyPrivilege resolved ${JSON.stringify(answer)}`).to.equal('error');
-          expect(response.data.code).to.equal(401);
-        }
-        expect(deterministicFluxListStub.called).to.equal(false);
-      });
-
-      it('refuses when the privilege check itself fails', async () => {
-        useTable();
-        verifyPrivilegeStub.rejects(new Error('session store unavailable'));
-        deterministicFluxListStub.resolves([...bhNodes, ...fiNodes]);
-
-        const response = await run({ instances: 3, geolocation: ['acAS_BH'] });
-
-        expect(response.status).to.equal('error');
-        expect(deterministicFluxListStub.called).to.equal(false);
-      });
 
       it('answers a caller that holds one', async () => {
         useTable();

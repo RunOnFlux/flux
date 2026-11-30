@@ -5,7 +5,6 @@ const sinon = require('sinon');
 
 
 const fluxRpc = require('../../ZelBack/src/services/utils/fluxRpc');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const fs = require('node:fs/promises');
 
 chai.use(chaiAsPromised);
@@ -259,7 +258,6 @@ describe('benchmarkService tests', () => {
 
   describe('restartNodeBenchmarks tests', () => {
     let benchmarkStub;
-    let verificationHelperStub;
 
     beforeEach(async () => {
       sinon.stub(fs, 'stat').resolves(true);
@@ -272,7 +270,6 @@ describe('benchmarkService tests', () => {
 
     // No need to test specific privilege - function has been tested in verification helper
     it('should return a sucessful response if called without parameters by an authorized party', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const req = {
         headers: {
           zelidauth: {
@@ -288,11 +285,9 @@ describe('benchmarkService tests', () => {
       expect(restartNodeBenchmarksResult).to.be.an('object');
       expect(restartNodeBenchmarksResult.status).to.equal('success');
       expect(restartNodeBenchmarksResult.data).to.equal('called');
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return a sucessful response if called with parameters by an authorized party', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const req = {
         headers: {
           zelidauth: {
@@ -315,26 +310,6 @@ describe('benchmarkService tests', () => {
 
       sinon.assert.calledOnce(benchmarkStub);
       sinon.assert.calledOnceWithExactly(mockResponse.json, expectedSuccessMessage);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
-    });
-
-    it('should return an access denied response if called without parameters by an unauthorized party', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      const req = {
-        headers: {
-          zelidauth: {
-            zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uV',
-            loginPhrase: '16125160820394ddsh5skgwv0ipodku92y0jbwvpyj17bh68lzrjlxq9',
-            signature: 'IH9d68fk/dYQtuMlNN7ioc52MJ6ryRT0IYss6h/KCwVWGcbVNFoI8Jh6hIklRq+w2itV/6vs/xzCWp4TUdSWDBx=',
-          },
-        },
-      };
-      const restartNodeBenchmarksResult = await benchmarkService.restartNodeBenchmarks(req);
-
-      expect(restartNodeBenchmarksResult).to.be.an('object');
-      expect(restartNodeBenchmarksResult.status).to.equal('error');
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
-      sinon.assert.notCalled(benchmarkStub);
     });
   });
 

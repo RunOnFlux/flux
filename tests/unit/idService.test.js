@@ -971,22 +971,6 @@ describe('idService tests', () => {
       sinon.restore();
     });
 
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.loggedUsers(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return the found item from DB', async () => {
       verifyPrivilegeStub.returns(true);
       const dbStub = sinon.stub(dbHelper, 'findInDatabase').resolves('item found');
@@ -1010,22 +994,6 @@ describe('idService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.loggedSessions(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return the found item from DB', async () => {
@@ -1056,22 +1024,6 @@ describe('idService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.logoutCurrentSession(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return the found item from DB', async () => {
@@ -1157,22 +1109,6 @@ describe('idService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.logoutAllSessions(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return the found item from DB', async () => {

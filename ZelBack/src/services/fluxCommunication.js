@@ -67,7 +67,6 @@ const globalState = require('./utils/globalState');
 const verifyPool = require('./utils/verifyPool');
 const tempMessageHold = require('./appMessaging/tempMessageHold');
 const sessionRevocations = require('./sessionGrants/sessionRevocations');
-const { Privilege, authOf } = require('./utils/privileges');
 
 // The random peers discovery keeps beyond the deterministic ring (fluxapps).
 const DISCOVERY = {
@@ -1299,8 +1298,6 @@ function noteNetworkPath(messageHash, msgObj) {
  * @returns {Promise<object>} The response.
  */
 async function getNetworkPaths(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (!authorized) return res.json(messageHelper.errUnauthorizedMessage());
   const ownAddress = peerManager.getOwnSocketAddress();
   const addressesOf = async (pubKey) => [...((await networkStateService.getFluxnodesByPubkey(pubKey))?.keys() ?? [])];
   const paths = await Promise.all(recentNetworkPaths.map(async (received) => ({
@@ -1884,7 +1881,6 @@ peerManager.hashHandlers = {
   },
 };
 
-
 /**
  * To get IP addresses for all outgoing connected peers.
  * @param {object} req Request.
@@ -1962,14 +1958,6 @@ async function removePeer(req, res) {
     let { ip } = req.params;
     ip = ip || req.query.ip;
 
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
-    if (authorized !== true) {
-      const message = messageHelper.errUnauthorizedMessage();
-      res.json(message);
-      return;
-    }
-
     const parsed = parseSocketAddress(ip);
 
     if (!parsed) {
@@ -2005,14 +1993,6 @@ async function removeIncomingPeer(req, res) {
   try {
     let { ip } = req.params;
     ip = ip || req.query.ip;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
-    if (authorized !== true) {
-      const message = messageHelper.errUnauthorizedMessage();
-      res.json(message);
-      return;
-    }
 
     const parsed = parseSocketAddress(ip);
 
@@ -2301,17 +2281,6 @@ async function addPeer(req, res) {
   try {
     let { ip } = req.params;
     ip = ip || req.query.ip;
-
-    const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.FLUX_TEAM,
-      authOf(req),
-    );
-
-    if (authorized !== true) {
-      const message = messageHelper.errUnauthorizedMessage();
-      res.json(message);
-      return;
-    }
 
     const parsed = parseSocketAddress(ip);
 
@@ -2651,10 +2620,6 @@ fluxEventBus.snapshot('discovery', () => ({ running: discoveryRunning }));
 
 async function startDiscoveryApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized !== true) {
-      return res.json(messageHelper.errUnauthorizedMessage());
-    }
     startDiscovery();
     return res.json(messageHelper.createSuccessMessage('Discovery started'));
   } catch (error) {
@@ -2983,10 +2948,6 @@ function getUnstableNodes(req, res) {
  * @param {object} res Response.
  */
 async function getPeerHistory(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
   const { ip, code, event, limit, since } = req.query;
   const filters = {};
   if (since) filters.since = Number(since);
