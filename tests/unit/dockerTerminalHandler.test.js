@@ -3,6 +3,7 @@ const sinon = require('sinon');
 
 const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const proxyquire = require('proxyquire');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 const { expect } = chai;
 
@@ -101,6 +102,17 @@ describe('dockerTerminalHandler tests', () => {
   // not reach it. This is the only assertion that says a shell inside a
   // customer's container is not the node operator's, and it names the check by
   // function rather than by argument for the same reason.
+  it('authorises a grant-authenticated connection as the caller its handshake proved, and hands analytics no credential', async () => {
+    const socket = makeSocket();
+    const caller = new SessionCaller({ fluxid: '1Owner', team: false, scope: 'console' });
+    socket.data = { sessionCaller: caller };
+    dockerTerminalHandler(socket);
+    await socket.fire('exec', 'unverified', 'fluxcomp_myapp', 'sh', '', 'root');
+
+    sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, caller, { appName: 'myapp' });
+    expect(sessionsOfType('open').map((call) => call.args[0])).to.deep.equal([null]);
+  });
+
   it('authorises a session with the check that refuses the node operator', async () => {
     const socket = makeSocket();
     dockerTerminalHandler(socket);
@@ -118,8 +130,8 @@ describe('dockerTerminalHandler tests', () => {
 
   // Every argument arrives as whatever the client serialised: this is a socket
   // event, and nothing upstream turns it into a string the way node's http
-  // parser does for a header. The namespace takes no middleware, so an
-  // unauthenticated caller chooses all five.
+  // parser does for a header. The namespace's middleware verifies only a grant,
+  // so a caller without one chooses all five.
   //
   // nameOrId is split to name the app BEFORE the try begins, so a caller that
   // omitted it threw where nothing catches - and a rejection in an async

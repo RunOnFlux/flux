@@ -4,6 +4,7 @@ const { EventEmitter } = require('events');
 const proxyquire = require('proxyquire');
 const LogFrameDecoder = require('../../ZelBack/src/services/utils/logFrameDecoder');
 const logFeed = require('../../ZelBack/src/services/utils/logFeed');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 const { expect } = chai;
 
@@ -139,6 +140,18 @@ describe('appLogsHandler tests', () => {
 
       expect(socket.emit.calledWith('error', 'No container specified.')).to.be.true;
       expect(verifyPrivilege.called, 'verifyPrivilege throws a TypeError for a non-string on purpose').to.be.false;
+    });
+
+    it('authorises a grant-authenticated connection as the caller its handshake proved', async () => {
+      const socket = makeSocket('s1', makeNamespace());
+      const caller = new SessionCaller({ fluxid: '1Owner', team: false, scope: 'view' });
+      socket.data = { sessionCaller: caller };
+      appLogsHandler(socket);
+
+      await socket.fire('subscribe', null, 'fluxcomp_myapp');
+
+      expect(verifyPrivilege.firstCall.args[1]).to.equal(caller);
+      expect(verifyPrivilege.firstCall.args[2]).to.deep.equal({ appName: 'myapp' });
     });
 
     it('refuses a non-string zelidauth without reaching the verifier', async () => {
