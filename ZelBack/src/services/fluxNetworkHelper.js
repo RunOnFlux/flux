@@ -137,7 +137,7 @@ const { lruRateLimit } = require('./utils/rateLimit');
 const { AsyncGate } = require('./utils/asyncGate');
 const { AsyncLock } = require('./utils/asyncLock');
 const { forEachLimited } = require('./utils/forEachLimited');
-const { Privilege, authOf } = require('./utils/privileges');
+const { Privilege } = require('./utils/privileges');
 
 // This node's socket address (ip:port) from benchmark
 let localSocketAddress = null;
@@ -748,31 +748,11 @@ function addressToProbe(req, namedAddress, mayName) {
 
 async function checkAppAvailability(req, res) {
   try {
-    // The other way in. This endpoint's caller is a Fluxnode proving itself by
-    // signature; this is for a PERSON driving it by hand instead, and the only
-    // thing a person gets out of it is naming the address to probe below -
-    // asking whether the ports are open on the machine they happen to be
-    // sitting at answers nothing anyone wants. Skipping the signature and
-    // choosing the address are therefore one question, and it is asked once.
-    //
-    // Not the node operator. NODE_OPERATOR_OR_FLUX_TEAM reads node-local and is
-    // not: it is thousands of separate credentials, one per node, holding what
-    // is a Flux team diagnostic. An operator wanting to dial out of their own
-    // box has a shell on it, and their node still reaches this endpoint the way
-    // every node does - by signing.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
     const processedBody = req.body;
 
     const { ports } = processedBody;
 
     const ipPort = processedBody.port;
-
-    // pubkey of the message has to be on the list
-    const verified = await verifySignedFluxnodeMessage(processedBody, { addressed: true });
-    if (!verified && authorized !== true) {
-      throw new Error('Unable to verify request authenticity');
-    }
 
     // The address to probe is NOT an input - see addressToProbe. Here the
     // stakes are highest: the echo below hands back the first bytes of what
@@ -781,9 +761,9 @@ async function checkAppAvailability(req, res) {
     // not help: portMin is 1 and portMax is 65535, and bannedPorts names this
     // node's own services rather than a database's.
     //
-    // Flux team may still name one, which is the whole of what the privilege
-    // above is for: see it.
-    const ip = addressToProbe(req, processedBody.ip, authorized);
+    // The Flux team may name one: a person driving this by hand is asking about
+    // some other machine than the one they sit at.
+    const ip = addressToProbe(req, processedBody.ip, req.admittedAs === Privilege.FLUX_TEAM);
 
     if (!ip) {
       throw new Error('Unable to determine which address to test');
@@ -934,9 +914,8 @@ function tcpConnectAndDestroy(host, port, timeout) {
  *
  * The address poked is the one the caller connected from, never one it names -
  * the rule /flux/checkappavailability applies, for the reason on addressToProbe.
- * Naming one by hand is the same single privilege as skipping the signature:
- * Flux team, not one every node operator holds. The API port stays the caller's
- * to name, being a port on the address just bound.
+ * Only the Flux team names one. The API port stays the caller's to name, being a
+ * port on the address just bound.
  *
  * NO range or banned-port filter on the ports, deliberately, and unlike the
  * availability endpoint beside this one. The caller sends its own service ports
@@ -949,19 +928,9 @@ function tcpConnectAndDestroy(host, port, timeout) {
  */
 async function keepUPNPPortsOpen(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
     const processedBody = req.body;
 
-    const { apiPort, ports, timestamp } = processedBody;
-
-    const now = Math.floor(Date.now() / 1000);
-
-    // allow 10 minutes for clock drift. Prevent packet from being replayed.
-    if (!Number.isInteger(timestamp) || timestamp + 600 < now) {
-      res.status(422).end();
-      return;
-    }
+    const { apiPort, ports } = processedBody;
 
     if (!apiPort) {
       res.status(422).end();
@@ -981,14 +950,7 @@ async function keepUPNPPortsOpen(req, res) {
       }
     }
 
-    // pubkey of the message has to be on the list
-    const verified = await verifySignedFluxnodeMessage(processedBody, { addressed: true });
-    if (!verified && authorized !== true) {
-      res.status(401).end();
-      throw new Error('Unable to verify request authenticity');
-    }
-
-    const ip = addressToProbe(req, processedBody.ip, authorized);
+    const ip = addressToProbe(req, processedBody.ip, req.admittedAs === Privilege.FLUX_TEAM);
     if (!ip) {
       res.status(422).end();
       return;

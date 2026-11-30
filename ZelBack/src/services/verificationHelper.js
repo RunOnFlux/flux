@@ -7,6 +7,7 @@ const log = require('../lib/log');
 const verificationHelperUtils = require('./verificationHelperUtils');
 const { Privilege, APP_SCOPED } = require('./utils/privileges');
 const { isSessionCaller } = require('./sessionGrants/sessionCaller');
+const { isNodeCaller } = require('./nodeRequests/nodeCaller');
 
 /**
  * Which verifier answers each privilege.
@@ -23,20 +24,22 @@ const DISPATCH = Object.freeze({
   [Privilege.NODE_OPERATOR_OR_FLUX_TEAM]: (auth) => verificationHelperUtils.verifyNodeOperatorOrFluxTeamSession(auth),
   [Privilege.APP_OWNER]: (auth, appName) => verificationHelperUtils.verifyAppOwnerSession(auth, appName),
   [Privilege.APP_OWNER_OR_FLUX_TEAM]: (auth, appName) => verificationHelperUtils.verifyAppOwnerOrFluxTeamSession(auth, appName),
+  [Privilege.FLUX_NODE]: (auth) => isNodeCaller(auth),
 });
 
 /**
  * Whether a caller holds a privilege.
  *
  * Takes the zelidauth header's value, or the session caller the route guard
- * verified from a grant (`authOf(req)` gives whichever the request carries), not
- * the request it arrived in. The check reads one field, and a function that
+ * verified from a grant (`authOf(req)` gives whichever the request carries), or for
+ * FLUX_NODE the node caller the router verified (`nodeCallerOf(req)`), not the
+ * request it arrived in. The check reads one field, and a function that
  * accepts the whole request can reach anything else on it - including the parts
  * the caller controls.
  *
  * @param {string} privilege - a Privilege member
- * @param {string|import('./sessionGrants/sessionCaller').SessionCaller} zelidauth - the value of
- *   the zelidauth header, or a verified session caller
+ * @param {string|import('./sessionGrants/sessionCaller').SessionCaller|import('./nodeRequests/nodeCaller').NodeCaller} zelidauth -
+ *   the value of the zelidauth header, a verified session caller, or a verified node caller
  * @param {{appName?: string}} [options] - carried by, and only by, an app-scoped privilege
  * @returns {Promise<boolean>} authorized
  */
@@ -50,8 +53,8 @@ async function verifyPrivilege(privilege, zelidauth, options = {}) {
   // A header value is always a string, so anything else came from our own code:
   // a request, a fabricated headers object, an already-parsed auth. Absent is
   // not in this class - it is every unauthenticated request there has ever been.
-  if (zelidauth != null && typeof zelidauth !== 'string' && !isSessionCaller(zelidauth)) {
-    throw new TypeError('verifyPrivilege: takes the zelidauth header value or a verified session caller, not the request');
+  if (zelidauth != null && typeof zelidauth !== 'string' && !isSessionCaller(zelidauth) && !isNodeCaller(zelidauth)) {
+    throw new TypeError('verifyPrivilege: takes the zelidauth header value or a verified caller, not the request');
   }
   const scoped = APP_SCOPED.includes(privilege);
   if (!scoped && 'appName' in options) {
