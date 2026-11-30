@@ -696,7 +696,7 @@ describe('route wiring', () => {
       const checked = registrations.filter((route) => route.handlers.length === 1
         && (checkersIn(route.handlers[0].module) || new Set()).has(route.handlers[0].fn));
 
-      expect(checked.length).to.be.greaterThan(150);
+      expect(checked.length).to.be.greaterThan(120);
     });
 
     it('are answered by their handler, never from a cache', () => {
@@ -736,15 +736,10 @@ describe('route wiring', () => {
   // this, and so does a lookup quietly disappearing.
   describe('the daemon RPCs a node publishes', () => {
     const expected = [
-      'get /daemon/addnode/:node?/:command?',
-      'get /daemon/clearbanned',
-      'get /daemon/createfluxnodekey',
       'get /daemon/createmultisig/:n?/:keys?',
       'get /daemon/createrawtransaction/:transactions?/:addresses?/:locktime?/:expiryheight?',
-      'get /daemon/createzelnodekey',
       'get /daemon/decoderawtransaction/:hexstring?',
       'get /daemon/decodescript/:hex?',
-      'get /daemon/disconnectnode/:node?',
       'get /daemon/estimatefee/:nblocks?',
       'get /daemon/estimatepriority/:nblocks?',
       'get /daemon/fluxnodecurrentwinner',
@@ -799,20 +794,13 @@ describe('route wiring', () => {
       'get /daemon/listzelnodes/:filter?',
       'get /daemon/ping',
       'get /daemon/prioritisetransaction/:txid?/:prioritydelta?/:feedelta?',
-      'get /daemon/reindex',
       'get /daemon/restart',
       'get /daemon/sendrawtransaction/:hexstring?/:allowhighfees?',
-      'get /daemon/setban/:ip?/:command?/:bantime?/:absolute?',
       'get /daemon/start',
       'get /daemon/startbenchmark',
-      'get /daemon/startdeterministicfluxnode/:alias?/:lockwallet?',
-      'get /daemon/startdeterministiczelnode/:alias?/:lockwallet?',
-      'get /daemon/startfluxnode/:set?/:lockwallet?/:alias?',
-      'get /daemon/startzelnode/:set?/:lockwallet?/:alias?',
       'get /daemon/stop',
       'get /daemon/stopbenchmark',
       'get /daemon/validateaddress/:fluxaddress?',
-      'get /daemon/verifychain/:checklevel?/:numblocks?',
       'get /daemon/verifymessage/:fluxaddress?/:signature?/:message?',
       'get /daemon/verifytxoutproof/:proof?',
       'get /daemon/viewdeterministicfluxnodelist/:filter?',

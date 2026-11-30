@@ -53,7 +53,7 @@ async function prioritiseTransaction(req, res) {
   txid = txid || req.query.txid;
   prioritydelta = prioritydelta || req.query.prioritydelta;
   feedelta = feedelta || req.query.feedelta;
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
   if (authorized !== true) {
     response = messageHelper.errUnauthorizedMessage();
     return res.json(response);

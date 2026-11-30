@@ -180,7 +180,7 @@ module.exports = [
   { method: 'get', path: '/flux/enterpriseappowners', cache: '1 hour', auth: NO_APPROVAL, module: fluxService, fn: 'getEnterpriseAppOwners' },
   { method: 'get', path: '/flux/marketplaceurl', cache: '1 day', auth: NO_APPROVAL, module: fluxService, fn: 'getMarketplaceURL' },
   { method: 'get', path: '/flux/restart', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartFluxOS' },
-  { method: 'get', path: '/flux/dosstate', cache: '30 seconds', auth: TEAM_APPROVAL, module: fluxNetworkHelper, fn: 'getDOSState' },
+  { method: 'get', path: '/flux/dosstate', cache: '30 seconds', auth: NO_APPROVAL, module: fluxNetworkHelper, fn: 'getDOSState' },
   { method: 'get', path: '/flux/health', guards: ['rejectQueryParameters'], cache: { duration: '30 seconds', group: HEALTH_CACHE_GROUP }, auth: NO_APPROVAL, module: nodeHealthService, fn: 'nodeHealth' },
   { method: 'post', path: '/flux/dosstate', auth: TEAM_APPROVAL, module: fluxNetworkHelper, fn: 'setDOSStateApi' },
   // New peer endpoints
@@ -370,42 +370,24 @@ module.exports = [
   { method: 'post', path: '/ioutils/fileupload/:type?/:appname?/:component?/:folder?/:filename?', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'uploadAppsFiles' },
   // GET PROTECTED API - Fluxnode Owner
   { method: 'get', path: '/daemon/stop', auth: NO_APPROVAL, module: fluxService, fn: 'stopDaemon' },
-  { method: 'get', path: '/daemon/reindex', auth: NO_APPROVAL, module: fluxService, fn: 'reindexDaemon' },
-  { method: 'get', path: '/daemon/createfluxnodekey', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'createFluxNodeKey' },
-  { method: 'get', path: '/daemon/createzelnodekey', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'createFluxNodeKey' }, // DEPRECATED
   { method: 'get', path: '/daemon/listfluxnodeconf/:filter?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' },
   { method: 'get', path: '/daemon/listzelnodeconf/:filter?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' }, // DEPRECATED
   { method: 'get', path: '/daemon/getfluxnodeoutputs', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' },
   { method: 'get', path: '/daemon/getzelnodeoutputs', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' }, // DEPRECATED
-  { method: 'get', path: '/daemon/startfluxnode/:set?/:lockwallet?/:alias?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'startFluxNode' },
-  { method: 'get', path: '/daemon/startzelnode/:set?/:lockwallet?/:alias?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'startFluxNode' }, // DEPRECATED
-  { method: 'get', path: '/daemon/startdeterministicfluxnode/:alias?/:lockwallet?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'startDeterministicFluxNode' },
-  { method: 'get', path: '/daemon/startdeterministiczelnode/:alias?/:lockwallet?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'startDeterministicFluxNode' }, // DEPRECATED
-  { method: 'get', path: '/daemon/verifychain/:checklevel?/:numblocks?', auth: NO_APPROVAL, module: daemonServiceBlockchainRpcs, fn: 'verifyChain' },
-  { method: 'get', path: '/daemon/addnode/:node?/:command?', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'addNode' },
-  { method: 'get', path: '/daemon/clearbanned', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'clearBanned' },
-  { method: 'get', path: '/daemon/disconnectnode/:node?', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'disconnectNode' },
   { method: 'get', path: '/daemon/getaddednodeinfo/:dns?/:node?', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'getAddedNodeInfo' },
-  { method: 'get', path: '/daemon/setban/:ip?/:command?/:bantime?/:absolute?', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'setBan' },
   { method: 'get', path: '/id/loggedusers', auth: NO_APPROVAL, module: idService, fn: 'loggedUsers' },
   { method: 'get', path: '/id/activeloginphrases', auth: NO_APPROVAL, module: idService, fn: 'activeLoginPhrases' },
   { method: 'get', path: '/id/logoutallusers', auth: NO_APPROVAL, module: idService, fn: 'logoutAllUsers' },
   { method: 'get', path: '/zelid/loggedusers', auth: NO_APPROVAL, module: idService, fn: 'loggedUsers' }, // DEPRECATED
   { method: 'get', path: '/zelid/activeloginphrases', auth: NO_APPROVAL, module: idService, fn: 'activeLoginPhrases' }, // DEPRECATED
   { method: 'get', path: '/zelid/logoutallusers', auth: NO_APPROVAL, module: idService, fn: 'logoutAllUsers' }, // DEPRECATED
-  { method: 'get', path: '/flux/adjustkadena/:account?/:chainid?', auth: NO_APPROVAL, module: fluxService, fn: 'adjustKadenaAccount' }, // note this essentially rebuilds flux use with caution!
-  { method: 'get', path: '/flux/adjustrouterip/:routerip?', auth: NO_APPROVAL, module: fluxService, fn: 'adjustRouterIP' }, // note this essentially rebuilds flux use with caution!
-  { method: 'get', path: '/flux/adjustapiport/:apiport?', auth: NO_APPROVAL, module: fluxService, fn: 'adjustAPIPort' }, // note this essentially rebuilds flux use with caution!
-  { method: 'get', path: '/flux/reindexdaemon', auth: NO_APPROVAL, module: fluxService, fn: 'reindexDaemon' },
-  { method: 'get', path: '/benchmark/signfluxnodetransaction/:hexstring?', auth: NO_APPROVAL, module: benchmarkService, fn: 'signFluxTransaction' },
-  { method: 'get', path: '/benchmark/signzelnodetransaction/:hexstring?', auth: NO_APPROVAL, module: benchmarkService, fn: 'signFluxTransaction' }, // DEPRECATED
   { method: 'get', path: '/benchmark/stop', auth: NO_APPROVAL, module: fluxService, fn: 'stopBenchmark' },
   // GET PROTECTED API - FluxTeam
   { method: 'get', path: '/daemon/start', auth: TEAM_APPROVAL, module: fluxService, fn: 'startDaemon' },
   { method: 'get', path: '/daemon/restart', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartDaemon' },
   { method: 'get', path: '/daemon/ping', auth: NO_APPROVAL, module: daemonServiceNetworkRpcs, fn: 'ping' }, // we do not want this to be issued by anyone.
-  { method: 'get', path: '/daemon/startbenchmark', auth: NO_APPROVAL, module: fluxService, fn: 'startBenchmarkByDaemon' },
-  { method: 'get', path: '/daemon/stopbenchmark', auth: NO_APPROVAL, module: fluxService, fn: 'stopBenchmarkByDaemon' },
+  { method: 'get', path: '/daemon/startbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'startBenchmarkByDaemon' },
+  { method: 'get', path: '/daemon/stopbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'stopBenchmarkByDaemon' },
   { method: 'get', path: '/flux/startbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'startBenchmark' },
   { method: 'get', path: '/flux/restartbenchmark', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartBenchmark' },
   { method: 'get', path: '/flux/startdaemon', auth: TEAM_APPROVAL, module: fluxService, fn: 'startDaemon' },
@@ -544,8 +526,6 @@ module.exports = [
   { method: 'post', path: '/apps/appupdate', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: advancedWorkflows, fn: 'updateAppGlobalyApi' },
   { method: 'post', path: '/apps/getpublickey', guards: ['refuseBannedCaller'], auth: NO_APPROVAL, module: cryptographicKeys, fn: 'getPublicKey' },
   // POST PROTECTED API - FluxNode owner level
-  { method: 'post', path: '/benchmark/signfluxnodetransaction', auth: NO_APPROVAL, module: benchmarkService, fn: 'signFluxTransactionPost' },
-  { method: 'post', path: '/benchmark/signzelnodetransaction', auth: NO_APPROVAL, module: benchmarkService, fn: 'signFluxTransactionPost' }, // DEPRECATED
   // POST PROTECTED API - FluxTeam
   { method: 'post', path: '/flux/broadcastmessage', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUserPost' },
   { method: 'post', path: '/flux/broadcastmessagetooutgoing', auth: TEAM_APPROVAL, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToOutgoingFromUserPost' },
