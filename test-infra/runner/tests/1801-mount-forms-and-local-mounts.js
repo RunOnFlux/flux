@@ -57,10 +57,10 @@ async function sh(client, command) {
  * test stubs whichever side it is not exercising - so this is the only place the two
  * spellings ever have to agree.
  */
-async function holdingFor(client, folderId, asNode) {
+async function holdingFor(client, folderId, asNode, path = '/apps/promotedfolderholdings') {
   const body = { target: `${client.ip}:16127`, timestamp: Date.now(), pubKey: asNode.pubkey };
   const signature = await signBtcMessage(JSON.stringify(body), asNode.privkey);
-  const answer = await client.post('/apps/promotedfolders', { ...body, signature });
+  const answer = await client.post(path, { ...body, signature });
   if (answer?.data?.ready !== true) return null;
   return answer.data.holding?.[folderId] ?? null;
 }
@@ -253,6 +253,8 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
     expect(held.newestModified, 'a claim carrying bytes must carry when they were written').to.be.greaterThan(0);
     const claimType = async (node) => (await getFolders(node)).find((folder) => folder.id === folderId)?.type;
     expect(await claimType(client), 'the claim must be read from a receive-only folder').to.equal('receiveonly');
+    // Older nodes ask the route they always asked, until the version floor is raised.
+    expect((await holdingFor(client, folderId, asPeer, '/apps/promotedfolders'))?.bytes, 'an older node asking the older route').to.equal(ownerBytes);
 
     // WHO MAY READ IT. The claim above is a size and a last-write time for a
     // customer's data, and the endpoint carrying it answers any peer that asks. Each
@@ -272,9 +274,12 @@ describe('mount forms on a replicated volume, and the directory a spec keeps loc
       ...elsewhere,
       signature: await signBtcMessage(JSON.stringify(elsewhere), asPeer.privkey),
     };
-    const answer = await client.post('/apps/promotedfolders', replayed);
-    expect(answer?.data?.ready, 'a request for another node must still be answered, just not with holdings').to.equal(true);
-    expect(answer?.data?.holding, 'a signature naming another node was honoured here').to.equal(undefined);
+    const answer = await client.post('/apps/promotedfolderholdings', replayed);
+    expect(answer?.status, 'a signature naming another node was honoured here').to.equal('error');
+    expect(answer?.data?.holding).to.equal(undefined);
+    const older = await client.post('/apps/promotedfolders', replayed);
+    expect(older?.data?.ready, 'the older route still answers it, without holdings').to.equal(true);
+    expect(older?.data?.holding, 'a signature naming another node was honoured on the older route').to.equal(undefined);
 
     // Once the peer is measured, the claim decides the seed.
     await peer.releaseCheckpoint(BEFORE_HOLDINGS, folderId);
