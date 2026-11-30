@@ -1,3 +1,5 @@
+const serviceHelper = require('../serviceHelper');
+
 /**
  * A caller whose grant-authenticated request the route guard has verified.
  *
@@ -46,4 +48,18 @@ function sameIdentity(a, b) {
   return a.startsWith('0x') && b.startsWith('0x') ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-module.exports = { SessionCaller, isSessionCaller, sameIdentity };
+/**
+ * The Flux ID a caller is: a session caller's, or the zelid its zelidauth header names.
+ * The header's zelid is only claimed until a privilege check verifies it, so read this
+ * after one has passed.
+ * @param {SessionCaller|string|null} auth - `authOf(req)`
+ * @returns {string|null}
+ */
+function callerFluxId(auth) {
+  if (isSessionCaller(auth)) return auth.fluxid;
+  return serviceHelper.ensureObject(auth)?.zelid || null;
+}
+
+module.exports = {
+  SessionCaller, isSessionCaller, sameIdentity, callerFluxId,
+};
