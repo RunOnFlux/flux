@@ -1,8 +1,9 @@
 /*
  * Evacuating holders of one app hand it back in turns every node computes the same.
  *
- * A turn is cut from block time and belongs to the holder with the lowest hash of the turn
- * number and its signing key; the holders are the ones the app's signed announcements name. A
+ * A turn is cut from block time and belongs to the holder whose collateral hashes lowest with the
+ * turn number, when its signing key also does among the holders' keys; the holders are the nodes
+ * the app's signed announcements name. A
  * holder acts only on the second pass of a turn it owns, and not once the chain has reached the
  * next pass; it tells the network before it tears the app down. Each test here moves one input a
  * holder could otherwise disagree on - when a holder started counting, a restart, a late pass, an
@@ -23,11 +24,12 @@ import {
   subnet, TARGET, SECOND_TARGET, PASS_PERIOD_BLOCKS, PASS_MS, RESIDENTIAL_PACING,
   bootResidentialFleet, seedApp, returnToService, elapseSettleWindow, departureWaitMs, retireSeededApps, expectHoldsOnly,
 } from '../framework/residential-fleet.js';
-import { keysOf, turnOf } from '../framework/handback-turns.js';
+import { turnHoldersOf, turnOf } from '../framework/handback-turns.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const FLEET = [1, 2, 3, 4, 5];
-const HOLDERS = keysOf(FLEET);
+const HOLDERS = turnHoldersOf(FLEET).map((holder) => holder.collateral);
+const collateralOf = (node) => turnHoldersOf([node])[0].collateral;
 const PERIOD = PASS_PERIOD_BLOCKS * 4;
 const TURN_MS = RESIDENTIAL_PACING.handbackTurnMs;
 
@@ -78,7 +80,7 @@ describe('handback turns are the same on every node', function () {
   it('a removal the chain has outrun since it was decided is not made', async function () {
     this.timeout(1500000);
     const one = env.clients[TARGET - 1];
-    const ownKey = keysOf([TARGET])[0];
+    const own = collateralOf(TARGET);
     await seedAndEvacuate(env, 'staleapp', [TARGET]);
     await one.holdCheckpoint('giveUp:beforeRemoval', 'staleapp');
     const anchor = one.getLastEventId();
@@ -86,7 +88,7 @@ describe('handback turns are the same on every node', function () {
       const held = () => eventsOf(one, 'checkpoint:held', (d) => d.name === 'giveUp:beforeRemoval' && d.key === 'staleapp', anchor).length > 0;
       // The turns node 1 owned and had a second pass in, by its own account of them.
       const turnsItCouldActIn = () => new Set(turnsOf(one, 'staleapp', anchor)
-        .filter((e) => e.data.owner === ownKey && e.data.previousTurn === e.data.turn)
+        .filter((e) => e.data.owner === own && e.data.previousTurn === e.data.turn)
         .map((e) => e.data.turn)).size;
       await driveUntil(one, async () => held() || turnsItCouldActIn() >= 2, { timeoutMs: 1200000 });
       expect(held(), `no decision in ${turnsItCouldActIn()} turns it could act in`).to.equal(true);
@@ -123,14 +125,14 @@ describe('handback turns are the same on every node', function () {
       const leaving = heldOn();
       expect(leaving, 'neither holder decided to hand leaveapp back').to.be.at.least(0);
       const observer = clients[1 - leaving];
-      const leavingKey = keysOf([nodes[leaving]])[0];
+      const leavingHolder = collateralOf(nodes[leaving]);
       const anchor = observer.getLastEventId();
       await driveUntil(observer, async () => turnsOf(observer, 'leaveapp', anchor).length > 0, { blocks: 2 * PERIOD });
       await startTicker();
 
       const [judged] = turnsOf(observer, 'leaveapp', anchor);
       expect(judged, 'the other holder ran no pass while the removal was held').to.not.equal(undefined);
-      expect(judged.data.holders, 'counted a holder whose removal was under way').to.not.include(leavingKey);
+      expect(judged.data.holders, 'counted a holder whose removal was under way').to.not.include(leavingHolder);
     } finally {
       await Promise.all(clients.map((client) => client.releaseCheckpoint('removal:beforeTeardown', 'leaveapp').catch(() => {})));
       await startTicker();
@@ -166,7 +168,7 @@ describe('handback turns are the same on every node', function () {
     const [departed] = [one, three].filter((client) => departuresOf(client, 'startapp', anchor).length);
     const removal = departuresOf(departed, 'startapp', anchor)[0];
     const turn = turnsOf(departed, 'startapp', anchor).filter((e) => e.id < removal.id).pop();
-    expect(turn.data.owner, 'handed back in a turn it did not own').to.equal(keysOf([departed === one ? TARGET : SECOND_TARGET])[0]);
+    expect(turn.data.owner, 'handed back in a turn it did not own').to.equal(collateralOf(departed === one ? TARGET : SECOND_TARGET));
     expect(turn.data.previousTurn, 'handed back on the first pass of its turn').to.equal(turn.data.turn);
     } finally {
       await three.releaseCheckpoint('giveUp:beforePass').catch(() => {});
@@ -241,7 +243,7 @@ describe('handback turns are the same on every node', function () {
       expect(late.data.owner, 'the owner the late node read').to.equal(onTime.data.owner);
     } else {
       expect(uncounted, 'the holders the late node did not count').to.deep.equal([onTime.data.owner]);
-      expect(onTime.data.owner, 'a holder that left on the due pass is the on-time node').to.equal(keysOf([TARGET])[0]);
+      expect(onTime.data.owner, 'a holder that left on the due pass is the on-time node').to.equal(collateralOf(TARGET));
       expect(departuresOf(one, 'lateapp', anchorOne), 'the owner handed the app back on the due pass').to.have.lengthOf(1);
     }
     } finally {

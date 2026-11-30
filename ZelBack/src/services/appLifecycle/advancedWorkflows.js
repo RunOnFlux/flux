@@ -14,6 +14,7 @@ const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('../daemonService/daemonServiceUtils');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
+const networkStateService = require('../networkStateService');
 const {
   extractIp, extractPort, socketAddressesMatch, ipsMatch,
 } = require('../utils/socketAddressUtils');
@@ -3567,9 +3568,10 @@ const HANDED_BACK = new Set([
  * @param {object} [deps.liveness] Peer folder liveness, for judging a silent peer.
  * @param {object} [deps.turn] What the evacuation turn is judged on: see
  *   residentialNodeDosService.mayEvacuateApp.
- * @param {Array<{key: string, expireAt: Date}>} deps.turn.holders The app's
- *   holders by their signed announcements.
- * @param {string} deps.turn.ownKey This node's signing key.
+ * @param {Array<{collateral: string, key: string, expireAt: Date}>} deps.turn.holders
+ *   The app's holders by their signed announcements.
+ * @param {{collateral: string, key: string}} deps.turn.own This node's collateral
+ *   and signing key.
  * @param {{timeMs: number, previousTimeMs: number}} deps.turn.pass
  * @param {object|null} [deps.misplaced] The app's geolocation verdict when it
  *   is a FAIL on the location table's word, otherwise null.
@@ -3670,7 +3672,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   }
 
   if (residentialNodeDosService.isEvacuating()) {
-    const verdict = residentialNodeDosService.mayEvacuateApp(deps.turn.holders, deps.turn.ownKey, minInstances, deps.turn.pass);
+    const verdict = residentialNodeDosService.mayEvacuateApp(deps.turn.holders, deps.turn.own, minInstances, deps.turn.pass);
     if (verdict.ok) {
       return {
         giveUp: true,
@@ -3692,7 +3694,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   if (deps.misplaced) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
-      deps.turn.ownKey,
+      deps.turn.own,
       minInstances,
       deps.turn.pass,
       residentialNodeDosService.TURN_MS,
@@ -3714,7 +3716,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   if (deps.outgrown) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
-      deps.turn.ownKey,
+      deps.turn.own,
       minInstances,
       deps.turn.pass,
       residentialNodeDosService.TURN_MS,
@@ -3735,7 +3737,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   if (deps.unsuited) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
-      deps.turn.ownKey,
+      deps.turn.own,
       minInstances,
       deps.turn.pass,
       residentialNodeDosService.TURN_MS,
@@ -3941,7 +3943,7 @@ async function checkAndRemoveApplicationInstance({
     const pass = { timeMs: time * 1000, previousTimeMs: previousTime * 1000 };
     const currentTurn = residentialNodeDosService.turnOf(pass.timeMs);
     // Read once, and only by a pass that has an app to hand back.
-    let ownKey = null;
+    let own = null;
 
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled) {
@@ -3951,18 +3953,23 @@ async function checkAndRemoveApplicationInstance({
       const { misplaced, outgrown, unsuited } = await placementOf(installedApp.name);
       const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
       const stoodDownHere = [...standingDown.keys()].some((identifier) => standDownOwner(identifier) === installedApp.name);
-      if ((leaving || stoodDownHere) && ownKey === null) {
+      if ((leaving || stoodDownHere) && own === null) {
         // eslint-disable-next-line no-await-in-loop
-        ownKey = await fluxNetworkHelper.getFluxNodePublicKey();
+        const [collateral, key] = await Promise.all([
+          generalService.obtainNodeCollateralInformation().catch(() => null),
+          fluxNetworkHelper.getFluxNodePublicKey(),
+        ]);
+        own = { collateral: collateralOutpoint(collateral), key };
       }
-      // eslint-disable-next-line no-await-in-loop
-      const holders = leaving || stoodDownHere ? await registryManager.signedHoldersOf(installedApp.name, pass.timeMs) : [];
+      const holders = leaving || stoodDownHere
+        // eslint-disable-next-line no-await-in-loop
+        ? await registryManager.signedHoldersOf(installedApp.name, pass.timeMs, networkStateService.getFluxnodeBySocketAddress)
+        : [];
       // A stood-down component that has owned a whole turn since, without the
       // app leaving, is released. A component stopped here and running nowhere
       // is a worse state than the one the stand-down exists to fix, so the node
       // gives up leaving and stands for election again rather than holding a
       // stopped app indefinitely.
-      const holderKeys = holders.map((holder) => holder.key);
       if (leaving) {
         // What this node judged the turn on, so nodes judging one pass can be
         // compared.
@@ -3971,14 +3978,14 @@ async function checkAndRemoveApplicationInstance({
           dueHeight: Math.floor(height / period) * period,
           turn: currentTurn,
           previousTurn: residentialNodeDosService.turnOf(pass.previousTimeMs),
-          owner: residentialNodeDosService.turnOwner(holderKeys, currentTurn),
-          holders: holderKeys,
+          owner: holders.find((holder) => residentialNodeDosService.ownsTurn(holders, holder, currentTurn))?.collateral ?? null,
+          holders: holders.map((holder) => holder.collateral),
         });
       }
       // eslint-disable-next-line no-restricted-syntax
       for (const [identifier, stoodDownTurn] of standingDown) {
         if (standDownOwner(identifier) === installedApp.name
-          && residentialNodeDosService.ownedTurnSince(holderKeys, ownKey, stoodDownTurn, currentTurn)) {
+          && residentialNodeDosService.ownedTurnSince(holders, own, stoodDownTurn, currentTurn)) {
           standingDown.delete(identifier);
           log.warn(`${identifier} stood down and owned a turn since without being able to leave; standing for election again`);
           fluxEventBus.publish('giveUp:standDownReleased', { identifier, reason: 'OWNED_TURN_PASSED' });
@@ -3988,7 +3995,7 @@ async function checkAndRemoveApplicationInstance({
       const decision = await reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, {
         isComponentRunningLocally,
         liveness,
-        turn: { holders, ownKey, pass },
+        turn: { holders, own, pass },
         misplaced,
         outgrown,
         unsuited,

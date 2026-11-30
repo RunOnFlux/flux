@@ -17,7 +17,7 @@ import { retireApp, waitForLocationTable } from './reconciler-suite.js';
 import {
   derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PRODUCTION_LOCATION_EXPIRIES,
 } from './coupled-knobs.js';
-import { keysOf, nextOwnedTurn, untilOwnedTurnEndsMs } from './handback-turns.js';
+import { turnHoldersOf, nextOwnedTurn, untilOwnedTurnEndsMs } from './handback-turns.js';
 
 export const subnet = getSubnetConfig();
 
@@ -63,20 +63,21 @@ export function fleetNodes(env) {
  * the gap, so a wait on a departure takes this as its only budget.
  * @param {number[]} nodes 1-based nodes that are evacuating.
  * @param {number} nodeCount The fleet's size; every node holds the app.
+ * @param {object} [env] The fleet's env, for one whose nodes share keys.
  * @returns {number} Milliseconds.
  */
-export function departureWaitMs(nodes, nodeCount) {
+export function departureWaitMs(nodes, nodeCount, env) {
   const all = Array.from({ length: nodeCount }, (_, i) => i + 1);
   const { handbackTurnMs, residentialEvacuationIntervalMs } = RESIDENTIAL_PACING;
   const first = nextOwnedTurn({
-    holders: keysOf(all),
-    owners: keysOf(nodes),
+    holders: turnHoldersOf(all, env),
+    owners: turnHoldersOf(nodes, env),
     turnMs: handbackTurnMs,
     fromMs: Date.now() + residentialEvacuationIntervalMs,
   });
   return untilOwnedTurnEndsMs({
-    holders: keysOf(all),
-    owners: keysOf(nodes),
+    holders: turnHoldersOf(all, env),
+    owners: turnHoldersOf(nodes, env),
     turnMs: handbackTurnMs,
     fromMs: first.startMs + handbackTurnMs,
   }) + (2 * PASS_MS);

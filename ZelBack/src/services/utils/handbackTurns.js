@@ -1,6 +1,12 @@
 // Whose turn it is to hand an app back. Turns are cut from block time, and a
 // turn belongs to the holder with the lowest hash of the turn number and its
-// signing key: inputs every node reads the same and no holder can move.
+// collateral: inputs every node reads the same and no holder can move. A
+// signing key does not name a node - one operator signs for many nodes with
+// one key - so a key alone can neither count holders nor tell them apart.
+//
+// A holder also needs the turn by its signing key, the rule FluxOS releases
+// before this one pick turns by: a holder judging by key alone then never owns
+// the turn a holder judging by both rules acts in.
 //
 // A turn is the app's, whatever the holder's reason for leaving: holders
 // leaving for different reasons take turns with each other, so one turn
@@ -21,36 +27,50 @@ function turnOf(timeMs, turnMs) {
 }
 
 /**
- * The holder that owns a turn: the lowest hash of the turn and its key.
- * @param {string[]} holderKeys Signing keys of the app's holders.
+ * The identity that owns a turn: the lowest hash of the turn and the identity.
+ * @param {string[]} ids The holders' identities, each once.
  * @param {number} turn
- * @returns {string|null} Null when there are no holders.
+ * @returns {string|null} Null when there are none.
  */
-function turnOwner(holderKeys, turn) {
+function turnOwner(ids, turn) {
   let owner = null;
   let lowest = null;
-  holderKeys.forEach((key) => {
-    const score = crypto.createHash('sha256').update(`${turn}:${key}`).digest('hex');
+  ids.forEach((id) => {
+    const score = crypto.createHash('sha256').update(`${turn}:${id}`).digest('hex');
     if (lowest === null || score < lowest) {
       lowest = score;
-      owner = key;
+      owner = id;
     }
   });
   return owner;
 }
 
 /**
+ * Whether a holder owns a turn: by its collateral among the holders'
+ * collaterals, and by its signing key among their keys.
+ * @param {Array<{collateral: string, key: string}>} holders The app's holders.
+ * @param {{collateral: string, key: string}} own The holder asking.
+ * @param {number} turn
+ * @returns {boolean}
+ */
+function ownsTurn(holders, own, turn) {
+  const collaterals = holders.map((holder) => holder.collateral);
+  const keys = [...new Set(holders.map((holder) => holder.key))];
+  return turnOwner(collaterals, turn) === own.collateral && turnOwner(keys, turn) === own.key;
+}
+
+/**
  * Whether a holder has owned a whole turn strictly between two turns: one that
  * stood down in `sinceTurn` and has since had a turn of its own to leave in.
- * @param {string[]} holderKeys Signing keys of the app's holders.
- * @param {string} ownKey The holder's signing key.
+ * @param {Array<{collateral: string, key: string}>} holders The app's holders.
+ * @param {{collateral: string, key: string}} own The holder asking.
  * @param {number} sinceTurn
  * @param {number} atTurn
  * @returns {boolean}
  */
-function ownedTurnSince(holderKeys, ownKey, sinceTurn, atTurn) {
+function ownedTurnSince(holders, own, sinceTurn, atTurn) {
   for (let turn = sinceTurn + 1; turn < atTurn; turn += 1) {
-    if (turnOwner(holderKeys, turn) === ownKey) return true;
+    if (ownsTurn(holders, own, turn)) return true;
   }
   return false;
 }
@@ -60,9 +80,10 @@ function ownedTurnSince(holderKeys, ownKey, sinceTurn, atTurn) {
  *
  * The pacing half of the decision; it says nothing about safety, which the
  * give-up-an-app pass asks appEvacuationSafety separately.
- * @param {Array<{key: string, expireAt: Date}>} holders The app's holders by
- *   their signed announcements (registryManager.signedHoldersOf).
- * @param {string} ownKey This node's signing key.
+ * @param {Array<{collateral: string, key: string, expireAt: Date}>} holders The
+ *   app's holders by their signed announcements (registryManager.signedHoldersOf).
+ * @param {{collateral: string, key: string}} own This node's collateral and
+ *   signing key.
  * @param {number} minInstances How many instances this app is meant to have.
  * @param {{timeMs: number, previousTimeMs: number}} pass The give-up pass
  *   asking: its due block's time, and the time of the due block of the pass
@@ -72,15 +93,14 @@ function ownedTurnSince(holderKeys, ownKey, sinceTurn, atTurn) {
  *   machine-readable half. BELOW_INSTANCE_COUNT is the name appEvacuationSafety
  *   uses for the same fact.
  */
-function mayHandBack(holders, ownKey, minInstances, pass, turnMs) {
-  const holderKeys = holders.map((holder) => holder.key);
+function mayHandBack(holders, own, minInstances, pass, turnMs) {
   // An app short of its count is one the spawner is part way through
   // replacing.
-  if (holderKeys.length < minInstances) {
+  if (holders.length < minInstances) {
     return {
       ok: false,
       code: 'BELOW_INSTANCE_COUNT',
-      reason: `app is below its instance count (${holderKeys.length}/${minInstances})`,
+      reason: `app is below its instance count (${holders.length}/${minInstances})`,
     };
   }
   // Exactly the count, never above it. Two holders that each fail to count the
@@ -88,26 +108,26 @@ function mayHandBack(holders, ownKey, minInstances, pass, turnMs) {
   // missing holder still leaves each at strength, and both would leave. At the
   // count, a holder missing from either view leaves that view short. A spare
   // copy is the surplus trim's to remove.
-  if (holderKeys.length > minInstances) {
+  if (holders.length > minInstances) {
     return {
       ok: false,
       code: 'ABOVE_INSTANCE_COUNT',
-      reason: `app is above its instance count (${holderKeys.length}/${minInstances}); the surplus trim takes the spare copy first`,
+      reason: `app is above its instance count (${holders.length}/${minInstances}); the surplus trim takes the spare copy first`,
     };
   }
-  const own = holders.find((holder) => holder.key === ownKey);
-  if (!own) {
+  const ownHolding = holders.find((holder) => holder.collateral === own.collateral);
+  if (!ownHolding) {
     return { ok: false, code: 'NOT_LISTED', reason: 'no signed announcement of this node holding the app is standing, so it has no turn' };
   }
   // Another holder judging this turn late reads the records standing when it
   // reads them. One that lapses inside the turn can be gone from that holder's
   // count while this node still counts itself, and the two would compare
   // different sets.
-  if (new Date(own.expireAt).getTime() <= pass.timeMs + turnMs) {
+  if (new Date(ownHolding.expireAt).getTime() <= pass.timeMs + turnMs) {
     return { ok: false, code: 'ANNOUNCEMENT_LAPSING', reason: 'this node\'s own announcement of the app lapses within a turn' };
   }
   const turn = turnOf(pass.timeMs, turnMs);
-  if (turnOwner(holderKeys, turn) !== ownKey) {
+  if (!ownsTurn(holders, own, turn)) {
     return { ok: false, code: 'AWAITING_TURN', reason: 'another holder owns this turn' };
   }
   if (turnOf(pass.previousTimeMs, turnMs) !== turn) {
@@ -117,5 +137,5 @@ function mayHandBack(holders, ownKey, minInstances, pass, turnMs) {
 }
 
 module.exports = {
-  turnOf, turnOwner, ownedTurnSince, mayHandBack,
+  turnOf, turnOwner, ownsTurn, ownedTurnSince, mayHandBack,
 };

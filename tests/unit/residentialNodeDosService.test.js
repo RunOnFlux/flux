@@ -11,6 +11,7 @@ const { EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyn
 
 const { CLASSIFICATION } = require('../../ZelBack/src/services/utils/networkClassifier');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
+const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
 
 describe('residentialNodeDosService tests', () => {
   const OWNER = StickyDosOwner.RESIDENTIAL_DOS;
@@ -600,8 +601,8 @@ describe('residentialNodeDosService tests', () => {
 
       await service.enforceResidentialPolicy(deps);
       const verdict = service.mayEvacuateApp(
-        [{ key: 'own', expireAt: new Date(now + DAY) }],
-        'own',
+        [{ collateral: 'tx-own:0', key: 'own', expireAt: new Date(now + DAY) }],
+        { collateral: 'tx-own:0', key: 'own' },
         1,
         { timeMs: now, previousTimeMs: now },
       );
@@ -865,16 +866,18 @@ describe('residentialNodeDosService tests', () => {
   });
 
   describe('pacing: mayEvacuateApp', () => {
-    const OWN = 'key-own';
-    const KEYS = [OWN, 'key-b', 'key-c'];
+    // a holder is its collateral; each here signs with a key of its own
+    const node = (name) => ({ collateral: `tx-${name}:0`, key: `key-${name}` });
+    const OWN = node('own');
+    const NAMES = ['own', 'b', 'c'];
     // One give-up pass at production scale: 11 x 4 blocks of 30s.
     const PASS_MS = 22 * 60 * 1000;
     // Standing far past any turn the tests judge at.
-    const standing = (key) => ({ key, ip: `${key}:16127`, expireAt: new Date(4e12) });
-    const holders = (keys = KEYS) => keys.map(standing);
-    const ownerOf = (keys, from, key) => {
+    const standing = (name) => ({ ...node(name), ip: `${name}:16127`, expireAt: new Date(4e12) });
+    const holders = (names = NAMES) => names.map(standing);
+    const ownerOf = (names, from, name) => {
       for (let turn = from; ; turn += 1) {
-        if (service.turnOwner(keys, turn) === key) return turn;
+        if (service.ownsTurn(holders(names), node(name), turn)) return turn;
       }
     };
     // A pass `offsetMs` into a turn, with the pass before it one pass earlier.
@@ -894,7 +897,7 @@ describe('residentialNodeDosService tests', () => {
       geolocationServiceStub.getNetworkClassification.returns({ classification: CLASSIFICATION.DATACENTER });
       await service.enforceResidentialPolicy(deps);
 
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
       const result = service.mayEvacuateApp(holders(), OWN, 3, passAt(turn, PASS_MS + 1));
 
       expect(result.ok).to.equal(false);
@@ -902,7 +905,7 @@ describe('residentialNodeDosService tests', () => {
     });
 
     it('acts on the second pass of a turn it owns', () => {
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
 
       const result = service.mayEvacuateApp(holders(), OWN, 3, passAt(turn, PASS_MS + 1));
 
@@ -912,7 +915,7 @@ describe('residentialNodeDosService tests', () => {
     it('does not act on the first pass of a turn it owns', () => {
       // The pass before fell in the previous turn, so another holder may have
       // acted on it; this pass is the one that carries that departure to everyone.
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
 
       const result = service.mayEvacuateApp(holders(), OWN, 3, passAt(turn, PASS_MS - 1));
 
@@ -920,7 +923,7 @@ describe('residentialNodeDosService tests', () => {
     });
 
     it('does not act in a turn another holder owns', () => {
-      const turn = ownerOf(KEYS, START, 'key-b');
+      const turn = ownerOf(NAMES, START, 'b');
 
       const result = service.mayEvacuateApp(holders(), OWN, 3, passAt(turn, PASS_MS + 1));
 
@@ -928,7 +931,7 @@ describe('residentialNodeDosService tests', () => {
     });
 
     it('does not act while the app is short of its count', () => {
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
 
       const result = service.mayEvacuateApp(holders(), OWN, 4, passAt(turn, PASS_MS + 1));
 
@@ -940,7 +943,7 @@ describe('residentialNodeDosService tests', () => {
     it('does not act while the app has a spare copy', () => {
       // Two holders that each fail to count the other can both own a turn, and
       // above the count each is still at strength without the other.
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
 
       const result = service.mayEvacuateApp(holders(), OWN, 2, passAt(turn, PASS_MS + 1));
 
@@ -948,8 +951,8 @@ describe('residentialNodeDosService tests', () => {
     });
 
     it('has no turn without a standing announcement of its own', () => {
-      const others = ['key-b', 'key-c', 'key-d'];
-      const turn = ownerOf([...others, OWN], START, OWN);
+      const others = ['b', 'c', 'd'];
+      const turn = ownerOf([...others, 'own'], START, 'own');
 
       const result = service.mayEvacuateApp(holders(others), OWN, 3, passAt(turn, PASS_MS + 1));
 
@@ -957,9 +960,9 @@ describe('residentialNodeDosService tests', () => {
     });
 
     it('does not act when its own announcement lapses within the turn', () => {
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
       const pass = passAt(turn, PASS_MS + 1);
-      const lapsing = holders().map((holder) => (holder.key === OWN
+      const lapsing = holders().map((holder) => (holder.collateral === OWN.collateral
         ? { ...holder, expireAt: new Date(pass.timeMs + service.TURN_MS) }
         : holder));
 
@@ -967,14 +970,14 @@ describe('residentialNodeDosService tests', () => {
 
       expect(result).to.include({ ok: false, code: 'ANNOUNCEMENT_LAPSING' });
       // and one more millisecond of announcement is enough
-      const lasting = lapsing.map((holder) => (holder.key === OWN
+      const lasting = lapsing.map((holder) => (holder.collateral === OWN.collateral
         ? { ...holder, expireAt: new Date(pass.timeMs + service.TURN_MS + 1) }
         : holder));
       expect(service.mayEvacuateApp(lasting, OWN, 3, pass).ok).to.equal(true);
     });
 
     it('paces departures by the evacuation interval', () => {
-      const turn = ownerOf(KEYS, START, OWN);
+      const turn = ownerOf(NAMES, START, 'own');
       const now = 1e9;
       service.noteEvacuated('someapp', now);
 
@@ -989,9 +992,9 @@ describe('residentialNodeDosService tests', () => {
 
     it('names one holder per turn whatever order the holders arrive in', () => {
       for (let turn = 0; turn < 200; turn += 1) {
-        const owner = service.turnOwner(KEYS, turn);
+        const owner = handbackTurns.turnOwner(KEYS, turn);
         expect(KEYS).to.include(owner);
-        expect(service.turnOwner([...KEYS].reverse(), turn)).to.equal(owner);
+        expect(handbackTurns.turnOwner([...KEYS].reverse(), turn)).to.equal(owner);
       }
     });
 
@@ -999,8 +1002,8 @@ describe('residentialNodeDosService tests', () => {
       // Each node counts its own set of holders. Two that both count a and b,
       // and differ on any third, cannot see a own a turn and b own it too.
       for (let turn = 0; turn < 500; turn += 1) {
-        const withC = service.turnOwner(['key-a', 'key-b', 'key-c'], turn);
-        const withD = service.turnOwner(['key-a', 'key-b', 'key-d'], turn);
+        const withC = handbackTurns.turnOwner(['key-a', 'key-b', 'key-c'], turn);
+        const withD = handbackTurns.turnOwner(['key-a', 'key-b', 'key-d'], turn);
         expect(withC === 'key-a' && withD === 'key-b', `turn ${turn}`).to.equal(false);
         expect(withC === 'key-b' && withD === 'key-a', `turn ${turn}`).to.equal(false);
       }
@@ -1008,7 +1011,7 @@ describe('residentialNodeDosService tests', () => {
 
     it('gives every holder turns', () => {
       const owned = new Set();
-      for (let turn = 0; turn < 200; turn += 1) owned.add(service.turnOwner(KEYS, turn));
+      for (let turn = 0; turn < 200; turn += 1) owned.add(handbackTurns.turnOwner(KEYS, turn));
 
       expect([...owned].sort()).to.eql(KEYS);
     });
@@ -1019,13 +1022,50 @@ describe('residentialNodeDosService tests', () => {
     });
 
     it('tells a stood-down holder when it has owned a whole turn since', () => {
+      const holders = KEYS.map((key) => ({ collateral: `tx-${key}:0`, key }));
+      const [own] = holders;
       let first = 1000;
-      while (service.turnOwner(KEYS, first) !== 'key-a') first += 1;
+      while (!service.ownsTurn(holders, own, first)) first += 1;
       let next = first + 1;
-      while (service.turnOwner(KEYS, next) !== 'key-a') next += 1;
+      while (!service.ownsTurn(holders, own, next)) next += 1;
 
-      expect(service.ownedTurnSince(KEYS, 'key-a', first, next)).to.equal(false);
-      expect(service.ownedTurnSince(KEYS, 'key-a', first, next + 1)).to.equal(true);
+      expect(service.ownedTurnSince(holders, own, first, next)).to.equal(false);
+      expect(service.ownedTurnSince(holders, own, first, next + 1)).to.equal(true);
+    });
+  });
+
+  describe('ownsTurn', () => {
+    const TURNS = 2000;
+    const holder = (collateral, key) => ({ collateral, key });
+
+    it('gives a turn to at most one of the holders that share a signing key', () => {
+      const holders = ['tx-a:0', 'tx-b:0', 'tx-c:0'].map((collateral) => holder(collateral, 'key-shared'));
+      for (let turn = 0; turn < TURNS; turn += 1) {
+        const owners = holders.filter((each) => service.ownsTurn(holders, each, turn));
+        expect(owners.length, `turn ${turn}`).to.be.at.most(1);
+      }
+    });
+
+    it('gives every holder turns when every holder shares one signing key', () => {
+      const holders = ['tx-a:0', 'tx-b:0', 'tx-c:0'].map((collateral) => holder(collateral, 'key-shared'));
+      const owned = new Set();
+      for (let turn = 0; turn < TURNS; turn += 1) {
+        holders.filter((each) => service.ownsTurn(holders, each, turn)).forEach((each) => owned.add(each.collateral));
+      }
+
+      expect([...owned].sort()).to.eql(['tx-a:0', 'tx-b:0', 'tx-c:0']);
+    });
+
+    it('gives a holder a turn only when its key also owns that turn among the holders\' keys', () => {
+      // A holder that picks turns by key alone owns one when its key hashes
+      // lowest among the holders' keys, so it never acts in a turn a holder on
+      // another key owns.
+      const holders = [holder('tx-a:0', 'key-a'), holder('tx-b:0', 'key-b'), holder('tx-c:0', 'key-a')];
+      for (let turn = 0; turn < TURNS; turn += 1) {
+        holders.filter((each) => service.ownsTurn(holders, each, turn)).forEach((each) => {
+          expect(handbackTurns.turnOwner(['key-a', 'key-b'], turn), `turn ${turn}`).to.equal(each.key);
+        });
+      }
     });
   });
 

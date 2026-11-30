@@ -160,14 +160,16 @@ describe('the location table and the event-derived view agree', () => {
 
     it('ends the signed holding of each app it names', async () => {
       ips.push(ip);
+      const nodeAt = async (address) => (address === ip ? { ip, pubkey: envelope.pubKey, txhash: 'TX', outidx: '0' } : null);
+      const holdersOf = (appName) => registryManager.signedHoldersOf(appName, Date.now(), nodeAt);
       const runningAt = Date.now() - 60000;
       await reportRunningAll(runningAt);
-      expect((await registryManager.signedHoldersOf('togethera', Date.now())).map((holder) => holder.ip)).to.deep.equal([ip]);
+      expect((await holdersOf('togethera')).map((holder) => holder.ip)).to.deep.equal([ip]);
 
       await removeTogether(ip, ['togethera'], runningAt + 30000);
 
-      expect(await registryManager.signedHoldersOf('togethera', Date.now())).to.deep.equal([]);
-      expect((await registryManager.signedHoldersOf('togetherc', Date.now())).map((holder) => holder.ip)).to.deep.equal([ip]);
+      expect(await holdersOf('togethera')).to.deep.equal([]);
+      expect((await holdersOf('togetherc')).map((holder) => holder.ip)).to.deep.equal([ip]);
     });
   });
 
