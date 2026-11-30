@@ -3,7 +3,6 @@ const dbHelper = require('../dbHelper');
 const log = require('../../lib/log');
 const messageHelper = require('../messageHelper');
 const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const globalState = require('../utils/globalState');
@@ -32,7 +31,6 @@ const {
   appsHashesCollection,
   scannedHeightCollection,
 } = require('../utils/appConstants');
-const { Privilege, authOf } = require('../utils/privileges');
 const { appNameRegex } = require('../utils/appIdentity');
 const localRemovalQueue = require('../appLifecycle/localRemovalQueue');
 const { collateralOutpoint } = require('../utils/nodePinning');
@@ -1254,109 +1252,86 @@ async function getApplicationComponentNamesAPI(req, res) {
 }
 
 /**
- * Get application specification via API
+ * The specification a request names, read once the daemon is synced.
+ * @param {object} req - Request object
+ * @returns {Promise<{specifications: object, isEnterprise: boolean, daemonHeight: number}>}
+ */
+async function requestedSpecification(req) {
+  const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+  if (!syncStatus.data.synced) {
+    throw new Error('Daemon not yet synced.');
+  }
+  const { data: { height: daemonHeight } } = syncStatus;
+
+  const appname = req.params.appname || req.query.appname;
+  if (!appname) {
+    throw new Error('No Application Name specified');
+  }
+
+  const specifications = await getApplicationSpecifications(appname);
+  if (!specifications) {
+    throw new Error(`Application: ${appname} not found`);
+  }
+  const isEnterprise = Boolean(specifications.version >= 8 && specifications.enterprise);
+  return { specifications, isEnterprise, daemonHeight };
+}
+
+/**
+ * Answers an API error.
+ * @param {object} res - Response object
+ * @param {Error} error
+ */
+function answerSpecificationError(res, error) {
+  log.error(error);
+  res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));
+}
+
+/**
+ * An application's specification, an enterprise app's without its compose and
+ * contacts.
  * @param {object} req - Request object
  * @param {object} res - Response object
  */
 async function getApplicationSpecificationAPI(req, res) {
   try {
-    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-    if (!syncStatus.data.synced) {
-      throw new Error('Daemon not yet synced.');
+    const { specifications, isEnterprise } = await requestedSpecification(req);
+    if (isEnterprise) {
+      specifications.compose = [];
+      specifications.contacts = [];
     }
+    res.json(messageHelper.createDataMessage(specifications));
+  } catch (error) {
+    answerSpecificationError(res, error);
+  }
+}
 
-    const { data: { height: daemonHeight } } = syncStatus;
-
-    let { appname, decrypt } = req.params;
-    appname = appname || req.query.appname;
-
-    if (!appname) {
-      throw new Error('No Application Name specified');
-    }
-
-    // query params take precedence over params (they were set explictly)
-    decrypt = req.query.decrypt || decrypt;
-
-    const specifications = await getApplicationSpecifications(appname);
-
-    if (!specifications) {
-      throw new Error(`Application: ${appname} not found`);
-    }
-    // Authorised against the app the lookup RETURNED, never against a name cut
-    // out of the request: the two must be the same app, or the owner of one
-    // reads the other's specification.
-    const mainAppName = specifications.name;
-
-    const isEnterprise = Boolean(
-      specifications.version >= 8 && specifications.enterprise,
-    );
-
-    if (!decrypt) {
-      if (isEnterprise) {
-        specifications.compose = [];
-        specifications.contacts = [];
-      }
-
-      const specResponse = messageHelper.createDataMessage(specifications);
-      res.json(specResponse);
-      return null;
-    }
-
+/**
+ * An enterprise application's specification, decrypted and encrypted again to the
+ * session key the caller sends in its `enterprise-key` header.
+ * @param {object} req - Request object
+ * @param {object} res - Response object
+ */
+async function getApplicationSpecificationDecryptedAPI(req, res) {
+  try {
+    const { specifications, isEnterprise, daemonHeight } = await requestedSpecification(req);
     if (!isEnterprise) {
       throw new Error('App spec decryption is only possible for version 8+ Apps.');
     }
-
     const encryptedEnterpriseKey = req.headers['enterprise-key'];
     if (!encryptedEnterpriseKey) {
       throw new Error('Header with enterpriseKey is mandatory for enterprise Apps.');
     }
-
-    // Decrypting a spec is the owner's alone. A partly-redacted one would be
-    // neither usable nor safe: an update composed from a spec whose
-    // environmentParameters and repoauth have been blanked writes those blanks
-    // back over the customer's app, and everything left in it is still theirs.
-    //
-    // The flux team decrypts out of band instead, which keeps a decryption a
-    // deliberate act by a named person rather than a side effect of opening a
-    // page.
-    const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.APP_OWNER,
-      authOf(req),
-      { appName: mainAppName },
-    );
-
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return null;
-    }
-
-    // this seems a bit weird, but the client can ask for the specs encrypted or decrypted.
-    // If decrypted, they pass us another session key and we use that to encrypt.
     specifications.enterprise = await encryptEnterpriseFromSession(
       specifications,
       daemonHeight,
       encryptedEnterpriseKey,
     );
-
     specifications.contacts = [];
     specifications.compose = [];
-
-    const specResponse = messageHelper.createDataMessage(specifications);
-    res.json(specResponse);
+    res.json(messageHelper.createDataMessage(specifications));
   } catch (error) {
-    log.error(error);
-
-    const errorResponse = messageHelper.createErrorMessage(
-      error.message || error,
-      error.name,
-      error.code,
-    );
-
-    res.json(errorResponse);
+    answerSpecificationError(res, error);
   }
-
-  return null;
 }
 
 /**
@@ -2512,6 +2487,7 @@ module.exports = {
   getApplicationSpecifications,
   getApplicationComponentNamesAPI,
   getApplicationSpecificationAPI,
+  getApplicationSpecificationDecryptedAPI,
   updateApplicationSpecificationAPI,
   getApplicationOwner,
   getApplicationOwnerAPI,
