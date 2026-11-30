@@ -153,16 +153,24 @@ async function probePeer(socketAddr) {
 
   // Signed both ways. The request, because `holding` is the tenant's data and the
   // peer serves it to a node or to the Flux team and to nobody else; a node that
-  // cannot sign as itself asks without it and is answered without `holding`. The
-  // answer, over a challenge only this call carries, because every answer here is
-  // filed as this peer's.
-  const asked = await peerIdentityService.askSigned(
+  // cannot sign as itself reads the open answer, without `holding`. The answer,
+  // over a challenge only this call carries, because every answer here is filed
+  // as this peer's.
+  if (!await nodeSigner()) return readOpenAnswer(ip, port);
+  const ask = (path) => peerIdentityService.askSigned(
     socketAddr,
-    '/apps/promotedfolders',
+    path,
     AnswerPurpose.PROMOTED_FOLDERS,
     async (challenge) => (await signedPeerRequest(socketAddr, challenge)) ?? {},
     { timeout: PROBE_TIMEOUT_MS },
   );
+  let asked = await ask('/apps/promotedfolderholdings');
+  // An older peer has no such route, and answers a signed node on
+  // /apps/promotedfolders. REMOVE this fallback when the FluxOS version floor is
+  // raised to the release that serves /apps/promotedfolderholdings.
+  if (asked.verdict === IdentityVerdict.UNVERIFIABLE && asked.status === 404) {
+    asked = await ask('/apps/promotedfolders');
+  }
 
   if (asked.verdict === IdentityVerdict.VERIFIED) return readAnswer(asked.answer);
   if (asked.verdict === IdentityVerdict.MISROUTED) {
@@ -192,9 +200,19 @@ async function probePeer(socketAddr) {
     };
   }
 
-  // A peer that cannot prove who it is at all is read unsigned: its reply when it
-  // had the route, and the open GET when it did not.
-  if (asked.status >= 200 && asked.status < 300) return readAnswer(asked.data?.data);
+  // A peer that cannot prove who it is at all is read unsigned: its answer when it
+  // gave one, and otherwise the open GET.
+  if (asked.status >= 200 && asked.status < 300 && asked.data?.status === 'success') return readAnswer(asked.data.data);
+  return readOpenAnswer(ip, port);
+}
+
+/**
+ * A peer's open answer, which every caller may read: no `holding`.
+ * @param {string} ip
+ * @param {string|number} port
+ * @returns {Promise<object>} the answer as probePeer gives it
+ */
+async function readOpenAnswer(ip, port) {
   try {
     const response = await axios.get(`http://${ip}:${port}/apps/promotedfolders`, { timeout: PROBE_TIMEOUT_MS });
     return readAnswer(response.data?.data);

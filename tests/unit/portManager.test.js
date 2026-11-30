@@ -956,6 +956,22 @@ describe('portManager tests', () => {
       expect(held).to.deep.equal({ address: '86.9.47.94:16137', port: 31000 });
     });
 
+    // A captured ask is good at the one sibling it names, for one moment.
+    it('addresses each sibling its own signed ask', async () => {
+      canSign();
+      const other = '86.9.47.94:16147';
+      sinon.stub(networkStateService, 'isReady').returns(true);
+      sinon.stub(networkStateService, 'networkState').returns(nodesAt(ours, SIBLING, other));
+      canVerify(SIBLING, other);
+      const post = sinon.stub(axios, 'post').callsFake(respond([]));
+
+      await portManager.siblingHoldingPort(ports, ours);
+
+      const asks = post.getCalls().map((call) => call.args[1]);
+      expect(asks.map((ask) => ask.target).sort()).to.deep.equal([SIBLING, other].sort());
+      asks.forEach((ask) => expect(ask.signature).to.equal('signature'));
+    });
+
     // The point of signing the answer: this address is only as trustworthy as
     // whatever is listening on it, and a listed Fluxnode signing from somewhere
     // else says nothing about what is installed HERE.
@@ -1147,10 +1163,8 @@ describe('portManager tests', () => {
       sinon.stub(verificationHelper, 'signMessage').returns('signature');
     };
 
-    it('answers a request that carries operator privilege', async () => {
+    it('answers a caller with no ask of its own, binding the answer to no time', async () => {
       canSignAnswer();
-      sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(false);
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       sinon.stub(portManager, 'portsInUse').resolves([31000]);
       const res = resStub();
 
@@ -1158,81 +1172,21 @@ describe('portManager tests', () => {
 
       sinon.assert.calledOnce(res.json);
       expect(res.json.firstCall.args[0].status).to.equal('success');
+      expect(res.json.firstCall.args[0].data.askedAt).to.equal(null);
     });
 
-    it('answers a Fluxnode that signed the question', async () => {
+    it('signs the ask\'s own time back, so the answer is good for that question only', async () => {
       canSignAnswer();
-      sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(true);
-      const privilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
       const res = resStub();
+      const timestamp = Date.now();
 
-      await portManager.portsInUseApi({ body: { pubKey: '04', signature: 'sig', timestamp: Date.now() } }, res);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('success');
-      // The signature settles it; no privilege check is needed or made.
-      sinon.assert.notCalled(privilege);
-    });
-
-    // The body is otherwise constant - a key and a fixed word - so without a time
-    // in it one captured signature is a bearer token for this endpoint on every
-    // node, for ever.
-    // The window is checked before the signature: an ask outside it is refused
-    // for nothing, whoever sent it, rather than after a signature check it
-    // would fail anyway.
-    it('refuses a signed ask that is older than its window, before verifying it', async () => {
-      canSignAnswer();
-      const verify = sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(true);
-      const res = resStub();
-
-      const stale = Date.now() - (config.fluxapps.siblingAskValidityMs + 1000);
-      await portManager.portsInUseApi({ body: { pubKey: '04', signature: 'sig', timestamp: stale } }, res);
-
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-      expect(res.json.firstCall.args[0].data.message).to.match(/stale/i);
-      sinon.assert.notCalled(verify);
-    });
-
-    it('refuses a signed ask that carries no time at all, before verifying it', async () => {
-      canSignAnswer();
-      const verify = sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(true);
-      const res = resStub();
-
-      await portManager.portsInUseApi({ body: { pubKey: '04', signature: 'sig' } }, res);
-
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-      expect(res.json.firstCall.args[0].data.message).to.match(/stale|timestamp/i);
-      sinon.assert.notCalled(verify);
-    });
-
-    // Not asked of an operator: they authenticated as themselves, and a person
-    // asking by hand has no signature for anyone to capture.
-    it('does not ask an operator for a timestamp', async () => {
-      canSignAnswer();
-      sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(false);
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      const res = resStub();
-
-      await portManager.portsInUseApi({ body: {} }, res);
+      await portManager.portsInUseApi({ body: { pubKey: '04', signature: 'sig', timestamp } }, res);
 
       expect(res.json.firstCall.args[0].status).to.equal('success');
-    });
-
-    it('refuses a caller that neither signed nor is entitled, and still answers', async () => {
-      sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(false);
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-      const res = resStub();
-
-      await portManager.portsInUseApi({ body: {} }, res);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-      expect(res.json.firstCall.args[0].data.message).to.match(/verify request authenticity/i);
+      expect(res.json.firstCall.args[0].data.askedAt).to.equal(timestamp);
     });
 
     it('answers rather than hanging when there is no body at all', async () => {
-      sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(false);
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
       const res = resStub();
 
       await portManager.portsInUseApi({}, res);

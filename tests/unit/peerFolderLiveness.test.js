@@ -17,11 +17,11 @@ const { createPeerFolderLiveness } = proxyquire('../../ZelBack/src/services/appM
   '../peerIdentityService': peerIdentityMock,
 });
 
-const holding = (folders) => ({ data: { data: { ready: true, folders } } });
+const holding = (folders) => ({ data: { status: 'success', data: { ready: true, folders } } });
 
 // A probe is ONE request to a peer, whichever transport carried it: a node that can
-// sign asks over the signed POST, and falls back to the open GET for a peer whose
-// release has no such route. Counted together so these assertions stay about how many
+// sign asks over the signed POST, and reads the open GET when it cannot sign or the
+// peer serves neither signed route. Counted together so these assertions stay about how many
 // times a peer is asked, which is what they are for.
 const probes = () => axiosMock.get.callCount + axiosMock.post.callCount;
 // Both transports answer the same way, so a case about what a peer SAID does not also
@@ -75,7 +75,7 @@ describe('peerFolderLiveness', () => {
       sinon.assert.calledOnceWithMatch(
         peerIdentityMock.askSigned,
         '10.0.0.2:16127',
-        '/apps/promotedfolders',
+        '/apps/promotedfolderholdings',
         peerIdentityMock.AnswerPurpose.PROMOTED_FOLDERS,
       );
     });
@@ -139,7 +139,7 @@ describe('peerFolderLiveness', () => {
 
       sinon.assert.calledOnce(axiosMock.post);
       const [url, body] = axiosMock.post.firstCall.args;
-      expect(url).to.equal('http://10.0.0.2:16127/apps/promotedfolders');
+      expect(url).to.equal('http://10.0.0.2:16127/apps/promotedfolderholdings');
       expect(body.target, 'a body that names no recipient works on every node').to.equal('10.0.0.2:16127');
       expect(body.pubKey).to.equal('PUB');
       expect(body.signature).to.equal('SIG');
@@ -161,14 +161,26 @@ describe('peerFolderLiveness', () => {
       expect(sign.firstCall.args[0]).to.equal(JSON.stringify(sent));
     });
 
-    it('asks a peer whose release has no such route over the open endpoint', async () => {
+    it('asks a peer whose release has no holdings route on the route its release serves', async () => {
+      axiosMock.post.onFirstCall().rejects(notFound);
+      axiosMock.post.onSecondCall().resolves(holding(['flux_app_one']));
+
+      const liveness = createPeerFolderLiveness();
+      const answer = await liveness.read('10.0.0.2:16127');
+
+      expect(probes(), 'the fallback costs one extra request, against old peers only').to.equal(2);
+      expect(axiosMock.post.secondCall.args[0]).to.equal('http://10.0.0.2:16127/apps/promotedfolders');
+      expect(answer.folders).to.deep.equal(['flux_app_one']);
+    });
+
+    it('asks a peer whose release has no signed route over the open endpoint', async () => {
       axiosMock.post.rejects(notFound);
       axiosMock.get.resolves(holding(['flux_app_one']));
 
       const liveness = createPeerFolderLiveness();
       const answer = await liveness.read('10.0.0.2:16127');
 
-      expect(probes(), 'the fallback costs one extra request, against old peers only').to.equal(2);
+      expect(probes(), 'each fallback costs one extra request, against old peers only').to.equal(3);
       expect(answer.answerable, 'a peer that answered the open endpoint is not unanswerable').to.equal(true);
       expect(answer.folders).to.deep.equal(['flux_app_one']);
       expect(answer.holding, 'an old peer claims nothing, which the address order expects').to.deep.equal({});
@@ -193,28 +205,30 @@ describe('peerFolderLiveness', () => {
       sinon.assert.notCalled(axiosMock.get);
     });
 
-    // The answer is signed whether or not the request is: the peer proves who it is
-    // to anyone who asks, and withholds only `holding`.
-    it('asks unsigned, for a signed answer, when this node cannot sign as itself', async () => {
+    // The holdings are served to a node that signs, so a node that cannot reads the
+    // open answer.
+    it('reads the open answer when this node cannot sign as itself', async () => {
       nodeSignerMock.nodeSigner.resolves(null);
+      axiosMock.get.resolves(holding(['flux_app_one']));
 
       const liveness = createPeerFolderLiveness();
-      await liveness.read('10.0.0.2:16127');
+      const answer = await liveness.read('10.0.0.2:16127');
 
-      sinon.assert.calledOnce(axiosMock.post);
-      expect(Object.keys(axiosMock.post.firstCall.args[1]), 'nothing but the challenge').to.deep.equal(['challenge']);
-      sinon.assert.notCalled(axiosMock.get);
+      sinon.assert.notCalled(axiosMock.post);
+      sinon.assert.calledOnceWithMatch(axiosMock.get, 'http://10.0.0.2:16127/apps/promotedfolders');
+      expect(answer.folders).to.deep.equal(['flux_app_one']);
     });
 
-    it('asks unsigned, for a signed answer, when the signature cannot be produced', async () => {
+    it('reads the open answer when the signed route refuses an unsigned ask', async () => {
       nodeSignerMock.nodeSigner.resolves({ pubKey: 'PUB', sign: () => null });
+      axiosMock.post.resolves({ data: { status: 'error', data: { message: 'Unauthorized. Access denied.' } } });
+      axiosMock.get.resolves(holding(['flux_app_one']));
 
       const liveness = createPeerFolderLiveness();
-      await liveness.read('10.0.0.2:16127');
+      const answer = await liveness.read('10.0.0.2:16127');
 
-      sinon.assert.calledOnce(axiosMock.post);
-      expect(Object.keys(axiosMock.post.firstCall.args[1]), 'nothing but the challenge').to.deep.equal(['challenge']);
-      sinon.assert.notCalled(axiosMock.get);
+      sinon.assert.calledOnce(axiosMock.get);
+      expect(answer.folders).to.deep.equal(['flux_app_one']);
     });
 
     it('does not retry a peer that never answered at all', async () => {

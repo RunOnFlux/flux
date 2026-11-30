@@ -8,16 +8,19 @@ const {
   requireLocationsReady,
   requireBootSettled,
   requireDatabase,
+  requireNetworkState,
   requirePolicyReady,
   requireRegistryReady,
 } = require('./services/utils/routeGuards');
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
 const { authenticateFor } = require('./services/sessionGrants/sessionAuth');
+const { NodeForm, identifyNodeFor } = require('./services/nodeRequests/nodeRequest');
+const appQueryService = require('./services/appQuery/appQueryService');
 const verificationHelper = require('./services/verificationHelper');
 const messageHelper = require('./services/messageHelper');
 const {
-  Privilege, APP_SCOPED, PUBLIC, authOf,
+  Privilege, APP_SCOPED, PUBLIC, authOf, nodeCallerOf,
 } = require('./services/utils/privileges');
 
 /**
@@ -32,7 +35,11 @@ const {
  *
  * A route's `auth` declares who may call it: `privilege`, one Privilege, a list of
  * them (any admits), or PUBLIC; for an app-scoped privilege, `app` names the field
- * (URL, query or body) that names the app. A route that declares none is refused.
+ * (URL, query or body) that names the app. A route that admits a Flux node names the
+ * signed forms it accepts in `nodeForms`, and `nodeHolds` what the node must hold;
+ * a public route with `nodeForms` identifies a node caller and refuses nobody. A
+ * route that declares none is refused. The privilege that admitted the caller is
+ * left on the request as `admittedAs`.
  *
  * The handler is read from its module on every request, so what the module
  * exports at that moment answers. Registration refuses a route whose guard or
@@ -50,6 +57,7 @@ const GUARDS = Object.freeze({
   requireLocationsReady,
   requireBootSettled,
   requireDatabase,
+  requireNetworkState,
   requirePolicyReady,
   requireRegistryReady,
 });
@@ -87,6 +95,16 @@ const SCOPES = Object.freeze(['view', 'control', 'files', 'console']);
 
 const PRIVILEGES = new Set(Object.values(Privilege));
 
+const NODE_FORMS = new Set(Object.values(NodeForm));
+
+/**
+ * What a Flux node caller must hold, by the name a route declares in `nodeHolds`.
+ * Each answers whether the node the request comes from holds what the request names.
+ */
+const NODE_HOLDINGS = Object.freeze({
+  folder: (req) => appQueryService.nodeHoldsFolder(req),
+});
+
 /**
  * The privileges a route declares, as a list; empty for a public route.
  * @param {object} auth a route's `auth`
@@ -111,7 +129,14 @@ function assertAuth(route) {
       || (privilegesOf(auth).length > 0 && privilegesOf(auth).every((privilege) => PRIVILEGES.has(privilege))))
     && (auth.app === undefined || auth.app === 'appname')
     && privilegesOf(auth).some((privilege) => APP_SCOPED.includes(privilege)) === (auth.app !== undefined)
-    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl'].includes(key));
+    && (auth.nodeForms === undefined
+      || (Array.isArray(auth.nodeForms) && auth.nodeForms.includes(NodeForm.ADDRESSED)
+        && auth.nodeForms.every((form) => NODE_FORMS.has(form))
+        && auth.nodeForms.filter((form) => form !== NodeForm.ADDRESSED).length <= 1))
+    && (privilegesOf(auth).includes(Privilege.FLUX_NODE) || auth.privilege === PUBLIC || auth.nodeForms === undefined)
+    && (!privilegesOf(auth).includes(Privilege.FLUX_NODE) || auth.nodeForms !== undefined)
+    && (auth.nodeHolds === undefined || (auth.nodeHolds in NODE_HOLDINGS && privilegesOf(auth).includes(Privilege.FLUX_NODE)))
+    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl', 'nodeForms', 'nodeHolds'].includes(key));
   if (!valid) throw new Error(`route ${routeName(route)} declares no valid auth`);
 }
 
@@ -151,11 +176,18 @@ function authoriseFor(route) {
     }
     for (const privilege of privileges) {
       /* eslint-disable no-await-in-loop */
-      const admitted = APP_SCOPED.includes(privilege)
-        ? await verificationHelper.verifyPrivilege(privilege, authOf(req), { appName })
-        : await verificationHelper.verifyPrivilege(privilege, authOf(req));
+      let admitted;
+      if (privilege === Privilege.FLUX_NODE) {
+        admitted = await verificationHelper.verifyPrivilege(privilege, nodeCallerOf(req)) === true
+          && (!route.auth.nodeHolds || await NODE_HOLDINGS[route.auth.nodeHolds](req) === true);
+      } else if (APP_SCOPED.includes(privilege)) {
+        admitted = await verificationHelper.verifyPrivilege(privilege, authOf(req), { appName }) === true;
+      } else {
+        admitted = await verificationHelper.verifyPrivilege(privilege, authOf(req)) === true;
+      }
       /* eslint-enable no-await-in-loop */
-      if (admitted === true) {
+      if (admitted) {
+        req.admittedAs = privilege;
         next();
         return;
       }
@@ -191,6 +223,7 @@ function chainFor(route) {
     return guard;
   });
   chain.push(authenticateFor(route));
+  if (route.auth.nodeForms) chain.push(identifyNodeFor(route));
   const authorise = authoriseFor(route);
   if (authorise) chain.push(authorise);
   if (route.cache) chain.push(cache(route.cache));

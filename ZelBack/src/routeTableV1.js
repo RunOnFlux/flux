@@ -72,6 +72,7 @@ const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 const sessionRevocations = require('./services/sessionGrants/sessionRevocations');
 const { Privilege, PUBLIC } = require('./services/utils/privileges');
+const { NodeForm } = require('./services/nodeRequests/nodeRequest');
 
 // Who may call each route. A team change (teamApproval) needs a wallet-signed approval
 // from a grant-authenticated team caller; a route a browser opens as a link (signedUrl)
@@ -105,6 +106,23 @@ const app = (scope, teamApproval) => Object.freeze({
  * @returns {object}
  */
 const download = (scope) => Object.freeze({ ...app(scope, false), signedUrl: true });
+/**
+ * A route another Flux node calls by signing its request, which the flux team (or
+ * `privilege`) may also call. A node signs in the ADDRESSED form; `legacyForm` is the
+ * one an older node sends to this route.
+ * @param {string[]} privileges - the privileges admitted beside FLUX_NODE
+ * @param {string|undefined} legacyForm - a NodeForm older nodes send. REMOVE it from
+ *   every route when the FluxOS version floor is raised to the release that sends
+ *   ADDRESSED.
+ * @param {object} [extra] - further `auth` fields
+ * @returns {object}
+ */
+const fluxNode = (privileges, legacyForm, extra = {}) => Object.freeze({
+  privilege: [...privileges, Privilege.FLUX_NODE],
+  nodeForms: legacyForm ? [NodeForm.ADDRESSED, legacyForm] : [NodeForm.ADDRESSED],
+  teamApproval: false,
+  ...extra,
+});
 
 module.exports = [
   // GET PUBLIC methods
@@ -206,8 +224,12 @@ module.exports = [
   // Not cached: the answer is whether this node lists the address and reaches it
   // now, and the nodes that ask act on it.
   { method: 'get', path: '/flux/checkfluxavailability/:ip?/:port?', auth: ANYONE, module: fluxNetworkHelper, fn: 'checkFluxAvailability' },
-  { method: 'post', path: '/flux/checkappavailability', auth: TEAM, module: fluxNetworkHelper, fn: 'checkAppAvailability' },
-  { method: 'post', path: '/flux/keepupnpportsopen', auth: TEAM_CHANGE, module: fluxNetworkHelper, fn: 'keepUPNPPortsOpen' },
+  // A node asks a peer to test its ports. The flux team may also drive it, naming the
+  // address to test; not the node operator, whose own node already reaches it by
+  // signing. UNSTAMPED: REMOVE when the version floor is raised (NodeForm).
+  { method: 'post', path: '/flux/checkappavailability', auth: fluxNode([Privilege.FLUX_TEAM], NodeForm.UNSTAMPED), module: fluxNetworkHelper, fn: 'checkAppAvailability' },
+  // SECONDS: REMOVE when the version floor is raised (NodeForm).
+  { method: 'post', path: '/flux/keepupnpportsopen', auth: fluxNode([Privilege.FLUX_TEAM], NodeForm.SECONDS, { teamApproval: true }), module: fluxNetworkHelper, fn: 'keepUPNPPortsOpen' },
   // POST because the ask carries a signature, which makes it a body and not a
   // URL. No cache() follows from that: apicache keys on the URL alone, so it
   // would answer every different ask alike and answer it before the handler ran
@@ -215,9 +237,12 @@ module.exports = [
   // No rejectQueryParameters, because with the ask in the body there is no URL
   // surface for a query string to reach.
   //
-  // What this endpoint is for, who may call it and why it is signed is on
-  // portsInUseApi, with the code that enforces it.
-  { method: 'post', path: '/flux/portsinuse', auth: ANYONE, module: portManager, fn: 'portsInUseApi' },
+  // Any listed Flux node may ask, not only a sibling: which ports a node holds is a
+  // fact about that node. Signed because answering reads and decrypts this node's
+  // specifications and signs the answer, which an anonymous caller could ask for as
+  // often as it liked. The operator or the team may ask by hand.
+  // MILLISECONDS: REMOVE when the version floor is raised (NodeForm).
+  { method: 'post', path: '/flux/portsinuse', auth: fluxNode([Privilege.NODE_OPERATOR_OR_FLUX_TEAM], NodeForm.MILLISECONDS), module: portManager, fn: 'portsInUseApi' },
   // Which node this is, signed over the caller's challenge. POST because the
   // challenge is a body, and uncached because every answer is to one challenge:
   // a cached one would be a recording, which is what the challenge exists to
@@ -269,15 +294,16 @@ module.exports = [
   // read by the same callers on the same path.
   { method: 'get', path: '/apps/promotedfolders', guards: ['rejectQueryParameters'], auth: ANYONE, module: appQueryService, fn: 'promotedFolders' },
   // The same answer with what each receive-only folder HOLDS, which is a size and a
-  // last-write time per app and therefore the tenant's. A caller signs as a node on the
-  // deterministic list, or holds Flux team privilege; one that does neither is answered
-  // without it rather than refused, because a peer too old to sign is not doing anything
-  // wrong. POST because a signature needs a body to be over. Signed back over the
+  // last-write time per app and therefore the tenant's: for a Flux node or the flux
+  // team. POST because a signature needs a body to be over. Signed back over the
   // challenge the body carries, as heldcomponents is.
-  { method: 'post', path: '/apps/promotedfolders', auth: TEAM, module: appQueryService, fn: 'promotedFolderHoldings' },
-  // Answers a node or the Flux team, on the terms of the holdings above, so it takes no
-  // cache either.
-  { method: 'post', path: '/apps/folderrecords', auth: TEAM, module: appQueryService, fn: 'folderRecords' },
+  { method: 'post', path: '/apps/promotedfolderholdings', guards: ['requireNetworkState'], auth: fluxNode([Privilege.FLUX_TEAM]), module: appQueryService, fn: 'promotedFolderHoldings' },
+  // The open answer to anyone, and the holdings to a Flux node that signs. REMOVE when
+  // the FluxOS version floor is raised to the release that asks promotedfolderholdings:
+  // older nodes ask here.
+  { method: 'post', path: '/apps/promotedfolders', guards: ['requireNetworkState'], auth: { privilege: PUBLIC, nodeForms: [NodeForm.ADDRESSED], teamApproval: false }, module: appQueryService, fn: 'promotedFoldersSigned' },
+  // A node holding the folder's app asks about its items, or the flux team does.
+  { method: 'post', path: '/apps/folderrecords', guards: ['requireNetworkState'], auth: fluxNode([Privilege.FLUX_TEAM], undefined, { nodeHolds: 'folder' }), module: appQueryService, fn: 'folderRecords' },
   { method: 'get', path: '/apps/listallapps', cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'listAllAppsApi' },
   // Answers the flux team, so it takes no cache: apicache keys an entry on the
   // request URL alone and serves it before the handler runs, which would hand

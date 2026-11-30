@@ -25,6 +25,8 @@ const Privilege = Object.freeze({
   // The FluxID that registered the application.
   APP_OWNER: 'appowner',
   APP_OWNER_OR_FLUX_TEAM: 'appownerorfluxteam',
+  // A Flux node, by a request it signed (nodeRequests/nodeRequest).
+  FLUX_NODE: 'fluxnode',
 });
 
 /**
@@ -67,6 +69,13 @@ const authOf = (req) => req?.sessionCaller || req?.headers?.zelidauth || null;
  */
 const authOfSocket = (socket, zelidauth) => socket?.data?.sessionCaller || zelidauth || null;
 
+/**
+ * The Flux node a request comes from, as the router verified it, or null.
+ * @param {object} req - express request
+ * @returns {import('../nodeRequests/nodeCaller').NodeCaller|null}
+ */
+const nodeCallerOf = (req) => req?.nodeCaller || null;
+
 module.exports = {
-  Privilege, APP_SCOPED, PUBLIC, authOf, authOfSocket,
+  Privilege, APP_SCOPED, PUBLIC, authOf, authOfSocket, nodeCallerOf,
 };
