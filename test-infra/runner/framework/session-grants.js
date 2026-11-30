@@ -18,6 +18,7 @@
  */
 import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
+import { io } from 'socket.io-client';
 import { GRANT_LINE, buildLine } from '@runonflux/flux-spec';
 import {
   SessionClient, approvalFor, buildApproval, buildDelegation, buildDelegationRevocation, buildGrant,
@@ -184,6 +185,25 @@ export async function multipartBody(files) {
   return { bytes: new Uint8Array(await encoded.arrayBuffer()), contentType: encoded.headers.get('content-type') };
 }
 
+/**
+ * A socket.io connection to a node's namespace with a handshake payload, never
+ * reconnecting, so each handshake is sent once.
+ * @param {object} node - a node client
+ * @param {string} namespace - e.g. '/applogs'
+ * @param {object} auth - the handshake payload
+ * @returns {{socket: object, connected: Promise<Error|null>, disconnected: Promise<string>}}
+ *   `connected` settles with null on connect or the refusal, `disconnected` with the reason
+ */
+export function openSocket(node, namespace, auth) {
+  const socket = io(`${node.url}${namespace}`, { transports: ['websocket'], reconnection: false, auth });
+  const connected = new Promise((resolve) => {
+    socket.once('connect', () => resolve(null));
+    socket.once('connect_error', (error) => resolve(error));
+  });
+  const disconnected = new Promise((resolve) => { socket.once('disconnect', (reason) => resolve(reason)); });
+  return { socket, connected, disconnected };
+}
+
 /** @returns {object} a session key no grant names */
 export function strayKey() {
   return rawSessionSigner('Ed25519', new Uint8Array(randomBytes(32)));
@@ -309,6 +329,18 @@ export function sessionFor(ownerKey, {
       });
       await client.fetch(`${node.url}${path}`, requestInit(method, body, headers), { target });
       return sent;
+    },
+
+    /**
+     * The socket.io handshake `auth` payload for a namespace on a node.
+     * @param {object} node - a node client
+     * @param {string} namespace - e.g. '/applogs'
+     * @param {{delegation?: object}} [options] - a delegation credential (`delegation().credential`)
+     * @returns {Promise<object>}
+     */
+    async socketAuth(node, namespace, { delegation } = {}) {
+      const client = new SessionClient({ signer, grant, sig });
+      return client.socketAuth(namespace, { target: nodeTarget(node), delegation });
     },
 
     /**
