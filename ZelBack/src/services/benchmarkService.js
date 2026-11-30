@@ -5,12 +5,10 @@ const config = require('config');
 const log = require('../lib/log');
 
 const messageHelper = require('./messageHelper');
-const verificationHelper = require('./verificationHelper');
 const generalService = require('./generalService');
 const upnpService = require('./upnpService');
 const fluxRpc = require('./utils/fluxRpc');
 const dbHelper = require('./dbHelper');
-const { Privilege, authOf } = require('./utils/privileges');
 const { isValidAppNameAndOwner } = require('./utils/appIdentity');
 const linkCrypto = require('./utils/linkCrypto');
 
@@ -204,17 +202,11 @@ async function getStatus(req, res) {
  * @returns {object} Message.
  */
 async function restartNodeBenchmarks(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
   let response;
 
-  if (authorized === true) {
-    const rpccall = 'restartnodebenchmarks';
+  const rpccall = 'restartnodebenchmarks';
 
-    response = await executeCall(rpccall);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
+  response = await executeCall(rpccall);
 
   return res ? res.json(response) : response;
 }

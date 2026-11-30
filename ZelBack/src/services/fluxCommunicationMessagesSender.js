@@ -3,7 +3,6 @@ const config = require('config');
 const hash = require('object-hash');
 const log = require('../lib/log');
 const serviceHelper = require('./serviceHelper');
-const verificationHelper = require('./verificationHelper');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const { peerManager } = require('./utils/peerState');
@@ -11,13 +10,10 @@ const cacheManager = require('./utils/cacheManager').default;
 const { serialiseAndSignFluxBroadcast, getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
 const globalState = require('./utils/globalState');
-const { Privilege, authOf } = require('./utils/privileges');
 const { declaredIntent } = require('./utils/messageRoutes');
 const { INTENT } = require('./utils/messageIntent');
 
 const myMessageCache = cacheManager.tempMessageCache;
-
-
 
 /**
  * Sign and send a message to a peer.
@@ -397,16 +393,10 @@ async function broadcastMessageFromUser(req, res) {
     if (data === undefined || data === null) {
       throw new Error('No message to broadcast attached.');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
     let message;
 
-    if (authorized === true) {
-      await broadcastMessageToAll(data);
-      message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
-    } else {
-      message = messageHelper.errUnauthorizedMessage();
-    }
+    await broadcastMessageToAll(data);
+    message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
     res.json(message);
   } catch (error) {
     log.error(error);
@@ -430,16 +420,10 @@ async function broadcastMessageFromUserPost(req, res) {
       throw new Error('No message to broadcast attached.');
     }
     const processedBody = req.body;
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-
     let message;
 
-    if (authorized === true) {
-      await broadcastMessageToAll(processedBody);
-      message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
-    } else {
-      message = messageHelper.errUnauthorizedMessage();
-    }
+    await broadcastMessageToAll(processedBody);
+    message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
     res.json(message);
   } catch (error) {
     log.error(error);

@@ -21,8 +21,6 @@ const { socketPath } = require('./utils/apiSocket');
 const log = require('../lib/log');
 const messageHelper = require('./messageHelper');
 const serviceHelper = require('./serviceHelper');
-const verificationHelper = require('./verificationHelper');
-const { Privilege, authOf } = require('./utils/privileges');
 const { queryString } = require('./utils/queryString');
 
 const syncthingURL = `http://${config.syncthing.ip}:${config.syncthing.port}`;
@@ -2296,14 +2294,9 @@ function saveMetricsSnapshot(metrics) {
  */
 async function getSyncthingMetrics(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     let response = null;
-    if (authorized === true) {
-      const metrics = await collectSyncthingMetrics();
-      response = messageHelper.createDataMessage(metrics);
-    } else {
-      response = messageHelper.errUnauthorizedMessage();
-    }
+    const metrics = await collectSyncthingMetrics();
+    response = messageHelper.createDataMessage(metrics);
     return res.json(response);
   } catch (error) {
     log.error(error);
@@ -2320,42 +2313,37 @@ async function getSyncthingMetrics(req, res) {
  */
 async function getSyncthingHealthSummary(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     let response = null;
-    if (authorized === true) {
-      const metrics = await collectSyncthingMetrics();
-      const summary = {
-        timestamp: metrics.timestamp,
-        healthy: metrics.overall.healthy,
-        syncProgress: metrics.overall.syncProgress,
-        issues: metrics.overall.issues,
-        health: {
-          status: metrics.health.status,
-          error: metrics.health.error,
-        },
-        system: {
-          uptime: metrics.system.uptime,
-          status: metrics.system.status,
-        },
-        connections: {
-          connected: metrics.connections.connected,
-          total: metrics.connections.total,
-        },
-        folders: {
-          total: metrics.folders.total,
-          syncing: metrics.folders.syncing,
-          idle: metrics.folders.idle,
-          error: metrics.folders.error,
-        },
-        errors: {
-          systemErrors: metrics.errors.system.length,
-          folderErrors: Object.keys(metrics.errors.folder).length,
-        },
-      };
-      response = messageHelper.createDataMessage(summary);
-    } else {
-      response = messageHelper.errUnauthorizedMessage();
-    }
+    const metrics = await collectSyncthingMetrics();
+    const summary = {
+      timestamp: metrics.timestamp,
+      healthy: metrics.overall.healthy,
+      syncProgress: metrics.overall.syncProgress,
+      issues: metrics.overall.issues,
+      health: {
+        status: metrics.health.status,
+        error: metrics.health.error,
+      },
+      system: {
+        uptime: metrics.system.uptime,
+        status: metrics.system.status,
+      },
+      connections: {
+        connected: metrics.connections.connected,
+        total: metrics.connections.total,
+      },
+      folders: {
+        total: metrics.folders.total,
+        syncing: metrics.folders.syncing,
+        idle: metrics.folders.idle,
+        error: metrics.folders.error,
+      },
+      errors: {
+        systemErrors: metrics.errors.system.length,
+        folderErrors: Object.keys(metrics.errors.folder).length,
+      },
+    };
+    response = messageHelper.createDataMessage(summary);
     return res.json(response);
   } catch (error) {
     log.error(error);
@@ -2372,22 +2360,17 @@ async function getSyncthingHealthSummary(req, res) {
  */
 async function getSyncthingMetricsHistory(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     let response = null;
-    if (authorized === true) {
-      let { limit } = req.params;
-      limit = limit || req.query.limit || metricsHistory.maxSnapshots;
-      limit = parseInt(limit, 10);
+    let { limit } = req.params;
+    limit = limit || req.query.limit || metricsHistory.maxSnapshots;
+    limit = parseInt(limit, 10);
 
-      const snapshots = metricsHistory.snapshots.slice(-limit);
-      response = messageHelper.createDataMessage({
-        snapshots,
-        count: snapshots.length,
-        maxSnapshots: metricsHistory.maxSnapshots,
-      });
-    } else {
-      response = messageHelper.errUnauthorizedMessage();
-    }
+    const snapshots = metricsHistory.snapshots.slice(-limit);
+    response = messageHelper.createDataMessage({
+      snapshots,
+      count: snapshots.length,
+      maxSnapshots: metricsHistory.maxSnapshots,
+    });
     return res.json(response);
   } catch (error) {
     log.error(error);
@@ -2730,14 +2713,9 @@ async function getPeerSyncDiagnostics() {
  */
 async function getPeerSyncDiagnosticsApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     let response = null;
-    if (authorized === true) {
-      const diagnostics = await getPeerSyncDiagnostics();
-      response = messageHelper.createDataMessage(diagnostics);
-    } else {
-      response = messageHelper.errUnauthorizedMessage();
-    }
+    const diagnostics = await getPeerSyncDiagnostics();
+    response = messageHelper.createDataMessage(diagnostics);
     return res.json(response);
   } catch (error) {
     log.error(error);

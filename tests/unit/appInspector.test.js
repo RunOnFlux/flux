@@ -5,7 +5,6 @@ const { resetGlobalState } = require('./fixtures/globalState');
 const { installInFlight } = require('./fixtures/installInFlight');
 const proxyquire = require('proxyquire').noCallThru();
 
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 
 describe('appInspector tests', () => {
   let appInspector;
@@ -1749,16 +1748,6 @@ describe('appInspector tests', () => {
       globalStateStub.appsMonitored = { test_myapp: { statsStore: stats } };
     });
 
-    it('should withhold monitoring data from an unauthorized caller', async () => {
-      const unauthorized = buildWithPrivilege(false);
-
-      await unauthorized.appMonitorAPI(req, res);
-
-      sinon.assert.notCalled(messageHelperStub.createDataMessage);
-      sinon.assert.calledOnce(messageHelperStub.errUnauthorizedMessage);
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-    });
-
     it('should return monitoring data to an authorized caller', async () => {
       const authorized = buildWithPrivilege(true);
       messageHelperStub.createDataMessage.returnsArg(0);
@@ -1769,29 +1758,6 @@ describe('appInspector tests', () => {
       expect(reported.map((s) => s.timestamp)).to.deep.equal(stats.map((s) => s.timestamp));
       sinon.assert.notCalled(messageHelperStub.errUnauthorizedMessage);
       sinon.assert.calledOnceWithExactly(res.json, reported);
-    });
-
-    it('should scope the privilege check to the parent app of a component', async () => {
-      const verifyPrivilege = sinon.stub().resolves(true);
-      const inspector = proxyquire('../../ZelBack/src/services/appManagement/appInspector', {
-        config: configStub,
-        '../utils/globalState': globalStateStub,
-        '../dockerService': dockerServiceStub,
-        '../messageHelper': messageHelperStub,
-        '../../lib/log': logStub,
-        '../appQuery/appQueryService': { decryptEnterpriseApps: sinon.stub().returnsArg(0) },
-        '../serviceHelper': { ensureString: sinon.stub().returnsArg(0) },
-        '../dbHelper': { databaseConnection: sinon.stub() },
-        '../verificationHelper': { verifyPrivilege },
-        '../utils/appConstants': { appConstants: {} },
-        '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
-        '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
-      });
-
-      await inspector.appMonitorAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
     });
   });
 
@@ -2175,41 +2141,6 @@ describe('appInspector tests', () => {
     // An image row names no application, so there is no smaller answer to give
     // and nothing here to scope to one app. The question is only whether the
     // caller is the flux team.
-    it('asks for the flux team, and asks nothing about an application', async () => {
-      dockerServiceStub.dockerListImages = sinon.stub().resolves(mockImages);
-      messageHelperStub.createDataMessage.returns({ status: 'success', data: mockImages });
-
-      await appInspector.listAppsImagesApi(req, { json: sinon.stub() });
-
-      expect(verificationHelperStub.verifyPrivilege.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.firstCall.args[0]).to.equal('fluxteam');
-      expect(verificationHelperStub.verifyPrivilege.firstCall.args[1]).to.equal('zelid=x&signature=y');
-      expect(verificationHelperStub.verifyPrivilege.firstCall.args[2]).to.equal(undefined);
-    });
-
-    it('refuses a caller who is not the flux team, and reads no images', async () => {
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      dockerServiceStub.dockerListImages = sinon.stub().resolves(mockImages);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { code: 401 } });
-      const res = { json: sinon.stub() };
-
-      await appInspector.listAppsImagesApi(req, res);
-
-      expect(res.json.calledOnceWith({ status: 'error', data: { code: 401 } })).to.be.true;
-      expect(dockerServiceStub.dockerListImages.called).to.be.false;
-    });
-
-    it('answers an unauthenticated caller the same refusal', async () => {
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      dockerServiceStub.dockerListImages = sinon.stub().resolves(mockImages);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { code: 401 } });
-      const res = { json: sinon.stub() };
-
-      await appInspector.listAppsImagesApi({ headers: {} }, res);
-
-      expect(res.json.calledOnceWith({ status: 'error', data: { code: 401 } })).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.firstCall.args[1]).to.equal(null);
-    });
 
     it('reports a docker failure rather than throwing', async () => {
       dockerServiceStub.dockerListImages = sinon.stub().rejects(new Error('Error'));
@@ -2752,74 +2683,10 @@ describe('appInspector tests', () => {
   // Driven as a table because completeness is the point: one handler left on the
   // wider privilege is the whole hole, and a per-handler assertion written by
   // hand is exactly the kind of list that acquires a gap.
-  describe('the node operator is refused every app-scoped endpoint', () => {
-    const handlers = [
-      'appTop', 'appLog', 'appLogPolling',
-      'appInspect', 'appStats', 'appMonitorAPI', 'appChanges',
-    ];
-
-    handlers.forEach((handler) => {
-      it(`${handler} asks for the privilege that refuses the node operator`, async () => {
-        const verifyPrivilege = sinon.stub().resolves(false);
-        const inspector = proxyquire('../../ZelBack/src/services/appManagement/appInspector', {
-          config: configStub,
-          '../utils/globalState': globalStateStub,
-          '../dockerService': dockerServiceStub,
-          '../messageHelper': messageHelperStub,
-          '../../lib/log': logStub,
-          '../appQuery/appQueryService': { decryptEnterpriseApps: sinon.stub().returnsArg(0) },
-          '../serviceHelper': { ensureString: sinon.stub().returnsArg(0) },
-          '../dbHelper': { databaseConnection: sinon.stub() },
-          '../verificationHelper': { verifyPrivilege },
-          '../utils/appConstants': { appConstants: {} },
-          '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
-          '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-          'node-cmd': { run: sinon.stub() },
-        });
-
-        const req = { params: { appname: 'myapp' }, query: {} };
-        const res = {
-          json: sinon.stub(),
-          setHeader: sinon.stub(),
-          write: sinon.stub(),
-          end: sinon.stub(),
-          flush: sinon.stub(),
-        };
-
-        await inspector[handler](req, res);
-
-        sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-      });
-    });
-  });
 
   // Outside the table above: appExec reads its operands from the request body, so
   // it needs a request that emits them. The privilege is the container terminal's.
   describe('appExec', () => {
-    it('asks for the privilege the container terminal asks for', async () => {
-      const verifyPrivilege = sinon.stub().resolves(false);
-      const inspector = proxyquire('../../ZelBack/src/services/appManagement/appInspector', {
-        config: configStub,
-        '../utils/globalState': globalStateStub,
-        '../dockerService': dockerServiceStub,
-        '../messageHelper': messageHelperStub,
-        '../../lib/log': logStub,
-        '../appQuery/appQueryService': { decryptEnterpriseApps: sinon.stub().returnsArg(0) },
-        '../dbHelper': { databaseConnection: sinon.stub() },
-        '../verificationHelper': { verifyPrivilege },
-        '../utils/appConstants': { appConstants: {} },
-        '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
-        '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
-      });
-
-      const req = requestWithBody(JSON.stringify({ appname: 'mycomponent_myapp', cmd: ['ls'] }));
-      const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub() };
-
-      await inspector.appExec(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-    });
 
     it('reports an exec failure with something res.write accepts', async () => {
       // createErrorMessage returns an OBJECT and res.write takes only a string

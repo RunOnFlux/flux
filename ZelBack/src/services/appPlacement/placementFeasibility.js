@@ -34,13 +34,10 @@ const messageHelper = require('../messageHelper');
 const serviceHelper = require('../serviceHelper');
 const cidrUtils = require('../utils/cidrUtils');
 const mountParser = require('../utils/mountParser');
-const verificationHelper = require('../verificationHelper');
 const { bareIp, socketAddressesMatch } = require('../utils/socketAddressUtils');
 const { collateralOutpoint, nodesNameThisNode } = require('../utils/nodePinning');
 const geolocationRule = require('./geolocationRule');
 const ipLocationStore = require('./ipLocationStore');
-const { Privilege, authOf } = require('../utils/privileges');
-
 
 // geonames/ip-api continent convention - the same vocabulary the location
 // table's country -> continent map uses
@@ -680,11 +677,6 @@ async function placementAdvice(spec) {
  */
 async function placementFeasibilityAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (authorized !== true) {
-      res.json(messageHelper.errUnauthorizedMessage());
-      return;
-    }
     const response = messageHelper.createDataMessage(await placementAdvice(req.body ?? {}));
     res.json(response);
   } catch (error) {

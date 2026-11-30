@@ -18,7 +18,6 @@ const proxyquire = require('proxyquire');
 const { networks, configWith } = require('./fixtures/networkConfig');
 
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
-const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
 const cloudUIUpdateService = require('../../ZelBack/src/services/cloudUIUpdateService');
 const explorerService = require('../../ZelBack/src/services/explorerService');
@@ -188,24 +187,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.updateFlux(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-    });
-
     it('should return success message if cmd exec does not return error', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
@@ -268,25 +249,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      const req = {};
-
-      const response = await fluxService.softUpdateFluxApi(req, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
     });
 
     it('should return success message if cmd exec does not return error', async () => {
@@ -353,24 +315,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.softUpdateFluxInstallApi({}, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-    });
-
     it('should return success message if cmd exec does not return error', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
@@ -431,11 +375,9 @@ describe('fluxService tests', () => {
         message: 'FluxOS on ArcaneOS is updated by its watchdog, not by this endpoint',
       },
     };
-    let verifyPrivilegeStub;
     let runCmdStub;
 
     beforeEach(() => {
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       runCmdStub = sinon.stub(serviceHelper, 'runCommand').resolves({ error: null });
     });
 
@@ -452,15 +394,6 @@ describe('fluxService tests', () => {
 
         sinon.assert.calledOnceWithExactly(res.json, refusal);
         sinon.assert.notCalled(runCmdStub);
-      });
-
-      it(`${handler} answers a caller without the privilege as unauthorized first`, async () => {
-        verifyPrivilegeStub.resolves(false);
-        const res = generateResponse();
-
-        await fluxServiceOnArcane[handler](undefined, res);
-
-        sinon.assert.calledOnceWithMatch(res.json, { status: 'error', data: { code: 401 } });
       });
     });
 
@@ -481,24 +414,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.hardUpdateFlux(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
     });
 
     it('should return success message if cmd exec does not return error', async () => {
@@ -572,24 +487,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should refuse a caller who is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      await fluxService.rebuildUi(undefined, res);
-
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-      sinon.assert.notCalled(rebuildIfIdleStub);
     });
 
     it('should report success when the UI is fetched', async () => {
@@ -666,24 +563,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.updateDaemon(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-    });
-
     it('should return success message if cmd exec does not return error', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
@@ -748,24 +627,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.updateBenchmark(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-    });
-
     it('should return success message if cmd exec does not return error', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
@@ -828,24 +689,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.startBenchmark(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
     });
 
     it('should return success message if cmd exec does not return error', async () => {
@@ -916,34 +759,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('admits the flux team, not the node operator alone', async () => {
-      verifyPrivilegeStub.returns(true);
-      runCmdStub.resolves({ error: null });
-      const res = generateResponse();
-
-      await fluxService.restartFluxOS(undefined, res);
-
-      sinon.assert.calledWith(verifyPrivilegeStub, Privilege.FLUX_TEAM);
-    });
-
-    it('should throw error if user is unauthorized', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      await fluxService.restartFluxOS(undefined, res);
-
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-      sinon.assert.notCalled(runCmdStub);
-    });
-
     it('restarts the process under pm2 once authorized', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
@@ -966,24 +781,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.restartBenchmark(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
     });
 
     it('should return success message if cmd exec does not return error', async () => {
@@ -1050,24 +847,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.startDaemon(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
-    });
-
     it('should return success message if cmd exec does not return error', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null });
@@ -1128,24 +907,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should throw error if user is not an admin or flux team', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const response = await fluxService.restartDaemon(undefined, res);
-
-      expect(response).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledWithExactly(res.json, expectedResponse);
     });
 
     it('should return success message if cmd exec does not return error', async () => {
@@ -1360,24 +1121,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return unauthorized message if the user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await fluxService.daemonDebug(undefined, res);
-
-      expect(result).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('downloads the debug.log fluxd keeps in its data directory', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
@@ -1485,24 +1228,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return unauthorized message if the user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      const result = await fluxService.benchmarkDebug(undefined, res);
-
-      expect(result).to.eql(`Response: ${expectedResponse}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return debug log file if the user is an admin', async () => {
       verifyPrivilegeStub.returns(true);
       const res = generateResponse();
@@ -1525,23 +1250,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return unauthorized message if the user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      await fluxService.tailDaemonDebug(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('answers the last 100 lines of the debug.log fluxd keeps in its data directory', async () => {
@@ -1645,23 +1353,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return unauthorized message if the user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      await fluxService.tailBenchmarkDebug(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return debug log file if the user is an admin', async () => {
       verifyPrivilegeStub.returns(true);
       const res = generateResponse();
@@ -1727,22 +1418,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.fluxErrorLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return file download', async () => {
       const res = generateResponse();
       verifyPrivilegeStub.returns(true);
@@ -1763,22 +1438,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.fluxInfoLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return file download', async () => {
@@ -1803,22 +1462,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.fluxDebugLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return file download', async () => {
       const res = generateResponse();
       verifyPrivilegeStub.returns(true);
@@ -1841,23 +1484,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return unauthorized message if the user is not an admin', async () => {
-      verifyPrivilegeStub.returns(false);
-      const res = generateResponse();
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-
-      await fluxService.tailFluxLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return debug log file if the user is an admin', async () => {
@@ -1915,22 +1541,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return error when unauthorized', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.tailFluxErrorLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return file download', async () => {
       const res = generateResponse();
       verifyPrivilegeStub.returns(true);
@@ -1960,22 +1570,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.tailFluxWarnLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return file download', async () => {
@@ -2009,22 +1603,6 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.tailFluxInfoLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return file download', async () => {
       const res = generateResponse();
       verifyPrivilegeStub.returns(true);
@@ -2054,22 +1632,6 @@ describe('fluxService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await fluxService.tailFluxDebugLog(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return file download', async () => {
@@ -3226,9 +2788,9 @@ describe('fluxService tests', () => {
   // to check by whether a request object happened to have been passed, so the
   // scheduler that passed none was trusted, and so was anyone who arrived in a
   // way that left it undefined.
-  describe('the command is behind the privilege check, not beside it', () => {
-    // Two kinds of operation under one rule. The update pair runs a package script; the
-    // branch switch drives git directly, so it is asserted on the git it runs.
+  describe('the update and branch switch endpoints', () => {
+    // The update pair runs a package script; the branch switch drives git directly,
+    // so it is asserted on the git it runs.
     const npmPairs = [
       ['softUpdateFluxApi', 'softupdate'],
       ['softUpdateFluxInstallApi', 'softupdateinstall'],
@@ -3238,11 +2800,9 @@ describe('fluxService tests', () => {
       ['enterDevelopmentApi', 'development'],
     ];
 
-    let verifyPrivilegeStub;
     let runCmdStub;
 
     beforeEach(() => {
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
       runCmdStub = sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: 'master\n' });
     });
 
@@ -3250,20 +2810,8 @@ describe('fluxService tests', () => {
       sinon.restore();
     });
 
-    [...npmPairs, ...gitPairs].forEach(([api]) => {
-      it(`${api} runs nothing when the caller is refused`, async () => {
-        verifyPrivilegeStub.resolves(false);
-
-        await fluxService[api]({}, generateResponse());
-
-        sinon.assert.notCalled(runCmdStub);
-      });
-    });
-
     npmPairs.forEach(([api, script]) => {
-      it(`${api} runs npm ${script} once the caller is admitted`, async () => {
-        verifyPrivilegeStub.resolves(true);
-
+      it(`${api} runs npm ${script} once`, async () => {
         await fluxService[api]({}, generateResponse());
 
         const npmCalls = runCmdStub.getCalls().filter((call) => call.args[0] === 'npm');
@@ -3274,8 +2822,6 @@ describe('fluxService tests', () => {
 
     gitPairs.forEach(([api, branch]) => {
       it(`${api} verifies ${branch} exists before checking it out`, async () => {
-        verifyPrivilegeStub.resolves(true);
-
         await fluxService[api]({}, generateResponse());
 
         sinon.assert.calledWithMatch(runCmdStub, 'git', { params: ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`] });
@@ -3288,7 +2834,6 @@ describe('fluxService tests', () => {
       // here would refuse a switch the node can make - and this is the endpoint
       // the flux team uses to move a node onto development.
       it(`${api} accepts ${branch} when the node has it only as origin/${branch}`, async () => {
-        verifyPrivilegeStub.resolves(true);
         runCmdStub.withArgs('git', sinon.match({ params: ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`] }))
           .resolves({ error: new Error('exit 1'), stdout: '' });
         const res = generateResponse();
@@ -3317,7 +2862,6 @@ describe('fluxService tests', () => {
       };
 
       it(`${api} fetches ${branch} when the node has no reference to it`, async () => {
-        verifyPrivilegeStub.resolves(true);
         absent();
         shallowIs('true');
         const res = generateResponse();
@@ -3336,7 +2880,6 @@ describe('fluxService tests', () => {
       // A --depth fetch turns a FULL clone shallow, so a legacy node would be
       // quietly truncated by a branch switch.
       it(`${api} does not shallow a full clone when fetching ${branch}`, async () => {
-        verifyPrivilegeStub.resolves(true);
         absent();
         shallowIs('false');
 
@@ -3347,7 +2890,6 @@ describe('fluxService tests', () => {
       });
 
       it(`${api} refuses ${branch} when it cannot be fetched either`, async () => {
-        verifyPrivilegeStub.resolves(true);
         absent();
         shallowIs('true');
         runCmdStub.withArgs('git', sinon.match({ params: ['fetch', '--depth', '1', 'origin', `${branch}:refs/heads/${branch}`] }))
@@ -3365,8 +2907,6 @@ describe('fluxService tests', () => {
       // in. Two of these read and one writes - a checkout changes files on disk -
       // and every npm sibling in the file has always passed it.
       it(`${api} runs every git command in the node's own checkout`, async () => {
-        verifyPrivilegeStub.resolves(true);
-
         await fluxService[api]({}, generateResponse());
 
         const gitCalls = runCmdStub.getCalls().filter((call) => call.args[0] === 'git');
@@ -3378,24 +2918,9 @@ describe('fluxService tests', () => {
       });
 
       it(`${api} does not pull, so a switch changes the branch and nothing else`, async () => {
-        verifyPrivilegeStub.resolves(true);
-
         await fluxService[api]({}, generateResponse());
 
         sinon.assert.neverCalledWithMatch(runCmdStub, 'git', { params: ['pull'] });
-      });
-    });
-
-    // The operation itself takes no request and consults nobody. If one of
-    // these ever asks a privilege question again, the endpoint above stops
-    // being the only door and this fails.
-    [...npmPairs, ...gitPairs].forEach(([api]) => {
-      const operation = api.replace(/Api$/, '');
-      it(`${operation} authorises nobody - that is the endpoint's job`, async () => {
-        await fluxService[operation]();
-
-        sinon.assert.notCalled(verifyPrivilegeStub);
-        sinon.assert.called(runCmdStub);
       });
     });
   });

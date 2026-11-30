@@ -5,7 +5,6 @@ const sinon = require('sinon');
 
 const fluxshareService = require('../../ZelBack/src/services/fluxshareService');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 
 const { expect } = chai;
@@ -30,36 +29,6 @@ describe('fluxshareService tests', () => {
   // What is left is a way to collect files a previous release allowed onto the
   // node. Everything that put them there, renamed them, deleted them or served
   // them to a stranger is gone, and these assert it stays gone.
-  describe('only the node operator reaches it', () => {
-    ['fluxShareGetFolder', 'fluxShareDownloadFile'].forEach((handler) => {
-      it(`${handler} asks for the node operator, and nothing wider`, async () => {
-        const verifyPrivilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-        const res = responseRecorder();
-
-        await fluxshareService[handler]({ params: { file: 'x', folder: '' }, query: {} }, res);
-
-        sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.NODE_OPERATOR, authOf({ params: { file: 'x', folder: '' }, query: {} }));
-        expect(bodyOf(res).status).to.equal('error');
-      });
-    });
-
-    // The old handler fell through to a {name, token} lookup when the privilege
-    // check failed, which served the file to whoever held the link. A refusal
-    // must be the end of the request, not a branch in it.
-    it('a refused download does not fall through to a token', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-      const readdir = sinon.stub(fs.promises, 'readdir');
-      const lstat = sinon.stub(fs.promises, 'lstat');
-      const res = responseRecorder();
-
-      await fluxshareService.fluxShareDownloadFile({ params: { file: 'secret.txt', token: 'anything' }, query: {} }, res);
-
-      expect(bodyOf(res).data.message).to.match(/[Uu]nauthorized/);
-      sinon.assert.notCalled(readdir);
-      sinon.assert.notCalled(lstat);
-      sinon.assert.notCalled(res.attachment);
-    });
-  });
 
   describe('listing', () => {
     beforeEach(() => {

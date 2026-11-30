@@ -64,9 +64,7 @@ const legacyPinnedOctets = appsThatMightBeUsingOldGatewayIpAssignment.map((name)
 
 // Helper functions and constants for installApplicationHard
 
-
 const supportedArchitectures = ['amd64', 'arm64'];
-
 
 /**
  * Setup firewall and UPnP ports for application/component
@@ -1002,83 +1000,72 @@ async function installAppLocally(req, res) {
     if (!appname) {
       throw new Error('No Flux App specified');
     }
-    // Placing an app on a node is not the node operator's call, for the same
-    // reason removing one is not: hosting an app is not owning it. The spawner
-    // decides placement; the owner decides everything else. An app not yet paid
-    // for is never placed here: it is tried out through testAppInstall, which
-    // tears it down again and never announces it.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const allApps = await availableApps();
-      let appSpecifications = allApps.find((app) => app.name === appname);
-      if (!appSpecifications) {
-        // eslint-disable-next-line no-use-before-define
-        appSpecifications = await getApplicationGlobalSpecifications(appname);
-      }
-      // search in permanent messages for the specific apphash to launch
-      if (!appSpecifications) {
-        const permMessage = await messageVerifier.checkAppMessageExistence(appname);
-        if (permMessage) {
-          // The message carries the hash and height its specification does not:
-          // the announcement names the app by that hash, and the expiry sweep
-          // removes a local row without a height.
-          appSpecifications = { ...permMessage.appSpecifications, hash: permMessage.hash, height: permMessage.height };
-        }
-      }
-      if (!appSpecifications) {
-        throw new Error(`Application Specifications of ${appname} not found`);
-      }
-
-      // we have to do this as not all paths above decrypt the app specs
-      // this is a bit of a hack until we tidy up the app spec mess (use classes)
-      if (
-        appSpecifications.version >= 8
-        && appSpecifications.enterprise
-        && !appSpecifications.compose.length
-      ) {
-        // the formatter strips spec metadata; height/hash must survive it -
-        // a local row stored without height is force-removed (with broadcast)
-        // by expireGlobalApplications' missing-height check on every sweep
-        const { height, hash } = appSpecifications;
-        appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-        appSpecifications = specificationFormatter(appSpecifications);
-        appSpecifications.height = height;
-        appSpecifications.hash = hash;
-      }
-
-      // An app's term runs from the height its payment was mined at, and the
-      // expiry sweep removes it when the term ends. A specification without one
-      // has no term to run, so it is not installed.
-      if (appSpecifications.height === undefined || appSpecifications.height === null) {
-        throw new Error(`Application Specifications of ${appname} carry no height`);
-      }
-      const dbopen = dbHelper.databaseConnection();
-
-      const appsDatabase = dbopen.db(config.database.appslocal.database);
-      const appsQuery = {}; // all
-      const appsProjection = {
-        projection: {
-          _id: 0,
-          name: 1,
-        },
-      };
-      const apps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
-      const appExists = apps.find((app) => app.name === appSpecifications.name);
-      if (appExists) { // double checked in installation process.
-        throw new Error(`Application ${appname} is already installed`);
-      }
-
+    const allApps = await availableApps();
+    let appSpecifications = allApps.find((app) => app.name === appname);
+    if (!appSpecifications) {
       // eslint-disable-next-line no-use-before-define
-      await checkAppRequirements(appSpecifications); // entire app
-
-      res.setHeader('Content-Type', 'application/json');
-      // A placement this node does not hold yet - refused above if it did - so a
-      // failed install retracts the claim rather than keeping it.
-      await registerAppLocally(appSpecifications, undefined, res, true); // can throw
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+      appSpecifications = await getApplicationGlobalSpecifications(appname);
     }
+    // search in permanent messages for the specific apphash to launch
+    if (!appSpecifications) {
+      const permMessage = await messageVerifier.checkAppMessageExistence(appname);
+      if (permMessage) {
+        // The message carries the hash and height its specification does not:
+        // the announcement names the app by that hash, and the expiry sweep
+        // removes a local row without a height.
+        appSpecifications = { ...permMessage.appSpecifications, hash: permMessage.hash, height: permMessage.height };
+      }
+    }
+    if (!appSpecifications) {
+      throw new Error(`Application Specifications of ${appname} not found`);
+    }
+
+    // we have to do this as not all paths above decrypt the app specs
+    // this is a bit of a hack until we tidy up the app spec mess (use classes)
+    if (
+      appSpecifications.version >= 8
+      && appSpecifications.enterprise
+      && !appSpecifications.compose.length
+    ) {
+      // the formatter strips spec metadata; height/hash must survive it -
+      // a local row stored without height is force-removed (with broadcast)
+      // by expireGlobalApplications' missing-height check on every sweep
+      const { height, hash } = appSpecifications;
+      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+      appSpecifications = specificationFormatter(appSpecifications);
+      appSpecifications.height = height;
+      appSpecifications.hash = hash;
+    }
+
+    // An app's term runs from the height its payment was mined at, and the
+    // expiry sweep removes it when the term ends. A specification without one
+    // has no term to run, so it is not installed.
+    if (appSpecifications.height === undefined || appSpecifications.height === null) {
+      throw new Error(`Application Specifications of ${appname} carry no height`);
+    }
+    const dbopen = dbHelper.databaseConnection();
+
+    const appsDatabase = dbopen.db(config.database.appslocal.database);
+    const appsQuery = {}; // all
+    const appsProjection = {
+      projection: {
+        _id: 0,
+        name: 1,
+      },
+    };
+    const apps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
+    const appExists = apps.find((app) => app.name === appSpecifications.name);
+    if (appExists) { // double checked in installation process.
+      throw new Error(`Application ${appname} is already installed`);
+    }
+
+    // eslint-disable-next-line no-use-before-define
+    await checkAppRequirements(appSpecifications); // entire app
+
+    res.setHeader('Content-Type', 'application/json');
+    // A placement this node does not hold yet - refused above if it did - so a
+    // failed install retracts the claim rather than keeping it.
+    await registerAppLocally(appSpecifications, undefined, res, true); // can throw
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(

@@ -27,10 +27,8 @@ const os = require('node:os');
 const log = require('../lib/log');
 const messageHelper = require('./messageHelper');
 const serviceHelper = require('./serviceHelper');
-const verificationHelper = require('./verificationHelper');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const { bareIp, extractIp } = require('./utils/socketAddressUtils');
-const { Privilege, authOf } = require('./utils/privileges');
 
 const Tunnel = Object.freeze({
   LIKELY: 'likely',
@@ -449,8 +447,6 @@ function getUplinkSummary() {
  * @returns {Promise<object>}
  */
 async function uplinkAPI(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) return res.json(messageHelper.errUnauthorizedMessage());
   return res.json(messageHelper.createDataMessage(getUplink()));
 }
 

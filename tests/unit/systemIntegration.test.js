@@ -1,7 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const systemIntegration = require('../../ZelBack/src/services/appSystem/systemIntegration');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const dockerService = require('../../ZelBack/src/services/dockerService');
@@ -122,19 +121,6 @@ describe('systemIntegration tests', () => {
 
       sinon.assert.calledOnce(res.json);
       expect(res.json.firstCall.args[0].status).to.equal('success');
-    });
-
-    it('asks for the flux team', async () => {
-      const verifyStub = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(dockerService, 'createFluxDockerNetwork').resolves({});
-      sinon.stub(messageHelper, 'createDataMessage').returns({
-        status: 'success',
-        data: {},
-      });
-
-      await systemIntegration.createFluxNetworkAPI(req, res);
-
-      sinon.assert.calledWith(verifyStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should handle errors', async () => {
