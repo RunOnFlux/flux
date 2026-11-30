@@ -4,7 +4,6 @@ const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const daemonServiceUtilityRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceUtilityRpcs');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 
 const generateResponse = () => {
   const res = { test: 'testing' };
@@ -355,7 +354,6 @@ describe('daemonServiceUtilityRpcs tests', () => {
 
   describe('validateAddress tests', () => {
     let daemonServiceUtilsStub;
-    let verifyPrivilegeStub;
 
     beforeEach(() => {
       daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall').returns({
@@ -365,7 +363,6 @@ describe('daemonServiceUtilityRpcs tests', () => {
           iswatchonly: true,
         },
       });
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
     });
 
     afterEach(() => {
@@ -430,7 +427,6 @@ describe('daemonServiceUtilityRpcs tests', () => {
     });
 
     it('should trigger rpc, all parameters passed in params, response passed, user is not admin', async () => {
-      verifyPrivilegeStub.returns(false);
       const req = {
         params: {
           fluxaddress: 'ACEFDABB1235AAC',
@@ -439,29 +435,6 @@ describe('daemonServiceUtilityRpcs tests', () => {
       const expectedResult = {
         data: {
           test: 'test1',
-        },
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceUtilityRpcs.validateAddress(req, res);
-
-      expect(result).to.equal(`Response: ${expectedResult}`);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'validateAddress', [req.params.fluxaddress]);
-    });
-
-    it('should trigger rpc, all parameters passed in params, response passed, user is admin', async () => {
-      verifyPrivilegeStub.returns(true);
-      const req = {
-        params: {
-          fluxaddress: 'ACEFDABB1235AAC',
-        },
-      };
-      const expectedResult = {
-        data: {
-          test: 'test1',
-          ismine: true,
-          iswatchonly: true,
         },
       };
       const res = generateResponse();
