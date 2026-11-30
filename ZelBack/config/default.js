@@ -151,6 +151,9 @@ module.exports = {
         // session revocations, each held as the signed line it was verified from until
         // what it refuses could no longer be presented (sessionGrants/sessionStores.js)
         sessionRevocations: 'sessionrevocations',
+        // each app's instructions: what its owner, the flux team or a delegate has set for it on
+        // every node holding it, as the signed lines they were verified from (appInstructions)
+        appInstructions: 'appinstructions',
       },
     },
     chainparams: {

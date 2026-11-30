@@ -8,6 +8,7 @@ const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
+const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
 const appMessageChain = require('../../ZelBack/src/services/utils/appMessageChain');
 // eslint-disable-next-line no-unused-vars
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
@@ -195,6 +196,51 @@ describe('registryManager tests', () => {
       const decision = await apply(update.appSpecifications, [update], 1010);
 
       expect(decision).to.include({ applied: false, reason: 'notInForce', governingHash: 'aa' });
+    });
+
+    describe('the app\'s instructions', () => {
+      const instructionRecords = () => database.collection(config.database.appsglobal.collections.appInstructions);
+      const counted = (hash, type, owner, height) => ({
+        hash, type, height, timestamp: height, appSpecifications: { name, hash, height, owner, expire: 100 },
+      });
+      const instruct = (registration, owner, role, change, date) => appInstructionStore.recordInstruction(
+        {
+          signer: owner, role, app: name, registration, component: null, change, force: false, hard: false, date,
+        },
+        { line: `${change} ${date}`, sig: `sig ${date}` },
+        { name, owner },
+      );
+
+      beforeEach(async () => {
+        await instructionRecords().deleteMany({});
+      });
+
+      it('an update by the same owner keeps them', async () => {
+        const registration = counted('r1', 'fluxappregister', 'alice', 900);
+        const update = counted('u1', 'fluxappupdate', 'alice', 1000);
+        await instruct('r1', 'alice', 'owner', 'stopped', 5);
+        await apply(update.appSpecifications, [registration, update], 1010);
+        expect((await appInstructionStore.instructionRecord(name)).whole.state).to.include({ value: 'stopped' });
+      });
+
+      it('a transfer keeps only the flux team\'s, for the new owner', async () => {
+        const registration = counted('r1', 'fluxappregister', 'alice', 900);
+        const transfer = counted('u1', 'fluxappupdate', 'bob', 1000);
+        await instruct('r1', 'alice', 'owner', 'stopped', 5);
+        await instruct('r1', 'alice', 'team', 'restart', 6);
+        await apply(transfer.appSpecifications, [registration, transfer], 1010);
+        const held = await appInstructionStore.instructionRecord(name);
+        expect(held.owner).to.equal('bob');
+        expect(held.whole).to.have.all.keys('restart');
+      });
+
+      it('a registration of the name again ends them', async () => {
+        const first = counted('r1', 'fluxappregister', 'alice', 900);
+        const again = counted('r2', 'fluxappregister', 'alice', 1000);
+        await instruct('r1', 'alice', 'owner', 'stopped', 5);
+        await apply(again.appSpecifications, [first, again], 1010);
+        expect(await appInstructionStore.instructionRecord(name)).to.equal(null);
+      });
     });
 
     it('leaves a row that already holds the message', async () => {
@@ -1496,6 +1542,25 @@ describe('registryManager tests', () => {
       name, owner, version: 3, hash, height, expire,
     });
 
+    it('should end the instructions of an app it expires, and keep a live app\'s', async () => {
+      await database.collection(config.database.appsglobal.collections.appInstructions).deleteMany({});
+      await database.collection(appsInformation).insertMany([spec('DeadApp', 'd', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)]);
+      const instruct = (appName) => appInstructionStore.recordInstruction(
+        {
+          signer: owner, role: 'owner', app: appName, registration: 'r', component: null, change: 'stopped', force: false, hard: false, date: 5,
+        },
+        { line: 'stopped 5', sig: 'sig 5' },
+        { name: appName, owner },
+      );
+      await instruct('DeadApp');
+      await instruct('LiveApp');
+
+      await registryManager.expireGlobalApplications();
+
+      expect(await appInstructionStore.instructionRecord('DeadApp')).to.equal(null);
+      expect(await appInstructionStore.instructionRecord('LiveApp')).to.not.equal(null);
+    });
+
     it('should expire an app past its expiry and keep a live one', async () => {
       await database.collection(appsInformation).insertMany([spec('DeadApp', 'd', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)]);
       installed = [spec('DeadApp', 'd', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)];
@@ -1729,6 +1794,24 @@ describe('registryManager tests', () => {
       await localRemovalQueue.drained();
       expect(removed).to.deep.equal(['GoneApp', 'OtherGoneApp']);
       localRemovalQueue.setRemover(null);
+    });
+
+    it('should end the instructions of every app the rebuilt registry does not hold', async () => {
+      rebuildStub.resolves([]);
+      sinon.stub(localRemovalQueue, 'queueRemovals');
+      await database.collection(config.database.appsglobal.collections.appInstructions).deleteMany({});
+      await database.collection(config.database.appsglobal.collections.appsInformation).deleteMany({ name: 'GoneApp' });
+      await appInstructionStore.recordInstruction(
+        {
+          signer: 'alice', role: 'owner', app: 'GoneApp', registration: 'r', component: null, change: 'stopped', force: false, hard: false, date: 5,
+        },
+        { line: 'stopped 5', sig: 'sig 5' },
+        { name: 'GoneApp', owner: 'alice' },
+      );
+
+      expect(await registryManager.reindexGlobalAppsInformation()).to.equal(true);
+
+      expect(await appInstructionStore.instructionRecord('GoneApp')).to.equal(null);
     });
 
     it('should resolve with nothing to remove', async () => {

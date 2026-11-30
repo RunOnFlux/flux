@@ -301,6 +301,10 @@ async function prepareDatabaseSchema() {
     { key: { expireAt: 1 }, expireAfterSeconds: 0 },
     { key: { receivedAt: 1 } },
   ]);
+  // A sync answer reads each app's instructions in the order received.
+  await dbHelper.ensureIndexes(databaseTemp.collection(config.database.appsglobal.collections.appInstructions), [
+    { key: { receivedAt: 1 } },
+  ]);
 
   await enterpriseRows.blankStoredEnterpriseSecrets(db.db(config.database.appslocal.database).collection(config.database.appslocal.collections.appsInformation));
 
