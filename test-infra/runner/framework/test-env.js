@@ -1561,6 +1561,12 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     ...n, ip: subnet.nodeIp(idx + 1), pubkey: nodeKey(keyNumber(sharedKeys, idx + 1)).pubkey,
   })).filter((n, idx) => collateralOf[idx + 1] === undefined);
   env.nodeKeyOf = (num) => nodeKey(keyNumber(sharedKeys, num));
+  // What the product judges node `num`'s hand-back turns by: the collateral it
+  // runs on and the key it signs with.
+  env.turnHolderOf = (num) => {
+    const listed = deterministicList[(collateralOf[num] ?? num) - 1];
+    return { collateral: `${listed.txhash}:${Number(listed.outidx)}`, key: env.nodeKeyOf(num).pubkey };
+  };
   await fetch(`http://${DAEMON_IP}:18232/set-node-list`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
