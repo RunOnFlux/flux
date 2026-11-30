@@ -5,7 +5,6 @@ const express = require('express');
 const request = require('supertest');
 const { SessionClient, approvalFor, buildApproval, buildDelegation, buildGrant, newNonce, p2pkhAddressOf, rawSessionSigner, signLine, signSessionRequest } = require('@runonflux/flux-spec-crypto');
 const { registerRoutes } = require('../../ZelBack/src/routeBuilder');
-const { requestBody } = require('../../ZelBack/src/services/utils/requestBody');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
 const sessionLog = require('../../ZelBack/src/services/sessionGrants/sessionLog');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
@@ -40,7 +39,6 @@ describe('the session grant route guard', () => {
     };
     app = express();
     app.set('env', 'test');
-    app.use(requestBody);
     registerRoutes(app, [
       { method: 'get', path: '/read', auth: NONE, module: handlers, fn: 'answer' },
       { method: 'post', path: '/write', auth: NONE, module: handlers, fn: 'answer' },
