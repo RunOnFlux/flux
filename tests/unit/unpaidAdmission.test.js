@@ -155,7 +155,7 @@ describe('unpaidAdmission tests', () => {
     it('refuses a version 2 frame without a collateral or a certificate in its one form', async () => {
       const data = tagged();
       const refusals = await Promise.all([
-        { from: 'c'.repeat(64) }, { cert: `${CERT.slice(0, -1)}A` }, { cert: undefined }, { pubKey: ENTRY_KEY, from: undefined },
+        { from: 'c'.repeat(64) }, { cert: CERT.slice(4) }, { cert: undefined }, { pubKey: ENTRY_KEY, from: undefined },
       ].map((fields) => unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(fields), data }, daemonHeight: TIP })));
 
       refusals.forEach((admission) => expect(admission).to.deep.equal({ refused: 'its admitting frame is malformed' }));
