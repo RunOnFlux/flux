@@ -6,7 +6,7 @@ const sinon = require('sinon');
 const { registerRoutes } = require('../../ZelBack/src/routeBuilder');
 const routeTable = require('../../ZelBack/src/routeTableV1');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
-const { PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
+const { Privilege, PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
 
 // Who may call each route. A change to who may call a route is made in the route
 // table and here together, so it is always a visible change to this list.
@@ -382,14 +382,18 @@ describe('route authorisation', () => {
     expect(declared).to.deep.equal(POLICY);
   });
 
+  // A POST naming its app reads the app from its body, so it first refuses a caller
+  // who is not signed in; this caller is signed in, and holds nothing more.
   describe('refuses a caller holding none of a route\'s privileges, before its handler runs', () => {
     routeTable.filter((route) => route.auth.privilege !== PUBLIC).forEach((route) => {
+      const declared = [route.auth.privilege].flat();
+      const signedInFirst = route.method === 'post' && route.auth.app !== undefined;
       it(keyOf(route), async () => {
-        const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+        const verify = sinon.stub(verificationHelper, 'verifyPrivilege')
+          .callsFake(async (privilege) => signedInFirst && privilege === Privilege.USER);
         const handler = sinon.stub();
         const app = express();
         app.set('env', 'test');
-        app.use(express.json());
         registerRoutes(app, [{
           ...route, guards: [], cache: undefined, limit: undefined, module: { [route.fn]: handler },
         }]);
@@ -398,9 +402,10 @@ describe('route authorisation', () => {
 
         expect(res.body.data?.message).to.equal('Unauthorized. Access denied.');
         sinon.assert.notCalled(handler);
-        expect(verify.getCalls().map((call) => call.args[0])).to.deep.equal([route.auth.privilege].flat());
+        expect(verify.getCalls().map((call) => call.args[0])).to.deep.equal(signedInFirst ? [Privilege.USER, ...declared] : declared);
         if (route.auth.app) {
-          verify.getCalls().forEach((call) => expect(call.args[2]).to.deep.equal({ appName: APP }));
+          verify.getCalls().filter((call) => call.args[0] !== Privilege.USER)
+            .forEach((call) => expect(call.args[2]).to.deep.equal({ appName: APP }));
         }
       });
     });

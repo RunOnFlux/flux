@@ -528,7 +528,7 @@ module.exports = [
   { method: 'post', path: '/zelid/checkprivilege', auth: ANYONE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
   // The rendezvous a wallet posts to, addressed by the sites that open it.
   { method: 'get', path: '/payment/paymentrequest', auth: ANYONE, module: paymentRelayService, fn: 'paymentRequest' },
-  { method: 'post', path: '/payment/verifypayment', auth: ANYONE, module: paymentRelayService, fn: 'receivePaymentCallback' },
+  { method: 'post', path: '/payment/verifypayment', bodyLimit: paymentRelayService.MAX_BODY_SIZE, auth: ANYONE, module: paymentRelayService, fn: 'receivePaymentCallback' },
   { method: 'post', path: '/daemon/createrawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'createRawTransactionPost' },
   { method: 'post', path: '/daemon/decoderawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransactionPost' },
   { method: 'post', path: '/daemon/decodescript', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeScriptPost' },

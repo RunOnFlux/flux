@@ -2,12 +2,16 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const express = require('express');
 const request = require('supertest');
-const { requestBody, MAX_BODY_BYTES, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
+const {
+  readBodyUpTo, parseBody, noBody, MAX_BODY_BYTES, BODY_IDLE_MS,
+} = require('../../ZelBack/src/services/utils/requestBody');
+
+// A route's body steps, as routeBuilder registers them on a POST route.
+const requestBody = [readBodyUpTo(MAX_BODY_BYTES), parseBody];
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
@@ -206,14 +210,50 @@ describe('requestBody', () => {
     const res = await declaring(http.createServer(answering), '/upload', MAX_BODY_BYTES + 1, 'multipart/form-data; boundary=x');
     expect(res.status, 'a multipart body was refused for a length its route streams').to.equal(200);
   });
+
+  it('refuses a body over the limit its route declares', async () => {
+    const small = express();
+    small.set('env', 'test');
+    small.post('/small', readBodyUpTo(100), parseBody, (req, res) => res.json({ body: req.body }));
+
+    expect((await request(small).post('/small').send({ a: 'x'.repeat(50) })).status).to.equal(200);
+    const over = await request(small).post('/small').send({ a: 'x'.repeat(200) });
+    expect(over.status).to.equal(413);
+    expect(over.body.data.message).to.equal('A request body is at most 100 bytes');
+  });
+
+  describe('a route that takes no body', () => {
+    const call = (headers) => {
+      const req = { headers };
+      const res = { set: sinon.stub() };
+      const next = sinon.stub();
+      noBody(req, res, next);
+      return { req, res, next };
+    };
+
+    it('reads none, and answers as for an empty body', () => {
+      const { req, res, next } = call({});
+      expect(req.body).to.deep.equal({});
+      expect(req.bodyDigest.toString('hex')).to.equal(sha256(''));
+      sinon.assert.notCalled(res.set);
+      sinon.assert.calledOnce(next);
+    });
+
+    it('closes a connection that sent one rather than read it', () => {
+      expect(call({ 'content-length': '12' }).res.set.calledWith('Connection', 'close')).to.equal(true);
+      expect(call({ 'transfer-encoding': 'chunked' }).res.set.calledWith('Connection', 'close')).to.equal(true);
+      expect(call({ 'content-length': '0' }).res.set.called).to.equal(false);
+    });
+  });
 });
 
-// The server reads every body (fluxServer.js, through requestBody); a handler
-// that reads the request stream as well waits for data that has already gone.
+// A route reads its body through requestBody (routeBuilder); a handler that reads
+// the request stream as well waits for data that has already gone.
 describe('request bodies in the source', () => {
   const root = path.join(__dirname, '../..');
-  const files = execFileSync('git', ['-C', root, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-    .split('\n').filter((f) => f.endsWith('.js'));
+  const files = fs.readdirSync(path.join(root, 'ZelBack/src'), { recursive: true })
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => path.join('ZelBack/src', f));
 
   // requestBody.js is the reader every body goes through.
   it('no handler reads the request stream for its body', () => {
