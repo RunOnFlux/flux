@@ -357,7 +357,6 @@ module.exports = [
   { method: 'post', path: '/apps/appendrestoretask', auth: app('files', true), module: advancedWorkflows, fn: 'appendRestoreTask' },
   { method: 'post', path: '/ioutils/fileupload/:type?/:appname?/:component?/:folder?/:filename?', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'uploadAppsFiles' },
   // GET PROTECTED API - Fluxnode Owner
-  { method: 'get', path: '/daemon/stop', auth: NO_APPROVAL, module: fluxService, fn: 'stopDaemon' },
   { method: 'get', path: '/daemon/listfluxnodeconf/:filter?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' },
   { method: 'get', path: '/daemon/listzelnodeconf/:filter?', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' }, // DEPRECATED
   { method: 'get', path: '/daemon/getfluxnodeoutputs', auth: NO_APPROVAL, module: daemonServiceNodeRpcs, fn: 'getFluxNodeOutputs' },
@@ -369,7 +368,6 @@ module.exports = [
   { method: 'get', path: '/zelid/loggedusers', auth: NO_APPROVAL, module: idService, fn: 'loggedUsers' }, // DEPRECATED
   { method: 'get', path: '/zelid/activeloginphrases', auth: NO_APPROVAL, module: idService, fn: 'activeLoginPhrases' }, // DEPRECATED
   { method: 'get', path: '/zelid/logoutallusers', auth: NO_APPROVAL, module: idService, fn: 'logoutAllUsers' }, // DEPRECATED
-  { method: 'get', path: '/benchmark/stop', auth: NO_APPROVAL, module: fluxService, fn: 'stopBenchmark' },
   // GET PROTECTED API - FluxTeam
   { method: 'get', path: '/daemon/start', auth: TEAM_APPROVAL, module: fluxService, fn: 'startDaemon' },
   { method: 'get', path: '/daemon/restart', auth: TEAM_APPROVAL, module: fluxService, fn: 'restartDaemon' },

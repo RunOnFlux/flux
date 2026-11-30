@@ -45,27 +45,7 @@ async function getInfo(req, res) {
   return res.json(response);
 }
 
-/**
- * To stop node daemon. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function stop(req, res) { // practically useless
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res ? res.json(response) : response;
-  }
-  const rpccall = 'stop';
-
-  response = await daemonServiceUtils.executeCall(rpccall);
-
-  return res ? res.json(response) : response;
-}
-
 module.exports = {
   help,
   getInfo,
-  stop,
 };
