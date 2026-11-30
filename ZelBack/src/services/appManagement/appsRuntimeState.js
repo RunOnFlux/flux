@@ -125,6 +125,10 @@ async function setFields(rawIdentifier, fields) {
  * @param {boolean} [opts.force] A hard kill, not a graceful stop.
  * @param {boolean} [opts.asPrimary] This node runs the component, or is
  *   committed to running it, as it is stopped.
+ * @param {number} [opts.at] When the owner's change was made, ms: an app
+ *   instruction's date, or this node's clock for a command to this node. Kept
+ *   as `operatorChangedAt`, which an app instruction dated earlier does not
+ *   override; a write without it, which no owner made, leaves the time held.
  */
 async function setOperatorStopped(identifier, stopped, opts = {}) {
   // No catch: the lock is the contract that the reconciler will not restart the
@@ -133,6 +137,7 @@ async function setOperatorStopped(identifier, stopped, opts = {}) {
   // Either way the lock moves, a start waiting on the election is settled: a
   // stop withdraws it, and a lifted lock has nothing left to wait for.
   const fields = { operatorStopped: stopped, operatorStartRequested: false };
+  if (opts.at !== undefined) fields.operatorChangedAt = opts.at;
   if (stopped) {
     // A hard kill skips the graceful shutdown window. Durable, so a crash between
     // the write and the stop cannot quietly downgrade "kill now" to a drain that
@@ -191,13 +196,14 @@ async function operatorStoppedOrThrow(rawIdentifier) {
  * reason: an unread lock answered as none would lift it.
  *
  * @param {string} rawIdentifier
+ * @param {{at?: number}} [options] - when the owner asked, ms (setOperatorStopped's `at`)
  * @returns {Promise<boolean>} Whether a lock was found and its start recorded.
  */
-async function requestOperatorStart(rawIdentifier) {
+async function requestOperatorStart(rawIdentifier, { at } = {}) {
   const identifier = canonical(rawIdentifier);
   const state = await readLock(identifier);
   if (state?.operatorStopped !== true) return false;
-  await setFields(identifier, { operatorStartRequested: true });
+  await setFields(identifier, { operatorStartRequested: true, ...(at === undefined ? {} : { operatorChangedAt: at }) });
   return true;
 }
 
