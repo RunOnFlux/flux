@@ -1,4 +1,5 @@
 const { expect } = require('chai');
+const crypto = require('node:crypto');
 const express = require('express');
 const request = require('supertest');
 const apicache = require('apicache');
@@ -12,6 +13,8 @@ const sinon = require('sinon');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { Privilege, PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
+const appInstaller = require('../../ZelBack/src/services/appLifecycle/appInstaller');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 const { NodeForm } = require('../../ZelBack/src/services/nodeRequests/nodeRequest');
 
 // apicache.clear() with no target empties the store but leaves each entry's
@@ -216,6 +219,73 @@ describe('routeBuilder', () => {
       registerRoutes(app, [{ method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' }]);
       expect((await request(app).post('/bybody?appname=shop').send({ appname: 'shop' })).body).to.deep.equal({ answered: 'answer' });
       sinon.assert.calledWith(verify, Privilege.APP_OWNER_OR_FLUX_TEAM, sinon.match.any, { appName: 'shop' });
+    });
+
+    describe('a route a signed-in caller may call only for a pending app message they sign', () => {
+      const SIGNS = Object.freeze({ privilege: [Privilege.FLUX_TEAM, Privilege.USER], signs: 'appname', teamApproval: false });
+      const OWNER = '1PendingOwner';
+      const as = (zelid) => `zelid=${zelid}&loginPhrase=p&signature=s`;
+      const signedIn = (team) => sinon.stub(verificationHelper, 'verifyPrivilege')
+        .callsFake(async (privilege) => privilege === Privilege.USER || (team && privilege === Privilege.FLUX_TEAM));
+
+      beforeEach(() => {
+        handlers.admittedAs = (req, res) => res.json({ admittedAs: req.admittedAs });
+        sinon.stub(appInstaller, 'pendingMessageSignerOf').callsFake(async (name) => (name === 'temphash' ? OWNER : null));
+      });
+
+      const route = (fn = 'admittedAs') => ({
+        method: 'get', path: '/test/:appname?', auth: SIGNS, module: handlers, fn,
+      });
+
+      it('admits the caller who signs the message the request names', async () => {
+        signedIn(false);
+        const res = await request(appWith([route()])).get('/test/temphash').set('zelidauth', as(OWNER));
+        expect(res.body).to.deep.equal({ admittedAs: Privilege.USER });
+      });
+
+      it('admits that caller through a session grant', async () => {
+        signedIn(false);
+        const app = express();
+        app.set('env', 'test');
+        // As the session grant check leaves a verified caller: with the digest its
+        // request signed, here a GET's empty body.
+        app.use((req, res, next) => {
+          req.sessionCaller = new SessionCaller({ fluxid: OWNER, team: false });
+          req.sessionContentDigest = crypto.createHash('sha256').digest();
+          next();
+        });
+        registerRoutes(app, [route()]);
+        expect((await request(app).get('/test/temphash')).body).to.deep.equal({ admittedAs: Privilege.USER });
+      });
+
+      [
+        ['another signed-in user', () => signedIn(false), '/test/temphash', as('1SomeoneElse')],
+        ['a caller who is not signed in', () => sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false), '/test/temphash', as(OWNER)],
+        ['a signed-in user naming an app no pending message is', () => signedIn(false), '/test/someCustomerApp', as(OWNER)],
+      ].forEach(([who, arrange, url, zelidauth]) => {
+        it(`refuses ${who}, without running the handler`, async () => {
+          arrange();
+          const res = await request(appWith([route('answer')])).get(url).set('zelidauth', zelidauth);
+          expect(res.body.data.message).to.equal('Unauthorized. Access denied.');
+          expect(handlers.calls).to.equal(0);
+        });
+      });
+
+      it('admits the flux team for any app', async () => {
+        signedIn(true);
+        const res = await request(appWith([route()])).get('/test/someCustomerApp').set('zelidauth', as('1Team'));
+        expect(res.body).to.deep.equal({ admittedAs: Privilege.FLUX_TEAM });
+      });
+
+      it('refuses to register a declaration of it it does not understand', () => {
+        const base = { method: 'get', path: '/x', module: handlers, fn: 'answer' };
+        [
+          { privilege: Privilege.FLUX_TEAM, signs: 'appname', teamApproval: false },
+          { privilege: [Privilege.FLUX_TEAM, Privilege.USER], signs: 'hash', teamApproval: false },
+        ].forEach((auth) => {
+          expect(() => chainFor({ ...base, auth }), JSON.stringify(auth)).to.throw(/declares no valid auth/);
+        });
+      });
     });
 
     describe('a route a Flux node calls', () => {

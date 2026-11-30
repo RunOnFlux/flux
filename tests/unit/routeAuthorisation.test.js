@@ -270,7 +270,7 @@ const POLICY = {
   'POST /apps/appexec': 'appownerorfluxteam app=appname scope=console +approval',
   'GET /apps/appremove/:appname?/:force?/:global?': 'appownerorfluxteam app=appname scope=control +approval',
   'GET /apps/installapplocally/:appname?': 'fluxteam +approval',
-  'GET /apps/testappinstall/:appname?': 'user',
+  'GET /apps/testappinstall/:appname?': 'fluxteam|user signs=appname',
   'GET /apps/createfluxnetwork': 'fluxteam +approval',
   'GET /apps/rescanglobalappsinformation/:blockheight?/:removelastinformation?': 'fluxteam +approval',
   'GET /apps/reindexglobalappsinformation': 'fluxteam +approval',
@@ -352,6 +352,7 @@ function policyOf(auth) {
     auth.scope && `scope=${auth.scope}`,
     auth.nodeForms && `node=${auth.nodeForms.join(',')}`,
     auth.nodeHolds && `holds=${auth.nodeHolds}`,
+    auth.signs && `signs=${auth.signs}`,
     auth.teamApproval && '+approval',
     auth.signedUrl && '+signedurl',
   ].filter(Boolean).join(' ');

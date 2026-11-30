@@ -503,7 +503,11 @@ module.exports = [
   // yet paid for is tried through testappinstall, which tears it down again and
   // never announces it.
   { method: 'get', path: '/apps/installapplocally/:appname?', guards: ['requireBootSettled', 'requirePolicyReady'], auth: TEAM_CHANGE, module: appInstaller, fn: 'installAppLocally' },
-  { method: 'get', path: '/apps/testappinstall/:appname?', guards: ['refuseBannedCaller', 'requireBootSettled', 'requirePolicyReady'], auth: SIGNED_IN, module: appInstaller, fn: 'testAppInstall' },
+  // Testing an app on a node: the flux team any app; its owner an app not yet paid for,
+  // addressed by the hash of the message they sign. Placing a registered app by name is
+  // not the node operator's call: the new instance would sync the customer's data to
+  // hardware the operator controls.
+  { method: 'get', path: '/apps/testappinstall/:appname?', guards: ['refuseBannedCaller', 'requireBootSettled', 'requirePolicyReady'], auth: { privilege: [Privilege.FLUX_TEAM, Privilege.USER], signs: 'appname', teamApproval: false }, module: appInstaller, fn: 'testAppInstall' },
   { method: 'get', path: '/apps/createfluxnetwork', auth: TEAM_CHANGE, module: systemIntegration, fn: 'createFluxNetworkAPI' },
   { method: 'get', path: '/apps/rescanglobalappsinformation/:blockheight?/:removelastinformation?', auth: TEAM_CHANGE, module: registryManager, fn: 'rescanGlobalAppsInformationAPI' },
   { method: 'get', path: '/apps/reindexglobalappsinformation', auth: TEAM_CHANGE, module: registryManager, fn: 'reindexGlobalAppsInformationAPI' },
