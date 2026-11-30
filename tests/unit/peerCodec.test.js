@@ -25,6 +25,8 @@ const {
   encodeRequestAppInstallingErrors,
   decodeSignedSyncRequest,
   buildSyncSignatureMessage,
+  buildSyncSignatureMessageV2,
+  encodeSignedSyncRequestV2,
   decodeSyncTimestamp,
 } = require('../../ZelBack/src/services/utils/peerCodec');
 
@@ -270,6 +272,49 @@ describe('peerCodec', () => {
       expect(() => encodeRequestTempMessages(0, testRequestTs, testPubkey, '')).to.throw('needs a signature');
       expect(() => encodeRequestTempMessages(0, testRequestTs, null, testSig)).to.throw('needs a public key');
       expect(() => encodeRequestTempMessages(0, testRequestTs, '', testSig)).to.throw('needs a public key');
+    });
+
+    describe('version 2', () => {
+      const sender = {
+        from: `${'a1'.repeat(32)}:7`,
+        to: `${'b2'.repeat(32)}:4294967295`,
+        cert: Buffer.alloc(69, 3).toString('base64'),
+      };
+      const signature = Buffer.alloc(65, 5).toString('base64');
+
+      it('decodes to its sender, its recipient, its certificate and its signature', () => {
+        const buf = encodeSignedSyncRequestV2(MSG_TYPE.REQUEST_APP_RUNNING, 1777626000000, testRequestTs, sender, signature);
+
+        expect(decodeSignedSyncRequest(buf)).to.deep.equal({
+          type: MSG_TYPE.REQUEST_APP_RUNNING,
+          sinceTimestamp: 1777626000000,
+          requestTimestamp: testRequestTs,
+          version: 2,
+          ...sender,
+          signature,
+        });
+      });
+
+      it('carries a key length of 0 where version 1 carries its key, which a version 1 decoder refuses', () => {
+        const buf = encodeSignedSyncRequestV2(MSG_TYPE.REQUEST_TEMP_MESSAGES, 0, testRequestTs, sender, signature);
+
+        expect(buf[17]).to.equal(0);
+      });
+
+      it('decodes nothing with bytes left over or missing, or another version', () => {
+        const buf = encodeSignedSyncRequestV2(MSG_TYPE.REQUEST_TEMP_MESSAGES, 0, testRequestTs, sender, signature);
+        const otherVersion = Buffer.from(buf);
+        otherVersion[18] = 3;
+
+        expect(decodeSignedSyncRequest(Buffer.concat([buf, Buffer.alloc(1)]))).to.equal(null);
+        expect(decodeSignedSyncRequest(buf.subarray(0, buf.length - 1))).to.equal(null);
+        expect(decodeSignedSyncRequest(otherVersion)).to.equal(null);
+      });
+
+      it('is signed over its version, its sender and its recipient, then what version 1 signs', () => {
+        expect(buildSyncSignatureMessageV2(0x21, 0, 5, sender.from, sender.to))
+          .to.equal(`2${sender.from}${sender.to}${buildSyncSignatureMessage(0x21, 0, 5)}`);
+      });
     });
 
     it('should encode and decode REQUEST_APP_RUNNING', () => {

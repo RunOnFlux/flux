@@ -4603,3 +4603,51 @@ describe('fluxCommunication tests', () => {
     });
   });
 });
+
+describe('verifySyncRequest in version 2', () => {
+  // eslint-disable-next-line global-require
+  const peerCodec = require('../../ZelBack/src/services/utils/peerCodec');
+  // eslint-disable-next-line global-require
+  const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
+  const OWN = `${'0a'.repeat(32)}:1`;
+  const FROM = `${'0b'.repeat(32)}:2`;
+  const peer = { key: '10.0.0.9:16127' };
+  const request = (to = OWN) => peerCodec.decodeSignedSyncRequest(peerCodec.encodeSignedSyncRequestV2(
+    peerCodec.MSG_TYPE.REQUEST_APP_RUNNING,
+    0,
+    Date.now(),
+    { from: FROM, to, cert: Buffer.alloc(69, 1).toString('base64') },
+    Buffer.alloc(65, 2).toString('base64'),
+  ));
+
+  beforeEach(() => {
+    sinon.stub(nodeCollateral, 'own').resolves(OWN);
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  it('takes a request for this node signed under a certificate of its sender\'s listed node key', async () => {
+    const certifiedSigner = sinon.stub(fluxCommunicationUtils, 'certifiedSigner').resolves({ ip: '10.0.0.9:16127' });
+    const decoded = request();
+
+    expect(await fluxCommunication.verifySyncRequest(peer, decoded)).to.equal(true);
+    expect(certifiedSigner.firstCall.args[1]).to.equal(peerCodec.buildSyncSignatureMessageV2(
+      decoded.type, decoded.sinceTimestamp, decoded.requestTimestamp, FROM, OWN,
+    ));
+  });
+
+  it('refuses a request for another node before any signature work', async () => {
+    const certifiedSigner = sinon.stub(fluxCommunicationUtils, 'certifiedSigner').resolves({ ip: '10.0.0.9:16127' });
+
+    expect(await fluxCommunication.verifySyncRequest(peer, request(`${'0c'.repeat(32)}:1`))).to.equal(false);
+    expect(certifiedSigner.called).to.equal(false);
+  });
+
+  it('refuses a request no listed node\'s certified runtime key signed', async () => {
+    sinon.stub(fluxCommunicationUtils, 'certifiedSigner').resolves(null);
+
+    expect(await fluxCommunication.verifySyncRequest(peer, request())).to.equal(false);
+  });
+});
