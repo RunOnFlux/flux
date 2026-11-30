@@ -1,0 +1,119 @@
+/*
+ * On a network whose floor reads version 2, a version 2 request is good at the
+ * node it names alone: the node it names takes it, another node refuses it, and
+ * an addressed route refuses one that names nobody. A node whose fluxd does not
+ * certify holds no certificate, signs in version 1 as the release before does,
+ * and every node takes what it announces.
+ *
+ * The requests are made here, as a node makes them: a fresh runtime key under a
+ * certificate the listed node key signed for the sender's collateral, so each is
+ * refused at the recipient check alone. The route is /flux/keepupnpportsopen,
+ * which answers 401 for a body it cannot verify and goes on to the caller's
+ * ports for one it can.
+ *
+ * Out of reach: a node whose fluxd stops certifying while it runs; a certificate
+ * past its expiry (unit tests, runtimeKey.test.js).
+ */
+import { describe, it, before, after } from 'mocha';
+import { expect } from 'chai';
+import { createTestEnv } from '../framework/test-env.js';
+import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import { buildSeedableApp } from '../framework/seed-helper.js';
+import { getSubnetConfig } from '../framework/subnet-config.js';
+import { version2Request } from '../framework/runtime-key.js';
+import { waitFor } from '../framework/wait.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+
+const NODES = 5;
+const REAL = [0, 1, 2, 3, 4];
+// fluxd certifies on every node but this one.
+const UNCERTIFIED = 4;
+const CERTIFYING = REAL.filter((i) => i !== UNCERTIFIED);
+// The request's sender, the node it names, and a node it does not name.
+const SENDER = 1;
+const NAMED = 3;
+const OTHER = 2;
+// minimumFluxOSAllowedVersion in ZelBack/config/networks/mainnet.js.
+const FLOOR = '8.22.0';
+// How long every other node has to take one of a node's announcements.
+const HEARD_MS = 180000;
+
+describe('a version 2 request is good at the node it names, and an uncertified node is heard', function () {
+  let env;
+  const subnet = getSubnetConfig();
+
+  dumpLogsOnFailure(() => env);
+
+  const counter = async (i, name, ...path) => {
+    let node = (await env.clients[i].getTestCounters())[name];
+    for (const key of path) node = node?.[key];
+    return node ?? 0;
+  };
+  const collateralOf = (i) => env.turnHolderOf(i + 1).collateral;
+
+  // A keep-alive request from SENDER, for `to`, posted to node `at`: the status it answers.
+  const keepAliveAt = async (at, to) => {
+    const body = await version2Request({
+      collateral: collateralOf(SENDER),
+      nodePrivkey: env.nodeKeyOf(SENDER + 1).privkey,
+      to,
+      fields: { apiPort: 16127, ports: [16127], timestamp: Math.floor(Date.now() / 1000) },
+    });
+    const res = await env.clients[at].request('POST', '/flux/keepupnpportsopen', { body });
+    return res.status;
+  };
+
+  before(async function () {
+    this.timeout(600000);
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: NODES,
+      certifyingNodes: CERTIFYING,
+      configOverrides: { runtimeKeySignsFrom: FLOOR },
+    });
+    await bootAndPeer(env);
+    await waitFor(async () => (await Promise.all(CERTIFYING.map((i) => env.clients[i].getTestState('runtimeKey'))))
+      .every((s) => s?.certified === true), { timeout: 120000, interval: 2000, label: 'every certifying node certified' });
+  });
+
+  after(async function () {
+    this.timeout(60000);
+    await env?.teardown();
+  });
+
+  it('a request is taken by the node it names', async function () {
+    this.timeout(30000);
+    expect(await keepAliveAt(NAMED, collateralOf(NAMED))).to.not.equal(401);
+  });
+
+  it('a request for one node is refused by another', async function () {
+    this.timeout(30000);
+    expect(await keepAliveAt(OTHER, collateralOf(NAMED))).to.equal(401);
+  });
+
+  it('a request that names no node is refused by an addressed route', async function () {
+    this.timeout(30000);
+    expect(await keepAliveAt(NAMED, undefined)).to.equal(401);
+  });
+
+  it('a node whose fluxd does not certify signs in version 1, and every node takes its announcement', async function () {
+    this.timeout(HEARD_MS + 60000);
+    expect(await env.clients[UNCERTIFIED].getTestState('runtimeKey')).to.include({ certified: false });
+    const peers = REAL.filter((i) => i !== UNCERTIFIED);
+    const before = {
+      v1: await counter(UNCERTIFIED, 'signer:version', '1'),
+      v2: await counter(UNCERTIFIED, 'signer:version', '2'),
+    };
+    const marks = REAL.map((i) => env.clients[i].getLastEventId());
+    const app = await buildSeedableApp({ env, name: `e2euncert${Date.now()}`, instances: 1 });
+    await installOnNodes(env, app, [UNCERTIFIED]);
+    await Promise.all(peers.map((i) => env.clients[i].waitForEvent(
+      'network:apprunning',
+      (d) => d.ip?.split(':')[0] === subnet.nodeIp(UNCERTIFIED + 1) && (d.apps ?? []).some((a) => a?.name === app.spec.name),
+      HEARD_MS,
+      { afterId: marks[i] },
+    )));
+    expect(await counter(UNCERTIFIED, 'signer:version', '1'), 'it signed in version 1').to.be.above(before.v1);
+    expect(await counter(UNCERTIFIED, 'signer:version', '2'), 'it signed in version 2').to.equal(before.v2);
+  });
+});

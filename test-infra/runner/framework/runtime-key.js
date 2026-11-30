@@ -59,3 +59,25 @@ export async function version2Broadcast({ collateral, certifiedBy, data }) {
     version: 2, timestamp, from: collateral, cert, signature, data,
   });
 }
+
+/**
+ * A version 2 request body from the node at `collateral`, for the node whose
+ * collateral is `to` (none named where it is undefined): `fields`, then who signed
+ * it, then a fresh runtime key's signature over all of that as JSON, under a
+ * certificate `nodePrivkey` made.
+ * @param {{collateral: string, nodePrivkey: string, to?: string, fields: object}} what
+ * @returns {Promise<object>}
+ */
+export async function version2Request({
+  collateral, nodePrivkey, to, fields,
+}) {
+  const runtime = freshKey();
+  const cert = await certificate({
+    collateral, runtimeKey: runtime.pubkey, nodePrivkey, notAfter: Math.floor(Date.now() / 1000) + 3600,
+  });
+  const body = {
+    ...fields, version: 2, from: collateral, cert, ...(to !== undefined && { to }),
+  };
+  const signature = await signBtcMessage(JSON.stringify(body), runtime.privkey);
+  return { ...body, signature };
+}
