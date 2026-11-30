@@ -8,6 +8,7 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "express": "^4.21.2"
+    "express": "^4.21.2",
+    "secp256k1": "~5.0.1"
   }
 }

@@ -381,6 +381,36 @@ export async function resetNodeList() {
 
 // -- Node tier --
 
+/**
+ * The nodes at `ips` have a fluxd that certifies FluxOS's runtime key
+ * (`certifyruntimekey`), as fluxd does from the identity release.
+ * @param {string[]} ips
+ */
+export async function setCertifying(ips) {
+  return post('/certifying', { ips });
+}
+
+/**
+ * The node at `ip`'s owner sets new keys: `privkey` (hex) is listed as the node's
+ * pending node key from the current height, and fluxd certifies under it beside
+ * the key in force.
+ * @param {string} ip
+ * @param {string} privkey
+ * @returns {Promise<{ip: string, pending_node_pubkey: string, since: number}>}
+ */
+export async function setPendingNodeKey(ip, privkey) {
+  return post(`/node-key/${ip}/pending`, { privkey });
+}
+
+/**
+ * The node at `ip`'s pending node key comes into force: the list shows it.
+ * @param {string} ip
+ * @returns {Promise<{ip: string, node_pubkey: string, height: number}>}
+ */
+export async function bringNodeKeyIntoForce(ip) {
+  return post(`/node-key/${ip}/in-force`);
+}
+
 export async function setNodeTier(ip, tier) {
   return post(`/node-tier/${ip}`, { tier });
 }
