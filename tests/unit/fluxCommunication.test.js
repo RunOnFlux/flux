@@ -1909,7 +1909,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should close the connection with ip given in query if it exists', async () => {
@@ -1942,7 +1942,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue a warning if a connection does not exist', async () => {
@@ -1974,7 +1974,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if ip is not provided', async () => {
@@ -2006,7 +2006,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if user is unauthorized', async () => {
@@ -2093,7 +2093,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should close the connection with ip given in query if it exists', async () => {
@@ -2126,7 +2126,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should issue a warning if a connection does not exist', async () => {
@@ -2156,7 +2156,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if ip is not provided', async () => {
@@ -2188,7 +2188,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if user is unauthorized', async () => {
@@ -2217,7 +2217,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
   });
 
@@ -2953,7 +2953,7 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.addPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedMessage);
-      sinon.assert.calledOnceWithExactly(verificationStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationStub, Privilege.FLUX_TEAM, authOf(req));
     });
   });
 

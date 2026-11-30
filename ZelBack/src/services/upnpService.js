@@ -859,7 +859,7 @@ async function unmapManualEntry(client, port) {
  */
 async function mapPortApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     if (authorized) {
       let { port } = req.params;
       port = port || req.query.port;
@@ -892,7 +892,7 @@ async function mapPortApi(req, res) {
  */
 async function removeMapPortApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
     if (authorized) {
       let { port } = req.params;
       port = port || req.query.port;

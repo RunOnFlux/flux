@@ -18,6 +18,7 @@ const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const log = require('../../ZelBack/src/lib/log');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 describe('appController tests', () => {
   after(releaseMongo);
@@ -1564,6 +1565,21 @@ describe('appController tests', () => {
       sinon.assert.calledOnceWithExactly(runHere, 'TestApp', true);
       sinon.assert.calledOnce(axiosStub);
       sinon.assert.calledWith(axiosStub, `http://${otherNode}/apps/redeploy/TestApp/true`);
+    });
+
+    it('runs a grant-authenticated caller\'s command here and sends it to no other node', async () => {
+      sinon.stub(dbHelper, 'findInDatabase').resolves([
+        { ip: thisNode, name: 'TestApp' },
+        { ip: otherNode, name: 'TestApp' },
+      ]);
+      const axiosStub = sinon.stub(axios, 'get').resolves({ status: 200 });
+      const runHere = sinon.stub().resolves();
+      const caller = new SessionCaller({ fluxid: '1Owner', team: false, scope: 'control' });
+
+      await appController.executeAppGlobalCommand('TestApp', 'apprestart', caller, undefined, runHere);
+
+      sinon.assert.calledOnceWithExactly(runHere, 'TestApp', undefined);
+      sinon.assert.notCalled(axiosStub);
     });
 
     it('leaves this node out when the caller gives no share for it', async () => {
