@@ -171,6 +171,19 @@ export async function postRevocation(client, signed) {
   });
 }
 
+/**
+ * A multipart body as a browser sends files: each under its own name, as the upload
+ * route reads them. Built through FormData, so its bytes are the ones fetch would send.
+ * @param {Record<string, string|Uint8Array>} files - name to contents
+ * @returns {Promise<{bytes: Uint8Array, contentType: string}>}
+ */
+export async function multipartBody(files) {
+  const form = new FormData();
+  for (const [name, contents] of Object.entries(files)) form.append(name, new Blob([contents]), name);
+  const encoded = new Response(form);
+  return { bytes: new Uint8Array(await encoded.arrayBuffer()), contentType: encoded.headers.get('content-type') };
+}
+
 /** @returns {object} a session key no grant names */
 export function strayKey() {
   return rawSessionSigner('Ed25519', new Uint8Array(randomBytes(32)));
