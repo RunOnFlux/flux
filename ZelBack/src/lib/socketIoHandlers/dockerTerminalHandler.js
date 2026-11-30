@@ -1,5 +1,3 @@
-const verificationHelper = require('../../services/verificationHelper');
-const { Privilege, authOfSocket } = require('../../services/utils/privileges');
 const dockerService = require('../../services/dockerService');
 const serviceHelper = require('../../services/serviceHelper');
 const { trackTerminalSession } = require('../../services/analyticsService');
@@ -92,26 +90,10 @@ async function dockerTerminalHandler(socket) {
   };
 
   socket.on('exec', async (zelidauth, nameOrId, dockerCmd, dockerEnv, dockerUser) => {
-    // Ahead of everything: the five arguments are whatever the client serialised,
-    // and nothing upstream makes them strings the way node's http parser does for
-    // a header.
-    //
-    // nameOrId is split to name the app below, and a throw in an async socket.io
-    // listener is a rejection nobody handles - it reached apiServer's
-    // uncaughtException handler and exited the node.
-    //
-    // zelidauth is refused here rather than at verifyPrivilege, which throws a
-    // TypeError for a non-string on purpose: that TypeError says our own code
-    // wired the call wrongly, and it cannot go on meaning that while any
-    // stranger can raise it on demand.
+    // The socket server has admitted the caller for the app nameOrId names
+    // (socketEventTable).
     if (typeof nameOrId !== 'string') {
       socket.emit('error', 'No container specified.');
-      return;
-    }
-    // A grant-authenticated connection's caller is the one its handshake proved
-    // (sessionSockets); any other carries zelidauth with each event.
-    if (!socket.data?.sessionCaller && typeof zelidauth !== 'string') {
-      socket.emit('error', 'Not authorized.');
       return;
     }
     // Analytics takes the zelidauth this event was authorised by, and none from a
@@ -142,22 +124,6 @@ async function dockerTerminalHandler(socket) {
     const analyticsAppName = parts.length > 1 ? mainAppName : mainAppName.replace(/^(zel|flux)/, '');
 
     try {
-      // Authorise BEFORE touching Docker: the lookup below is a remote-controlled
-      // operation on an attacker-supplied name, and must not be reachable by an
-      // unauthenticated caller.
-      //
-      // Through verifyPrivilege like every other caller, so this shell carries a
-      // privilege a sweep can find. Reaching the verifier directly is what once
-      // hid an interactive root shell from a search for the privilege it needed.
-      const authorized = await verificationHelper.verifyPrivilege(
-        Privilege.APP_OWNER_OR_FLUX_TEAM,
-        authOfSocket(socket, zelidauth),
-        { appName: mainAppName },
-      );
-      if (authorized !== true) {
-        abandonSetup('Not authorized.');
-        return;
-      }
       // getDockerContainerByIdOrName throws `Container <name> not found` when the
       // container is absent, so this rejects rather than returning null. An
       // unreachable daemon rejects here too and reaches the client as the same
