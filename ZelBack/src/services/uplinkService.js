@@ -449,7 +449,7 @@ function getUplinkSummary() {
  * @returns {Promise<object>}
  */
 async function uplinkAPI(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
   if (authorized !== true) return res.json(messageHelper.errUnauthorizedMessage());
   return res.json(messageHelper.createDataMessage(getUplink()));
 }

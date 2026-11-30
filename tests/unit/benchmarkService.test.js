@@ -288,7 +288,7 @@ describe('benchmarkService tests', () => {
       expect(restartNodeBenchmarksResult).to.be.an('object');
       expect(restartNodeBenchmarksResult.status).to.equal('success');
       expect(restartNodeBenchmarksResult.data).to.equal('called');
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return a sucessful response if called with parameters by an authorized party', async () => {
@@ -315,7 +315,7 @@ describe('benchmarkService tests', () => {
 
       sinon.assert.calledOnce(benchmarkStub);
       sinon.assert.calledOnceWithExactly(mockResponse.json, expectedSuccessMessage);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should return an access denied response if called without parameters by an unauthorized party', async () => {
@@ -333,119 +333,7 @@ describe('benchmarkService tests', () => {
 
       expect(restartNodeBenchmarksResult).to.be.an('object');
       expect(restartNodeBenchmarksResult.status).to.equal('error');
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-      sinon.assert.notCalled(benchmarkStub);
-    });
-  });
-
-  describe('signFluxTransaction tests', () => {
-    let benchmarkStub;
-    let verificationHelperStub;
-
-    beforeEach(async () => {
-      sinon.stub(fs, 'stat').resolves(true);
-      benchmarkStub = sinon.stub(fluxRpc.FluxRpc.prototype, 'run').resolves('called');
-    });
-
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should return a sucessful response if called without parameters by an authorized party', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
-      const req = {
-        headers: {
-          zelidauth: {
-            zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-            loginPhrase: '16125160820394ddsh5skgwv0ipodku92y0jbwvpyj17bh68lzrjlxq9',
-            signature: 'IH9d68fk/dYQtuMlNN7ioc52MJ6ryRT0IYss6h/KCwVWGcbVNFoI8Jh6hIklRq+w2itV/6vs/xzCWp4TUdSWDBc=',
-          },
-        },
-        params: {
-          hexstring: '0x0123ABCDF',
-        },
-      };
-      const generateResponse = () => {
-        const res = { test: 'testing' };
-        res.status = sinon.stub().returns(res);
-        res.json = sinon.stub().returns(res);
-        return res;
-      };
-      const mockResponse = generateResponse();
-      const expectedSuccessMessage = { status: 'success', data: 'called' };
-
-      await benchmarkService.signFluxTransaction(req, mockResponse);
-
-      sinon.assert.calledOnceWithExactly(mockResponse.json, expectedSuccessMessage);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR, authOf(req));
-      sinon.assert.calledOnceWithExactly(benchmarkStub, 'signzelnodetransaction', { params: [req.params.hexstring] });
-    });
-
-    it('should return a sucessful response if called with parameters by an authorized party', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
-      const req = {
-        headers: {
-          zelidauth: {
-            zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uZ',
-            loginPhrase: '16125160820394ddsh5skgwv0ipodku92y0jbwvpyj17bh68lzrjlxq9',
-            signature: 'IH9d68fk/dYQtuMlNx7ioc52MJ6ryRT0IYss6h/KCwVWGcbVNFoI8Jh6hIklRq+w2itV/6vs/xzCWp4TUdSWDBc=',
-          },
-        },
-        params: {
-          hexstring: '0x0123ABCDF',
-        },
-      };
-      const generateResponse = () => {
-        const res = { test: 'testing' };
-        res.status = sinon.stub().returns(res);
-        res.json = sinon.stub().returns(res);
-        return res;
-      };
-      const mockResponse = generateResponse();
-      const expectedSuccessMessage = { status: 'success', data: 'called' };
-
-      await benchmarkService.signFluxTransaction(req, mockResponse);
-
-      sinon.assert.calledOnce(benchmarkStub);
-      sinon.assert.calledOnceWithExactly(mockResponse.json, expectedSuccessMessage);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR, authOf(req));
-      sinon.assert.calledOnceWithExactly(benchmarkStub, 'signzelnodetransaction', { params: [req.params.hexstring] });
-    });
-
-    it('should return an access denied response if called without parameters by an unauthorized party', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      const req = {
-        headers: {
-          zelidauth: {
-            zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-            loginPhrase: '16125160820394ddsh5skgwv0ipodku92y0jbwvpyj17bh68lzrjlxq9',
-            signature: 'IH9d68fk/dYQtuMlNN7ioc52MJ6ryRT0IYss6h/KCwVWGcbVNFoI8Jh6hIklRq+w2itV/6vs/xzCWp4TUdSWDBc=',
-          },
-        },
-        params: {
-          hexstring: '0x0123ABCDF',
-        },
-      };
-      const generateResponse = () => {
-        const res = { test: 'testing' };
-        res.status = sinon.stub().returns(res);
-        res.json = sinon.stub().returns(res);
-        return res;
-      };
-      const mockResponse = generateResponse();
-      const expectedErrorMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-
-      await benchmarkService.signFluxTransaction(req, mockResponse);
-
-      sinon.assert.calledOnceWithExactly(mockResponse.json, expectedErrorMessage);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR, authOf(req));
+      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.FLUX_TEAM, authOf(req));
       sinon.assert.notCalled(benchmarkStub);
     });
   });

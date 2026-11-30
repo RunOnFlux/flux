@@ -17,7 +17,7 @@ async function debugHandler(socket) {
   // authDetails is the query string the client sent, which is the same form a
   // zelidauth header takes. There is no request here to take it from, and there
   // never was - the one this built existed only to fit a signature.
-  const ok = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authDetails)
+  const ok = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authDetails)
     .catch((error) => {
       // A throw in a socket.io listener is unhandled and takes the process down.
       log.error(error);

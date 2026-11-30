@@ -124,7 +124,7 @@ describe('systemIntegration tests', () => {
       expect(res.json.firstCall.args[0].status).to.equal('success');
     });
 
-    it('should verify adminandfluxteam privilege', async () => {
+    it('asks for the flux team', async () => {
       const verifyStub = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       sinon.stub(dockerService, 'createFluxDockerNetwork').resolves({});
       sinon.stub(messageHelper, 'createDataMessage').returns({
@@ -134,7 +134,7 @@ describe('systemIntegration tests', () => {
 
       await systemIntegration.createFluxNetworkAPI(req, res);
 
-      sinon.assert.calledWith(verifyStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
+      sinon.assert.calledWith(verifyStub, Privilege.FLUX_TEAM, authOf(req));
     });
 
     it('should handle errors', async () => {

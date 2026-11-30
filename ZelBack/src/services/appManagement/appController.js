@@ -133,9 +133,13 @@ async function runGlobalCommandHere(runHere, appname, paramA) {
  * unless its router supports hairpinning, so this node's share runs in process
  * through runHere instead. Without runHere, this node is left out.
  *
+ * A grant-authenticated caller's command runs here and is sent to no other node:
+ * its grant is signed for this node alone, and its client signs one request for
+ * each node it addresses.
+ *
  * @param {string} appname - Application name
  * @param {string} command - Command to execute
- * @param {string} zelidauth - Authorization header
+ * @param {string|import('../sessionGrants/sessionCaller').SessionCaller} zelidauth - `authOf(req)`
  * @param {string} [paramA] - Additional parameter to append to URL
  * @param {Function} [runHere] - This node's share, called as runHere(appname, paramA)
  * @returns {Promise<void>}
@@ -147,6 +151,11 @@ async function executeAppGlobalCommand(appname, command, zelidauth, paramA, runH
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
     const localIp = extractIp(localSocketAddr);
     const localPort = extractPort(localSocketAddr);
+    if (typeof zelidauth !== 'string') {
+      const holdsHere = locations.some((instance) => extractIp(instance.ip) === localIp && extractPort(instance.ip) === localPort);
+      if (holdsHere && runHere) runGlobalCommandHere(runHere, appname, paramA);
+      return;
+    }
     // eslint-disable-next-line no-restricted-syntax
     for (const appInstance of locations) {
       const instanceIp = extractIp(appInstance.ip);
