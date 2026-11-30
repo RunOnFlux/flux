@@ -123,6 +123,35 @@ describe('routeBuilder', () => {
       expect(verify.getCalls().map((call) => call.args[2])).to.deep.equal([{ appName: 'shop' }, { appName: 'shop' }, { appName: 'shop' }]);
     });
 
+    it('refuses a request naming its app in two places with different values, without checking or running the handler', async () => {
+      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      const app = express();
+      app.set('env', 'test');
+      app.use(express.json());
+      registerRoutes(app, [
+        { method: 'get', path: '/apps/:appname', auth: OWNER, module: handlers, fn: 'answer' },
+        { method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' },
+      ]);
+      const answers = [
+        await request(app).get('/apps/shop?appname=other'),
+        await request(app).post('/bybody?appname=shop').send({ appname: 'other' }),
+        await request(app).get('/apps/fluxweb_shop?appname=shop'),
+      ];
+      answers.forEach((res) => expect(res.body.data.message).to.equal('Unauthorized. Access denied.'));
+      sinon.assert.notCalled(verify);
+      expect(handlers.calls, 'the handler ran').to.equal(0);
+    });
+
+    it('admits a request naming its app in two places with the same value', async () => {
+      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      const app = express();
+      app.set('env', 'test');
+      app.use(express.json());
+      registerRoutes(app, [{ method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' }]);
+      expect((await request(app).post('/bybody?appname=shop').send({ appname: 'shop' })).body).to.deep.equal({ answered: 'answer' });
+      expect(verify.firstCall.args[2]).to.deep.equal({ appName: 'shop' });
+    });
+
     it('lets anyone call a public route, checking nothing', async () => {
       const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
       const app = appWith([{ method: 'get', path: '/open', auth: NONE, module: handlers, fn: 'answer' }]);
