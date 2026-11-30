@@ -1,7 +1,5 @@
 const messageHelper = require('../messageHelper');
-const verificationHelper = require('../verificationHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
-const { Privilege, authOf } = require('../utils/privileges');
 
 let response = messageHelper.createErrorMessage();
 
@@ -24,7 +22,7 @@ async function help(req, res) {
 }
 
 /**
- * To get info on daemon version and RPC port. Only accessible by admins.
+ * To get info on daemon version and RPC port.
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {object} Message.
@@ -33,16 +31,10 @@ async function getInfo(req, res) {
   const rpccall = 'getInfo';
 
   response = await daemonServiceUtils.executeCall(rpccall);
-  if (!res) {
-    delete response.data.balance;
-    return response;
-  }
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
-    delete response.data.balance;
-  }
+  // The node's wallet balance is the node's own business, and nobody else's.
+  if (response.data) delete response.data.balance;
 
-  return res.json(response);
+  return res ? res.json(response) : response;
 }
 
 module.exports = {
