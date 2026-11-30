@@ -1,0 +1,128 @@
+/*
+ * A running node whose owner sets new keys is heard through the change, without a
+ * restart: fluxd certifies its runtime key under the pending node key beside the
+ * one in force, the node signs under the pending key's certificate once that key
+ * has been listed for KEY_CHANGE_SPREAD_BLOCKS, and keeps signing once the key
+ * comes into force. No peer refuses anything it signs at any step.
+ *
+ * The fleet certifies and its floor reads version 2 (`runtimeKeySignsFrom` set to
+ * the harness's floor), as in 4701. The subject's announcements are what is
+ * heard: each step installs an app on it and waits for every other node to take
+ * the announcement.
+ *
+ * Out of reach: fluxd brings a pending key into force KEY_CHANGE_WAIT_BLOCKS
+ * (3,000) after it was set; the stub does it on command, so this proves what the
+ * node and its peers do at each step, not fluxd's wait. That a message signed
+ * under the old node key outlives no peer's acceptance across the wait is the
+ * product's unit test (keyChangeWait.test.js).
+ */
+import { describe, it, before, after } from 'mocha';
+import { expect } from 'chai';
+import { createTestEnv } from '../framework/test-env.js';
+import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import { buildSeedableApp } from '../framework/seed-helper.js';
+import { getSubnetConfig } from '../framework/subnet-config.js';
+import { setPendingNodeKey, bringNodeKeyIntoForce } from '../framework/daemon-control.js';
+import { fluxosPid } from '../framework/container.js';
+import { freshKey } from '../framework/runtime-key.js';
+import { waitFor } from '../framework/wait.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+
+const NODES = 5;
+const REAL = [0, 1, 2, 3, 4];
+const SUBJECT = 2;
+// minimumFluxOSAllowedVersion in ZelBack/config/networks/mainnet.js.
+const FLOOR = '8.22.0';
+// runtimeKey.js: CHECK_MS, the certificate looked at once a minute; and
+// KEY_CHANGE_SPREAD_BLOCKS of the harness's 5 s blocks.
+const CERTIFICATE_LOOK_MS = 60 * 1000;
+const SPREAD_MS = 20 * 5 * 1000;
+
+describe('a running node whose keys change is heard through the change, unrestarted', function () {
+  let env;
+  const subnet = getSubnetConfig();
+  const subjectIp = subnet.nodeIp(SUBJECT + 1);
+  const newKey = freshKey();
+  let refusedAtStart;
+  let pidAtStart;
+  let appCount = 0;
+
+  dumpLogsOnFailure(() => env);
+
+  const counter = async (i, name, ...path) => {
+    let node = (await env.clients[i].getTestCounters())[name];
+    for (const key of path) node = node?.[key];
+    return node ?? 0;
+  };
+  const refused = () => Promise.all(REAL.map((i) => counter(i, 'broadcast:verified', 'v2', 'badSignature')));
+  const state = () => env.clients[SUBJECT].getTestState('runtimeKey');
+
+  // The subject announces a new app; every other node takes the announcement.
+  const heardFromSubject = async () => {
+    appCount += 1;
+    const marks = REAL.map((i) => env.clients[i].getLastEventId());
+    const app = await buildSeedableApp({ env, name: `e2erk${appCount}x${Date.now()}`, instances: 1 });
+    await installOnNodes(env, app, [SUBJECT]);
+    await Promise.all(REAL.filter((i) => i !== SUBJECT).map((i) => env.clients[i].waitForEvent(
+      'network:apprunning',
+      (d) => d.ip?.split(':')[0] === subjectIp && (d.apps ?? []).some((a) => a?.name === app.name),
+      180000,
+      { afterId: marks[i] },
+    )));
+  };
+
+  before(async function () {
+    this.timeout(600000);
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: NODES,
+      certifyingNodes: REAL,
+      configOverrides: { runtimeKeySignsFrom: FLOOR },
+    });
+    await bootAndPeer(env);
+    await waitFor(async () => (await Promise.all(REAL.map((i) => env.clients[i].getTestState('runtimeKey'))))
+      .every((s) => s?.certified === true), { timeout: 120000, interval: 2000, label: 'every node certified' });
+    expect((await state()).signsUnder, 'the subject signs under its listed key').to.equal(env.nodeKeyOf(SUBJECT + 1).pubkey);
+    refusedAtStart = await refused();
+    pidAtStart = await fluxosPid(env.clients[SUBJECT].container);
+  });
+
+  after(async function () {
+    this.timeout(60000);
+    await env?.teardown();
+  });
+
+  it('a pending node key is certified beside the one in force, and the node still signs under the one in force', async function () {
+    this.timeout(CERTIFICATE_LOOK_MS * 3);
+    await setPendingNodeKey(subjectIp, newKey.privkey);
+    await waitFor(async () => (await state())?.pendingNodeKey === newKey.pubkey, {
+      timeout: CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject holds the pending key\'s certificate',
+    });
+    expect((await state()).signsUnder).to.equal(env.nodeKeyOf(SUBJECT + 1).pubkey);
+    await heardFromSubject();
+  });
+
+  it('once the pending key has been listed for twenty blocks the node signs under it, and every peer takes it', async function () {
+    this.timeout(SPREAD_MS + CERTIFICATE_LOOK_MS * 4);
+    await waitFor(async () => (await state())?.signsUnder === newKey.pubkey, {
+      timeout: SPREAD_MS + CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject signs under the pending key',
+    });
+    await heardFromSubject();
+  });
+
+  it('once the key comes into force the node keeps signing under it, unrestarted, and every peer takes it', async function () {
+    this.timeout(CERTIFICATE_LOOK_MS * 5);
+    await bringNodeKeyIntoForce(subjectIp);
+    await waitFor(async () => {
+      const s = await state();
+      return s?.nodeKey === newKey.pubkey && s?.pendingNodeKey === null && s?.signsUnder === newKey.pubkey;
+    }, { timeout: CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject\'s certificate is the new key\'s' });
+    await heardFromSubject();
+    expect(await fluxosPid(env.clients[SUBJECT].container), 'FluxOS on the subject restarted').to.equal(pidAtStart);
+  });
+
+  it('no node refused a version 2 message at any step', async function () {
+    this.timeout(30000);
+    expect(await refused()).to.deep.equal(refusedAtStart);
+  });
+});
