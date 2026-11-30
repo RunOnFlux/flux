@@ -63,7 +63,9 @@ const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.he
  * signed forms it accepts in `nodeForms`, and `nodeHolds` what the node must hold;
  * a public route with `nodeForms` identifies a node caller and refuses nobody. A
  * route that admits a signed-in caller only for a pending app message they sign
- * names the field addressing the message in `signs`. A
+ * names the field addressing the message in `signs`. A public route that answers
+ * which privilege its caller holds declares `reportsPrivilege`, and the router leaves
+ * that privilege on the request as `callerPrivilege`. A
  * route that declares none is refused. The privilege that admitted the caller is
  * left on the request as `admittedAs`.
  *
@@ -178,6 +180,52 @@ const NODE_HOLDINGS = Object.freeze({
   folder: (req) => appQueryService.nodeHoldsFolder(req),
 });
 
+/** The privileges a route that reports its caller's privilege asks about, highest first. */
+const REPORTED_PRIVILEGES = Object.freeze([Privilege.NODE_OPERATOR, Privilege.FLUX_TEAM, Privilege.USER]);
+
+/**
+ * The credential a route that reports its caller's privilege reads: a session grant
+ * or a zelidauth header, else a login in the body.
+ *
+ * The body form (zelid, loginPhrase and signature fields) is how fluxos-frontend and
+ * games-website send their login to /id/checkprivilege, and an older node reads it
+ * from the body alone. REMOVE the body form once both send the login as a zelidauth
+ * header or a grant and the FluxOS version floor is raised past this release; until
+ * then a frontend sending only a header would be answered none by an older node and
+ * log its user out.
+ * @param {import('express').Request} req
+ * @returns {object|string|null}
+ */
+function reportedCredential(req) {
+  const fromHeaders = authOf(req);
+  if (fromHeaders) return fromHeaders;
+  const { zelid, loginPhrase, signature } = req.body || {};
+  if (!zelid || !loginPhrase || !signature) return null;
+  return JSON.stringify({ zelid, loginPhrase, signature });
+}
+
+/**
+ * The router step of a route that reports its caller's privilege: the highest of
+ * REPORTED_PRIVILEGES the caller holds, or null, as `req.callerPrivilege`.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+async function reportPrivilege(req, res, next) {
+  const zelidauth = reportedCredential(req);
+  req.callerPrivilege = null;
+  if (zelidauth) {
+    for (const privilege of REPORTED_PRIVILEGES) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await verificationHelper.verifyPrivilege(privilege, zelidauth) === true) {
+        req.callerPrivilege = privilege;
+        break;
+      }
+    }
+  }
+  next();
+}
+
 /**
  * Whether the signed-in caller signs the pending (unpaid) app message the request
  * addresses in `field`: the owner a registration names, or for an update the app's
@@ -223,7 +271,8 @@ function assertAuth(route) {
     && (!privilegesOf(auth).includes(Privilege.FLUX_NODE) || auth.nodeForms !== undefined)
     && (auth.nodeHolds === undefined || (auth.nodeHolds in NODE_HOLDINGS && privilegesOf(auth).includes(Privilege.FLUX_NODE)))
     && (auth.signs === undefined || (auth.signs === 'appname' && privilegesOf(auth).includes(Privilege.USER)))
-    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl', 'nodeForms', 'nodeHolds', 'signs'].includes(key));
+    && (auth.reportsPrivilege === undefined || (auth.reportsPrivilege === true && auth.privilege === PUBLIC))
+    && Object.keys(auth).every((key) => ['privilege', 'app', 'teamApproval', 'scope', 'signedUrl', 'nodeForms', 'nodeHolds', 'signs', 'reportsPrivilege'].includes(key));
   if (!valid) throw new Error(`route ${routeName(route)} declares no valid auth`);
 }
 
@@ -339,6 +388,7 @@ function chainFor(route) {
   const bodyLimit = bodyLimitOf(route);
   chain.push(...(bodyLimit > 0 ? [readBodyUpTo(bodyLimit), parseBody] : [noBody]), checkSignedBody);
   if (route.auth.nodeForms) chain.push(identifyNodeFor(route));
+  if (route.auth.reportsPrivilege) chain.push(reportPrivilege);
   if (fromBody && authorise) chain.push(authorise);
   if (route.cache) chain.push(cacheFor(route));
   if (route.limit) {
