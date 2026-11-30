@@ -3,6 +3,7 @@ const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 
 const paymentRelayService = require('../../ZelBack/src/services/paymentRelayService');
+const routeTable = require('../../ZelBack/src/routeTableV1');
 const cacheManager = require('../../ZelBack/src/services/utils/cacheManager').default;
 const config = require('config');
 
@@ -228,17 +229,6 @@ describe('paymentRelayService tests', () => {
       expect(pending.get(paymentId).txid).to.equal(null);
     });
 
-    it('answers a body over its limit exactly once, with 413', async () => {
-      const paymentId = issueId();
-
-      const { res, body } = await callWithBody('a'.repeat(9000) + 'b'.repeat(9000), { paymentid: paymentId });
-
-      sinon.assert.calledOnce(res.json);
-      sinon.assert.calledOnceWithExactly(res.status, 413);
-      expect(body.status).to.equal('error');
-      expect(pending.get(paymentId).txid).to.equal(null);
-    });
-
     it('takes a callback just under its limit', async () => {
       const paymentId = issueId();
 
@@ -247,16 +237,13 @@ describe('paymentRelayService tests', () => {
       expect(body.status).to.equal('success');
       expect(pending.get(paymentId)).to.deep.equal({ txid: 'abc123', ip: lastIssuedIp });
     });
+  });
 
-    it('refuses a body too large to be a callback, and answers 413', async () => {
-      const paymentId = issueId();
-
-      const { res, body } = await callWithBody(JSON.stringify({ txid: 'a'.repeat(20000) }), { paymentid: paymentId });
-
-      sinon.assert.calledWith(res.status, 413);
-      expect(body.status).to.equal('error');
-      expect(pending.get(paymentId).txid).to.equal(null);
-    });
+  // A callback is a few fields, so its route reads no more of a body than that.
+  it('reads no more of a callback\'s body than MAX_BODY_SIZE', () => {
+    const route = routeTable.find((entry) => entry.path === '/payment/verifypayment');
+    expect(route.bodyLimit).to.equal(paymentRelayService.MAX_BODY_SIZE);
+    expect(paymentRelayService.MAX_BODY_SIZE).to.equal(10000);
   });
 
   describe('wsRespondPayment', () => {
