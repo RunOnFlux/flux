@@ -5,9 +5,10 @@
  *
  * One operator signs for many nodes with one key, so a holder is its collateral.
  * Three nodes hold one app wanting three. Node 1 is a nimbus; nodes 2 and 3 are
- * cumulus nodes on one signing key. The owner's update asks for 6000 MB of RAM:
- * more than a cumulus node gives apps (7500 less 2000 locked), well within a
- * nimbus. Node 1 takes the update; nodes 2 and 3 keep the app at the
+ * cumulus nodes on one signing key, each with 25 GB left for apps (240 GB disk,
+ * 228 usable, 203 reserved). The owner's update asks for 30 GB of disk, which a
+ * nimbus's 376 GB holds. A node's cpu and ram are the host's on every harness
+ * node, so disk is what tells the tiers apart. Node 1 takes the update; nodes 2 and 3 keep the app at the
  * specification they run and give it up as OUTGROWN, each only in a turn it owns
  * by its collateral and by its key. Counted by key, the app has two holders and
  * neither leaves; turned by key alone, nodes 2 and 3 own the same turns and both
@@ -36,6 +37,8 @@ const NODES = 3;
 // zero-based
 const FITS = 0;
 const OUTGROWN = [1, 2];
+// a cumulus node with 25 GB left for apps
+const ROOM_FOR_25_GB = { lockedSystemResources: { hdd: 0, extrahdd: 203 } };
 
 describe('2011: holders on one key hand an outgrown app back one at a time', function () {
   let env;
@@ -60,6 +63,7 @@ describe('2011: holders on one key hand an outgrown app back one at a time', fun
       tickerAutostart: false,
       nodeTiers: { [FITS + 1]: 'NIMBUS' },
       sharedKeys: { [OUTGROWN[1] + 1]: OUTGROWN[0] + 1 },
+      nodeConfigOverrides: Object.fromEntries(OUTGROWN.map((i) => [i, ROOM_FOR_25_GB])),
       configOverrides: {
         fluxapps: {
           // The give-up pass hangs off the last block of a burst; a cached height
@@ -79,7 +83,7 @@ describe('2011: holders on one key hand an outgrown app back one at a time', fun
     await waitForInstanceCount(env, appName, NODES, { timeout: 300000 });
 
     const updated = await buildSeedableUpdate(app, (spec) => {
-      spec.compose[0].ram = 6000;
+      spec.compose[0].hdd = 30;
     });
     await deliverApp(env, updated, [...Array(NODES).keys()]);
     afterUpdate = env.clients.map((client) => client.getLastEventId());
