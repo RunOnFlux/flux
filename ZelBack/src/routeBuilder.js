@@ -17,7 +17,10 @@ const {
 } = require('./services/utils/routeGuards');
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
-const { authenticateFor } = require('./services/sessionGrants/sessionAuth');
+const { authenticateFor, checkSignedBody } = require('./services/sessionGrants/sessionAuth');
+const {
+  MAX_BODY_BYTES, noBody, parseBody, readBodyUpTo,
+} = require('./services/utils/requestBody');
 const { NodeForm, identifyNodeFor } = require('./services/nodeRequests/nodeRequest');
 const appQueryService = require('./services/appQuery/appQueryService');
 const verificationHelper = require('./services/verificationHelper');
@@ -38,9 +41,19 @@ const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.he
  * function in it. Its cache is a duration, or `{ duration, query, group }` for a
  * route that reads query parameters or keeps its answers in a cache group
  * (routeGuards.cache). Each route is registered as its guards in order, then the
- * session grant check (sessionAuth), then its authorisation, then the cache, then
- * the limit, then the handler, so no handler runs for a caller its route does not
- * admit and a cached answer is served without taking a place under the limit.
+ * session grant check (sessionAuth), then its authorisation, then its body, then
+ * the cache, then the limit, then the handler, so no handler runs for a caller its
+ * route does not admit and a cached answer is served without taking a place under
+ * the limit.
+ *
+ * Who is calling is decided from the request's headers before its body is read, so
+ * a caller a route does not admit costs it no read. A POST route reads a body up to
+ * MAX_BODY_BYTES, a route a Flux node calls up to NODE_BODY_BYTES, and a route may
+ * declare less in `bodyLimit`; any other route reads none. Where the authorisation
+ * needs the body - a Flux node's signature is in it, and a POST may name its app
+ * there - the headers decide as much as they can (a POST naming an app is refused
+ * a caller who is not signed in) and the authorisation is completed once the body
+ * is read.
  *
  * A route's `auth` declares who may call it: `privilege`, one Privilege, a list of
  * them (any admits), or PUBLIC; for an app-scoped privilege, `app` names the field
@@ -109,6 +122,49 @@ const SCOPES = Object.freeze(['view', 'control', 'files', 'console']);
 const PRIVILEGES = new Set(Object.values(Privilege));
 
 const NODE_FORMS = new Set(Object.values(NodeForm));
+
+/** The largest body a Flux node sends: a list of ports, or a folder's item names. */
+const NODE_BODY_BYTES = 1024 * 1024;
+
+/**
+ * The most bytes of body a route reads; 0 for a route that takes none.
+ * @param {object} route a route table entry
+ * @returns {number}
+ */
+function bodyLimitOf(route) {
+  if (route.bodyLimit !== undefined) return route.bodyLimit;
+  if (route.method !== 'post') return 0;
+  return route.auth.nodeForms ? NODE_BODY_BYTES : MAX_BODY_BYTES;
+}
+
+/**
+ * Whether a route's authorisation reads its body.
+ * @param {object} route a route table entry
+ * @returns {boolean}
+ */
+function authorisesFromBody(route) {
+  return bodyLimitOf(route) > 0
+    && (privilegesOf(route.auth).includes(Privilege.FLUX_NODE) || route.auth.app !== undefined);
+}
+
+/**
+ * The part of a route's authorisation its headers decide, for a route whose
+ * authorisation reads its body: a route naming its app in a POST is refused a
+ * caller who is not signed in. A route a Flux node calls has its caller in its
+ * body, so the headers decide nothing.
+ * @param {object} route a route table entry
+ * @returns {Function|null} express middleware, or null when the headers decide nothing
+ */
+function authoriseFromHeadersFor(route) {
+  if (privilegesOf(route.auth).includes(Privilege.FLUX_NODE)) return null;
+  return async function authoriseFromHeaders(req, res, next) {
+    if (await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req)) === true) {
+      next();
+      return;
+    }
+    res.json(messageHelper.errUnauthorizedMessage());
+  };
+}
 
 /**
  * What a Flux node caller must hold, by the name a route declares in `nodeHolds`.
@@ -252,9 +308,17 @@ function chainFor(route) {
     return guard;
   });
   chain.push(authenticateFor(route));
-  if (route.auth.nodeForms) chain.push(identifyNodeFor(route));
   const authorise = authoriseFor(route);
-  if (authorise) chain.push(authorise);
+  const fromBody = authorisesFromBody(route);
+  if (!fromBody && authorise) chain.push(authorise);
+  if (fromBody) {
+    const fromHeaders = authoriseFromHeadersFor(route);
+    if (fromHeaders) chain.push(fromHeaders);
+  }
+  const bodyLimit = bodyLimitOf(route);
+  chain.push(...(bodyLimit > 0 ? [readBodyUpTo(bodyLimit), parseBody] : [noBody]), checkSignedBody);
+  if (route.auth.nodeForms) chain.push(identifyNodeFor(route));
+  if (fromBody && authorise) chain.push(authorise);
   if (route.cache) chain.push(cacheFor(route));
   if (route.limit) {
     const limit = LIMITS[route.limit];
@@ -279,6 +343,7 @@ function registerRoutes(app, table) {
 module.exports = {
   GUARDS,
   LIMITS,
+  NODE_BODY_BYTES,
   SCOPES,
   chainFor,
   handlerFor,

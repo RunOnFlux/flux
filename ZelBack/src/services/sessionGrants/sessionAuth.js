@@ -24,11 +24,11 @@ const { SessionCaller, sameIdentity } = require('./sessionCaller');
  * revocation cutoff this node holds, and for a team caller on a route that
  * changes something, a wallet-signed approval for this request on this node.
  * Its nonce, and an approval's id, are recorded before the route runs, so a
- * repeat is refused. The body the server read (requestBody) must be the one the
- * signature covers; a streamed body's signed digest is left as
- * `req.sessionContentDigest` for its route. The verified caller is attached as
- * `req.sessionCaller`; what it may do is the route's own privilege check
- * (`verifyPrivilege`).
+ * repeat is refused. All of it is read from the request's headers, before its body
+ * is: the body's signed digest is left as `req.sessionContentDigest`, which
+ * checkSignedBody compares with the body once the route has read it, and a
+ * streamed body's route compares as it writes it. The verified caller is attached
+ * as `req.sessionCaller`; what it may do is the route's authorisation.
  *
  * A request carrying no grant passes through untouched: its zelidauth header,
  * or nothing, is what the route's privilege check reads.
@@ -155,15 +155,7 @@ function authenticateFor(route) {
         scope: route.auth.scope ?? null,
         delegationCredential: result.delegationCredential ?? null,
       });
-      if (req.bodyDigest) {
-        if (!Buffer.from(req.bodyDigest).equals(Buffer.from(result.contentDigest))) {
-          refuse(res, 401, 'The request body is not the one its signature covers');
-          return;
-        }
-      } else {
-        // A streamed body (an upload): the route checks it against this as it writes it.
-        req.sessionContentDigest = result.contentDigest;
-      }
+      req.sessionContentDigest = result.contentDigest;
       next();
     } catch (error) {
       log.error(error);
@@ -172,8 +164,26 @@ function authenticateFor(route) {
   };
 }
 
+/**
+ * Refuses a grant-authenticated request whose body, as its route read it, is not
+ * the one its signature covers. A streamed body has no digest here; its route
+ * compares it as it writes it.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+function checkSignedBody(req, res, next) {
+  if (req.sessionCaller && req.bodyDigest
+    && !Buffer.from(req.bodyDigest).equals(Buffer.from(req.sessionContentDigest))) {
+    refuse(res, 401, 'The request body is not the one its signature covers');
+    return;
+  }
+  next();
+}
+
 module.exports = {
   authenticateFor,
+  checkSignedBody,
   grantReadiness,
   grantsSwitchedOn,
   teamFluxIds,

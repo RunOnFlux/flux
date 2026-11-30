@@ -19,7 +19,6 @@ const socketIoHandlers = require('./socketIoHandlers');
 const { authenticateSocket } = require('../services/sessionGrants/sessionSockets');
 const { FluxWebsocketServer } = require('./socketServer');
 const { FluxSocketIoServer } = require('./socketIoServer');
-const { requestBody } = require('../services/utils/requestBody');
 
 /**
  * Combines an http(s) server, classic websocket server, and socket.io server
@@ -49,7 +48,6 @@ class FluxServer {
     compression({ filter: FluxServer.shouldCompress }),
     morgan('combined'),
     cors(corsPolicy),
-    requestBody,
     analyticsMiddleware,
     requireDatabaseFirst,
   ];
