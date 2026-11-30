@@ -12,6 +12,7 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const verificationHelperUtils = require('../../ZelBack/src/services/verificationHelperUtils');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
+const { PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
 
 const NODE = '203.0.113.7:16127';
 const OTHER = '203.0.113.8:16127';
@@ -23,7 +24,7 @@ describe('the session grant route guard', () => {
   let handlers;
   let app;
 
-  const NONE = Object.freeze({ teamApproval: false });
+  const NONE = Object.freeze({ privilege: PUBLIC, teamApproval: false });
 
   before(() => {
     owner = { kind: 'btc', privateKey: new Uint8Array(32).fill(21) };
@@ -43,9 +44,9 @@ describe('the session grant route guard', () => {
     registerRoutes(app, [
       { method: 'get', path: '/read', auth: NONE, module: handlers, fn: 'answer' },
       { method: 'post', path: '/write', auth: NONE, module: handlers, fn: 'answer' },
-      { method: 'get', path: '/change', auth: { teamApproval: true }, module: handlers, fn: 'answer' },
-      { method: 'get', path: '/apps/x/:appname', auth: { teamApproval: true, scope: 'control' }, module: handlers, fn: 'answer' },
-      { method: 'get', path: '/download', auth: { teamApproval: false, signedUrl: true }, module: handlers, fn: 'answer' },
+      { method: 'get', path: '/change', auth: { privilege: PUBLIC, teamApproval: true }, module: handlers, fn: 'answer' },
+      { method: 'get', path: '/apps/x/:appname', auth: { privilege: PUBLIC, teamApproval: true, scope: 'control' }, module: handlers, fn: 'answer' },
+      { method: 'get', path: '/download', auth: { privilege: PUBLIC, teamApproval: false, signedUrl: true }, module: handlers, fn: 'answer' },
     ]);
     sinon.stub(fluxNetworkHelper, 'getKnownLocalSocketAddress').returns(NODE);
     sinon.stub(serviceHelper, 'semverAtLeast').returns(true);

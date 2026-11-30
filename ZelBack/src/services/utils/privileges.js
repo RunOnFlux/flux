@@ -37,6 +37,11 @@ const Privilege = Object.freeze({
  */
 const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FLUX_TEAM]);
 
+// A route anyone may call, declared as such: a route declares who may call it, and
+// one that declares nothing is refused (routeBuilder). Not a Privilege: nothing is
+// checked, so verifyPrivilege never sees it.
+const PUBLIC = 'public';
+
 /**
  * The auth a request carries, or null if it carries none: the session caller the
  * route guard verified from its grant, otherwise its zelidauth header.
@@ -63,5 +68,5 @@ const authOf = (req) => req?.sessionCaller || req?.headers?.zelidauth || null;
 const authOfSocket = (socket, zelidauth) => socket?.data?.sessionCaller || zelidauth || null;
 
 module.exports = {
-  Privilege, APP_SCOPED, authOf, authOfSocket,
+  Privilege, APP_SCOPED, PUBLIC, authOf, authOfSocket,
 };

@@ -8,6 +8,9 @@ const {
 } = require('../../ZelBack/src/routeBuilder');
 const { requireBootSettled, rejectQueryParameters } = require('../../ZelBack/src/services/utils/routeGuards');
 const cacheGroups = require('../../ZelBack/src/services/utils/cacheGroups');
+const sinon = require('sinon');
+const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
+const { Privilege, PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
 
 // apicache.clear() with no target empties the store but leaves each entry's
 // expiry timer armed; clearing entry by entry stops both.
@@ -15,7 +18,7 @@ function clearCache() {
   apicache.getIndex().all.forEach((key) => apicache.clear(key));
 }
 
-const NONE = Object.freeze({ teamApproval: false });
+const NONE = Object.freeze({ privilege: PUBLIC, teamApproval: false });
 
 function appWith(table) {
   const app = express();
@@ -70,6 +73,62 @@ describe('routeBuilder', () => {
     const chain = chainFor({ method: 'get', path: '/x', auth: NONE, module: handlers, fn: 'answer' });
     expect(chain).to.have.length(2);
     expect(chain[0].name).to.equal('authenticateSessionGrant');
+  });
+
+  describe('authorisation', () => {
+    afterEach(() => sinon.restore());
+
+    const OWNER = Object.freeze({ privilege: Privilege.APP_OWNER_OR_FLUX_TEAM, app: 'appname', teamApproval: false });
+
+    it('runs after the session grant check and before the cache', () => {
+      const chain = chainFor({
+        method: 'get', path: '/x', auth: { privilege: Privilege.USER, teamApproval: false }, cache: '30 seconds', module: handlers, fn: 'answer',
+      });
+      expect(chain.map((step) => step.name)).to.deep.equal(['authenticateSessionGrant', 'authorise', 'cache', chain[3].name]);
+    });
+
+    it('refuses a caller its route does not admit, without running the handler', async () => {
+      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+      const app = appWith([{
+        method: 'post', path: '/team', auth: { privilege: Privilege.FLUX_TEAM, teamApproval: false }, module: handlers, fn: 'answer',
+      }]);
+      const res = await request(app).post('/team').set('zelidauth', 'zelid=1A&loginPhrase=p&signature=s');
+      expect(res.status).to.equal(200);
+      expect(res.body.data.message).to.equal('Unauthorized. Access denied.');
+      expect(handlers.calls, 'the handler ran').to.equal(0);
+    });
+
+    it('admits a caller holding any of its privileges', async () => {
+      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').callsFake(async (privilege) => privilege === Privilege.FLUX_TEAM);
+      const app = appWith([{
+        method: 'get', path: '/either', auth: { privilege: [Privilege.NODE_OPERATOR, Privilege.FLUX_TEAM], teamApproval: false }, module: handlers, fn: 'answer',
+      }]);
+      expect((await request(app).get('/either')).body).to.deep.equal({ answered: 'answer' });
+      expect(verify.getCalls().map((call) => call.args[0])).to.deep.equal([Privilege.NODE_OPERATOR, Privilege.FLUX_TEAM]);
+    });
+
+    it('checks an app route against the app its URL, query or body names, a container name reduced to the app', async () => {
+      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      const app = express();
+      app.set('env', 'test');
+      app.use(express.json());
+      registerRoutes(app, [
+        { method: 'get', path: '/apps/:appname', auth: OWNER, module: handlers, fn: 'answer' },
+        { method: 'get', path: '/byquery', auth: OWNER, module: handlers, fn: 'answer' },
+        { method: 'post', path: '/bybody', auth: OWNER, module: handlers, fn: 'answer' },
+      ]);
+      await request(app).get('/apps/fluxweb_shop');
+      await request(app).get('/byquery?appname=shop');
+      await request(app).post('/bybody').send({ appname: 'shop' });
+      expect(verify.getCalls().map((call) => call.args[2])).to.deep.equal([{ appName: 'shop' }, { appName: 'shop' }, { appName: 'shop' }]);
+    });
+
+    it('lets anyone call a public route, checking nothing', async () => {
+      const verify = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+      const app = appWith([{ method: 'get', path: '/open', auth: NONE, module: handlers, fn: 'answer' }]);
+      expect((await request(app).get('/open')).body).to.deep.equal({ answered: 'answer' });
+      sinon.assert.notCalled(verify);
+    });
   });
 
   it('reads the handler function from its module on every call', async () => {
@@ -135,10 +194,19 @@ describe('routeBuilder', () => {
 
   it('refuses to register a route that declares no auth, or one it does not understand', () => {
     const route = { method: 'get', path: '/x', module: handlers, fn: 'answer' };
-    for (const auth of [undefined, {}, { teamApproval: 'yes' }, { teamApproval: false, scope: 'admin' }, { teamApproval: false, other: 1 }]) {
+    for (const auth of [undefined, {}, { teamApproval: 'yes', privilege: PUBLIC }, { teamApproval: false, privilege: PUBLIC, scope: 'admin' },
+      { teamApproval: false, privilege: PUBLIC, other: 1 }, { teamApproval: false }, { teamApproval: false, privilege: 'nobody' },
+      { teamApproval: false, privilege: Privilege.APP_OWNER }, { teamApproval: false, privilege: Privilege.USER, app: 'appname' },
+      { teamApproval: false, privilege: [] }]) {
       expect(() => chainFor({ ...route, auth }), JSON.stringify(auth)).to.throw(/GET \/x declares no valid auth/);
     }
-    expect(() => chainFor({ ...route, auth: { teamApproval: true, scope: 'files' } })).to.not.throw();
+    expect(() => chainFor({
+      ...route,
+      auth: {
+        privilege: Privilege.APP_OWNER_OR_FLUX_TEAM, app: 'appname', teamApproval: true, scope: 'files',
+      },
+    })).to.not.throw();
+    expect(() => chainFor({ ...route, auth: { privilege: [Privilege.USER, Privilege.FLUX_TEAM], teamApproval: false } })).to.not.throw();
   });
 
   it('refuses to register a route naming an unknown guard, an unknown limit, or a function its module lacks', () => {
