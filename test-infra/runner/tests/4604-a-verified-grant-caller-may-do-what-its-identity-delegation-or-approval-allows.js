@@ -3,8 +3,9 @@
  * acts on their app and nobody else does, the flux team reads without an approval and
  * changes a node only with a wallet-signed approval naming that request and that node,
  * used once there; a delegate acts within the scopes and the app its delegation names,
- * until it is revoked on every node; and a download a browser opens as a link carries
- * its grant in the URL, once, on download routes only.
+ * until it is revoked on every node; an upload is stored only if its body is the one
+ * its request signed; and a download a browser opens as a link carries its grant in
+ * the URL, once, on download routes only.
  *
  * The app is installed on A and B, so each refusal on either comes from the caller and
  * not from an app the node does not hold. The owner route is GET /apps/componentstates
@@ -21,11 +22,13 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { execInContainer } from '../framework/container.js';
 import { volumeRoot } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { waitFor } from '../framework/wait.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import { controlFetch } from '../framework/control-fetch.js';
 import { appOwnerKey, fluxTeamKey, otherOwnerKeys } from '../framework/keys.js';
+import { authenticate } from '../auth.js';
 import {
-  postRevocation, sessionFor, sessionGrantsConfig, startSessionLog,
+  multipartBody, postRevocation, resend, sessionFor, sessionGrantsConfig, startSessionLog,
 } from '../framework/session-grants.js';
 
 const UNAUTHORISED = 'Unauthorized. Access denied.';
@@ -108,6 +111,10 @@ describe('what a verified grant caller may do', function () {
       const theirs = await get(stranger, A, `/apps/operations/${jobId}`);
       expect(theirs.status).to.equal(404);
       expect(messageOf(theirs)).to.equal('Operation not found');
+      // The app runs one file operation at a time; later tests start their own.
+      await waitFor(async () => (await get(owner, A, `/apps/operations/${jobId}`)).data?.data?.status !== 'Running', {
+        timeout: 30000, interval: 1000, label: 'the move finished',
+      });
     });
 
     it('cannot make a team change', async function () {
@@ -206,6 +213,48 @@ describe('what a verified grant caller may do', function () {
         const res = await get(delegate, index, statesPath, { delegation: viewOnly.credential });
         expect(messageOf(res), `node ${index}`).to.equal(UNAUTHORISED);
       }
+    });
+  });
+
+  describe('an upload', function () {
+    const uploadPath = () => `/ioutils/fileupload/volume/${appName}/${appName}/appdata`;
+    const onNode = async (command) => execInContainer(env.clients[A].container, command);
+    const signedUpload = async (files) => {
+      const { bytes, contentType } = await multipartBody(files);
+      return { bytes, headers: { 'Content-Type': contentType } };
+    };
+
+    it('stores the files a grant-authenticated upload signed', async function () {
+      this.timeout(120000);
+      const { bytes, headers } = await signedUpload({ 'kept-1.txt': 'kept one', 'kept-2.txt': 'kept two' });
+      const res = await owner.request(env.clients[A], 'POST', uploadPath(), { body: bytes, headers });
+      expect(res.status, JSON.stringify(res.data)).to.equal(200);
+      const stored = await onNode(`cat ${volumeRoot(appName)}/appdata/kept-1.txt ${volumeRoot(appName)}/appdata/kept-2.txt`);
+      expect(stored.exitCode, stored.output).to.equal(0);
+      expect(stored.stdout).to.equal('kept onekept two');
+    });
+
+    it('stores nothing, anywhere on the volume, from an upload whose body is not the one it signed', async function () {
+      this.timeout(120000);
+      const { bytes, headers } = await signedUpload({ 'swapped-1.txt': 'genuine-1', 'swapped-2.txt': 'genuine-2' });
+      const sent = await owner.prepare(env.clients[A], 'POST', uploadPath(), { body: bytes, headers });
+      const tampered = new TextEncoder().encode(new TextDecoder().decode(bytes).replaceAll('genuine', 'forgery'));
+      expect(tampered.length).to.equal(bytes.length);
+      const res = await resend({ ...sent, init: { ...sent.init, body: tampered } });
+      expect(JSON.stringify(res.data)).to.include('The upload is not the body its signature covers');
+      const anywhere = await onNode(`grep -rl forgery ${volumeRoot(appName)} || true`);
+      expect(anywhere.stdout.trim(), 'the tampered bytes are on the volume').to.equal('');
+      const named = await onNode(`ls ${volumeRoot(appName)}/appdata/swapped-1.txt ${volumeRoot(appName)}/appdata/swapped-2.txt`);
+      expect(named.exitCode, 'a file of the refused upload is at its destination').to.not.equal(0);
+    });
+
+    it('stores a legacy zelidauth upload as it arrives', async function () {
+      this.timeout(120000);
+      const { zelidauth } = await authenticate(env.clients[A].url, appOwnerKey());
+      const res = await env.clients[A].upload(uploadPath(), { 'legacy.txt': 'legacy' }, { zelidauth });
+      expect(res.status, res.body).to.equal(200);
+      const stored = await onNode(`cat ${volumeRoot(appName)}/appdata/legacy.txt`);
+      expect(stored.stdout).to.equal('legacy');
     });
   });
 
