@@ -143,5 +143,9 @@ describe('2011: holders on one key hand an outgrown app back one at a time', fun
     expect(judged.every((e) => e.data.giveUp === false && e.data.code === 'BELOW_INSTANCE_COUNT'), JSON.stringify(judged.map((e) => e.data)))
       .to.equal(true);
     expect(await installedInstanceIndices(env, appName)).to.include(stayed);
+    // A decision the safety gate then refused still names a turn the node
+    // believed it owned: two decisions are two owners of one turn.
+    const decided = OUTGROWN.filter((i) => eventsOf(i, 'giveUp:considered', gaveUp, afterUpdate[i]).length > 0);
+    expect(decided, 'the outgrown nodes that decided to give the app up').to.deep.equal([departed]);
   });
 });
