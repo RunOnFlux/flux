@@ -1,4 +1,3 @@
-const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -203,9 +202,9 @@ describe('apiSocket tests', () => {
     const RAW_PEER = /\b(socket|connection)\??\.remoteAddress\b/;
 
     it('is apiSocket and the node service alone', () => {
-      const readers = execFileSync('git', ['-C', ROOT, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-        .split('\n')
+      const readers = fs.readdirSync(path.join(ROOT, 'ZelBack/src'), { recursive: true })
         .filter((file) => file.endsWith('.js'))
+        .map((file) => path.join('ZelBack/src', file))
         .filter((file) => RAW_PEER.test(fs.readFileSync(path.join(ROOT, file), 'utf8')))
         .sort();
 

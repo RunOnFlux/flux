@@ -158,16 +158,18 @@ function authoriseFor(route) {
   const privileges = privilegesOf(route.auth);
   if (!privileges.length) return null;
   return async function authorise(req, res, next) {
-    const auth = authOf(req);
     const appName = route.auth.app ? appNameOf(req, route.auth.app) : undefined;
     if (appName === null) {
       res.json(messageHelper.errUnauthorizedMessage());
       return;
     }
     for (const privilege of privileges) {
-      const options = APP_SCOPED.includes(privilege) ? { appName } : {};
-      // eslint-disable-next-line no-await-in-loop
-      if (await verificationHelper.verifyPrivilege(privilege, auth, options) === true) {
+      /* eslint-disable no-await-in-loop */
+      const admitted = APP_SCOPED.includes(privilege)
+        ? await verificationHelper.verifyPrivilege(privilege, authOf(req), { appName })
+        : await verificationHelper.verifyPrivilege(privilege, authOf(req));
+      /* eslint-enable no-await-in-loop */
+      if (admitted === true) {
         next();
         return;
       }
