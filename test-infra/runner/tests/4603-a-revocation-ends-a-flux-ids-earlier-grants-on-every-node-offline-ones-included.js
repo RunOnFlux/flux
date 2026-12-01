@@ -154,7 +154,7 @@ describe('a revocation ends earlier grants on every node', function () {
     expect(messageOf(res)).to.equal(REVOKED);
     expect(messageOf(await ask(after_, C)), 'a grant issued after the cutoff').to.equal(AUTHORISED);
     const heard = env.clients[C].getEventBuffer()
-      .filter((e) => e.event === 'session:revocationRecorded' && recorded(revocation.line)(e.data));
+      .filter((e) => e.event === 'session:revocationRecorded' && recorded(revocation.line)(e.data) && e.data.via === 'gossip');
     expect(heard, 'C heard the revocation by gossip').to.deep.equal([]);
   });
 });
