@@ -370,6 +370,10 @@ function answeredWithoutFailure(_req, res) {
  * the status rule and deliberate: a cached route may answer a payload this node
  * did not build - the syncthing routes proxy syncthing's own - and those carry
  * no status field at all, so an allowlist would stop caching them.
+ *
+ * A caller cannot skip the cache: apicache serves any request carrying
+ * x-apicache-bypass or x-apicache-force-fetch from the handler, so both are
+ * removed before it looks.
  * @param {string} duration apicache duration, e.g. '30 seconds'
  * @param {string} [group] the apicache group the answers are kept in, for an owner that empties
  *   them when what they were drawn from changes (apicache.clear(group))
@@ -381,6 +385,8 @@ function cache(duration, group) {
   // Named for what the route table shows: routeWiring.test.js finds the store in
   // a chain by this name when it checks that a guard runs ahead of it.
   return function cache(req, res, next) {
+    delete req.headers['x-apicache-bypass'];
+    delete req.headers['x-apicache-force-fetch'];
     if (group) req.apicacheGroup = group;
     const { json } = res;
     res.json = function recordThenAnswer(payload) {

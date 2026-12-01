@@ -539,6 +539,15 @@ describe('routeGuards', () => {
       await request(server).get('/other');
       expect(calls).to.eql({ grouped: 2, other: 1 });
     });
+
+    ['x-apicache-bypass', 'x-apicache-force-fetch'].forEach((header) => {
+      it(`answers from the cache to a caller sending ${header}`, async () => {
+        await request(server).get('/other');
+        await request(server).get('/other').set(header, '1');
+        await request(server).get('/other').set(header, 'true');
+        expect(calls.other).to.equal(1);
+      });
+    });
   });
 
   describe('requireDatabase', () => {
