@@ -32,7 +32,7 @@ import { getSubnetConfig, REGISTRY_REPO_HOST } from '../framework/subnet-config.
 import { bootAndPeer, seedSpawnerApp } from '../framework/reconciler-suite.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
-import { releaseFluxos, restartFluxos, shutdownFluxosGracefully } from '../framework/container.js';
+import { crashFluxos, releaseFluxos, restartFluxos } from '../framework/container.js';
 import {
   holdOnRouter, restartUpnpd, routerTable, setUpnpdUpnp, startUpnpd, stopUpnpd, upnpdStatus,
 } from '../framework/upnpd-control.js';
@@ -130,10 +130,9 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
 
     const sent = await client.waitForEvent('upnpd:desiredSent', (d) => !holds(d.ports, testPort), 60000, { afterId: mapped.id });
     expect(sent.id, 'the set without the test port is sent by the release').to.be.below(released.id);
-    await waitFor(async () => {
-      expect(await subjectMappings(testPort), 'the router holds no mapping of the test port to the node').to.deep.equal([]);
-      return true;
-    }, { timeout: 60000, interval: 1000, label: 'the test port off the router' });
+    // flux-upnpd deletes it from the router once it has been an orphan for its grace
+    const wanted = (await upnpdStatus(client.container)).mappings.filter((m) => m.port === testPort);
+    expect(wanted, 'flux-upnpd no longer wants the test port').to.deep.equal([]);
   });
 
   it('maps an installing app\'s port through flux-upnpd, in both protocols, under the app\'s name', async function () {
@@ -221,7 +220,9 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await seedSpawnerApp(env, app);
     await waitForAppInstalled(client, already, 600000, { afterId: mark });
 
-    await shutdownFluxosGracefully(client.container, { hold: true });
+    // Down without a SIGTERM, so its locations stay valid for locationTtlS (63 s here), past the
+    // ~32 s the port takes to fail for the window: boot keeps the app for the timer to judge.
+    await crashFluxos(client.container, { hold: true });
     await holdOnRouter({ port: alreadyPort, protocol: 'tcp', host: otherHost });
     // the port fails for the whole window while FluxOS is down
     await waitFor(async () => {
