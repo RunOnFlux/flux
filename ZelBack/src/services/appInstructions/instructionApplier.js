@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const config = require('config');
 const log = require('../../lib/log');
 const { APP_INSTRUCTION_LINE, parseLine } = require('@runonflux/flux-spec');
@@ -271,6 +272,43 @@ async function holdIfInstructedStopped(appName, id) {
   return stopped;
 }
 
+// A node that carried an instruction out announces it, so the nodes after it in turn
+// and every client see it. A stop applies on every node holding the app at once, so
+// each node waits a spread of hash(its address | app name) within ANNOUNCE_SPREAD_MS,
+// and changes made while it waits go out in one announcement.
+const ANNOUNCE_SPREAD_MS = 30 * 1000;
+let onApplied = null;
+let announcement = null; // {timer, at}
+
+/**
+ * Set what announces this node's apps.
+ * @param {function(): *} callback
+ * @returns {void}
+ */
+function setOnApplied(callback) {
+  onApplied = callback;
+}
+
+/**
+ * Announce this node's apps after this node's spread for an app.
+ * @param {string} name
+ * @returns {Promise<void>}
+ */
+async function announceSoon(name) {
+  if (!onApplied) return;
+  const own = await fluxNetworkHelper.getLocalSocketAddress();
+  const spread = crypto.createHash('sha256').update(`${own}|${name.toLowerCase()}`).digest().readUInt32BE(0) % ANNOUNCE_SPREAD_MS;
+  const at = Date.now() + spread;
+  if (announcement && announcement.at <= at) return;
+  if (announcement) clearTimeout(announcement.timer);
+  const timer = setTimeout(() => {
+    announcement = null;
+    Promise.resolve(onApplied()).catch((error) => log.error(`instructionApplier - announcement failed: ${error.message}`));
+  }, spread);
+  if (timer.unref) timer.unref();
+  announcement = { timer, at };
+}
+
 // One pass at a time for each app, and at most one waiting.
 const passes = new Map(); // app name, lower case -> {timer, at}
 const running = new Map(); // app name, lower case -> Promise
@@ -287,8 +325,9 @@ async function applyInstructions(name) {
   const previous = running.get(key) ?? Promise.resolve();
   const pass = previous.then(async () => {
     try {
-      await applyRunState(name);
-      const { retryAt } = await applyOneOffs(name);
+      const runState = await applyRunState(name);
+      const { applied, retryAt } = await applyOneOffs(name);
+      if (runState.applied + applied > 0) await announceSoon(name);
       if (retryAt !== null) applyInstructionsSoon(name, retryAt - Date.now());
     } catch (error) {
       if (!(error instanceof OperationRefusedError)) log.error(`instructionApplier - ${name}: ${error.message}`);
@@ -337,6 +376,7 @@ module.exports = {
   applyInstructions,
   applyInstructionsSoon,
   holdIfInstructedStopped,
+  setOnApplied,
   applyOneOffs,
   turnOf,
   applyRunState,

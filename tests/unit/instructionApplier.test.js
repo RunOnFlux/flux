@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const { APP_INSTRUCTION_LINE, buildLine } = require('@runonflux/flux-spec');
@@ -412,6 +413,50 @@ describe('instructionApplier', () => {
       sinon.assert.calledOnce(softRedeploy);
       await clock.tickAsync(30 * 1000);
       sinon.assert.calledTwice(softRedeploy);
+    });
+
+    describe('the announcement after a pass', () => {
+      let announce;
+
+      beforeEach(() => {
+        announce = sinon.stub().resolves();
+        instructionApplier.setOnApplied(announce);
+        sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
+      });
+
+      afterEach(() => {
+        instructionApplier.setOnApplied(null);
+      });
+
+      it('announces once, within the spread, after passes that changed something, however many', async () => {
+        record.app.runState = slot('stopped', 2000);
+        await instructionApplier.applyInstructions('MyApp');
+        await instructionApplier.applyInstructions('MyApp');
+        appsRuntimeState.getState.resolves(null);
+        await instructionApplier.applyInstructions('MyApp');
+        sinon.assert.notCalled(announce);
+        await clock.tickAsync(30 * 1000);
+        sinon.assert.calledOnce(announce);
+      });
+
+      it('announces at the earliest of the spreads asked for', async () => {
+        const spread = (name) => crypto.createHash('sha256').update(`10.0.0.1:16127|${name.toLowerCase()}`).digest().readUInt32BE(0) % (30 * 1000);
+        const [early, late] = ['MyApp', 'MyAppTwo', 'MyAppThree'].sort((a, b) => spread(a) - spread(b)).filter((_, i, all) => i === 0 || i === all.length - 1);
+        record.app.runState = slot('stopped', 2000);
+        await instructionApplier.applyInstructions(early);
+        appsRuntimeState.getState.resolves(null);
+        await instructionApplier.applyInstructions(late);
+        await clock.tickAsync(spread(early) - 1);
+        sinon.assert.notCalled(announce);
+        await clock.tickAsync(1);
+        sinon.assert.calledOnce(announce);
+      });
+
+      it('announces nothing after a pass that changed nothing', async () => {
+        await instructionApplier.applyInstructions('MyApp');
+        await clock.tickAsync(30 * 1000);
+        sinon.assert.notCalled(announce);
+      });
     });
 
     it('runs once for several asks before it is due, at the earliest asked', async () => {
