@@ -26,6 +26,10 @@ function standIn(dir) {
     nextTicket: 1,
     // a stream opened gives no state, as a flux-upnpd still starting
     withholdState: false,
+    // a stream ends right after its state
+    endAfterState: false,
+    // a stream is refused, as a flux-upnpd that is stopping
+    refuseEvents: false,
     // called with the ticket of each /map; the answer waits for what it returns
     onMap: null,
     send(event) {
@@ -42,8 +46,17 @@ function standIn(dir) {
     req.on('end', () => {
       fake.requests.push(`${req.method} ${req.url}`);
       if (req.method === 'GET' && req.url === '/events') {
+        if (fake.refuseEvents) {
+          res.statusCode = 503;
+          res.end('{"error":"the service is stopping"}');
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/x-ndjson' });
         if (!fake.withholdState) res.write(`${JSON.stringify({ type: 'state', ...fake.state })}\n`);
+        if (fake.endAfterState) {
+          res.end();
+          return;
+        }
         fake.streams.push(res);
         return;
       }
@@ -105,6 +118,69 @@ describe('upnpd tests', () => {
   });
 
   const start = () => upnpd.start({ socket, desired: () => desired });
+
+  describe('reconnect tests', () => {
+    let clock;
+    const streamsAsked = () => fake.requests.filter((r) => r === 'GET /events').length;
+
+    beforeEach(() => {
+      sinon.stub(Math, 'random').returns(0.5);
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it('should space the attempts of streams that keep ending, 1 s and then 1.6 times longer', async () => {
+      fake.endAfterState = true;
+      await fake.listen();
+      await start();
+      await until(() => streamsAsked() === 1 && clock.countTimers() === 1, 'the first stream ended, the next attempt timed');
+
+      await clock.tickAsync(999);
+      expect(streamsAsked()).to.equal(1);
+      await clock.tickAsync(1);
+      await until(() => streamsAsked() === 2 && clock.countTimers() === 1, 'the second attempt ended, the next timed');
+
+      await clock.tickAsync(1599);
+      expect(streamsAsked()).to.equal(2);
+      await clock.tickAsync(1);
+      await until(() => streamsAsked() === 3, 'the third attempt');
+    });
+
+    it('should open a stream again at once after one that lived, and start the backoff again', async () => {
+      await fake.listen();
+      await start();
+      await upnpd.whenStated();
+      await clock.tickAsync(30_000);
+
+      fake.cut();
+      await until(() => clock.countTimers() === 1, 'the stream ended, the next attempt timed');
+      await clock.tickAsync(0);
+      await until(() => streamsAsked() === 2, 'a stream at once');
+
+      await until(() => fake.streams.length === 1, 'the second stream open');
+      fake.cut();
+      await until(() => clock.countTimers() === 1, 'the second stream ended, the next attempt timed');
+      await clock.tickAsync(999);
+      expect(streamsAsked()).to.equal(2);
+      await clock.tickAsync(1);
+      await until(() => streamsAsked() === 3, 'the backoff begun again');
+    });
+
+    it('should try again after a refused attempt', async () => {
+      fake.refuseEvents = true;
+      await fake.listen();
+      expect(await start()).to.equal(false);
+      await until(() => clock.countTimers() === 1, 'the next attempt timed');
+
+      fake.refuseEvents = false;
+      await clock.tickAsync(1000);
+      await until(() => streamsAsked() === 2, 'the attempt after the refusal');
+      await upnpd.whenStated();
+    });
+  });
 
   describe('connection tests', () => {
     afterEach(() => {

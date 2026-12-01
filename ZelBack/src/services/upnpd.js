@@ -16,8 +16,11 @@
  * arrives only on a stream, so a map is sent only while one is open. The socket is systemd's
  * (flux-upnpd.socket), open across flux-upnpd's restarts: a stream opened while flux-upnpd
  * restarts gets its state once flux-upnpd runs again, and nothing here waits for that. The socket
- * is found by watching for it from its directory's parent. A stream that ends after its state,
- * the socket still there, is opened again at once.
+ * is found by watching for it from its directory's parent. While the socket is there a stream
+ * that ends, or an attempt that fails, is followed by another, each attempt starting at least the
+ * backoff after the one before it (gRPC's connection backoff): 1 s, growing 1.6 times an attempt
+ * up to 30 s, each wait varied by a fifth, and back to 1 s once a stream outlives 30 s. A stream
+ * that lived longer than the wait is followed at once.
  */
 
 const { EventEmitter } = require('node:events');
@@ -33,6 +36,10 @@ const REQUEST_TIMEOUT_MS = 10_000;
 // node leaving its address and a mapper that stopped are not.
 const ROUTER_FAILURES = new Set(['unanswered', 'refused']);
 const NOT_RUNNING = { ok: false, failure: 'stopped', reason: 'flux-upnpd is not running' };
+const RECONNECT_FIRST_MS = 1000;
+const RECONNECT_MULTIPLIER = 1.6;
+const RECONNECT_MAX_MS = 30_000;
+const RECONNECT_JITTER = 0.2;
 
 // 'states' when a stream's first line has replaced every mapping's state, 'mappingState' with the
 // entry when one changes, 'routerFailure' when the router fails a mapping for a reason of its own,
@@ -53,6 +60,11 @@ let streaming = false;
 // Bumped as each stream ends: a ticket from an earlier stream has lost its `mapped`.
 let generation = 0;
 let connecting = null;
+// When the last attempt to open a stream started, the backoff before the next one may start, and
+// the timer that starts it.
+let attemptStartedMs = null;
+let backoffMs = RECONNECT_FIRST_MS;
+let reconnectTimer = null;
 let desiredSource = () => [];
 let desiredOpen = false;
 let desiredOpened;
@@ -277,7 +289,24 @@ function streamEnded() {
   [...waiters.values()].forEach((waiter) => waiter(NOT_RUNNING));
   waiters.clear();
   // eslint-disable-next-line no-use-before-define
-  if (hadState && socket && fs.existsSync(socket)) connect();
+  if (hadState) attemptEnded();
+}
+
+/**
+ * An attempt to open a stream has ended, its stream with it: the next starts once the backoff
+ * since this one started has passed, while the socket is there.
+ */
+function attemptEnded() {
+  if (!socket || reconnectTimer || attemptStartedMs === null) return;
+  const now = monotonicMs();
+  const lived = now - attemptStartedMs;
+  const waitMs = backoffMs * (1 + RECONNECT_JITTER * (2 * Math.random() - 1));
+  backoffMs = lived >= RECONNECT_MAX_MS ? RECONNECT_FIRST_MS : Math.min(backoffMs * RECONNECT_MULTIPLIER, RECONNECT_MAX_MS);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    // eslint-disable-next-line no-use-before-define
+    if (socket && fs.existsSync(socket)) connect();
+  }, Math.max(0, attemptStartedMs + waitMs - now));
 }
 
 /**
@@ -287,6 +316,9 @@ function streamEnded() {
 function connect() {
   if (streaming) return Promise.resolve(true);
   if (connecting) return connecting;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  attemptStartedMs = monotonicMs();
   connecting = new Promise((resolve) => {
     let answered = false;
     const answer = (open) => {
@@ -294,6 +326,7 @@ function connect() {
       answered = true;
       connecting = null;
       resolve(open);
+      if (!open) attemptEnded();
     };
     const req = http.get({ socketPath: socket, path: '/events', agent: false }, (res) => {
       if (res.statusCode !== 200) {
@@ -392,6 +425,10 @@ function stop() {
   dirWatch = null;
   const open = stream;
   socket = null;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  attemptStartedMs = null;
+  backoffMs = RECONNECT_FIRST_MS;
   if (open) open.destroy();
   streaming = false;
   stream = null;
