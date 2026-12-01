@@ -1,5 +1,5 @@
 const sinon = require('sinon');
-const { PassThrough } = require('stream');
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const daemonServiceAddressRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceAddressRpcs');
@@ -31,9 +31,7 @@ describe('daemonServiceAddressRpcs tests', () => {
         start: 1670654443,
         end: 167068000,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressTxids(mockStream, res);
@@ -49,9 +47,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       daemonServiceUtilsStub.resolves('NoParamsGiven');
       const params = {
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressTxids(mockStream, res);
@@ -161,9 +157,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       const params = {
         addresses: '12QSasdfggYy4sditOpQzsee',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressBalance(mockStream, res);
@@ -179,9 +173,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       daemonServiceUtilsStub.resolves('NoParamsGiven');
       const params = {
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressBalance(mockStream, res);
@@ -294,9 +286,7 @@ describe('daemonServiceAddressRpcs tests', () => {
         end: 167068000,
         chainInfo: true,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressDeltas(mockStream, res);
@@ -312,9 +302,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       daemonServiceUtilsStub.resolves('NoParamsGiven');
       const params = {
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressDeltas(mockStream, res);
@@ -435,9 +423,7 @@ describe('daemonServiceAddressRpcs tests', () => {
         addresses: '12QSasdfggYy4sditOpQzsee',
         chainInfo: true,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressUtxos(mockStream, res);
@@ -453,9 +439,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       daemonServiceUtilsStub.resolves('NoParamsGiven');
       const params = {
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressUtxos(mockStream, res);
@@ -563,9 +547,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       const params = {
         addresses: '12QSasdfggYy4sditOpQzsee',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressMempool(mockStream, res);
@@ -581,9 +563,7 @@ describe('daemonServiceAddressRpcs tests', () => {
       daemonServiceUtilsStub.resolves('NoParamsGiven');
       const params = {
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceAddressRpcs.getAddressMempool(mockStream, res);

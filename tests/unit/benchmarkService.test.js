@@ -1,8 +1,8 @@
 const chai = require('chai');
+const { requestWithBody } = require('./requestTestHelper');
 const chaiAsPromised = require('chai-as-promised');
 const sinon = require('sinon');
 
-const { PassThrough } = require('stream');
 
 const fluxRpc = require('../../ZelBack/src/services/utils/fluxRpc');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
@@ -447,9 +447,7 @@ describe('benchmarkService tests', () => {
           hexstring: '0x0123ABCDF',
         },
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const generateResponse = () => {
         const res = { test: 'testing' };
         res.status = sinon.stub().returns(res);

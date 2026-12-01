@@ -773,20 +773,13 @@ describe('imageManager tests', () => {
 
   describe('checkDockerAccessibility tests', () => {
     it('should return success when authorized', async () => {
-      const req = {
-        on: sinon.stub(),
-      };
+      const req = { body: { repotag: 'test/app:latest' } };
       const res = {
         json: sinon.stub(),
       };
 
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(serviceHelper, 'ensureObject').returns({ repotag: 'test/app:latest' });
       sinon.stub(messageHelper, 'createSuccessMessage').returns({ status: 'success' });
-
-      // Simulate request body
-      req.on.withArgs('data').yields('{"repotag":"test/app:latest"}');
-      req.on.withArgs('end').yields();
 
       await imageManager.checkDockerAccessibility(req, res);
 
@@ -795,18 +788,13 @@ describe('imageManager tests', () => {
     });
 
     it('should reject unauthorized request', async () => {
-      const req = {
-        on: sinon.stub(),
-      };
+      const req = { body: { repotag: 'test/app:latest' } };
       const res = {
         json: sinon.stub(),
       };
 
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
       sinon.stub(messageHelper, 'errUnauthorizedMessage').returns({ status: 'error', data: { code: 401 } });
-
-      req.on.withArgs('data').yields('{"repotag":"test/app:latest"}');
-      req.on.withArgs('end').yields();
 
       await imageManager.checkDockerAccessibility(req, res);
 
@@ -815,19 +803,13 @@ describe('imageManager tests', () => {
     });
 
     it('should throw error if no repotag specified', async () => {
-      const req = {
-        on: sinon.stub(),
-      };
+      const req = { body: {} };
       const res = {
         json: sinon.stub(),
       };
 
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(serviceHelper, 'ensureObject').returns({});
       sinon.stub(messageHelper, 'createErrorMessage').returns({ status: 'error' });
-
-      req.on.withArgs('data').yields('{}');
-      req.on.withArgs('end').yields();
 
       await imageManager.checkDockerAccessibility(req, res);
 

@@ -1,4 +1,5 @@
 const { expect } = require('chai');
+const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 const { resetGlobalState } = require('./fixtures/globalState');
 const { installInFlight } = require('./fixtures/installInFlight');
@@ -2812,18 +2813,10 @@ describe('appInspector tests', () => {
         'node-cmd': { run: sinon.stub() },
       });
 
-      // The handler accumulates the body itself, so deliver it the way http does
-      // and await the 'end' listener's own async work.
-      const handlers = {};
-      const req = {
-        on: (event, cb) => { handlers[event] = cb; },
-        headers: {},
-      };
+      const req = requestWithBody(JSON.stringify({ appname: 'mycomponent_myapp', cmd: ['ls'] }));
       const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub() };
 
-      inspector.appExec(req, res);
-      handlers.data(JSON.stringify({ appname: 'mycomponent_myapp', cmd: ['ls'] }));
-      await handlers.end();
+      await inspector.appExec(req, res);
 
       sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
     });
@@ -2860,8 +2853,7 @@ describe('appInspector tests', () => {
         'node-cmd': { run: sinon.stub() },
       });
 
-      const handlers = {};
-      const req = { on: (event, cb) => { handlers[event] = cb; }, headers: {} };
+      const req = requestWithBody({ appname: 'mycomponent_myapp', cmd: ['ls'] });
       const written = [];
       const res = {
         json: sinon.stub(),
@@ -2875,9 +2867,7 @@ describe('appInspector tests', () => {
         },
       };
 
-      inspector.appExec(req, res);
-      handlers.data(JSON.stringify({ appname: 'mycomponent_myapp', cmd: ['ls'] }));
-      await handlers.end();
+      await inspector.appExec(req, res);
 
       expect(written, 'the failure was never reported').to.not.be.empty;
       written.forEach((chunk) => expect(chunk).to.be.a('string'));
@@ -2910,13 +2900,10 @@ describe('appInspector tests', () => {
         'node-cmd': { run: sinon.stub() },
       });
 
-      const handlers = {};
-      const req = { on: (event, cb) => { handlers[event] = cb; }, headers: {} };
+      const req = requestWithBody({ appname: 'mycomponent_myapp', cmd: ['ls'] });
       const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub(), write: sinon.stub() };
 
-      inspector.appExec(req, res);
-      handlers.data(JSON.stringify({ appname: 'mycomponent_myapp', cmd: ['ls'] }));
-      await handlers.end();
+      await inspector.appExec(req, res);
 
       sinon.assert.calledWith(
         messageHelperStub.createErrorMessage,

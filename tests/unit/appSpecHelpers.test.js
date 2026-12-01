@@ -1,6 +1,7 @@
 // Set NODE_CONFIG_DIR before any requires
 process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const appSpecHelpers = require('../../ZelBack/src/services/utils/appSpecHelpers');
@@ -807,13 +808,8 @@ describe('appSpecHelpers tests', () => {
     });
 
     const quote = (spec) => new Promise((resolve) => {
-      // eslint-disable-next-line global-require
-      const { EventEmitter } = require('events');
-      const req = new EventEmitter();
       const res = { json: (body) => resolve(body) };
-      appSpecHelpers.getAppFiatAndFluxPrice(req, res);
-      req.emit('data', JSON.stringify(spec));
-      req.emit('end');
+      appSpecHelpers.getAppFiatAndFluxPrice(requestWithBody(spec), res);
     });
 
     beforeEach(() => {
@@ -843,20 +839,6 @@ describe('appSpecHelpers tests', () => {
         if (url.includes('/rates')) return { data: [[{ code: 'USD', rate: 50000 }], { FLUX: 0.0000002 }] };
         throw new Error(`unexpected url ${url}`);
       });
-    });
-
-    it('should refuse a body that parses to null, as it refuses any body that holds no specification', async () => {
-      // eslint-disable-next-line global-require
-      const { EventEmitter } = require('events');
-      const answer = await new Promise((resolve) => {
-        const req = new EventEmitter();
-        appSpecHelpers.getAppFiatAndFluxPrice(req, { json: (body) => resolve(body) });
-        req.emit('data', 'null');
-        req.emit('end');
-      });
-
-      expect(answer.status).to.equal('error');
-      expect(answer.data.message).to.equal('Invalid application specification provided.');
     });
 
     it('should quote a g: app the same as the same app without g:', async () => {

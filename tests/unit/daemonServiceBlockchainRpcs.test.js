@@ -1,5 +1,5 @@
 const sinon = require('sinon');
-const { PassThrough } = require('stream');
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
@@ -544,9 +544,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
       const params = {
       };
       const expectedCallParams = [undefined, undefined];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getBlockHashesPost(mockStream, res);
@@ -563,9 +561,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
         low: '1',
         options: { noOrphans: true, logicalTimes: false },
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getBlockHashesPost(mockStream, res);
@@ -581,9 +577,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
         high: '99',
         low: '1',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getBlockHashesPost(mockStream, res);
@@ -1469,9 +1463,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
       const params = {
       };
       const expectedCallParams = [{ txid: undefined, index: NaN }];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getSpentInfoPost(mockStream, res);
@@ -1487,9 +1479,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
         txid: '123089123781237890ACFDE',
         index: '3',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getSpentInfoPost(mockStream, res);
@@ -1504,9 +1494,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
       const params = {
         txid: '123089123781237890ACFDE',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getSpentInfoPost(mockStream, res);
@@ -1521,9 +1509,7 @@ describe('daemonServiceBlockchainRpcs tests', () => {
       const params = {
         index: '3',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceBlockchainRpcs.getSpentInfoPost(mockStream, res);

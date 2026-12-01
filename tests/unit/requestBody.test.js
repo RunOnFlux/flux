@@ -1,0 +1,229 @@
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { expect } = require('chai');
+const sinon = require('sinon');
+const express = require('express');
+const request = require('supertest');
+const { requestBody, MAX_BODY_BYTES, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
+
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+function appEchoing() {
+  const app = express();
+  app.set('env', 'test');
+  app.use(requestBody);
+  app.all('/echo', (req, res) => res.json({ body: req.body, digest: req.bodyDigest ? req.bodyDigest.toString('hex') : null }));
+  app.post('/stream', (req, res) => {
+    let received = '';
+    req.on('data', (chunk) => { received += chunk; });
+    req.on('end', () => res.json({ received, body: req.body }));
+  });
+  return app;
+}
+
+describe('requestBody', () => {
+  const app = appEchoing();
+  const object = { appname: 'myapp', cmd: ['ls', '-la'], nested: { a: 1 } };
+  const json = JSON.stringify(object);
+
+  it('parses JSON sent as JSON', async () => {
+    const res = await request(app).post('/echo').set('Content-Type', 'application/json').send(json);
+    expect(res.body).to.deep.equal({ body: object, digest: sha256(json) });
+  });
+
+  it('parses JSON with no content type, and a +json type', async () => {
+    const bare = await request(app).post('/echo').set('Content-Type', '').send(Buffer.from(json));
+    expect(bare.body.body).to.deep.equal(object);
+    const vendor = await request(app).post('/echo').set('Content-Type', 'application/vnd.flux+json').send(json);
+    expect(vendor.body.body).to.deep.equal(object);
+  });
+
+  it('parses a JSON string sent as a form or as text, as browsers and nodes that stringify an object send it', async () => {
+    for (const type of ['application/x-www-form-urlencoded', 'text/plain;charset=UTF-8']) {
+      const res = await request(app).post('/echo').set('Content-Type', type).send(json);
+      expect(res.body, type).to.deep.equal({ body: object, digest: sha256(json) });
+    }
+  });
+
+  it('parses real form fields, a field named twice keeping its last value', async () => {
+    const form = 'zelid=1abc&signature=H%2Babc%2F%3D&loginPhrase=1700000000000xyz&x=1&x=2';
+    const res = await request(app).post('/echo').set('Content-Type', 'application/x-www-form-urlencoded').send(form);
+    expect(res.body.body).to.deep.equal({
+      zelid: '1abc', signature: 'H+abc/=', loginPhrase: '1700000000000xyz', x: '2',
+    });
+    expect(res.body.digest).to.equal(sha256(form));
+  });
+
+  it('answers a request with no body with {} and the digest of the empty body', async () => {
+    const res = await request(app).get('/echo');
+    expect(res.body).to.deep.equal({ body: {}, digest: sha256('') });
+  });
+
+  it('leaves a multipart body unread, for the route to stream', async () => {
+    const res = await request(app).post('/stream').attach('file', Buffer.from('file content'), 'a.txt');
+    expect(res.status).to.equal(200);
+    expect(res.body.received).to.include('file content');
+  });
+
+  it('refuses a body that does not parse, a JSON value that is not an object or array, another type, or another charset', async () => {
+    const bad = await request(app).post('/echo').set('Content-Type', 'application/json').send('{"a":');
+    expect(bad.status).to.equal(400);
+    const scalar = await request(app).post('/echo').set('Content-Type', 'application/json').send('"text"');
+    expect(scalar.status).to.equal(400);
+    const badForm = await request(app).post('/echo').set('Content-Type', 'application/x-www-form-urlencoded').send('{"a":');
+    expect(badForm.status).to.equal(400);
+    const type = await request(app).post('/echo').set('Content-Type', 'application/octet-stream').send(Buffer.from('x'));
+    expect(type.status).to.equal(415);
+    const charset = await request(app).post('/echo').set('Content-Type', 'application/json; charset=latin1').send(json);
+    expect(charset.status).to.equal(415);
+  });
+
+  // A request whose body is never finished: `send` writes what it writes, and the
+  // answer is whatever the server says without the rest.
+  const unfinished = (server, path, headers, send) => new Promise((resolve, reject) => {
+    server.listen(0, () => {
+      const req = http.request({
+        port: server.address().port, method: 'POST', path, headers,
+      }, (res) => {
+        res.resume();
+        res.on('end', () => {
+          req.destroy();
+          server.close();
+          resolve({ status: res.statusCode, connection: res.headers.connection });
+        });
+      });
+      req.on('error', (error) => { server.close(); reject(error); });
+      send(req);
+    });
+  });
+  // One byte of the length a request declares.
+  const declaring = (server, path, length, contentType) => unfinished(
+    server,
+    path,
+    { 'Content-Type': contentType, 'Content-Length': length },
+    (req) => req.write(' '),
+  );
+
+  it('refuses a body with no declared length that passes the limit with 413, without reading the rest, and closes the connection', async () => {
+    const chunk = Buffer.alloc(1024 * 1024, 0x20);
+    const res = await unfinished(
+      http.createServer(app),
+      '/echo',
+      { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' },
+      (req) => { for (let i = 0; i <= MAX_BODY_BYTES / chunk.length; i += 1) req.write(chunk); },
+    );
+    expect(res).to.deep.equal({ status: 413, connection: 'close' });
+  });
+
+  // The server's side of the next request it takes: the reader has set its timer by
+  // the time this resolves (express runs the middleware as the request arrives).
+  const nextRequest = (server) => new Promise((resolve) => { server.once('request', resolve); });
+  const nextData = (incoming) => new Promise((resolve) => { incoming.once('data', resolve); });
+
+  describe('a body that does not keep arriving', () => {
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it('is refused with 408 once BODY_IDLE_MS pass with none of it, and the connection closed', async () => {
+      const server = http.createServer(app);
+      const arrived = nextRequest(server);
+      let answer = null;
+      const pending = unfinished(
+        server,
+        '/echo',
+        { 'Content-Type': 'application/json', 'Content-Length': 100 },
+        (req) => req.flushHeaders(),
+      ).then((res) => { answer = res; });
+      await arrived;
+      await clock.tickAsync(BODY_IDLE_MS - 1);
+      expect(answer, 'refused before a whole idle period had passed').to.equal(null);
+      await clock.tickAsync(1);
+      await pending;
+      expect(answer).to.deep.equal({ status: 408, connection: 'close' });
+    });
+
+    it('is read whole while each part arrives within BODY_IDLE_MS, however long it takes in all', async () => {
+      const server = http.createServer(app);
+      const arrived = nextRequest(server);
+      let req;
+      const answer = new Promise((resolve, reject) => {
+        server.listen(0, () => {
+          req = http.request({
+            port: server.address().port,
+            method: 'POST',
+            path: '/echo',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': 4 },
+          }, (res) => {
+            let text = '';
+            res.on('data', (chunk) => { text += chunk; });
+            res.on('end', () => { server.close(); resolve({ status: res.statusCode, body: JSON.parse(text).body }); });
+          });
+          req.on('error', reject);
+          req.flushHeaders();
+        });
+      });
+      const incoming = await arrived;
+      for (const part of ['[', ' ', ' ']) {
+        const landed = nextData(incoming);
+        req.write(part);
+        // eslint-disable-next-line no-await-in-loop
+        await landed;
+        // eslint-disable-next-line no-await-in-loop
+        await clock.tickAsync(BODY_IDLE_MS - 1000);
+      }
+      req.end(']');
+      expect(await answer).to.deep.equal({ status: 200, body: [] });
+    });
+  });
+
+  it('refuses a compressed body with 415', async () => {
+    const res = await request(app).post('/echo').set('Content-Type', 'application/json').set('Content-Encoding', 'gzip')
+      .send('{}');
+    expect(res.status).to.equal(415);
+  });
+
+  it('refuses a body declared over the limit with 413 before reading it, and closes the connection', async () => {
+    const res = await declaring(http.createServer(app), '/echo', MAX_BODY_BYTES + 1, 'application/json');
+    expect(res).to.deep.equal({ status: 413, connection: 'close' });
+  });
+
+  // A route that answers without reading its stream, so the answer shows only what
+  // the middleware did with the declared length.
+  it('leaves a multipart body declared over the limit to its route', async () => {
+    const answering = express();
+    answering.use(requestBody);
+    answering.post('/upload', (req, res) => res.json({ reached: true }));
+    const res = await declaring(http.createServer(answering), '/upload', MAX_BODY_BYTES + 1, 'multipart/form-data; boundary=x');
+    expect(res.status, 'a multipart body was refused for a length its route streams').to.equal(200);
+  });
+});
+
+// The server reads every body (fluxServer.js, through requestBody); a handler
+// that reads the request stream as well waits for data that has already gone.
+describe('request bodies in the source', () => {
+  const root = path.join(__dirname, '../..');
+  const files = execFileSync('git', ['-C', root, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
+    .split('\n').filter((f) => f.endsWith('.js'));
+
+  // requestBody.js is the reader every body goes through.
+  it('no handler reads the request stream for its body', () => {
+    const readers = files.filter((f) => f !== 'ZelBack/src/services/utils/requestBody.js')
+      .filter((f) => /\breq\.on\('(data|end)'/.test(fs.readFileSync(path.join(root, f), 'utf8')));
+    expect(readers).to.deep.equal([]);
+  });
+
+  it('nothing requires qs', () => {
+    const users = files.filter((f) => /require\('qs'\)/.test(fs.readFileSync(path.join(root, f), 'utf8')));
+    expect(users).to.deep.equal([]);
+  });
+});
