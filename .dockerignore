@@ -10,3 +10,4 @@ warn.log
 .mypy_cache
 audit
 .claude
+test-infra/flux-upnpd/dist

@@ -7,23 +7,21 @@
  * app whose port flux-upnpd has reported failing for upnp.failingAppRemovalMs is removed, also
  * when the port was already failing that long when FluxOS started. While UPnP is off the node
  * still keeps its installed apps' ports, through a boot, an install and a removal, and flux-upnpd
- * is given exactly them once UPnP comes on. A FluxOS that starts while flux-upnpd is stopped
+ * is given exactly them once UPnP comes on. A FluxOS that starts while flux-upnpd is not running
  * serves its API and is not held out of service for it; installs wait until flux-upnpd says
  * whether the node maps through UPnP.
  *
- * Every node runs the flux-upnpd stand-in (test-infra/upnpd-stub), eight behind one router as
- * production runs them. It maps every port it is asked for unless the suite makes one fail, and
- * numbers every set and map FluxOS sent it from one sequence: its account is what the tests read,
- * once the product has said the step it took is done. The node under test is in the middle of the
- * ring.
+ * Every node runs the real flux-upnpd (the pin's build, test-infra/flux-upnpd), eight behind one
+ * router as production runs them: routersim playing a surveyed model. What FluxOS gave flux-upnpd
+ * is read from FluxOS's own upnpd:desiredSent; what flux-upnpd made of it from its /status and the
+ * router's table. A port another machine holds is one routersim gives that machine. The node under
+ * test is in the middle of the ring.
  *
  * The subject's availability check is held before its first test map, from start: a release sends
  * a set only once boot has given flux-upnpd one, so the pass is let go after that, and nothing of
  * the check is in flight while it is held. One pass runs; the next is production's hour away.
  *
- * The removal window is compressed to 30 s; its timing is the unit suite's (portManager). The
- * stand-in reports a failure at once where flux-upnpd asks the router first; flux-upnpd's own
- * tests cover that.
+ * The removal window is compressed to 30 s; its timing is the unit suite's (portManager).
  */
 import {
   describe, it, before,
@@ -36,7 +34,7 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { releaseFluxos, restartFluxos, shutdownFluxosGracefully } from '../framework/container.js';
 import {
-  failUpnpdMapping, restartUpnpd, setUpnpdUpnp, startUpnpd, stopUpnpd, upnpdState,
+  holdOnRouter, restartUpnpd, routerTable, setUpnpdUpnp, startUpnpd, stopUpnpd, upnpdStatus,
 } from '../framework/upnpd-control.js';
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
@@ -50,6 +48,8 @@ const subnet = getSubnetConfig();
 const NODES = 8;
 const SUBJECT = 3;
 const subjectIp = subnet.nodeIp(SUBJECT + 1);
+// a machine on the router's LAN that is no Flux node
+const otherHost = subnet.nodeIp(SUBJECT + 1).replace(/\.\d+$/, '.240');
 const socketAddressOf = (index) => `${subnet.nodeIp(index + 1)}:16127`;
 const FAILING_REMOVAL_MS = 30000;
 const AVAILABILITY_LISTENING = 'availability:listening';
@@ -74,11 +74,11 @@ const appPinnedTo = (name, index) => buildSeedableApp({
   }],
 });
 
-const holds = (set, port) => set.ports.some((entry) => entry.port === port);
-// What the stand-in received since `before`, a read of it.
-const since = (before, now) => ({
-  maps: now.maps.slice(before.maps.length), desired: now.desired.slice(before.desired.length),
-});
+const holds = (ports, port) => ports.some((entry) => entry.port === port);
+const appPortsOf = (ports) => ports.filter((entry) => entry.description.startsWith('Flux_App_')).map((entry) => entry.port).sort();
+// the router's mappings of a port to the subject
+const subjectMappings = async (port) => (await routerTable()).filter((e) => e.external === port && e.host === subjectIp);
+const installedApps = async (client) => (await client.get(`/apps/installedapps?_=${Date.now()}`)).data ?? [];
 
 describe('flux-upnpd maps what a node wants, and the node removes an app whose port keeps failing', function () {
   let env;
@@ -101,12 +101,9 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     });
     await bootAndPeer(env);
     client = env.clients[SUBJECT];
-    await waitFor(async () => {
-      const state = await upnpdState(subjectIp);
-      expect(state.streams, 'FluxOS follows its flux-upnpd').to.equal(1);
-      expect(state.desired.length, 'boot gave flux-upnpd its set').to.be.at.least(1);
-      return true;
-    }, { timeout: 120000, interval: 1000, label: 'FluxOS following its flux-upnpd, with boot\'s set given' });
+    await client.waitForEvent('upnpd:desiredSent', () => true, 120000);
+    const status = await upnpdStatus(client.container);
+    expect(status, 'flux-upnpd maps through UPnP, in charge').to.include({ upnp: true, mapping: true });
   });
 
   afterTeardown(async function () {
@@ -123,18 +120,20 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
       return true;
     }, { timeout: 300000, interval: 2000, label: 'the availability check held before its test map' });
     const testPort = parked.key;
-    const before = await upnpdState(subjectIp);
     const mark = client.getLastEventId();
 
     await client.releaseCheckpoint(AVAILABILITY_LISTENING);
+    const mapped = await client.waitForEvent('availability:testMapping', (d) => d.port === testPort, 300000, { afterId: mark });
+    expect(mapped.data, 'the test port mapped through flux-upnpd').to.include({ mapped: true });
     // published once the release has returned: the set it sends has been answered
-    await client.waitForEvent('availability:testReleased', (d) => d.port === testPort, 300000, { afterId: mark });
+    const released = await client.waitForEvent('availability:testReleased', (d) => d.port === testPort, 300000, { afterId: mapped.id });
 
-    const { maps, desired } = since(before, await upnpdState(subjectIp));
-    const map = maps.find((entry) => entry.port === testPort);
-    expect(map, `the test port's map: ${JSON.stringify(maps)}`).to.include({ description: 'Flux_Test_App' });
-    const after = desired.filter((set) => set.seq > map.seq);
-    expect(after.some((set) => !holds(set, testPort)), `a set without the test port after its map: ${JSON.stringify(after)}`).to.equal(true);
+    const sent = await client.waitForEvent('upnpd:desiredSent', (d) => !holds(d.ports, testPort), 60000, { afterId: mapped.id });
+    expect(sent.id, 'the set without the test port is sent by the release').to.be.below(released.id);
+    await waitFor(async () => {
+      expect(await subjectMappings(testPort), 'the router holds no mapping of the test port to the node').to.deep.equal([]);
+      return true;
+    }, { timeout: 60000, interval: 1000, label: 'the test port off the router' });
   });
 
   it('maps an installing app\'s port through flux-upnpd, in both protocols, under the app\'s name', async function () {
@@ -147,48 +146,36 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await seedSpawnerApp(env, app);
     await waitForAppInstalled(client, name, 600000, { afterId: mark });
 
-    const { maps, desired } = await upnpdState(subjectIp);
-    const mapsOfPort = maps.filter((map) => map.port === port);
-    expect(mapsOfPort.length, JSON.stringify(maps)).to.be.at.least(1);
-    mapsOfPort.forEach((map) => expect(map).to.include({ description: `Flux_App_${name}` }));
-    expect(mapsOfPort.at(-1).protocols).to.deep.equal(['tcp', 'udp']);
-    const last = desired.at(-1);
-    expect(last.seq < mapsOfPort.at(-1).seq || holds(last, port), 'no set sent since the install lacks its port').to.equal(true);
+    const mappings = await subjectMappings(port);
+    expect(mappings.map((e) => e.protocol).sort(), JSON.stringify(mappings)).to.deep.equal(['tcp', 'udp']);
+    mappings.forEach((e) => expect(e.description).to.equal(`Flux_App_${name}`));
   });
 
   it('gives flux-upnpd every port the node wants again when it restarts', async function () {
     this.timeout(180000);
-    const before = await upnpdState(subjectIp);
+    const mark = client.getLastEventId();
 
-    await restartUpnpd(subjectIp);
+    await restartUpnpd(client.container);
 
+    await client.waitForEvent('upnpd:desiredSent', (d) => holds(d.ports, port), 120000, { afterId: mark });
     await waitFor(async () => {
-      const state = await upnpdState(subjectIp);
-      expect(state.restarts).to.equal(before.restarts + 1);
-      const sent = state.desired.slice(before.desired.length);
-      expect(sent.length, 'a set sent since the restart').to.be.at.least(1);
-      expect(holds(sent.at(-1), port), JSON.stringify(sent.at(-1))).to.equal(true);
-      expect(state.streams).to.equal(1);
+      const wanted = (await upnpdStatus(client.container)).mappings.filter((m) => m.port === port);
+      expect(wanted.map((m) => `${m.protocol} ${m.state}`).sort(), 'the restarted flux-upnpd keeps the app\'s port').to.deep.equal(['tcp mapped', 'udp mapped']);
       return true;
-    }, { timeout: 120000, interval: 1000, label: 'the set given to the restarted flux-upnpd' });
+    }, { timeout: 120000, interval: 1000, label: 'the restarted flux-upnpd keeping the app\'s port' });
   });
 
   it('gives flux-upnpd its set only once boot has declared the installed apps', async function () {
     this.timeout(300000);
-    const before = await upnpdState(subjectIp);
     const mark = client.getLastEventId();
 
     await restartFluxos(client.container);
-    await waitForBootSettled(client, 240000, { afterId: mark });
+    const settled = await waitForBootSettled(client, 240000, { afterId: mark });
 
-    await waitFor(async () => {
-      const { desired } = await upnpdState(subjectIp);
-      expect(desired.length, 'a set sent since FluxOS restarted').to.be.above(before.desired.length);
-      return true;
-    }, { timeout: 60000, interval: 1000, label: 'a set from the restarted FluxOS' });
-    const { desired } = await upnpdState(subjectIp);
-    const sent = desired.slice(before.desired.length);
-    sent.forEach((set) => expect(holds(set, port), `every set holds the installed app's port: ${JSON.stringify(set)}`).to.equal(true));
+    const first = await client.waitForEvent('upnpd:desiredSent', () => true, 60000, { afterId: mark });
+    expect(holds(first.data.ports, port), `the restarted FluxOS's first set holds the installed app's port: ${JSON.stringify(first.data)}`).to.equal(true);
+    expect(first.id, 'the first set comes as boot settles, once the apps are declared').to.be.below(settled.id);
+    expect(await subjectMappings(port), 'the app\'s port stayed on the router').to.have.length(2);
   });
 
   it('aborts an install whose port flux-upnpd cannot map, and lets the port go', async function () {
@@ -197,33 +184,27 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await pushImage(failing, 'v1');
     const app = await appPinnedTo(failing, SUBJECT);
     const [failingPort] = app.spec.compose[0].ports;
-    await failUpnpdMapping(subjectIp, {
-      port: failingPort, protocol: 'udp', failure: 'refused', reason: 'ConflictInMappingEntry',
-    });
-    const before = await upnpdState(subjectIp);
+    await holdOnRouter({ port: failingPort, protocol: 'udp', host: otherHost });
     const mark = client.getLastEventId();
 
     await seedSpawnerApp(env, app);
-    // The port test before the install maps the port through flux-upnpd and is refused; it has
-    // released the port, and the set that sends has been answered, before the spawner defers.
+    // The port test before the install maps the port through flux-upnpd and is refused: another
+    // machine holds it. It has released the port, and the set that sends has been answered,
+    // before the spawner defers.
     await client.waitForEvent('spawner:deferred', (d) => d.appName === failing && d.reason === 'ports_not_available', 600000, { afterId: mark });
 
-    const { maps, desired } = since(before, await upnpdState(subjectIp));
-    const asked = maps.filter((map) => map.port === failingPort);
-    expect(asked.length, `the port asked of flux-upnpd: ${JSON.stringify(maps)}`).to.be.above(0);
-    const after = desired.filter((set) => set.seq > asked.at(-1).seq);
-    expect(after.some((set) => !holds(set, failingPort)), `a set without the port after its map: ${JSON.stringify(after)}`).to.equal(true);
-    const installed = await client.get(`/apps/installedapps?_=${Date.now()}`);
-    expect((installed.data ?? []).map((entry) => entry.name)).to.not.include(failing);
+    const wanted = (await upnpdStatus(client.container)).mappings.filter((m) => m.port === failingPort);
+    expect(wanted, 'flux-upnpd no longer wants the port').to.deep.equal([]);
+    const table = await routerTable();
+    expect(table.filter((e) => e.external === failingPort && e.protocol === 'udp').map((e) => e.host), 'the other machine keeps the port').to.deep.equal([otherHost]);
+    expect((await installedApps(client)).map((entry) => entry.name)).to.not.include(failing);
   });
 
   it('removes an app once flux-upnpd has reported its port failing for the removal window', async function () {
     this.timeout(300000);
     const mark = client.getLastEventId();
 
-    await failUpnpdMapping(subjectIp, {
-      port, protocol: 'tcp', failure: 'held', holder: subnet.nodeIp(SUBJECT + 1).replace(/\.\d+$/, '.240'),
-    });
+    await holdOnRouter({ port, protocol: 'tcp', host: otherHost });
 
     const removed = await client.waitForEvent('upnp:failingAppRemoved', (d) => d.app === name, 240000, { afterId: mark });
     expect(removed.data).to.include({ port, protocol: 'tcp', failure: 'held' });
@@ -241,19 +222,20 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await waitForAppInstalled(client, already, 600000, { afterId: mark });
 
     await shutdownFluxosGracefully(client.container, { hold: true });
-    await failUpnpdMapping(subjectIp, {
-      port: alreadyPort, protocol: 'tcp', failure: 'refused', reason: 'NoPortMapsAvailable', forSeconds: (2 * FAILING_REMOVAL_MS) / 1000,
-    });
+    await holdOnRouter({ port: alreadyPort, protocol: 'tcp', host: otherHost });
+    // the port fails for the whole window while FluxOS is down
+    await waitFor(async () => {
+      const failing = (await upnpdStatus(client.container)).mappings.find((m) => m.port === alreadyPort && m.protocol === 'tcp');
+      expect(failing, 'flux-upnpd reports the port failing').to.include({ state: 'failing', failure: 'held' });
+      expect(failing.forSeconds, 'failing past the removal window').to.be.at.least(FAILING_REMOVAL_MS / 1000);
+      return true;
+    }, { timeout: 240000, interval: 2000, label: 'the port failing past the removal window while FluxOS is down' });
+    const restarted = client.getLastEventId();
     await releaseFluxos(client.container);
 
-    // The event stream does not span the restart: the removal is read from the node's state.
-    await waitFor(async () => {
-      const installed = await client.get(`/apps/installedapps?_=${Date.now()}`);
-      expect((installed.data ?? []).map((entry) => entry.name)).to.not.include(already);
-      return true;
-    }, { timeout: 240000, interval: 2000, label: 'the app whose port was already failing removed' });
-    const { desired } = await upnpdState(subjectIp);
-    expect(holds(desired.at(-1), alreadyPort), `the last set still holds the port: ${JSON.stringify(desired.at(-1))}`).to.equal(false);
+    const removed = await client.waitForEvent('upnp:failingAppRemoved', (d) => d.app === already, 240000, { afterId: restarted });
+    expect(removed.data).to.include({ port: alreadyPort, protocol: 'tcp', failure: 'held' });
+    await waitForAppRemoved(client, already, 240000, { afterId: restarted });
   });
 
   it('gives flux-upnpd exactly the installed apps\' ports once UPnP comes on, after a boot, an install and a removal while it was off', async function () {
@@ -271,7 +253,7 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await install(kept);
     await install(gone);
 
-    await setUpnpdUpnp(subjectIp, false);
+    await setUpnpdUpnp(client.container, false);
     const restarted = client.getLastEventId();
     await restartFluxos(client.container);
     await waitForBootSettled(client, 240000, { afterId: restarted });
@@ -280,30 +262,30 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await client.removeAppLocally(gone, teamAuth);
     await waitForAppRemoved(client, gone, 240000, { afterId: removed });
     await install(late);
-    const before = await upnpdState(subjectIp);
+    const on = client.getLastEventId();
 
-    await setUpnpdUpnp(subjectIp, true);
+    await setUpnpdUpnp(client.container, true);
 
     // The set sent once UPnP came on is the node's installed apps' ports, read after it.
+    const sent = await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: on });
+    const installed = await installedApps(client);
+    const installedPorts = installed.flatMap((app) => app.compose ?? [app]).flatMap((component) => component.ports ?? []).map(Number).sort();
+    expect(installed.map((app) => app.name), 'the installed apps').to.include.members([kept, late]);
+    expect(appPortsOf(sent.data.ports), `the app ports in the set: ${JSON.stringify(sent.data)}`).to.deep.equal(installedPorts);
     await waitFor(async () => {
-      const { desired } = since(before, await upnpdState(subjectIp));
-      expect(desired.length, 'a set sent since UPnP came on').to.be.at.least(1);
-      const installed = (await client.get(`/apps/installedapps?_=${Date.now()}`)).data ?? [];
-      const installedPorts = installed.flatMap((app) => app.compose ?? [app]).flatMap((component) => component.ports ?? []).map(Number).sort();
-      const sentPorts = desired.at(-1).ports.filter((entry) => entry.description.startsWith('Flux_App_')).map((entry) => entry.port).sort();
-      expect(installed.map((app) => app.name), 'the installed apps').to.include.members([kept, late]);
-      expect(sentPorts, `the app ports in the set: ${JSON.stringify(desired.at(-1))}`).to.deep.equal(installedPorts);
+      const onRouter = [...new Set((await routerTable()).filter((e) => e.host === subjectIp && e.description.startsWith('Flux_App_')).map((e) => e.external))].sort();
+      expect(onRouter, 'the router maps the installed apps\' ports to the node').to.deep.equal(installedPorts);
       return true;
-    }, { timeout: 120000, interval: 2000, label: 'the installed apps\' ports given to flux-upnpd once UPnP came on' });
+    }, { timeout: 120000, interval: 2000, label: 'the installed apps\' ports on the router' });
   });
 
-  it('serves its API and stays in service while flux-upnpd is stopped, and installs once flux-upnpd says whether it maps through UPnP', async function () {
+  it('serves its API and stays in service while flux-upnpd is not running, and installs once flux-upnpd says whether it maps through UPnP', async function () {
     this.timeout(1200000);
     const waiting = `e2eupnpdwait${Date.now()}`;
     await pushImage(waiting, 'v1');
     const app = await appPinnedTo(waiting, SUBJECT);
 
-    await stopUpnpd(subjectIp);
+    await stopUpnpd(client.container);
     const restarted = client.getLastEventId();
     await restartFluxos(client.container);
     await waitForBootSettled(client, 240000, { afterId: restarted });
@@ -318,7 +300,7 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await client.waitForEvent('spawner:blocked', (d) => d.reason === 'upnp_unknown', 300000, { afterId: restarted });
     const mark = client.getLastEventId();
     await seedSpawnerApp(env, app);
-    await startUpnpd(subjectIp);
+    await startUpnpd(client.container);
     await waitForAppInstalled(client, waiting, 600000, { afterId: mark });
   });
 });

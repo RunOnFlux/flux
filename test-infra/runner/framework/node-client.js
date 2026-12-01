@@ -328,6 +328,8 @@ export function nodeClient(nodeNum) {
         'upnp:leaseRenewal',
         // an app removed because flux-upnpd reported its port failing for the removal window
         'upnp:failingAppRemoved',
+        // the set of ports flux-upnpd took (PUT /desired): { ports }
+        'upnpd:desiredSent',
         'collision:judged',
         'network:originatorNotListed',
         'syncthing:namesVisible',

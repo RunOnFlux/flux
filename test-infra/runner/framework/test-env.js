@@ -204,6 +204,26 @@ const SYNCTHING_IP = subnet.syncthing;
 const REGISTRY_IP = subnet.registry;
 const EXTERNAL_STUB_IP = subnet.externalStub;
 const FDM_IP = subnet.fdm;
+const ROUTER_IP = subnet.router;
+// The flux-upnpd build the harness runs (test-infra/flux-upnpd/build.sh), and the router model
+// routersim plays for it.
+const UPNPD_DIST = join(__dirname, '..', '..', 'flux-upnpd', 'dist');
+const UPNPD_PIN = join(__dirname, '..', '..', 'flux-upnpd', 'pin');
+const ROUTER_MODEL = 'openwrt-openwrt-router-x';
+const ROUTER_CONTROL_PORT = 5555;
+
+/**
+ * The flux-upnpd build, refused unless it is there and built from the pin.
+ */
+function assertUpnpdBuilt() {
+  const build = 'run: bash test-infra/flux-upnpd/build.sh';
+  const missing = ['flux-upnpd', 'routersim', 'flux-upnpd.service', 'flux-upnpd.socket', 'flux-upnpd.conf', 'profiles.json', 'captures']
+    .filter((f) => !existsSync(join(UPNPD_DIST, f)));
+  if (missing.length) throw new Error(`upnpdNodes: test-infra/flux-upnpd/dist lacks ${missing.join(', ')}; ${build}`);
+  const pin = readFileSync(UPNPD_PIN, 'utf-8').trim();
+  const built = existsSync(join(UPNPD_DIST, '.built-ref')) ? readFileSync(join(UPNPD_DIST, '.built-ref'), 'utf-8').trim() : '';
+  if (built !== pin) throw new Error(`upnpdNodes: dist built from ${built || 'nothing'}, pin is ${pin}; ${build}`);
+}
 // Default only. A suite that needs to stand before a fork passes its own:
 // createTestEnv({ initialHeight }). See chain-start.cjs for why the default is
 // where it is.
@@ -1111,9 +1131,10 @@ export async function createTestEnv({
   // Nodes created with FluxOS not started, by node index: the container boots and
   // FluxOS starts at env.releaseNode(index).
   fluxosHeldNodes = [],
-  // Nodes whose ports flux-upnpd maps, by node index: each runs the stand-in
-  // (test-infra/upnpd-stub, controlled through framework/upnpd-control.js), FluxOS
-  // is given its socket, and userconfig.js says upnp.
+  // Nodes whose ports flux-upnpd maps, by node index: each runs the real flux-upnpd
+  // (test-infra/flux-upnpd, the pin's build) under its own systemd units, its default
+  // route through routersim, which the fleet then runs at subnet.router as their router
+  // (controlled through framework/upnpd-control.js); FluxOS is given its socket.
   upnpdNodes = [],
   // Firewalled nodes boot with ufw active as their install leaves it - the legacy
   // installer's rules on a legacy node, the ISO's on an Arcane one - and FluxOS
@@ -1631,6 +1652,23 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   containers.fdmStub = fdmStub;
   watchInfra(env, 'fdmStub', fdmStub);
 
+  // The router of the nodes flux-upnpd maps through: routersim playing one surveyed model, and
+  // forwarding their other traffic on, since flux-upnpd takes the node's default gateway for
+  // its router.
+  if (upnpdNodes.length) {
+    assertUpnpdBuilt();
+    const router = await new StaticIpContainer(nodeImageRef(IMAGE_TAG))
+      .withStaticIp(networkName, ROUTER_IP)
+      .withPrivilegedMode()
+      .withBindMounts([{ source: UPNPD_DIST, target: '/opt/upnpd-dist', mode: 'ro' }])
+      .withEntrypoint(['/bin/sh', '-c', `sysctl -qw net.ipv4.ip_forward=1 && exec /opt/upnpd-dist/routersim --captures /opt/upnpd-dist/captures --profiles /opt/upnpd-dist/profiles.json --slug ${ROUTER_MODEL} --lan ${ROUTER_IP} --control-port ${ROUTER_CONTROL_PORT}`])
+      .withWaitStrategy(new HttpPollWaitStrategy(`http://${ROUTER_IP}:${ROUTER_CONTROL_PORT}/table`))
+      .start();
+    started.push(router);
+    containers.router = router;
+    watchInfra(env, 'router', router);
+  }
+
   if (!dataCenter) {
     for (let i = 1; i <= nodes; i++) {
       await fetch(`http://${EXTERNAL_STUB_IP}:3001/geolocation/${subnet.nodeIp(i)}`, {
@@ -1847,7 +1885,15 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     }
     if (!isLegacy) nodeEnv.FLUXOS_PATH = '/flux';
     if (fluxosHeldNodes.includes(i)) nodeEnv.FLUX_FLUXOS_HELD = '1';
-    if (upnpdNodes.includes(i)) nodeEnv.FLUXUPNPD_CONNECTION = 'unix:///run/flux-upnpd/api.sock';
+    if (upnpdNodes.includes(i)) {
+      const { txhash, outidx } = deterministicList[i];
+      nodeEnv.FLUXUPNPD_CONNECTION = 'unix:///run/flux-upnpd/api.sock';
+      // behind its router, as a node that maps through UPnP is: flux-upnpd takes the
+      // default gateway for the router
+      nodeEnv.FLUX_E2E_DEFAULT_ROUTE = ROUTER_IP;
+      nodeEnv.FLUX_UPNPD_IDENTITY = `${txhash}:${outidx}`;
+      bindMounts.push({ source: UPNPD_DIST, target: '/opt/upnpd-dist', mode: 'ro' });
+    }
     if (pausedSyncthingNodes.includes(i)) nodeEnv.FLUX_SYNCTHING_PAUSED = '1';
     if (freezableDockerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_DOCKER_ROOT = 'true';
     if (freezableContainerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_CONTAINER_ROOT = 'true';

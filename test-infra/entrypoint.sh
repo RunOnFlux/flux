@@ -375,9 +375,21 @@ fi
 if [ "$FLUX_SYNCTHING_MODE" = "binary" ]; then
   ln -sf /etc/systemd/system/flux-syncthing-metrics.service /etc/systemd/system/multi-user.target.wants/flux-syncthing-metrics.service
 fi
-# A node whose ports flux-upnpd maps (createTestEnv upnpdNodes) runs its stand-in.
+# A node whose ports flux-upnpd maps (createTestEnv upnpdNodes) runs the real flux-upnpd, the
+# pin's build, under its own units, as configd leaves it on an ArcaneOS node: its config names
+# the node's identity and API port. Its default route (above) is the fleet's router.
 if [ -n "$FLUXUPNPD_CONNECTION" ]; then
-  ln -sf /etc/systemd/system/flux-upnpd-stub.service /etc/systemd/system/multi-user.target.wants/flux-upnpd-stub.service
+  getent group flux-upnpd >/dev/null || groupadd -r flux-upnpd
+  getent passwd flux-upnpd >/dev/null || useradd -r -g flux-upnpd -d /nonexistent -s /usr/sbin/nologin flux-upnpd
+  install -D -m 0755 /opt/upnpd-dist/flux-upnpd /usr/libexec/flux/flux-upnpd
+  install -m 0644 /opt/upnpd-dist/flux-upnpd.service /opt/upnpd-dist/flux-upnpd.socket /etc/systemd/system/
+  install -D -m 0644 /opt/upnpd-dist/flux-upnpd.conf /usr/lib/tmpfiles.d/flux-upnpd.conf
+  mkdir -p /flux/config
+  printf 'port = %s\n[identity]\ntxId = "%s"\noutputId = %s\n' \
+    "${FLUX_API_PORT:-16127}" "${FLUX_UPNPD_IDENTITY%%:*}" "${FLUX_UPNPD_IDENTITY##*:}" > /flux/config/flux-upnpd.toml
+  mkdir -p /etc/systemd/system/sockets.target.wants
+  ln -sf /etc/systemd/system/flux-upnpd.socket /etc/systemd/system/sockets.target.wants/flux-upnpd.socket
+  ln -sf /etc/systemd/system/flux-upnpd.service /etc/systemd/system/multi-user.target.wants/flux-upnpd.service
 fi
 
 # Container hygiene: kernel modules cannot be loaded here, and a tmpfs
