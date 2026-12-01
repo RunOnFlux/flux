@@ -1,8 +1,13 @@
+const config = require('config');
 const log = require('../../lib/log');
 const { APP_INSTRUCTION_LINE, parseLine } = require('@runonflux/flux-spec');
 const appController = require('../appManagement/appController');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appPlacements = require('../appManagement/appPlacements');
+const advancedWorkflows = require('../appLifecycle/advancedWorkflows');
+const registryManager = require('../appDatabase/registryManager');
+const fluxNetworkHelper = require('../fluxNetworkHelper');
+const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
 const appInstructionStore = require('./appInstructionStore');
 const appliedInstructions = require('./appliedInstructions');
 const appInstructions = require('./appInstructions');
@@ -98,6 +103,11 @@ async function applyRunState(name) {
   return { applied };
 }
 
+// When to look again at a redeploy or reinstall another operation refused, and at
+// one waiting for its turn, whose turn also comes when the node before reports.
+const REFUSED_RETRY_MS = 30 * 1000;
+const TURN_RECHECK_MS = 15 * 1000;
+
 /**
  * Restart what runs of the app, or of one of its components, leaving what its
  * owner stopped stopped.
@@ -109,54 +119,118 @@ async function bounce(app, component) {
   await appController.restartUnlessStopped(component === null ? app.name : `${component}_${app.name}`);
 }
 
-// How each one-off is carried out. A restart's run state is applyRunState's; what is
-// left of it here is the bounce of what still runs.
+/**
+ * Redeploy or reinstall the app, or one of its components, on this node.
+ * @param {boolean} hard - reinstall: remove with its data and install again
+ * @returns {function({name: string}, string|null): Promise<boolean>} false when another
+ *   operation refused it
+ */
+function redeploy(hard) {
+  return async (app, component) => {
+    if (component !== null) {
+      return hard
+        ? advancedWorkflows.hardRedeployComponent(app.name, component, null)
+        : advancedWorkflows.softRedeployComponent(app.name, component, null);
+    }
+    const specifications = await registryManager.getApplicationSpecifications(app.name);
+    if (!specifications) return false;
+    return hard ? advancedWorkflows.hardRedeploy(specifications, null) : advancedWorkflows.softRedeploy(specifications, null);
+  };
+}
+
+// How each one-off is carried out, and whether the nodes holding the app take turns
+// at it. A restart's run state is applyRunState's; what is left of it here is the
+// bounce of what still runs.
 const ONE_OFFS = Object.freeze({
-  restart: bounce,
-  bounce,
+  restart: { carryOut: bounce, inTurn: false },
+  bounce: { carryOut: bounce, inTurn: false },
+  redeploy: { carryOut: redeploy(false), inTurn: true },
+  reinstall: { carryOut: redeploy(true), inTurn: true },
 });
 
 /**
+ * Whether this node's turn at an instruction has come.
+ *
+ * The nodes holding the app take turns in the order of their addresses, this node
+ * last when it is not yet among them. This node's turn comes once every node before
+ * it reports the instruction done (its location's instructionsApplied at or past the
+ * instruction's date), or once `place x instructionTurnDeadlineMs` has passed since
+ * the instruction's date, so a node that never reports cannot stall the rest.
+ * @param {{name: string}} app
+ * @param {number} date - the instruction's date, ms
+ * @returns {Promise<{go: true}|{go: false, until: number}>}
+ */
+async function turnOf(app, date) {
+  const own = normalizeSocketAddress(await fluxNetworkHelper.getLocalSocketAddress());
+  const reported = new Map();
+  (await registryManager.appLocation(app.name)).forEach((row) => {
+    reported.set(normalizeSocketAddress(row.ip), row.instructionsApplied ?? 0);
+  });
+  const others = [...reported.keys()].filter((address) => address !== own).sort();
+  const order = reported.has(own) ? [...others, own].sort() : [...others, own];
+  const place = order.indexOf(own);
+  const until = date + place * config.fluxapps.instructionTurnDeadlineMs;
+  const waiting = order.slice(0, place).some((address) => reported.get(address) < date);
+  return !waiting || Date.now() >= until ? { go: true } : { go: false, until };
+}
+
+/**
  * Carry out once each one-off instruction this node holds for an app and has not
- * carried out, and record it.
+ * carried out, and record it; a redeploy or reinstall waits for this node's turn
+ * (turnOf).
  * @param {string} name - the app, in any case
- * @returns {Promise<{applied: number}>} how many were carried out
+ * @returns {Promise<{applied: number, retryAt: number|null}>} how many were carried
+ *   out, and when to look again at one that is waiting for its turn or that another
+ *   operation refused
  * @throws OperationRefusedError while another operation holds the app
  */
 async function applyOneOffs(name) {
+  const nothing = { applied: 0, retryAt: null };
   const app = await appInstructions.registeredApp(name);
-  if (!app) return { applied: 0 };
+  if (!app) return nothing;
   const record = await appInstructionStore.instructionRecord(app.name);
-  if (!record || record.registration !== app.registration) return { applied: 0 };
+  if (!record || record.registration !== app.registration) return nothing;
   const placedAt = (await appPlacements.placementsOf([app.name])).get(app.name)?.getTime();
-  if (placedAt === undefined) return { applied: 0 };
+  if (placedAt === undefined) return nothing;
   const { ids } = await appController.operatorTargetIds(app.name);
   const components = ids.map(componentOf);
   const done = await appliedInstructions.appliedFor(app.name, app.registration);
   const parts = [[null, record.app, done.app], ...Object.entries(record.components ?? {}).map(([component, part]) => [component, part, done.components?.[component]])];
   let applied = 0;
+  let retryAt = null;
+  const later = (at) => { retryAt = retryAt === null ? at : Math.min(retryAt, at); };
   // eslint-disable-next-line no-restricted-syntax
   for (const [component, part, partDone] of parts) {
     // eslint-disable-next-line no-restricted-syntax
-    for (const kind of Object.keys(ONE_OFFS)) {
+    for (const [kind, { carryOut, inTurn }] of Object.entries(ONE_OFFS)) {
       const entry = part?.[kind];
       if (!entry || entry.date <= (partDone?.[kind] ?? 0)) continue;
       // A one-off given before this node took the app, or for a component it does not
       // have, is done here by doing nothing.
       if (entry.date > placedAt && (component === null || components.includes(component))) {
         // eslint-disable-next-line no-await-in-loop
-        await ONE_OFFS[kind](app, component);
+        const turn = inTurn ? await turnOf(app, entry.date) : { go: true };
+        if (!turn.go) {
+          later(Math.min(turn.until, Date.now() + TURN_RECHECK_MS));
+          continue;
+        }
+        // eslint-disable-next-line no-await-in-loop
+        if (await carryOut(app, component) === false) {
+          later(Date.now() + REFUSED_RETRY_MS);
+          continue;
+        }
         applied += 1;
       }
       // eslint-disable-next-line no-await-in-loop
       await appliedInstructions.markApplied(app.name, app.registration, component, kind, entry.date);
     }
   }
-  return { applied };
+  return { applied, retryAt };
 }
 
 module.exports = {
   applyOneOffs,
+  turnOf,
   applyRunState,
   componentOf,
   instructedRunState,
