@@ -33,11 +33,13 @@ const appInstructionStore = require('./appInstructionStore');
 const GOSSIP_TYPE = 'fluxappinstruction';
 
 /**
- * Whether this network accepts app instructions now.
- * @returns {Promise<boolean>}
+ * When this network's session log starts, while the network accepts app
+ * instructions: a delegation issued before it is refused.
+ * @returns {Promise<number|null>} ms; null while instructions are not accepted
  */
-async function instructionsSwitchedOn() {
-  return sessionAuth.grantsSwitchedOn() && await sessionLog.logStart() !== null;
+async function instructionsFrom() {
+  if (!sessionAuth.grantsSwitchedOn()) return null;
+  return sessionLog.logStart();
 }
 
 /**
@@ -78,7 +80,8 @@ function signedInstruction(given) {
  *   already holds it or a newer one; `unready` when this node cannot decide it yet
  */
 async function recordInstruction(given) {
-  if (!await instructionsSwitchedOn()) return { outcome: 'unready', message: 'This network does not accept app instructions yet' };
+  const issuedFrom = await instructionsFrom();
+  if (issuedFrom === null) return { outcome: 'unready', message: 'This network does not accept app instructions yet' };
   const signed = signedInstruction(given);
   const parsed = parseLine(signed.line, APP_INSTRUCTION_LINE);
   if (!parsed) return { outcome: 'refused', message: 'Not an app instruction line' };
@@ -93,6 +96,7 @@ async function recordInstruction(given) {
     app,
     teamIds: sessionAuth.teamFluxIds(),
     isDelegationRevoked: sessionStores.isDelegationRevoked,
+    issuedFrom,
   });
   if (!verified.ok) return { outcome: 'refused', message: verified.message };
   const outcome = await appInstructionStore.recordInstruction(verified, signed, { name: app.name, owner: app.owner });
@@ -174,7 +178,7 @@ module.exports = {
   GOSSIP_TYPE,
   getInstructions,
   instructionMessage,
-  instructionsSwitchedOn,
+  instructionsFrom,
   postInstruction,
   recordInstruction,
   registeredApp,
