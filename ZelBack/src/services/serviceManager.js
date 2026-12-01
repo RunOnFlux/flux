@@ -301,8 +301,10 @@ async function prepareDatabaseSchema() {
     { key: { expireAt: 1 }, expireAfterSeconds: 0 },
     { key: { receivedAt: 1 } },
   ]);
-  // A sync answer reads each app's instructions in the order received.
+  // One record per app, by the registry's spelling of its name; a sync answer reads
+  // each app's instructions in the order received.
   await dbHelper.ensureIndexes(databaseTemp.collection(config.database.appsglobal.collections.appInstructions), [
+    { key: { name: 1 }, unique: true },
     { key: { receivedAt: 1 } },
   ]);
 

@@ -6,9 +6,11 @@ const { ObjectId, Collection } = require('mongodb');
 const proxyquire = require('proxyquire');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
+const { APP_INSTRUCTION_LINE, buildLine } = require('@runonflux/flux-spec');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
+const verificationHelperUtils = require('../../ZelBack/src/services/verificationHelperUtils');
 const appMessageChain = require('../../ZelBack/src/services/utils/appMessageChain');
 // eslint-disable-next-line no-unused-vars
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
@@ -24,6 +26,12 @@ const apicache = require('apicache');
 const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 
 chai.use(chaiAsPromised);
+
+const OWNER_ID = '0x2cfd8a12c3c2f71cf05ebdee6a8e57f99f4e6393';
+// An app instruction line; the record reads only its signer.
+const instructionLine = (fluxid, change, date) => buildLine(APP_INSTRUCTION_LINE, {
+  network: 'mainnet', fluxid, app: 'app', registration: 'a'.repeat(64), change, date,
+});
 
 describe('registryManager tests', () => {
   before(requireMongo);
@@ -203,11 +211,12 @@ describe('registryManager tests', () => {
       const counted = (hash, type, owner, height) => ({
         hash, type, height, timestamp: height, appSpecifications: { name, hash, height, owner, expire: 100 },
       });
-      const instruct = (registration, owner, role, change, date) => appInstructionStore.recordInstruction(
+      const TEAM = '0x3333333333333333333333333333333333333333';
+      const instruct = (registration, owner, signer, change, date) => appInstructionStore.recordInstruction(
         {
-          signer: owner, role, app: name, registration, component: null, change, force: false, hard: false, date,
+          signer, app: name, registration, component: null, change, force: false, date,
         },
-        { line: `${change} ${date}`, sig: `sig ${date}` },
+        { line: instructionLine(signer, change, date), sig: `sig ${date}` },
         { name, owner },
       );
 
@@ -218,26 +227,27 @@ describe('registryManager tests', () => {
       it('an update by the same owner keeps them', async () => {
         const registration = counted('r1', 'fluxappregister', 'alice', 900);
         const update = counted('u1', 'fluxappupdate', 'alice', 1000);
-        await instruct('r1', 'alice', 'owner', 'stopped', 5);
+        await instruct('r1', 'alice', OWNER_ID, 'stopped', 5);
         await apply(update.appSpecifications, [registration, update], 1010);
-        expect((await appInstructionStore.instructionRecord(name)).whole.state).to.include({ value: 'stopped' });
+        expect((await appInstructionStore.instructionRecord(name)).app.runState.date).to.equal(5);
       });
 
       it('a transfer keeps only the flux team\'s, for the new owner', async () => {
         const registration = counted('r1', 'fluxappregister', 'alice', 900);
         const transfer = counted('u1', 'fluxappupdate', 'bob', 1000);
-        await instruct('r1', 'alice', 'owner', 'stopped', 5);
-        await instruct('r1', 'alice', 'team', 'restart', 6);
+        sinon.stub(verificationHelperUtils, 'fluxSupportTeamZelids').returns([TEAM]);
+        await instruct('r1', 'alice', OWNER_ID, 'stopped', 5);
+        await instruct('r1', 'alice', TEAM, 'restart', 6);
         await apply(transfer.appSpecifications, [registration, transfer], 1010);
         const held = await appInstructionStore.instructionRecord(name);
         expect(held.owner).to.equal('bob');
-        expect(held.whole).to.have.all.keys('restart');
+        expect(held.app).to.have.all.keys('restart');
       });
 
       it('a registration of the name again ends them', async () => {
         const first = counted('r1', 'fluxappregister', 'alice', 900);
         const again = counted('r2', 'fluxappregister', 'alice', 1000);
-        await instruct('r1', 'alice', 'owner', 'stopped', 5);
+        await instruct('r1', 'alice', OWNER_ID, 'stopped', 5);
         await apply(again.appSpecifications, [first, again], 1010);
         expect(await appInstructionStore.instructionRecord(name)).to.equal(null);
       });
@@ -1547,9 +1557,9 @@ describe('registryManager tests', () => {
       await database.collection(appsInformation).insertMany([spec('DeadApp', 'd', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)]);
       const instruct = (appName) => appInstructionStore.recordInstruction(
         {
-          signer: owner, role: 'owner', app: appName, registration: 'r', component: null, change: 'stopped', force: false, hard: false, date: 5,
+          signer: OWNER_ID, app: appName, registration: 'r', component: null, change: 'stopped', force: false, date: 5,
         },
-        { line: 'stopped 5', sig: 'sig 5' },
+        { line: instructionLine(OWNER_ID, 'stopped', 5), sig: 'sig 5' },
         { name: appName, owner },
       );
       await instruct('DeadApp');
@@ -1803,9 +1813,9 @@ describe('registryManager tests', () => {
       await database.collection(config.database.appsglobal.collections.appsInformation).deleteMany({ name: 'GoneApp' });
       await appInstructionStore.recordInstruction(
         {
-          signer: 'alice', role: 'owner', app: 'GoneApp', registration: 'r', component: null, change: 'stopped', force: false, hard: false, date: 5,
+          signer: OWNER_ID, app: 'GoneApp', registration: 'r', component: null, change: 'stopped', force: false, date: 5,
         },
-        { line: 'stopped 5', sig: 'sig 5' },
+        { line: instructionLine(OWNER_ID, 'stopped', 5), sig: 'sig 5' },
         { name: 'GoneApp', owner: 'alice' },
       );
 
