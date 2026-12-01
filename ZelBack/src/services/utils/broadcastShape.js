@@ -3,7 +3,9 @@
 // before it acts on one, whether it arrived alone or in a sync answer.
 
 const config = require('config');
-const { APP_NAME_REGEX, MAX_APP_NAME_LENGTH } = require('./appConstants');
+const {
+  APP_NAME_REGEX, MAX_APP_NAME_LENGTH, MAX_COMPONENT_NAME_LENGTH, MAX_APP_COMPONENTS,
+} = require('./appConstants');
 const { parseSocketAddress } = require('./socketAddressUtils');
 
 // The fields of the fixed-size broadcasts, an address, an app name and a time, come
@@ -32,16 +34,30 @@ function hasExactly(data, fields) {
 
 const APP_RUNNING_FIELDS = ['type', 'version', 'apps', 'ip', 'broadcastedAt', 'osUptime', 'staticIp'];
 const APP_RUNNING_ENTRY_FIELDS = ['name', 'hash', 'runningSince'];
+// What a node reports of the app instructions it follows (appInstructions), each
+// present only when it says something: the date of the newest instruction it has
+// applied, the date of a change made on the node itself that it follows instead, and
+// the components its owner has stopped there.
+const APP_RUNNING_INSTRUCTION_FIELDS = Object.freeze({
+  instructionsApplied: (value) => Number.isSafeInteger(value) && value > 0,
+  instructionsOverridden: (value) => Number.isSafeInteger(value) && value > 0,
+  ownerStopped: (value) => Array.isArray(value) && value.length > 0 && value.length <= MAX_APP_COMPONENTS
+    && new Set(value).size === value.length
+    && value.every((component) => typeof component === 'string' && component.length <= MAX_COMPONENT_NAME_LENGTH && APP_NAME_REGEX.test(component)),
+});
 
 /**
- * Whether an app a running message names is exactly an app's name, its
- * specification's hash and when its node took it.
+ * Whether an app a running message names is an app's name, its specification's
+ * hash and when its node took it, and at most what the node reports of the app's
+ * instructions.
  * @param {*} entry
  * @returns {boolean}
  */
 function isAppRunningEntry(entry) {
-  return entry !== null && typeof entry === 'object' && !Array.isArray(entry)
-    && hasExactly(entry, APP_RUNNING_ENTRY_FIELDS)
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const reported = Object.keys(entry).filter((field) => !APP_RUNNING_ENTRY_FIELDS.includes(field));
+  return APP_RUNNING_ENTRY_FIELDS.every((field) => Object.hasOwn(entry, field))
+    && reported.every((field) => Object.hasOwn(APP_RUNNING_INSTRUCTION_FIELDS, field) && APP_RUNNING_INSTRUCTION_FIELDS[field](entry[field]))
     && isAppName(entry.name) && isSpecHash(entry.hash) && isIsoTime(entry.runningSince);
 }
 
