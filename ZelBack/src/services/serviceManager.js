@@ -628,6 +628,7 @@ async function startFluxFunctions() {
     // every installed app is brought to what it holds
     appInstaller.setInstructedStop((appName, id) => instructionApplier.holdIfInstructedStopped(appName, id));
     appInstructions.setOnRecorded((appName) => instructionApplier.applyInstructionsSoon(appName));
+    instructionApplier.setOnApplied(() => peerNotification.checkAndNotifyPeersOfRunningApps());
     instructionApplier.applyInstalledApps().catch((error) => log.error(`instructionApplier - boot pass failed: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one

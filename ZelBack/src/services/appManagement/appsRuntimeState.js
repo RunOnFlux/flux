@@ -437,6 +437,28 @@ async function operatorHeldIdentifiers() {
 }
 
 /**
+ * The stop lock of each component of an app on this node: whether its owner stopped
+ * it, and when the lock last changed. Read by the app's name, so an app whose
+ * specification is sealed answers too.
+ * @param {string} appName - as the app is installed; app names are letters and digits
+ * @returns {Promise<Array<{component: string, stopped: boolean, changedAt: number|null}>>}
+ *   `component` is the app's name for an app of one component
+ */
+async function operatorLocksOf(appName) {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier: { $regex: `^([a-zA-Z0-9]+_)?${appName}$` } },
+    { projection: { _id: 0, identifier: 1, operatorStopped: 1, operatorChangedAt: 1 } },
+  );
+  return docs.map((doc) => ({
+    component: doc.identifier.includes('_') ? doc.identifier.slice(0, doc.identifier.indexOf('_')) : doc.identifier,
+    stopped: doc.operatorStopped === true,
+    changedAt: Number.isSafeInteger(doc.operatorChangedAt) ? doc.operatorChangedAt : null,
+  }));
+}
+
+/**
  * Whether the restarts already recorded fill the burst window, read before the
  * current attempt is appended - so it answers "have there already been enough",
  * and the restart asking is the one that carries the count over.
@@ -933,6 +955,7 @@ module.exports = {
   setRestoreScanned,
   setRestoreUnfinished,
   operatorHeldIdentifiers,
+  operatorLocksOf,
   recordRestart,
   requestRestart,
   recordRestartGeneration,
