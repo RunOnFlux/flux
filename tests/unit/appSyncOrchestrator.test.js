@@ -40,7 +40,7 @@ describe('AppSyncOrchestrator', () => {
     nextConnectionId += 1;
     connections.set(key, nextConnectionId);
     return {
-      key, connectionId: nextConnectionId, send: sinon.stub(), remoteCapabilities: new Set(['sessionRevocationsSync']),
+      key, connectionId: nextConnectionId, send: sinon.stub(), remoteCapabilities: new Set(['sessionRevocationsSync', 'appInstructionsSync']),
     };
   }
 
@@ -110,6 +110,15 @@ describe('AppSyncOrchestrator', () => {
     }
   }
 
+  // The app instructions are asked for once the registry is rebuilt and the
+  // revocations are synced, so they are answered after the rest.
+  async function completeEveryStream(count) {
+    completeAllTypes(count);
+    await clock.tickAsync(0);
+    completeAllTypes(count, ['appinstructions']);
+    await clock.tickAsync(0);
+  }
+
   // THE BLOCK FALLBACK ONLY RUNS WITH PEERS, so a test whose subject is the
   // fallback has to say the peer set is up or it is asserting on a timer that
   // cannot advance. The eligible list is left alone - usually empty - because
@@ -121,7 +130,7 @@ describe('AppSyncOrchestrator', () => {
   }
 
   const LISTENING = ['apptemp', 'apprunning', 'appinstalling', 'apperrors'];
-  const STREAMS = [...LISTENING, 'sessionrevocations'];
+  const STREAMS = [...LISTENING, 'sessionrevocations', 'appinstructions'];
   const everyStreamComplete = () => STREAMS.every((stream) => globalStateStub.isSyncStreamComplete(stream));
   const everyListeningStreamComplete = () => LISTENING.every((stream) => globalStateStub.isSyncStreamComplete(stream));
   const anyStreamComplete = () => STREAMS.some((stream) => globalStateStub.isSyncStreamComplete(stream));
@@ -191,7 +200,7 @@ describe('AppSyncOrchestrator', () => {
       '../utils/globalState': globalStateStub,
       '../utils/peerCodec': {
         MSG_TYPE: {
-          REQUEST_TEMP_MESSAGES: 0x20, REQUEST_APP_RUNNING: 0x21, REQUEST_APP_INSTALLING: 0x22, REQUEST_APP_INSTALLING_ERRORS: 0x23, REQUEST_SESSION_REVOCATIONS: 0x24,
+          REQUEST_TEMP_MESSAGES: 0x20, REQUEST_APP_RUNNING: 0x21, REQUEST_APP_INSTALLING: 0x22, REQUEST_APP_INSTALLING_ERRORS: 0x23, REQUEST_SESSION_REVOCATIONS: 0x24, REQUEST_APP_INSTRUCTIONS: 0x25,
         },
         buildSyncSignatureMessage: sinon.stub().returns('testmsg'),
         encodeRequestTempMessages: sinon.stub().returns(Buffer.alloc(9, 0x20)),
@@ -199,6 +208,7 @@ describe('AppSyncOrchestrator', () => {
         encodeRequestAppInstalling: sinon.stub().returns(Buffer.alloc(9, 0x22)),
         encodeRequestAppInstallingErrors: sinon.stub().returns(Buffer.alloc(9, 0x23)),
         encodeRequestSessionRevocations: sinon.stub().returns(Buffer.alloc(9, 0x24)),
+        encodeRequestAppInstructions: sinon.stub().returns(Buffer.alloc(9, 0x25)),
       },
       '../utils/nodeSigner': {
         nodeSigner: async () => {
@@ -933,6 +943,7 @@ describe('AppSyncOrchestrator', () => {
       blockEmitter.emit('blocksProcessed', FROM - 1);
       await clock.tickAsync(0);
       expect(holds()).to.equal(true);
+      expect(globalStateStub.isSyncStreamComplete('appinstructions'), 'the instructions, also empty below the height, were not held').to.equal(true);
       blockEmitter.emit('blocksProcessed', FROM + 5);
       await clock.tickAsync(0);
       expect(holds(), 'the log was let go as the chain passed the height').to.equal(true);
@@ -982,6 +993,7 @@ describe('AppSyncOrchestrator', () => {
       peersUp();
       await clock.tickAsync(0);
       expect(holds()).to.equal(true);
+      expect(globalStateStub.isSyncStreamComplete('appinstructions')).to.equal(true);
     });
 
     it('is not held when the peer set comes up on a network whose log has a height, until a tip below it', async () => {
@@ -1000,6 +1012,79 @@ describe('AppSyncOrchestrator', () => {
       const asked = (peer) => peer.send.getCalls().map((call) => call.args[0][0]);
       expect(asked(peers[0]), 'a peer that does not serve the log was asked for it').to.not.include(0x24);
       expect(asked(peers[1])).to.include(0x24);
+      await orchestrator.stop();
+    });
+  });
+
+  // An app instruction is verified against the registry and, a delegate's, against
+  // the revocations, so the instructions are asked for once both are in.
+  describe('the app instructions', () => {
+    const asked = (peer) => peer.send.getCalls().map((call) => call.args[0][0]);
+    const askedForInstructions = (peers) => peers.filter((peer) => asked(peer).includes(0x25)).length;
+
+    it('are not asked for before the registry is rebuilt, with every other stream synced', async () => {
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      completeAllTypes(3);
+      await clock.tickAsync(0);
+      expect(askedForInstructions(peers), 'asked before the registry was rebuilt').to.equal(0);
+
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      expect(askedForInstructions(peers)).to.equal(3);
+      await orchestrator.stop();
+    });
+
+    it('are not asked for before the revocations are synced, with the registry rebuilt', async () => {
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      completeAllTypes(3, ['apprunning', 'appinstalling', 'apperrors', 'apptemp']);
+      await clock.tickAsync(0);
+      expect(askedForInstructions(peers), 'asked before the revocations were synced').to.equal(0);
+
+      completeAllTypes(3, ['sessionrevocations']);
+      await clock.tickAsync(0);
+      expect(askedForInstructions(peers)).to.equal(3);
+      await orchestrator.stop();
+    });
+
+    it('are asked only of peers that serve them', async () => {
+      const peers = makeEligiblePeers(4);
+      peers[0].remoteCapabilities = new Set(['sessionRevocationsSync']);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      completeAllTypes(3);
+      await clock.tickAsync(0);
+      expect(asked(peers[0]), 'a peer that does not serve the instructions was asked for them').to.not.include(0x25);
+      expect(askedForInstructions(peers)).to.equal(3);
+      await orchestrator.stop();
+    });
+
+    it('do not hold the budget open while they wait on the registry', async () => {
+      getEligibleSyncPeersStub = sinon.stub().returns(makeEligiblePeers(3));
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      completeAllTypes(3);
+      await clock.tickAsync(120000 + 1);
+      expect(logStub.warn.getCalls().map((c) => String(c.args[0])).join(), 'the budget ran out on a stream no peer was asked for').to.not.include('Sync timeout');
+      expect(orchestrator.syncAttempt()).to.equal('open');
       await orchestrator.stop();
     });
   });
@@ -1184,8 +1269,9 @@ describe('AppSyncOrchestrator', () => {
 
       expect(anyStreamComplete(), 'authoritative before anyone answered').to.equal(false);
 
-      completeAllTypes(3);
+      blockEmitter.emit('blocksProcessed', 2555000);
       await clock.tickAsync(0);
+      await completeEveryStream(3);
 
       expect(everyStreamComplete()).to.equal(true);
     });
@@ -1215,8 +1301,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      completeAllTypes(3);
-      await clock.tickAsync(0);
+      await completeEveryStream(3);
       expect(everyStreamComplete()).to.equal(true);
 
       peerEmitter.emit('peersBelowThreshold', 3);
@@ -1238,8 +1323,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      completeAllTypes(3);
-      await clock.tickAsync(0);
+      await completeEveryStream(3);
       expect(everyStreamComplete()).to.equal(true);
 
       await orchestrator.stop();
@@ -1259,32 +1343,44 @@ describe('AppSyncOrchestrator', () => {
         held = [];
         sinon.stub(fluxEventBus, 'isCheckpointHeld')
           .callsFake((name) => name === fluxEventBus.Checkpoint.APPSYNC_BEFORE_AUTHORITATIVE);
-        sinon.stub(fluxEventBus, 'checkpoint').callsFake(() => new Promise((resolve) => { held.push(resolve); }));
+        sinon.stub(fluxEventBus, 'checkpoint').callsFake((name) => (name === fluxEventBus.Checkpoint.APPSYNC_BEFORE_AUTHORITATIVE
+          ? new Promise((resolve) => { held.push(resolve); })
+          : Promise.resolve()));
         publish = sinon.stub(fluxEventBus, 'publish');
       });
 
       const allComplete = () => publish.getCalls().filter((c) => c.args[0] === 'ephemeralSync:allComplete');
+      const authorityHolds = () => fluxEventBus.checkpoint.getCalls()
+        .filter((c) => c.args[0] === fluxEventBus.Checkpoint.APPSYNC_BEFORE_AUTHORITATIVE).length;
 
       it('stays unauthoritative while held, and completes once on release', async () => {
         const peers = makeEligiblePeers(4);
         getEligibleSyncPeersStub = sinon.stub().returns(peers);
         const orchestrator = makeOrchestrator();
         orchestrator.start(defaultBootContext);
+        blockEmitter.emit('blocksProcessed', 2555000);
+        await clock.tickAsync(0);
         peerEmitter.emit('peerThresholdReached', 12);
         await clock.tickAsync(0);
 
         completeAllTypes(3);
         await clock.tickAsync(0);
-        sinon.assert.callCount(fluxEventBus.checkpoint, STREAMS.length);
-        fluxEventBus.checkpoint.getCalls()
-          .forEach((call) => expect(call.args).to.deep.equal([fluxEventBus.Checkpoint.APPSYNC_BEFORE_AUTHORITATIVE]));
+        expect(authorityHolds()).to.equal(STREAMS.length - 1);
         expect(anyStreamComplete(), 'authoritative while held').to.equal(false);
 
         // A fourth peer answering while held is recorded, and pauses nothing more.
         completeAllTypes(4);
         await clock.tickAsync(0);
-        sinon.assert.callCount(fluxEventBus.checkpoint, STREAMS.length);
+        expect(authorityHolds()).to.equal(STREAMS.length - 1);
         expect(allComplete()).to.have.lengthOf(0);
+
+        // Released, the revocations are synced and the instructions asked for.
+        release();
+        await clock.tickAsync(0);
+        completeAllTypes(3, ['appinstructions']);
+        await clock.tickAsync(0);
+        expect(authorityHolds()).to.equal(STREAMS.length);
+        expect(globalStateStub.isSyncStreamComplete('appinstructions'), 'authoritative while held').to.equal(false);
 
         release();
         await clock.tickAsync(0);
@@ -1308,10 +1404,16 @@ describe('AppSyncOrchestrator', () => {
         await clock.tickAsync(0);
         peerEmitter.emit('peerThresholdReached', 12);
         await clock.tickAsync(0);
+        blockEmitter.emit('blocksProcessed', 2555001);
+        await clock.tickAsync(0);
         completeAllTypes(3);
         await clock.tickAsync(0);
 
         release();
+        await clock.tickAsync(0);
+        release();
+        await clock.tickAsync(0);
+        completeAllTypes(3, ['appinstructions']);
         await clock.tickAsync(0);
         release();
         await clock.tickAsync(0);
@@ -1367,13 +1469,18 @@ describe('AppSyncOrchestrator', () => {
       getEligibleSyncPeersStub = sinon.stub().returns(makeEligiblePeers(3));
       const orchestrator = makeOrchestrator();
       orchestrator.start(defaultBootContext);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
       expect(orchestrator.syncAttempt()).to.equal('open');
 
       completeAllTypes(3);
       await clock.tickAsync(0);
+      expect(orchestrator.syncAttempt(), 'complete without the instructions').to.equal('open');
 
+      completeAllTypes(3, ['appinstructions']);
+      await clock.tickAsync(0);
       expect(orchestrator.syncAttempt()).to.equal('complete');
       await orchestrator.stop();
     });
@@ -1404,8 +1511,7 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
       peerEmitter.emit('peerThresholdReached', 12);
       await clock.tickAsync(0);
-      completeAllTypes(3);
-      await clock.tickAsync(0);
+      await completeEveryStream(3);
       expect(orchestrator.syncAttempt()).to.equal('complete');
 
       peerEmitter.emit('peersBelowThreshold', 3);
@@ -1992,6 +2098,8 @@ describe('AppSyncOrchestrator', () => {
         getEligibleSyncPeersStub = sinon.stub().returns(peers);
         const orchestrator = makeOrchestrator();
         orchestrator.start(defaultBootContext);
+        blockEmitter.emit('blocksProcessed', 2555000);
+        await clock.tickAsync(0);
         peerEmitter.emit('peerThresholdReached', 12);
         await clock.tickAsync(0);
         return { orchestrator, peers };
@@ -2004,6 +2112,8 @@ describe('AppSyncOrchestrator', () => {
         answer(peers[1].key);
         answer(peers[2].key);
         answer(peers[0].key, ['apptemp', 'appinstalling', 'apperrors', 'sessionrevocations']);
+        await clock.tickAsync(0);
+        peers.forEach((peer) => answer(peer.key, ['appinstructions']));
         appSyncEvents.emit(EVENTS.EPHEMERAL_SYNC_BUSY, peers[0].key);
         await clock.tickAsync(SYNC_TIMEOUT_MS + 1);
 
@@ -2039,6 +2149,8 @@ describe('AppSyncOrchestrator', () => {
         proxyquireMap['./tempMessageHold'].drained = sinon.stub().returns(new Promise((resolve) => { drained = resolve; }));
         const { orchestrator, peers } = await askedPeers();
         peers.forEach((peer) => answer(peer.key));
+        await clock.tickAsync(0);
+        peers.forEach((peer) => answer(peer.key, ['appinstructions']));
         await clock.tickAsync(SYNC_TIMEOUT_MS * 2);
 
         const said = () => logStub.info.getCalls().map((c) => String(c.args[0])).join();

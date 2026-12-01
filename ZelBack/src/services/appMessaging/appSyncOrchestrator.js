@@ -71,6 +71,12 @@ const STREAM_REQUESTS = Object.freeze({
     label: 'session revocations',
     capability: 'sessionRevocationsSync',
   },
+  appinstructions: {
+    type: peerCodec.MSG_TYPE.REQUEST_APP_INSTRUCTIONS,
+    encode: peerCodec.encodeRequestAppInstructions,
+    label: 'app instructions',
+    capability: 'appInstructionsSync',
+  },
 });
 
 /**
@@ -414,10 +420,13 @@ class AppSyncOrchestrator {
     return STREAMS.every((stream) => this.#streams[stream].synced);
   }
 
-  // Every stream has the answers it needs, whether or not this node has finished checking them.
+  // Every stream has the answers it needs, whether or not this node has finished checking
+  // them, or is not asked for yet: a stream waiting on this node's own work is not
+  // waiting on a peer.
   #allStreamsAnswered() {
     return STREAMS.every((stream) => this.#streams[stream].synced
-      || this.#streams[stream].answered.size >= MIN_SYNC_COMPLETIONS);
+      || this.#streams[stream].answered.size >= MIN_SYNC_COMPLETIONS
+      || !this.#mayAsk(stream));
   }
 
   // The budget bounds waiting on peers, so it stops once no stream is waiting on one.
@@ -469,6 +478,7 @@ class AppSyncOrchestrator {
       fluxEventBus.publish('ephemeralSync:allComplete', this.#completionCounts());
     }
     this.#checkReadiness();
+    this.#reconcile();
   }
 
   /**
@@ -729,11 +739,26 @@ class AppSyncOrchestrator {
     const deficits = {};
     STREAMS.forEach((stream) => {
       const sync = this.#streams[stream];
-      if (sync.synced) return;
+      if (sync.synced || !this.#mayAsk(stream)) return;
       const short = MIN_SYNC_COMPLETIONS - sync.answered.size - sync.requests.openCount();
       if (short > 0) deficits[stream] = short;
     });
     return deficits;
+  }
+
+  /**
+   * Whether this node may ask its peers for a stream yet.
+   *
+   * An app instruction is verified against the app as this node's registry holds it,
+   * and a delegate's against the session revocations, so the instructions are asked
+   * for once the registry is rebuilt and the revocations are synced; until then an
+   * answer would be refused for want of them.
+   * @param {string} stream
+   * @returns {boolean}
+   */
+  #mayAsk(stream) {
+    if (stream !== 'appinstructions') return true;
+    return this.#dbRebuilt && this.#streams.sessionrevocations.synced;
   }
 
   /**
@@ -1143,6 +1168,7 @@ class AppSyncOrchestrator {
       this.#dbRebuilt = true;
       globalState.dbReady = true;
       log.info('AppSyncOrchestrator - DB ready');
+      this.#reconcile();
     } catch (error) {
       log.error(`AppSyncOrchestrator - DB rebuild failed: ${error.message}`);
     }
@@ -1171,29 +1197,32 @@ class AppSyncOrchestrator {
   }
 
   /**
-   * Holds the session log while it has not started.
+   * Holds the log streams while the session log has not started.
    *
    * Before the chain reaches `sessionRevocationsFromHeight` no node records a
-   * revocation, so the log is empty everywhere and a node holds all of it; with the
-   * height unset it never starts. A node with its peer set up holds the log from
-   * then on by hearing every revocation, until its peer set goes: once the height
-   * is set, only when it sees a block below the height as the chain's tip while
-   * confirmed on chain (so its daemon is at the network's tip). A node that starts
-   * after the height syncs the log instead.
+   * revocation or an app instruction, so both logs are empty everywhere and a node
+   * holds all of them; with the height unset they never start. A node with its peer
+   * set up holds them from then on by hearing every entry, until its peer set goes:
+   * once the height is set, only when it sees a block below the height as the
+   * chain's tip while confirmed on chain (so its daemon is at the network's tip). A
+   * node that starts after the height syncs them instead.
    * @param {number|null} height the tip block just processed, null when none was
    * @returns {void}
    */
   #holdLogBeforeItStarts(height) {
-    const sync = this.#streams.sessionrevocations;
-    if (sync.synced || !this.#peersReady) return;
+    const unheld = LOG_STREAMS.filter((stream) => !this.#streams[stream].synced);
+    if (!unheld.length || !this.#peersReady) return;
     const from = config.sessionRevocationsFromHeight;
     if (Number.isSafeInteger(from) && (!this.#canSendMessages || height === null || height >= from)) return;
-    sync.synced = true;
-    sync.requests.settleAll('timedOut');
+    unheld.forEach((stream) => {
+      const sync = this.#streams[stream];
+      sync.synced = true;
+      sync.requests.settleAll('timedOut');
+      fluxEventBus.publish('ephemeralSync:streamComplete', { syncType: stream, completions: 0, held: true });
+    });
     log.info(Number.isSafeInteger(from)
-      ? `AppSyncOrchestrator - the session log starts above block ${height}, so this node holds all of it`
-      : 'AppSyncOrchestrator - this network has no session log, so this node holds all of it');
-    fluxEventBus.publish('ephemeralSync:streamComplete', { syncType: 'sessionrevocations', completions: 0, held: true });
+      ? `AppSyncOrchestrator - the session log starts above block ${height}, so this node holds all of ${unheld.join(' and ')}`
+      : `AppSyncOrchestrator - this network has no session log, so this node holds all of ${unheld.join(' and ')}`);
     this.#publishStreamCompleteness();
     if (this.#allStreamsSynced()) fluxEventBus.publish('ephemeralSync:allComplete', this.#completionCounts());
   }

@@ -26,6 +26,7 @@ const {
   requireDatabase,
   requireInstallErrorsReady,
   requireInstallingLocationsReady,
+  requireInstructionsReady,
   requireLocationsReady,
   requireNetworkState,
   requirePolicyReady,
@@ -449,6 +450,14 @@ describe('routeGuards', () => {
       path: '/apps/installingerrorslocations',
       names: /install errors/i,
       notNames: /registry|locations/i,
+    },
+    {
+      name: 'requireInstructionsReady (appinstructions)',
+      guard: requireInstructionsReady,
+      flag: streamFlag('appinstructions'),
+      path: '/apps/instructions/x',
+      names: /application instructions/i,
+      notNames: /registry|locations|errors/i,
     },
   ].forEach(({
     name, guard, flag, path, names, notNames,

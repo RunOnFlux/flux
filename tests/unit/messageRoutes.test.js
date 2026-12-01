@@ -27,7 +27,7 @@ const GOSSIP_TYPES = [
 
 const ORDERED_TYPES = [
   'fluxapptempsync', 'fluxapprunningsync', 'fluxappinstallingsync',
-  'fluxappinstallingerrorssync', 'fluxsessionrevocationssync',
+  'fluxappinstallingerrorssync', 'fluxsessionrevocationssync', 'fluxappinstructionssync',
 ];
 
 describe('messageRoutes tests', () => {

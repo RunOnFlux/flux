@@ -562,6 +562,44 @@ async function handleSessionRevocationsSyncResponse(message, peerSocket) {
 }
 
 /**
+ * A peer's answer to a request for the app instructions: each is verified against
+ * this node's registry and recorded as a gossiped one is (appInstructions). One
+ * that does not verify is not recorded and the rest of the answer is taken; one this
+ * node could not record ends the request, as for every stream.
+ * @param {object} message
+ * @param {{key: string, connectionId?: number}} peerSocket
+ */
+async function handleAppInstructionsSyncResponse(message, peerSocket) {
+  try {
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'appinstructions')) return;
+    const peerKey = peerSocket.key;
+    if (!message.data || message.data.type !== 'fluxappinstructionssync') return;
+    const { messages, done, refused } = message.data;
+    // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
+    if (refused) {
+      log.info(`handleAppInstructionsSyncResponse - ${peerKey} declined: it does not yet hold all of appinstructions`);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'appinstructions', peerKey);
+      return;
+    }
+    if (!Array.isArray(messages) || messages.length > 2500) return;
+    let skipped = 0;
+    for (const signed of messages) {
+      // eslint-disable-next-line no-await-in-loop
+      const result = await appInstructions.recordInstruction(signed);
+      if (result.outcome === 'refused' || result.outcome === 'unready') skipped += 1;
+    }
+    if (skipped) log.warn(`handleAppInstructionsSyncResponse - ${skipped} of ${messages.length} instructions from ${peerKey} were not recorded`);
+    if (done) {
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, 'appinstructions', peerKey);
+      log.info('handleAppInstructionsSyncResponse - Sync complete');
+    }
+  } catch (error) {
+    log.error(error);
+    endUnrecordedRequest(peerSocket, 'handleAppInstructionsSyncResponse', 'appinstructions');
+  }
+}
+
+/**
  * Tell peers this node holds a message, and keep it for whichever of them asks.
  *
  * The store is written here rather than at dispatch because this is where a message
@@ -1606,6 +1644,7 @@ register('fluxapprunningsync', handleAppRunningSyncResponse, ROUTE.ORDERED, INTE
 register('fluxappinstallingsync', handleAppInstallingSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
 register('fluxappinstallingerrorssync', handleAppInstallingErrorsSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
 register('fluxsessionrevocationssync', handleSessionRevocationsSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
+register('fluxappinstructionssync', handleAppInstructionsSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
 
 peerManager.messageDispatcher = dispatchFluxMessage;
 // A link that joins authenticated is marked and told this node's authenticated
@@ -1724,6 +1763,16 @@ peerManager.hashHandlers = {
     setImmediate(async () => {
       if (!await verifySyncRequest(peer, decoded)) return;
       fluxCommunicationMessagesSender.respondWithSessionRevocations(peer, decoded.sinceTimestamp);
+    });
+  },
+  handleAppInstructionsRequest: (peer, decoded) => {
+    const now = Date.now();
+    const last = peer.lastAppInstructionsSyncResponse || 0;
+    if (now - last < (config.fluxapps.syncResponseThrottleMs ?? 300000)) return;
+    peer.lastAppInstructionsSyncResponse = now;
+    setImmediate(async () => {
+      if (!await verifySyncRequest(peer, decoded)) return;
+      fluxCommunicationMessagesSender.respondWithAppInstructions(peer, decoded.sinceTimestamp);
     });
   },
 };
@@ -2906,6 +2955,7 @@ module.exports = {
   handleSessionRevocation,
   handleAppInstruction,
   handleSessionRevocationsSyncResponse,
+  handleAppInstructionsSyncResponse,
   initiateAndHandleConnection,
   addOutgoingPeer,
   getPeers,

@@ -188,6 +188,7 @@ function requireSyncStream(stream, refusal) {
 const requireLocationsReady = requireSyncStream('apprunning', 'Node has not yet synchronised application locations');
 const requireInstallingLocationsReady = requireSyncStream('appinstalling', 'Node has not yet synchronised application installing locations');
 const requireInstallErrorsReady = requireSyncStream('apperrors', 'Node has not yet synchronised application install errors');
+const requireInstructionsReady = requireSyncStream('appinstructions', 'Node has not yet synchronised application instructions');
 
 /**
  * Whether `error` says the daemon cannot answer yet: it is still loading
@@ -395,6 +396,7 @@ module.exports = {
   requireInstallErrorsReady,
   requireInstallingLocationsReady,
   requireLocationsReady,
+  requireInstructionsReady,
   requireNetworkState,
   requirePolicyReady,
   requireRegistryReady,

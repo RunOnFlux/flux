@@ -4105,6 +4105,133 @@ describe('fluxCommunication tests', () => {
     });
   });
 
+  describe('a peer\'s request for the app instructions', () => {
+    const request = () => ({
+      type: 0x25, sinceTimestamp: 7, requestTimestamp: Date.now(), pubkey: '04peer', signature: 'sig',
+    });
+    let respond;
+
+    beforeEach(() => {
+      respond = sinon.stub(fluxCommunicationMessagesSender, 'respondWithAppInstructions').resolves();
+      sinon.stub(networkStateService, 'getFluxnodesByPubkey').resolves([{ ip: '10.0.0.9' }]);
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    const settle = () => new Promise((resolve) => { setImmediate(() => setImmediate(resolve)); });
+
+    it('is answered from the time asked, once the request is signed by a node, and once per window', async () => {
+      sinon.stub(verificationHelper, 'verifyMessage').returns(true);
+      const peer = { key: '10.0.0.9:16127' };
+
+      peerManager.hashHandlers.handleAppInstructionsRequest(peer, request());
+      peerManager.hashHandlers.handleAppInstructionsRequest(peer, request());
+      await settle();
+
+      sinon.assert.calledOnceWithExactly(respond, peer, 7);
+    });
+
+    it('is not answered when its signature does not verify', async () => {
+      sinon.stub(verificationHelper, 'verifyMessage').returns(false);
+
+      peerManager.hashHandlers.handleAppInstructionsRequest({ key: '10.0.0.9:16127' }, request());
+      await settle();
+
+      sinon.assert.notCalled(respond);
+    });
+  });
+
+  describe('handleAppInstructionsSyncResponse', () => {
+    const PEER_SOCKET = { key: '10.0.0.7:16127', connectionId: 3 };
+    const answer = (messages, done = true) => ({ data: { type: 'fluxappinstructionssync', messages, done } });
+    let completions;
+    let refusals;
+    let writeFailures;
+    const onComplete = (stream, peerKey) => completions.push({ stream, peerKey });
+    const onRefused = (stream, peerKey) => refusals.push({ stream, peerKey });
+    const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
+
+    beforeEach(() => {
+      completions = [];
+      refusals = [];
+      writeFailures = [];
+      sinon.stub(peerManager, 'isSyncResponseWanted').returns(true);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, onRefused);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+    });
+
+    afterEach(() => {
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, onRefused);
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+      sinon.restore();
+    });
+
+    it('records each instruction it is sent, as a gossiped one is recorded, and counts the answer', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+      const delegated = {
+        line: 'b', sig: 'B', delegation: 'd', 'delegation-sig': 'D',
+      };
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }, delegated]), PEER_SOCKET);
+
+      expect(record.getCalls().map((call) => call.args[0])).to.deep.equal([{ line: 'a', sig: 'A' }, delegated]);
+      expect(completions).to.deep.equal([{ stream: 'appinstructions', peerKey: PEER_SOCKET.key }]);
+    });
+
+    it('takes the rest of an answer past an instruction that is not recorded', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction');
+      record.onFirstCall().resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      record.onSecondCall().resolves({ outcome: 'unready', message: 'This node does not yet hold every session revocation' });
+      record.onThirdCall().resolves({ outcome: 'held' });
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a' }, { line: 'b' }, { line: 'c' }]), PEER_SOCKET);
+
+      sinon.assert.calledThrice(record);
+      expect(completions).to.have.lengthOf(1);
+    });
+
+    it('counts nothing until the answer is done', async () => {
+      sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }], false), PEER_SOCKET);
+
+      expect(completions).to.deep.equal([]);
+    });
+
+    it('reports a refusal as an answer and records nothing', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction');
+
+      await fluxCommunication.handleAppInstructionsSyncResponse({ data: { type: 'fluxappinstructionssync', messages: [], done: true, refused: true } }, PEER_SOCKET);
+
+      expect(refusals).to.deep.equal([{ stream: 'appinstructions', peerKey: PEER_SOCKET.key }]);
+      expect(completions).to.deep.equal([]);
+      sinon.assert.notCalled(record);
+    });
+
+    it('ignores an answer this node is not waiting for', async () => {
+      peerManager.isSyncResponseWanted.returns(false);
+      const record = sinon.stub(appInstructions, 'recordInstruction');
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }]), PEER_SOCKET);
+
+      sinon.assert.notCalled(record);
+      expect(completions).to.deep.equal([]);
+    });
+
+    it('ends the request for the instructions when one could not be recorded', async () => {
+      sinon.stub(appInstructions, 'recordInstruction').rejects(new Error('operation exceeded time limit'));
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }]), PEER_SOCKET);
+
+      expect(writeFailures).to.deep.equal([{ stream: 'appinstructions', peerKey: PEER_SOCKET.key }]);
+      expect(completions).to.deep.equal([]);
+    });
+  });
+
   describe('handleSessionRevocation', () => {
     const message = {
       version: 1,
