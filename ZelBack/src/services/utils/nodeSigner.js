@@ -2,7 +2,7 @@ const config = require('config');
 
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const runtimeKey = require('../daemonService/runtimeKey');
-const nodeCollateral = require('../nodeCollateral');
+const fluxCommunicationUtils = require('../fluxCommunicationUtils');
 const serviceHelper = require('../serviceHelper');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
@@ -105,7 +105,7 @@ async function nodeSigner(privatekey) {
  */
 async function senderTo(signer, socketAddress) {
   if (signer.version !== 2) return signer.sender;
-  const to = await nodeCollateral.at(socketAddress);
+  const to = await fluxCommunicationUtils.collateralAt(socketAddress);
   return to ? { ...signer.sender, to } : null;
 }
 

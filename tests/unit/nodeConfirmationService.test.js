@@ -9,7 +9,12 @@ const config = require('config');
 const POLL_INTERVAL_MS = config.confirmation.pollIntervalMs;
 
 describe('nodeConfirmationService', () => {
+  // getzelnodestatus names the collateral as fluxd prints an outpoint.
+  const TXID = 'ab'.repeat(32);
+  const COLLATERAL_STATUS = `COutPoint(${TXID}, 1)`;
+  const COLLATERAL = `${TXID}:1`;
   let service;
+  let ownCollateral;
   let clock;
   let getFluxNodeStatusStub;
   let getLocalSocketAddressStub;
@@ -35,7 +40,9 @@ describe('nodeConfirmationService', () => {
     peerManager.isAboveThreshold = sinon.stub().returns(true);
     ownMoveUnderwayStub = sinon.stub().returns(false);
 
+    ownCollateral = proxyquire('../../ZelBack/src/services/utils/ownCollateral', {});
     service = proxyquire('../../ZelBack/src/services/nodeConfirmationService', {
+      './utils/ownCollateral': ownCollateral,
       './daemonService/daemonServiceFluxnodeRpcs': { getFluxNodeStatus: getFluxNodeStatusStub },
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
@@ -61,7 +68,7 @@ describe('nodeConfirmationService', () => {
   });
 
   function setupConfirmed() {
-    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED' } });
+    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS } });
     getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
     getLocalSocketAddressStub.resolves('1.2.3.4:16127');
     getFluxnodeBySocketAddressStub.resolves({ pubkey: '04abcdef1234567890' });
@@ -492,6 +499,71 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledOnce).to.be.true;
       expect(confirmCb.calledWith(true)).to.be.true;
       expect(messageCb.called).to.be.false;
+    });
+  });
+
+  describe('this node\'s collateral', () => {
+    it('is unknown before fluxd reports the node confirmed', () => {
+      expect(ownCollateral.get()).to.equal(null);
+    });
+
+    it('is the one fluxd reports with the node\'s confirmation', async () => {
+      setupConfirmed();
+      await service.start();
+      expect(ownCollateral.get()).to.equal(COLLATERAL);
+      expect(ownCollateral.isFor(COLLATERAL)).to.equal(true);
+      expect(ownCollateral.isFor(null)).to.equal(false);
+    });
+
+    it('is unknown where fluxd\'s status names none, and the confirmation is fluxd\'s alone', async () => {
+      setupConfirmed();
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED' } });
+      await service.start();
+      expect(service.isConfirmed()).to.equal(true);
+      expect(ownCollateral.get()).to.equal(null);
+      expect(ownCollateral.isFor(null)).to.equal(false);
+    });
+
+    it('is forgotten when fluxd stops confirming the node', async () => {
+      setupConfirmed();
+      await service.start();
+      setupNotConfirmed();
+      await advancePoll();
+      expect(ownCollateral.get()).to.equal(null);
+    });
+
+    it('is kept while fluxd does not answer', async () => {
+      setupConfirmed();
+      await service.start();
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      await advancePoll();
+      expect(ownCollateral.get()).to.equal(COLLATERAL);
+    });
+
+    it('is told to the rename listeners, and not as a lost confirmation, when fluxd reports another', async () => {
+      const renamed = sinon.spy();
+      const confirmation = sinon.spy();
+      service.onRename(renamed);
+      service.onConfirmationChange(confirmation);
+      setupConfirmed();
+      await service.start();
+
+      const other = `COutPoint(${'cd'.repeat(32)}, 0)`;
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: other } });
+      await advancePoll();
+
+      sinon.assert.calledOnceWithExactly(renamed, `${'cd'.repeat(32)}:0`);
+      sinon.assert.calledOnceWithExactly(confirmation, true);
+      expect(ownCollateral.get()).to.equal(`${'cd'.repeat(32)}:0`);
+    });
+
+    it('tells the rename listeners nothing while it stays the same', async () => {
+      const renamed = sinon.spy();
+      service.onRename(renamed);
+      setupConfirmed();
+      await service.start();
+      await advancePoll();
+      sinon.assert.notCalled(renamed);
     });
   });
 

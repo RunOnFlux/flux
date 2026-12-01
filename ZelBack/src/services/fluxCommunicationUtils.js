@@ -79,6 +79,16 @@ async function getFluxnodeFromFluxList(socketAddress) {
 }
 
 /**
+ * The collateral of the node the list shows at an address: its name.
+ * @param {string} socketAddress
+ * @returns {Promise<string|null>} `<txhash>:<outidx>`
+ */
+async function collateralAt(socketAddress) {
+  const node = await networkStateService.getFluxnodeBySocketAddress(socketAddress);
+  return node ? `${node.txhash}:${Number(node.outidx)}` : null;
+}
+
+/**
  *
  * @param {string} socketAddress
  * @returns {Proimse<boolean>}
@@ -623,6 +633,7 @@ async function verifyOriginalFluxBroadcast(data, currentTimeStamp) {
 
 module.exports = {
   BROADCAST_CLOCK_SKEW_MS,
+  collateralAt,
   VerifyResult,
   getNodeCount,
   verifyTimestampInFluxBroadcast,

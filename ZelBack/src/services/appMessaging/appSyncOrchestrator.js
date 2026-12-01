@@ -12,7 +12,7 @@ const peerCodec = require('../utils/peerCodec');
 const { appSyncEvents, EVENTS } = require('../utils/appSyncEvents');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
-const nodeCollateral = require('../nodeCollateral');
+const fluxCommunicationUtils = require('../fluxCommunicationUtils');
 
 // The four state-sync requests, in the order they are sent.
 const SYNC_REQUESTS = [
@@ -37,7 +37,7 @@ async function signedSyncRequests(signer, peers, requestTs) {
   if (signer.version === 2) {
     for (const peer of peers) {
       // eslint-disable-next-line no-await-in-loop
-      const to = await nodeCollateral.at(peer.key);
+      const to = await fluxCommunicationUtils.collateralAt(peer.key);
       if (!to) {
         log.info(`AppSyncOrchestrator - ${peer.key} is not listed: no sync request is signed for it`);
         continue;

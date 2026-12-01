@@ -13,7 +13,7 @@ const fluxUdpTestServer = require('../../ZelBack/src/services/utils/fluxUdpTestS
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
-const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
+const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
@@ -66,12 +66,12 @@ describe('the sibling ports ask, version 2', () => {
     sinon.stub(networkStateService, 'getFluxnodeBySocketAddress')
       .callsFake(async (address) => listed.filter((node) => node.ip === address).map(listing)[0] ?? null);
     sinon.stub(runtimeKey, 'collateral').callsFake(() => self.collateral);
+    sinon.stub(ownCollateral, 'get').callsFake(() => self.collateral);
   });
 
   afterEach(() => {
     sinon.restore();
     certificateMemory.clear();
-    nodeCollateral.forget();
   });
 
   after(() => cacheManager.resetCaches());

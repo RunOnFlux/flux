@@ -1,9 +1,11 @@
 /*
  * On a network whose floor reads version 2, a version 2 request is good at the
  * node it names alone: the node it names takes it, another node refuses it, and
- * an addressed route refuses one that names nobody. A node whose fluxd does not
- * certify holds no certificate, signs in version 1 as the release before does,
- * and every node takes what it announces.
+ * an addressed route refuses one that names nobody, or names null. A node whose
+ * fluxd does not certify holds no certificate, signs in version 1 as the release
+ * before does, and every node takes what it announces. A node that is not on the
+ * network - fluxd no longer confirms it - answers a signed route 503 until it is
+ * again.
  *
  * The requests are made here, as a node makes them: a fresh runtime key under a
  * certificate the listed node key signed for the sender's collateral, so each is
@@ -21,6 +23,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { version2Request } from '../framework/runtime-key.js';
+import { setNodeStatus, clearNodeStatus } from '../framework/daemon-control.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
@@ -37,6 +40,9 @@ const OTHER = 2;
 const FLOOR = '8.22.0';
 // How long every other node has to take one of a node's announcements.
 const HEARD_MS = 180000;
+// How long a node takes to read a change of its confirmation: fluxd's status is
+// read every 30 s.
+const CONFIRMATION_MS = 90000;
 
 describe('a version 2 request is good at the node it names, and an uncertified node is heard', function () {
   let env;
@@ -96,6 +102,11 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     expect(await keepAliveAt(NAMED, undefined)).to.equal(401);
   });
 
+  it('a request whose recipient is null is refused, by an addressed route or not', async function () {
+    this.timeout(30000);
+    expect(await keepAliveAt(NAMED, null)).to.equal(401);
+  });
+
   it('a node whose fluxd does not certify signs in version 1, and every node takes its announcement', async function () {
     this.timeout(HEARD_MS + 60000);
     expect(await env.clients[UNCERTIFIED].getTestState('runtimeKey')).to.include({ certified: false });
@@ -115,5 +126,18 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     )));
     expect(await counter(UNCERTIFIED, 'signer:version', '1'), 'it signed in version 1').to.be.above(before.v1);
     expect(await counter(UNCERTIFIED, 'signer:version', '2'), 'it signed in version 2').to.equal(before.v2);
+  });
+
+  it('a node fluxd no longer confirms answers a signed route 503, and answers it again once it is confirmed', async function () {
+    this.timeout(CONFIRMATION_MS * 2 + 30000);
+    const namedIp = subnet.nodeIp(NAMED + 1);
+    await setNodeStatus(namedIp, 'EXPIRED');
+    await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === 503, {
+      timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node answers 503',
+    });
+    await clearNodeStatus(namedIp);
+    await waitFor(async () => ![503, 401].includes(await keepAliveAt(NAMED, collateralOf(NAMED))), {
+      timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node takes the request again',
+    });
   });
 });

@@ -2,12 +2,11 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const axios = require('axios');
 
-const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
-const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
+const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const nodeSignerModule = require('../../ZelBack/src/services/utils/nodeSigner');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
@@ -37,7 +36,6 @@ describe('requests and answers between two nodes, version 2', () => {
   beforeEach(() => {
     sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
     certificateMemory.clear();
-    nodeCollateral.forget();
     peerIdentityService.clearVerdicts();
     listed = [a, b];
     self = a;
@@ -49,6 +47,7 @@ describe('requests and answers between two nodes, version 2', () => {
       .callsFake(async (address) => listed.filter((node) => node.ip === address).map(listing)[0] ?? null);
     sinon.stub(nodeSignerModule, 'nodeSigner').callsFake(async () => version2Signer(self));
     sinon.stub(runtimeKey, 'collateral').callsFake(() => self.collateral);
+    sinon.stub(ownCollateral, 'get').callsFake(() => self.collateral);
     sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').callsFake(async () => self.ip);
     sinon.stub(syncthingService, 'heldDeviceId').returns('DEVICE');
     sinon.stub(syncthingService, 'getDeviceId').resolves('DEVICE');
@@ -57,65 +56,13 @@ describe('requests and answers between two nodes, version 2', () => {
   afterEach(() => {
     sinon.restore();
     certificateMemory.clear();
-    nodeCollateral.forget();
     peerIdentityService.clearVerdicts();
   });
 
   describe('a node\'s collateral', () => {
     it('is the one the list shows at an address, and none where nobody is listed', async () => {
-      expect(await nodeCollateral.at(b.ip)).to.equal(b.collateral);
-      expect(await nodeCollateral.at('10.0.0.9:16127')).to.equal(null);
-    });
-
-    it('is, for this node, the one its certificate is for', async () => {
-      expect(await nodeCollateral.own()).to.equal(a.collateral);
-    });
-
-    it('is, for a node with no certificate, the one fluxd reports, asked once a minute', async () => {
-      runtimeKey.collateral.returns(null);
-      const fluxd = sinon.stub(daemonServiceUtils, 'executeCall')
-        .resolves({ status: 'success', data: { collateral: `COutPoint(${b.txhash}, 3)` } });
-
-      expect(await nodeCollateral.own(NOW)).to.equal(`${b.txhash}:3`);
-      expect(await nodeCollateral.own(NOW + 59_999)).to.equal(`${b.txhash}:3`);
-      sinon.assert.calledOnce(fluxd);
-      await nodeCollateral.own(NOW + 60_000);
-      sinon.assert.calledTwice(fluxd);
-    });
-
-    it('is unknown while fluxd does not answer, and fluxd is asked again after five seconds, not for each request', async () => {
-      runtimeKey.collateral.returns(null);
-      const fluxd = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'error', data: {} });
-
-      for (let request = 0; request < 100; request += 1) {
-        // eslint-disable-next-line no-await-in-loop
-        expect(await nodeCollateral.own(NOW + request)).to.equal(null);
-      }
-      sinon.assert.calledOnce(fluxd);
-
-      fluxd.resolves({ status: 'success', data: { collateral: `COutPoint(${b.txhash}, 0)` } });
-      expect(await nodeCollateral.own(NOW + 4_999)).to.equal(null);
-      expect(await nodeCollateral.own(NOW + 5_000)).to.equal(b.collateral);
-      sinon.assert.calledTwice(fluxd);
-    });
-
-    it('asks fluxd once for every request that arrives while it has not answered yet', async () => {
-      runtimeKey.collateral.returns(null);
-      let answer;
-      const fluxd = sinon.stub(daemonServiceUtils, 'executeCall').returns(new Promise((resolve) => { answer = resolve; }));
-
-      const waiting = Array.from({ length: 50 }, () => nodeCollateral.own(NOW));
-      answer({ status: 'success', data: { collateral: `COutPoint(${b.txhash}, 0)` } });
-
-      expect(new Set(await Promise.all(waiting))).to.deep.equal(new Set([b.collateral]));
-      sinon.assert.calledOnce(fluxd);
-    });
-
-    it('takes for a collateral nothing fluxd reports that is not one', async () => {
-      runtimeKey.collateral.returns(null);
-      sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { collateral: 'COutPoint(0000, 0)' } });
-
-      expect(await nodeCollateral.own(NOW)).to.equal(null);
+      expect(await fluxCommunicationUtils.collateralAt(b.ip)).to.equal(b.collateral);
+      expect(await fluxCommunicationUtils.collateralAt('10.0.0.9:16127')).to.equal(null);
     });
   });
 

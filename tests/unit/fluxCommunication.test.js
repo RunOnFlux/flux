@@ -202,13 +202,17 @@ describe('fluxCommunication tests', () => {
     // 1391ms on a live node holding 6091 nodes - short, but it is the whole of
     // the window the node was turning real peers away in.
     let onConfirmationChange;
+    let onRename;
     let onReady;
     let allowConnections;
     let disconnectAll;
 
     beforeEach(() => {
       onConfirmationChange = sinon.stub(nodeConfirmationService, 'onConfirmationChange');
+      onRename = sinon.stub(nodeConfirmationService, 'onRename');
       onReady = sinon.stub(networkStateService, 'onReady');
+      // eslint-disable-next-line global-require
+      sinon.stub(require('../../ZelBack/src/services/utils/ownCollateral'), 'get').returns(`${'ab'.repeat(32)}:1`);
       allowConnections = sinon.stub(peerManager, 'allowConnections');
       disconnectAll = sinon.stub(peerManager, 'disconnectAll');
       sinon.stub(log, 'info');
@@ -248,6 +252,18 @@ describe('fluxCommunication tests', () => {
       expect(allowConnections.calledOnce).to.equal(true);
     });
 
+    it('does not accept peers while this node cannot name its collateral', () => {
+      sinon.stub(nodeConfirmationService, 'isConfirmed').returns(true);
+      // eslint-disable-next-line global-require
+      require('../../ZelBack/src/services/utils/ownCollateral').get.returns(null);
+
+      const confirmed = confirmationHandler();
+      confirmed(true);
+      onReady.firstCall.args[0]();
+
+      expect(allowConnections.called).to.equal(false);
+    });
+
     it('does not re-open after confirmation is lost while waiting for the list', () => {
       // onReady fires whenever the list lands, which can be after a
       // disconnectAll. Without the re-check this hands the door straight back.
@@ -263,6 +279,17 @@ describe('fluxCommunication tests', () => {
 
       expect(disconnectAll.calledOnce).to.equal(true);
       expect(allowConnections.called).to.equal(false);
+    });
+
+    it('drops every peer and accepts peers again, under the new collateral, when this node\'s collateral changes', () => {
+      sinon.stub(nodeConfirmationService, 'isConfirmed').returns(true);
+      fluxCommunication.initializeDiscovery();
+
+      onRename.firstCall.args[0](`${'cd'.repeat(32)}:0`);
+      onReady.firstCall.args[0]();
+
+      sinon.assert.callOrder(disconnectAll, allowConnections);
+      expect(allowConnections.calledOnce).to.equal(true);
     });
 
     it('disconnects every peer when confirmation is lost, without consulting the list', () => {
@@ -4212,7 +4239,7 @@ describe('fluxCommunication tests', () => {
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves(NEW);
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves('04own');
       // eslint-disable-next-line global-require
-      sinon.stub(require('../../ZelBack/src/services/nodeCollateral'), 'own').resolves('tx-own:0');
+      sinon.stub(require('../../ZelBack/src/services/utils/ownCollateral'), 'get').returns('tx-own:0');
     });
 
     afterEach(() => {
@@ -4619,7 +4646,7 @@ describe('verifySyncRequest in version 2', () => {
   // eslint-disable-next-line global-require
   const peerCodec = require('../../ZelBack/src/services/utils/peerCodec');
   // eslint-disable-next-line global-require
-  const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
+  const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
   const OWN = `${'0a'.repeat(32)}:1`;
   const FROM = `${'0b'.repeat(32)}:2`;
   const peer = { key: '10.0.0.9:16127' };
@@ -4632,7 +4659,7 @@ describe('verifySyncRequest in version 2', () => {
   ));
 
   beforeEach(() => {
-    sinon.stub(nodeCollateral, 'own').resolves(OWN);
+    sinon.stub(ownCollateral, 'get').returns(OWN);
   });
 
   afterEach(() => {
@@ -4653,6 +4680,14 @@ describe('verifySyncRequest in version 2', () => {
     const certifiedSigner = sinon.stub(fluxCommunicationUtils, 'certifiedSigner').resolves({ ip: '10.0.0.9:16127' });
 
     expect(await fluxCommunication.verifySyncRequest(peer, request(`${'0c'.repeat(32)}:1`))).to.equal(false);
+    expect(certifiedSigner.called).to.equal(false);
+  });
+
+  it('refuses every request while this node\'s collateral is unknown', async () => {
+    const certifiedSigner = sinon.stub(fluxCommunicationUtils, 'certifiedSigner').resolves({ ip: '10.0.0.9:16127' });
+    ownCollateral.get.returns(null);
+
+    expect(await fluxCommunication.verifySyncRequest(peer, request())).to.equal(false);
     expect(certifiedSigner.called).to.equal(false);
   });
 

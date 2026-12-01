@@ -13,7 +13,7 @@ const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const policyStore = require('./policyStore');
 const fluxCommunicationUtils = require('./fluxCommunicationUtils');
-const nodeCollateral = require('./nodeCollateral');
+const ownCollateral = require('./utils/ownCollateral');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const arcaneLink = require('./arcaneLink');
 const messageHelper = require('./messageHelper');
@@ -774,7 +774,7 @@ async function loadRecordedOwnMoves() {
   try {
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
     // This node's moves were signed under its key in version 1, its collateral in version 2.
-    const own = [await fluxNetworkHelper.getFluxNodePublicKey(), await nodeCollateral.own()].filter(Boolean);
+    const own = [await fluxNetworkHelper.getFluxNodePublicKey(), ownCollateral.get()].filter(Boolean);
     if (!own.length) return;
     const recorded = await registryManager.addressMovesTo(localSocketAddr);
     // eslint-disable-next-line no-restricted-syntax
@@ -1557,8 +1557,7 @@ async function verifySyncRequest(peer, decoded) {
     return false;
   }
   if (decoded.version === 2) {
-    const own = await nodeCollateral.own();
-    if (!own || decoded.to !== own) {
+    if (!ownCollateral.isFor(decoded.to)) {
       log.warn(`Sync request from ${peer.key} rejected: it is for ${decoded.to}, not this node`);
       return false;
     }
@@ -2592,13 +2591,7 @@ async function fluxDiscovery() {
 }
 
 function initializeDiscovery() {
-  nodeConfirmationService.onConfirmationChange((confirmed) => {
-    if (!confirmed) {
-      log.info('fluxDiscovery - Confirmation lost, disconnecting all peers');
-      peerManager.disconnectAll();
-      return;
-    }
-
+  const open = () => {
     // Confirmed is not the same as ready to peer. Every message an inbound peer
     // sends is checked against the node list, so a peer that arrives before the
     // list does is refused however legitimate it is - there is nothing to
@@ -2612,10 +2605,25 @@ function initializeDiscovery() {
     networkStateService.onReady(() => {
       // The wait is not instant, and confirmation can be lost inside it. Without
       // this the callback would re-open the door straight after disconnectAll().
-      if (!nodeConfirmationService.isConfirmed()) return;
+      // A node that cannot name itself cannot tell a request for it from one for another.
+      if (!nodeConfirmationService.isConfirmed() || !ownCollateral.get()) return;
 
       peerManager.allowConnections();
     });
+  };
+  nodeConfirmationService.onConfirmationChange((confirmed) => {
+    if (!confirmed) {
+      log.info('fluxDiscovery - Confirmation lost, disconnecting all peers');
+      peerManager.disconnectAll();
+      return;
+    }
+    open();
+  });
+  // Every peer joined this node under its old collateral.
+  nodeConfirmationService.onRename(() => {
+    log.info('fluxDiscovery - This node\'s collateral changed, disconnecting all peers');
+    peerManager.disconnectAll();
+    open();
   });
 }
 

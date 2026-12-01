@@ -26,10 +26,12 @@ const {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireOnNetwork,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
+const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const upnpd = require('../../ZelBack/src/services/upnpd');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -246,6 +248,54 @@ describe('routeGuards', () => {
       sinon.stub(upnpd, 'upnpKnown').returns(true);
 
       const res = await get('/apps/installapplocally/myapp');
+
+      expect(res.status).to.equal(200);
+      expect(handlerCalls).to.equal(1);
+    });
+  });
+
+  // A request another node signs, on a node that does not yet know who it is.
+  describe('requireOnNetwork', () => {
+    let app;
+    let server;
+    let handlerCalls;
+    let accepting;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      accepting = peerManager.acceptingConnections;
+      app = express();
+      app.post('/flux/identity', requireOnNetwork, (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success', data: 'answered' });
+      });
+    });
+
+    afterEach(async () => {
+      peerManager.acceptingConnections = accepting;
+      if (server) { await closeServer(server); server = null; }
+    });
+
+    const post = (path) => {
+      if (!server) server = app.listen(0);
+      return request(server).post(path);
+    };
+
+    it('refuses until the node accepts peers: confirmed, under its collateral, holding the node list', async () => {
+      peerManager.acceptingConnections = false;
+
+      const res = await post('/flux/identity');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.equal('30');
+      expect(res.body.data.message).to.equal('Node is not on the network yet');
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('answers once the node accepts peers', async () => {
+      peerManager.acceptingConnections = true;
+
+      const res = await post('/flux/identity');
 
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);

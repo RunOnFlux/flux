@@ -3,7 +3,7 @@ const sinon = require('sinon');
 
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
-const nodeCollateral = require('../../ZelBack/src/services/nodeCollateral');
+const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
 const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
 const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
@@ -118,7 +118,7 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
   });
 
   describe('who it is for', () => {
-    beforeEach(() => sinon.stub(nodeCollateral, 'own').resolves(other.collateral));
+    beforeEach(() => sinon.stub(ownCollateral, 'get').returns(other.collateral));
 
     it('takes a body for this node, and refuses one for another before any signature work', async () => {
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ to: other.collateral }), { addressed: true })).to.equal(true);
@@ -139,14 +139,23 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
     });
 
     it('refuses every addressed body while this node cannot say what its collateral is', async () => {
-      nodeCollateral.own.resolves(null);
+      ownCollateral.get.returns(null);
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ to: other.collateral }), { addressed: true })).to.equal(false);
+    });
+
+    it('refuses a body whose recipient is null, whether this node\'s collateral is known or not', async () => {
+      const body = signedBody({ to: null });
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body, { addressed: true })).to.equal(false);
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body)).to.equal(false);
+      ownCollateral.get.returns(null);
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body, { addressed: true })).to.equal(false);
+      expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(body)).to.equal(false);
     });
 
     it('asks nothing of a version 1 body', async () => {
       networkStateService.getFluxnodesByPubkey.resolves(null);
       await fluxNetworkHelper.verifySignedFluxnodeMessage({ pubKey: 'a-key', signature: 'a-signature' }, { addressed: true });
-      sinon.assert.notCalled(nodeCollateral.own);
+      sinon.assert.notCalled(ownCollateral.get);
     });
   });
 

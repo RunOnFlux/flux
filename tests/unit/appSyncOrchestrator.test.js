@@ -386,7 +386,7 @@ describe('AppSyncOrchestrator', () => {
             sign: async (text) => { signedTexts.push(text); return SIGNATURE; },
           }),
         },
-        '../nodeCollateral': { at: async (key) => listedAt.get(key) ?? null },
+        '../fluxCommunicationUtils': { collateralAt: async (key) => listedAt.get(key) ?? null },
       }));
 
       const orchestrator = makeOrchestrator();

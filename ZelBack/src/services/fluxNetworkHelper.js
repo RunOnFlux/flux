@@ -21,7 +21,7 @@ const messageHelper = require('./messageHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
-const nodeCollateral = require('./nodeCollateral');
+const ownCollateral = require('./utils/ownCollateral');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('./benchmarkService');
@@ -673,7 +673,7 @@ async function verifySignedFluxnodeMessage(processedBody, options = {}) {
   if (!processedBody || !processedBody.signature) return false;
 
   if (processedBody.version === 2 && processedBody.cert && !processedBody.pubKey) {
-    if (processedBody.to === undefined ? options.addressed : processedBody.to !== await nodeCollateral.own()) return false;
+    if ((processedBody.to !== undefined || options.addressed) && !ownCollateral.isFor(processedBody.to)) return false;
     const body = { ...processedBody };
     delete body.signature;
     const atAddress = (node) => !options.socketAddress || socketAddressesMatch(node.ip, options.socketAddress);

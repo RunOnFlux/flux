@@ -10,6 +10,7 @@ const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
 const upnpd = require('../upnpd');
+const { peerManager } = require('./peerState');
 
 // What a caller turned away during boot is told to wait. The boot chain is
 // bounded by its own daemon and sync timeouts rather than by this number, so it
@@ -36,6 +37,10 @@ const BUSY_RETRY_AFTER_SECONDS = 10;
 // What a caller turned away because flux-upnpd has not yet said whether the node
 // maps through UPnP is told to wait: flux-upnpd says it as it starts.
 const UPNP_RETRY_AFTER_SECONDS = 15;
+
+// What a node that is not yet on the network tells another node to wait: fluxd's
+// status, which says whether it is confirmed, is read every 30 s.
+const NETWORK_RETRY_AFTER_SECONDS = 30;
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
 const RPC_IN_WARMUP = -28;
@@ -148,6 +153,21 @@ function requirePolicyReady(req, res, next) {
 function requireUpnpKnown(req, res, next) {
   if (upnpd.upnpKnown()) return next();
   return serviceUnavailable(res, 'Node does not yet know whether it maps its ports through UPnP', UPNP_RETRY_AFTER_SECONDS);
+}
+
+/**
+ * Refuse a request another node signs until this node is on the network: it is
+ * confirmed, knows its collateral and holds the node list, the state in which it
+ * accepts peers. Before that it cannot say whether a request is for it, nor whose
+ * signature it carries.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), or a 503 carrying a Retry-After
+ */
+function requireOnNetwork(req, res, next) {
+  if (peerManager.acceptingConnections) return next();
+  return serviceUnavailable(res, 'Node is not on the network yet', NETWORK_RETRY_AFTER_SECONDS);
 }
 
 /**
@@ -459,6 +479,7 @@ module.exports = {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireOnNetwork,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,

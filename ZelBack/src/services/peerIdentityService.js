@@ -135,6 +135,17 @@ function replied(error) {
 }
 
 /**
+ * Whether a reply says its node is not on the network yet: it answers what other
+ * nodes sign only once it knows who it is (routeGuards requireOnNetwork). Such a
+ * node is not up, rather than one that cannot prove who it is.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+function notOnNetwork(error) {
+  return error.response?.status === 503;
+}
+
+/**
  * @returns {number}
  */
 function monotonicMs() {
@@ -466,6 +477,7 @@ async function askIdentity(dialled) {
       maxBodyLength: MAX_ANSWER_BYTES,
     });
   } catch (error) {
+    if (notOnNetwork(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: 'not on the network yet' };
     // A status is an answer from something alive that cannot say who it is:
     // a node too old for the endpoint answers 404.
     if (error.response) {
@@ -597,6 +609,7 @@ async function askSigned(socketAddress, path, purpose, body = {}, options = {}) 
     });
   } catch (error) {
     if (!replied(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: error.message };
+    if (notOnNetwork(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: 'not on the network yet' };
     if (!error.response) return { verdict: IdentityVerdict.UNVERIFIABLE, reason: error.message, mayReadUnsigned: false };
     return unprovenReply(dialled, { status: error.response.status, data: error.response.data });
   }
