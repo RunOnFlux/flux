@@ -19,7 +19,8 @@
  *
  * The subject's availability check is held before its first test map, from start: a release sends
  * a set only once boot has given flux-upnpd one, so the pass is let go after that, and nothing of
- * the check is in flight while it is held. One pass runs; the next is production's hour away.
+ * the check is in flight while it is held. A passed check tests again in 20 s here, so every test
+ * port a pass maps is released while the suite runs.
  *
  * The removal window is compressed to 30 s; its timing is the unit suite's (portManager).
  */
@@ -94,7 +95,9 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
       nodes: NODES,
       upnpdNodes: [...Array(NODES).keys()],
       configOverrides: {
-        fluxapps: { portTestMaxAttempts: 3 },
+        // a passed availability check tests again in 20 s, not production's hour, so passes follow
+        // one another as they do on a node whose checks fail
+        fluxapps: { portTestMaxAttempts: 3, appsPortCheck: { timeoutsMs: { default: 20000 } } },
         upnp: { failingAppRemovalMs: FAILING_REMOVAL_MS },
       },
       nodeConfigOverrides: { [SUBJECT]: { testCheckpointsHeldAtStart: [AVAILABILITY_LISTENING] } },
@@ -303,5 +306,36 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await seedSpawnerApp(env, app);
     await startUpnpd(client.container);
     await waitForAppInstalled(client, waiting, 600000, { afterId: mark });
+  });
+
+  it('releases every availability test port to flux-upnpd after flux-upnpd restarts and UPnP is turned off and on, FluxOS running throughout', async function () {
+    this.timeout(600000);
+    const restarted = client.getLastEventId();
+    await restartUpnpd(client.container);
+    await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: restarted });
+    await setUpnpdUpnp(client.container, false);
+    await waitFor(async () => {
+      expect((await upnpdStatus(client.container)).upnp, 'UPnP off').to.equal(false);
+      return true;
+    }, { timeout: 60000, interval: 1000, label: 'UPnP off' });
+    const on = client.getLastEventId();
+    await setUpnpdUpnp(client.container, true);
+    await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: on });
+
+    let after = on;
+    for (let pass = 1; pass <= 2; pass += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const mapped = await client.waitForEvent('availability:testMapping', (d) => d.mapped === true, 180000, { afterId: after });
+      const testPort = mapped.data.port;
+      // eslint-disable-next-line no-await-in-loop
+      const released = await client.waitForEvent('availability:testReleased', (d) => d.port === testPort, 120000, { afterId: mapped.id });
+      // eslint-disable-next-line no-await-in-loop
+      const sent = await client.waitForEvent('upnpd:desiredSent', (d) => !holds(d.ports, testPort), 60000, { afterId: mapped.id });
+      expect(sent.id, `pass ${pass}: the set without test port ${testPort} is sent by its release`).to.be.below(released.id);
+      // eslint-disable-next-line no-await-in-loop
+      const wanted = (await upnpdStatus(client.container)).mappings.filter((m) => m.port === testPort);
+      expect(wanted, `pass ${pass}: flux-upnpd no longer wants test port ${testPort}`).to.deep.equal([]);
+      after = released.id;
+    }
   });
 });
