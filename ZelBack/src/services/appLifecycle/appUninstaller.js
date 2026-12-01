@@ -872,21 +872,14 @@ async function cleanupPorts(appSpecifications, appName, res, entityName) {
   const appPorts = appSpecifications.ports ?? (appSpecifications.port ? [appSpecifications.port] : []);
   await fluxNetworkHelper.deleteAppPortRules(appPorts.map((port) => serviceHelper.ensureNumber(port)));
 
-  if (appSpecifications.ports) {
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of appSpecifications.ports) {
-        // eslint-disable-next-line no-await-in-loop
-        await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
-      }
-    }
-  } else if (appSpecifications.port) {
-    // v1 compatibility
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      await portReconciler.release(serviceHelper.ensureNumber(appSpecifications.port), `Flux_App_${appName}`);
-    }
+  // The ports stop being the node's apps' whether or not it maps through UPnP; only a UPnP node unmaps them.
+  const isUPNP = upnpService.isUPNP();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const port of appPorts) {
+    // eslint-disable-next-line no-await-in-loop
+    if (isUPNP) await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
+    // eslint-disable-next-line no-await-in-loop
+    else await portReconciler.forget(serviceHelper.ensureNumber(port));
   }
 
   const portStatus2 = {

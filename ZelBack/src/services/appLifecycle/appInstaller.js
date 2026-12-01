@@ -90,46 +90,26 @@ async function setupApplicationPorts(appSpecifications, appName, isComponent, re
   if (locked) log.warn(`Ports of ${appName} not opened in the firewall: ufw is locked by another ufw command`);
   failed.forEach(({ rule, error }) => log.warn(`Port of ${appName} not opened in the firewall: ufw ${rule}: ${error}`));
 
-  if (appSpecifications.ports) {
-    const isUPNP = upnpService.isUPNP();
+  // The ports are the node's apps' whether or not it maps through UPnP; only a UPnP node maps them now.
+  const isUPNP = upnpService.isUPNP();
+  if (isUPNP && appPorts.length) log.info('Custom port specified, mapping ports');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const port of appPorts) {
     if (isUPNP) {
-      log.info('Custom port specified, mapping ports');
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of appSpecifications.ports) {
-        // eslint-disable-next-line no-await-in-loop
-        const portResponse = await portReconciler.want(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
-        if (portResponse.mapped) {
-          const portStatus = {
-            status: `Port ${port} mapped OK`,
-          };
-          log.info(portStatus);
-          if (res) {
-            res.write(serviceHelper.ensureString(portStatus));
-            if (res.flush) res.flush();
-          }
-        } else {
-          throw new Error(`Error: Port ${port} FAILed to map. ${portResponse.reason}`);
-        }
+      // eslint-disable-next-line no-await-in-loop
+      const portResponse = await portReconciler.want(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
+      if (!portResponse.mapped) throw new Error(`Error: Port ${port} FAILed to map. ${portResponse.reason}`);
+      const portStatus = {
+        status: `Port ${port} mapped OK`,
+      };
+      log.info(portStatus);
+      if (res) {
+        res.write(serviceHelper.ensureString(portStatus));
+        if (res.flush) res.flush();
       }
-    }
-  } else if (appSpecifications.port) {
-    // v1 compatibility
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      log.info('Custom port specified, mapping ports');
-      const portResponse = await portReconciler.want(serviceHelper.ensureNumber(appSpecifications.port), `Flux_App_${appName}`);
-      if (portResponse.mapped) {
-        const portStatus = {
-          status: `Port ${appSpecifications.port} mapped OK`,
-        };
-        log.info(portStatus);
-        if (res) {
-          res.write(serviceHelper.ensureString(portStatus));
-          if (res.flush) res.flush();
-        }
-      } else {
-        throw new Error(`Error: Port ${appSpecifications.port} FAILed to map. ${portResponse.reason}`);
-      }
+    } else {
+      // eslint-disable-next-line no-await-in-loop
+      await portReconciler.declare(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
     }
   }
 }

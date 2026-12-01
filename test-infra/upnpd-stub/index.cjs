@@ -21,6 +21,8 @@
 //   from now on, its map included, reported as failing for forSeconds already (default 0).
 // - POST /control/heal {port, protocol}: it maps again.
 // - POST /control/restart: restarts as flux-upnpd does.
+// - POST /control/upnp {on}: UPnP turned on or off, as configd turns it (an `upnp` event); while
+//   it is off, /status and /events say upnp false and /desired and /map are refused (409).
 
 const fs = require('node:fs');
 const http = require('node:http');
@@ -47,6 +49,7 @@ let sequence = 0;
 let nextTicket = 1;
 let restarts = 0;
 let server = null;
+let upnp = true;
 
 const keyOf = (port, protocol) => `${port}/${protocol}`;
 
@@ -93,7 +96,7 @@ function refresh() {
 function status() {
   return {
     identity: 'harness:0',
-    upnp: true,
+    upnp,
     protocol: 5,
     apiPort: Number(process.env.FLUX_API_PORT || 16127),
     mapping: true,
@@ -141,6 +144,10 @@ async function api(req, res) {
     json(res, 200, status());
     return;
   }
+  if (!upnp && req.method === 'PUT' && req.url === '/desired') {
+    json(res, 409, { error: 'the node maps nothing' });
+    return;
+  }
   if (req.method === 'PUT' && req.url === '/desired') {
     const given = await body(req);
     const ports = Array.isArray(given?.ports) ? given.ports.map(portOf) : null;
@@ -154,6 +161,10 @@ async function api(req, res) {
     ports.forEach(({ port, description, protocols }) => declared.set(port, { description, protocols }));
     refresh();
     json(res, 200, {});
+    return;
+  }
+  if (!upnp && req.method === 'POST' && req.url === '/map') {
+    json(res, 409, { error: 'the node maps nothing' });
     return;
   }
   if (req.method === 'POST' && req.url === '/map') {
@@ -216,6 +227,15 @@ http.createServer(async (req, res) => {
     if (req.url === '/control/fail') failures.set(key, given);
     else failures.delete(key);
     refresh();
+    json(res, 200, {});
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/control/upnp') {
+    const on = (await body(req))?.on === true;
+    if (on !== upnp) {
+      upnp = on;
+      send({ type: 'upnp', on });
+    }
     json(res, 200, {});
     return;
   }

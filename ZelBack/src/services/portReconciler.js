@@ -470,6 +470,23 @@ function declare(port, description) {
 }
 
 /**
+ * An installation no longer wants a port, asking the router nothing: what
+ * declare is to want. A port a test holds is left to the test.
+ * @param {number|string} port
+ * @returns {Promise<void>}
+ */
+function forget(port) {
+  const drop = () => {
+    if (wanted.get(+port)?.holder === null) wanted.delete(+port);
+  };
+  if (upnpd.connection()) {
+    drop();
+    return upnpd.desiredChanged();
+  }
+  return onRouter(drop);
+}
+
+/**
  * Wants a port mapped to this node and maps it, over each of `protocols` in
  * turn, TCP and then UDP unless given.
  * @param {number|string} port
@@ -576,6 +593,7 @@ module.exports = {
   onRouter,
   want,
   declare,
+  forget,
   keep,
   release,
   hold,

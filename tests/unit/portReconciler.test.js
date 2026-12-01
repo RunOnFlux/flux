@@ -1495,6 +1495,25 @@ describe('portReconciler tests', () => {
       sinon.assert.notCalled(createMappingStub);
     });
 
+    it('forgets a declared port, asking the router nothing', async () => {
+      const removeStub = natUpnp.Client.prototype.removeMapping;
+      await portReconciler.declare(31000, 'Flux_App_web');
+
+      await portReconciler.forget(31000);
+
+      expect(portReconciler.isWanted(31000)).to.equal(false);
+      sinon.assert.notCalled(removeStub);
+    });
+
+    it('leaves a port a test holds to the test when forgetting it', async () => {
+      const holder = {};
+      await portReconciler.hold(31000, 'Flux_Test_App', holder);
+
+      await portReconciler.forget(31000);
+
+      expect(portReconciler.holds(31000, holder)).to.equal(true);
+    });
+
     it('lets keep map a declared port, as it was declared', async () => {
       await portReconciler.declare(31000, 'Flux_App_web');
 
@@ -1579,6 +1598,17 @@ describe('portReconciler tests', () => {
       await portReconciler.declare(31000, 'Flux_App_web');
 
       expect(portReconciler.desiredPorts()).to.deep.equal([{ port: 31000, description: 'Flux_App_web', protocols: ['tcp', 'udp'] }]);
+      sinon.assert.calledOnce(desiredStub);
+      sinon.assert.notCalled(mapStub);
+    });
+
+    it('forgets a declared port and tells flux-upnpd, asking it to unmap nothing', async () => {
+      await portReconciler.declare(31000, 'Flux_App_web');
+      desiredStub.resetHistory();
+
+      await portReconciler.forget(31000);
+
+      expect(portReconciler.desiredPorts()).to.deep.equal([]);
       sinon.assert.calledOnce(desiredStub);
       sinon.assert.notCalled(mapStub);
     });

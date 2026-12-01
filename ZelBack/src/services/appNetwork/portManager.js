@@ -528,21 +528,23 @@ async function mapDeclaredPorts(declared) {
 }
 
 /**
- * Wants every installed app's ports mapped, once at boot: what the refresh
- * renews from then on (restoreAppsPortsSupport). Resolves once each port is
- * wanted; the mappings follow in the background (portReconciler.keep), each
- * only while its port is still wanted at its turn, so a removal that releases a
- * port meanwhile leaves it unmapped. An install wants its own ports, and a
- * removal releases them.
+ * Records every installed app's ports as the ports the node's apps want, once
+ * at boot, whether or not the node maps through UPnP: an install records its
+ * own ports and a removal forgets them, so the record is always the installed
+ * apps' ports.
  *
  * Where flux-upnpd maps the node's ports, it is given the whole set once every
- * port is wanted (upnpd.openDesired), and keeps the mappings from then on. A
- * table that cannot be read leaves it the set it was last given.
+ * port is recorded (upnpd.openDesired); flux-upnpd maps them while UPnP is on.
+ * A table that cannot be read leaves it the set it was last given.
+ *
+ * Where FluxOS maps the router itself, a UPnP node maps them in the background
+ * (portReconciler.keep), each only while its port is still wanted at its turn,
+ * so a removal that releases a port meanwhile leaves it unmapped; the refresh
+ * renews them from then on (restoreAppsPortsSupport).
  * @returns {Promise<void>}
  */
 async function declareInstalledAppsPorts() {
   try {
-    if (!upnpService.isUPNP()) return;
     const throughUpnpd = Boolean(upnpd.connection());
     const installedApps = await assignedPortsInstalledApps();
     const declared = [];
@@ -557,7 +559,7 @@ async function declareInstalledAppsPorts() {
       }
     }
     if (throughUpnpd) await upnpd.openDesired();
-    else mapDeclaredPorts(declared);
+    else if (upnpService.isUPNP()) mapDeclaredPorts(declared);
   } catch (error) {
     log.error(`declareInstalledAppsPorts - ${error.message}`);
   }

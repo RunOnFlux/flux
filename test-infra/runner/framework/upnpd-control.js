@@ -33,6 +33,11 @@ export function healUpnpdMapping(nodeIp, { port, protocol }) {
   return post(`${base(nodeIp)}/heal`, { port, protocol });
 }
 
+/** UPnP is turned on or off, as configd turns it while flux-upnpd runs. */
+export function setUpnpdUpnp(nodeIp, on) {
+  return post(`${base(nodeIp)}/upnp`, { on });
+}
+
 /** flux-upnpd restarts: every stream ends, its socket goes and comes back, its set is forgotten. */
 export function restartUpnpd(nodeIp) {
   return post(`${base(nodeIp)}/restart`);

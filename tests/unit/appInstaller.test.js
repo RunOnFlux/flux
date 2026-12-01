@@ -2235,7 +2235,7 @@ describe('appInstaller tests', () => {
         allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
       };
       upnpStub = { isUPNP: sinon.stub().returns(true) };
-      reconcilerStub = { want: sinon.stub().resolves(MAPPED) };
+      reconcilerStub = { want: sinon.stub().resolves(MAPPED), declare: sinon.stub().resolves() };
       logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
       appInstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
@@ -2266,6 +2266,25 @@ describe('appInstaller tests', () => {
       expect(firewallStub.allowPort.called).to.be.false;
       expect(firewallStub.allowAppPorts.args).to.deep.equal([[[31000]]]);
       expect(reconcilerStub.want.calledWith(31000, 'Flux_App_myapp')).to.be.true;
+    });
+
+    it('records the app\'s ports without mapping them on a node that is not UPnP', async () => {
+      upnpStub.isUPNP.returns(false);
+
+      await appInstallerPorts.setupApplicationPorts({ ports: [31000, 31001] }, 'myapp', false, null);
+
+      expect(firewallStub.allowAppPorts.args).to.deep.equal([[[31000, 31001]]]);
+      expect(reconcilerStub.declare.args).to.deep.equal([[31000, 'Flux_App_myapp'], [31001, 'Flux_App_myapp']]);
+      sinon.assert.notCalled(reconcilerStub.want);
+    });
+
+    it('records a v1 app\'s port without mapping it on a node that is not UPnP', async () => {
+      upnpStub.isUPNP.returns(false);
+
+      await appInstallerPorts.setupApplicationPorts({ port: 31000 }, 'myapp', false, null);
+
+      expect(reconcilerStub.declare.args).to.deep.equal([[31000, 'Flux_App_myapp']]);
+      sinon.assert.notCalled(reconcilerStub.want);
     });
 
     it('installs on with a warning when a port cannot be opened in the firewall', async () => {

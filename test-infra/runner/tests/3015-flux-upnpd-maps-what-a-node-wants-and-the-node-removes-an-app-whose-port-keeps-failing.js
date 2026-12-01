@@ -5,7 +5,9 @@
  * availability check maps its test port through it; flux-upnpd is given every port the node
  * wants, again whenever it restarts, and only once boot has declared the installed apps; and an
  * app whose port flux-upnpd has reported failing for upnp.failingAppRemovalMs is removed, also
- * when the port was already failing that long when FluxOS started.
+ * when the port was already failing that long when FluxOS started. While UPnP is off the node
+ * still keeps its installed apps' ports, through a boot, an install and a removal, and flux-upnpd
+ * is given exactly them once UPnP comes on.
  *
  * Every node runs the flux-upnpd stand-in (test-infra/upnpd-stub), eight behind one router as
  * production runs them. It maps every port it is asked for unless the suite makes one fail, and
@@ -32,8 +34,10 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { releaseFluxos, restartFluxos, shutdownFluxosGracefully } from '../framework/container.js';
 import {
-  failUpnpdMapping, restartUpnpd, upnpdState,
+  failUpnpdMapping, restartUpnpd, setUpnpdUpnp, upnpdState,
 } from '../framework/upnpd-control.js';
+import { authenticate } from '../auth.js';
+import { fluxTeamKey } from '../framework/keys.js';
 import {
   waitFor, waitForAppInstalled, waitForAppRemoved, waitForBootSettled,
 } from '../framework/wait.js';
@@ -248,5 +252,46 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     }, { timeout: 240000, interval: 2000, label: 'the app whose port was already failing removed' });
     const { desired } = await upnpdState(subjectIp);
     expect(holds(desired.at(-1), alreadyPort), `the last set still holds the port: ${JSON.stringify(desired.at(-1))}`).to.equal(false);
+  });
+
+  it('gives flux-upnpd exactly the installed apps\' ports once UPnP comes on, after a boot, an install and a removal while it was off', async function () {
+    this.timeout(1800000);
+    const stamp = Date.now();
+    const kept = `e2eupnpdkept${stamp}`;
+    const gone = `e2eupnpdgone${stamp}`;
+    const late = `e2eupnpdlate${stamp}`;
+    const install = async (app) => {
+      await pushImage(app, 'v1');
+      const mark = client.getLastEventId();
+      await seedSpawnerApp(env, await appPinnedTo(app, SUBJECT));
+      await waitForAppInstalled(client, app, 600000, { afterId: mark });
+    };
+    await install(kept);
+    await install(gone);
+
+    await setUpnpdUpnp(subjectIp, false);
+    const restarted = client.getLastEventId();
+    await restartFluxos(client.container);
+    await waitForBootSettled(client, 240000, { afterId: restarted });
+    const teamAuth = (await authenticate(client.url, fluxTeamKey())).zelidauth;
+    const removed = client.getLastEventId();
+    await client.removeAppLocally(gone, teamAuth);
+    await waitForAppRemoved(client, gone, 240000, { afterId: removed });
+    await install(late);
+    const before = await upnpdState(subjectIp);
+
+    await setUpnpdUpnp(subjectIp, true);
+
+    // The set sent once UPnP came on is the node's installed apps' ports, read after it.
+    await waitFor(async () => {
+      const { desired } = since(before, await upnpdState(subjectIp));
+      expect(desired.length, 'a set sent since UPnP came on').to.be.at.least(1);
+      const installed = (await client.get(`/apps/installedapps?_=${Date.now()}`)).data ?? [];
+      const installedPorts = installed.flatMap((app) => app.compose ?? [app]).flatMap((component) => component.ports ?? []).map(Number).sort();
+      const sentPorts = desired.at(-1).ports.filter((entry) => entry.description.startsWith('Flux_App_')).map((entry) => entry.port).sort();
+      expect(installed.map((app) => app.name), 'the installed apps').to.include.members([kept, late]);
+      expect(sentPorts, `the app ports in the set: ${JSON.stringify(desired.at(-1))}`).to.deep.equal(installedPorts);
+      return true;
+    }, { timeout: 120000, interval: 2000, label: 'the installed apps\' ports given to flux-upnpd once UPnP came on' });
   });
 });

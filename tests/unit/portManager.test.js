@@ -818,14 +818,29 @@ describe('portManager tests', () => {
       expect(portReconciler.keep.getCalls().map((call) => call.args[0]).sort()).to.deep.equal([30001, 30002]);
     });
 
-    it('wants nothing on a node that does not map through UPnP', async () => {
+    it('records every installed app\'s ports and maps none on a node that does not map through UPnP', async () => {
       upnpService.isUPNP.returns(false);
 
       await portManager.declareInstalledAppsPorts();
+      await new Promise((resolve) => { setImmediate(resolve); });
 
-      sinon.assert.notCalled(portReconciler.declare);
+      expect(portReconciler.declare.getCalls().map((call) => call.args).sort()).to.deep.equal([
+        [30001, 'Flux_App_App1'],
+        [30002, 'Flux_App_App2'],
+      ]);
       sinon.assert.notCalled(portReconciler.keep);
       sinon.assert.notCalled(portReconciler.want);
+    });
+
+    it('gives flux-upnpd the set while UPnP is off, for flux-upnpd to map once it comes on', async () => {
+      upnpService.isUPNP.returns(false);
+      sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+      sinon.stub(upnpd, 'openDesired').resolves();
+
+      await portManager.declareInstalledAppsPorts();
+
+      sinon.assert.calledTwice(portReconciler.declare);
+      sinon.assert.calledOnce(upnpd.openDesired);
     });
 
     it('gives flux-upnpd the set once every port is wanted, and maps nothing itself', async () => {

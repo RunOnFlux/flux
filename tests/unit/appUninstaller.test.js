@@ -37,7 +37,7 @@ describe('appUninstaller tests', () => {
         deleteAppPortRules: sinon.stub().resolves({ failed: [], locked: false }),
       };
       upnpStub = { isUPNP: sinon.stub().returns(true) };
-      reconcilerStub = { release: sinon.stub().resolves(true) };
+      reconcilerStub = { release: sinon.stub().resolves(true), forget: sinon.stub().resolves() };
       appUninstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
         '../appManagement/appPlacements': appPlacementsStub,
@@ -65,6 +65,16 @@ describe('appUninstaller tests', () => {
 
       expect(firewallStub.deleteAppPortRules.args).to.deep.equal([[[31000]]]);
       expect(reconcilerStub.release.calledWith(31000, 'Flux_App_myapp')).to.be.true;
+    });
+
+    it('forgets the app\'s ports without unmapping them on a node that is not UPnP', async () => {
+      upnpStub.isUPNP.returns(false);
+
+      await appUninstallerPorts.cleanupPorts({ ports: [31000, 31001] }, 'myapp', null, 'myapp');
+
+      expect(firewallStub.deleteAppPortRules.args).to.deep.equal([[[31000, 31001]]]);
+      expect(reconcilerStub.forget.args).to.deep.equal([[31000], [31001]]);
+      sinon.assert.notCalled(reconcilerStub.release);
     });
   });
 
