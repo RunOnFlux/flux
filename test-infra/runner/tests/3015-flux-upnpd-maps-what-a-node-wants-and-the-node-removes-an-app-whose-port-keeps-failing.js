@@ -314,9 +314,10 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     const dos = (await client.getDOSState()).data;
     expect(dos.dosMessage ?? '', `the node's DOS state: ${JSON.stringify(dos)}`).to.not.match(/upnp/i);
 
+    // the spawner's first pass after the restart blocks on it
+    await client.waitForEvent('spawner:blocked', (d) => d.reason === 'upnp_unknown', 300000, { afterId: restarted });
     const mark = client.getLastEventId();
     await seedSpawnerApp(env, app);
-    await client.waitForEvent('spawner:blocked', (d) => d.reason === 'upnp_unknown', 300000, { afterId: mark });
     await startUpnpd(subjectIp);
     await waitForAppInstalled(client, waiting, 600000, { afterId: mark });
   });
