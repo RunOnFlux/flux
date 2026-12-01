@@ -8,6 +8,9 @@
  * peer, so for as long as the cut lasts it cannot hold the instruction log and answers
  * the read route as not ready; once the cut heals it syncs the log. The instruction
  * restates the app's run state as running, so no node holding the app changes anything.
+ *
+ * The fleet's ring is 0-1-2-3. A (1) has two neighbours, 0 and C (2), and B (3) sits
+ * opposite it, so with C down B hears the instruction only from a node that relayed it.
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
@@ -30,8 +33,8 @@ import { deliverToFleet } from '../framework/app-delivery.js';
 
 // Never index 0 (every backward arc wraps onto it). C is the node that is down.
 const A = 1;
-const B = 2;
-const C = 3;
+const B = 3;
+const C = 2;
 
 const messageOf = (res) => res.data?.data?.message ?? res.data?.data;
 
@@ -88,6 +91,9 @@ describe('an app instruction reaches every node', function () {
     // The chain goes on making blocks, as it does on the network.
     await startTicker();
     await crashFluxos(env.clients[C].container, { hold: true });
+    const { outbound, inbound } = await env.clients[A].getTestState('peers');
+    expect([...outbound, ...inbound].map((peer) => peer.ip), 'A is connected to B, so B needs no relay')
+      .to.not.include(env.clients[B].ip);
     const marks = env.clients.map((c) => c.getLastEventId());
     let res;
     ({ signed, res } = await instruct(env.clients[A], appOwnerKey(), appName, 'running'));
