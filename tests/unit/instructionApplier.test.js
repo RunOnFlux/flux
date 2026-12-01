@@ -8,6 +8,8 @@ const appliedInstructions = require('../../ZelBack/src/services/appInstructions/
 const appInstructions = require('../../ZelBack/src/services/appInstructions/appInstructions');
 const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
+const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
+const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const { OperationRefusedError } = require('../../ZelBack/src/services/utils/operationRegistry');
@@ -149,6 +151,16 @@ describe('instructionApplier', () => {
       sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'web', 'bounce', 3000);
     });
 
+    it('restarts and bounces at once, without waiting for the nodes before it', async () => {
+      const now = Date.now();
+      appPlacements.placementsOf.resolves(new Map([['MyApp', new Date(now - 60000)]]));
+      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
+      sinon.stub(registryManager, 'appLocation').resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
+      record.app.restart = slot('restart', now - 1000);
+      record.app.bounce = slot('bounce', now - 500);
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 2, retryAt: null });
+    });
+
     it('does not carry out again what it has carried out', async () => {
       record.app.restart = slot('restart', 2000);
       record.app.bounce = slot('bounce', 3000);
@@ -279,6 +291,52 @@ describe('instructionApplier', () => {
       const result = await instructionApplier.applyOneOffs('MyApp');
       expect(result.applied).to.equal(0);
       expect(result.retryAt).to.be.within(before + 29000, Date.now() + 31000);
+      sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+  });
+
+  describe('applyOneOffs, a remove', () => {
+    // Dates near now, so a turn's deadline has not passed.
+    const NOW = Date.now();
+    const PLACED = NOW - 60000;
+    const AFTER = NOW - 1000;
+    const BEFORE = NOW - 120000;
+
+    beforeEach(() => {
+      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(PLACED)]]));
+      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
+      sinon.stub(appUninstaller, 'removeHere').resolves(RemovalOutcome.REMOVED);
+      // Second in address order, with the node before it not reporting: a remove that
+      // took turns would wait here.
+      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
+      sinon.stub(registryManager, 'appLocation').resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
+    });
+
+    it('removes the app from this node and tells the network, at once, when it took the app before the remove', async () => {
+      record.app.remove = slot('remove', AFTER);
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 1, retryAt: null });
+      sinon.assert.calledOnceWithExactly(appUninstaller.removeHere, 'MyApp');
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'remove', AFTER);
+    });
+
+    it('leaves a copy it took after the remove', async () => {
+      record.app.remove = slot('remove', BEFORE);
+      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(0);
+      sinon.assert.notCalled(appUninstaller.removeHere);
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'remove', BEFORE);
+    });
+
+    it('records a removal another operation holds back, which runs once the app is free', async () => {
+      appUninstaller.removeHere.resolves(RemovalOutcome.PENDING);
+      record.app.remove = slot('remove', AFTER);
+      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(1);
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'remove', AFTER);
+    });
+
+    it('records nothing for a removal that failed part way, and looks again', async () => {
+      appUninstaller.removeHere.resolves(RemovalOutcome.FAILED);
+      record.app.remove = slot('remove', AFTER);
+      expect((await instructionApplier.applyOneOffs('MyApp')).retryAt).to.be.a('number');
       sinon.assert.notCalled(appliedInstructions.markApplied);
     });
   });
