@@ -2,7 +2,6 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const axios = require('axios');
 
-const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
@@ -46,7 +45,6 @@ describe('requests and answers between two nodes, version 2', () => {
     sinon.stub(networkStateService, 'getFluxnodeBySocketAddress')
       .callsFake(async (address) => listed.filter((node) => node.ip === address).map(listing)[0] ?? null);
     sinon.stub(nodeSignerModule, 'nodeSigner').callsFake(async () => version2Signer(self));
-    sinon.stub(runtimeKey, 'collateral').callsFake(() => self.collateral);
     sinon.stub(ownCollateral, 'get').callsFake(() => self.collateral);
     sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').callsFake(async () => self.ip);
     sinon.stub(syncthingService, 'heldDeviceId').returns('DEVICE');

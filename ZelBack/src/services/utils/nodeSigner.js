@@ -16,6 +16,10 @@ const fluxEventBus = require('./fluxEventBus');
  * the first release that reads it, so every node it speaks to does.
  * @returns {boolean}
  */
+// Whether the last version 2 signer asked for could sign: the lapse of a
+// certificate is logged once, as it is first met.
+let certificateInLife = true;
+
 function signsVersion2() {
   return daemonServiceMiscRpcs.getIdentityUpgrade()?.active === true
     && serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, config.runtimeKeySignsFrom);
@@ -60,9 +64,11 @@ async function nodeSigner(privatekey) {
     const certified = runtimeKey.signer();
     if (!certified) {
       fluxEventBus.count('signer:version', 'none');
-      log.warn('nodeSigner - this node cannot sign as itself; its certificate has expired');
+      if (certificateInLife) log.warn('nodeSigner - this node cannot sign as itself until fluxd certifies its key again: its certificate has expired');
+      certificateInLife = false;
       return null;
     }
+    certificateInLife = true;
     const { from, cert } = certified;
     fluxEventBus.count('signer:version', '2');
     return {
@@ -132,15 +138,15 @@ async function signedRequestTo(signer, socketAddress, fields) {
 }
 
 /**
- * What names this node as the signer of what it signs now: its collateral in
- * version 2, its node key's public half in version 1 (fluxBroadcastHelper
- * signerName of its messages).
- * @returns {Promise<string|null>}
+ * What names this node as the signer of what it signs now (fluxBroadcastHelper
+ * signerName of its messages): its collateral in version 2, its node key's public
+ * half in version 1.
+ * @returns {Promise<string|null>} Null where this node can sign nothing.
  */
 async function ownSignerName() {
-  if (runtimeKey.certified() && signsVersion2()) return runtimeKey.collateral();
-  const pubKey = await fluxNetworkHelper.getFluxNodePublicKey();
-  return typeof pubKey === 'string' && pubKey ? pubKey : null;
+  const signer = await nodeSigner();
+  if (!signer) return null;
+  return signer.version === 2 ? signer.from : signer.pubKey;
 }
 
 module.exports = {

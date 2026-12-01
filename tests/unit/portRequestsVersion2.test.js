@@ -10,7 +10,6 @@ const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const upnpService = require('../../ZelBack/src/services/upnpService');
 const fluxHttpTestServer = require('../../ZelBack/src/services/utils/fluxHttpTestServer');
 const fluxUdpTestServer = require('../../ZelBack/src/services/utils/fluxUdpTestServer');
-const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
@@ -65,7 +64,6 @@ describe('the sibling ports ask, version 2', () => {
       .callsFake(async (collateral) => listed.filter((node) => node.collateral === collateral).map(listing)[0] ?? null);
     sinon.stub(networkStateService, 'getFluxnodeBySocketAddress')
       .callsFake(async (address) => listed.filter((node) => node.ip === address).map(listing)[0] ?? null);
-    sinon.stub(runtimeKey, 'collateral').callsFake(() => self.collateral);
     sinon.stub(ownCollateral, 'get').callsFake(() => self.collateral);
   });
 

@@ -5,13 +5,14 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const log = require('../../ZelBack/src/lib/log');
 
 // The network reads version 2 from RELEASE on; `floor` is what it requires of a node.
 const RELEASE = '8.26.0';
 const atFloor = (floor) => proxyquire('../../ZelBack/src/services/utils/nodeSigner', {
   config: { minimumFluxOSAllowedVersion: floor, runtimeKeySignsFrom: RELEASE },
 });
-const { nodeSigner } = atFloor(RELEASE);
+const { nodeSigner, ownSignerName } = atFloor(RELEASE);
 
 // The one place that asks whether this node can speak as itself. It exists
 // because the answer used to be a value nobody checked: the key accessors
@@ -99,6 +100,29 @@ describe('nodeSigner', () => {
       sinon.assert.notCalled(fluxNetworkHelper.getFluxNodePrivateKey);
     });
 
+    it('logs a lapsed certificate once, and again only after a certificate in its life has lapsed', async () => {
+      await nodeSigner();
+      const warn = sinon.stub(log, 'warn');
+      runtimeKey.signer.returns(null);
+      await nodeSigner();
+      await nodeSigner();
+      await nodeSigner();
+      sinon.assert.calledOnce(warn);
+
+      runtimeKey.signer.returns(certifiedSigner);
+      await nodeSigner();
+      runtimeKey.signer.returns(null);
+      await nodeSigner();
+      await nodeSigner();
+      sinon.assert.calledTwice(warn);
+    });
+
+    it('names this node by the collateral it signs under, and by nothing once its certificate has lapsed', async () => {
+      expect(await ownSignerName()).to.equal(FROM);
+      runtimeKey.signer.returns(null);
+      expect(await ownSignerName()).to.equal(null);
+    });
+
     it('signs nothing when the signature itself fails', async () => {
       runtimeKey.signer.returns({ ...certifiedSigner, sign: () => '' });
 
@@ -135,6 +159,11 @@ describe('nodeSigner', () => {
       expect(signer.pubKey).to.equal(PUB);
       expect(await signer.sign('anything')).to.equal('a-signature');
     });
+  });
+
+  it('names this node by its node key\'s public half in version 1', async () => {
+    keys(PUB, PRIV);
+    expect(await ownSignerName()).to.equal(PUB);
   });
 
   // A key this node holds is not a signature it produced.

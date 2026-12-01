@@ -251,14 +251,6 @@ function certified() {
 }
 
 /**
- * The collateral fluxd certified this FluxOS's key for.
- * @returns {string|null}
- */
-function collateral() {
-  return certificate?.collateral ?? null;
-}
-
-/**
  * The certificate this node signs under: the pending node key's once that key
  * has been listed for KEY_CHANGE_SPREAD_BLOCKS, the key in force's until then.
  * @returns {{cert: string, nodeKey: string}|null} Null where there is no certificate.
@@ -342,7 +334,6 @@ module.exports = {
   RENEW_MS,
   certified,
   certify,
-  collateral,
   followNodeList,
   refresh,
   runtimeKey,

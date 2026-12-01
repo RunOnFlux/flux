@@ -786,6 +786,15 @@ describe('unpaidAdmission tests', () => {
       );
     });
 
+    it('refuses when this node can sign nothing, its certificate lapsed', async () => {
+      getFluxNodePublicKey.resolves(null);
+
+      await unpaidAdmission.tagSubmission(client, TIP).then(
+        () => expect.fail('should have refused'),
+        (error) => expect(error.message).to.equal('This node cannot sign an app message now'),
+      );
+    });
+
     it('refuses when this node\'s operator has used its allowance', async () => {
       holding({ originKey: ENTRY_KEY }, 5);
 

@@ -458,6 +458,7 @@ async function tagSubmission(client, daemonHeight) {
   const tag = await clientTagFor(client, daemonHeight);
   const granted = unpaidAllowances.submitterCap(client);
   const originKey = await ownSignerName();
+  if (!originKey) throw new Error('This node cannot sign an app message now');
   const over = await overAllowance({ clientTag: tag.clientTag, originKey, clientTagCap: granted ?? undefined });
   if (over) throw new Error(`The network will not take this app message: ${over}. Pending messages expire after an hour.`);
   return granted === null ? tag : { ...tag, clientTagCap: granted };
