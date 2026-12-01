@@ -2,7 +2,8 @@
  * "Stop everywhere" stops the app on every node holding it, and on a copy the network
  * places after the stop: the copy takes the instructed stop before anything starts it.
  * A start made later on one node with the owner's session grant wins on that node alone,
- * and that node reports the change it follows instead of the instructions.
+ * and that node reports the change it follows instead of the instructions, and keeps it
+ * when its FluxOS boots again and brings every app it holds to its instructions.
  *
  * The app is pinned to A, B and C. C's spawner is held at its install of the app until
  * the stop is recorded on C, so C's copy is placed after the stop by the network's own
@@ -15,7 +16,7 @@ import { waitFor, waitForInstallSettled } from '../framework/wait.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
-import { isAppContainerRunning } from '../framework/container.js';
+import { crashFluxos, isAppContainerRunning, releaseFluxos } from '../framework/container.js';
 import { appOwnerKey } from '../framework/keys.js';
 import { sessionFor, sessionGrantsConfig, startSessionLog } from '../framework/session-grants.js';
 import { startTicker } from '../framework/daemon-control.js';
@@ -118,5 +119,16 @@ describe('a stop everywhere holds on every copy', function () {
     expect(b.instructionsApplied, 'B reports the stop applied').to.equal(stop && Number(/date=(\d+)/.exec(stop.line)[1]));
     expect(b).to.not.have.property('instructionsOverridden');
     expect(b.ownerStopped, 'B reports its stopped component').to.be.an('array').that.is.not.empty;
+  });
+
+  it('keeps the start made on that node when its FluxOS boots again and brings its apps to their instructions', async function () {
+    this.timeout(300000);
+    await crashFluxos(env.clients[A].container, { hold: true });
+    await releaseFluxos(env.clients[A].container);
+    // The canary that A's boot pass looked at the app: a pass over it ran to its end.
+    await waitFor(async () => ((await env.clients[A].getTestCounters())['apps:instructionPass']?.[appName] ?? 0) > 0, {
+      timeout: 180000, interval: 2000, label: 'A ran its boot pass over the app',
+    });
+    expect(await running(A), 'A\'s boot pass stopped the app the owner started on A').to.equal(true);
   });
 });
