@@ -396,6 +396,9 @@ export function nodeClient(nodeNum) {
         'session:revocationRecorded',
         // an app instruction new to this node, from a website, gossip or a sync answer
         'apps:instructionRecorded',
+        // an app instruction this node carried out, or found already done; one waiting for its turn
+        'apps:instructionApplied',
+        'apps:instructionWaiting',
         'sync:refused',
         'ephemeralSync:peerTimedOut',
         'ephemeralSync:peerUnverified',
