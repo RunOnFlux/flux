@@ -350,6 +350,7 @@ async function applyInstructions(name) {
     try {
       const runState = await applyRunState(name);
       const { applied, retryAt } = await applyOneOffs(name);
+      fluxEventBus.count('apps:instructionPass', key);
       if (runState.applied + applied > 0) await announceSoon(name);
       if (retryAt !== null) applyInstructionsSoon(name, retryAt - Date.now());
     } catch (error) {
