@@ -114,6 +114,13 @@ describe('app instructions', () => {
       expect(kept).to.deep.equal(signed);
     });
 
+    it('refuses a delegate\'s instruction whose delegation was issued before the session log starts', async () => {
+      const signed = delegated();
+      sessionLog.logStart.resolves(Date.now() + 1000);
+      expect((await appInstructions.recordInstruction(signed)).outcome).to.equal('refused');
+      sinon.assert.notCalled(appInstructionStore.recordInstruction);
+    });
+
     it('refuses a revoked delegate\'s instruction', async () => {
       sessionStores.isDelegationRevoked.resolves(true);
       expect((await appInstructions.recordInstruction(delegated())).outcome).to.equal('refused');
