@@ -4145,7 +4145,7 @@ describe('fluxCommunication tests', () => {
 
       await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'A' }, { line: 'b', sig: 'B' }]), PEER_SOCKET);
 
-      expect(record.getCalls().map((call) => call.args[0])).to.deep.equal([{ line: 'a', sig: 'A' }, { line: 'b', sig: 'B' }]);
+      expect(record.getCalls().map((call) => call.args)).to.deep.equal([[{ line: 'a', sig: 'A' }, { via: 'sync' }], [{ line: 'b', sig: 'B' }, { via: 'sync' }]]);
       expect(completions).to.deep.equal([{ stream: 'sessionrevocations', peerKey: PEER_SOCKET.key }]);
     });
 
@@ -4323,7 +4323,7 @@ describe('fluxCommunication tests', () => {
 
       await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
 
-      sinon.assert.calledOnceWithExactly(record, { line: message.data.line, sig: message.data.sig });
+      sinon.assert.calledOnceWithExactly(record, { line: message.data.line, sig: message.data.sig }, { via: 'gossip' });
       sinon.assert.calledOnce(relayed);
     });
 

@@ -551,7 +551,7 @@ async function handleSessionRevocationsSyncResponse(message, peerSocket) {
     let skipped = 0;
     for (const { line, sig } of messages) {
       // eslint-disable-next-line no-await-in-loop
-      const result = await sessionRevocations.recordRevocation({ line, sig });
+      const result = await sessionRevocations.recordRevocation({ line, sig }, { via: 'sync' });
       if (result.outcome === 'refused') skipped += 1;
     }
     if (skipped) log.warn(`handleSessionRevocationsSyncResponse - ${skipped} of ${messages.length} revocations from ${peerKey} did not verify`);
@@ -1088,13 +1088,12 @@ async function handleAppRemovedMessage(message, fromIP, port) {
 async function handleSessionRevocation(message, fromIP, port) {
   try {
     const { line, sig } = message.data;
-    const result = await sessionRevocations.recordRevocation({ line, sig });
+    const result = await sessionRevocations.recordRevocation({ line, sig }, { via: 'gossip' });
     if (result.outcome === 'refused') {
       log.info(`handleSessionRevocation - refused a revocation from ${fromIP}:${port}: ${result.message}`);
       return;
     }
     if (result.outcome !== 'recorded') return;
-    fluxEventBus.publish('session:revocationRecorded', { line });
     if (fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, Date.now(), 240000)) {
       announceToPeers(message, `${fromIP}:${port}`);
     }
