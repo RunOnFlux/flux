@@ -30,6 +30,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 
 const log = require('../lib/log');
+const fluxEventBus = require('./utils/fluxEventBus');
 
 const REQUEST_TIMEOUT_MS = 10_000;
 // The failures that are the router's own: no answer, or a refusal. A port another host holds, a
@@ -461,7 +462,8 @@ function sendDesired() {
     const ports = desiredSource();
     try {
       const { status, body } = await request('PUT', '/desired', { ports });
-      if (status !== 200) log.error(`flux-upnpd - the ports wanted mapped were refused (${status}): ${body.error}`);
+      if (status === 200) fluxEventBus.publish('upnpd:desiredSent', { ports });
+      else log.error(`flux-upnpd - the ports wanted mapped were refused (${status}): ${body.error}`);
     } catch (error) {
       log.error(`flux-upnpd - the ports wanted mapped were not sent: ${error.message}`);
     }
