@@ -480,8 +480,8 @@ async function startFluxFunctions() {
     syncthingService.startSyncthingSentinel();
     log.info('Syncthing service started');
 
-    // Not waited for: fluxd certifies before its chain is loaded, and nothing
-    // here depends on the certificate.
+    // Before the first read of fluxd's chain info, which says whether it
+    // certifies: the certificate is taken from that read.
     runtimeKey.start();
 
     // Wait for fluxd, and for what it reports about itself — manageAppsOnBoot

@@ -7,6 +7,9 @@ const createHash = require('create-hash');
 const secp256k1 = require('secp256k1');
 
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const runtimeCertificate = require('../../ZelBack/src/services/utils/runtimeCertificate');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
@@ -130,13 +133,14 @@ describe('runtimeKey', () => {
 
     // A node just set up: its run directory is made after FluxOS has started.
     it('is kept once the run directory exists, and is the key the node has signed with since it started', async () => {
+      sinon.stub(daemonServiceMiscRpcs, 'getIdentityUpgrade').returns({ activationHeight: 0, active: true });
       fs.rmSync(runDir, { recursive: true });
       const { publicKey } = runtimeKey.runtimeKey();
       await runtimeKey.refresh(NOW);
       expect(fs.existsSync(runDir)).to.equal(false);
 
       fs.mkdirSync(runDir);
-      await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+      await runtimeKey.refresh(NOW);
       runtimeKey.stop();
 
       expect(runtimeKey.runtimeKey().publicKey).to.equal(publicKey);
@@ -213,169 +217,254 @@ describe('runtimeKey', () => {
     });
   });
 
-  describe('refresh', () => {
-    it('takes a certificate when there is none', async () => {
-      await runtimeKey.refresh(NOW);
-      expect(certifications()).to.equal(1);
-      expect(runtimeKey.signer(NOW)).to.not.equal(null);
+  // fluxd's reports, as start() hears them: the chain info read every 30 s (the
+  // height, and whether fluxd answered after it did not), and the node list.
+  describe('keeping a certificate', () => {
+    let timers;
+    let upgrade;
+    let listed;
+    const heard = { height: null, recovered: null, listUpdated: null };
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); }; // eslint-disable-line no-await-in-loop
+    const reportHeight = async (height = fluxd.height) => { heard.height(height); await settle(); };
+    const listUpdated = async () => { heard.listUpdated(); await settle(); };
+    const tick = async (ms) => { await timers.tickAsync(ms); await settle(); };
+    const signedBy = (cert) => runtimeCertificate.signer(cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey;
+
+    beforeEach(() => {
+      timers = sinon.useFakeTimers({ now: NOW, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      clock = { get now() { return Date.now(); } };
+      upgrade = { activationHeight: 0, active: true };
+      sinon.stub(daemonServiceMiscRpcs, 'getIdentityUpgrade').callsFake(() => upgrade);
+      sinon.stub(daemonServiceMiscRpcs, 'onDaemonHeight').callsFake((l) => { heard.height = l; return () => {}; });
+      sinon.stub(daemonServiceMiscRpcs, 'onDaemonRecovered').callsFake((l) => { heard.recovered = l; return () => {}; });
+      sinon.stub(networkStateService, 'onUpdated').callsFake((l) => { heard.listUpdated = l; return () => {}; });
+      // The node list's record of this node: the node key in force, and a pending one.
+      listed = () => ({
+        pubkey: publicOf(fluxd.secret),
+        ...(fluxd.pending && { identity_pending_node_pubkey: publicOf(fluxd.pending.secret) }),
+      });
+      sinon.stub(networkStateService, 'getFluxnodeByCollateral').callsFake(async (c) => (c === ownCollateral.get() ? listed() : null));
+      ownCollateral.set(COLLATERAL);
+      runtimeKey.start();
     });
 
-    it('asks again a day after one was taken, and not before', async () => {
-      await runtimeKey.refresh(NOW);
-      await runtimeKey.refresh(NOW + runtimeKey.RENEW_MS - 1);
-      expect(certifications()).to.equal(1);
-
-      clock.now = NOW + runtimeKey.RENEW_MS;
-      await runtimeKey.refresh(clock.now);
-      expect(certifications()).to.equal(2);
-      expect(runtimeKey.signer(clock.now)).to.not.equal(null);
+    afterEach(() => {
+      ownCollateral.set(null);
     });
 
-    it('asks again once the certificate it holds ends within a day, however lately it was taken', async () => {
-      fluxd.lifeS = 2 * 60 * 60;
-      await runtimeKey.refresh(NOW);
-      clock.now = NOW + runtimeKey.CHECK_MS;
-      await runtimeKey.refresh(clock.now);
-      expect(certifications()).to.equal(2);
-    });
-
-    it('keeps the certificate it has, and asks again, when a renewal fails', async () => {
-      await runtimeKey.refresh(NOW);
-      const { cert } = runtimeKey.signer(NOW);
-
-      fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
-      const later = NOW + runtimeKey.RENEW_MS;
-      await runtimeKey.refresh(later);
-      await runtimeKey.refresh(later + runtimeKey.CHECK_MS);
-      expect(certifications()).to.equal(3);
-      expect(runtimeKey.signer(later + runtimeKey.CHECK_MS).cert).to.equal(cert);
-    });
-
-    it('takes a new certificate when fluxd\'s status shows another node key, and signs under it at once', async () => {
-      await runtimeKey.refresh(NOW);
-      const { cert } = runtimeKey.signer(NOW);
-
-      fluxd.secret = nodeKeyB;
-      const changed = NOW + runtimeKey.CHECK_MS;
-      await runtimeKey.refresh(changed);
-
-      expect(certifications()).to.equal(2);
-      const signer = runtimeKey.signer(changed);
-      expect(signer.cert).to.not.equal(cert);
-      expect(runtimeCertificate.signer(signer.cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey).to.equal(publicOf(nodeKeyB));
-    });
-
-    // The owner changes the keys of a node that is running. The chain holds the new
-    // set pending, and fluxd certifies with each node key.
-    describe('while a change of the node\'s keys is pending', () => {
-      const setPending = (since = 1000) => { fluxd.pending = { secret: nodeKeyB, since, held: true }; };
-      const signedBy = (cert) => runtimeCertificate.signer(cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey;
-
-      it('takes a certificate of the pending node key when fluxd\'s status shows one', async () => {
-        await runtimeKey.refresh(NOW);
-        setPending();
-
-        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
-
-        expect(certifications()).to.equal(2);
-        expect(fluxd.calls).to.include('getblockcount');
+    describe('taking one', () => {
+      it('is not asked of a fluxd that reports no identity upgrade', async () => {
+        upgrade = null;
+        await reportHeight();
+        await reportHeight();
+        expect(certifications()).to.equal(0);
       });
 
-      it('signs under the certificate of the key in force until the pending key has been listed for 20 blocks, and under the pending key\'s from then', async () => {
-        await runtimeKey.refresh(NOW);
-        setPending(1000);
-        fluxd.height = 1019;
-        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
-        expect(signedBy(runtimeKey.signer(NOW + runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+      it('is asked once fluxd reports the identity upgrade, and not again at each report', async () => {
+        await reportHeight();
+        await reportHeight();
+        await reportHeight();
+        expect(certifications()).to.equal(1);
+        expect(runtimeKey.signer()).to.not.equal(null);
+      });
 
-        fluxd.height = 1020;
-        await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
+      it('is asked again when fluxd answers after it did not, and not before', async () => {
+        fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
+        await reportHeight();
+        await reportHeight();
+        expect(certifications()).to.equal(1);
 
-        const signer = runtimeKey.signer(NOW + 2 * runtimeKey.CHECK_MS);
-        expect(signedBy(signer.cert)).to.equal(publicOf(nodeKeyB));
-        expect(signer.from).to.equal(COLLATERAL);
-        // Asked of fluxd once for the pending key, not at every look.
+        fluxd.answer = null;
+        heard.recovered();
+        await settle();
+        expect(certifications()).to.equal(2);
+        expect(runtimeKey.signer()).to.not.equal(null);
+      });
+    });
+
+    describe('renewing it', () => {
+      it('asks again a day after one was taken, and not before', async () => {
+        await reportHeight();
+        await tick(runtimeKey.RENEW_MS - 1);
+        expect(certifications()).to.equal(1);
+
+        await tick(1);
+        expect(certifications()).to.equal(2);
+        expect(runtimeKey.signer()).to.not.equal(null);
+      });
+
+      it('asks again halfway through its life where that is sooner than a day', async () => {
+        fluxd.lifeS = 2 * 60 * 60;
+        await reportHeight();
+        await tick(60 * 60 * 1000 - 1);
+        expect(certifications()).to.equal(1);
+        await tick(1);
         expect(certifications()).to.equal(2);
       });
 
-      it('goes on under the new node key\'s certificate when the keys come into force', async () => {
-        await runtimeKey.refresh(NOW);
-        setPending(1000);
-        fluxd.height = 1020;
-        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+      it('keeps the certificate it has, and asks again halfway through what is left of it, when a renewal fails', async () => {
+        await reportHeight();
+        const { cert } = runtimeKey.signer();
+
+        fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
+        await tick(runtimeKey.RENEW_MS);
+        expect(certifications()).to.equal(2);
+        const left = (Math.floor(NOW / 1000) + WEEK_S) * 1000 - Date.now();
+        await tick(left / 2 - 1);
+        expect(certifications()).to.equal(2);
+        await tick(1);
+        expect(certifications()).to.equal(3);
+        expect(runtimeKey.signer().cert).to.equal(cert);
+      });
+
+      it('asks nothing of a fluxd that no longer reports the identity upgrade, rolled back to a release before it', async () => {
+        await reportHeight();
+        upgrade = null;
+        await tick(runtimeKey.RENEW_MS);
+        expect(certifications()).to.equal(1);
+      });
+
+      it('stops asking once the certificate in hand has lapsed', async () => {
+        fluxd.lifeS = 60;
+        await reportHeight();
+        fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
+        await tick(60 * 1000);
+        const asked = certifications();
+        await tick(runtimeKey.RENEW_MS);
+        expect(certifications()).to.equal(asked);
+        expect(runtimeKey.signer()).to.equal(null);
+      });
+    });
+
+    describe('following the node list', () => {
+      it('takes a new certificate when the list shows another node key, and signs under it at once', async () => {
+        await reportHeight();
+        const { cert } = runtimeKey.signer();
 
         fluxd.secret = nodeKeyB;
-        fluxd.pending = null;
-        fluxd.height = 4000;
-        await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
-
-        expect(signedBy(runtimeKey.signer(NOW + 2 * runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyB));
-      });
-
-      it('goes back to the key in force when the pending keys are cancelled', async () => {
-        await runtimeKey.refresh(NOW);
-        setPending(1000);
-        fluxd.height = 1020;
-        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
-
-        fluxd.pending = null;
-        await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
-
-        expect(signedBy(runtimeKey.signer(NOW + 2 * runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
-      });
-
-      // The pending keys are another machine's: this fluxd has no certificate to give.
-      it('asks fluxd once about a pending key fluxd does not hold, and signs on under the key in force', async () => {
-        await runtimeKey.refresh(NOW);
-        fluxd.pending = { secret: nodeKeyB, since: 1000, held: false };
-        fluxd.height = 5000;
-
-        for (let look = 1; look <= 5; look += 1) {
-          // eslint-disable-next-line no-await-in-loop
-          await runtimeKey.refresh(NOW + look * runtimeKey.CHECK_MS);
-        }
+        await listUpdated();
 
         expect(certifications()).to.equal(2);
-        expect(signedBy(runtimeKey.signer(NOW + 5 * runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+        const signer = runtimeKey.signer();
+        expect(signer.cert).to.not.equal(cert);
+        expect(signedBy(signer.cert)).to.equal(publicOf(nodeKeyB));
       });
 
-      it('takes no certificate of the pending key that is not that key\'s', async () => {
-        await runtimeKey.refresh(NOW);
-        setPending(1000);
-        fluxd.height = 1020;
-        daemonServiceUtils.executeCall.callsFake(async (method, params) => {
-          if (method === 'getblockcount') return { status: 'success', data: fluxd.height };
-          if (method === 'getfluxnodestatus') {
-            return { status: 'success', data: { node_pubkey: publicOf(nodeKeyA), identity_pending_node_pubkey: publicOf(nodeKeyB) } };
-          }
-          const notAfter = Math.floor(clock.now / 1000) + WEEK_S;
-          return {
-            status: 'success',
-            data: {
-              collateral: COLLATERAL,
-              node_pubkey: publicOf(nodeKeyA),
-              not_after: notAfter,
-              certificate: certifyAs(nodeKeyA, params[0], notAfter),
-              pending_node_pubkey: publicOf(nodeKeyB),
-              // Signed by the key in force, and called the pending key's.
-              pending_certificate: certifyAs(nodeKeyA, params[0], notAfter),
-              pending_since: 1000,
-            },
-          };
+      it('takes a new certificate when this node is listed under another collateral than it certifies', async () => {
+        await reportHeight();
+        ownCollateral.set(`${'c2'.repeat(32)}:1`);
+        await listUpdated();
+        expect(certifications()).to.equal(2);
+      });
+
+      it('leaves the certificate alone while the list shows the key that signed it, or none', async () => {
+        await reportHeight();
+        await listUpdated();
+        listed = () => ({ pubkey: '' });
+        await listUpdated();
+        expect(certifications()).to.equal(1);
+      });
+
+      // The owner changes the keys of a node that is running. The chain holds the new
+      // set pending, and fluxd certifies with each node key.
+      describe('while a change of the node\'s keys is pending', () => {
+        const setPending = (since = 1000) => { fluxd.pending = { secret: nodeKeyB, since, held: true }; };
+
+        it('takes a certificate of the pending node key when the list shows one', async () => {
+          await reportHeight();
+          setPending();
+          await listUpdated();
+          expect(certifications()).to.equal(2);
         });
 
-        await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
+        it('signs under the certificate of the key in force until the pending key has been listed for 20 blocks, and under the pending key\'s from then', async () => {
+          await reportHeight(1000);
+          setPending(1000);
+          await listUpdated();
+          await reportHeight(1019);
+          expect(signedBy(runtimeKey.signer().cert)).to.equal(publicOf(nodeKeyA));
 
-        expect(signedBy(runtimeKey.signer(NOW + runtimeKey.CHECK_MS).cert)).to.equal(publicOf(nodeKeyA));
+          await reportHeight(1020);
+          const signer = runtimeKey.signer();
+          expect(signedBy(signer.cert)).to.equal(publicOf(nodeKeyB));
+          expect(signer.from).to.equal(COLLATERAL);
+          // Asked of fluxd once for the pending key, not at every block.
+          expect(certifications()).to.equal(2);
+        });
+
+        it('goes on under the new node key\'s certificate when the keys come into force', async () => {
+          await reportHeight(1000);
+          setPending(1000);
+          await listUpdated();
+          await reportHeight(1020);
+
+          fluxd.secret = nodeKeyB;
+          fluxd.pending = null;
+          await listUpdated();
+          await reportHeight(4000);
+
+          expect(signedBy(runtimeKey.signer().cert)).to.equal(publicOf(nodeKeyB));
+        });
+
+        it('goes back to the key in force when the pending keys are cancelled', async () => {
+          await reportHeight(1000);
+          setPending(1000);
+          await listUpdated();
+          await reportHeight(1020);
+
+          fluxd.pending = null;
+          await listUpdated();
+
+          expect(signedBy(runtimeKey.signer().cert)).to.equal(publicOf(nodeKeyA));
+        });
+
+        // The pending keys are another machine's: this fluxd has no certificate to give.
+        it('asks fluxd once about a pending key fluxd does not hold, and signs on under the key in force', async () => {
+          await reportHeight();
+          fluxd.pending = { secret: nodeKeyB, since: 1000, held: false };
+          for (let block = 1; block <= 5; block += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await listUpdated();
+            // eslint-disable-next-line no-await-in-loop
+            await reportHeight(5000 + block);
+          }
+
+          expect(certifications()).to.equal(2);
+          expect(signedBy(runtimeKey.signer().cert)).to.equal(publicOf(nodeKeyA));
+        });
+
+        it('takes no certificate of the pending key that is not that key\'s', async () => {
+          await reportHeight(1000);
+          setPending(1000);
+          daemonServiceUtils.executeCall.callsFake(async (method, params) => {
+            const notAfter = Math.floor(Date.now() / 1000) + WEEK_S;
+            return {
+              status: 'success',
+              data: {
+                collateral: COLLATERAL,
+                node_pubkey: publicOf(nodeKeyA),
+                not_after: notAfter,
+                certificate: certifyAs(nodeKeyA, params[0], notAfter),
+                pending_node_pubkey: publicOf(nodeKeyB),
+                // Signed by the key in force, and called the pending key's.
+                pending_certificate: certifyAs(nodeKeyA, params[0], notAfter),
+                pending_since: 1000,
+              },
+            };
+          });
+          await listUpdated();
+          await reportHeight(1020);
+
+          expect(signedBy(runtimeKey.signer().cert)).to.equal(publicOf(nodeKeyA));
+        });
       });
     });
 
-    it('leaves the certificate alone while fluxd\'s status shows the key that signed it, or none', async () => {
-      await runtimeKey.refresh(NOW);
-      await runtimeKey.refresh(NOW + runtimeKey.CHECK_MS);
-      fluxd.statusKey = '';
-      await runtimeKey.refresh(NOW + 2 * runtimeKey.CHECK_MS);
-      expect(certifications()).to.equal(1);
+    it('asks fluxd for nothing but certificates', async () => {
+      await reportHeight();
+      await listUpdated();
+      await tick(runtimeKey.RENEW_MS);
+      expect([...new Set(fluxd.calls)]).to.deep.equal(['certifyruntimekey']);
     });
   });
 });

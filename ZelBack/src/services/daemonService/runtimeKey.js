@@ -4,6 +4,9 @@ const { randomBytes } = require('node:crypto');
 const secp256k1 = require('secp256k1');
 
 const daemonServiceUtils = require('./daemonServiceUtils');
+const daemonServiceMiscRpcs = require('./daemonServiceMiscRpcs');
+const networkStateService = require('../networkStateService');
+const ownCollateral = require('../utils/ownCollateral');
 const bitcoinMessage = require('../utils/bitcoinMessage');
 const runtimeCertificate = require('../utils/runtimeCertificate');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -27,17 +30,21 @@ const log = require('../../lib/log');
  * the pending key's from then, so that every peer has the key a certificate is
  * signed by before it is sent one.
  *
- * Beside a fluxd that does not certify there is no certificate, and `signer`
+ * A certificate is asked for only of a fluxd that reports the identity upgrade,
+ * when it first reports it and when it answers after it did not; it is renewed on
+ * its schedule (renewalDue), and asked for again when the node list shows this
+ * node under another node key, in force or pending, or another collateral than
+ * it certifies. Beside any other fluxd there is no certificate, and `signer`
  * answers nothing: such a node signs with the node key of its configuration.
  */
 
-// A certificate is asked for again this long after it was given, and once its
-// expiry, fluxd's to set, is nearer than this. fluxd gives seven days, so one in
-// use has six left for a failing renewal to be mended in.
+// A certificate is renewed this long after it was given, or halfway through its
+// life where that is sooner. fluxd gives seven days, so one in use has six left
+// for a failing renewal to be mended in.
 const RENEW_MS = 24 * 60 * 60 * 1000;
-// How often the certificate is looked at: whether it is due, and whether the
-// chain now records another node key, in force or pending, than fluxd certified with.
-const CHECK_MS = 60 * 1000;
+// A failed renewal is asked for again halfway through what is left, while that
+// is at least this long.
+const LAST_RETRY_MS = 1000;
 // The blocks a pending node key is listed for before FluxOS signs under its
 // certificate: fluxd's KEY_CHANGE_SPREAD_BLOCKS.
 const KEY_CHANGE_SPREAD_BLOCKS = 20;
@@ -56,9 +63,14 @@ let certificate = null;
 let pending = null;
 // The pending node key fluxd was last asked to certify with, or null: asked once for each.
 let askedPending = null;
-// The chain's height when the certificate was last looked at.
+// The chain's height as fluxd last reported it.
 let height = null;
-let timer = null;
+// The next renewal.
+let renewal = null;
+// Whether the fluxd answering now has been asked for a certificate.
+let asked = false;
+// What start() listens to, to stop listening.
+let listening = [];
 
 function keyFromSecret(privateKey) {
   return { privateKey, publicKey: Buffer.from(secp256k1.publicKeyCreate(privateKey, true)).toString('hex') };
@@ -170,34 +182,64 @@ async function certify(now = Date.now()) {
 }
 
 /**
- * Takes a certificate when there is none, when the one held is due for renewal
- * (RENEW_MS after it was taken, or RENEW_MS before its expiry), or when fluxd's status shows another node key, in force or pending, than the
- * certificates held are signed by. Notes the chain's height while a change is
- * pending.
+ * When the certificate in hand is renewed: RENEW_MS after it was taken, or
+ * halfway through its life where that is sooner.
+ * @returns {number} Milliseconds since the epoch.
+ */
+function renewalDue() {
+  const life = certificate.notAfter * 1000 - certificate.takenAt;
+  return certificate.takenAt + Math.min(RENEW_MS, life / 2);
+}
+
+/**
+ * Has the certificate asked for again at `at`.
+ * @param {number} at Milliseconds since the epoch.
+ */
+function renewAt(at) {
+  clearTimeout(renewal);
+  // eslint-disable-next-line no-use-before-define
+  renewal = setTimeout(() => refresh().catch((error) => log.error(`runtimeKey - ${error.message}`)), Math.max(0, at - Date.now()));
+  renewal.unref();
+}
+
+/**
+ * Asks fluxd for a certificate, where fluxd reports the identity upgrade, and
+ * sets the next renewal: on the certificate's schedule when one was given, and
+ * halfway through what is left of the one in hand when none was.
  * @param {number} [now]
  * @returns {Promise<void>}
  */
 async function refresh(now = Date.now()) {
+  if (!daemonServiceMiscRpcs.getIdentityUpgrade()) return;
   keepKey();
-  if (!certificate || now - certificate.takenAt >= RENEW_MS || certificate.notAfter * 1000 - now < RENEW_MS) {
-    await certify(now);
-  } else {
-    const status = await daemonServiceUtils.executeCall('getfluxnodestatus', [], { useCache: false });
-    if (status.status === 'success') {
-      const inUse = status.data?.node_pubkey;
-      const listedPending = status.data?.identity_pending_node_pubkey || null;
-      const keyChanged = typeof inUse === 'string' && inUse && inUse !== certificate.nodeKey;
-      // Another pending key than the one fluxd was last asked about, or none where
-      // there was one. fluxd certifies with a pending key only where it holds it,
-      // so it is asked once for each and not until it answers with one.
-      const pendingChanged = listedPending !== askedPending;
-      askedPending = listedPending;
-      if (keyChanged || pendingChanged) await certify(now);
-    }
+  const taken = await certify(now);
+  if (!certificate) return;
+  if (taken) {
+    renewAt(renewalDue());
+    return;
   }
-  if (!pending) return;
-  const count = await daemonServiceUtils.executeCall('getblockcount', [], { useCache: false });
-  if (count.status === 'success' && Number.isSafeInteger(count.data)) height = count.data;
+  const left = certificate.notAfter * 1000 - Date.now();
+  if (left / 2 >= LAST_RETRY_MS) renewAt(Date.now() + left / 2);
+}
+
+/**
+ * Asks for a certificate where the node list shows this node under another node
+ * key than the certificate is signed by, in force or pending, or under another
+ * collateral than it is for. fluxd certifies with a pending key only where it
+ * holds it, so it is asked once for each pending key and not until it answers
+ * with one.
+ * @returns {Promise<void>}
+ */
+async function followNodeList() {
+  const own = ownCollateral.get();
+  if (!certificate || !own) return;
+  const node = await networkStateService.getFluxnodeByCollateral(own);
+  if (!node) return;
+  const listedPending = node.identity_pending_node_pubkey || null;
+  const keyChanged = typeof node.pubkey === 'string' && node.pubkey !== '' && node.pubkey !== certificate.nodeKey;
+  const pendingChanged = listedPending !== askedPending;
+  askedPending = listedPending;
+  if (keyChanged || pendingChanged || certificate.collateral !== own) await refresh();
 }
 
 /**
@@ -245,16 +287,27 @@ function signer(now = Date.now()) {
 }
 
 /**
- * Takes a certificate and keeps it current until `stop`.
- * @returns {Promise<void>} Settles once the first attempt has been made.
+ * Keeps a certificate from fluxd's reports until `stop`: taken when fluxd first
+ * reports the identity upgrade, and when fluxd answers after it did not; renewed
+ * on its schedule; taken again on a change the node list shows.
  */
-async function start() {
-  if (timer) return;
-  timer = setInterval(() => {
-    refresh().catch((error) => log.error(`runtimeKey - ${error.message}`));
-  }, CHECK_MS);
-  timer.unref();
-  await refresh().catch((error) => log.error(`runtimeKey - ${error.message}`));
+function start() {
+  if (listening.length) return;
+  const failed = (error) => log.error(`runtimeKey - ${error.message}`);
+  listening = [
+    daemonServiceMiscRpcs.onDaemonHeight((reported) => {
+      height = reported;
+      if (asked || !daemonServiceMiscRpcs.getIdentityUpgrade()) return;
+      asked = true;
+      refresh().catch(failed);
+    }),
+    daemonServiceMiscRpcs.onDaemonRecovered(() => {
+      if (certificate && Date.now() < renewalDue()) return;
+      asked = Boolean(daemonServiceMiscRpcs.getIdentityUpgrade());
+      if (asked) refresh().catch(failed);
+    }),
+    networkStateService.onUpdated(() => { followNodeList().catch(failed); }),
+  ];
 }
 
 /**
@@ -262,8 +315,11 @@ async function start() {
  * key in hand. The key in the run directory stays, as it does when FluxOS exits.
  */
 function stop() {
-  clearInterval(timer);
-  timer = null;
+  listening.forEach((unlisten) => unlisten());
+  listening = [];
+  clearTimeout(renewal);
+  renewal = null;
+  asked = false;
   key = null;
   keyKept = false;
   certificate = null;
@@ -281,13 +337,13 @@ fluxEventBus.snapshot('runtimeKey', () => ({
 }));
 
 module.exports = {
-  CHECK_MS,
   KEY_CHANGE_SPREAD_BLOCKS,
   KEY_CHANGE_WAIT_BLOCKS,
   RENEW_MS,
   certified,
   certify,
   collateral,
+  followNodeList,
   refresh,
   runtimeKey,
   signer,

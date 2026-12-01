@@ -4,6 +4,7 @@ const proxyquire = require('proxyquire');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 
 // The network reads version 2 from RELEASE on; `floor` is what it requires of a node.
 const RELEASE = '8.26.0';
@@ -72,6 +73,8 @@ describe('nodeSigner', () => {
 
     beforeEach(() => {
       runtimeKey.certified.returns(true);
+      // The chain is past the identity upgrade's activation height.
+      sinon.stub(daemonServiceMiscRpcs, 'getIdentityUpgrade').returns({ activationHeight: 1000, active: true });
       sinon.stub(runtimeKey, 'signer').returns(certifiedSigner);
       sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').resolves(PRIV);
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves(PUB);
@@ -106,6 +109,17 @@ describe('nodeSigner', () => {
       sinon.stub(verificationHelper, 'signMessage').returns('a-signature');
 
       const signer = await atFloor('8.25.0').nodeSigner();
+
+      expect(signer.version).to.equal(1);
+      expect(signer.pubKey).to.equal(PUB);
+      sinon.assert.notCalled(runtimeKey.signer);
+    });
+
+    it('signs in version 1 with the configured node key before the identity upgrade\'s activation height', async () => {
+      daemonServiceMiscRpcs.getIdentityUpgrade.returns({ activationHeight: 1000, active: false });
+      sinon.stub(verificationHelper, 'signMessage').returns('a-signature');
+
+      const signer = await nodeSigner();
 
       expect(signer.version).to.equal(1);
       expect(signer.pubKey).to.equal(PUB);

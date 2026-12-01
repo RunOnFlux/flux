@@ -5,8 +5,8 @@
  * version.
  *
  * fluxd sets a certificate's expiry; here the stub gives the subject two-minute
- * certificates, so a node that renewed only a day after taking one would lapse
- * inside the first test. Each certificate's arrival is the runtimeKey:certified
+ * certificates, which the node renews halfway through their life, so a node that
+ * renewed only a day after taking one would lapse inside the first test. Each certificate's arrival is the runtimeKey:certified
  * event, which carries its expiry. The fleet certifies and its floor reads
  * version 2 (`runtimeKeySignsFrom` set to the harness's floor), as in 4701.
  *
@@ -31,7 +31,7 @@ const FLOOR = '8.22.0';
 // The life of the subject's certificates, and how many of them the first test lives through.
 const LIFE_S = 120;
 const LIFETIMES = 3;
-// runtimeKey.js CHECK_MS: the certificate is looked at once a minute.
+// How long the peers are watched for an announcement, and the slack past a lapse.
 const CHECK_MS = 60 * 1000;
 // How long every other node has to take one of the subject's announcements.
 const HEARD_MS = 180000;

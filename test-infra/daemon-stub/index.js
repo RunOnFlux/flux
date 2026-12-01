@@ -142,8 +142,13 @@ try {
 } catch (e) {
   console.error('Failed to load key fixtures:', e.message);
 }
-// Node IPs whose fluxd certifies.
+// Node IPs whose fluxd certifies: of the identity release, which reports the identity
+// upgrade in getblockchaininfo.
 const certifyingNodes = new Set();
+// The identity upgrade's activation height on this chain.
+let identityActivationHeight = 0;
+// getblockchaininfo's `upgrades` entry for the identity upgrade, keyed by its branch id.
+const IDENTITY_BRANCH_ID = '76b809bb';
 // By node IP: how long the certificates fluxd gives it last, in seconds, where not CERTIFICATE_LIFE_S.
 const certificateLives = new Map();
 // Node IPs whose fluxd refuses to certify, as one whose key store will not sign does.
@@ -435,6 +440,15 @@ const rpcHandlers = {
     difficulty: 1000,
     verificationprogress: 1,
     chainwork: '0000000000000000000000000000000000000000000000000000000000000001',
+    upgrades: certifyingNodes.has(sourceIp.replace('::ffff:', ''))
+      ? {
+        [IDENTITY_BRANCH_ID]: {
+          name: 'Identity',
+          activationheight: identityActivationHeight,
+          status: localHeightFor(sourceIp) >= identityActivationHeight ? 'active' : 'pending',
+        },
+      }
+      : {},
   }),
 
   getblockcount: (params, sourceIp) => localHeightFor(sourceIp),
@@ -1633,6 +1647,12 @@ control.post('/certifying', (req, res) => {
   const ips = Array.isArray(req.body?.ips) ? req.body.ips : [];
   ips.forEach((ip) => certifyingNodes.add(ip));
   res.json({ certifying: [...certifyingNodes] });
+});
+
+// The identity upgrade activates at {height}.
+control.post('/identity-activation', (req, res) => {
+  identityActivationHeight = Number(req.body?.height ?? 0);
+  res.json({ height: identityActivationHeight });
 });
 
 // The certificates the node's fluxd gives last {seconds}; null restores the default.

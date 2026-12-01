@@ -15,8 +15,9 @@
  * either key while one is pending, so taking it alone says nothing of which.
  *
  * Last, the key is replaced with no pending phase, as a fluxd whose key change
- * wait is 0 does: the node takes the new key's certificate at its next look and
- * is heard under it. What it signs before that look is refused by design.
+ * wait is 0 does: the node takes the new key's certificate once its node list
+ * shows the key, and is heard under it. What it signs before that is refused by
+ * design.
  *
  * Out of reach: fluxd brings a pending key into force KEY_CHANGE_WAIT_BLOCKS
  * (3,000) after it was set; the stub does it on command, so this proves what the
@@ -41,8 +42,8 @@ const REAL = [0, 1, 2, 3, 4];
 const SUBJECT = 2;
 // minimumFluxOSAllowedVersion in ZelBack/config/networks/mainnet.js.
 const FLOOR = '8.22.0';
-// runtimeKey.js: CHECK_MS, the certificate looked at once a minute; and
-// KEY_CHANGE_SPREAD_BLOCKS of the harness's 5 s blocks.
+// A key change reaches the node with the node list, read at a block no sooner than
+// 25 s after the last read; and KEY_CHANGE_SPREAD_BLOCKS of the harness's 5 s blocks.
 const CERTIFICATE_LOOK_MS = 60 * 1000;
 const SPREAD_MS = 20 * 5 * 1000;
 // How long every other node has to take one of the subject's announcements.
@@ -156,7 +157,7 @@ describe('a running node whose keys change is heard through the change, unrestar
     expect(await refused()).to.deep.equal(refusedAtStart);
   });
 
-  it('a key replaced with no pending phase is certified at the node\'s next look, and every peer takes it under that key', async function () {
+  it('a key replaced with no pending phase is certified once the node list shows it, and every peer takes it under that key', async function () {
     this.timeout(CERTIFICATE_LOOK_MS * 2 + HEARD_MS + 30000);
     await replaceNodeKey(subjectIp, replacedKey.privkey);
     await waitFor(async () => {
