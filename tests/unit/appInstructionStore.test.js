@@ -110,6 +110,22 @@ describe('app instruction store', () => {
     });
   });
 
+  it('gives every instruction a record holds as signed, for the whole app and each component', async () => {
+    await record({ change: 'stopped', date: 1000 });
+    await record({ change: 'restart', date: 1100 });
+    await record({
+      change: 'running', date: 1200, component: 'web', signer: DELEGATE, delegation: 'd',
+    });
+    const signed = appInstructionStore.signedInstructions(await appInstructionStore.instructionRecord('MyApp'));
+    expect(signed).to.deep.equal([
+      instruction({ change: 'stopped', date: 1000 })[1],
+      instruction({ change: 'restart', date: 1100 })[1],
+      instruction({
+        change: 'running', date: 1200, component: 'web', signer: DELEGATE, delegation: 'd',
+      })[1],
+    ]);
+  });
+
   it('replaces a record held for another registration of the app', async () => {
     await record({ change: 'stopped', date: 9000, registration: OTHER_REGISTRATION });
     expect(await record({ change: 'running', date: 1000 })).to.equal('recorded');
