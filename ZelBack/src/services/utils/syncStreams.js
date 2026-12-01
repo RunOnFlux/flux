@@ -15,9 +15,10 @@ const config = require('config');
  * LOG_STREAMS are never held by listening, since their entries outlive any time
  * a node stays up: a node holds one only by syncing it, or by having been running
  * since before it could hold anything and keeping its peer set since. The session
- * revocations are one (sessionGrants/sessionLog.js).
+ * revocations are one (sessionGrants/sessionLog.js), and the app instructions,
+ * which no node records before the session log starts (appInstructions).
  */
-const STREAMS = Object.freeze(['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations']);
+const STREAMS = Object.freeze(['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations', 'appinstructions']);
 
 const RESPONSE_TYPES = Object.freeze({
   apptemp: 'fluxapptempsync',
@@ -25,11 +26,12 @@ const RESPONSE_TYPES = Object.freeze({
   appinstalling: 'fluxappinstallingsync',
   apperrors: 'fluxappinstallingerrorssync',
   sessionrevocations: 'fluxsessionrevocationssync',
+  appinstructions: 'fluxappinstructionssync',
 });
 
 const SPAWNER_STREAMS = Object.freeze(['apprunning', 'appinstalling', 'apptemp']);
 
-const LOG_STREAMS = Object.freeze(['sessionrevocations']);
+const LOG_STREAMS = Object.freeze(['sessionrevocations', 'appinstructions']);
 
 /**
  * How long a node must hear a stream, with its peer set up, to hold all of it.
