@@ -340,4 +340,91 @@ describe('instructionApplier', () => {
       sinon.assert.notCalled(appliedInstructions.markApplied);
     });
   });
+
+  describe('holdIfInstructedStopped', () => {
+    beforeEach(() => {
+      sinon.stub(appsRuntimeState, 'setOperatorStopped').resolves();
+    });
+
+    it('takes an instructed stop newer than the lock before anything starts the component, and says to keep it stopped', async () => {
+      record.app.runState = slot('stopped', 2000, { force: true });
+      expect(await instructionApplier.holdIfInstructedStopped('myapp', 'web_MyApp')).to.equal(true);
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_MyApp', true, { at: 2000, force: true });
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'runState', 2000);
+    });
+
+    it('keeps stopped a component whose instructed stop it already holds, writing nothing', async () => {
+      record.app.runState = slot('stopped', 2000);
+      locks = { 'web_MyApp': 2000 };
+      expect(await instructionApplier.holdIfInstructedStopped('MyApp', 'web_MyApp')).to.equal(true);
+      sinon.assert.notCalled(appsRuntimeState.setOperatorStopped);
+    });
+
+    it('lets a component start when a change made on this node is newer, or when it is instructed to run', async () => {
+      record.app.runState = slot('stopped', 2000);
+      locks = { 'web_MyApp': 2500 };
+      expect(await instructionApplier.holdIfInstructedStopped('MyApp', 'web_MyApp')).to.equal(false);
+      record.app.runState = slot('running', 3000);
+      expect(await instructionApplier.holdIfInstructedStopped('MyApp', 'web_MyApp')).to.equal(false);
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_MyApp', false, { at: 3000, force: false });
+    });
+
+    it('lets a component start when the app has no instructions', async () => {
+      record = null;
+      expect(await instructionApplier.holdIfInstructedStopped('MyApp', 'web_MyApp')).to.equal(false);
+      sinon.assert.notCalled(appsRuntimeState.setOperatorStopped);
+    });
+  });
+
+  describe('applyInstructions and applyInstructionsSoon', () => {
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ now: 1796126400000, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
+      sinon.stub(appController, 'restartUnlessStopped').resolves({});
+    });
+
+    it('brings the run state, then the one-offs, to the instructions', async () => {
+      record.app.runState = slot('stopped', 2000);
+      record.app.bounce = slot('bounce', 2100);
+      await instructionApplier.applyInstructions('MyApp');
+      sinon.assert.callOrder(appController.setAppOperatorStopped, appController.restartUnlessStopped);
+    });
+
+    it('runs again after another operation refused it', async () => {
+      record.app.runState = slot('stopped', 2000);
+      appController.setAppOperatorStopped.onFirstCall().rejects(new OperationRefusedError('MyApp', 'redeploy'));
+      await instructionApplier.applyInstructions('MyApp');
+      sinon.assert.calledOnce(appController.setAppOperatorStopped);
+      await clock.tickAsync(30 * 1000);
+      expect(appController.setAppOperatorStopped.getCalls().map((call) => call.args[0])).to.deep.equal(['web_MyApp', 'web_MyApp', 'db_MyApp']);
+    });
+
+    it('runs again when a one-off asked to be looked at later', async () => {
+      sinon.stub(registryManager, 'getApplicationSpecifications').resolves({ name: 'MyApp' });
+      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
+      sinon.stub(registryManager, 'appLocation').resolves([]);
+      const softRedeploy = sinon.stub(advancedWorkflows, 'softRedeploy').resolves(false);
+      record.app.redeploy = slot('redeploy', 2000);
+      await instructionApplier.applyInstructions('MyApp');
+      sinon.assert.calledOnce(softRedeploy);
+      await clock.tickAsync(30 * 1000);
+      sinon.assert.calledTwice(softRedeploy);
+    });
+
+    it('runs once for several asks before it is due, at the earliest asked', async () => {
+      record.app.runState = slot('stopped', 2000);
+      instructionApplier.applyInstructionsSoon('MyApp', 5000);
+      instructionApplier.applyInstructionsSoon('myapp', 1000);
+      instructionApplier.applyInstructionsSoon('MyApp', 3000);
+      await clock.tickAsync(999);
+      sinon.assert.notCalled(appController.setAppOperatorStopped);
+      await clock.tickAsync(1);
+      expect(appController.setAppOperatorStopped.getCalls().map((call) => call.args[0]), 'not run at the earliest asked').to.deep.equal(['web_MyApp', 'db_MyApp']);
+      await clock.tickAsync(10000);
+      sinon.assert.calledTwice(appController.setAppOperatorStopped);
+    });
+  });
 });
