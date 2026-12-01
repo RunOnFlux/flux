@@ -5,6 +5,8 @@ const appController = require('../appManagement/appController');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appPlacements = require('../appManagement/appPlacements');
 const advancedWorkflows = require('../appLifecycle/advancedWorkflows');
+const appUninstaller = require('../appLifecycle/appUninstaller');
+const { RemovalOutcome } = require('../utils/removalOutcome');
 const registryManager = require('../appDatabase/registryManager');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
@@ -103,7 +105,7 @@ async function applyRunState(name) {
   return { applied };
 }
 
-// When to look again at a redeploy or reinstall another operation refused, and at
+// When to look again at a one-off another operation refused or that failed, and at
 // one waiting for its turn, whose turn also comes when the node before reports.
 const REFUSED_RETRY_MS = 30 * 1000;
 const TURN_RECHECK_MS = 15 * 1000;
@@ -138,6 +140,17 @@ function redeploy(hard) {
   };
 }
 
+/**
+ * Remove the app from this node and tell the network, for the network to place it
+ * again wherever it places it. A removal another operation holds back runs once the
+ * app is free.
+ * @param {{name: string}} app
+ * @returns {Promise<boolean>} false when the removal failed part way
+ */
+async function remove(app) {
+  return await appUninstaller.removeHere(app.name) !== RemovalOutcome.FAILED;
+}
+
 // How each one-off is carried out, and whether the nodes holding the app take turns
 // at it. A restart's run state is applyRunState's; what is left of it here is the
 // bounce of what still runs.
@@ -146,6 +159,7 @@ const ONE_OFFS = Object.freeze({
   bounce: { carryOut: bounce, inTurn: false },
   redeploy: { carryOut: redeploy(false), inTurn: true },
   reinstall: { carryOut: redeploy(true), inTurn: true },
+  remove: { carryOut: remove, inTurn: false },
 });
 
 /**
