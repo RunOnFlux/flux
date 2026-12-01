@@ -4142,13 +4142,11 @@ describe('fluxService tests', () => {
       expect(fluxServiceOnArcane.getStreamLock()).to.equal(false);
     });
 
-    it('a safe stream reads the chain where fluxd published it before the preparation stopped it', async () => {
+    it('a safe stream after a preparation reads the chain where fluxd publishes it', async () => {
       delete process.env.FLUXOS_API_SOCKET;
-      const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs');
-      // running: fluxd publishes its directories; stopped: it has removed fluxd.json
-      readFluxdDirs.resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
+      const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
       await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
-      readFluxdDirs.resolves(null);
+      readFluxdDirs.resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
       daemonServiceUtils.buildFluxdClient.rejects(
         Object.assign(new Error('no RPC port'), { code: daemonServiceUtils.FLUXD_RPC_PORT_UNPUBLISHED }),
       );
@@ -4164,7 +4162,7 @@ describe('fluxService tests', () => {
       sinon.assert.calledOnceWithMatch(tarCreate, { cwd: '/home/flux/.flux/chain' });
     });
 
-    it('a stream with no preparation reads the chain where the running fluxd publishes it', async () => {
+    it('a stream with no preparation reads the chain where fluxd publishes it', async () => {
       sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
       fsPromisesStubs.stat = sinon.stub().callsFake(async (dir) => {
         if (dir.startsWith('/home/flux/.flux/chain/')) return { isDirectory: () => true };

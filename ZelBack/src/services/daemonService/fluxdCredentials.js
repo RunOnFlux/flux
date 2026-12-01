@@ -17,6 +17,9 @@ const RPC_COOKIE_FILE = '/run/fluxd/rpc.cookie';
 // fluxd's published facts, {address, pid, rpcport, dirs}: written at its start,
 // removed when it stops.
 const FLUXD_FILE = '/run/fluxd/fluxd.json';
+// Where fluxd keeps each class of file, written at each start and kept when it
+// stops. Absent on a node whose fluxd predates it or whose unit does not name it.
+const FLUXD_DIRS_FILE = '/var/lib/fluxd/dirs.json';
 
 /**
  * The node key systemd passes as a credential.
@@ -80,10 +83,9 @@ async function readRpcCookie(file = RPC_COOKIE_FILE) {
 }
 
 /**
- * What fluxd publishes about itself.
+ * A JSON file fluxd publishes.
  * @param {string} file
- * @returns {Promise<object|null>} Null while fluxd has published nothing, which is
- *   while it is not running.
+ * @returns {Promise<object|null>} Null when the file does not exist.
  */
 async function readPublished(file) {
   const text = await fs.readFile(file, 'utf8').catch((error) => {
@@ -113,21 +115,22 @@ async function readFluxdRpcPort(file = FLUXD_FILE) {
 
 /**
  * Where fluxd keeps its debug log and its chain (blocks, chainstate,
- * determ_zelnodes) on its network, as fluxd publishes them.
+ * determ_zelnodes) on its network, whether or not it is running.
  * @param {string} file
- * @returns {Promise<{debuglog: string, chain: string}|null>} Null while fluxd
- *   publishes none: it is not running, or is older than the field.
+ * @returns {Promise<{debuglog: string, chain: string}|null>} Null when fluxd
+ *   publishes none, which means the unsorted layout.
  */
-async function readFluxdDirs(file = FLUXD_FILE) {
-  const dirs = (await readPublished(file))?.dirs;
-  if (dirs === undefined) return null;
-  const { debuglog, chain } = dirs ?? {};
+async function readFluxdDirs(file = FLUXD_DIRS_FILE) {
+  const dirs = await readPublished(file);
+  if (dirs === null) return null;
+  const { debuglog, chain } = dirs;
   const usable = [debuglog, chain].every((value) => typeof value === 'string' && path.isAbsolute(value));
   if (!usable) throw new Error(`${file} names no usable dirs: ${JSON.stringify(dirs)}`);
   return { debuglog, chain };
 }
 
 module.exports = {
+  FLUXD_DIRS_FILE,
   FLUXD_FILE,
   NODE_KEY_CREDENTIAL,
   loadNodeKey,
