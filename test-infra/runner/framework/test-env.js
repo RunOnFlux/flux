@@ -986,8 +986,9 @@ function keyNumber(sharedKeys, num) {
 // express answering /flux/version alone does not prove. /flux/health reports its
 // database check whether or not the node is fit to serve, so a node meant to be
 // out of service is ready too; whether a node is fit is the suite's to assert,
-// and one that is not fails the first authentication with its reason. Each poll
-// asks afresh: the route is cached for 30s.
+// and one that is not fails the first authentication with its reason. A node not
+// yet ready answers with a failure, which the route's cache never keeps, so each
+// poll of it asks afresh.
 function nodeReadyWaitStrategy(nodeIp) {
   const validate = async (res) => {
     if (!res.ok) return false;
@@ -996,7 +997,7 @@ function nodeReadyWaitStrategy(nodeIp) {
     const checks = health?.status === 'success' ? health.data : health?.data?.checks;
     return checks?.db === 'ok';
   };
-  return new HttpPollWaitStrategy(() => `http://${nodeIp}:16127/flux/health?ready=${Date.now()}`, { validate });
+  return new HttpPollWaitStrategy(`http://${nodeIp}:16127/flux/health`, { validate });
 }
 
 // What can be wrong with a node's own syncthing, for createTestEnv's syncthingFaults.
