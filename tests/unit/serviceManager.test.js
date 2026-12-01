@@ -119,6 +119,12 @@ describe('serviceManager prepareDatabaseSchema, temp messages and install errors
     expect(specs.find((s) => s.key.expireAt === 1).expireAfterSeconds).to.equal(0);
   });
 
+  it('holds one instruction record per app name', async () => {
+    const { indexes } = await prepared();
+    const specs = specsOf(indexes, 'appinstructions');
+    expect(specs.find((s) => s.key.name === 1).unique).to.equal(true);
+  });
+
   it('gives the stored events their app names lowercased, once their indexes are in place', async () => {
     const { indexes, lowercased } = await prepared();
     sinon.assert.calledOnceWithMatch(lowercased, { collectionName: 'appstateevents' });
