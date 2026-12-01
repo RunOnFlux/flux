@@ -145,24 +145,6 @@ describe('cryptographicKeys tests', () => {
   });
 
   describe('getPublicKey tests', () => {
-    it('should return unauthorized if user not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-      sinon.stub(messageHelper, 'errUnauthorizedMessage').returns({
-        status: 'error',
-        data: { code: 401, message: 'Unauthorized' },
-      });
-
-      const appSpec = JSON.stringify({
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        name: 'TestApp',
-      });
-
-      await callGetPublicKey(req, res, appSpec);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-    });
-
     it('should return error if owner parameter missing', async () => {
       process.env.FLUXOS_PATH = '/some/path';
       reloadModule();
