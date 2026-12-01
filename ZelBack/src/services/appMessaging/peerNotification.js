@@ -17,6 +17,7 @@ const bootKeptApps = require('../appLifecycle/bootKeptApps');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
 const { isAppRunningEntry } = require('../utils/broadcastShape');
+const { instructionReport } = require('../appInstructions/instructionReport');
 const appPlacements = require('../appManagement/appPlacements');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { ANNOUNCE_INTERVAL_MS } = require('../utils/appConstants');
@@ -288,10 +289,16 @@ async function checkAndNotifyPeersOfRunningApps() {
           const result = await dbHelper.findOneInDatabase(database, globalAppsLocations, queryFind, projection);
           runningOnMyNodeSince = result?.runningSince ?? new Date();
         }
+        // eslint-disable-next-line no-await-in-loop
+        const reported = await instructionReport(application.name).catch((error) => {
+          log.warn(`checkAndNotifyPeersOfRunningApps - ${application.name} is announced without its instruction report: ${error.message}`);
+          return {};
+        });
         const entry = {
           name: application.name,
           hash: switching.get(application.name) ?? application.hash,
           runningSince: new Date(runningOnMyNodeSince).toISOString(),
+          ...reported,
         };
         if (isAppRunningEntry(entry)) apps.push(entry);
         else refused.push(application);
