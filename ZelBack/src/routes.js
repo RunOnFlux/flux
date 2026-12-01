@@ -69,6 +69,8 @@ const uplinkService = require('./services/uplinkService');
 const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 
+const { HEALTH_CACHE_GROUP } = nodeHealthService;
+
 /**
  * Whether a permanent message lookup names no message hash. One that does reads a single message;
  * one that does not reads the whole log, or every message of an owner or an app name.
@@ -344,7 +346,7 @@ module.exports = (app) => {
   app.get('/flux/dosstate', cache('30 seconds'), asyncRoute((req, res) => {
     return fluxNetworkHelper.getDOSState(req, res);
   }));
-  app.get('/flux/health', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/health', rejectQueryParameters, cache('30 seconds', HEALTH_CACHE_GROUP), asyncRoute((req, res) => {
     return nodeHealthService.nodeHealth(req, res);
   }));
   app.post('/flux/dosstate', asyncRoute((req, res) => {

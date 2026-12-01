@@ -294,6 +294,43 @@ describe('fluxNetworkHelper tests', () => {
       sinon.assert.notCalled(ufw.runUfwCommands);
     });
 
+    describe('what the availability check concluded at the port the node left', () => {
+      afterEach(() => {
+        nodeDosState.setDos(0, null);
+        nodeDosState.clearUnreachablePoints();
+      });
+
+      it('ends when the API port moves: it judged a port the node no longer serves', async () => {
+        nodeDosState.addUnreachablePoints(12);
+        nodeDosState.setDosMessage('Flux is not available for outside communication');
+
+        await fluxNetworkHelper.followPublicPorts({ apiPort: 16177 }, { apiPort: 16127 });
+
+        expect(nodeDosState.getRawDosMessage()).to.equal(null);
+        expect(nodeDosState.effectiveDosState()).to.equal(0);
+      });
+
+      it('stands while the port stays', async () => {
+        nodeDosState.addUnreachablePoints(12);
+        nodeDosState.setDosMessage('Flux is not available for outside communication');
+
+        await fluxNetworkHelper.followPublicPorts({ apiPort: 16127 }, { apiPort: 16127 });
+
+        expect(nodeDosState.getRawDosMessage()).to.equal('Flux is not available for outside communication');
+        expect(nodeDosState.effectiveDosState()).to.equal(12);
+      });
+
+      it('leaves a DOS of another cause standing', async () => {
+        const collision = 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.';
+        nodeDosState.setDos(100, collision);
+
+        await fluxNetworkHelper.followPublicPorts({ apiPort: 16177 }, { apiPort: 16127 });
+
+        expect(nodeDosState.getRawDosMessage()).to.equal(collision);
+        expect(nodeDosState.getDosStateValue()).to.equal(100);
+      });
+    });
+
     it('drops the peers this node dialled when the API port moves, and only then', async () => {
       await fluxNetworkHelper.followPublicPorts({ apiPort: 16147 }, { apiPort: 16147 });
       sinon.assert.notCalled(peerManager.dropOutboundConnections);

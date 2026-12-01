@@ -57,6 +57,7 @@ const DOS_LIMIT = 100;
 const stickyHeldListeners = new Set();
 const enteredListeners = new Set();
 const clearedListeners = new Set();
+const changedListeners = new Set();
 let wasNodeDos = false;
 
 /**
@@ -142,11 +143,23 @@ function getDosData() {
  */
 function changed() {
   fluxEventBus.publish('dos:changed', getDosData());
+  notify(changedListeners, 'changed');
   const nowNodeDos = isNodeDos();
   if (nowNodeDos === wasNodeDos) return;
   wasNodeDos = nowNodeDos;
   if (nowNodeDos) notify(enteredListeners, 'entered', getDosMessage());
   else notify(clearedListeners, 'cleared');
+}
+
+/**
+ * Calls `listener` after every write, whether or not it took the node into DOS or out of it: for
+ * a reader that holds an answer drawn from the state.
+ * @param {function(): void} listener
+ * @returns {function(): void} Stops the calls.
+ */
+function onDosChanged(listener) {
+  changedListeners.add(listener);
+  return () => { changedListeners.delete(listener); };
 }
 
 /**
@@ -324,6 +337,7 @@ module.exports = {
   isNodeDos,
   isScoreDos,
   isStickyDosHeldBy,
+  onDosChanged,
   onNodeDos,
   onNodeDosCleared,
   onStickyDos,

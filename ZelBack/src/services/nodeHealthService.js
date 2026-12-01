@@ -1,5 +1,6 @@
 const config = require('config');
 const os = require('os');
+const apicache = require('apicache');
 const log = require('../lib/log');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
@@ -8,6 +9,7 @@ const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const dockerService = require('./dockerService');
 const syncthingService = require('./syncthingService');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
+const nodeDosState = require('./nodeDosState');
 const appInspector = require('./appManagement/appInspector');
 const { isDaemonUnavailable } = require('./utils/routeGuards');
 
@@ -17,6 +19,11 @@ const { isDaemonUnavailable } = require('./utils/routeGuards');
  * nobody. DEGRADED: failing, but it does not decide this node's fitness. FAIL:
  * failing; the node is unfit.
  */
+// /flux/health's answers are cached for the public, and fluxbench asks it before it signs this
+// node's confirm. The DOS state decides fitness, so every change of it empties the cached answers.
+const HEALTH_CACHE_GROUP = 'nodeHealth';
+nodeDosState.onDosChanged(() => { apicache.clear(HEALTH_CACHE_GROUP); });
+
 const CHECK = Object.freeze({
   OK: 'ok',
   UNMEASURED: 'unmeasured',
@@ -262,6 +269,7 @@ async function nodeHealth(_, res) {
 
 module.exports = {
   CHECK,
+  HEALTH_CACHE_GROUP,
   checkNodeFitness,
   confirmNodeTierHardware,
   nodeHealth,

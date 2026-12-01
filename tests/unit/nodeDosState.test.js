@@ -44,6 +44,19 @@ describe('nodeDosState tests', () => {
     });
   });
 
+  describe('a reader of every write', () => {
+    it('is called after each write, and no more once it stops', () => {
+      const listener = sinon.stub();
+      const stop = nodeDosState.onDosChanged(listener);
+      nodeDosState.setDosMessage('a reason');
+      nodeDosState.addUnreachablePoints(2);
+      sinon.assert.calledTwice(listener);
+      stop();
+      nodeDosState.setDos(0, null);
+      sinon.assert.calledTwice(listener);
+    });
+  });
+
   describe('the message', () => {
     it('starts null', () => {
       expect(nodeDosState.getRawDosMessage()).to.equal(null);

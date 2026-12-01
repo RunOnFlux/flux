@@ -457,6 +457,43 @@ describe('routeGuards', () => {
   // The API answers before FluxOS has connected to MongoDB. A route read from
   // the database is refused until it has, through the real cache, so a refusal
   // is never what the cache remembers.
+  describe('cache in a group', () => {
+    let server;
+    let calls;
+
+    beforeEach(() => {
+      clearCache();
+      calls = { grouped: 0, other: 0 };
+      const app = express();
+      app.get('/grouped', cache('60 seconds', 'testGroup'), (req, res) => {
+        calls.grouped += 1;
+        res.json({ status: 'success', data: calls.grouped });
+      });
+      app.get('/other', cache('60 seconds'), (req, res) => {
+        calls.other += 1;
+        res.json({ status: 'success', data: calls.other });
+      });
+      server = app.listen(0);
+    });
+
+    afterEach(async () => {
+      clearCache();
+      await closeServer(server);
+    });
+
+    it('answers from the cache until its group is emptied, and the group holds only its own', async () => {
+      await request(server).get('/grouped');
+      await request(server).get('/grouped');
+      await request(server).get('/other');
+      expect(calls).to.eql({ grouped: 1, other: 1 });
+
+      apicache.clear('testGroup');
+      await request(server).get('/grouped');
+      await request(server).get('/other');
+      expect(calls).to.eql({ grouped: 2, other: 1 });
+    });
+  });
+
   describe('requireDatabase', () => {
     let app;
     let server;

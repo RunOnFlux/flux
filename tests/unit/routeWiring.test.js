@@ -209,6 +209,7 @@ describe('route wiring', () => {
       '/apps/registrystatus',
       '/flux/uplink',
       '/flux/kernel',
+      '/flux/health',
     ];
 
     guarded.forEach((path) => {

@@ -349,14 +349,17 @@ function answeredWithoutFailure(_req, res) {
  * did not build - the syncthing routes proxy syncthing's own - and those carry
  * no status field at all, so an allowlist would stop caching them.
  * @param {string} duration apicache duration, e.g. '30 seconds'
+ * @param {string} [group] the apicache group the answers are kept in, for an owner that empties
+ *   them when what they were drawn from changes (apicache.clear(group))
  * @returns {Function} express middleware
  */
-function cache(duration) {
+function cache(duration, group) {
   const remember = apicache.middleware(duration, answeredWithoutFailure);
 
   // Named for what the route table shows: routeWiring.test.js finds the store in
   // a chain by this name when it checks that a guard runs ahead of it.
   return function cache(req, res, next) {
+    if (group) req.apicacheGroup = group;
     const { json } = res;
     res.json = function recordThenAnswer(payload) {
       res.locals.payloadStatus = (payload && typeof payload === 'object') ? payload.status : undefined;

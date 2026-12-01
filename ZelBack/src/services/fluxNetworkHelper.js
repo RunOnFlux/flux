@@ -2515,9 +2515,10 @@ async function handleOwnAddressPass(current) {
 }
 
 /**
- * Follows the ports the proxy serves, whose firewall configd keeps. A new API port drops the
- * peers this node dialled, so they meet it at the new port, and reports the new address, which
- * runs the own-address move.
+ * Follows the ports the proxy serves, whose firewall configd keeps. A new API port ends what the
+ * availability check concluded about reaching the node, which it judged at the port the node no
+ * longer serves; drops the peers this node dialled, so they meet it at the new port; and reports
+ * the new address, which runs the own-address move.
  * @param {{apiPort: number}} ports
  * @param {{apiPort: number}|null} previous - the ports before this change, null at the first
  * @returns {Promise<void>}
@@ -2525,6 +2526,7 @@ async function handleOwnAddressPass(current) {
 async function followPublicPorts({ apiPort }, previous) {
   if (apiPort === previous?.apiPort) return;
   log.info(`own address - the proxy now serves the API on ${apiPort}`);
+  releaseUnreachable();
   peerManager.dropOutboundConnections();
   const known = getKnownLocalSocketAddress();
   if (known) reportLocalSocketAddress(`${extractIp(known)}:${apiPort}`);
