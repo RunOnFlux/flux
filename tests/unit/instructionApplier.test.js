@@ -6,6 +6,7 @@ const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsR
 const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
 const appliedInstructions = require('../../ZelBack/src/services/appInstructions/appliedInstructions');
 const appInstructions = require('../../ZelBack/src/services/appInstructions/appInstructions');
+const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const { OperationRefusedError } = require('../../ZelBack/src/services/utils/operationRegistry');
 const instructionApplier = require('../../ZelBack/src/services/appInstructions/instructionApplier');
 
@@ -116,6 +117,66 @@ describe('instructionApplier', () => {
       let thrown;
       try {
         await instructionApplier.applyRunState('MyApp');
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).to.be.instanceOf(OperationRefusedError);
+      sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+  });
+
+  describe('applyOneOffs', () => {
+    let done;
+
+    beforeEach(() => {
+      done = { app: {}, components: {} };
+      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appliedInstructions, 'appliedFor').callsFake(async () => done);
+      sinon.stub(appController, 'restartUnlessStopped').resolves({});
+    });
+
+    const bounced = () => appController.restartUnlessStopped.getCalls().map((call) => call.args[0]);
+
+    it('bounces what runs, once, for a restart or bounce not yet carried out, and records each', async () => {
+      record.app.restart = slot('restart', 2000);
+      record.components.web = { bounce: slot('bounce', 3000, { component: 'web' }) };
+      expect(await instructionApplier.applyOneOffs('myapp')).to.deep.equal({ applied: 2 });
+      expect(bounced()).to.deep.equal(['MyApp', 'web_MyApp']);
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'restart', 2000);
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'web', 'bounce', 3000);
+    });
+
+    it('does not carry out again what it has carried out', async () => {
+      record.app.restart = slot('restart', 2000);
+      record.app.bounce = slot('bounce', 3000);
+      done.app = { restart: 2000, bounce: 3500 };
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0 });
+      sinon.assert.notCalled(appController.restartUnlessStopped);
+      sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+
+    it('records as done, without carrying out, a one-off given before this node took the app, or for a component it does not have', async () => {
+      record.app.bounce = slot('bounce', 900);
+      record.components.cache = { restart: slot('restart', 2000, { component: 'cache' }) };
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0 });
+      sinon.assert.notCalled(appController.restartUnlessStopped);
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'bounce', 900);
+      sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'cache', 'restart', 2000);
+    });
+
+    it('does nothing for an app this node has no record of taking', async () => {
+      appPlacements.placementsOf.resolves(new Map());
+      record.app.bounce = slot('bounce', 2000);
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0 });
+      sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+
+    it('passes on a refusal while another operation holds the app, and records nothing', async () => {
+      record.app.bounce = slot('bounce', 2000);
+      appController.restartUnlessStopped.rejects(new OperationRefusedError('MyApp', 'redeploy'));
+      let thrown;
+      try {
+        await instructionApplier.applyOneOffs('MyApp');
       } catch (error) {
         thrown = error;
       }
