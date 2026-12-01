@@ -36,18 +36,18 @@ const ROUTES = {
   appinstalling: '/apps/installinglocations',
   apperrors: '/apps/installingerrorslocations',
 };
-// The streams complete at each block count, in the snapshot's order. The session
-// log, which the harness network does not have, is held from the moment the peer
-// set is up.
+// The streams complete at each block count, in the snapshot's order. The session and
+// instruction logs, which the harness network does not have, are held from the moment
+// the peer set is up.
 const SCHEDULE = [
-  [1, ['sessionrevocations']],
-  [2, ['appinstalling', 'sessionrevocations']],
-  [3, ['appinstalling', 'sessionrevocations']],
-  [4, ['apptemp', 'appinstalling', 'sessionrevocations']],
-  [5, ['apptemp', 'appinstalling', 'sessionrevocations']],
-  [6, ['apptemp', 'apprunning', 'appinstalling', 'sessionrevocations']],
-  [7, ['apptemp', 'apprunning', 'appinstalling', 'sessionrevocations']],
-  [8, ['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations']],
+  [1, ['sessionrevocations', 'appinstructions']],
+  [2, ['appinstalling', 'sessionrevocations', 'appinstructions']],
+  [3, ['appinstalling', 'sessionrevocations', 'appinstructions']],
+  [4, ['apptemp', 'appinstalling', 'sessionrevocations', 'appinstructions']],
+  [5, ['apptemp', 'appinstalling', 'sessionrevocations', 'appinstructions']],
+  [6, ['apptemp', 'apprunning', 'appinstalling', 'sessionrevocations', 'appinstructions']],
+  [7, ['apptemp', 'apprunning', 'appinstalling', 'sessionrevocations', 'appinstructions']],
+  [8, ['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations', 'appinstructions']],
 ];
 
 describe('each stream completes by listening at its own time', function () {
@@ -87,7 +87,7 @@ describe('each stream completes by listening at its own time', function () {
     const { heardBlocks, completeStreams } = await snapshot();
     expect(heardBlocks, 'fixture: the node counted a block before its peer set was up').to.equal(0);
     expect(completeStreams, 'fixture: a stream was complete before any block was heard')
-      .to.deep.equal(['sessionrevocations']);
+      .to.deep.equal(['sessionrevocations', 'appinstructions']);
   });
 
   afterTeardown(async function () {
