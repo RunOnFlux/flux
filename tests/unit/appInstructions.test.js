@@ -197,10 +197,15 @@ describe('app instructions', () => {
   });
 
   describe('GET /apps/instructions/:appname', () => {
-    it('answers this node\'s time, the app as the registry holds it, its instructions and the nodes holding it', async () => {
+    it('answers this node\'s time, the app as the registry holds it, its instructions, and the nodes holding it with what each reports', async () => {
       const stop = { date: 5, line: 'l', sig: 's' };
       sinon.stub(appInstructionStore, 'instructionRecord').resolves({ name: 'MyApp', app: { runState: stop }, components: { web: { restart: stop } } });
-      sinon.stub(registryManager, 'appLocation').resolves([{ ip: '1.2.3.4:16127', name: 'MyApp', hash: 'h' }]);
+      sinon.stub(registryManager, 'appLocation').resolves([
+        { ip: '1.2.3.4:16127', name: 'MyApp', hash: 'h' },
+        {
+          ip: '1.2.3.5:16127', name: 'MyApp', hash: 'h', instructionsApplied: 5, instructionsOverridden: 6, ownerStopped: ['web'],
+        },
+      ]);
       const res = response();
       const before = Date.now();
       await appInstructions.getInstructions({ params: { appname: 'myapp' } }, res);
@@ -208,7 +213,13 @@ describe('app instructions', () => {
       const { data } = res.body;
       expect(data.nodeTime).to.be.at.least(before);
       expect(data).to.deep.include({
-        name: 'MyApp', registration: REGISTRATION, app: { runState: stop }, components: { web: { restart: stop } }, instances: [{ ip: '1.2.3.4:16127' }],
+        name: 'MyApp',
+        registration: REGISTRATION,
+        app: { runState: stop },
+        components: { web: { restart: stop } },
+        instances: [{ ip: '1.2.3.4:16127' }, {
+          ip: '1.2.3.5:16127', instructionsApplied: 5, instructionsOverridden: 6, ownerStopped: ['web'],
+        }],
       });
     });
 

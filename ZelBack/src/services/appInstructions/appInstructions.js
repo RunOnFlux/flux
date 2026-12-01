@@ -162,7 +162,8 @@ async function postInstruction(req, res) {
  *
  * `nodeTime` is this node's clock (the date of a new instruction is instructionDate
  * of it and the newest date held); `app` and `components` are the instructions this
- * node holds, each `{date, line, sig}`; `instances` are the nodes holding the app.
+ * node holds, each `{date, line, sig}`; `instances` are the nodes holding the app, each
+ * with what it reports of the instructions it follows (instructionReport).
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  */
@@ -181,7 +182,14 @@ async function getInstructions(req, res) {
       registration: app.registration,
       app: record?.app ?? {},
       components: record?.components ?? {},
-      instances: locations.map(({ ip }) => ({ ip })),
+      instances: locations.map(({
+        ip, instructionsApplied, instructionsOverridden, ownerStopped,
+      }) => ({
+        ip,
+        ...(instructionsApplied === undefined ? {} : { instructionsApplied }),
+        ...(instructionsOverridden === undefined ? {} : { instructionsOverridden }),
+        ...(ownerStopped === undefined ? {} : { ownerStopped }),
+      })),
     }));
   } catch (error) {
     log.error(error);
