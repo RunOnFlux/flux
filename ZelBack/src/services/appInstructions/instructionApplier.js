@@ -14,6 +14,7 @@ const registryManager = require('../appDatabase/registryManager');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
 const globalState = require('../utils/globalState');
+const fluxEventBus = require('../utils/fluxEventBus');
 const appInstructionStore = require('./appInstructionStore');
 const appliedInstructions = require('./appliedInstructions');
 const appInstructions = require('./appInstructions');
@@ -104,10 +105,16 @@ async function applyRunState(name) {
     });
     // eslint-disable-next-line no-await-in-loop
     await appliedInstructions.markApplied(app.name, app.registration, instructed.component, instructed.kind, instructed.date);
+    fluxEventBus.publish('apps:instructionApplied', {
+      app: app.name, identifier: id, kind: instructed.kind, change: instructed.change, date: instructed.date, done: 'carried out',
+    });
     applied += 1;
   }
   return { applied };
 }
+
+// The waits for a turn already published, so each is published once.
+const waitingSaid = new Set();
 
 // When to look again at a one-off another operation refused or that failed, and at
 // one waiting for its turn, whose turn also comes when the node before reports.
@@ -225,10 +232,20 @@ async function applyOneOffs(name) {
       if (!entry || entry.date <= (partDone?.[kind] ?? 0)) continue;
       // A one-off given before this node took the app, or for a component it does not
       // have, is done here by doing nothing.
-      if (entry.date > placedAt && (component === null || components.includes(component))) {
+      let done = 'carried out';
+      if (entry.date <= placedAt) done = 'given before this node took the app';
+      else if (component !== null && !components.includes(component)) done = 'for a component the app does not have';
+      if (done === 'carried out') {
         // eslint-disable-next-line no-await-in-loop
         const turn = inTurn ? await turnOf(app, entry.date) : { go: true };
         if (!turn.go) {
+          const waitKey = `${app.name}|${component}|${kind}|${entry.date}`;
+          if (!waitingSaid.has(waitKey)) {
+            waitingSaid.add(waitKey);
+            fluxEventBus.publish('apps:instructionWaiting', {
+              app: app.name, component, kind, date: entry.date, until: turn.until,
+            });
+          }
           later(Math.min(turn.until, Date.now() + TURN_RECHECK_MS));
           continue;
         }
@@ -241,6 +258,9 @@ async function applyOneOffs(name) {
       }
       // eslint-disable-next-line no-await-in-loop
       await appliedInstructions.markApplied(app.name, app.registration, component, kind, entry.date);
+      fluxEventBus.publish('apps:instructionApplied', {
+        app: app.name, component, kind, date: entry.date, done,
+      });
     }
   }
   return { applied, retryAt };
@@ -268,6 +288,9 @@ async function holdIfInstructedStopped(appName, id) {
   if (instructed.date > changedAt) {
     await appsRuntimeState.setOperatorStopped(id, stopped, { at: instructed.date, force: instructed.force });
     await appliedInstructions.markApplied(app.name, app.registration, instructed.component, instructed.kind, instructed.date);
+    fluxEventBus.publish('apps:instructionApplied', {
+      app: app.name, identifier: id, kind: instructed.kind, change: instructed.change, date: instructed.date, done: 'at install',
+    });
   }
   return stopped;
 }
