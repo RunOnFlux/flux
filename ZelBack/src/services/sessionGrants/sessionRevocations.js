@@ -7,6 +7,7 @@ const { verifyDelegationRevocation, verifyGrantRevocation } = require('@runonflu
 const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
 const sessionSockets = require('./sessionSockets');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 /**
  * Session revocations: a wallet-signed line that ends every grant a Flux ID issued
@@ -24,11 +25,12 @@ const GOSSIP_TYPE = 'fluxsessionrevoke';
 /**
  * Verify a revocation and record it.
  * @param {{line: string, sig: string}} signed
+ * @param {{via?: 'route'|'gossip'|'sync'}} [options] - how it reached this node
  * @returns {Promise<{outcome: 'recorded'|'held'}|{outcome: 'refused', message: string}>}
  *   `recorded` when it is new to this node and is relayed, `held` when this node
  *   already holds it or a later cutoff
  */
-async function recordRevocation(signed) {
+async function recordRevocation(signed, { via = 'route' } = {}) {
   const { line, sig } = signed ?? {};
   if (typeof line !== 'string' || typeof sig !== 'string') return { outcome: 'refused', message: 'A revocation is a line and its signature' };
   if (await sessionLog.logStart() === null) return { outcome: 'refused', message: 'The session log has not started on this network' };
@@ -37,14 +39,20 @@ async function recordRevocation(signed) {
     const result = await verifyGrantRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     const recorded = await sessionStores.recordGrantRevocation(result.fluxid, result.before, { line, sig });
-    if (recorded) sessionSockets.closeRevokedGrants(result.fluxid, result.before);
+    if (recorded) {
+      sessionSockets.closeRevokedGrants(result.fluxid, result.before);
+      fluxEventBus.publish('session:revocationRecorded', { line, via });
+    }
     return { outcome: recorded ? 'recorded' : 'held' };
   }
   if (line.startsWith(`${DELEGATION_REVOKE_LINE} `)) {
     const result = await verifyDelegationRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, { line, sig });
-    if (recorded) sessionSockets.closeRevokedDelegation(result.owner, result.id);
+    if (recorded) {
+      sessionSockets.closeRevokedDelegation(result.owner, result.id);
+      fluxEventBus.publish('session:revocationRecorded', { line, via });
+    }
     return { outcome: recorded ? 'recorded' : 'held' };
   }
   return { outcome: 'refused', message: 'Not a revocation line' };
