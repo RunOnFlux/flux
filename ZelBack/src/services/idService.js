@@ -1,6 +1,7 @@
 const { EventEmitter } = require('node:events');
 const config = require('config');
 const log = require('../lib/log');
+const { browserMessage } = require('../lib/browserSocketMessage');
 const serviceHelper = require('./serviceHelper');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
@@ -593,7 +594,7 @@ async function wsRespondLoginPhrase(ws, loginphrase) {
     if (settled) return;
     stop();
     try {
-      ws.send(JSON.stringify(message));
+      ws.send(browserMessage(ws, message));
       ws.close(code);
     } catch (error) {
       log.error(error);
@@ -714,7 +715,7 @@ async function wsRespondSignature(ws, message) {
     try {
       const result = await dbHelper.findOneInDatabase(database, collection, query, projection).catch((error) => {
         const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
-        ws.send(JSON.stringify(errMessage));
+        ws.send(browserMessage(ws, errMessage));
         ws.close(4014);
         throw error;
       });
@@ -724,7 +725,7 @@ async function wsRespondSignature(ws, message) {
         const response = messageHelper.createDataMessage(result);
         if (!connclosed) {
           try {
-            ws.send(JSON.stringify(response));
+            ws.send(browserMessage(ws, response));
             ws.close(4015);
           } catch (e) {
             log.error(e);

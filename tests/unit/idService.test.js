@@ -1182,7 +1182,7 @@ describe('idService tests', () => {
 
       await idService.wsRespondLoginPhrase(ws, req);
 
-      sinon.assert.calledOnceWithExactly(ws.send, JSON.stringify({ status: 'error', data: { name: 'myerrromessage', message: 'Unknown error' } }));
+      sinon.assert.calledOnceWithExactly(ws.send, 'status=error&data%5Bname%5D=myerrromessage&data%5Bmessage%5D=Unknown%20error');
     });
 
     it('should return proper message if user is fluxTeamFluxID', async () => {
@@ -1203,7 +1203,7 @@ describe('idService tests', () => {
       await idService.wsRespondLoginPhrase(ws, req);
       await serviceHelper.delay(150);
 
-      sinon.assert.calledOnceWithExactly(ws.send, JSON.stringify({ status: 'success', data: { message: 'Successfully logged in', zelid: '1zasdfg', loginPhrase: '12333345656', signature: 'signature1', privilage: 'user', createdAt: '168450311', expireAt: '168460311' } }));
+      sinon.assert.calledOnceWithExactly(ws.send, 'status=success&data%5Bmessage%5D=Successfully%20logged%20in&data%5Bzelid%5D=1zasdfg&data%5BloginPhrase%5D=12333345656&data%5Bsignature%5D=signature1&data%5Bprivilage%5D=user&data%5BcreatedAt%5D=168450311&data%5BexpireAt%5D=168460311');
     });
 
     it('should return proper message if user is admin', async () => {
@@ -1226,7 +1226,7 @@ describe('idService tests', () => {
 
       sinon.assert.calledOnceWithExactly(
         ws.send,
-        JSON.stringify({ status: 'success', data: { message: 'Successfully logged in', zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', loginPhrase: '12333345656', signature: 'signature1', privilage: 'admin', createdAt: '168450311', expireAt: '168460311' } }),
+        'status=success&data%5Bmessage%5D=Successfully%20logged%20in&data%5Bzelid%5D=1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC&data%5BloginPhrase%5D=12333345656&data%5Bsignature%5D=signature1&data%5Bprivilage%5D=admin&data%5BcreatedAt%5D=168450311&data%5BexpireAt%5D=168460311',
       );
     });
 
@@ -1245,7 +1245,7 @@ describe('idService tests', () => {
 
       sinon.assert.calledOnceWithExactly(
         ws.send,
-        JSON.stringify({ status: 'success', data: { message: 'Successfully logged in', zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', loginPhrase: '12333345656', privilage: 'admin', createdAt: '168450311', expireAt: '168460311' } }),
+        'status=success&data%5Bmessage%5D=Successfully%20logged%20in&data%5Bzelid%5D=1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC&data%5BloginPhrase%5D=12333345656&data%5Bprivilage%5D=admin&data%5BcreatedAt%5D=168450311&data%5BexpireAt%5D=168460311',
       );
     });
 
@@ -1264,7 +1264,7 @@ describe('idService tests', () => {
 
       sinon.assert.calledOnceWithExactly(
         ws.send,
-        JSON.stringify({ status: 'error', data: { name: 'error message', message: 'Unknown error' } }),
+        'status=error&data%5Bname%5D=error%20message&data%5Bmessage%5D=Unknown%20error',
       );
     });
   });
@@ -1278,7 +1278,7 @@ describe('idService tests', () => {
     // the phrase's record: absent, or as issued, or marked used
     let phraseRecord;
 
-    const page = () => ({ send: sinon.stub(), close: sinon.stub() });
+    const page = () => ({ send: sinon.stub(), close: sinon.stub(), protocol: 'flux-json' });
     const sentMessage = (ws) => JSON.parse(ws.send.firstCall.args[0]);
     async function login() {
       const stream = requestWithBody(JSON.stringify({ zelid, signature: '1234356asdf', message: phrase }));
@@ -1629,7 +1629,7 @@ describe('idService tests', () => {
 
       await idService.wsRespondSignature(ws, req);
 
-      sinon.assert.calledOnceWithExactly(ws.send, JSON.stringify({ status: 'error', data: { name: 'myerrromessage', message: 'Unknown error' } }));
+      sinon.assert.calledOnceWithExactly(ws.send, 'status=error&data%5Bname%5D=myerrromessage&data%5Bmessage%5D=Unknown%20error');
     });
 
     it('should return proper message if user is fluxTeamFluxID', async () => {
@@ -1644,7 +1644,7 @@ describe('idService tests', () => {
       await idService.wsRespondSignature(ws, req);
       await serviceHelper.delay(150);
 
-      sinon.assert.calledOnceWithExactly(ws.send, JSON.stringify({ status: 'success', data: 'found' }));
+      sinon.assert.calledOnceWithExactly(ws.send, 'status=success&data=found');
     });
   });
 
