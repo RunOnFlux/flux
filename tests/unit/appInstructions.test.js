@@ -69,6 +69,20 @@ describe('app instructions', () => {
       expect(app).to.deep.equal({ name: 'MyApp', owner: owner.address });
     });
 
+    it('tells the applier the app\'s name, as the registry spells it, when it records an instruction, and not when it holds one', async () => {
+      const recorded = sinon.stub();
+      appInstructions.setOnRecorded(recorded);
+      try {
+        await appInstructions.recordInstruction(instruction());
+        sinon.assert.calledOnceWithExactly(recorded, 'MyApp');
+        appInstructionStore.recordInstruction.resolves('held');
+        await appInstructions.recordInstruction(instruction());
+        sinon.assert.calledOnce(recorded);
+      } finally {
+        appInstructions.setOnRecorded(null);
+      }
+    });
+
     it('answers held when the record holds it or a newer one', async () => {
       appInstructionStore.recordInstruction.resolves('held');
       expect(await appInstructions.recordInstruction(instruction())).to.deep.equal({ outcome: 'held' });

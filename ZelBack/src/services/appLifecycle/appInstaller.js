@@ -16,6 +16,14 @@ const appTestRun = require('./appTestRun');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const { storeAppInstallingErrorMessage, storeSignedAppInstallingErrorBroadcast } = require('../appMessaging/messageStore');
 
+// Asked for each component this install creates, before anything starts it, whether
+// the app's instructions keep it stopped: it then takes their stop lock, which the
+// election and the reconciler honour, and this install does not start it.
+let instructedStop = async () => false;
+function setInstructedStop(callback) {
+  instructedStop = callback;
+}
+
 let onInstallComplete = null;
 function setOnInstallComplete(callback) {
   onInstallComplete = callback;
@@ -844,6 +852,13 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
 
   operationRegistry.throwIfPreempted(signal);
   const what = isComponent ? `component ${appSpecifications.name} of Flux App ${appName}` : `Flux App ${appName}`;
+  // Asked before anything can start the component, a g: or r: one included: when the
+  // app's instructions keep it stopped, asking takes their stop lock, which the
+  // election and the reconciler honour.
+  if (await instructedStop(appName, isComponent ? `${appSpecifications.name}_${appName}` : appName)) {
+    tellNotStarted(res, what, 'its app\'s instructions keep it stopped');
+    return false;
+  }
   if (appSpecifications.containerData.includes('g:')) {
     tellNotStarted(res, what, 'the primary election starts it');
     return false;
@@ -941,6 +956,14 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   await appNetworkLinker.connectComponentToLinkedApps(componentContainerName, fullAppSpecs);
 
   const what = isComponent ? `component ${appSpecifications.name} of Flux App ${appName}` : `Flux App ${appName}`;
+  const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  // Asked before anything can start the component, a g: or r: one included: when the
+  // app's instructions keep it stopped, asking takes their stop lock, which the
+  // election and the reconciler honour.
+  if (await instructedStop(appName, componentId)) {
+    tellNotStarted(res, what, 'its app\'s instructions keep it stopped');
+    return false;
+  }
   if (appSpecifications.containerData.includes('g:')) {
     tellNotStarted(res, what, 'the primary election starts it');
     return false;
@@ -949,7 +972,6 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
     tellNotStarted(res, what, 'the reconciler starts it');
     return false;
   }
-  const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   // A soft install keeps the volume, and with it a restore that did not finish
   // on it: such a component is not started here, and the reconciler keeps it
   // stopped until the record is cleared. An unread record holds it too.
@@ -1316,6 +1338,7 @@ module.exports = {
   checkAppRequirements,
   testAppInstall,
   pendingMessageSignerOf,
+  setInstructedStop,
   setOnInstallComplete,
   setupApplicationPorts,
 };
