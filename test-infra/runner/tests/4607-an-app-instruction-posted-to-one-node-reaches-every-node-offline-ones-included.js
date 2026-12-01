@@ -13,7 +13,7 @@ import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
-import { bootAndPeer } from '../framework/reconciler-suite.js';
+import { bootAndPeer, waitForRegistriesBuilt } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import {
@@ -21,13 +21,12 @@ import {
 } from '../framework/container.js';
 import { appOwnerKey, otherOwnerKeys } from '../framework/keys.js';
 import { sessionGrantsConfig, startSessionLog } from '../framework/session-grants.js';
+import { startTicker } from '../framework/daemon-control.js';
 import {
   instruct, postInstruction, readInstructions, signInstruction,
 } from '../framework/app-instructions.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { deliverToFleet } from '../framework/app-delivery.js';
-import { pushImage } from '../framework/registry-helper.js';
-import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 
 // Never index 0 (every backward arc wraps onto it). C is the node that is down.
 const A = 1;
@@ -61,25 +60,7 @@ describe('an app instruction reaches every node', function () {
     this.timeout(600000);
     env = await createTestEnv({ hookCtx: this, nodes: 4, configOverrides: grants });
     await bootAndPeer(env);
-    await pushImage(appName, 'v1');
-    const app = await buildSeedableApp({
-      name: appName,
-      compose: [{
-        name: appName,
-        description: 'instruction delivery',
-        repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
-        ports: [],
-        domains: [''],
-        environmentParameters: [],
-        commands: [],
-        containerPorts: [80],
-        containerData: '/tmp',
-        cpu: 0.1,
-        ram: 100,
-        hdd: 1,
-        repoauth: '',
-      }],
-    });
+    const app = await buildSeedableApp({ name: appName, env, instances: 2 });
     await deliverToFleet(env, app);
   });
 
@@ -104,6 +85,8 @@ describe('an app instruction reaches every node', function () {
   it('records an instruction posted to one node on every node up, by gossip', async function () {
     this.timeout(600000);
     await startSessionLog(env.clients, grants);
+    // The chain goes on making blocks, as it does on the network.
+    await startTicker();
     await crashFluxos(env.clients[C].container, { hold: true });
     const marks = env.clients.map((c) => c.getLastEventId());
     let res;
@@ -155,6 +138,9 @@ describe('an app instruction reaches every node', function () {
     await waitFor(async () => Boolean((await env.clients[C].getTestState('peers')).self), {
       timeout: 60000, interval: 1000, label: 'C knows its own address',
     });
+    // A node whose registry is not built is not ready either; the canary that this answer
+    // is about the instruction log is C's registry being built.
+    await waitForRegistriesBuilt([env.clients[C]]);
     const res = await readInstructions(env.clients[C], appName);
     expect(res.status).to.equal(503);
     expect(messageOf(res)).to.equal('Node has not yet synchronised application instructions');
