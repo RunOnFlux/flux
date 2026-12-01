@@ -366,14 +366,16 @@ export function sessionFor(ownerKey, {
 
     /**
      * A delegation by this session's owner, and its revocation.
-     * @param {{to: string, app: string, scopes: string[], lifetimeMs?: number}} options
+     * @param {{to: string, app: string, scopes: string[], lifetimeMs?: number, issued?: number}} options -
+     *   `issued` (ms) is now by default; an earlier one makes a delegation that has expired, or
+     *   one issued before the session log started
      * @returns {{credential: {delegation: string, 'delegation-sig': string}, revocation: {line: string, sig: string}}}
      */
     delegation({
-      to, app, scopes, lifetimeMs = HOUR_MS,
+      to, app, scopes, lifetimeMs = HOUR_MS, issued = Date.now(),
     }) {
       const built = buildDelegation({
-        network, fluxid: ownerKey.zelid, to, app, scopes, lifetimeMs,
+        network, fluxid: ownerKey.zelid, to, app, scopes, lifetimeMs, now: issued,
       });
       const revocationLine = buildDelegationRevocation({
         network, fluxid: ownerKey.zelid, id: built.id, expires: built.expires,
