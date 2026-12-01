@@ -10,6 +10,7 @@ const cacheManager = require('./utils/cacheManager').default;
 const { serialiseAndSignFluxBroadcast, getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
 const globalState = require('./utils/globalState');
+const appInstructionStore = require('./appInstructions/appInstructionStore');
 const { declaredIntent } = require('./utils/messageRoutes');
 const { INTENT } = require('./utils/messageIntent');
 
@@ -632,6 +633,42 @@ async function respondWithSessionRevocations(peer, sinceTimestamp = 0) {
   });
 }
 
+/**
+ * Every app instruction this node holds whose app's record changed after the asked
+ * time, as the signed instructions a peer verifies itself. An instruction lasts as
+ * long as its app, so none is left out for its age.
+ * @param {object} peer
+ * @param {number} [sinceTimestamp]
+ * @returns {Promise<void>}
+ */
+async function respondWithAppInstructions(peer, sinceTimestamp = 0) {
+  try {
+    if (!globalState.isSyncStreamComplete('appinstructions')) {
+      log.info(`respondWithAppInstructions - Refusing ${peer.key}: this node does not yet hold all of appinstructions`);
+      await sendSignedMessage({ type: 'fluxappinstructionssync', messages: [], done: true, refused: true }, peer, { awaitDrain: true });
+      fluxEventBus.publish('sync:refused', { syncType: 'fluxappinstructionssync', peer: peer.key });
+      return;
+    }
+    const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+    const adjusted = sinceTimestamp > 0 ? new Date(sinceTimestamp - (peer.remoteClockOffsetMs || 0)) : new Date(0);
+    const cursor = database.collection(config.database.appsglobal.collections.appInstructions)
+      .find({ receivedAt: { $gt: adjusted } }, { projection: { _id: 0, app: 1, components: 1 } })
+      .sort({ receivedAt: 1 });
+    const answer = syncAnswerBatches(
+      peer,
+      (messages, done) => sendSignedMessage({ type: 'fluxappinstructionssync', messages, done }, peer, { awaitDrain: true }),
+      'respondWithAppInstructions',
+    );
+    for await (const record of cursor) {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const signed of appInstructionStore.signedInstructions(record)) await answer.add(signed);
+    }
+    await answer.finish();
+  } catch (error) {
+    log.error(error);
+  }
+}
+
 module.exports = {
   relay,
   announcePolicySeq,
@@ -644,6 +681,7 @@ module.exports = {
   respondWithAppInstallingMessages,
   respondWithAppInstallingErrorsMessages,
   respondWithSessionRevocations,
+  respondWithAppInstructions,
   serialiseAndSignFluxBroadcast,
   getFluxMessageSignature,
   broadcastMessageToOutgoingFromUser,

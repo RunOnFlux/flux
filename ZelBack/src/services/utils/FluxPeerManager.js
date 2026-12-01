@@ -1670,6 +1670,14 @@ class FluxPeerManager extends EventEmitter {
           }
           break;
         }
+        case peerCodec.MSG_TYPE.REQUEST_APP_INSTRUCTIONS: {
+          const decoded = peerCodec.decodeSignedSyncRequest(buf);
+          if (!decoded) break;
+          if (this.hashHandlers?.handleAppInstructionsRequest) {
+            this.hashHandlers.handleAppInstructionsRequest(peer, decoded);
+          }
+          break;
+        }
         default:
           // Unknown type — ignore for forward compatibility
           break;

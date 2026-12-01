@@ -318,7 +318,7 @@ describe('fluxCommunicationMessagesSender tests', () => {
   // A node that does not know yet says so instead, decided at the moment of
   // asking so there is nothing cached to go stale.
   describe('a node that does not hold a stream declines a request for it', () => {
-    const STREAMS = ['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations'];
+    const STREAMS = ['apptemp', 'apprunning', 'appinstalling', 'apperrors', 'sessionrevocations', 'appinstructions'];
     let wasComplete;
     let peer;
     let findStub;
@@ -431,6 +431,74 @@ describe('fluxCommunicationMessagesSender tests', () => {
 
         expect(sent().flatMap(({ messages }) => messages.map((m) => m.hash))).to.deep.equal(['a', 'c']);
       });
+    });
+  });
+
+  describe('an app instructions sync answer', () => {
+    let wasComplete;
+    let peer;
+    let findStub;
+
+    const sent = () => peer.sendAsync.getCalls().map((c) => JSON.parse(c.args[0]).data);
+    const slot = (n, extra = {}) => ({
+      date: n, line: `line ${n}`, sig: `sig ${n}`, ...extra,
+    });
+
+    beforeEach(() => {
+      wasComplete = globalState.isSyncStreamComplete('appinstructions');
+      peer = { key: '198.51.100.9:16127', sendAsync: sinon.stub().resolves(), send: sinon.stub(), remoteClockOffsetMs: 0 };
+      sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').returns('0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab');
+      sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').returns('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
+      const stored = [
+        { app: { runState: slot(1), restart: slot(2) }, components: { web: { bounce: slot(3, { delegation: 'd', 'delegation-sig': 'ds' }) } } },
+        { app: {}, components: { db: { remove: slot(4) } } },
+      ];
+      findStub = sinon.stub().returns({ sort: () => stored });
+      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({ collection: () => ({ find: findStub }) }) });
+    });
+
+    afterEach(() => {
+      sinon.restore();
+      globalState.setSyncStreamComplete('appinstructions', wasComplete);
+    });
+
+    it('sends every instruction each record holds, as signed and without its date, however old', async () => {
+      globalState.setSyncStreamComplete('appinstructions', true);
+
+      await fluxCommunicationMessagesSender.respondWithAppInstructions(peer, 0);
+
+      expect(sent()).to.deep.equal([{
+        type: 'fluxappinstructionssync',
+        messages: [
+          { line: 'line 1', sig: 'sig 1' },
+          { line: 'line 2', sig: 'sig 2' },
+          {
+            line: 'line 3', sig: 'sig 3', delegation: 'd', 'delegation-sig': 'ds',
+          },
+          { line: 'line 4', sig: 'sig 4' },
+        ],
+        done: true,
+      }]);
+      expect(findStub.firstCall.args[0]).to.deep.equal({ receivedAt: { $gt: new Date(0) } });
+    });
+
+    it('reads only the records changed after the asked time', async () => {
+      globalState.setSyncStreamComplete('appinstructions', true);
+
+      await fluxCommunicationMessagesSender.respondWithAppInstructions(peer, 1793351627000);
+
+      expect(findStub.firstCall.args[0]).to.deep.equal({ receivedAt: { $gt: new Date(1793351627000) } });
+    });
+
+    it('refuses while this node does not hold every instruction, and reads nothing', async () => {
+      globalState.setSyncStreamComplete('appinstructions', false);
+
+      await fluxCommunicationMessagesSender.respondWithAppInstructions(peer, 0);
+
+      expect(sent()).to.deep.equal([{
+        type: 'fluxappinstructionssync', messages: [], done: true, refused: true,
+      }]);
+      sinon.assert.notCalled(findStub);
     });
   });
 

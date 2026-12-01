@@ -117,6 +117,17 @@ async function instructionRecord(appName) {
 }
 
 /**
+ * Every instruction a record holds, as signed: what a peer catching up verifies.
+ * @param {object} record
+ * @returns {Array<{line: string, sig: string, delegation?: string, 'delegation-sig'?: string}>}
+ */
+function signedInstructions(record) {
+  const parts = [record.app, ...Object.values(record.components ?? {})];
+  return parts.flatMap((part) => KINDS.filter((kind) => part?.[kind])
+    .map((kind) => Object.fromEntries(Object.entries(part[kind]).filter(([field]) => field !== 'date'))));
+}
+
+/**
  * The paths of every instruction in a record the flux team did not sign, by the
  * team list this node holds now.
  * @param {object} record
@@ -190,4 +201,5 @@ module.exports = {
   kindOf,
   recordInstruction,
   settleWithRegistry,
+  signedInstructions,
 };
