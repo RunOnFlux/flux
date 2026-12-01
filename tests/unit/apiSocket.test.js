@@ -76,9 +76,9 @@ describe('apiSocket tests', () => {
     it('maps none of the node\'s own ports and is ready once flux-upnpd says it maps through UPnP', async () => {
       expect(await upnpService.setupUPNP(16127)).to.equal(true);
       sinon.stub(upnpd, 'start').resolves(true);
-      sinon.stub(upnpd, 'whenStated').resolves();
-      sinon.stub(upnpd, 'upnpOn').returns(true);
-      await upnpService.followUpnpd();
+      upnpService.followUpnpd();
+      expect(upnpService.isUPNPReady()).to.equal(false);
+      upnpd.events.emit('upnp', true);
       expect(upnpService.isUPNPReady()).to.equal(true);
     });
   });
