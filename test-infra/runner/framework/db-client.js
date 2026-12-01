@@ -290,6 +290,18 @@ export function dbClient(nodeNum) {
       };
     },
 
+    // A component's stop lock as this node holds it, or null where the node has
+    // no runtime record of it.
+    async operatorLock(identifier) {
+      const localDb = await db('appsLocal');
+      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
+      return state ? {
+        stopped: state.operatorStopped === true,
+        force: state.operatorStopForce === true,
+        changedAt: state.operatorChangedAt ?? null,
+      } : null;
+    },
+
     // Whether an unfinished restore holds the component: true, false, or null
     // where the node has no runtime record of it.
     async restoreUnfinished(identifier) {
