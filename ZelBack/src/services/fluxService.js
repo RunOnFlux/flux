@@ -2340,6 +2340,7 @@ async function streamChain(req, res) {
     if (error) log.warn(`Stream error: ${error.code}`);
   } catch (error) {
     log.error(error);
+    if (!res.headersSent) safeSetResponseStatus(res, 500, 'Unable to stream the chain');
   } finally {
     clearTimeout(monitorTimer);
     // start services

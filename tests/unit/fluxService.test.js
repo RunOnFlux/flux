@@ -3262,6 +3262,18 @@ describe('fluxService tests', () => {
       });
     });
 
+    it('answers 500 when the chain directory cannot be read', async () => {
+      const res = generateResponse();
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
+      sinon.stub(fluxdCredentials, 'readFluxdDirs').rejects(new Error('/var/lib/fluxd/dirs.json is not JSON'));
+
+      await labFluxService.streamChain(req, res);
+
+      expect(res.statusMessage).to.equal('Unable to stream the chain');
+      sinon.assert.calledWithExactly(res.status, 500);
+      sinon.assert.calledOnce(res.end);
+    });
+
     it('streams the chain fluxd keeps for the network', async () => {
       const res = generateResponse();
       const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
