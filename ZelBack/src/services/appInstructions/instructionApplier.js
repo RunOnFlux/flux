@@ -2,6 +2,7 @@ const log = require('../../lib/log');
 const { APP_INSTRUCTION_LINE, parseLine } = require('@runonflux/flux-spec');
 const appController = require('../appManagement/appController');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const appPlacements = require('../appManagement/appPlacements');
 const appInstructionStore = require('./appInstructionStore');
 const appliedInstructions = require('./appliedInstructions');
 const appInstructions = require('./appInstructions');
@@ -10,7 +11,9 @@ const appInstructions = require('./appInstructions');
  * Carries out on this node the app instructions it holds (appInstructionStore):
  * each component follows the newest of the whole app's and its own run state, a
  * restart counting as running at its date, unless a change made on this node is
- * newer. What it carries out it records (appliedInstructions).
+ * newer; and each one-off is carried out once. A one-off dated no later than this
+ * node took the app (appPlacements) is already done: the copy here did not exist
+ * when it was given. What the node carries out it records (appliedInstructions).
  */
 
 /**
@@ -95,7 +98,65 @@ async function applyRunState(name) {
   return { applied };
 }
 
+/**
+ * Restart what runs of the app, or of one of its components, leaving what its
+ * owner stopped stopped.
+ * @param {{name: string}} app
+ * @param {string|null} component
+ * @returns {Promise<void>}
+ */
+async function bounce(app, component) {
+  await appController.restartUnlessStopped(component === null ? app.name : `${component}_${app.name}`);
+}
+
+// How each one-off is carried out. A restart's run state is applyRunState's; what is
+// left of it here is the bounce of what still runs.
+const ONE_OFFS = Object.freeze({
+  restart: bounce,
+  bounce,
+});
+
+/**
+ * Carry out once each one-off instruction this node holds for an app and has not
+ * carried out, and record it.
+ * @param {string} name - the app, in any case
+ * @returns {Promise<{applied: number}>} how many were carried out
+ * @throws OperationRefusedError while another operation holds the app
+ */
+async function applyOneOffs(name) {
+  const app = await appInstructions.registeredApp(name);
+  if (!app) return { applied: 0 };
+  const record = await appInstructionStore.instructionRecord(app.name);
+  if (!record || record.registration !== app.registration) return { applied: 0 };
+  const placedAt = (await appPlacements.placementsOf([app.name])).get(app.name)?.getTime();
+  if (placedAt === undefined) return { applied: 0 };
+  const { ids } = await appController.operatorTargetIds(app.name);
+  const components = ids.map(componentOf);
+  const done = await appliedInstructions.appliedFor(app.name, app.registration);
+  const parts = [[null, record.app, done.app], ...Object.entries(record.components ?? {}).map(([component, part]) => [component, part, done.components?.[component]])];
+  let applied = 0;
+  // eslint-disable-next-line no-restricted-syntax
+  for (const [component, part, partDone] of parts) {
+    // eslint-disable-next-line no-restricted-syntax
+    for (const kind of Object.keys(ONE_OFFS)) {
+      const entry = part?.[kind];
+      if (!entry || entry.date <= (partDone?.[kind] ?? 0)) continue;
+      // A one-off given before this node took the app, or for a component it does not
+      // have, is done here by doing nothing.
+      if (entry.date > placedAt && (component === null || components.includes(component))) {
+        // eslint-disable-next-line no-await-in-loop
+        await ONE_OFFS[kind](app, component);
+        applied += 1;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await appliedInstructions.markApplied(app.name, app.registration, component, kind, entry.date);
+    }
+  }
+  return { applied };
+}
+
 module.exports = {
+  applyOneOffs,
   applyRunState,
   componentOf,
   instructedRunState,
