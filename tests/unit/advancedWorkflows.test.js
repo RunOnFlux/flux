@@ -12,7 +12,7 @@ const axios = require('axios');
 const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
+const { authOf } = require('../../ZelBack/src/services/utils/privileges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const { InstallOutcome } = require('../../ZelBack/src/services/utils/installOutcome');
@@ -260,17 +260,6 @@ describe('advancedWorkflows tests', () => {
     // The gate IS the policy: appownerorfluxteam refuses the node operator, and a
     // forced redeploy rm -rf's the component's volume, so admitting them here
     // would be the way around the appremove gate that already refuses them.
-    it('gates a component redeploy on the privilege that refuses the node operator', async () => {
-      req.params.appname = 'myapp';
-      req.params.component = 'frontend';
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await advancedWorkflows.redeployComponentAPI(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-    });
 
     it('should handle force parameter from query string', async () => {
       req.params.appname = 'myapp';
@@ -316,17 +305,6 @@ describe('advancedWorkflows tests', () => {
         setHeader: sinon.stub(),
         writableEnded: false,
       };
-    });
-
-    it('gates a redeploy on the privilege that refuses the node operator', async () => {
-      req.params.appname = 'myapp';
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await advancedWorkflows.redeployAPI(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
     });
 
     it('hands a global redeploy its share for this node, which runs in process', async () => {
@@ -6136,15 +6114,6 @@ describe('advancedWorkflows tests', () => {
     // node operator - so the string this asks for is the whole of the policy. An
     // archive of a customer's volume is theirs, and taking one off the node is
     // not their host's to order.
-    it('gates a backup on the privilege that refuses the node operator', async () => {
-      verificationHelper.verifyPrivilege.resolves(false);
-      const req = backupReq();
-
-      await advancedWorkflows.appendBackupTask(req, makeRes());
-
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-      sinon.assert.notCalled(IOUtils.createTarGz);
-    });
   });
 
   describe('appendRestoreTask tests', () => {
@@ -7147,15 +7116,6 @@ describe('advancedWorkflows tests', () => {
     // node operator - so the string this asks for is the whole of the policy. A
     // restore overwrites a customer's volume from an archive the caller names,
     // which makes it the most destructive of the file verbs, not the mildest.
-    it('gates a restore on the privilege that refuses the node operator', async () => {
-      verificationHelper.verifyPrivilege.resolves(false);
-      const req = restoreReq();
-
-      await advancedWorkflows.appendRestoreTask(req, makeRes());
-
-      sinon.assert.calledOnceWithExactly(verificationHelper.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-      sinon.assert.notCalled(IOUtils.getVolumeInfo);
-    });
   });
 
   describe('a soft redeploy replaces the app in place', () => {

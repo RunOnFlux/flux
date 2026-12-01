@@ -3,7 +3,7 @@
 // A request that REACHED a handler is answered in the body, at HTTP 200, in the
 // shapes below - including when the answer is a failure. A refusal that happens
 // BEFORE a handler runs is answered with a wire status: the middlewares
-// (requireHttps 403, routeGuards 503/400), a body the server will not read
+// (requireHttps 403, routeGuards 503/400), a body its route will not read
 // (requestBody: 400 unparseable, 413 too large, 415 an unsupported type), a
 // resource that does not exist to be addressed (fluxEventBus 404).
 //

@@ -22,6 +22,7 @@ describe('peerNotification tests', () => {
   let announceCycle;
   let findOneInDatabaseStub;
   let placementsOfStub;
+  let instructionReportStub;
   let waitForBackfillStub;
   let waitForLocalSocketAddressStub;
   let getKnownLocalSocketAddressStub;
@@ -129,6 +130,7 @@ describe('peerNotification tests', () => {
     },
     '../utils/nodeSigner': { nodeSigner: nodeSignerStub },
     '../appManagement/appPlacements': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
+    '../appInstructions/instructionReport': { instructionReport: (...args) => instructionReportStub(...args) },
     '../../lib/log': logStub,
   });
 
@@ -143,6 +145,7 @@ describe('peerNotification tests', () => {
     // every installed app has a record unless a test says otherwise
     placementsOfStub = sinon.stub().callsFake(async (names) => new Map(names.map((name) => [name, new Date('2026-09-01T00:00:00.000Z')])));
     enqueueAllStub = sinon.stub().resolves();
+    instructionReportStub = sinon.stub().resolves({});
     waitForBootDrainSettledStub = sinon.stub().resolves();
     waitForBackfillStub = sinon.stub().resolves();
     waitForLocalSocketAddressStub = sinon.stub().resolves('192.168.1.1:16127');
@@ -372,6 +375,28 @@ describe('peerNotification tests', () => {
         message.broadcastedAt,
         'stamped at the send, so the message claims to be newer than it is',
       ).to.equal(1000);
+    });
+
+    describe('what this node reports of each app\'s instructions', () => {
+      it('adds the app\'s instruction report to its entry', async () => {
+        instructionReportStub.withArgs('app1').resolves({ instructionsApplied: 1796119200000, ownerStopped: ['web'] });
+
+        await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+        const [message] = storeAppRunningMessageStub.firstCall.args;
+        expect(message.apps[0]).to.include({ name: 'app1', instructionsApplied: 1796119200000 });
+        expect(message.apps[0].ownerStopped).to.deep.equal(['web']);
+      });
+
+      it('announces an app whose report cannot be read without it, and says so', async () => {
+        instructionReportStub.rejects(new Error('database unavailable'));
+
+        await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+        const [message] = storeAppRunningMessageStub.firstCall.args;
+        expect(message.apps[0]).to.have.all.keys('name', 'hash', 'runningSince');
+        sinon.assert.calledWithMatch(logStub.warn, /announced without its instruction report/);
+      });
     });
 
     describe('when this node took each app', () => {

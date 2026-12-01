@@ -6,9 +6,11 @@ const { ObjectId, Collection } = require('mongodb');
 const proxyquire = require('proxyquire');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised');
+const { APP_INSTRUCTION_LINE, buildLine } = require('@runonflux/flux-spec');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
+const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
+const verificationHelperUtils = require('../../ZelBack/src/services/verificationHelperUtils');
 const appMessageChain = require('../../ZelBack/src/services/utils/appMessageChain');
 // eslint-disable-next-line no-unused-vars
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
@@ -23,6 +25,12 @@ const { requireMongo, releaseMongo } = require('./dbTestHelper');
 const unpaidAdmission = require('../../ZelBack/src/services/appMessaging/unpaidAdmission');
 
 chai.use(chaiAsPromised);
+
+const OWNER_ID = '0x2cfd8a12c3c2f71cf05ebdee6a8e57f99f4e6393';
+// An app instruction line; the record reads only its signer.
+const instructionLine = (fluxid, change, date) => buildLine(APP_INSTRUCTION_LINE, {
+  network: 'mainnet', fluxid, app: 'app', registration: 'a'.repeat(64), change, date,
+});
 
 describe('registryManager tests', () => {
   before(requireMongo);
@@ -195,6 +203,53 @@ describe('registryManager tests', () => {
       const decision = await apply(update.appSpecifications, [update], 1010);
 
       expect(decision).to.include({ applied: false, reason: 'notInForce', governingHash: 'aa' });
+    });
+
+    describe('the app\'s instructions', () => {
+      const instructionRecords = () => database.collection(config.database.appsglobal.collections.appInstructions);
+      const counted = (hash, type, owner, height) => ({
+        hash, type, height, timestamp: height, appSpecifications: { name, hash, height, owner, expire: 100 },
+      });
+      const TEAM = '0x3333333333333333333333333333333333333333';
+      const instruct = (registration, owner, signer, change, date) => appInstructionStore.recordInstruction(
+        {
+          signer, app: name, registration, component: null, change, force: false, date,
+        },
+        { line: instructionLine(signer, change, date), sig: `sig ${date}` },
+        { name, owner },
+      );
+
+      beforeEach(async () => {
+        await instructionRecords().deleteMany({});
+      });
+
+      it('an update by the same owner keeps them', async () => {
+        const registration = counted('r1', 'fluxappregister', 'alice', 900);
+        const update = counted('u1', 'fluxappupdate', 'alice', 1000);
+        await instruct('r1', 'alice', OWNER_ID, 'stopped', 5);
+        await apply(update.appSpecifications, [registration, update], 1010);
+        expect((await appInstructionStore.instructionRecord(name)).app.runState.date).to.equal(5);
+      });
+
+      it('a transfer keeps only the flux team\'s, for the new owner', async () => {
+        const registration = counted('r1', 'fluxappregister', 'alice', 900);
+        const transfer = counted('u1', 'fluxappupdate', 'bob', 1000);
+        sinon.stub(verificationHelperUtils, 'fluxSupportTeamZelids').returns([TEAM]);
+        await instruct('r1', 'alice', OWNER_ID, 'stopped', 5);
+        await instruct('r1', 'alice', TEAM, 'restart', 6);
+        await apply(transfer.appSpecifications, [registration, transfer], 1010);
+        const held = await appInstructionStore.instructionRecord(name);
+        expect(held.owner).to.equal('bob');
+        expect(held.app).to.have.all.keys('restart');
+      });
+
+      it('a registration of the name again ends them', async () => {
+        const first = counted('r1', 'fluxappregister', 'alice', 900);
+        const again = counted('r2', 'fluxappregister', 'alice', 1000);
+        await instruct('r1', 'alice', OWNER_ID, 'stopped', 5);
+        await apply(again.appSpecifications, [first, again], 1010);
+        expect(await appInstructionStore.instructionRecord(name)).to.equal(null);
+      });
     });
 
     it('leaves a row that already holds the message', async () => {
@@ -995,72 +1050,41 @@ describe('registryManager tests', () => {
     // calledOnceWithExactly pins the count as well as the string: a second check
     // beside this one is how a wider path gets re-admitted, and it would fail
     // here.
-    it('gates a decrypted enterprise spec on the owner, and nobody else', async () => {
-      const collection = config.database.appsglobal.collections.appsInformation;
-      await dbHelper.insertOneToDatabase(database, collection, {
-        name: 'EntSpecApp',
-        version: 8,
-        enterprise: 'encrypted-blob',
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        compose: [],
-        hash: 'entspechash',
-        height: 100,
-      });
-
-      const req = {
-        params: { appname: 'EntSpecApp', decrypt: 'true' },
-        query: {},
-        headers: { 'enterprise-key': 'session-key' },
-      };
-      const res = { json: sinon.fake((param) => param) };
-
-      // Reaching the gate needs the spec to decrypt, and checkAndDecryptAppSpecs
-      // refuses outright off Arcane. It and the formatter it feeds are the only
-      // two substitutions; everything else is the real module.
-      const verifyPrivilege = sinon.stub().resolves(false);
-      const subject = proxyquire('../../ZelBack/src/services/appDatabase/registryManager', {
-        '../utils/enterpriseHelper': { checkAndDecryptAppSpecs: async (spec) => spec },
-        '../utils/appUtilities': { specificationFormatter: (spec) => spec },
-        '../verificationHelper': { verifyPrivilege },
-      });
-
-      await subject.getApplicationSpecificationAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER, authOf(req), { appName: 'EntSpecApp' });
-    });
   });
 
   describe('the app a spec request is authorised against', () => {
-    // Authorised against the app the lookup returned, not against a name cut out
-    // of the request: an owner of one app must not be able to read another's by
-    // spelling a name the two lookups read differently.
-    it('asks about the name of the spec it found, whatever spelling the request used', async () => {
+    // The router authorises a request for an app's decrypted specification against
+    // the owner of the name in its URL (a container name reduced to the app), and the
+    // handler answers with the specification that name finds. For every spelling the
+    // two must be one app, or the owner of one reads the other's.
+    it('never admits, for any spelling, an owner other than the owner of the spec that spelling answers', async () => {
       const collection = config.database.appsglobal.collections.appsInformation;
+      // A name another app's name begins with, stored first.
       await dbHelper.insertOneToDatabase(database, collection, {
-        name: 'EntSpecOwnerApp',
-        version: 8,
-        enterprise: 'encrypted-blob',
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        compose: [],
-        hash: 'entspecownerhash',
-        height: 100,
+        name: 'EntSpecOwnerAppTwo', version: 8, enterprise: 'blob', owner: '1GgEVvNjMdwKczaJmjNKB4VWjHDW2fvTnD', compose: [], hash: 'h0', height: 100,
       });
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: 1000 } });
-      const verifyPrivilege = sinon.stub().resolves(false);
+      await dbHelper.insertOneToDatabase(database, collection, {
+        name: 'EntSpecOwnerApp', version: 8, enterprise: 'blob', owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', compose: [], hash: 'h1', height: 100,
+      });
+      await dbHelper.insertOneToDatabase(database, collection, {
+        name: 'OtherOwnerApp', version: 8, enterprise: 'blob', owner: '1ZPTkF4cUShB9cWqGJE8gPBnWbJbnRQpfR', compose: [], hash: 'h2', height: 100,
+      });
       const subject = proxyquire('../../ZelBack/src/services/appDatabase/registryManager', {
         '../utils/enterpriseHelper': { checkAndDecryptAppSpecs: async (spec) => spec },
         '../utils/appUtilities': { specificationFormatter: (spec) => spec },
-        '../verificationHelper': { verifyPrivilege },
       });
-      const req = {
-        params: { appname: 'entspecownerapp', decrypt: 'true' },
-        query: {},
-        headers: { 'enterprise-key': 'session-key' },
-      };
-
-      await subject.getApplicationSpecificationAPI(req, { json: sinon.fake() });
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER, authOf(req), { appName: 'EntSpecOwnerApp' });
+      const routerName = (spelling) => spelling.split('_')[1] || spelling;
+      const spellings = ['EntSpecOwnerApp', 'entspecownerapp', 'ENTSPECOWNERAPP', 'EntSpecOwnerApp|OtherOwnerApp',
+        '.*', 'EntSpec.*', 'fluxweb_EntSpecOwnerApp', 'fluxweb_OtherOwnerApp', 'OtherOwnerApp'];
+      const wrong = [];
+      for (const spelling of spellings) {
+        // eslint-disable-next-line no-await-in-loop
+        const spec = await subject.getApplicationSpecifications(spelling);
+        // eslint-disable-next-line no-await-in-loop
+        const owner = await subject.getApplicationOwner(routerName(spelling));
+        if (owner !== null && spec && owner !== spec.owner) wrong.push(`${spelling}: authorised for ${owner}, answers ${spec.name}`);
+      }
+      expect(wrong).to.deep.equal([]);
     });
 
     it('finds nothing for a name that is an alternation of two apps', async () => {
@@ -1120,16 +1144,6 @@ describe('registryManager tests', () => {
 
     // fluxteam, not appownerorfluxteam: the owner reads the specification itself,
     // and the node operator is not a party to a customer's app at all.
-    it('is refused to anyone the flux-team privilege refuses', async () => {
-      const verifyPrivilege = sinon.stub().resolves(false);
-      const req = { params: { appname: 'NamesApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-
-      await subjectWithPrivilege(verifyPrivilege).getApplicationComponentNamesAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.FLUX_TEAM, authOf(req));
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-    });
 
     it('answers with component names and their election mode', async () => {
       const req = { params: { appname: 'NamesApp' }, query: {} };
@@ -1185,29 +1199,6 @@ describe('registryManager tests', () => {
     // supplies, and nothing is stripped from it, so it discloses more of a
     // customer's enterprise app than the decrypt endpoint above. Same privilege
     // for the same reason: the owner alone.
-    it('gates a spec upgrade on the owner, and nobody else', async () => {
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({
-        data: { synced: true, height: 1000 },
-      });
-      const collection = config.database.appsglobal.collections.appsInformation;
-      await dbHelper.insertOneToDatabase(database, collection, {
-        name: 'UpgradeSpecApp',
-        version: 3,
-        owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
-        repotag: 'test/app:latest',
-        hash: 'upgradespechash',
-        height: 100,
-      });
-
-      const req = { params: { appname: 'UpgradeSpecApp' }, query: {}, headers: {} };
-      const res = { json: sinon.fake((param) => param) };
-
-      const verifyPrivilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await registryManager.updateApplicationSpecificationAPI(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER, authOf(req), { appName: 'UpgradeSpecApp' });
-    });
   });
 
   describe('availableApps when the database does not answer', () => {
@@ -1380,6 +1371,25 @@ describe('registryManager tests', () => {
 
     const spec = (name, hash, height, expire) => ({
       name, owner, version: 3, hash, height, expire,
+    });
+
+    it('should end the instructions of an app it expires, and keep a live app\'s', async () => {
+      await database.collection(config.database.appsglobal.collections.appInstructions).deleteMany({});
+      await database.collection(appsInformation).insertMany([spec('DeadApp', 'd', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)]);
+      const instruct = (appName) => appInstructionStore.recordInstruction(
+        {
+          signer: OWNER_ID, app: appName, registration: 'r', component: null, change: 'stopped', force: false, date: 5,
+        },
+        { line: instructionLine(OWNER_ID, 'stopped', 5), sig: 'sig 5' },
+        { name: appName, owner },
+      );
+      await instruct('DeadApp');
+      await instruct('LiveApp');
+
+      await registryManager.expireGlobalApplications();
+
+      expect(await appInstructionStore.instructionRecord('DeadApp')).to.equal(null);
+      expect(await appInstructionStore.instructionRecord('LiveApp')).to.not.equal(null);
     });
 
     it('should expire an app past its expiry and keep a live one', async () => {
@@ -1603,6 +1613,24 @@ describe('registryManager tests', () => {
       await localRemovalQueue.drained();
       expect(removed).to.deep.equal(['GoneApp', 'OtherGoneApp']);
       localRemovalQueue.setRemover(null);
+    });
+
+    it('should end the instructions of every app the rebuilt registry does not hold', async () => {
+      rebuildStub.resolves([]);
+      sinon.stub(localRemovalQueue, 'queueRemovals');
+      await database.collection(config.database.appsglobal.collections.appInstructions).deleteMany({});
+      await database.collection(config.database.appsglobal.collections.appsInformation).deleteMany({ name: 'GoneApp' });
+      await appInstructionStore.recordInstruction(
+        {
+          signer: OWNER_ID, app: 'GoneApp', registration: 'r', component: null, change: 'stopped', force: false, date: 5,
+        },
+        { line: instructionLine(OWNER_ID, 'stopped', 5), sig: 'sig 5' },
+        { name: 'GoneApp', owner: 'alice' },
+      );
+
+      expect(await registryManager.reindexGlobalAppsInformation()).to.equal(true);
+
+      expect(await appInstructionStore.instructionRecord('GoneApp')).to.equal(null);
     });
 
     it('should resolve with nothing to remove', async () => {

@@ -3,7 +3,7 @@ const chaiAsPromised = require('chai-as-promised');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 const os = require('node:os');
 const nodePath = require('node:path');
 const realFs = require('node:fs/promises');
@@ -16,7 +16,6 @@ describe('volumeSession tests', () => {
   const MOUNT = `${APPS_FOLDER}fluxcomp_myapp`;
 
   let deviceHelperStub;
-  let verificationHelperStub;
   let IOUtilsStub;
   let syncthingServiceStub;
   let fsStub;
@@ -32,7 +31,6 @@ describe('volumeSession tests', () => {
 
   beforeEach(() => {
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([mountRow(MOUNT)]) };
-    verificationHelperStub = { verifyPrivilege: sinon.stub().resolves(true) };
     IOUtilsStub = {
       getFolderSize: sinon.stub().resolves(1000),
       getFileSize: sinon.stub().resolves(500),
@@ -44,7 +42,6 @@ describe('volumeSession tests', () => {
 
     volumeSession = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
       '../deviceHelper': deviceHelperStub,
-      '../verificationHelper': verificationHelperStub,
       '../IOUtils': IOUtilsStub,
       '../utils/pathSecurity': pathSecurity,
       '../utils/appConstants': {
@@ -110,10 +107,6 @@ describe('volumeSession tests', () => {
         .to.be.rejectedWith('Application volume not found');
     });
 
-    it('does not authorise - that is openVolume\'s job', async () => {
-      await volumeSession.resolveVolumeMount('myapp', 'comp');
-      expect(verificationHelperStub.verifyPrivilege.called).to.equal(false);
-    });
   });
 
   describe('openVolume', () => {
@@ -165,30 +158,6 @@ describe('volumeSession tests', () => {
       });
     });
 
-    it('authorises before resolving anything', async () => {
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      await expect(volumeSession.openVolume(reqFor())).to.be.rejectedWith('Unauthorized');
-      // no lookup happened on the way to the refusal
-      expect(deviceHelperStub.listMountedFilesystems.called).to.equal(false);
-    });
-
-    it('refuses with the shape errUnauthorizedMessage has always produced', async () => {
-      // These handlers used to call errUnauthorizedMessage directly. They throw
-      // now, and a client checking data.code === 401 must not notice.
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      const error = await volumeSession.openVolume(reqFor()).catch((e) => e);
-
-      expect(error.message).to.equal('Unauthorized. Access denied.');
-      expect(error.name).to.equal('Unauthorized');
-      expect(error.code).to.equal(401);
-    });
-
-    it('checks ownership of the app actually named in the request', async () => {
-      const req = reqFor('myapp', 'comp');
-      await volumeSession.openVolume(req);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-    });
-
     it('carries the authenticated identity as the session owner', async () => {
       // The one link in the chain nothing else pins. The session's owner is
       // what the job registry scopes reads and cancels by, and a null owner
@@ -197,6 +166,16 @@ describe('volumeSession tests', () => {
       // on null. Production is safe only because this assignment holds.
       const req = reqFor();
       req.headers = { zelidauth: { zelid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC' } };
+
+      const vol = await volumeSession.openVolume(req);
+
+      expect(vol.owner).to.equal('1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC');
+    });
+
+    it('carries a session caller\'s Flux ID as the session owner', async () => {
+      const req = reqFor();
+      req.headers = {};
+      req.sessionCaller = new SessionCaller({ fluxid: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', team: false });
 
       const vol = await volumeSession.openVolume(req);
 
@@ -609,7 +588,6 @@ describe('volumeSession tests', () => {
       deviceHelperStub.listMountedFilesystems = sinon.stub().resolves([mountRow(mount)]);
       const onDisk = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
         '../deviceHelper': deviceHelperStub,
-        '../verificationHelper': verificationHelperStub,
         '../IOUtils': IOUtilsStub,
         '../utils/pathSecurity': pathSecurity,
         '../utils/appConstants': {
@@ -712,7 +690,6 @@ describe('volumeSession tests', () => {
       const linkedMount = nodePath.join(linkedApps, 'fluxcomp_myapp');
       const behindLink = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
         '../deviceHelper': { listMountedFilesystems: sinon.stub().resolves([mountRow(linkedMount)]) },
-        '../verificationHelper': verificationHelperStub,
         '../IOUtils': IOUtilsStub,
         '../utils/pathSecurity': pathSecurity,
         '../utils/appConstants': {
@@ -752,7 +729,6 @@ describe('volumeSession tests', () => {
       // The real node:fs/promises, so a symlink on disk is what answers.
       const onDisk = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
         '../deviceHelper': deviceHelperStub,
-        '../verificationHelper': verificationHelperStub,
         '../IOUtils': IOUtilsStub,
         '../utils/pathSecurity': pathSecurity,
         '../utils/appConstants': {

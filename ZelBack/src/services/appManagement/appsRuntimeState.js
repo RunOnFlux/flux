@@ -125,6 +125,10 @@ async function setFields(rawIdentifier, fields) {
  * @param {boolean} [opts.force] A hard kill, not a graceful stop.
  * @param {boolean} [opts.asPrimary] This node runs the component, or is
  *   committed to running it, as it is stopped.
+ * @param {number} [opts.at] When the owner's change was made, ms: an app
+ *   instruction's date, or this node's clock for a command to this node. Kept
+ *   as `operatorChangedAt`, which an app instruction dated earlier does not
+ *   override; a write without it, which no owner made, leaves the time held.
  */
 async function setOperatorStopped(identifier, stopped, opts = {}) {
   // No catch: the lock is the contract that the reconciler will not restart the
@@ -133,6 +137,7 @@ async function setOperatorStopped(identifier, stopped, opts = {}) {
   // Either way the lock moves, a start waiting on the election is settled: a
   // stop withdraws it, and a lifted lock has nothing left to wait for.
   const fields = { operatorStopped: stopped, operatorStartRequested: false };
+  if (opts.at !== undefined) fields.operatorChangedAt = opts.at;
   if (stopped) {
     // A hard kill skips the graceful shutdown window. Durable, so a crash between
     // the write and the stop cannot quietly downgrade "kill now" to a drain that
@@ -191,13 +196,14 @@ async function operatorStoppedOrThrow(rawIdentifier) {
  * reason: an unread lock answered as none would lift it.
  *
  * @param {string} rawIdentifier
+ * @param {{at?: number}} [options] - when the owner asked, ms (setOperatorStopped's `at`)
  * @returns {Promise<boolean>} Whether a lock was found and its start recorded.
  */
-async function requestOperatorStart(rawIdentifier) {
+async function requestOperatorStart(rawIdentifier, { at } = {}) {
   const identifier = canonical(rawIdentifier);
   const state = await readLock(identifier);
   if (state?.operatorStopped !== true) return false;
-  await setFields(identifier, { operatorStartRequested: true });
+  await setFields(identifier, { operatorStartRequested: true, ...(at === undefined ? {} : { operatorChangedAt: at }) });
   return true;
 }
 
@@ -428,6 +434,28 @@ async function operatorHeldIdentifiers() {
     { projection: { _id: 0, identifier: 1 } },
   );
   return docs.map((doc) => doc.identifier).filter(Boolean);
+}
+
+/**
+ * The stop lock of each component of an app on this node: whether its owner stopped
+ * it, and when the lock last changed. Read by the app's name, so an app whose
+ * specification is sealed answers too.
+ * @param {string} appName - as the app is installed; app names are letters and digits
+ * @returns {Promise<Array<{component: string, stopped: boolean, changedAt: number|null}>>}
+ *   `component` is the app's name for an app of one component
+ */
+async function operatorLocksOf(appName) {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier: { $regex: `^([a-zA-Z0-9]+_)?${appName}$` } },
+    { projection: { _id: 0, identifier: 1, operatorStopped: 1, operatorChangedAt: 1 } },
+  );
+  return docs.map((doc) => ({
+    component: doc.identifier.includes('_') ? doc.identifier.slice(0, doc.identifier.indexOf('_')) : doc.identifier,
+    stopped: doc.operatorStopped === true,
+    changedAt: Number.isSafeInteger(doc.operatorChangedAt) ? doc.operatorChangedAt : null,
+  }));
 }
 
 /**
@@ -927,6 +955,7 @@ module.exports = {
   setRestoreScanned,
   setRestoreUnfinished,
   operatorHeldIdentifiers,
+  operatorLocksOf,
   recordRestart,
   requestRestart,
   recordRestartGeneration,

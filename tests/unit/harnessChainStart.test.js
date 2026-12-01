@@ -93,6 +93,7 @@ describe('harness chain start', () => {
     'fluxapps.hashSyncFallbackRecheckBlocks',
   ]);
 
+
   // Whole tree, from the root: deterministicNodesStart (558000) is top-level and
   // is never reached by a scan that descends only fluxapps and daemon.
   const gates = (config) => {

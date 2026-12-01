@@ -3,7 +3,6 @@ const sinon = require('sinon');
 const axios = require('axios');
 const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const appController = require('../../ZelBack/src/services/appManagement/appController');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const appInspector = require('../../ZelBack/src/services/appManagement/appInspector');
@@ -18,6 +17,7 @@ const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const log = require('../../ZelBack/src/lib/log');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 
 describe('appController tests', () => {
   after(releaseMongo);
@@ -108,6 +108,16 @@ describe('appController tests', () => {
       sinon.assert.calledOnceWithExactly(appsRuntimeState.setRestoreUnfinished, 'TestApp', false);
     });
 
+    it('dates the owner\'s start by this node\'s clock, the time an app instruction dated earlier does not override', async () => {
+      sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+      verificationHelperStub.resolves(true);
+      stubInstalledApp({ name: 'TestApp', version: 3 });
+
+      await appController.appStart({ params: { appname: 'TestApp' }, query: {} }, { json: sinon.fake() });
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'TestApp', false, { force: false, at: 1_800_000_000_000 });
+    });
+
     it('leaves no record behind on a start when there was none', async () => {
       verificationHelperStub.resolves(true);
       stubInstalledApp({ name: 'TestApp', version: 3 });
@@ -162,24 +172,6 @@ describe('appController tests', () => {
       const result = res.json.firstCall.args[0];
       expect(result.status).to.equal('error');
       expect(result.data.message).to.include('No Flux App specified');
-    });
-
-    it('should return unauthorized if user not authorized', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = {
-        params: { appname: 'TestApp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.fake((param) => param),
-      };
-
-      await appController.appStart(req, res);
-
-      const result = res.json.firstCall.args[0];
-      expect(result.status).to.equal('error');
-      expect(result.data.code).to.equal(401);
     });
 
     it('should handle component start for component names', async () => {
@@ -287,7 +279,7 @@ describe('appController tests', () => {
 
         await appController.appStart({ params: { appname: 'GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp');
+        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp', { at: sinon.match.number });
         expect(appsRuntimeState.setOperatorStopped.args.map((args) => args[0]), 'locks lifted by the start').to.deep.equal(['db_GApp', 'web_GApp']);
         const intents = publish.args.filter(([name]) => name === 'app:operatorIntent').map(([, data]) => [data.identifier, data.awaitsElection]);
         expect(intents).to.deep.equal([['db_GApp', false], ['game_GApp', true], ['web_GApp', false]]);
@@ -299,8 +291,8 @@ describe('appController tests', () => {
 
         await appController.appStart({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp');
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', false, { force: false });
+        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp', { at: sinon.match.number });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', false, { force: false, at: sinon.match.number });
       });
 
       it('leaves the lock of a v1-3 g: app to the election too', async () => {
@@ -308,7 +300,7 @@ describe('appController tests', () => {
 
         await appController.appStart({ params: { appname: 'OldG' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'OldG');
+        sinon.assert.calledOnceWithExactly(requestOperatorStart, 'OldG', { at: sinon.match.number });
         sinon.assert.notCalled(appsRuntimeState.setOperatorStopped);
       });
 
@@ -339,7 +331,7 @@ describe('appController tests', () => {
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
         sinon.assert.notCalled(requestOperatorStart);
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       it('takes the lock as the primary\'s on a node committed to running it whose container is down', async () => {
@@ -350,7 +342,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       it('takes the lock as the primary\'s on a node becoming the primary, before it is committed', async () => {
@@ -362,7 +354,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       it('takes the lock as not the primary\'s on a node that neither runs it nor is committed to', async () => {
@@ -373,7 +365,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'game_GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: false });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'game_GApp', true, { force: false, asPrimary: false, at: sinon.match.number });
       });
 
       it('records nothing about the primary on the components the election does not decide', async () => {
@@ -382,9 +374,11 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
+        const { at } = appsRuntimeState.setOperatorStopped.firstCall.args[2];
+        expect(at).to.be.a('number');
         const options = Object.fromEntries(appsRuntimeState.setOperatorStopped.args.map(([id, , opts]) => [id, opts]));
         expect(options).to.deep.equal({
-          web_GApp: { force: false }, game_GApp: { force: false, asPrimary: true }, db_GApp: { force: false },
+          web_GApp: { force: false, at }, game_GApp: { force: false, asPrimary: true, at }, db_GApp: { force: false, at },
         });
       });
     });
@@ -423,9 +417,11 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'Twin' }, query: {} }, { json: sinon.fake((param) => param) });
 
+        const { at } = appsRuntimeState.setOperatorStopped.firstCall.args[2];
+        expect(at).to.be.a('number');
         const options = Object.fromEntries(appsRuntimeState.setOperatorStopped.args.map(([id, , opts]) => [id, opts]));
         expect(options).to.deep.equal({
-          db_Twin: { force: false, asPrimary: true }, cache_Twin: { force: false }, web_Twin: { force: false, asPrimary: true },
+          db_Twin: { force: false, asPrimary: true, at }, cache_Twin: { force: false, at }, web_Twin: { force: false, asPrimary: true, at },
         });
       });
 
@@ -437,7 +433,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'web_Twin' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: true });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: true, at: sinon.match.number });
       });
 
       // Canary for the test above: on a node holding none of the app the same
@@ -450,7 +446,7 @@ describe('appController tests', () => {
 
         await appController.appStop({ params: { appname: 'web_Twin' }, query: {} }, { json: sinon.fake((param) => param) });
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: false });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setOperatorStopped, 'web_Twin', true, { force: false, asPrimary: false, at: sinon.match.number });
       });
     });
 
@@ -501,15 +497,6 @@ describe('appController tests', () => {
     // operator - so which of the two is asked for is the whole of the policy. What
     // each admits is pinned in verificationHelperUtils.test.js; this pins the hop.
     // calledOnceWithExactly, so a second and wider check beside it fails too.
-    it('gates a start on the privilege that refuses the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appStart(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 
   describe('appStop tests', () => {
@@ -659,7 +646,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appStop(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: false, at: sinon.match.number });
       sinon.assert.notCalled(dockerService.appDockerStop);
     });
 
@@ -703,15 +690,6 @@ describe('appController tests', () => {
     // operator - so which of the two is asked for is the whole of the policy. What
     // each admits is pinned in verificationHelperUtils.test.js; this pins the hop.
     // calledOnceWithExactly, so a second and wider check beside it fails too.
-    it('gates a stop on the privilege that refuses the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appStop(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 
 
@@ -763,16 +741,6 @@ describe('appController tests', () => {
   });
 
   describe('componentStates tests', () => {
-    it('refuses a caller who is neither the owner nor the Flux team', async () => {
-      verificationHelperStub.resolves(false);
-      const res = { json: sinon.fake((param) => param) };
-
-      await appController.componentStates({ params: { appname: 'TestApp' }, query: {} }, res);
-
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-      expect(verificationHelperStub.firstCall.args[0]).to.equal(Privilege.APP_OWNER_OR_FLUX_TEAM);
-      expect(verificationHelperStub.firstCall.args[2]).to.deep.equal({ appName: 'TestApp' });
-    });
 
     it('answers, for each component here, whether it runs and why it does not', async () => {
       verificationHelperStub.resolves(true);
@@ -936,24 +904,6 @@ describe('appController tests', () => {
       sinon.assert.calledWith(appsRuntimeState.requestRestart, 'Component2_ComposedApp');
     });
 
-    it('should return unauthorized if user not authorized', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = {
-        params: { appname: 'TestApp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.fake((param) => param),
-      };
-
-      await appController.appRestart(req, res);
-
-      const result = res.json.firstCall.args[0];
-      expect(result.status).to.equal('error');
-      expect(result.data.code).to.equal(401);
-    });
-
     // A restart is an explicit "make it run": it clears the durable operator stop
     // lock with the same scope as appStart. Without it, stop -> restart leaves the
     // lock set and the reconciler silently re-stops the app at its next trigger.
@@ -966,7 +916,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'TestApp', false, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'TestApp', false, { force: false, at: sinon.match.number });
       // Both land inside one applyIntent slot, so a pass can never read the
       // cleared lock without the raised generation and leave the container alone.
       sinon.assert.callOrder(setOperatorStopped, appsRuntimeState.requestRestart);
@@ -986,8 +936,8 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', false, { force: false });
-      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', false, { force: false });
+      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', false, { force: false, at: sinon.match.number });
+      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', false, { force: false, at: sinon.match.number });
     });
 
     it('clears only the named component lock on a component restart', async () => {
@@ -999,7 +949,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component1_ComposedApp', false, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component1_ComposedApp', false, { force: false, at: sinon.match.number });
     });
 
     // A synced component the election holds elsewhere still gets its lock lifted -
@@ -1013,7 +963,7 @@ describe('appController tests', () => {
 
       await appController.appRestart({ params: { appname: 'GApp' }, query: {} }, { json: sinon.fake((param) => param) });
 
-      sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp');
+      sinon.assert.calledOnceWithExactly(requestOperatorStart, 'game_GApp', { at: sinon.match.number });
       sinon.assert.notCalled(setOperatorStopped);
       sinon.assert.calledOnceWithExactly(appsRuntimeState.requestRestart, 'game_GApp');
     });
@@ -1036,7 +986,7 @@ describe('appController tests', () => {
       const res = { json: sinon.fake((param) => param) };
       await appController.appRestart(req, res);
 
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Gcomp_ComposedApp', false, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Gcomp_ComposedApp', false, { force: false, at: sinon.match.number });
       const result = res.json.firstCall.args[0];
       expect(result.data).to.equal('Application Gcomp_ComposedApp will be restarted: waiting for the election');
       sinon.assert.notCalled(dockerService.appDockerRestart);
@@ -1080,15 +1030,6 @@ describe('appController tests', () => {
     // operator - so which of the two is asked for is the whole of the policy. What
     // each admits is pinned in verificationHelperUtils.test.js; this pins the hop.
     // calledOnceWithExactly, so a second and wider check beside it fails too.
-    it('gates a restart on the privilege that refuses the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appRestart(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 
   describe('appKill tests', () => {
@@ -1114,7 +1055,7 @@ describe('appController tests', () => {
       // A kill is the same desired state as a stop carrying a mode, so the choice
       // of signal sits with the reconciler that stops the container rather than
       // in a handler racing it.
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: true });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'Component_TestApp', true, { force: true, at: sinon.match.number });
       sinon.assert.notCalled(dockerService.appDockerKill);
     });
 
@@ -1167,8 +1108,8 @@ describe('appController tests', () => {
       expect(result.status).to.equal('success');
       // Force reaches every component: a composed app half-killed and half-drained
       // is the failure this covers.
-      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', true, { force: true });
-      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', true, { force: true });
+      sinon.assert.calledWith(setOperatorStopped, 'Component1_ComposedApp', true, { force: true, at: sinon.match.number });
+      sinon.assert.calledWith(setOperatorStopped, 'Component2_ComposedApp', true, { force: true, at: sinon.match.number });
       // A kill goes down in the same reverse order as a stop - it is the same
       // shutdown, without the drain.
       expect(setOperatorStopped.firstCall.args[0]).to.equal('Component2_ComposedApp');
@@ -1239,7 +1180,7 @@ describe('appController tests', () => {
 
       const result = res.json.firstCall.args[0];
       expect(result.data, 'the component must not be refused as uninstalled').to.equal('Application api_EntApp stopped');
-      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'api_EntApp', true, { force: false });
+      sinon.assert.calledOnceWithExactly(setOperatorStopped, 'api_EntApp', true, { force: false, at: sinon.match.number });
     });
 
     // An installed app whose parts cannot be worked out - the spec will not
@@ -1322,27 +1263,6 @@ describe('appController tests', () => {
     // The same privilege its siblings ask for. It refuses the node
     // operator, and ending someone else's app abruptly is not theirs to order
     // any more than starting or stopping it is.
-    it('asks for a privilege that excludes the node operator', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appKill(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
-
-    it('refuses a caller the narrower privilege rejects', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {} };
-      const res = { json: sinon.fake((param) => param) };
-      await appController.appKill(req, res);
-
-      const result = res.json.firstCall.args[0];
-      expect(result.status).to.equal('error');
-      expect(result.data.code).to.equal(401);
-    });
   });
 
   // Pause and unpause were removed: docker reports a paused container as running, so
@@ -1377,27 +1297,6 @@ describe('appController tests', () => {
 
       expect(res.json.firstCall.args[0].status).to.equal('error');
       expect(res.json.firstCall.args[0].data.code).to.equal(410);
-    });
-
-    it('should still refuse an unauthorized caller before saying anything else', async () => {
-      verificationHelperStub.resolves(false);
-
-      const req = { params: { appname: 'TestApp' }, query: {}, headers: {} };
-      const res = { json: sinon.fake(param => param) };
-
-      await appController.appPause(req, res);
-
-      const result = res.json.firstCall.args[0];
-
-      expect(result.status).to.equal('error');
-      // Asserted by identity, not by negation: `not.equal('Deprecated')` is
-      // satisfied by any other error name, including one from an unrelated throw
-      // that never reached the privilege check at all.
-      expect(result.data.name).to.equal('Unauthorized');
-      // The route answers 410 whatever the caller, so the privilege decides only
-      // which refusal they get. It asks for the same one as every other
-      // app-scoped endpoint, so no handler asks for a privilege the operator passes.
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
     });
 
     // Express's default extended query parser turns ?appname=a&appname=b into an
@@ -1535,6 +1434,21 @@ describe('appController tests', () => {
       sinon.assert.calledOnceWithExactly(runHere, 'TestApp', true);
       sinon.assert.calledOnce(axiosStub);
       sinon.assert.calledWith(axiosStub, `http://${otherNode}/apps/redeploy/TestApp/true`);
+    });
+
+    it('runs a grant-authenticated caller\'s command here and sends it to no other node', async () => {
+      sinon.stub(dbHelper, 'findInDatabase').resolves([
+        { ip: thisNode, name: 'TestApp' },
+        { ip: otherNode, name: 'TestApp' },
+      ]);
+      const axiosStub = sinon.stub(axios, 'get').resolves({ status: 200 });
+      const runHere = sinon.stub().resolves();
+      const caller = new SessionCaller({ fluxid: '1Owner', team: false, scope: 'control' });
+
+      await appController.executeAppGlobalCommand('TestApp', 'apprestart', caller, undefined, runHere);
+
+      sinon.assert.calledOnceWithExactly(runHere, 'TestApp', undefined);
+      sinon.assert.notCalled(axiosStub);
     });
 
     it('leaves this node out when the caller gives no share for it', async () => {

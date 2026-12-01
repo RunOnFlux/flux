@@ -1,6 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const crypto = require('node:crypto');
 const { Readable, PassThrough, Writable } = require('node:stream');
 const pathSecurity = require('../../ZelBack/src/services/utils/pathSecurity');
 
@@ -52,6 +53,7 @@ describe('fileSystemManager upload tests', () => {
     };
     req.query = {};
     req.body = {};
+    req.rawBody = body;
     return req;
   };
 
@@ -69,7 +71,6 @@ describe('fileSystemManager upload tests', () => {
       createErrorMessage: sinon.stub().callsFake((message) => ({ status: 'error', data: { message } })),
       errUnauthorizedMessage: sinon.stub().returns({ status: 'error', data: { message: 'Unauthorized' } }),
     },
-    '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
     '../serviceHelper': {
       ensureString: sinon.stub().callsFake((v) => (typeof v === 'string' ? v : JSON.stringify(v))),
       ensureObject: sinon.stub().callsFake((v) => (typeof v === 'object' && v !== null ? v : {})),
@@ -123,6 +124,59 @@ describe('fileSystemManager upload tests', () => {
   });
 
   afterEach(() => sinon.restore());
+
+  describe('a grant-authenticated upload, which signed its body', () => {
+    const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest();
+    let held;
+
+    beforeEach(() => {
+      held = 0;
+      sessionStub.staging = sinon.stub().callsFake(() => {
+        held += 1;
+        return volumePath(`.flux-op-${held}`);
+      });
+    });
+
+    // The guard hands the route the signed SHA-256 as its 32 bytes, as flux-spec's verifier answers it.
+    const signed = (req, bytes) => Object.assign(req, { sessionContentDigest: new Uint8Array(sha256(bytes)) });
+    const publishedTo = () => executorStub.run.getCalls()
+      .map(({ args: [, , options] }) => options.publish?.destination?.relative)
+      .filter(Boolean);
+
+    it('holds its files until the body matches the digest it signed, then publishes each', async () => {
+      const req = multipartRequest({ 'a.txt': 'x', 'b.txt': 'y' });
+      signed(req, req.rawBody);
+      const done = concluded();
+      await fileSystemManager.uploadAppsFiles(req, res);
+      await done;
+
+      const calls = executorStub.run.getCalls().map(({ args: [, argv, options] }) => ({ argv, publish: options.publish }));
+      expect(calls.slice(0, 2).every(({ publish }) => publish.destination.relative.startsWith('.flux-op-')),
+        'a file reached its destination before the body was checked').to.equal(true);
+      expect(calls.slice(2).map(({ publish }) => [publish.source.relative, publish.destination.relative]))
+        .to.deep.equal([[calls[0].publish.destination.relative, 'photos/a.txt'], [calls[1].publish.destination.relative, 'photos/b.txt']]);
+      expect(calls.some(({ argv }) => argv[0] === 'rm'), 'a published file was removed').to.equal(false);
+      expect(res.write.calledWith('a.txt') && res.write.calledWith('b.txt')).to.equal(true);
+      expect(release.called).to.equal(true);
+    });
+
+    it('publishes none of its files when the body is not the one it signed, and removes what it held', async () => {
+      const req = multipartRequest({ 'a.txt': 'x', 'b.txt': 'y' });
+      signed(req, Buffer.from('another body'));
+      const done = concluded();
+      await fileSystemManager.uploadAppsFiles(req, res);
+      await done;
+
+      expect(publishedTo().filter((relative) => relative.startsWith('photos/')), 'a file was published').to.deep.equal([]);
+      const removed = executorStub.run.getCalls()
+        .filter(({ args: [, argv] }) => argv[0] === 'rm')
+        .map(({ args: [, argv] }) => argv[2].relative);
+      expect(removed).to.deep.equal(publishedTo());
+      expect(res.write.calledWith('a.txt') || res.write.calledWith('b.txt'), 'a file was reported stored').to.equal(false);
+      expect(JSON.stringify([...res.json.args, ...res.write.args])).to.include('The upload is not the body its signature covers');
+      expect(release.called).to.equal(true);
+    });
+  });
 
   it('receives a file and publishes it through the executor', async () => {
     const done = concluded();
@@ -286,7 +340,6 @@ describe('fileSystemManager upload tests', () => {
             source: '/dev/loop3', target: mount, fstype: 'ext4', sizeBytes: 2e9, usedBytes: 1e9, availableBytes: 1e9, usePercent: 50,
           }]),
         },
-        '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
         '../utils/pathSecurity': pathSecurity,
         '../utils/appConstants': {
           appsFolder: `${tmpRoot}/`,
@@ -302,7 +355,6 @@ describe('fileSystemManager upload tests', () => {
           createErrorMessage: sinon.stub().callsFake((message, name, code) => ({ status: 'error', data: { message, name, code } })),
           errUnauthorizedMessage: sinon.stub(),
         },
-        '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
         '../serviceHelper': {
           ensureString: sinon.stub().callsFake((v) => (typeof v === 'string' ? v : JSON.stringify(v))),
           ensureObject: sinon.stub().callsFake((v) => (typeof v === 'object' && v !== null ? v : {})),
@@ -440,36 +492,6 @@ describe('fileSystemManager upload tests', () => {
     } finally {
       process.removeListener('unhandledRejection', onRejection);
     }
-  });
-
-  it('refuses before taking a slot when the caller is not the owner', async () => {
-    fileSystemManager = proxyquire('../../ZelBack/src/services/appSystem/fileSystemManager', {
-      config: { fluxapps: { volumeOperations: { minUploadBitsPerSecond: 64 * 1000, stallTimeoutMs: 10 * 60 * 1000 } } },
-      '../messageHelper': {
-        createErrorMessage: sinon.stub().callsFake((message, name, code) => ({ status: 'error', data: { message, name, code } })),
-        createSuccessMessage: sinon.stub(),
-        errUnauthorizedMessage: sinon.stub(),
-      },
-      '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(false) },
-      '../serviceHelper': {
-        ensureString: sinon.stub().callsFake((v) => JSON.stringify(v)),
-        ensureObject: sinon.stub().callsFake((v) => (typeof v === 'object' && v !== null ? v : {})),
-      },
-      '../IOUtils': { getVolumeInfo: sinon.stub() },
-      '../../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },
-      '../utils/pathSecurity': require('../../ZelBack/src/services/utils/pathSecurity'),
-      './volumeSession': require('../../ZelBack/src/services/appSystem/volumeSession'),
-      './volumeExecutor': executorStub,
-      '../utils/fileTransfer': { sendFile: sinon.stub().resolves() },
-      archiver: sinon.stub(),
-    });
-
-    const done = concluded();
-    await fileSystemManager.uploadAppsFiles(multipartRequest({ 'sneaky.txt': 'x' }), res);
-    await done;
-
-    expect(executorStub.acquireSlot.called, 'a refused caller took a slot').to.equal(false);
-    expect(res.json.firstCall.args[0].data.code).to.equal(401);
   });
 
   // The slot floor: the executor's rate floor only governs a file part's body,

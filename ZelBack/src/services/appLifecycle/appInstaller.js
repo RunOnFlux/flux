@@ -2,7 +2,6 @@
 // eslint-disable-next-line no-unused-vars
 const path = require('path');
 const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
 const dockerService = require('../dockerService');
 const dbHelper = require('../dbHelper');
 const messageHelper = require('../messageHelper');
@@ -16,6 +15,14 @@ const appTestRun = require('./appTestRun');
 // const advancedWorkflows = require('./advancedWorkflows'); // Moved to dynamic require to avoid circular dependency
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const { storeAppInstallingErrorMessage, storeSignedAppInstallingErrorBroadcast } = require('../appMessaging/messageStore');
+
+// Asked for each component this install creates, before anything starts it, whether
+// the app's instructions keep it stopped: it then takes their stop lock, which the
+// election and the reconciler honour, and this install does not start it.
+let instructedStop = async () => false;
+function setInstructedStop(callback) {
+  instructedStop = callback;
+}
 
 let onInstallComplete = null;
 function setOnInstallComplete(callback) {
@@ -50,7 +57,6 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const volumeService = require('../utils/volumeService');
 const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
-const { Privilege, authOf } = require('../utils/privileges');
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -62,9 +68,7 @@ const legacyPinnedOctets = appsThatMightBeUsingOldGatewayIpAssignment.map((name)
 
 // Helper functions and constants for installApplicationHard
 
-
 const supportedArchitectures = ['amd64', 'arm64'];
-
 
 /**
  * Setup firewall and UPnP ports for application/component
@@ -799,7 +803,8 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  if (!appSpecifications.containerData.includes('r:') && !appSpecifications.containerData.includes('g:')) {
+  const instructedStopped = await instructedStop(appName, isComponent ? `${appSpecifications.name}_${appName}` : appName);
+  if (!appSpecifications.containerData.includes('r:') && !appSpecifications.containerData.includes('g:') && !instructedStopped) {
     const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
     const app = await dockerService.appDockerStart(identifier);
     if (!app) {
@@ -889,8 +894,9 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  const startedHere = start && !appSpecifications.containerData.includes('g:');
   const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  const instructedStopped = await instructedStop(appName, componentId);
+  const startedHere = start && !appSpecifications.containerData.includes('g:') && !instructedStopped;
   // A soft install keeps the volume, and with it a restore that did not finish
   // on it: such a component is not started here, and the reconciler keeps it
   // stopped until the record is cleared. An unread record holds it too.
@@ -935,83 +941,72 @@ async function installAppLocally(req, res) {
     if (!appname) {
       throw new Error('No Flux App specified');
     }
-    // Placing an app on a node is not the node operator's call, for the same
-    // reason removing one is not: hosting an app is not owning it. The spawner
-    // decides placement; the owner decides everything else. An app not yet paid
-    // for is never placed here: it is tried out through testAppInstall, which
-    // tears it down again and never announces it.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const allApps = await availableApps();
-      let appSpecifications = allApps.find((app) => app.name === appname);
-      if (!appSpecifications) {
-        // eslint-disable-next-line no-use-before-define
-        appSpecifications = await getApplicationGlobalSpecifications(appname);
-      }
-      // search in permanent messages for the specific apphash to launch
-      if (!appSpecifications) {
-        const permMessage = await messageVerifier.checkAppMessageExistence(appname);
-        if (permMessage) {
-          // The message carries the hash and height its specification does not:
-          // the announcement names the app by that hash, and the expiry sweep
-          // removes a local row without a height.
-          appSpecifications = { ...permMessage.appSpecifications, hash: permMessage.hash, height: permMessage.height };
-        }
-      }
-      if (!appSpecifications) {
-        throw new Error(`Application Specifications of ${appname} not found`);
-      }
-
-      // we have to do this as not all paths above decrypt the app specs
-      // this is a bit of a hack until we tidy up the app spec mess (use classes)
-      if (
-        appSpecifications.version >= 8
-        && appSpecifications.enterprise
-        && !appSpecifications.compose.length
-      ) {
-        // the formatter strips spec metadata; height/hash must survive it -
-        // a local row stored without height is force-removed (with broadcast)
-        // by expireGlobalApplications' missing-height check on every sweep
-        const { height, hash } = appSpecifications;
-        appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-        appSpecifications = specificationFormatter(appSpecifications);
-        appSpecifications.height = height;
-        appSpecifications.hash = hash;
-      }
-
-      // An app's term runs from the height its payment was mined at, and the
-      // expiry sweep removes it when the term ends. A specification without one
-      // has no term to run, so it is not installed.
-      if (appSpecifications.height === undefined || appSpecifications.height === null) {
-        throw new Error(`Application Specifications of ${appname} carry no height`);
-      }
-      const dbopen = dbHelper.databaseConnection();
-
-      const appsDatabase = dbopen.db(config.database.appslocal.database);
-      const appsQuery = {}; // all
-      const appsProjection = {
-        projection: {
-          _id: 0,
-          name: 1,
-        },
-      };
-      const apps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
-      const appExists = apps.find((app) => app.name === appSpecifications.name);
-      if (appExists) { // double checked in installation process.
-        throw new Error(`Application ${appname} is already installed`);
-      }
-
+    const allApps = await availableApps();
+    let appSpecifications = allApps.find((app) => app.name === appname);
+    if (!appSpecifications) {
       // eslint-disable-next-line no-use-before-define
-      await checkAppRequirements(appSpecifications); // entire app
-
-      res.setHeader('Content-Type', 'application/json');
-      // A placement this node does not hold yet - refused above if it did - so a
-      // failed install retracts the claim rather than keeping it.
-      await registerAppLocally(appSpecifications, undefined, res, true); // can throw
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+      appSpecifications = await getApplicationGlobalSpecifications(appname);
     }
+    // search in permanent messages for the specific apphash to launch
+    if (!appSpecifications) {
+      const permMessage = await messageVerifier.checkAppMessageExistence(appname);
+      if (permMessage) {
+        // The message carries the hash and height its specification does not:
+        // the announcement names the app by that hash, and the expiry sweep
+        // removes a local row without a height.
+        appSpecifications = { ...permMessage.appSpecifications, hash: permMessage.hash, height: permMessage.height };
+      }
+    }
+    if (!appSpecifications) {
+      throw new Error(`Application Specifications of ${appname} not found`);
+    }
+
+    // we have to do this as not all paths above decrypt the app specs
+    // this is a bit of a hack until we tidy up the app spec mess (use classes)
+    if (
+      appSpecifications.version >= 8
+      && appSpecifications.enterprise
+      && !appSpecifications.compose.length
+    ) {
+      // the formatter strips spec metadata; height/hash must survive it -
+      // a local row stored without height is force-removed (with broadcast)
+      // by expireGlobalApplications' missing-height check on every sweep
+      const { height, hash } = appSpecifications;
+      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+      appSpecifications = specificationFormatter(appSpecifications);
+      appSpecifications.height = height;
+      appSpecifications.hash = hash;
+    }
+
+    // An app's term runs from the height its payment was mined at, and the
+    // expiry sweep removes it when the term ends. A specification without one
+    // has no term to run, so it is not installed.
+    if (appSpecifications.height === undefined || appSpecifications.height === null) {
+      throw new Error(`Application Specifications of ${appname} carry no height`);
+    }
+    const dbopen = dbHelper.databaseConnection();
+
+    const appsDatabase = dbopen.db(config.database.appslocal.database);
+    const appsQuery = {}; // all
+    const appsProjection = {
+      projection: {
+        _id: 0,
+        name: 1,
+      },
+    };
+    const apps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
+    const appExists = apps.find((app) => app.name === appSpecifications.name);
+    if (appExists) { // double checked in installation process.
+      throw new Error(`Application ${appname} is already installed`);
+    }
+
+    // eslint-disable-next-line no-use-before-define
+    await checkAppRequirements(appSpecifications); // entire app
+
+    res.setHeader('Content-Type', 'application/json');
+    // A placement this node does not hold yet - refused above if it did - so a
+    // failed install retracts the claim rather than keeping it.
+    await registerAppLocally(appSpecifications, undefined, res, true); // can throw
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -1086,6 +1081,18 @@ async function pendingMessageSigner(tempMessage) {
 }
 
 /**
+ * The owner whose key signs the pending app message a name or hash addresses, or null
+ * when none does.
+ * @param {string} appname - a pending app message's hash
+ * @returns {Promise<string|null>}
+ */
+async function pendingMessageSignerOf(appname) {
+  if (typeof appname !== 'string' || !appname) return null;
+  const tempMessage = await messageVerifier.checkAppTemporaryMessageExistence(appname);
+  return tempMessage ? pendingMessageSigner(tempMessage) : null;
+}
+
+/**
  * Test an app on this node: its containers run for the test-run window at the resources it
  * declares, outside the app machinery, and nothing is installed (appTestRun). FluxOS v9's
  * playground replaces it.
@@ -1105,155 +1112,121 @@ async function testAppInstall(req, res) {
 
     log.info(`testAppInstall: ${appname}`);
 
-    // needs to be logged in
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (authorized) {
-      let appSpecifications;
+    let appSpecifications;
 
-      // An app not yet paid for is tested by the owner whose key signs its
-      // message, addressed by its message hash. The flux team may test any.
-      const tempMessage = await messageVerifier.checkAppTemporaryMessageExistence(appname);
-      if (tempMessage) {
-        const caller = serviceHelper.ensureObject(authOf(req))?.zelid;
-        const signer = await pendingMessageSigner(tempMessage);
-        const mayTest = (Boolean(caller) && caller === signer)
-          || await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-        if (!mayTest) {
-          const errMessage = messageHelper.errUnauthorizedMessage();
-          res.json(errMessage);
-          return;
-        }
-        verifyEncryptedSpec(tempMessage.appSpecifications);
-        // The hash is the message's, not the specification's.
-        appSpecifications = { ...tempMessage.appSpecifications, hash: tempMessage.hash };
-      }
-
-      if (!appSpecifications) {
-        // Placing a registered app on a node is not the node operator's call, for
-        // the same reason removing one is not: hosting an app is not owning it.
-        // This branch resolves an app BY NAME from the marketplace, the global
-        // registry or a permanent message, so an operator reaching it is choosing
-        // which customer's app runs on hardware they control - and for a g:/r: app
-        // the new instance syncs that customer's data down to it. The spawner
-        // decides placement; the owner decides everything else.
-        const ownerAuthorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-        if (!ownerAuthorized) {
-          const errMessage = messageHelper.errUnauthorizedMessage();
-          res.json(errMessage);
-          return;
-        }
-      }
-
-      if (!appSpecifications) {
-        const allApps = await availableApps();
-        appSpecifications = allApps.find((app) => app.name === appname);
-      }
-
-      if (!appSpecifications) {
-        appSpecifications = await getApplicationGlobalSpecifications(appname);
-      }
-
-      // search in permanent messages for the specific apphash to launch
-      if (!appSpecifications) {
-        const permMessage = await messageVerifier.checkAppMessageExistence(appname);
-        if (permMessage) {
-          verifyEncryptedSpec(permMessage.appSpecifications);
-          appSpecifications = { ...permMessage.appSpecifications, hash: permMessage.hash, height: permMessage.height };
-        }
-      }
-
-      if (!appSpecifications) {
-        throw new Error(`Application Specifications of ${appname} not found`);
-      }
-
-      // Decrypt enterprise specifications if needed
-      if (
-        appSpecifications.version >= 8
-        && appSpecifications.enterprise
-        && !appSpecifications.compose.length
-      ) {
-        // Get current daemon height for decryption
-        const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-        if (!syncStatus.data.synced) {
-          throw new Error('Daemon not yet synced.');
-        }
-        const daemonHeight = syncStatus.data.height;
-
-        // the formatter strips spec metadata; the hash and height must survive it
-        const { height, hash } = appSpecifications;
-        appSpecifications = await checkAndDecryptAppSpecs(appSpecifications, {
-          daemonHeight,
-          owner: appSpecifications.owner,
-        });
-        appSpecifications = specificationFormatter(appSpecifications);
-        appSpecifications.height = height;
-        appSpecifications.hash = hash;
-      }
-
-      // An app this node holds is not tested here.
-      const installed = await dbHelper.findOneInDatabase(
-        dbHelper.databaseConnection().db(config.database.appslocal.database),
-        localAppsInformation,
-        { name: appSpecifications.name },
-        { projection: { _id: 0, name: 1 } },
-      );
-      if (installed) {
-        res.json(messageHelper.createErrorMessage(`Flux App ${appSpecifications.name} is installed on this node. Test it on a node that does not hold it.`));
-        return;
-      }
-
-      // Placement rules (geolocation, static IP, nodes) do not apply to a test; the
-      // test run refuses on the node's free hardware itself.
-      await checkAppRequirements(appSpecifications, true, true, true);
-
-      res.setHeader('Content-Type', 'application/json');
-
-      // Check architecture compatibility for test installations
-      // Get local node architecture
-      const localArch = await systemArchitecture();
-
-      // Collect supported architectures from all components
-      const componentArchitectures = [];
-      for (const component of appSpecifications.compose) {
-        const repoVerification = await verifyRepository(component.repotag, {
-          repoauth: component.repoauth,
-          specVersion: appSpecifications.version,
-          appName: appSpecifications.name,
-          architecture: localArch,
-        });
-        componentArchitectures.push({
-          name: component.name,
-          architectures: repoVerification.supportedArchitectures,
-        });
-      }
-
-      // Calculate common architectures across all components
-      const commonArchitectures = findCommonArchitectures(componentArchitectures);
-
-      // If local architecture is not in common architectures, skip Docker operations
-      if (!commonArchitectures.includes(localArch)) {
-        // Write an initial status message
-        const initMessage = {
-          status: 'Checking architecture compatibility...',
-        };
-        res.write(serviceHelper.ensureString(initMessage));
-        if (res.flush) res.flush();
-
-        // Write the skip message
-        const successMessage = {
-          status: `Test installation validation passed. Installation skipped due to architecture incompatibility: this node is ${localArch} but app requires [${commonArchitectures.join(', ')}]`,
-        };
-        res.write(serviceHelper.ensureString(successMessage));
-        return;
-      }
-
-      await appTestRun.run(appSpecifications, res, {
-        pull: (component) => verifyAndPullImage(component, appSpecifications.name, true, res, appSpecifications),
-      });
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    const tempMessage = await messageVerifier.checkAppTemporaryMessageExistence(appname);
+    if (tempMessage) {
+      verifyEncryptedSpec(tempMessage.appSpecifications);
+      // The hash is the message's, not the specification's.
+      appSpecifications = { ...tempMessage.appSpecifications, hash: tempMessage.hash };
     }
+
+    if (!appSpecifications) {
+      const allApps = await availableApps();
+      appSpecifications = allApps.find((app) => app.name === appname);
+    }
+
+    if (!appSpecifications) {
+      appSpecifications = await getApplicationGlobalSpecifications(appname);
+    }
+
+    // search in permanent messages for the specific apphash to launch
+    if (!appSpecifications) {
+      const permMessage = await messageVerifier.checkAppMessageExistence(appname);
+      if (permMessage) {
+        verifyEncryptedSpec(permMessage.appSpecifications);
+        appSpecifications = { ...permMessage.appSpecifications, hash: permMessage.hash, height: permMessage.height };
+      }
+    }
+
+    if (!appSpecifications) {
+      throw new Error(`Application Specifications of ${appname} not found`);
+    }
+
+    // Decrypt enterprise specifications if needed
+    if (
+      appSpecifications.version >= 8
+      && appSpecifications.enterprise
+      && !appSpecifications.compose.length
+    ) {
+      // Get current daemon height for decryption
+      const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+      if (!syncStatus.data.synced) {
+        throw new Error('Daemon not yet synced.');
+      }
+      const daemonHeight = syncStatus.data.height;
+
+      // the formatter strips spec metadata; the hash and height must survive it
+      const { height, hash } = appSpecifications;
+      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications, {
+        daemonHeight,
+        owner: appSpecifications.owner,
+      });
+      appSpecifications = specificationFormatter(appSpecifications);
+      appSpecifications.height = height;
+      appSpecifications.hash = hash;
+    }
+
+    // An app this node holds is not tested here.
+    const installed = await dbHelper.findOneInDatabase(
+      dbHelper.databaseConnection().db(config.database.appslocal.database),
+      localAppsInformation,
+      { name: appSpecifications.name },
+      { projection: { _id: 0, name: 1 } },
+    );
+    if (installed) {
+      res.json(messageHelper.createErrorMessage(`Flux App ${appSpecifications.name} is installed on this node. Test it on a node that does not hold it.`));
+      return;
+    }
+
+    // Placement rules (geolocation, static IP, nodes) do not apply to a test; the
+    // test run refuses on the node's free hardware itself.
+    await checkAppRequirements(appSpecifications, true, true, true);
+
+    res.setHeader('Content-Type', 'application/json');
+
+    // Check architecture compatibility for test installations
+    // Get local node architecture
+    const localArch = await systemArchitecture();
+
+    // Collect supported architectures from all components
+    const componentArchitectures = [];
+    for (const component of appSpecifications.compose) {
+      const repoVerification = await verifyRepository(component.repotag, {
+        repoauth: component.repoauth,
+        specVersion: appSpecifications.version,
+        appName: appSpecifications.name,
+        architecture: localArch,
+      });
+      componentArchitectures.push({
+        name: component.name,
+        architectures: repoVerification.supportedArchitectures,
+      });
+    }
+
+    // Calculate common architectures across all components
+    const commonArchitectures = findCommonArchitectures(componentArchitectures);
+
+    // If local architecture is not in common architectures, skip Docker operations
+    if (!commonArchitectures.includes(localArch)) {
+      // Write an initial status message
+      const initMessage = {
+        status: 'Checking architecture compatibility...',
+      };
+      res.write(serviceHelper.ensureString(initMessage));
+      if (res.flush) res.flush();
+
+      // Write the skip message
+      const successMessage = {
+        status: `Test installation validation passed. Installation skipped due to architecture incompatibility: this node is ${localArch} but app requires [${commonArchitectures.join(', ')}]`,
+      };
+      res.write(serviceHelper.ensureString(successMessage));
+      return;
+    }
+
+    await appTestRun.run(appSpecifications, res, {
+      pull: (component) => verifyAndPullImage(component, appSpecifications.name, true, res, appSpecifications),
+    });
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -1283,6 +1256,8 @@ module.exports = {
   installAppLocally,
   checkAppRequirements,
   testAppInstall,
+  pendingMessageSignerOf,
+  setInstructedStop,
   setOnInstallComplete,
   setupApplicationPorts,
 };

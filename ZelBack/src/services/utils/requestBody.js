@@ -3,11 +3,13 @@ const getRawBody = require('raw-body');
 const messageHelper = require('../messageHelper');
 
 /**
- * A request's body, read once, for every route.
+ * A request's body, read once, by the route that takes it (routeBuilder), after
+ * the route has decided from the request's headers whatever it can about the
+ * caller.
  *
- * The raw body is read up to MAX_BODY_BYTES; its size is kept as `req.bodyBytes`
- * (for a route that takes less) and its SHA-256 as `req.bodyDigest` (a request
- * with no body has 0 bytes and the digest of the empty body).
+ * The raw body is read up to the route's limit; its size is kept as `req.bodyBytes`
+ * and its SHA-256 as `req.bodyDigest` (a request with no body has 0 bytes and the
+ * digest of the empty body).
  * It is then parsed into `req.body` by its content type:
  *
  *   - `application/json`, `application/*+json`, or no content type: JSON;
@@ -119,17 +121,28 @@ function parseBody(req, res, next) {
 }
 
 /**
- * Reads a body whole, up to MAX_BODY_BYTES, into `req.body` as a Buffer. A
+ * Reads a body whole, up to `limit` bytes, into `req.body` as a Buffer. A
  * multipart body is its route's to stream and is not read.
  *
  * Refused, with the connection closed and no more of the body read: a declared
  * length over the limit (before any of it is read), a body that passes the limit,
  * and one that stops arriving for BODY_IDLE_MS. A compressed body is refused.
+ * @param {number} limit - the most bytes the route takes
+ * @returns {Function} express middleware
+ */
+function readBodyUpTo(limit) {
+  return function readBody(req, res, next) {
+    readWithin(req, res, next, limit);
+  };
+}
+
+/**
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  * @param {Function} next
+ * @param {number} limit
  */
-function readBody(req, res, next) {
+function readWithin(req, res, next, limit) {
   if (kindOf(req) === 'stream') {
     next();
     return;
@@ -153,7 +166,7 @@ function readBody(req, res, next) {
   };
   armIdle();
   req.on('data', armIdle);
-  getRawBody(req, { length: declared, limit: MAX_BODY_BYTES }).then((raw) => {
+  getRawBody(req, { length: declared, limit }).then((raw) => {
     clearTimeout(idle);
     req.removeListener('data', armIdle);
     if (answered) return;
@@ -164,19 +177,47 @@ function readBody(req, res, next) {
     req.removeListener('data', armIdle);
     if (answered) return;
     if (error.type === 'entity.too.large') {
-      refuseAndClose(res, 413, `A request body is at most ${MAX_BODY_BYTES} bytes`, 'PayloadTooLarge');
+      refuseAndClose(res, 413, `A request body is at most ${limit} bytes`, 'PayloadTooLarge');
       return;
     }
     refuseAndClose(res, error.status || 400, error.message, 'BadRequest');
   });
 }
 
-/** The middleware, in order: read, then parse. */
-const requestBody = [readBody, parseBody];
+/**
+ * A route that takes no body: none is read, the route sees `{}`, and a connection
+ * that sent one is closed after the answer rather than read to its end.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+function noBody(req, res, next) {
+  const declared = Number(req.headers['content-length'] || 0);
+  if (declared > 0 || req.headers['transfer-encoding'] !== undefined) res.set('Connection', 'close');
+  req.bodyBytes = 0;
+  req.bodyDigest = EMPTY_DIGEST;
+  req.body = {};
+  next();
+}
+
+/**
+ * The SHA-256 of a streamed body (multipart), taken as its route reads it. Called
+ * in the same tick as the route starts reading, so no chunk passes before it.
+ * @param {import('express').Request} req
+ * @returns {() => Buffer} the digest, once the body has ended
+ */
+function hashStream(req) {
+  const hash = crypto.createHash('sha256');
+  req.on('data', (chunk) => hash.update(chunk));
+  return () => hash.digest();
+}
 
 module.exports = {
   BODY_IDLE_MS,
   MAX_BODY_BYTES,
+  hashStream,
+  noBody,
+  parseBody,
   parseText,
-  requestBody,
+  readBodyUpTo,
 };

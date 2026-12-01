@@ -390,6 +390,15 @@ export function nodeClient(nodeNum) {
         'ephemeralSync:requested',
         'ephemeralSync:peerComplete',
         'ephemeralSync:allComplete',
+        // one stream synced from enough peers
+        'ephemeralSync:streamComplete',
+        // a session revocation new to this node, recorded from gossip
+        'session:revocationRecorded',
+        // an app instruction new to this node, from a website, gossip or a sync answer
+        'apps:instructionRecorded',
+        // an app instruction this node carried out, or found already done; one waiting for its turn
+        'apps:instructionApplied',
+        'apps:instructionWaiting',
         'sync:refused',
         'ephemeralSync:peerTimedOut',
         'ephemeralSync:peerUnverified',
@@ -578,6 +587,7 @@ export function nodeClient(nodeNum) {
 
   return {
     get ip() { return ip; },
+    get port() { return port; },
     get url() { return url; },
     followTo,
     num: nodeNum,

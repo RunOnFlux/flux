@@ -11,27 +11,29 @@
 // a recording stand-in for express, and the assertions are made against the
 // middleware chain it actually built.
 
-const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { once } = require('node:events');
 
 const { expect } = require('chai');
-const espree = require('espree');
 const express = require('express');
 const request = require('supertest');
 const apicache = require('apicache');
 
 const registerRoutes = require('../../ZelBack/src/routes');
 const routeTable = require('../../ZelBack/src/routeTableV1');
+const { PUBLIC } = require('../../ZelBack/src/services/utils/privileges');
 const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 const { FluxRpc } = require('../../ZelBack/src/services/utils/fluxRpc');
 const {
   asyncRoute,
   cache,
   rejectQueryParameters,
-  requireAppStateReady,
   requireBootSettled,
+  requireInstallErrorsReady,
+  requireInstallingLocationsReady,
+  requireInstructionsReady,
+  requireLocationsReady,
   requireRegistryReady,
 } = require('../../ZelBack/src/services/utils/routeGuards');
 
@@ -65,18 +67,6 @@ function recordRouteTable() {
 }
 
 const SRC_DIR = path.join(__dirname, '../../ZelBack/src');
-
-const parse = (src) => espree.parse(src, { ecmaVersion: 2022, sourceType: 'script', range: true });
-
-const walk = (node, visit, state) => {
-  if (!node || typeof node.type !== 'string') return;
-  const next = visit(node, state);
-  for (const key of Object.keys(node)) {
-    const value = node[key];
-    if (Array.isArray(value)) value.forEach((child) => walk(child, visit, next));
-    else if (value && typeof value.type === 'string') walk(value, visit, next);
-  }
-};
 
 // The table's module, and through it the modules it required: their
 // filenames hold for the objects the table was built with, even after another
@@ -119,6 +109,13 @@ describe('route wiring', () => {
 
   it('registers a route table at all, so an empty one cannot pass every assertion below', () => {
     expect(table.length).to.be.greaterThan(100);
+  });
+
+  // Deny by default: a route that does not say who may call it is refused at startup.
+  it('declares who may call every route', () => {
+    const undeclared = routeTable.filter((route) => route.auth?.privilege === undefined)
+      .map((route) => `${route.method} ${route.path}`);
+    expect(undeclared).to.deep.equal([]);
   });
 
   describe('the ports a node holds', () => {
@@ -227,24 +224,26 @@ describe('route wiring', () => {
   // closed gate is never answered with a response remembered while it was open.
   describe('endpoints held until the store they read is ready', () => {
     const storeGated = [
-      { guard: requireRegistryReady, path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?' },
-      { guard: requireRegistryReady, path: '/apps/appspecifications/:appname/:decrypt?' },
-      { guard: requireRegistryReady, path: '/apps/appcomponentnames/:appname?' },
-      { guard: requireRegistryReady, path: '/apps/appowner/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/location/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/locations' },
-      { guard: requireAppStateReady, path: '/apps/installinglocation/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/installinglocations' },
-      { guard: requireAppStateReady, path: '/apps/installingerrorslocation/:appname?' },
-      { guard: requireAppStateReady, path: '/apps/installingerrorslocations' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/globalappsspecifications/:hash?/:owner?/:appname?' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/appspecifications/:appname/:decrypt?' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/appcomponentnames/:appname?' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/appowner/:appname?' },
+      { guard: requireLocationsReady, name: 'requireLocationsReady', path: '/apps/location/:appname?' },
+      { guard: requireLocationsReady, name: 'requireLocationsReady', path: '/apps/locations' },
+      { guard: requireInstallingLocationsReady, name: 'requireInstallingLocationsReady', path: '/apps/installinglocation/:appname?' },
+      { guard: requireInstallingLocationsReady, name: 'requireInstallingLocationsReady', path: '/apps/installinglocations' },
+      { guard: requireInstallErrorsReady, name: 'requireInstallErrorsReady', path: '/apps/installingerrorslocation/:appname?' },
+      { guard: requireInstallErrorsReady, name: 'requireInstallErrorsReady', path: '/apps/installingerrorslocations' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/instructions/:appname' },
+      { guard: requireInstructionsReady, name: 'requireInstructionsReady', path: '/apps/instructions/:appname' },
     ];
 
-    storeGated.forEach(({ guard, path }) => {
-      it(`GET ${path} is held by ${guard.name}, ahead of any cache`, () => {
+    storeGated.forEach(({ guard, name, path }) => {
+      it(`GET ${path} is held by ${name}, ahead of any cache`, () => {
         const route = table.find((entry) => entry.path === path && entry.method === 'get');
         expect(route, `${path} is not registered as a GET`).to.not.equal(undefined);
         const guardAt = route.chain.indexOf(guard);
-        expect(guardAt, `${path} does not carry ${guard.name}`).to.not.equal(-1);
+        expect(guardAt, `${path} does not carry ${name}`).to.not.equal(-1);
         const cacheAt = route.chain.findIndex((fn) => fn && fn.name === 'cache');
         if (cacheAt !== -1) expect(guardAt).to.be.lessThan(cacheAt);
       });
@@ -470,111 +469,16 @@ describe('route wiring', () => {
     });
   });
 
-  // apicache answers from its store BEFORE the handler runs, and keys an entry on
-  // the request URL alone - nothing about the caller. So the privilege check
-  // inside the handler never runs for the second caller, who is handed the first
-  // caller's response, and whatever the handler would have DONE never happens.
-  //
-  // Both halves were staged against a node: one user's session row, login phrase
-  // included, was served to a different user, and a second user's logout was
-  // answered from the first user's cached success while their session stayed
-  // live. A cache in front of any of these is wrong however cheap the route is.
-  //
-  // Read from the sources rather than from a list. A list of paths is only ever
-  // as good as the last person to update it: it caught a cache put back on a
-  // route it named and was blind to a new route added with one, which is the
-  // direction this will actually be broken from. The route table alone cannot
-  // say which handler checks a privilege - that lives in the service module
-  // behind the route, and by the time a test sees the route it is a closure - so
-  // the route file and those modules are parsed instead.
+  // apicache keys an entry on the request URL alone - nothing about the caller -
+  // so a cached route that answers callers differently hands one caller's answer
+  // to the next: one user's session row, login phrase included, served to another,
+  // and a second user's logout answered from the first user's cached success while
+  // their session stayed live. Only a public route answers every caller alike.
   describe('endpoints that decide who is asking', () => {
-    /**
-     * The functions in one module that reach a privilege check, directly or
-     * through another function of the same module - which is the shape the Api
-     * halves use, the check in one and the work in the one beside it.
-     */
-    const checkersIn = (() => {
-      const memo = new Map();
-
-      return (modulePath) => {
-        if (memo.has(modulePath)) return memo.get(modulePath);
-        const file = path.join(SRC_DIR, `${modulePath.replace(/^\.\//, '')}.js`);
-        if (!fs.existsSync(file)) { memo.set(modulePath, null); return null; }
-
-        const ast = parse(fs.readFileSync(file, 'utf8'));
-        const reaches = new Set();
-        const calls = new Map();
-
-        walk(ast, (node, enclosing) => {
-          const here = (node.type === 'FunctionDeclaration' && node.id) ? node.id.name : enclosing;
-          if (node.type === 'CallExpression' && here) {
-            const { callee } = node;
-            if (callee.type === 'MemberExpression' && callee.property.name === 'verifyPrivilege') reaches.add(here);
-            if (callee.type === 'Identifier') {
-              if (!calls.has(here)) calls.set(here, new Set());
-              calls.get(here).add(callee.name);
-            }
-          }
-          return here;
-        }, null);
-
-        for (let grew = true; grew;) {
-          grew = false;
-          for (const [fn, callees] of calls) {
-            if (reaches.has(fn)) continue;
-            if ([...callees].some((callee) => reaches.has(callee))) { reaches.add(fn); grew = true; }
-          }
-        }
-
-        memo.set(modulePath, reaches);
-        return reaches;
-      };
-    })();
-
-    let registrations;
-
-    before(() => {
-      registrations = recordRegistrations();
-    });
-
-    // Everything below reads a handler out of a registration, so a registration
-    // whose handler cannot be read is not a route this covers - and would be
-    // silently exempt from the assertion that matters.
-    it('resolves every route to exactly one handler', () => {
-      const unresolved = registrations
-        .filter((route) => route.handlers.length !== 1)
-        .map((route) => `${route.method} ${route.path} (${route.handlers.length} handlers)`);
-
-      expect(unresolved, 'these routes could not be read').to.deep.equal([]);
-    });
-
-    it('reads every module a route hands off to', () => {
-      const unreadable = [...new Set(registrations
-        .filter((route) => route.handlers.length === 1)
-        .map((route) => route.handlers[0].module)
-        .filter((modulePath) => checkersIn(modulePath) === null))];
-
-      expect(unreadable, 'these modules could not be parsed').to.deep.equal([]);
-    });
-
-    // Without this the assertion below passes on an analysis that resolved
-    // nothing at all. A floor rather than a count: removing fluxd's wallet RPCs
-    // took their operator checks with them, and a route surface that is
-    // deliberately shrinking must not need this edited every time it does.
-    it('finds the privilege checks it is looking for', () => {
-      const checked = registrations.filter((route) => route.handlers.length === 1
-        && (checkersIn(route.handlers[0].module) || new Set()).has(route.handlers[0].fn));
-
-      expect(checked.length).to.be.greaterThan(150);
-    });
-
     it('are answered by their handler, never from a cache', () => {
-      const cached = registrations
-        .filter((route) => route.cached && route.handlers.length === 1)
-        .filter((route) => (checkersIn(route.handlers[0].module) || new Set()).has(route.handlers[0].fn))
-        .map((route) => `${route.method} ${route.path} -> ${route.handlers[0].fn}`);
-
-      expect(cached, 'these check a privilege behind a cache that answers first').to.deep.equal([]);
+      const cached = routeTable.filter((route) => route.cache && route.auth.privilege !== PUBLIC)
+        .map((route) => `${route.method} ${route.path}`);
+      expect(cached).to.deep.equal([]);
     });
   });
 
@@ -605,15 +509,10 @@ describe('route wiring', () => {
   // this, and so does a lookup quietly disappearing.
   describe('the daemon RPCs a node publishes', () => {
     const expected = [
-      'get /daemon/addnode/:node?/:command?',
-      'get /daemon/clearbanned',
-      'get /daemon/createfluxnodekey',
       'get /daemon/createmultisig/:n?/:keys?',
       'get /daemon/createrawtransaction/:transactions?/:addresses?/:locktime?/:expiryheight?',
-      'get /daemon/createzelnodekey',
       'get /daemon/decoderawtransaction/:hexstring?',
       'get /daemon/decodescript/:hex?',
-      'get /daemon/disconnectnode/:node?',
       'get /daemon/estimatefee/:nblocks?',
       'get /daemon/estimatepriority/:nblocks?',
       'get /daemon/fluxnodecurrentwinner',
@@ -665,20 +564,12 @@ describe('route wiring', () => {
       'get /daemon/listzelnodes/:filter?',
       'get /daemon/ping',
       'get /daemon/prioritisetransaction/:txid?/:prioritydelta?/:feedelta?',
-      'get /daemon/reindex',
       'get /daemon/restart',
       'get /daemon/sendrawtransaction/:hexstring?/:allowhighfees?',
-      'get /daemon/setban/:ip?/:command?/:bantime?/:absolute?',
       'get /daemon/start',
       'get /daemon/startbenchmark',
-      'get /daemon/startdeterministicfluxnode/:alias?/:lockwallet?',
-      'get /daemon/startdeterministiczelnode/:alias?/:lockwallet?',
-      'get /daemon/startfluxnode/:set?/:lockwallet?/:alias?',
-      'get /daemon/startzelnode/:set?/:lockwallet?/:alias?',
-      'get /daemon/stop',
       'get /daemon/stopbenchmark',
       'get /daemon/validateaddress/:fluxaddress?',
-      'get /daemon/verifychain/:checklevel?/:numblocks?',
       'get /daemon/verifymessage/:fluxaddress?/:signature?/:message?',
       'get /daemon/verifytxoutproof/:proof?',
       'get /daemon/viewdeterministicfluxnodelist/:filter?',

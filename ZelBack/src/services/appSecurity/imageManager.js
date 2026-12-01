@@ -5,14 +5,12 @@ const messageHelper = require('../messageHelper');
 const registryCredentialHelper = require('../utils/registryCredentialHelper');
 const imageVerifier = require('../utils/imageVerifier');
 const dbHelper = require('../dbHelper');
-const verificationHelper = require('../verificationHelper');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
 const policyStore = require('../policyStore');
 const globalState = require('../utils/globalState');
 const { supportedArchitectures, globalAppsMessages, globalAppsInformation } = require('../utils/appConstants');
 const fluxCaching = require('../utils/cacheManager').default;
-const { Privilege, authOf } = require('../utils/privileges');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 
 /**
@@ -549,11 +547,6 @@ async function checkApplicationImagesCompliance(appSpecs) {
  */
 async function checkDockerAccessibility(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
     // check repotag if available for download
     const processedBody = req.body;
 

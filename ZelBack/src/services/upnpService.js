@@ -3,14 +3,12 @@ const { socketPath } = require('./utils/apiSocket');
 const natUpnp = require('@runonflux/nat-upnp');
 const serviceHelper = require('./serviceHelper');
 const messageHelper = require('./messageHelper');
-const verificationHelper = require('./verificationHelper');
 // eslint-disable-next-line import/no-extraneous-dependencies
 
 const log = require('../lib/log');
 const fluxEventBus = require('./utils/fluxEventBus');
 const ufw = require('./utils/ufw');
 const fluxadmPort = require('./fluxadmPort');
-const { Privilege, authOf } = require('./utils/privileges');
 const upnpRouter = require('./upnpRouter');
 
 const {
@@ -518,7 +516,6 @@ function isOwnedMappingDescription(description) {
     || OWNED_MAPPING_PREFIXES.some((prefix) => descriptionStartsWith(description, prefix));
 }
 
-
 /**
  * The ports FluxOS itself maps for an api port: the home UI, the api and its
  * SSL port, syncthing and the maintenance sshd.
@@ -846,21 +843,15 @@ async function unmapManualEntry(client, port) {
  */
 async function mapPortApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized) {
-      let { port } = req.params;
-      port = port || req.query.port;
-      if (port === undefined || port === null) {
-        throw new Error('No Port address specified.');
-      }
-      port = serviceHelper.ensureNumber(port);
-      await portReconciler.onRouter((client) => mapManualEntry(client, port));
-      const message = messageHelper.createSuccessMessage('Port mapped');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    let { port } = req.params;
+    port = port || req.query.port;
+    if (port === undefined || port === null) {
+      throw new Error('No Port address specified.');
     }
+    port = serviceHelper.ensureNumber(port);
+    await portReconciler.onRouter((client) => mapManualEntry(client, port));
+    const message = messageHelper.createSuccessMessage('Port mapped');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -879,21 +870,15 @@ async function mapPortApi(req, res) {
  */
 async function removeMapPortApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized) {
-      let { port } = req.params;
-      port = port || req.query.port;
-      if (port === undefined || port === null) {
-        throw new Error('No Port address specified.');
-      }
-      port = serviceHelper.ensureNumber(port);
-      await portReconciler.onRouter((client) => unmapManualEntry(client, port));
-      const message = messageHelper.createSuccessMessage('Port unmapped');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    let { port } = req.params;
+    port = port || req.query.port;
+    if (port === undefined || port === null) {
+      throw new Error('No Port address specified.');
     }
+    port = serviceHelper.ensureNumber(port);
+    await portReconciler.onRouter((client) => unmapManualEntry(client, port));
+    const message = messageHelper.createSuccessMessage('Port unmapped');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -912,15 +897,9 @@ async function removeMapPortApi(req, res) {
  */
 async function getMapApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const map = await listTable({ upkeep: false });
-      const message = messageHelper.createDataMessage(map);
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const map = await listTable({ upkeep: false });
+    const message = messageHelper.createDataMessage(map);
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -939,15 +918,9 @@ async function getMapApi(req, res) {
  */
 async function getIpApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const ip = await portReconciler.onRouter((client) => client.getPublicIp());
-      const message = messageHelper.createDataMessage(ip);
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const ip = await portReconciler.onRouter((client) => client.getPublicIp());
+    const message = messageHelper.createDataMessage(ip);
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -978,15 +951,9 @@ async function describeGateway(client) {
  */
 async function getGatewayApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const gateway = await portReconciler.onRouter(describeGateway);
-      const message = messageHelper.createDataMessage(gateway);
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const gateway = await portReconciler.onRouter(describeGateway);
+    const message = messageHelper.createDataMessage(gateway);
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(

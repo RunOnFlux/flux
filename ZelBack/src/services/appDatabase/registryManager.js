@@ -3,7 +3,6 @@ const dbHelper = require('../dbHelper');
 const log = require('../../lib/log');
 const messageHelper = require('../messageHelper');
 const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const globalState = require('../utils/globalState');
@@ -15,6 +14,7 @@ const { specificationFormatter, updateToLatestAppSpecifications } = require('../
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const { withRegistryWrite } = require('./registryWriteLock');
 const appMessageChain = require('../utils/appMessageChain');
+const appInstructionStore = require('../appInstructions/appInstructionStore');
 const mountParser = require('../utils/mountParser');
 const signatureVerifier = require('../signatureVerifier');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
@@ -32,7 +32,6 @@ const {
   appsHashesCollection,
   scannedHeightCollection,
 } = require('../utils/appConstants');
-const { Privilege, authOf } = require('../utils/privileges');
 const { appNameRegex } = require('../utils/appIdentity');
 const localRemovalQueue = require('../appLifecycle/localRemovalQueue');
 const {
@@ -172,6 +171,9 @@ async function appLocation(appname) {
       runningSince: 1,
       osUptime: 1,
       staticIp: 1,
+      instructionsApplied: 1,
+      instructionsOverridden: 1,
+      ownerStopped: 1,
     },
   };
   const results = await dbHelper.findInDatabase(database, globalAppsLocations, query, projection);
@@ -677,6 +679,9 @@ async function appLocationFromEvents(options = {}) {
         runningSince: { $ifNull: ['$report.apps.runningSince', '$report.runningSince'] },
         osUptime: '$report.osUptime',
         staticIp: '$report.staticIp',
+        instructionsApplied: '$report.apps.instructionsApplied',
+        instructionsOverridden: '$report.apps.instructionsOverridden',
+        ownerStopped: '$report.apps.ownerStopped',
       },
     },
   ];
@@ -1133,15 +1138,6 @@ async function getApplicationComponentNamesAPI(req, res) {
 
     const mainAppName = appname.split('_')[1] || appname;
 
-    // fluxteam, not appownerorfluxteam: an owner reads the specification itself
-    // and has no use for this, and the node operator is not a party to a
-    // customer's app at all.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
-
     const specifications = await getApplicationSpecifications(mainAppName);
     if (!specifications) {
       throw new Error(`Application: ${mainAppName} not found`);
@@ -1185,109 +1181,86 @@ async function getApplicationComponentNamesAPI(req, res) {
 }
 
 /**
- * Get application specification via API
+ * The specification a request names, read once the daemon is synced.
+ * @param {object} req - Request object
+ * @returns {Promise<{specifications: object, isEnterprise: boolean, daemonHeight: number}>}
+ */
+async function requestedSpecification(req) {
+  const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+  if (!syncStatus.data.synced) {
+    throw new Error('Daemon not yet synced.');
+  }
+  const { data: { height: daemonHeight } } = syncStatus;
+
+  const appname = req.params.appname || req.query.appname;
+  if (!appname) {
+    throw new Error('No Application Name specified');
+  }
+
+  const specifications = await getApplicationSpecifications(appname);
+  if (!specifications) {
+    throw new Error(`Application: ${appname} not found`);
+  }
+  const isEnterprise = Boolean(specifications.version >= 8 && specifications.enterprise);
+  return { specifications, isEnterprise, daemonHeight };
+}
+
+/**
+ * Answers an API error.
+ * @param {object} res - Response object
+ * @param {Error} error
+ */
+function answerSpecificationError(res, error) {
+  log.error(error);
+  res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));
+}
+
+/**
+ * An application's specification, an enterprise app's without its compose and
+ * contacts.
  * @param {object} req - Request object
  * @param {object} res - Response object
  */
 async function getApplicationSpecificationAPI(req, res) {
   try {
-    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-    if (!syncStatus.data.synced) {
-      throw new Error('Daemon not yet synced.');
+    const { specifications, isEnterprise } = await requestedSpecification(req);
+    if (isEnterprise) {
+      specifications.compose = [];
+      specifications.contacts = [];
     }
+    res.json(messageHelper.createDataMessage(specifications));
+  } catch (error) {
+    answerSpecificationError(res, error);
+  }
+}
 
-    const { data: { height: daemonHeight } } = syncStatus;
-
-    let { appname, decrypt } = req.params;
-    appname = appname || req.query.appname;
-
-    if (!appname) {
-      throw new Error('No Application Name specified');
-    }
-
-    // query params take precedence over params (they were set explictly)
-    decrypt = req.query.decrypt || decrypt;
-
-    const specifications = await getApplicationSpecifications(appname);
-
-    if (!specifications) {
-      throw new Error(`Application: ${appname} not found`);
-    }
-    // Authorised against the app the lookup RETURNED, never against a name cut
-    // out of the request: the two must be the same app, or the owner of one
-    // reads the other's specification.
-    const mainAppName = specifications.name;
-
-    const isEnterprise = Boolean(
-      specifications.version >= 8 && specifications.enterprise,
-    );
-
-    if (!decrypt) {
-      if (isEnterprise) {
-        specifications.compose = [];
-        specifications.contacts = [];
-      }
-
-      const specResponse = messageHelper.createDataMessage(specifications);
-      res.json(specResponse);
-      return null;
-    }
-
+/**
+ * An enterprise application's specification, decrypted and encrypted again to the
+ * session key the caller sends in its `enterprise-key` header.
+ * @param {object} req - Request object
+ * @param {object} res - Response object
+ */
+async function getApplicationSpecificationDecryptedAPI(req, res) {
+  try {
+    const { specifications, isEnterprise, daemonHeight } = await requestedSpecification(req);
     if (!isEnterprise) {
       throw new Error('App spec decryption is only possible for version 8+ Apps.');
     }
-
     const encryptedEnterpriseKey = req.headers['enterprise-key'];
     if (!encryptedEnterpriseKey) {
       throw new Error('Header with enterpriseKey is mandatory for enterprise Apps.');
     }
-
-    // Decrypting a spec is the owner's alone. A partly-redacted one would be
-    // neither usable nor safe: an update composed from a spec whose
-    // environmentParameters and repoauth have been blanked writes those blanks
-    // back over the customer's app, and everything left in it is still theirs.
-    //
-    // The flux team decrypts out of band instead, which keeps a decryption a
-    // deliberate act by a named person rather than a side effect of opening a
-    // page.
-    const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.APP_OWNER,
-      authOf(req),
-      { appName: mainAppName },
-    );
-
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return null;
-    }
-
-    // this seems a bit weird, but the client can ask for the specs encrypted or decrypted.
-    // If decrypted, they pass us another session key and we use that to encrypt.
     specifications.enterprise = await encryptEnterpriseFromSession(
       specifications,
       daemonHeight,
       encryptedEnterpriseKey,
     );
-
     specifications.contacts = [];
     specifications.compose = [];
-
-    const specResponse = messageHelper.createDataMessage(specifications);
-    res.json(specResponse);
+    res.json(messageHelper.createDataMessage(specifications));
   } catch (error) {
-    log.error(error);
-
-    const errorResponse = messageHelper.createErrorMessage(
-      error.message || error,
-      error.name,
-      error.code,
-    );
-
-    res.json(errorResponse);
+    answerSpecificationError(res, error);
   }
-
-  return null;
 }
 
 /**
@@ -1345,7 +1318,6 @@ async function updateApplicationSpecificationAPI(req, res) {
     }
 
     // The app the lookup returned, as in getApplicationSpecificationAPI.
-    const mainAppName = specifications.name;
 
     const isEnterprise = Boolean(
       specifications.version >= 8 && specifications.enterprise,
@@ -1357,22 +1329,6 @@ async function updateApplicationSpecificationAPI(req, res) {
       if (!encryptedEnterpriseKey) {
         throw new Error('Header with enterpriseKey is mandatory for enterprise Apps.');
       }
-    }
-
-    // The owner alone, as for the decrypt path above. This upgrades the stored
-    // spec and hands it back whole, encrypted to a session key the caller
-    // supplies - environmentParameters and repoauth included - which is the
-    // spec its owner is about to re-sign, and nobody else's business.
-    const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.APP_OWNER,
-      authOf(req),
-      { appName: mainAppName },
-    );
-
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return null;
     }
 
     const updatedSpecs = updateToLatestAppSpecifications(specifications);
@@ -1600,6 +1556,9 @@ async function getRunningAppIpList(ip) {
       runningSince: 1,
       osUptime: 1,
       staticIp: 1,
+      instructionsApplied: 1,
+      instructionsOverridden: 1,
+      ownerStopped: 1,
     },
   };
   const results = await dbHelper.findInDatabase(database, globalAppsLocations, query, projection);
@@ -1676,6 +1635,8 @@ async function expireGlobalApplications() {
         }
         log.info(`Expiring application ${app.name}`);
         expired.push(app.name);
+        // eslint-disable-next-line no-await-in-loop
+        await appInstructionStore.appEnded(app.name);
 
         const queryDeleteAppErrors = { name: app.name };
         // eslint-disable-next-line no-await-in-loop
@@ -1787,6 +1748,16 @@ async function governingAppMessage(appName) {
 }
 
 /**
+ * The hash of the registration message an app descends from (appMessageChain.registrationThatCounts),
+ * or null when no message of the name counts. An app instruction names it.
+ * @param {string} appName
+ * @returns {Promise<string|null>}
+ */
+async function appRegistration(appName) {
+  return appMessageChain.registrationThatCounts(await appMessagesThatCount(appName))?.hash ?? null;
+}
+
+/**
  * Whether a permanent message is the one that governs its app: the newest that counts
  * (appMessageChain). A message fetched late (missing-hash sync) must not end an app that a newer
  * message keeps alive, and another owner's registration of a held name governs nothing.
@@ -1832,6 +1803,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     const held = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, { projection: { _id: 0, hash: 1, height: 1 } });
     if (held && held.hash === appSpecs.hash && held.height === appSpecs.height) return decide('alreadyHeld', governingHash, currentHeight);
     await dbHelper.replaceOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, appSpecs, { upsert: true });
+    await appInstructionStore.appChanged(appSpecs.name, { registration: await appRegistration(appSpecs.name), owner: appSpecs.owner });
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });
@@ -1871,6 +1843,11 @@ async function rebuildRegistry() {
   );
 
   log.info('Reindexing of global application list finished.');
+
+  await appInstructionStore.settleWithRegistry(async (appName) => {
+    const held = await dbHelper.findOneInDatabase(appsGlobalDb, globalAppsInformation, { name: appName }, { projection: { _id: 0, owner: 1 } });
+    return held ? { registration: await appRegistration(appName), owner: held.owner } : null;
+  });
 
   appsToRemove.forEach((appName) => {
     log.warn(`Application ${appName} is expired, removing`);
@@ -1993,15 +1970,9 @@ async function reconstructAppMessagesHashCollection() {
  */
 async function reconstructAppMessagesHashCollectionAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized) {
-      const result = await reconstructAppMessagesHashCollection();
-      const message = messageHelper.createSuccessMessage(result);
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const result = await reconstructAppMessagesHashCollection();
+    const message = messageHelper.createSuccessMessage(result);
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2037,12 +2008,6 @@ async function registerAppGlobalyApi(req, res) {
   const isArcane = Boolean(process.env.FLUXOS_PATH);
 
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     // first check if this node is available for application registration
     if (peerManager.outboundCount < config.fluxapps.minOutgoing) {
       throw new Error('Sorry, This Flux does not have enough outgoing peers for safe application registration');
@@ -2233,15 +2198,9 @@ async function reindexGlobalAppsLocation() {
  */
 async function reindexGlobalAppsLocationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await reindexGlobalAppsLocation();
-      const message = messageHelper.createSuccessMessage('Reindex successfull');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await reindexGlobalAppsLocation();
+    const message = messageHelper.createSuccessMessage('Reindex successfull');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2260,15 +2219,9 @@ async function reindexGlobalAppsLocationAPI(req, res) {
  */
 async function reindexGlobalAppsInformationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await reindexGlobalAppsInformation();
-      const message = messageHelper.createSuccessMessage('Reindex successfull');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await reindexGlobalAppsInformation();
+    const message = messageHelper.createSuccessMessage('Reindex successfull');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2301,46 +2254,40 @@ async function rescanGlobalAppsInformation(height = 0, removeLastInformation = f
  */
 async function rescanGlobalAppsInformationAPI(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      let { blockheight } = req.params; // we accept both help/command and help?command=getinfo
-      blockheight = blockheight || req.query.blockheight;
-      if (!blockheight) {
-        const errMessage = messageHelper.createErrorMessage('No blockheight provided');
-        res.json(errMessage);
-        return;
-      }
-      blockheight = serviceHelper.ensureNumber(blockheight);
-      const dbopen = dbHelper.databaseConnection();
-      const database = dbopen.db(config.database.daemon.database);
-      const query = { generalScannedHeight: { $gte: 0 } };
-      const projection = {
-        projection: {
-          _id: 0,
-          generalScannedHeight: 1,
-        },
-      };
-      const currentHeight = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
-      if (!currentHeight) {
-        throw new Error('No scanned height found');
-      }
-      if (currentHeight.generalScannedHeight <= blockheight) {
-        throw new Error('Block height shall be lower than currently scanned');
-      }
-      if (blockheight < 0) {
-        throw new Error('BlockHeight lower than 0');
-      }
-      let { removelastinformation } = req.params;
-      removelastinformation = removelastinformation || req.query.removelastinformation || false;
-      removelastinformation = serviceHelper.ensureBoolean(removelastinformation);
-
-      await rescanGlobalAppsInformation(blockheight, removelastinformation);
-      const message = messageHelper.createSuccessMessage('Rescan successfull');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
+    let { blockheight } = req.params; // we accept both help/command and help?command=getinfo
+    blockheight = blockheight || req.query.blockheight;
+    if (!blockheight) {
+      const errMessage = messageHelper.createErrorMessage('No blockheight provided');
       res.json(errMessage);
+      return;
     }
+    blockheight = serviceHelper.ensureNumber(blockheight);
+    const dbopen = dbHelper.databaseConnection();
+    const database = dbopen.db(config.database.daemon.database);
+    const query = { generalScannedHeight: { $gte: 0 } };
+    const projection = {
+      projection: {
+        _id: 0,
+        generalScannedHeight: 1,
+      },
+    };
+    const currentHeight = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
+    if (!currentHeight) {
+      throw new Error('No scanned height found');
+    }
+    if (currentHeight.generalScannedHeight <= blockheight) {
+      throw new Error('Block height shall be lower than currently scanned');
+    }
+    if (blockheight < 0) {
+      throw new Error('BlockHeight lower than 0');
+    }
+    let { removelastinformation } = req.params;
+    removelastinformation = removelastinformation || req.query.removelastinformation || false;
+    removelastinformation = serviceHelper.ensureBoolean(removelastinformation);
+
+    await rescanGlobalAppsInformation(blockheight, removelastinformation);
+    const message = messageHelper.createSuccessMessage('Rescan successfull');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -2485,6 +2432,7 @@ module.exports = {
   getApplicationSpecifications,
   getApplicationComponentNamesAPI,
   getApplicationSpecificationAPI,
+  getApplicationSpecificationDecryptedAPI,
   updateApplicationSpecificationAPI,
   getApplicationOwner,
   getApplicationOwnerAPI,
@@ -2493,6 +2441,7 @@ module.exports = {
   checkApplicationRegistrationNameConflicts,
   storeAppSpecificationInForce,
   appMessagesThatCount,
+  appRegistration,
   governingAppMessage,
   isGoverningAppMessage,
   getInstalledApps,

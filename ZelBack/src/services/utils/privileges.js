@@ -25,6 +25,8 @@ const Privilege = Object.freeze({
   // The FluxID that registered the application.
   APP_OWNER: 'appowner',
   APP_OWNER_OR_FLUX_TEAM: 'appownerorfluxteam',
+  // A Flux node, by a request it signed (nodeRequests/nodeRequest).
+  FLUX_NODE: 'fluxnode',
 });
 
 /**
@@ -37,8 +39,14 @@ const Privilege = Object.freeze({
  */
 const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FLUX_TEAM]);
 
+// A route anyone may call, declared as such: a route declares who may call it, and
+// one that declares nothing is refused (routeBuilder). Not a Privilege: nothing is
+// checked, so verifyPrivilege never sees it.
+const PUBLIC = 'public';
+
 /**
- * The auth a request carries, or null if it carries none.
+ * The auth a request carries, or null if it carries none: the session caller the
+ * route guard verified from its grant, otherwise its zelidauth header.
  *
  * A request with no zelidauth header is ordinary - it is every unauthenticated
  * call there has ever been - and answers false at the check like any other
@@ -48,8 +56,26 @@ const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FL
  * Lives here so a route reads `verifyPrivilege(Privilege.X, authOf(req))`: the
  * privilege it requires, and where the identity comes from, in one line.
  * @param {object} req - express request
- * @returns {string|null} the zelidauth header value
+ * @returns {object|string|null} the verified session caller, or the zelidauth header value
  */
-const authOf = (req) => req?.headers?.zelidauth || null;
+const authOf = (req) => req?.sessionCaller || req?.headers?.zelidauth || null;
 
-module.exports = { Privilege, APP_SCOPED, authOf };
+/**
+ * The identity a socket event carries: the caller a grant-authenticated connection
+ * proved in its handshake (sessionSockets), else the zelidauth the event sent.
+ * @param {object} socket - a socket.io socket
+ * @param {*} zelidauth - the event's zelidauth argument
+ * @returns {object|string|null}
+ */
+const authOfSocket = (socket, zelidauth) => socket?.data?.sessionCaller || zelidauth || null;
+
+/**
+ * The Flux node a request comes from, as the router verified it, or null.
+ * @param {object} req - express request
+ * @returns {import('../nodeRequests/nodeCaller').NodeCaller|null}
+ */
+const nodeCallerOf = (req) => req?.nodeCaller || null;
+
+module.exports = {
+  Privilege, APP_SCOPED, PUBLIC, authOf, authOfSocket, nodeCallerOf,
+};

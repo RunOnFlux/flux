@@ -1,6 +1,5 @@
 const config = require('config');
 const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
 const logCursor = require('../utils/logCursor');
@@ -10,11 +9,9 @@ const cpuBurstHelper = require('../utils/cpuBurstHelper');
 const cpuThrottleExemption = require('../utils/cpuThrottleExemption');
 const log = require('../../lib/log');
 const { getContainerStorage } = require('../utils/appUtilities');
-const { Privilege, authOf } = require('../utils/privileges');
 
 const dosState = 0;
 const dosMessage = null;
-
 
 /**
  * Get top processes running in an application container
@@ -29,21 +26,6 @@ async function appTop(req, res) {
 
     if (!appname) {
       throw new Error('No Flux App specified');
-    }
-
-    const mainAppName = appname.split('_')[1] || appname;
-
-    // Every endpoint in this module asks for appownerorfluxteam, which refuses
-    // the node operator. Hosting a container is a reason to know what it costs
-    // you, and /apps/appsresources answers that without authentication; it is
-    // not a reason to read what is inside it. What these return is the
-    // customer's: a process list carries argv, appInspect returns dockerode's
-    // object whole - Config.Env and all - and the log endpoints are whatever
-    // the application prints.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
     }
 
     const appRes = await dockerService.appDockerTop(appname);
@@ -78,18 +60,10 @@ async function appLog(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      let logs = await dockerService.dockerContainerLogs(appname, lines);
-      logs = serviceHelper.dockerBufferToString(logs);
-      const dataMessage = messageHelper.createDataMessage(logs);
-      res.json(dataMessage);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    let logs = await dockerService.dockerContainerLogs(appname, lines);
+    logs = serviceHelper.dockerBufferToString(logs);
+    const dataMessage = messageHelper.createDataMessage(logs);
+    res.json(dataMessage);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -124,63 +98,55 @@ async function appLogPolling(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      let parsedLineCount;
-      if (lines === 'all') {
-        parsedLineCount = 'all';
-      } else {
-        parsedLineCount = parseInt(lines, 10) || 100;
-      }
-
-      // A reader that sends a position gets everything after it. One that does
-      // not gets the most recent lines, which is what every reader written
-      // before positions existed asks for and still receives.
-      const position = logCursor.decode(cursor);
-      // The `since` box in a log viewer is a filter a person typed, not a claim
-      // to hold lines. It keeps its line count and can never be answered with
-      // rolledOver, which is about a position that no longer exists.
-      const sinceMs = position ? null : Date.parse(since);
-
-      const result = await dockerService.dockerContainerLogsPolling(appname, {
-        position,
-        since: Number.isFinite(sinceMs) ? sinceMs : null,
-        lineCount: parsedLineCount,
-      });
-
-      res.json({
-        logs: result.lines,
-        lineCount: parsedLineCount,
-        logCount: result.lines.length,
-        sinceTimestamp: since,
-        // The position reached. A reader hands it back and is answered with what
-        // it has not seen; it never has to read it.
-        cursor: result.position ? logCursor.encode(result.position) : cursor || null,
-        // The line this reader asked from no longer exists - docker discarded the
-        // file holding it. What sat between it and the oldest line below is gone
-        // and cannot be fetched by anyone.
-        rolledOver: result.rolledOver,
-        // The line this reader asked from is further back than one read reaches,
-        // so it has been moved to the end of the log and what sat between was
-        // not delivered. Those lines still exist, unlike rolledOver's - reaching
-        // them costs a read of the whole retained log, which is 349ms of blocked
-        // event loop per poll against 1ms bounded, and the position that asks
-        // for it is a value the caller writes. A reader that polls often enough
-        // never sees this.
-        skipped: result.skipped,
-        // The log holds more than the line limit asked for. Only a caller that
-        // sent one is told, and it is the same answer this field has always
-        // given. A positioned reader is never told it: nothing walks backwards,
-        // so the only thing it could do about it is a poll returning nothing.
-        truncated: result.truncated,
-        status: 'success',
-      });
+    let parsedLineCount;
+    if (lines === 'all') {
+      parsedLineCount = 'all';
     } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+      parsedLineCount = parseInt(lines, 10) || 100;
     }
+
+    // A reader that sends a position gets everything after it. One that does
+    // not gets the most recent lines, which is what every reader written
+    // before positions existed asks for and still receives.
+    const position = logCursor.decode(cursor);
+    // The `since` box in a log viewer is a filter a person typed, not a claim
+    // to hold lines. It keeps its line count and can never be answered with
+    // rolledOver, which is about a position that no longer exists.
+    const sinceMs = position ? null : Date.parse(since);
+
+    const result = await dockerService.dockerContainerLogsPolling(appname, {
+      position,
+      since: Number.isFinite(sinceMs) ? sinceMs : null,
+      lineCount: parsedLineCount,
+    });
+
+    res.json({
+      logs: result.lines,
+      lineCount: parsedLineCount,
+      logCount: result.lines.length,
+      sinceTimestamp: since,
+      // The position reached. A reader hands it back and is answered with what
+      // it has not seen; it never has to read it.
+      cursor: result.position ? logCursor.encode(result.position) : cursor || null,
+      // The line this reader asked from no longer exists - docker discarded the
+      // file holding it. What sat between it and the oldest line below is gone
+      // and cannot be fetched by anyone.
+      rolledOver: result.rolledOver,
+      // The line this reader asked from is further back than one read reaches,
+      // so it has been moved to the end of the log and what sat between was
+      // not delivered. Those lines still exist, unlike rolledOver's - reaching
+      // them costs a read of the whole retained log, which is 349ms of blocked
+      // event loop per poll against 1ms bounded, and the position that asks
+      // for it is a value the caller writes. A reader that polls often enough
+      // never sees this.
+      skipped: result.skipped,
+      // The log holds more than the line limit asked for. Only a caller that
+      // sent one is told, and it is the same answer this field has always
+      // given. A positioned reader is never told it: nothing walks backwards,
+      // so the only thing it could do about it is a poll returning nothing.
+      truncated: result.truncated,
+      status: 'success',
+    });
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -207,17 +173,9 @@ async function appInspect(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      const response = await dockerService.dockerContainerInspect(appname);
-      const appResponse = messageHelper.createDataMessage(response);
-      res.json(appResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const response = await dockerService.dockerContainerInspect(appname);
+    const appResponse = messageHelper.createDataMessage(response);
+    res.json(appResponse);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(
@@ -244,16 +202,8 @@ async function appStats(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      const appResponse = messageHelper.createDataMessage(await latestStats(appname));
-      res.json(appResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const appResponse = messageHelper.createDataMessage(await latestStats(appname));
+    res.json(appResponse);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(
@@ -509,16 +459,8 @@ async function appMonitorAPI(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      const appResponse = messageHelper.createDataMessage(appMonitor(appname, range));
-      res.json(appResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const appResponse = messageHelper.createDataMessage(appMonitor(appname, range));
+    res.json(appResponse);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(
@@ -719,55 +661,44 @@ async function appExec(req, res) {
       throw new Error('No command specified');
     }
 
-    const mainAppName = processedBody.appname.split('_')[1] || processedBody.appname;
+    let cmd = processedBody.cmd || [];
+    let env = processedBody.env || [];
 
-    // The container terminal's privilege: it reaches this component with more -
-    // an interactive session on a caller-named user - so a narrower gate here
-    // refuses nothing.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      let cmd = processedBody.cmd || [];
-      let env = processedBody.env || [];
+    cmd = serviceHelper.ensureObject(cmd);
+    env = serviceHelper.ensureObject(env);
 
-      cmd = serviceHelper.ensureObject(cmd);
-      env = serviceHelper.ensureObject(env);
+    const containers = await dockerService.dockerListContainers(true);
+    const myContainer = containers.find((container) => (container.Names[0] === dockerService.getAppDockerNameIdentifier(processedBody.appname) || container.Id === processedBody.appname));
 
-      const containers = await dockerService.dockerListContainers(true);
-      const myContainer = containers.find((container) => (container.Names[0] === dockerService.getAppDockerNameIdentifier(processedBody.appname) || container.Id === processedBody.appname));
-
-      // An owner may ask any node about their app, and most nodes do not run
-      // it. That is an ordinary answer, not a crash: without this the find
-      // returns undefined and the caller is told it cannot read Id.
-      if (!myContainer) {
-        throw new Error(`Application ${processedBody.appname} is not installed on this node`);
-      }
-
-      const dockerContainer = dockerService.getDockerContainer(myContainer.Id);
-
-      res.setHeader('Content-Type', 'application/json');
-
-      dockerService.dockerContainerExec(dockerContainer, cmd, env, res, (error) => {
-        if (error) {
-          log.error(error);
-          const errorResponse = messageHelper.createErrorMessage(
-            error.message || error,
-            error.name,
-            error.code,
-          );
-          // createErrorMessage returns an OBJECT and res.write takes only a
-          // string or a buffer, so the path that exists to report the failure
-          // threw while reporting it - from inside the same callback, which is
-          // an exit rather than a 500.
-          res.write(serviceHelper.ensureString(errorResponse));
-          res.end();
-        } else {
-          res.end();
-        }
-      });
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    // An owner may ask any node about their app, and most nodes do not run
+    // it. That is an ordinary answer, not a crash: without this the find
+    // returns undefined and the caller is told it cannot read Id.
+    if (!myContainer) {
+      throw new Error(`Application ${processedBody.appname} is not installed on this node`);
     }
+
+    const dockerContainer = dockerService.getDockerContainer(myContainer.Id);
+
+    res.setHeader('Content-Type', 'application/json');
+
+    dockerService.dockerContainerExec(dockerContainer, cmd, env, res, (error) => {
+      if (error) {
+        log.error(error);
+        const errorResponse = messageHelper.createErrorMessage(
+          error.message || error,
+          error.name,
+          error.code,
+        );
+        // createErrorMessage returns an OBJECT and res.write takes only a
+        // string or a buffer, so the path that exists to report the failure
+        // threw while reporting it - from inside the same callback, which is
+        // an exit rather than a 500.
+        res.write(serviceHelper.ensureString(errorResponse));
+        res.end();
+      } else {
+        res.end();
+      }
+    });
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -794,17 +725,9 @@ async function appChanges(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (authorized === true) {
-      const response = await dockerService.dockerContainerChanges(appname);
-      const appResponse = messageHelper.createDataMessage(response);
-      res.json(appResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const response = await dockerService.dockerContainerChanges(appname);
+    const appResponse = messageHelper.createDataMessage(response);
+    res.json(appResponse);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -852,11 +775,6 @@ async function listAppsImages() {
  */
 async function listAppsImagesApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (!authorized) {
-      res.json(messageHelper.errUnauthorizedMessage());
-      return;
-    }
     res.json(await listAppsImages());
   } catch (error) {
     log.error(error);

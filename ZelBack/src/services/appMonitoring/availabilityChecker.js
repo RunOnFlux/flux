@@ -553,6 +553,8 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       appname: 'appPortsTest',
       ports: [dosState.testingPort],
       pubKey: signer.pubKey,
+      target: remoteSocketAddress,
+      timestamp: Date.now(),
       // Read the port back rather than merely reach it, over this pass's protocols.
       echo: true,
       protocols,

@@ -4,6 +4,7 @@ const apicache = require('apicache');
 
 const messageHelper = require('../messageHelper');
 const dbHelper = require('../dbHelper');
+const networkStateService = require('../networkStateService');
 const globalState = require('./globalState');
 const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
@@ -151,26 +152,43 @@ function requireRegistryReady(req, res, next) {
 }
 
 /**
- * Refuse a read of where applications run, install or fail before this node's
- * view of that is complete.
+ * Refuse a call that needs the deterministic node list before this node has it.
  *
- * Locations are what other nodes have announced to this one. After a restart
- * the store holds whatever outlived the outage until the orchestrator's state
- * sync has heard the network, and an answer drawn from it reads the same as one
- * from a node that knows.
- *
- * Keyed on appStateAuthoritative, the orchestrator's verdict on that store.
- * Named separately from the registry guard: the two stores are filled by
- * different syncs and come up at different times.
+ * Identifying a Flux node caller reads the list, and its accessors wait for it to
+ * arrive. A peer asks on its own monitor pass and reads a request held open past its
+ * timeout as this node being gone, so it is told now that this node is starting.
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
  * @returns {*} next(), or a 503 carrying a Retry-After
  */
-function requireAppStateReady(req, res, next) {
-  if (globalState.appStateAuthoritative) return next();
-  return serviceUnavailable(res, 'Node has not yet synchronised application locations', BOOT_RETRY_AFTER_SECONDS);
+function requireNetworkState(req, res, next) {
+  if (networkStateService.isReady()) return next();
+  return serviceUnavailable(res, 'Network state is not ready', BOOT_RETRY_AFTER_SECONDS);
 }
+
+/**
+ * A guard refusing a read of one app-state stream before this node holds all of it.
+ *
+ * Where applications run, install or failed is what other nodes have announced
+ * to this one. After a restart the store holds whatever outlived the outage
+ * until the stream is synced or heard for its lifetime, and an answer drawn
+ * from it reads the same as one from a node that knows.
+ * @param {string} stream utils/syncStreams name
+ * @param {string} refusal The 503's message
+ * @returns {function(object, object, Function): *} next(), or a 503 carrying a Retry-After
+ */
+function requireSyncStream(stream, refusal) {
+  return function requireSyncStreamComplete(req, res, next) {
+    if (globalState.isSyncStreamComplete(stream)) return next();
+    return serviceUnavailable(res, refusal, BOOT_RETRY_AFTER_SECONDS);
+  };
+}
+
+const requireLocationsReady = requireSyncStream('apprunning', 'Node has not yet synchronised application locations');
+const requireInstallingLocationsReady = requireSyncStream('appinstalling', 'Node has not yet synchronised application installing locations');
+const requireInstallErrorsReady = requireSyncStream('apperrors', 'Node has not yet synchronised application install errors');
+const requireInstructionsReady = requireSyncStream('appinstructions', 'Node has not yet synchronised application instructions');
 
 /**
  * Whether `error` says the daemon cannot answer yet: it is still loading
@@ -373,9 +391,13 @@ module.exports = {
   isDaemonUnavailable,
   limitConcurrent,
   rejectQueryParameters,
-  requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireInstallErrorsReady,
+  requireInstallingLocationsReady,
+  requireLocationsReady,
+  requireInstructionsReady,
+  requireNetworkState,
   requirePolicyReady,
   requireRegistryReady,
 };

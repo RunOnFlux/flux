@@ -103,7 +103,8 @@ describe('routes tests', () => {
 
     [
       ['/apps/heldcomponents', 'heldComponentsAnswer'],
-      ['/apps/promotedfolders', 'promotedFolderHoldings'],
+      ['/apps/promotedfolderholdings', 'promotedFolderHoldings'],
+      ['/apps/promotedfolders', 'promotedFoldersSigned'],
     ].forEach(([path, handler]) => {
       it(`should route POST ${path} to the handler that signs its answer`, async () => {
         const stub = sinon.stub(appQueryService, handler).resolves();

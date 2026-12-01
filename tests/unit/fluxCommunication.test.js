@@ -9,7 +9,6 @@ const WebSocket = require('ws');
 const { expect } = require('chai');
 const { MongoNetworkTimeoutError } = require('mongodb');
 const log = require('../../ZelBack/src/lib/log');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { FluxTTLCache } = require('../../ZelBack/src/services/utils/cacheManager');
 const { default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
 const fluxCommunication = require('../../ZelBack/src/services/fluxCommunication');
@@ -27,6 +26,8 @@ const messageVerifier = require('../../ZelBack/src/services/appMessaging/message
 const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissionQuorum');
 const arcaneLink = require('../../ZelBack/src/services/arcaneLink');
 const tempMessageHold = require('../../ZelBack/src/services/appMessaging/tempMessageHold');
+const sessionRevocations = require('../../ZelBack/src/services/sessionGrants/sessionRevocations');
+const appInstructions = require('../../ZelBack/src/services/appInstructions/appInstructions');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const generalService = require('../../ZelBack/src/services/generalService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -1763,7 +1764,6 @@ describe('fluxCommunication tests', () => {
   });
 
   describe('removePeer tests', () => {
-    let verificationHelperStub;
 
     beforeEach(async () => {
       peerManager.reset();
@@ -1789,7 +1789,6 @@ describe('fluxCommunication tests', () => {
     });
 
     it('should close the connection with ip given in params if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -1815,11 +1814,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should close the connection with ip given in query if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -1848,13 +1845,11 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     });
 
     it('should issue a warning if a connection does not exist', async () => {
       // Clear peers so none exist
       peerManager.reset();
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'warning',
         data: {
@@ -1880,11 +1875,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if ip is not provided', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'error',
         data: {
@@ -1912,41 +1905,10 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removePeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    });
-
-    it('should issue an error message if user is unauthorized', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      const expectedResult = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-      const req = {
-        params: {
-          ip: '127.0.3.1',
-          port: 16127,
-        },
-      };
-
-      const generateResponse = () => ({
-        status: sinon.stub(),
-        json: sinon.stub(),
-      });
-
-      const res = generateResponse();
-
-      await fluxCommunication.removePeer(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
     });
   });
 
   describe('removeIncomingPeer tests', () => {
-    let verificationHelperStub;
 
     beforeEach(async () => {
       peerManager.reset();
@@ -1973,7 +1935,6 @@ describe('fluxCommunication tests', () => {
     });
 
     it('should close the connection with ip given in params if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -1999,11 +1960,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should close the connection with ip given in query if it exists', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'success',
         data: {
@@ -2032,11 +1991,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     }).timeout(5000);
 
     it('should issue a warning if a connection does not exist', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'warning',
         data: {
@@ -2062,11 +2019,9 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     });
 
     it('should issue an error message if ip is not provided', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
       const expectedResult = {
         status: 'error',
         data: {
@@ -2094,36 +2049,6 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.removeIncomingPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    });
-
-    it('should issue an error message if user is unauthorized', async () => {
-      verificationHelperStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-      const expectedResult = {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      };
-      const req = {
-        params: {
-          ip: '127.0.3.1',
-        },
-      };
-
-      const generateResponse = () => ({
-        status: sinon.stub(),
-        json: sinon.stub(),
-      });
-
-      const res = generateResponse();
-
-      await fluxCommunication.removeIncomingPeer(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResult);
-      sinon.assert.calledOnceWithExactly(verificationHelperStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     });
   });
 
@@ -2848,34 +2773,6 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnceWithExactly(res.json, expectedResult);
     });
 
-    it('should return error message if user is unauthorized', async () => {
-      const ip = '123.4.1.1';
-      const port = '16127';
-      const req = {
-        params: {
-          ip,
-          port,
-        },
-      };
-
-      const res = generateResponse();
-
-      const expectedMessage = {
-        status: 'error',
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-      };
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').returns(false);
-
-      await fluxCommunication.addPeer(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedMessage);
-    });
-
     it('should return success message if connection can be initiated', async () => {
       const ip = '123.4.1.1';
       const port = '16127';
@@ -2897,12 +2794,10 @@ describe('fluxCommunication tests', () => {
         },
       };
 
-      const verificationStub = sinon.stub(verificationHelper, 'verifyPrivilege').returns(true);
 
       await fluxCommunication.addPeer(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedMessage);
-      sinon.assert.calledOnceWithExactly(verificationStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
     });
   });
 
@@ -3479,15 +3374,15 @@ describe('fluxCommunication tests', () => {
       sinon.restore();
     });
 
-    // All four streams a request asks for. The peer is credited once every one
-    // of them has ended, so each has to name the peer it came from and each has
-    // to tell a refusal from an empty survey - the temp stream included, which
-    // used to report neither and left the peer credited on three.
+    // Every stream a peer can be asked for. Each is credited by itself, so each
+    // has to name the peer it came from, tell a refusal from an empty survey, and
+    // ask whether a response for its own stream is still wanted.
     const cases = [
       ['apprunning', 'fluxapprunningsync', 'handleAppRunningSyncResponse'],
       ['appinstalling', 'fluxappinstallingsync', 'handleAppInstallingSyncResponse'],
       ['apperrors', 'fluxappinstallingerrorssync', 'handleAppInstallingErrorsSyncResponse'],
       ['apptemp', 'fluxapptempsync', 'handleTempSyncResponse'],
+      ['sessionrevocations', 'fluxsessionrevocationssync', 'handleSessionRevocationsSyncResponse'],
     ];
 
     cases.forEach(([syncType, wireType, fn]) => {
@@ -3495,6 +3390,20 @@ describe('fluxCommunication tests', () => {
         await fluxCommunication[fn]({ data: { type: wireType, messages: [], done: true } }, PEER_SOCKET);
 
         expect(completions).to.deep.equal([{ syncType, peerKey: PEER }]);
+      });
+
+      it(`asks whether a response for ${syncType} is still wanted`, async () => {
+        await fluxCommunication[fn]({ data: { type: wireType, messages: [], done: true } }, PEER_SOCKET);
+
+        sinon.assert.calledWith(peerManager.isSyncResponseWanted, PEER_SOCKET, syncType);
+      });
+
+      it(`counts nothing when the ${syncType} request has ended, though the peer's other streams are open`, async () => {
+        peerManager.isSyncResponseWanted.callsFake((socket, stream) => socket === PEER_SOCKET && stream !== syncType);
+
+        await fluxCommunication[fn]({ data: { type: wireType, messages: [], done: true } }, PEER_SOCKET);
+
+        expect(completions).to.deep.equal([]);
       });
 
       it(`says nothing until the ${syncType} response is done`, async () => {
@@ -3636,7 +3545,7 @@ describe('fluxCommunication tests', () => {
       // request ends at the message whose writes failed, wherever it falls.
       describe('ends the peer\'s request at a message before its last', () => {
         let writeFailures;
-        const onWriteFailed = (peerKey) => writeFailures.push(peerKey);
+        const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
         const running = () => ({
           type: 'apprunning',
           envelope: { version: 1, timestamp: Date.now(), pubKey: '04key', signature: 'sig' },
@@ -3663,7 +3572,7 @@ describe('fluxCommunication tests', () => {
             await fluxCommunication[handler]({ data: { type, messages: [event()], done: false } }, PEER_SOCKET);
 
             expect(messageStore[store].called, 'the fixture never reached the store').to.be.true;
-            expect(writeFailures).to.deep.equal([PEER]);
+            expect(writeFailures).to.deep.equal([{ stream: syncType, peerKey: PEER }]);
           });
 
           it(`a canary: a ${syncType} message written in full ends nothing`, async () => {
@@ -3684,7 +3593,7 @@ describe('fluxCommunication tests', () => {
     describe('a response whose calls threw', () => {
       let writeFailures;
       let verdict;
-      const onWriteFailed = (peerKey) => writeFailures.push(peerKey);
+      const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
       const envelope = () => ({ version: 1, timestamp: Date.now(), pubKey: '04key', signature: 'sig' });
       const broadcast = () => ({ ...envelope(), data: { ip: '1.2.3.4:16127', name: 'a', broadcastedAt: Date.now() } });
       const running = () => ({
@@ -3719,7 +3628,7 @@ describe('fluxCommunication tests', () => {
 
           await respond(handler, type, [event()], true);
 
-          expect(writeFailures, 'a response the node could not verify left the request open').to.deep.equal([PEER]);
+          expect(writeFailures, 'a response the node could not verify left the request open').to.deep.equal([{ stream: syncType, peerKey: PEER }]);
           expect(completions, 'a response the node could not verify was counted').to.deep.equal([]);
         });
 
@@ -3736,7 +3645,7 @@ describe('fluxCommunication tests', () => {
 
         await respond('handleAppInstallingSyncResponse', 'fluxappinstallingsync', [broadcast()], true);
 
-        expect(writeFailures).to.deep.equal([PEER]);
+        expect(writeFailures).to.deep.equal([{ stream: 'appinstalling', peerKey: PEER }]);
         expect(completions).to.deep.equal([]);
       });
 
@@ -3746,7 +3655,7 @@ describe('fluxCommunication tests', () => {
         await respond('handleAppRunningSyncResponse', 'fluxapprunningsync', [running()], true);
 
         expect(messageStore.pruneAppRunningLocations.called, 'the fixture never reached the prune').to.be.true;
-        expect(writeFailures).to.deep.equal([PEER]);
+        expect(writeFailures).to.deep.equal([{ stream: 'apprunning', peerKey: PEER }]);
         expect(completions).to.deep.equal([]);
       });
 
@@ -3756,7 +3665,7 @@ describe('fluxCommunication tests', () => {
         await respond('handleAppRunningSyncResponse', 'fluxapprunningsync', [running(), sigterm()], true);
 
         expect(messageStore.storeAppStateEvent.called, 'the fixture never reached the state event').to.be.true;
-        expect(writeFailures).to.deep.equal([PEER]);
+        expect(writeFailures).to.deep.equal([{ stream: 'apprunning', peerKey: PEER }]);
         expect(completions).to.deep.equal([]);
       });
 
@@ -3778,7 +3687,7 @@ describe('fluxCommunication tests', () => {
 
           await respond('handleTempSyncResponse', 'fluxapptempsync', [temp(), temp()], true);
 
-          expect(writeFailures, 'a response the node could not keep left the request open').to.deep.equal([PEER]);
+          expect(writeFailures, 'a response the node could not keep left the request open').to.deep.equal([{ stream: 'apptemp', peerKey: PEER }]);
           expect(completions, 'a response the node could not keep was counted').to.deep.equal([]);
         });
 
@@ -4144,6 +4053,287 @@ describe('fluxCommunication tests', () => {
     });
   });
 
+  describe('handleSessionRevocationsSyncResponse', () => {
+    const PEER_SOCKET = { key: '10.0.0.7:16127', connectionId: 3 };
+    const answer = (messages, done = true) => ({ data: { type: 'fluxsessionrevocationssync', messages, done } });
+    let completions;
+    let writeFailures;
+    const onComplete = (stream, peerKey) => completions.push({ stream, peerKey });
+    const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
+
+    beforeEach(() => {
+      completions = [];
+      writeFailures = [];
+      sinon.stub(peerManager, 'isSyncResponseWanted').returns(true);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+    });
+
+    afterEach(() => {
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+      sinon.restore();
+    });
+
+    it('records each line it is sent, as a gossiped revocation is recorded, and counts the answer', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'A' }, { line: 'b', sig: 'B' }]), PEER_SOCKET);
+
+      expect(record.getCalls().map((call) => call.args)).to.deep.equal([[{ line: 'a', sig: 'A' }, { via: 'sync' }], [{ line: 'b', sig: 'B' }, { via: 'sync' }]]);
+      expect(completions).to.deep.equal([{ stream: 'sessionrevocations', peerKey: PEER_SOCKET.key }]);
+    });
+
+    it('takes the rest of an answer past a line that does not verify', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation');
+      record.onFirstCall().resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      record.onSecondCall().resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'X' }, { line: 'b', sig: 'B' }]), PEER_SOCKET);
+
+      sinon.assert.calledTwice(record);
+      expect(completions).to.have.lengthOf(1);
+    });
+
+    it('ends the request for the session log when a line could not be recorded', async () => {
+      sinon.stub(sessionRevocations, 'recordRevocation').rejects(new Error('operation exceeded time limit'));
+
+      await fluxCommunication.handleSessionRevocationsSyncResponse(answer([{ line: 'a', sig: 'A' }]), PEER_SOCKET);
+
+      expect(writeFailures).to.deep.equal([{ stream: 'sessionrevocations', peerKey: PEER_SOCKET.key }]);
+      expect(completions).to.deep.equal([]);
+    });
+  });
+
+  describe('a peer\'s request for the app instructions', () => {
+    const request = () => ({
+      type: 0x25, sinceTimestamp: 7, requestTimestamp: Date.now(), pubkey: '04peer', signature: 'sig',
+    });
+    let respond;
+
+    beforeEach(() => {
+      respond = sinon.stub(fluxCommunicationMessagesSender, 'respondWithAppInstructions').resolves();
+      sinon.stub(networkStateService, 'getFluxnodesByPubkey').resolves([{ ip: '10.0.0.9' }]);
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    const settle = () => new Promise((resolve) => { setImmediate(() => setImmediate(resolve)); });
+
+    it('is answered from the time asked, once the request is signed by a node, and once per window', async () => {
+      sinon.stub(verificationHelper, 'verifyMessage').returns(true);
+      const peer = { key: '10.0.0.9:16127' };
+
+      peerManager.hashHandlers.handleAppInstructionsRequest(peer, request());
+      peerManager.hashHandlers.handleAppInstructionsRequest(peer, request());
+      await settle();
+
+      sinon.assert.calledOnceWithExactly(respond, peer, 7);
+    });
+
+    it('is not answered when its signature does not verify', async () => {
+      sinon.stub(verificationHelper, 'verifyMessage').returns(false);
+
+      peerManager.hashHandlers.handleAppInstructionsRequest({ key: '10.0.0.9:16127' }, request());
+      await settle();
+
+      sinon.assert.notCalled(respond);
+    });
+  });
+
+  describe('handleAppInstructionsSyncResponse', () => {
+    const PEER_SOCKET = { key: '10.0.0.7:16127', connectionId: 3 };
+    const answer = (messages, done = true) => ({ data: { type: 'fluxappinstructionssync', messages, done } });
+    let completions;
+    let refusals;
+    let writeFailures;
+    const onComplete = (stream, peerKey) => completions.push({ stream, peerKey });
+    const onRefused = (stream, peerKey) => refusals.push({ stream, peerKey });
+    const onWriteFailed = (stream, peerKey) => writeFailures.push({ stream, peerKey });
+
+    beforeEach(() => {
+      completions = [];
+      refusals = [];
+      writeFailures = [];
+      sinon.stub(peerManager, 'isSyncResponseWanted').returns(true);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, onRefused);
+      appSyncEvents.on(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+    });
+
+    afterEach(() => {
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, onComplete);
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, onRefused);
+      appSyncEvents.removeListener(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, onWriteFailed);
+      sinon.restore();
+    });
+
+    it('records each instruction it is sent, as a gossiped one is recorded, and counts the answer', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+      const delegated = {
+        line: 'b', sig: 'B', delegation: 'd', 'delegation-sig': 'D',
+      };
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }, delegated]), PEER_SOCKET);
+
+      expect(record.getCalls().map((call) => call.args[0])).to.deep.equal([{ line: 'a', sig: 'A' }, delegated]);
+      expect(completions).to.deep.equal([{ stream: 'appinstructions', peerKey: PEER_SOCKET.key }]);
+    });
+
+    it('takes the rest of an answer past an instruction that is not recorded', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction');
+      record.onFirstCall().resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      record.onSecondCall().resolves({ outcome: 'unready', message: 'This node does not yet hold every session revocation' });
+      record.onThirdCall().resolves({ outcome: 'held' });
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a' }, { line: 'b' }, { line: 'c' }]), PEER_SOCKET);
+
+      sinon.assert.calledThrice(record);
+      expect(completions).to.have.lengthOf(1);
+    });
+
+    it('counts nothing until the answer is done', async () => {
+      sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }], false), PEER_SOCKET);
+
+      expect(completions).to.deep.equal([]);
+    });
+
+    it('reports a refusal as an answer and records nothing', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction');
+
+      await fluxCommunication.handleAppInstructionsSyncResponse({ data: { type: 'fluxappinstructionssync', messages: [], done: true, refused: true } }, PEER_SOCKET);
+
+      expect(refusals).to.deep.equal([{ stream: 'appinstructions', peerKey: PEER_SOCKET.key }]);
+      expect(completions).to.deep.equal([]);
+      sinon.assert.notCalled(record);
+    });
+
+    it('ignores an answer this node is not waiting for', async () => {
+      peerManager.isSyncResponseWanted.returns(false);
+      const record = sinon.stub(appInstructions, 'recordInstruction');
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }]), PEER_SOCKET);
+
+      sinon.assert.notCalled(record);
+      expect(completions).to.deep.equal([]);
+    });
+
+    it('ends the request for the instructions when one could not be recorded', async () => {
+      sinon.stub(appInstructions, 'recordInstruction').rejects(new Error('operation exceeded time limit'));
+
+      await fluxCommunication.handleAppInstructionsSyncResponse(answer([{ line: 'a', sig: 'A' }]), PEER_SOCKET);
+
+      expect(writeFailures).to.deep.equal([{ stream: 'appinstructions', peerKey: PEER_SOCKET.key }]);
+      expect(completions).to.deep.equal([]);
+    });
+  });
+
+  describe('handleSessionRevocation', () => {
+    const message = {
+      version: 1,
+      timestamp: Date.now(),
+      pubKey: '04peer',
+      signature: 'sig',
+      data: {
+        type: 'fluxsessionrevoke', version: 1, line: 'flux-session-revoke v1 network=mainnet fluxid=F before=1', sig: 'walletsig', broadcastedAt: Date.now(),
+      },
+    };
+    let relayed;
+
+    beforeEach(() => {
+      sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+      relayed = sinon.stub(peerManager, 'broadcastHash');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('records the line and its signature, and passes on a revocation new to this node', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledOnceWithExactly(record, { line: message.data.line, sig: message.data.sig }, { via: 'gossip' });
+      sinon.assert.calledOnce(relayed);
+    });
+
+    it('does not pass on a revocation it already holds, or one it refused', async () => {
+      const record = sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'held' });
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+      record.resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledTwice(record);
+      sinon.assert.notCalled(relayed);
+    });
+
+    it('does not pass on a revocation whose broadcast is outside the relay window', async () => {
+      sinon.stub(sessionRevocations, 'recordRevocation').resolves({ outcome: 'recorded' });
+      fluxCommunicationUtils.verifyTimestampInFluxBroadcast.returns(false);
+
+      await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.notCalled(relayed);
+    });
+  });
+
+  describe('handleAppInstruction', () => {
+    const message = {
+      version: 1,
+      timestamp: Date.now(),
+      pubKey: '04peer',
+      signature: 'sig',
+      data: {
+        type: 'fluxappinstruction', version: 1, line: 'flux-app-instruction v1 ...', sig: 'walletsig', broadcastedAt: Date.now(),
+      },
+    };
+    let relayed;
+
+    beforeEach(() => {
+      sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+      relayed = sinon.stub(peerManager, 'broadcastHash');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('records what the message carries, and passes on an instruction new to this node', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledOnceWithExactly(record, message.data);
+      sinon.assert.calledOnce(relayed);
+    });
+
+    it('does not pass on an instruction it already holds, refused, or cannot decide yet', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'held' });
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+      record.resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+      record.resolves({ outcome: 'unready', message: 'This network does not accept app instructions yet' });
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledThrice(record);
+      sinon.assert.notCalled(relayed);
+    });
+
+    it('does not pass on an instruction whose broadcast is outside the relay window', async () => {
+      sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+      fluxCommunicationUtils.verifyTimestampInFluxBroadcast.returns(false);
+
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+
+      sinon.assert.notCalled(relayed);
+    });
+  });
+
   describe('handleAppRemovedMessage tests', () => {
     const message = {
       version: 1,
@@ -4480,23 +4670,18 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnceWithExactly(request, holder.key, objectHash(payload));
     });
 
-    it('keeps the path a message arrived with, for the operator to read, and refuses anyone else', async () => {
+    it('keeps the path a message arrived with, for the operator to read', async () => {
       const payload = data();
       const message = envelope(payload);
       const hop = [5, `${'A'.repeat(87)}=`];
       await peerManager.messageDispatcher({ ...message, networkPath: [hop] }, peerOf('1.1.1.1'));
       await settled();
-      const privilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const res = { json: sinon.stub() };
 
       await fluxCommunication.getNetworkPaths({ headers: {} }, res);
       const kept = res.json.firstCall.args[0].data.filter((p) => p.hash === objectHash(payload));
       expect(kept).to.have.length(1);
       expect(kept[0].verified).to.equal(false);
-
-      privilege.resolves(false);
-      await fluxCommunication.getNetworkPaths({ headers: {} }, res);
-      expect(res.json.secondCall.args[0].status).to.equal('error');
     });
 
     it('does not announce a message back to the peers that announced it', async () => {
