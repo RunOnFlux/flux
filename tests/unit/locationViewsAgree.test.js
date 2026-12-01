@@ -110,6 +110,59 @@ describe('the location table and the event-derived view agree', () => {
     });
   });
 
+  // What a node reports of an app's instructions is the newest report's, in both
+  // views: a field the newer report leaves out says nothing, and an older report
+  // arriving late changes nothing.
+  describe('what a node reports of an app\'s instructions', () => {
+    const ip = '203.0.113.180:16127';
+    const appName = 'viewsagreeinstructions';
+    const FIELDS = ['instructionsApplied', 'instructionsOverridden', 'ownerStopped'];
+
+    function reportWith(broadcastedAt, reported) {
+      return {
+        type: 'fluxapprunning',
+        version: 2,
+        apps: [{
+          name: appName, hash: specHash(appName), runningSince: new Date(broadcastedAt - 1000).toISOString(), ...reported,
+        }],
+        ip,
+        broadcastedAt,
+        osUptime: 1000,
+        staticIp: false,
+      };
+    }
+    const byGossip = async (data) => {
+      await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPRUNNING, { signedBroadcast: { ...envelope, data } });
+      await messageStore.storeAppRunningMessage(data);
+    };
+    const bySync = (data) => messageStore.storeBatchAppRunningMessages([{ ...envelope, data }]);
+    const reported = (row) => Object.fromEntries(FIELDS.filter((field) => row[field] !== undefined).map((field) => [field, row[field]]));
+
+    async function bothViews() {
+      const [table] = await registryManager.appLocation(appName);
+      const [derived] = await registryManager.appLocationFromEvents({ appname: appName });
+      expect(reported(derived), 'the two views disagree').to.deep.equal(reported(table));
+      return reported(table);
+    }
+
+    [['by gossip', byGossip], ['by sync', bySync]].forEach(([how, store]) => {
+      it(`keeps the newest report's fields, ${how}, and drops one the newer report leaves out`, async () => {
+        ips.push(ip);
+        const at = Date.now() - 60000;
+        const all = { instructionsApplied: at - 5000, instructionsOverridden: at - 2000, ownerStopped: ['web'] };
+
+        await store(reportWith(at, all));
+        expect(await bothViews()).to.deep.equal(all);
+
+        await store(reportWith(at - 30000, { instructionsApplied: at - 40000 }));
+        expect(await bothViews(), 'an older report changed the fields').to.deep.equal(all);
+
+        await store(reportWith(at + 30000, { instructionsApplied: at + 20000 }));
+        expect(await bothViews()).to.deep.equal({ instructionsApplied: at + 20000 });
+      });
+    });
+  });
+
   // A node leaving service names every app it removes in one message.
   describe('a removal naming several apps', () => {
     const ip = '203.0.113.170:16127';
