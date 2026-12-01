@@ -32,6 +32,18 @@ const appInstructionStore = require('./appInstructionStore');
 
 const GOSSIP_TYPE = 'fluxappinstruction';
 
+// Called with the app's name each time an instruction new to this node is recorded.
+let onRecorded = null;
+
+/**
+ * Set what is called with an app's name when an instruction for it is recorded.
+ * @param {function(string): void} callback
+ * @returns {void}
+ */
+function setOnRecorded(callback) {
+  onRecorded = callback;
+}
+
 /**
  * When this network's session log starts, while the network accepts app
  * instructions: a delegation issued before it is refused.
@@ -100,7 +112,10 @@ async function recordInstruction(given) {
   });
   if (!verified.ok) return { outcome: 'refused', message: verified.message };
   const outcome = await appInstructionStore.recordInstruction(verified, signed, { name: app.name, owner: app.owner });
-  if (outcome === 'recorded') fluxEventBus.publish('apps:instructionRecorded', { app: app.name, line: signed.line });
+  if (outcome === 'recorded') {
+    fluxEventBus.publish('apps:instructionRecorded', { app: app.name, line: signed.line });
+    if (onRecorded) onRecorded(app.name);
+  }
   return { outcome };
 }
 
@@ -182,5 +197,6 @@ module.exports = {
   postInstruction,
   recordInstruction,
   registeredApp,
+  setOnRecorded,
   signedInstruction,
 };

@@ -101,6 +101,8 @@ const appTamperingDetectionService = require('./appTamperingDetectionService');
 const appsRuntimeState = require('./appManagement/appsRuntimeState');
 const appPlacements = require('./appManagement/appPlacements');
 const appliedInstructions = require('./appInstructions/appliedInstructions');
+const appInstructions = require('./appInstructions/appInstructions');
+const instructionApplier = require('./appInstructions/instructionApplier');
 const upnpMappingRecord = require('./upnpMappingRecord');
 const imageUpdateService = require('./imageUpdateService');
 const { version: fluxVersion } = require('../../../package.json');
@@ -699,6 +701,12 @@ async function startFluxFunctions() {
     explorerService.getBlockEmitter().on('blocksProcessed', () => shrinkCopies.onBlock());
     globalState.waitForBootAppsDecided().then(() => updateRollout.start())
       .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
+    // a component an install creates takes its app's instructed stop before anything
+    // starts it; an instruction new to this node is carried out here; and at boot
+    // every installed app is brought to what it holds
+    appInstaller.setInstructedStop((appName, id) => instructionApplier.holdIfInstructedStopped(appName, id));
+    appInstructions.setOnRecorded((appName) => instructionApplier.applyInstructionsSoon(appName));
+    instructionApplier.applyInstalledApps().catch((error) => log.error(`instructionApplier - boot pass failed: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));
