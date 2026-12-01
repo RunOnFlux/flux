@@ -86,6 +86,7 @@ const nodeConfirmationService = require('./nodeConfirmationService');
 const appTamperingDetectionService = require('./appTamperingDetectionService');
 const appsRuntimeState = require('./appManagement/appsRuntimeState');
 const appPlacements = require('./appManagement/appPlacements');
+const appliedInstructions = require('./appInstructions/appliedInstructions');
 const upnpMappingRecord = require('./upnpMappingRecord');
 const imageUpdateService = require('./imageUpdateService');
 const { version: fluxVersion } = require('../../../package.json');
@@ -187,6 +188,8 @@ async function prepareDatabaseSchema() {
   await appsRuntimeState.prepareCollection();
   // appPlacements (localzelapps): one record per app
   await appPlacements.prepareCollection();
+  // the app instructions this node carried out (localzelapps): one record per app
+  await appliedInstructions.prepareCollection();
   // the UPnP mappings this node made at boot, before the database was connected
   await upnpMappingRecord.writeWaiting();
   // The explorer's collections: their indexes are the explorer's to declare.
