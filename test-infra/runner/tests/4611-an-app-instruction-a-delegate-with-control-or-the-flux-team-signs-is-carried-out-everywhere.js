@@ -9,8 +9,10 @@
  * not taken. A node that does not yet hold every session revocation answers a delegate's
  * instruction as not ready.
  *
- * Node C holds no copy of the app and is down while the delegate's stop goes out; it
- * comes back after the revocation, first cut off from every peer. A delegate's
+ * The app is pinned to nodes 2 and 3. Node C (4) holds no copy of it and is down while the
+ * delegate's stop goes out; it comes back after the revocation, first cut off from every
+ * peer. C is one of the fleet's established nodes, which rebuild their registry with no
+ * peer: cut off, it must, to judge an instruction for the app at all. A delegate's
  * bounce under a fresh delegation, posted while C is cut off, is what C must take from
  * the log.
  */
@@ -18,9 +20,7 @@ import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
-import {
-  bootAndPeer, installedInstanceIndices, waitForInstanceCount, waitForRegistriesBuilt,
-} from '../framework/reconciler-suite.js';
+import { bootAndPeer, waitForRegistriesBuilt } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import {
@@ -36,10 +36,12 @@ import {
 } from '../framework/app-instructions.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { deliverToFleet } from '../framework/app-delivery.js';
+import { getSubnetConfig } from '../framework/subnet-config.js';
 
 // Never post to index 0 (every backward arc wraps onto it).
 const POSTED_TO = 1;
-const INSTANCES = 2;
+const HOLDERS = [2, 3];
+const C = 4;
 const HOUR_MS = 60 * 60 * 1000;
 // Before the session log starts in this suite, whose blocks are dated by the clock.
 const SUITE_START = Date.now();
@@ -48,8 +50,7 @@ const messageOf = (res) => res.data?.data?.message ?? res.data?.data;
 
 describe('an instruction signed by a delegate or the flux team', function () {
   let env;
-  let holders;
-  let C;
+  const holders = HOLDERS;
   let isolated = false;
   let control;
   let delegateStop;
@@ -78,19 +79,20 @@ describe('an instruction signed by a delegate or the flux team', function () {
 
   before(async function () {
     this.timeout(900000);
-    env = await createTestEnv({ hookCtx: this, nodes: 5, configOverrides: grants });
+    env = await createTestEnv({
+      hookCtx: this, nodes: 5, syncedNodes: [C], configOverrides: grants,
+    });
     await bootAndPeer(env);
     await startSessionLog(env.clients, grants);
     // The chain goes on making blocks, as it does on the network.
     await startTicker();
-    const app = await buildSeedableApp({ name: appName, env, instances: INSTANCES });
+    const app = await buildSeedableApp({
+      name: appName, env, instances: HOLDERS.length, nodes: HOLDERS.map((index) => `${getSubnetConfig().nodeIp(index + 1)}:16127`),
+    });
     await deliverToFleet(env, app);
-    await waitForInstanceCount(env, appName, INSTANCES, { timeout: 300000 });
-    holders = await installedInstanceIndices(env, appName);
     await waitFor(async () => (await Promise.all(holders.map(running))).every(Boolean), {
       timeout: 240000, interval: 3000, label: 'every holder runs the app',
     });
-    C = [4, 3, 2].find((index) => !holders.includes(index) && index !== POSTED_TO);
     control = owner.delegation({ to: delegateKey.zelid, app: appName, scopes: ['control'] });
   });
 
