@@ -314,6 +314,11 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await restartUpnpd(client.container);
     await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: upnpdRestarted });
     await setUpnpdUpnp(client.container, false);
+    // flux-upnpd answers PUT /upnp before it has left: its mappings go first
+    await waitFor(async () => {
+      expect((await upnpdStatus(client.container)).upnp, 'UPnP off').to.equal(false);
+      return true;
+    }, { timeout: 60000, interval: 1000, label: 'UPnP off' });
     const restarted = client.getLastEventId();
     await restartFluxos(client.container);
     await waitForBootSettled(client, 240000, { afterId: restarted });
