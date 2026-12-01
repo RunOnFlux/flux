@@ -22,7 +22,7 @@ const GOSSIP_TYPES = [
   'fluxapprunning', 'fluxipchanged', 'fluxappremoved', 'fluxappinstalling',
   'fluxappinstallingerror', 'fluxnodesigterm', 'fluxapprequest',
   'fluxpolicyrequest', 'fluxpolicyseq', 'fluxpolicy',
-  'fluxlinknonce', 'fluxlinkconfirm', 'fluxsessionrevoke',
+  'fluxlinknonce', 'fluxlinkconfirm', 'fluxsessionrevoke', 'fluxappinstruction',
 ];
 
 const ORDERED_TYPES = [

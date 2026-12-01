@@ -34,7 +34,26 @@ describe('broadcastShape', () => {
     'session revocation': {
       type: 'fluxsessionrevoke', version: 1, line: 'flux-session-revoke v1 network=mainnet fluxid=F before=1', sig: 'sig', broadcastedAt,
     },
+    'app instruction': {
+      type: 'fluxappinstruction', version: 1, line: 'flux-app-instruction v1 ...', sig: 'sig', broadcastedAt,
+    },
+    'delegate\'s app instruction': {
+      type: 'fluxappinstruction', version: 1, line: 'flux-app-instruction v1 ...', sig: 'sig', delegation: 'flux-delegation v1 ...', 'delegation-sig': 'dsig', broadcastedAt,
+    },
   };
+
+  const instruction = shapes['app instruction'];
+  [
+    ['a delegation without its signature', { ...instruction, delegation: 'flux-delegation v1 ...' }],
+    ['a delegation signature without its delegation', { ...instruction, 'delegation-sig': 'dsig' }],
+    ['a field no instruction carries', { ...instruction, owner: 'F' }],
+    ['a signature that is not text', { ...instruction, sig: { $ne: '' } }],
+    ['more than an instruction and a delegation can be', { ...instruction, line: 'x'.repeat(4096) }],
+  ].forEach(([name, data]) => {
+    it(`refuses an app instruction with ${name}`, () => {
+      expect(wellFormed(data)).to.equal(false);
+    });
+  });
 
   it('refuses a version 1 running message, which names one app', () => {
     expect(wellFormed({

@@ -417,6 +417,8 @@ export function nodeClient(nodeNum) {
         'ephemeralSync:streamComplete',
         // a session revocation new to this node, recorded from gossip
         'session:revocationRecorded',
+        // an app instruction new to this node, from a website, gossip or a sync answer
+        'apps:instructionRecorded',
         'sync:refused',
         'ephemeralSync:peerTimedOut',
         'ephemeralSync:peerUnverified',
