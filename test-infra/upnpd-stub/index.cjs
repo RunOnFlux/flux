@@ -17,8 +17,8 @@
 // Control:
 // - GET /control: every set FluxOS sent and every map it asked, each numbered `seq` from one
 //   sequence in the order they came, and how many restarts.
-// - POST /control/fail {port, protocol, failure, reason|holder}: the mapping fails from now on,
-//   its map included.
+// - POST /control/fail {port, protocol, failure, reason|holder, forSeconds}: the mapping fails
+//   from now on, its map included, reported as failing for forSeconds already (default 0).
 // - POST /control/heal {port, protocol}: it maps again.
 // - POST /control/restart: restarts as flux-upnpd does.
 
@@ -81,7 +81,7 @@ function refresh() {
       const same = current && current.state === next.state && current.failure === next.failure;
       if (same) return;
       const entry = {
-        port, protocol, ...next, since: now(),
+        port, protocol, ...next, since: now() - (failed?.forSeconds ?? 0) * 1000,
       };
       states.set(key, entry);
       send({ type: 'mappingState', ...mappingStatus(entry, false) });

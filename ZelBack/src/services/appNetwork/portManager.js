@@ -431,14 +431,21 @@ function timeMappingStates() {
 /**
  * Where flux-upnpd maps the node's ports: removes an app once any of its ports has been failing
  * to map for config.upnp.failingAppRemovalMs, from the state flux-upnpd gives each mapping and
- * how long it has been in it. Follows flux-upnpd from here on; the returned function stops it.
+ * how long it has been in it. Follows flux-upnpd once boot has declared the installed apps'
+ * ports (upnpd.whenDesiredOpen), the set a failing port's app is found in; the returned function
+ * stops it.
  * @returns {function(): void}
  */
 function removeAppsWithFailingPorts() {
-  upnpd.events.on('states', timeMappingStates);
-  upnpd.events.on('mappingState', timeMappingState);
-  timeMappingStates();
+  let stopped = false;
+  upnpd.whenDesiredOpen().then(() => {
+    if (stopped) return;
+    upnpd.events.on('states', timeMappingStates);
+    upnpd.events.on('mappingState', timeMappingState);
+    timeMappingStates();
+  });
   return () => {
+    stopped = true;
     upnpd.events.off('states', timeMappingStates);
     upnpd.events.off('mappingState', timeMappingState);
     failingTimers.forEach((timer) => clearTimeout(timer));

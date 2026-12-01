@@ -4,7 +4,8 @@
  * an install maps its port through flux-upnpd and is aborted when flux-upnpd cannot map it; the
  * availability check maps its test port through it; flux-upnpd is given every port the node
  * wants, again whenever it restarts, and only once boot has declared the installed apps; and an
- * app whose port flux-upnpd has reported failing for upnp.failingAppRemovalMs is removed.
+ * app whose port flux-upnpd has reported failing for upnp.failingAppRemovalMs is removed, also
+ * when the port was already failing that long when FluxOS started.
  *
  * Every node runs the flux-upnpd stand-in (test-infra/upnpd-stub), eight behind one router as
  * production runs them. It maps every port it is asked for unless the suite makes one fail, and
@@ -29,7 +30,7 @@ import { getSubnetConfig, REGISTRY_REPO_HOST } from '../framework/subnet-config.
 import { bootAndPeer, seedSpawnerApp } from '../framework/reconciler-suite.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
-import { restartFluxos } from '../framework/container.js';
+import { releaseFluxos, restartFluxos, shutdownFluxosGracefully } from '../framework/container.js';
 import {
   failUpnpdMapping, restartUpnpd, upnpdState,
 } from '../framework/upnpd-control.js';
@@ -221,5 +222,31 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     const removed = await client.waitForEvent('upnp:failingAppRemoved', (d) => d.app === name, 240000, { afterId: mark });
     expect(removed.data).to.include({ port, protocol: 'tcp', failure: 'held' });
     await waitForAppRemoved(client, name, 240000, { afterId: mark });
+  });
+
+  it('removes an app whose port was already failing for the removal window when FluxOS started', async function () {
+    this.timeout(900000);
+    const already = `e2eupnpdpast${Date.now()}`;
+    await pushImage(already, 'v1');
+    const app = await appPinnedTo(already, SUBJECT);
+    const [alreadyPort] = app.spec.compose[0].ports;
+    const mark = client.getLastEventId();
+    await seedSpawnerApp(env, app);
+    await waitForAppInstalled(client, already, 600000, { afterId: mark });
+
+    await shutdownFluxosGracefully(client.container, { hold: true });
+    await failUpnpdMapping(subjectIp, {
+      port: alreadyPort, protocol: 'tcp', failure: 'refused', reason: 'NoPortMapsAvailable', forSeconds: (2 * FAILING_REMOVAL_MS) / 1000,
+    });
+    await releaseFluxos(client.container);
+
+    // The event stream does not span the restart: the removal is read from the node's state.
+    await waitFor(async () => {
+      const installed = await client.get(`/apps/installedapps?_=${Date.now()}`);
+      expect((installed.data ?? []).map((entry) => entry.name)).to.not.include(already);
+      return true;
+    }, { timeout: 240000, interval: 2000, label: 'the app whose port was already failing removed' });
+    const { desired } = await upnpdState(subjectIp);
+    expect(holds(desired.at(-1), alreadyPort), `the last set still holds the port: ${JSON.stringify(desired.at(-1))}`).to.equal(false);
   });
 });

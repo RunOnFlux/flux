@@ -19,9 +19,10 @@ export function upnpdState(nodeIp) {
 }
 
 /**
- * A mapping fails from now on, the map that asks for it included, as flux-upnpd reports it.
+ * A mapping fails from now on, the map that asks for it included, as flux-upnpd reports it:
+ * failing for `forSeconds` already, as a failure that began while FluxOS was down.
  * @param {string} nodeIp
- * @param {{port: number, protocol: string, failure: string, reason?: string, holder?: string}} failure
+ * @param {{port: number, protocol: string, failure: string, reason?: string, holder?: string, forSeconds?: number}} failure
  */
 export function failUpnpdMapping(nodeIp, failure) {
   return post(`${base(nodeIp)}/fail`, failure);

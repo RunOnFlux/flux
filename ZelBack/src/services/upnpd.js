@@ -54,6 +54,8 @@ let generation = 0;
 let connecting = null;
 let desiredSource = () => [];
 let desiredOpen = false;
+let desiredOpened;
+let whenOpen = new Promise((resolve) => { desiredOpened = resolve; });
 let desiredQueued = false;
 let lane = Promise.resolve();
 // The waiter of each ticket, and the ends that arrived before their POST was answered.
@@ -385,6 +387,7 @@ function stop() {
   firstState = new Promise((resolve) => { stated = resolve; });
   desiredSource = () => [];
   desiredOpen = false;
+  whenOpen = new Promise((resolve) => { desiredOpened = resolve; });
   desiredQueued = false;
   lane = Promise.resolve();
 }
@@ -416,7 +419,16 @@ function sendDesired() {
  */
 function openDesired() {
   desiredOpen = true;
+  desiredOpened();
   return sendDesired();
+}
+
+/**
+ * @returns {Promise<void>} resolves once boot has declared every installed app's ports
+ *   (openDesired)
+ */
+function whenDesiredOpen() {
+  return whenOpen;
 }
 
 /**
@@ -477,5 +489,6 @@ module.exports = {
   start,
   stop,
   upnpOn,
+  whenDesiredOpen,
   whenStated,
 };

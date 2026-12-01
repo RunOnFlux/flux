@@ -198,6 +198,23 @@ describe('upnpd tests', () => {
       expect(fake.desired).to.deep.equal([desired]);
     });
 
+    it('should say when boot has declared every port, and forget it when stopped', async () => {
+      const opened = sinon.spy();
+      upnpd.whenDesiredOpen().then(opened);
+      await new Promise(setImmediate);
+      sinon.assert.notCalled(opened);
+
+      await upnpd.openDesired();
+      await new Promise(setImmediate);
+      sinon.assert.calledOnce(opened);
+
+      upnpd.stop();
+      const reopened = sinon.spy();
+      upnpd.whenDesiredOpen().then(reopened);
+      await new Promise(setImmediate);
+      sinon.assert.notCalled(reopened);
+    });
+
     it('should read the set as it is sent', async () => {
       await fake.listen();
       await start();

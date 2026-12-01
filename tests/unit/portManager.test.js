@@ -856,6 +856,8 @@ describe('portManager tests', () => {
     let clock;
     let stop;
     let states;
+    let declared;
+    let openDesired;
     const minute = 60 * 1000;
     const nowMs = () => Number(process.hrtime.bigint() / 1000000n);
     const failing = (port, protocol, forMs) => ({
@@ -867,11 +869,28 @@ describe('portManager tests', () => {
       states = [];
       sinon.stub(upnpd, 'mappingStates').callsFake(() => states);
       sinon.stub(localRemovalQueue, 'queueRemovals');
-      sinon.stub(portReconciler, 'desiredAppPorts').returns([
-        { port: 31000, description: 'Flux_App_example1' },
-        { port: 31001, description: 'Flux_App_example2' },
-      ]);
+      declared = [];
+      sinon.stub(portReconciler, 'desiredAppPorts').callsFake(() => declared);
+      sinon.stub(upnpd, 'whenDesiredOpen').returns(new Promise((resolve) => {
+        openDesired = () => {
+          declared = [
+            { port: 31000, description: 'Flux_App_example1' },
+            { port: 31001, description: 'Flux_App_example2' },
+          ];
+          resolve();
+        };
+      }));
     });
+
+    // Boot declares the installed apps' ports, and the follower takes them up.
+    const declare = async () => {
+      openDesired();
+      await new Promise(setImmediate);
+    };
+    const follow = async () => {
+      stop = portManager.removeAppsWithFailingPorts();
+      await declare();
+    };
 
     afterEach(() => {
       stop?.();
@@ -879,9 +898,9 @@ describe('portManager tests', () => {
       clock.restore();
     });
 
-    it('removes an app once one of its ports has been failing for the removal window', () => {
+    it('removes an app once one of its ports has been failing for the removal window', async () => {
       states = [failing(31000, 'udp', 20 * minute)];
-      stop = portManager.removeAppsWithFailingPorts();
+      await follow();
 
       clock.tick(10 * minute - 1000);
       sinon.assert.notCalled(localRemovalQueue.queueRemovals);
@@ -889,8 +908,8 @@ describe('portManager tests', () => {
       sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
     });
 
-    it('times a port flux-upnpd reports failing from the report', () => {
-      stop = portManager.removeAppsWithFailingPorts();
+    it('times a port flux-upnpd reports failing from the report', async () => {
+      await follow();
       upnpd.events.emit('mappingState', failing(31001, 'tcp', 0));
 
       clock.tick(config.upnp.failingAppRemovalMs - 1);
@@ -899,9 +918,9 @@ describe('portManager tests', () => {
       sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example2']);
     });
 
-    it('keeps an app whose port maps again before the window ends', () => {
+    it('keeps an app whose port maps again before the window ends', async () => {
       states = [failing(31000, 'tcp', 20 * minute)];
-      stop = portManager.removeAppsWithFailingPorts();
+      await follow();
 
       clock.tick(5 * minute);
       upnpd.events.emit('mappingState', {
@@ -912,9 +931,9 @@ describe('portManager tests', () => {
       sinon.assert.notCalled(localRemovalQueue.queueRemovals);
     });
 
-    it('times every port again from a new stream\'s state', () => {
+    it('times every port again from a new stream\'s state', async () => {
       states = [failing(31000, 'tcp', 0)];
-      stop = portManager.removeAppsWithFailingPorts();
+      await follow();
       clock.tick(5 * minute);
 
       states = [failing(31000, 'tcp', 0)];
@@ -925,15 +944,28 @@ describe('portManager tests', () => {
       sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
     });
 
-    it('removes nothing for a failing port no installed app holds', () => {
+    it('removes nothing for a failing port no installed app holds', async () => {
       states = [failing(32000, 'tcp', 0)];
-      stop = portManager.removeAppsWithFailingPorts();
+      await follow();
 
       clock.tick(config.upnp.failingAppRemovalMs);
 
       sinon.assert.notCalled(localRemovalQueue.queueRemovals);
     });
+
+    it('times a port already failing past the window only once boot has declared the apps\' ports', async () => {
+      states = [failing(31000, 'tcp', 20 * minute)];
+      stop = portManager.removeAppsWithFailingPorts();
+
+      clock.tick(config.upnp.failingAppRemovalMs);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+
+      await declare();
+      clock.tick(0);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+    });
   });
+
 
   describe('refreshPortsInSlot tests', () => {
     let shuttingDown;
