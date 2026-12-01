@@ -1334,7 +1334,6 @@ function syncthingListenPort() {
   return +apiPort + 2;
 }
 
-
 /**
  * What syncthing's listener for its peers on its port can be known to be: bound;
  * unable to bind, which syncthing reports as an error on that listener, or as no
