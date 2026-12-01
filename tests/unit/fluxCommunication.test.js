@@ -27,6 +27,7 @@ const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissi
 const arcaneLink = require('../../ZelBack/src/services/arcaneLink');
 const tempMessageHold = require('../../ZelBack/src/services/appMessaging/tempMessageHold');
 const sessionRevocations = require('../../ZelBack/src/services/sessionGrants/sessionRevocations');
+const appInstructions = require('../../ZelBack/src/services/appInstructions/appInstructions');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const generalService = require('../../ZelBack/src/services/generalService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -4149,6 +4150,58 @@ describe('fluxCommunication tests', () => {
       fluxCommunicationUtils.verifyTimestampInFluxBroadcast.returns(false);
 
       await fluxCommunication.handleSessionRevocation(message, '10.0.0.9', '16127');
+
+      sinon.assert.notCalled(relayed);
+    });
+  });
+
+  describe('handleAppInstruction', () => {
+    const message = {
+      version: 1,
+      timestamp: Date.now(),
+      pubKey: '04peer',
+      signature: 'sig',
+      data: {
+        type: 'fluxappinstruction', version: 1, line: 'flux-app-instruction v1 ...', sig: 'walletsig', broadcastedAt: Date.now(),
+      },
+    };
+    let relayed;
+
+    beforeEach(() => {
+      sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+      relayed = sinon.stub(peerManager, 'broadcastHash');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('records what the message carries, and passes on an instruction new to this node', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledOnceWithExactly(record, message.data);
+      sinon.assert.calledOnce(relayed);
+    });
+
+    it('does not pass on an instruction it already holds, refused, or cannot decide yet', async () => {
+      const record = sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'held' });
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+      record.resolves({ outcome: 'refused', message: 'not signed by its Flux ID' });
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+      record.resolves({ outcome: 'unready', message: 'This network does not accept app instructions yet' });
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
+
+      sinon.assert.calledThrice(record);
+      sinon.assert.notCalled(relayed);
+    });
+
+    it('does not pass on an instruction whose broadcast is outside the relay window', async () => {
+      sinon.stub(appInstructions, 'recordInstruction').resolves({ outcome: 'recorded' });
+      fluxCommunicationUtils.verifyTimestampInFluxBroadcast.returns(false);
+
+      await fluxCommunication.handleAppInstruction(message, '10.0.0.9', '16127');
 
       sinon.assert.notCalled(relayed);
     });

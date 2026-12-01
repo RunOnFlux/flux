@@ -71,6 +71,7 @@ const uplinkService = require('./services/uplinkService');
 const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 const sessionRevocations = require('./services/sessionGrants/sessionRevocations');
+const appInstructions = require('./services/appInstructions/appInstructions');
 const { Privilege, PUBLIC } = require('./services/utils/privileges');
 const { NodeForm } = require('./services/nodeRequests/nodeRequest');
 
@@ -534,6 +535,8 @@ module.exports = [
   { method: 'post', path: '/id/providesign', auth: ANYONE, module: idService, fn: 'provideSign' },
   { method: 'post', path: '/id/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' },
   { method: 'post', path: '/session/revoke', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
+  { method: 'post', path: '/apps/instruction', guards: ['requireRegistryReady'], auth: ANYONE, module: appInstructions, fn: 'postInstruction' },
+  { method: 'get', path: '/apps/instructions/:appname', guards: ['requireRegistryReady'], auth: ANYONE, module: appInstructions, fn: 'getInstructions' },
   { method: 'post', path: '/zelid/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' }, // DEPRECATED
   { method: 'post', path: '/zelid/providesign', auth: ANYONE, module: idService, fn: 'provideSign' }, // DEPRECATED
   { method: 'post', path: '/zelid/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
