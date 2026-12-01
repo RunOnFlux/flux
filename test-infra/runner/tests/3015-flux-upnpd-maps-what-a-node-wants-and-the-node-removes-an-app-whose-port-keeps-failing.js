@@ -308,19 +308,27 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await waitForAppInstalled(client, waiting, 600000, { afterId: mark });
   });
 
-  it('releases every availability test port to flux-upnpd after flux-upnpd restarts and UPnP is turned off and on, FluxOS running throughout', async function () {
-    this.timeout(600000);
-    const restarted = client.getLastEventId();
+  it('releases every availability test port to flux-upnpd once UPnP comes on, after a flux-upnpd restart and a boot while UPnP was off', async function () {
+    this.timeout(900000);
+    const upnpdRestarted = client.getLastEventId();
     await restartUpnpd(client.container);
-    await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: restarted });
+    await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: upnpdRestarted });
     await setUpnpdUpnp(client.container, false);
-    await waitFor(async () => {
-      expect((await upnpdStatus(client.container)).upnp, 'UPnP off').to.equal(false);
-      return true;
-    }, { timeout: 60000, interval: 1000, label: 'UPnP off' });
+    const restarted = client.getLastEventId();
+    await restartFluxos(client.container);
+    await waitForBootSettled(client, 240000, { afterId: restarted });
     const on = client.getLastEventId();
+
     await setUpnpdUpnp(client.container, true);
     await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: on });
+
+    // the restarted FluxOS's first pass is held before its test map, as at every start here
+    await waitFor(async () => {
+      const held = (await client.holdCheckpoint(AVAILABILITY_LISTENING)).parked;
+      expect(held.some((entry) => entry.name === AVAILABILITY_LISTENING), 'the first pass held').to.equal(true);
+      return true;
+    }, { timeout: 300000, interval: 2000, label: 'the restarted FluxOS\'s first availability pass held' });
+    await client.releaseCheckpoint(AVAILABILITY_LISTENING);
 
     let after = on;
     for (let pass = 1; pass <= 2; pass += 1) {
