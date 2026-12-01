@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const log = require('../lib/log');
+const { browserMessage } = require('../lib/browserSocketMessage');
 const { callerAddress } = require('./utils/apiSocket');
 const messageHelper = require('./messageHelper');
 const { resolveClientIp } = require('./utils/ingressCapture');
@@ -190,7 +191,7 @@ function wsRespondPayment(ws, paymentid) {
   // second check here: the send sites are all reached through that one.
   function send(message, code) {
     try {
-      ws.send(JSON.stringify(message));
+      ws.send(browserMessage(ws, message));
       ws.close(code);
     } catch (error) {
       log.error(error);

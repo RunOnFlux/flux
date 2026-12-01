@@ -2,6 +2,7 @@ const config = require('config');
 const { match } = require('path-to-regexp');
 const WebSocketServer = require('ws').Server;
 const log = require('./log');
+const { selectSubprotocol } = require('./browserSocketMessage');
 const { FLUX_VERSION, FLUX_CAPABILITIES } = require('../services/utils/FluxPeerSocket');
 
 class FluxWebsocketServer {
@@ -11,6 +12,7 @@ class FluxWebsocketServer {
 
   #socketServer = new WebSocketServer({
     noServer: true,
+    handleProtocols: selectSubprotocol,
     maxPayload: config.fluxapps.peerFrameMaxBytes,
     perMessageDeflate: {
       zlibDeflateOptions: {

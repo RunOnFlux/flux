@@ -45,18 +45,24 @@ async function freeAll(listeners) {
   await pause(500);
 }
 
-/** The first message a listener is sent, as the server encodes it. */
-function listen(base, paymentId) {
-  const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws/payment/${paymentId}`);
+/**
+ * The first message a listener is sent, read as form fields; with `protocols`, the
+ * subprotocols the listener offers, and the raw message alongside.
+ */
+function listen(base, paymentId, protocols) {
+  const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws/payment/${paymentId}`, protocols);
   const open = new Promise((resolve, reject) => {
     ws.addEventListener('open', resolve, { once: true });
     ws.addEventListener('error', () => reject(new Error(`listener for ${paymentId} would not open`)), { once: true });
   });
-  const first = new Promise((resolve) => {
-    ws.addEventListener('message', (evt) => resolve(new URLSearchParams(evt.data)), { once: true });
+  const raw = new Promise((resolve) => {
+    ws.addEventListener('message', (evt) => resolve(evt.data), { once: true });
   });
+  const first = raw.then((data) => new URLSearchParams(data));
   const closed = new Promise((resolve) => { ws.addEventListener('close', resolve, { once: true }); });
-  return { ws, open, first, closed };
+  return {
+    ws, open, first, raw, closed,
+  };
 }
 
 describe('the payment relay holds an id against whoever asked for it', function () {
@@ -114,6 +120,22 @@ describe('the payment relay holds an id against whoever asked for it', function 
     const message = await first;
     expect(message.get('status')).to.equal('success');
     expect(message.get('data[txid]')).to.equal('e2e-transaction-id');
+    ws.close();
+  });
+
+  it('sends the transaction id as JSON to a browser that offers flux-json', async function () {
+    this.timeout(120000);
+    const { paymentId } = (await requestId()).data;
+    const { ws, open, raw } = listen(base, paymentId, ['flux-json']);
+    await open;
+    expect(ws.protocol, 'the node did not accept flux-json').to.equal('flux-json');
+
+    const answered = await answer(paymentId, 'e2e-transaction-id');
+    expect(answered.status, 'the callback was not accepted').to.equal('success');
+
+    const message = JSON.parse(await raw);
+    expect(message.status).to.equal('success');
+    expect(message.data.txid).to.equal('e2e-transaction-id');
     ws.close();
   });
 
