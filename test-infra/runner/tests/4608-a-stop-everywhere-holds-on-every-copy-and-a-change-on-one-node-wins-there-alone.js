@@ -12,7 +12,7 @@
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { waitFor, waitForInstallSettled } from '../framework/wait.js';
+import { assertNoEvent, waitFor, waitForInstallSettled } from '../framework/wait.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -123,12 +123,15 @@ describe('a stop everywhere holds on every copy', function () {
 
   it('keeps the start made on that node when its FluxOS boots again and brings its apps to their instructions', async function () {
     this.timeout(300000);
+    const mark = env.clients[A].getLastEventId();
     await crashFluxos(env.clients[A].container, { hold: true });
     await releaseFluxos(env.clients[A].container);
-    // The canary that A's boot pass looked at the app: a pass over it ran to its end.
+    // The canary that A's boot pass looked at the app: a pass over it ran to its end,
+    // after anything it carried out was published.
     await waitFor(async () => ((await env.clients[A].getTestCounters())['apps:instructionPass']?.[appName] ?? 0) > 0, {
       timeout: 180000, interval: 2000, label: 'A ran its boot pass over the app',
     });
+    await assertNoEvent(env.clients[A], 'apps:instructionApplied', (d) => d.app === appName, 15000, { afterId: mark });
     expect(await running(A), 'A\'s boot pass stopped the app the owner started on A').to.equal(true);
   });
 });
