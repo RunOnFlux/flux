@@ -60,6 +60,33 @@ export async function postInstruction(client, signed) {
 }
 
 /**
+ * Build an instruction as a website does, dated on a node's clock and the newest date it
+ * holds for the app, without posting it. `date` and `registration` replace what a website
+ * would sign, for an instruction a node is to refuse or to tie with another.
+ * @param {object} client - the node it is dated on
+ * @param {{wif: string}} key - the signer
+ * @param {string} appName
+ * @param {string} change - an APP_CHANGES value
+ * @param {{component?: string, force?: boolean, delegation?: object, date?: number, registration?: string}} [options]
+ * @returns {Promise<object>} the signed instruction
+ */
+export async function signedInstruction(client, key, appName, change, {
+  component, force, delegation, date, registration,
+} = {}) {
+  const read = await readInstructions(client, appName);
+  if (read.status !== 200) throw new Error(`GET /apps/instructions/${appName} answered ${read.status}: ${JSON.stringify(read.data)}`);
+  const answer = read.data.data;
+  return signInstruction(key, {
+    app: answer.name,
+    registration: registration ?? answer.registration,
+    change,
+    component,
+    force,
+    date: date ?? instructionDate(answer.nodeTime, newestHeld(answer)),
+  }, delegation);
+}
+
+/**
  * Build an instruction as a website does, dated on the node it is posted to, and post it.
  * @param {object} client - the node it is posted to
  * @param {{wif: string}} key - the signer
@@ -68,12 +95,7 @@ export async function postInstruction(client, signed) {
  * @param {{component?: string, force?: boolean, delegation?: object}} [options]
  * @returns {Promise<{signed: object, res: object}>}
  */
-export async function instruct(client, key, appName, change, { component, force, delegation } = {}) {
-  const read = await readInstructions(client, appName);
-  if (read.status !== 200) throw new Error(`GET /apps/instructions/${appName} answered ${read.status}: ${JSON.stringify(read.data)}`);
-  const { nodeTime, registration, name } = read.data.data;
-  const signed = signInstruction(key, {
-    app: name, registration, change, component, force, date: instructionDate(nodeTime, newestHeld(read.data.data)),
-  }, delegation);
+export async function instruct(client, key, appName, change, options = {}) {
+  const signed = await signedInstruction(client, key, appName, change, options);
   return { signed, res: await postInstruction(client, signed) };
 }

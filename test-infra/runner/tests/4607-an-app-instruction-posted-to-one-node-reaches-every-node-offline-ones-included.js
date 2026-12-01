@@ -19,9 +19,7 @@ import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { bootAndPeer, waitForRegistriesBuilt } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
-import {
-  blockPeerAccess, crashFluxos, releaseFluxos, unblockPeerAccess,
-} from '../framework/container.js';
+import { crashFluxos, isolateNode, releaseFluxos } from '../framework/container.js';
 import { appOwnerKey, otherOwnerKeys } from '../framework/keys.js';
 import { sessionGrantsConfig, startSessionLog } from '../framework/session-grants.js';
 import { startTicker } from '../framework/daemon-control.js';
@@ -49,14 +47,9 @@ describe('an app instruction reaches every node', function () {
   const recorded = (line) => (data) => data?.line === line;
   const runStateHeld = async (index) => (await readInstructions(env.clients[index], appName)).data?.data?.app?.runState?.line;
 
-  // Cut C from every other node both ways: neither side can open a connection to the other.
   async function cutOff(heal) {
-    const others = env.clients.filter((_, index) => index !== C);
-    const c = env.clients[C];
-    const apply = heal ? unblockPeerAccess : blockPeerAccess;
-    await apply(c.container, others.map((o) => o.ip), c.port);
-    await Promise.all(others.map((o) => apply(o.container, [c.ip], o.port)));
-    cut = heal ? [] : others;
+    await isolateNode(env, C, { heal });
+    cut = heal ? [] : [C];
   }
 
   before(async function () {
