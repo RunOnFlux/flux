@@ -580,9 +580,8 @@ export async function assertNoEvent(node, name, predicate = () => true, windowMs
   // and the container settling is exactly where an interleaving shows up, and an
   // anchor taken after the settling has already stepped over it.
   //
-  // Never anchor across a node restart: the event ring is in-memory, so ids begin
-  // again and a pre-restart anchor filters out everything that follows it - the
-  // assertion then passes because it is looking at nothing.
+  // An anchor holds across a FluxOS restart: event ids are seeded from the host's
+  // monotonic clock (fluxEventBus.js), so the new process's ids are all above it.
   const anchorId = afterId ?? node.getLastEventId();
   await sleepUnlessInfraDead(windowMs);
   // A dead infra container makes "no event arrived" trivially true, so this
