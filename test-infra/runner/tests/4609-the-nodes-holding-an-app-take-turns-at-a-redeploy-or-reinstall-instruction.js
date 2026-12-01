@@ -37,6 +37,7 @@ describe('the holders take turns at a redeploy or reinstall', function () {
   let env;
   let order;
   let held = null;
+  let redeployed;
   const grants = sessionGrantsConfig();
   const appName = `e2eturn${Date.now()}`;
   dumpLogsOnFailure(() => env);
@@ -78,11 +79,17 @@ describe('the holders take turns at a redeploy or reinstall', function () {
     const { signed, res } = await instruct(env.clients[order[1]], appOwnerKey(), appName, 'redeploy');
     expect(res.status, JSON.stringify(res.data)).to.equal(200);
     const date = dateOf(signed);
+    redeployed = date;
     const finished = {};
     await Promise.all(order.map((index) => env.clients[index].waitForEvent('apps:instructionApplied', carriedOut('redeploy', date), 800000, { afterId: marks[index] })
       .then(() => { finished[index] = Date.now(); })));
     expect(finished[order[1]], 'the second node finished before the first').to.be.above(finished[order[0]]);
     expect(finished[order[2]], 'the third node finished before the second').to.be.above(finished[order[1]]);
+    const after = order.map((index) => `${finished[index] - date} ms`).join(', ');
+    order.slice(1).forEach((index, before) => {
+      expect(finished[index], `a later node waited out its deadline rather than the report before it (finished ${after} after the instruction)`)
+        .to.be.below(date + (before + 1) * DEADLINE_MS);
+    });
     const waited = (index) => env.clients[index].getEventBuffer().some((e) => e.id > marks[index]
       && e.event === 'apps:instructionWaiting' && e.data.app === appName && e.data.date === date);
     expect(waited(order[0]), 'the first node waited for a turn').to.equal(false);
@@ -100,8 +107,16 @@ describe('the holders take turns at a redeploy or reinstall', function () {
     await env.clients[held].waitForEvent('checkpoint:held', (d) => d.name === BEFORE_CONTAINERS && d.key === appName, 240000, { afterId: marks[held] });
     const waiting = await env.clients[order[1]].waitForEvent('apps:instructionWaiting', (d) => d.app === appName && d.date === date, 120000, { afterId: marks[order[1]] });
     expect(waiting.data?.until ?? waiting.until, 'the second node\'s deadline').to.equal(date + DEADLINE_MS);
+    const third = await env.clients[order[2]].waitForEvent('apps:instructionWaiting', (d) => d.app === appName && d.date === date, 120000, { afterId: marks[order[2]] });
+    expect(third.data?.until ?? third.until, 'the third node\'s deadline').to.equal(date + 2 * DEADLINE_MS);
     await env.clients[order[1]].waitForEvent('apps:instructionApplied', carriedOut('reinstall', date), DEADLINE_MS + 300000, { afterId: marks[order[1]] });
     expect(Date.now(), 'the second node went before its deadline').to.be.at.least(date + DEADLINE_MS);
     await assertNoEvent(env.clients[held], 'apps:instructionApplied', carriedOut('reinstall', date), 1000, { afterId: marks[held] });
+    // Every holder ran a pass over the app for the reinstall; none took up the redeploy
+    // it had carried out already.
+    const redeployAgain = (index) => env.clients[index].getEventBuffer().some((e) => e.id > marks[index]
+      && (e.event === 'apps:instructionApplied' || e.event === 'apps:instructionWaiting')
+      && e.data.app === appName && e.data.kind === 'redeploy' && e.data.date === redeployed);
+    order.forEach((index) => expect(redeployAgain(index), `node ${index} took up the redeploy it had carried out`).to.equal(false));
   });
 });
