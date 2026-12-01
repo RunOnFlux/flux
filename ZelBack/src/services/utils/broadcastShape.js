@@ -9,6 +9,9 @@ const { parseSocketAddress } = require('./socketAddressUtils');
 // The fields of the fixed-size broadcasts, an address, an app name and a time, come
 // to under 200 bytes.
 const FIXED_SIZE_MAX_BYTES = 1024;
+// An app instruction with a delegate's delegation: two signed lines of a few hundred
+// bytes each and their signatures.
+const INSTRUCTION_MAX_BYTES = 4096;
 const MAX_APPS_PER_NODE = config.fluxapps.maxAppsPerNode;
 
 const isText = (value) => typeof value === 'string' && value.length > 0;
@@ -93,6 +96,14 @@ const SHAPES = Object.freeze({
   fluxsessionrevoke: fixedSize((data) => data.version === 1
     && hasExactly(data, ['type', 'version', 'line', 'sig', 'broadcastedAt'])
     && isText(data.line) && isText(data.sig)),
+  // An app instruction: a wallet-signed line and its signature, and a delegate's
+  // delegation and its signature (appInstructions/appInstructions.js).
+  fluxappinstruction: (data) => data.version === 1
+    && (hasExactly(data, ['type', 'version', 'line', 'sig', 'broadcastedAt'])
+      || (hasExactly(data, ['type', 'version', 'line', 'sig', 'delegation', 'delegation-sig', 'broadcastedAt'])
+        && isText(data.delegation) && isText(data['delegation-sig'])))
+    && isText(data.line) && isText(data.sig)
+    && JSON.stringify(data).length <= INSTRUCTION_MAX_BYTES,
 });
 
 /**

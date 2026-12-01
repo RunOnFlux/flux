@@ -72,6 +72,7 @@ const globalState = require('./utils/globalState');
 const verifyPool = require('./utils/verifyPool');
 const tempMessageHold = require('./appMessaging/tempMessageHold');
 const sessionRevocations = require('./sessionGrants/sessionRevocations');
+const appInstructions = require('./appInstructions/appInstructions');
 
 // The random peers discovery keeps beyond the deterministic ring (fluxapps).
 const DISCOVERY = {
@@ -1110,6 +1111,30 @@ async function handleSessionRevocation(message, fromIP, port) {
   }
 }
 
+/**
+ * An app instruction gossiped by a peer: verified and recorded as one posted to this
+ * node is (appInstructions), and announced to this node's peers only when it was new
+ * here and is still fresh, so a stale or repeated one goes no further.
+ * @param {object} message Message.
+ * @param {string} fromIP Sender's IP address.
+ * @param {string} port Sender's node Api port.
+ */
+async function handleAppInstruction(message, fromIP, port) {
+  try {
+    const result = await appInstructions.recordInstruction(message.data);
+    if (result.outcome === 'refused' || result.outcome === 'unready') {
+      log.info(`handleAppInstruction - did not record an instruction from ${fromIP}:${port}: ${result.message}`);
+      return;
+    }
+    if (result.outcome !== 'recorded') return;
+    if (fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, Date.now(), 240000)) {
+      announceToPeers(message, `${fromIP}:${port}`);
+    }
+  } catch (error) {
+    log.error(error);
+  }
+}
+
 async function handleNodeSigtermMessage(message, fromIP, port) {
   await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     const { ip, broadcastedAt } = message.data;
@@ -1701,6 +1726,7 @@ register('fluxappinstalling', (msg, peer) => handleAppInstallingMessage(msg, pee
 register('fluxappinstallingerror', (msg, peer) => handleAppInstallingErrorMessage(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 register('fluxnodesigterm', (msg, peer) => handleNodeSigtermMessage(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 register(sessionRevocations.GOSSIP_TYPE, (msg, peer) => handleSessionRevocation(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
+register(appInstructions.GOSSIP_TYPE, (msg, peer) => handleAppInstruction(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 // An ask delivered by broadcast. Delivery is not the classifier: it goes to every peer,
 // and it is still a question from one node that each of them answers separately.
 register('fluxapprequest', (msg, peer) => fluxCommunicationMessagesSender.respondWithAppMessage(msg, peer), ROUTE.GOSSIP, INTENT.ASK);
@@ -3038,6 +3064,7 @@ module.exports = {
   handleAppRemovedMessage,
   handleNodeSigtermMessage,
   handleSessionRevocation,
+  handleAppInstruction,
   handleSessionRevocationsSyncResponse,
   initiateAndHandleConnection,
   addOutgoingPeer,
