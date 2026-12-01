@@ -18,6 +18,7 @@ const verificationHelperUtils = require('./verificationHelperUtils');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const pathSecurity = require('./utils/pathSecurity');
 const fluxdCredentials = require('./daemonService/fluxdCredentials');
 const daemonServiceBlockchainRpcs = require('./daemonService/daemonServiceBlockchainRpcs');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
@@ -1171,23 +1172,21 @@ function getMarketplaceURL(req, res) {
 }
 
 /**
- * fluxd's debug log: where fluxd publishes it, otherwise debug.log in the
- * network's directory of fluxd's data directory.
- * @returns {Promise<string>}
+ * Where fluxd keeps its debug log and its chain: where fluxd publishes them,
+ * otherwise the network's directory of fluxd's data directory. Published paths
+ * are refused unless they resolve inside fluxd's data directory.
+ * @returns {Promise<{debuglog: string, chain: string}>}
  */
-async function fluxdDebugLog() {
+async function fluxdDirs() {
+  const dataDir = daemonServiceUtils.fluxdDataDir();
   const dirs = await fluxdCredentials.readFluxdDirs();
-  return dirs ? dirs.debuglog : path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir, 'debug.log');
-}
-
-/**
- * The directory holding fluxd's chain: where fluxd publishes it, otherwise the
- * network's directory of fluxd's data directory.
- * @returns {Promise<string>}
- */
-async function fluxdChainDir() {
-  const dirs = await fluxdCredentials.readFluxdDirs();
-  return dirs ? dirs.chain : path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir);
+  if (!dirs) {
+    const chain = path.join(dataDir, config.daemon.chainSubdir);
+    return { debuglog: path.join(chain, 'debug.log'), chain };
+  }
+  await Promise.all([dirs.debuglog, dirs.chain].map((dir) => pathSecurity.verifyRealPathOfExistingPath(dir, dataDir)
+    .catch((error) => { throw new Error(`fluxd's ${dir} is refused outside ${dataDir}: ${error.message}`); })));
+  return dirs;
 }
 
 /**
@@ -1202,7 +1201,7 @@ async function daemonDebug(req, res) {
     const errMessage = messageHelper.errUnauthorizedMessage();
     return res.json(errMessage);
   }
-  const filepath = await fluxdDebugLog();
+  const filepath = (await fluxdDirs()).debuglog;
 
   return res.download(filepath, 'debug.log');
 }
@@ -1245,7 +1244,7 @@ async function tailDaemonDebug(req, res) {
     return;
   }
 
-  const filepath = await fluxdDebugLog();
+  const filepath = (await fluxdDirs()).debuglog;
 
   const { stdout, error } = await serviceHelper.runCommand('tail', {
     params: ['-n', '100', filepath],
@@ -2210,7 +2209,7 @@ async function streamChain(req, res) {
 
     log.info(`Stream chain request received from: ${ip}`);
 
-    const base = await fluxdChainDir();
+    const base = (await fluxdDirs()).chain;
 
     // the order can matter when doing the stream live, the level db's can be volatile
     const folders = [

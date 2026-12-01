@@ -1441,6 +1441,27 @@ describe('fluxService tests', () => {
       sinon.assert.calledOnceWithExactly(res.download, '/home/flux/.flux/labnet/debug.log', 'debug.log');
     });
 
+    it('refuses a published debug log whose directory links outside fluxd\'s data directory', async () => {
+      verifyPrivilegeStub.returns(true);
+      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-data-'));
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-outside-'));
+      try {
+        await fs.symlink(outside, path.join(dataDir, 'log'));
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns(dataDir);
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
+          debuglog: path.join(dataDir, 'log', 'debug.log'),
+          chain: path.join(dataDir, 'chain'),
+        });
+        const res = generateResponse();
+
+        await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('is refused outside');
+        sinon.assert.notCalled(res.download);
+      } finally {
+        await fs.rm(dataDir, { recursive: true, force: true });
+        await fs.rm(outside, { recursive: true, force: true });
+      }
+    });
+
     it('downloads the debug.log where fluxd publishes it', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
@@ -3244,6 +3265,7 @@ describe('fluxService tests', () => {
     it('streams the chain from the directory fluxd publishes', async () => {
       const res = generateResponse();
       const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
+      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
       sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
         debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
         chain: '/dat/var/lib/fluxd/chain/labnet',
@@ -3272,6 +3294,21 @@ describe('fluxService tests', () => {
       expect(res.statusMessage).to.equal('Unable to stream the chain');
       sinon.assert.calledWithExactly(res.status, 500);
       sinon.assert.calledOnce(res.end);
+    });
+
+    it('answers 500 for a published chain outside fluxd\'s data directory', async () => {
+      const res = generateResponse();
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
+      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
+      sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
+        debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
+        chain: '/root',
+      });
+
+      await labFluxService.streamChain(req, res);
+
+      sinon.assert.calledWithExactly(res.status, 500);
+      sinon.assert.notCalled(fsPromisesStubs.stat);
     });
 
     it('streams the chain fluxd keeps for the network', async () => {
@@ -4156,6 +4193,7 @@ describe('fluxService tests', () => {
 
     it('a safe stream after a preparation reads the chain where fluxd publishes it', async () => {
       delete process.env.FLUXOS_API_SOCKET;
+      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
       const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
       await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
       readFluxdDirs.resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
@@ -4175,6 +4213,7 @@ describe('fluxService tests', () => {
     });
 
     it('a stream with no preparation reads the chain where fluxd publishes it', async () => {
+      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
       sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
       fsPromisesStubs.stat = sinon.stub().callsFake(async (dir) => {
         if (dir.startsWith('/home/flux/.flux/chain/')) return { isDirectory: () => true };
