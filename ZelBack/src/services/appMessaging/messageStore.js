@@ -87,6 +87,23 @@ function newerOrHeld(isNewer, field, value) {
   return { $cond: [isNewer, asData(value), { $ifNull: [`$${field}`, asData(value)] }] };
 }
 
+// What a node reports of an app's instructions (broadcastShape). Each field is the
+// newer report's: one it leaves out says nothing, so the field goes.
+const INSTRUCTION_REPORT_FIELDS = ['instructionsApplied', 'instructionsOverridden', 'ownerStopped'];
+
+/**
+ * The location row's instruction fields from a report of an app.
+ * @param {object} isNewer The aggregation test of a newer report.
+ * @param {object} app The report's entry for the app.
+ * @returns {object} $set fields
+ */
+function instructionReportOf(isNewer, app) {
+  return Object.fromEntries(INSTRUCTION_REPORT_FIELDS.map((field) => [
+    field,
+    { $cond: [isNewer, app[field] === undefined ? '$$REMOVE' : asData(app[field]), `$${field}`] },
+  ]));
+}
+
 function buildConditionalUpsert(broadcastedAt, conditionalFields, options = {}) {
   const alwaysSetFields = options.alwaysSetFields ?? {};
   const incomingDate = new Date(broadcastedAt);
@@ -424,6 +441,7 @@ async function storeAppRunningMessage(message) {
       Object.entries(incoming).map(([k, v]) => [k, newerOrHeld(isNewer, k, v)]),
     );
     conditionalSet.runningSince = runningSinceOf(isNewer, runningSince, ip !== message.ip);
+    Object.assign(conditionalSet, instructionReportOf(isNewer, app));
 
     // eslint-disable-next-line no-await-in-loop
     const result = await dbHelper.updateOneInDatabase(
@@ -894,6 +912,7 @@ async function storeBatchAppRunningMessages(verifiedBroadcasts) {
         osUptime: newerOrHeld(isNewer, 'osUptime', data.osUptime),
         staticIp: newerOrHeld(isNewer, 'staticIp', data.staticIp),
         runningSince: runningSinceOf(isNewer, new Date(app.runningSince), ip !== data.ip),
+        ...instructionReportOf(isNewer, app),
       };
       locationOps.push({
         updateOne: {

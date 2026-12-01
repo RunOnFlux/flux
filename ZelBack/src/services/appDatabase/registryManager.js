@@ -171,6 +171,9 @@ async function appLocation(appname) {
       runningSince: 1,
       osUptime: 1,
       staticIp: 1,
+      instructionsApplied: 1,
+      instructionsOverridden: 1,
+      ownerStopped: 1,
     },
   };
   const results = await dbHelper.findInDatabase(database, globalAppsLocations, query, projection);
@@ -676,6 +679,9 @@ async function appLocationFromEvents(options = {}) {
         runningSince: { $ifNull: ['$report.apps.runningSince', '$report.runningSince'] },
         osUptime: '$report.osUptime',
         staticIp: '$report.staticIp',
+        instructionsApplied: '$report.apps.instructionsApplied',
+        instructionsOverridden: '$report.apps.instructionsOverridden',
+        ownerStopped: '$report.apps.ownerStopped',
       },
     },
   ];
@@ -1550,6 +1556,9 @@ async function getRunningAppIpList(ip) {
       runningSince: 1,
       osUptime: 1,
       staticIp: 1,
+      instructionsApplied: 1,
+      instructionsOverridden: 1,
+      ownerStopped: 1,
     },
   };
   const results = await dbHelper.findInDatabase(database, globalAppsLocations, query, projection);
