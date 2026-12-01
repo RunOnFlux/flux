@@ -40,6 +40,7 @@ const {
   requireBootSettled,
   requireInstallErrorsReady,
   requireInstallingLocationsReady,
+  requireInstructionsReady,
   requireLocationsReady,
   requireRegistryReady,
 } = require('../../ZelBack/src/services/utils/routeGuards');
@@ -363,6 +364,8 @@ describe('route wiring', () => {
       { guard: requireInstallingLocationsReady, name: 'requireInstallingLocationsReady', path: '/apps/installinglocations' },
       { guard: requireInstallErrorsReady, name: 'requireInstallErrorsReady', path: '/apps/installingerrorslocation/:appname?' },
       { guard: requireInstallErrorsReady, name: 'requireInstallErrorsReady', path: '/apps/installingerrorslocations' },
+      { guard: requireRegistryReady, name: 'requireRegistryReady', path: '/apps/instructions/:appname' },
+      { guard: requireInstructionsReady, name: 'requireInstructionsReady', path: '/apps/instructions/:appname' },
     ];
 
     storeGated.forEach(({ guard, name, path }) => {
