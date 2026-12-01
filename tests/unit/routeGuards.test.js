@@ -27,7 +27,9 @@ const {
   requireDatabase,
   requirePolicyReady,
   requireRegistryReady,
+  requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
+const upnpd = require('../../ZelBack/src/services/upnpd');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 
@@ -197,6 +199,51 @@ describe('routeGuards', () => {
       expect(handlerCalls).to.equal(1);
     });
   });
+  describe('requireUpnpKnown', () => {
+    let app;
+    let server;
+    let handlerCalls;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      app = express();
+      app.get('/apps/installapplocally/:appname', requireUpnpKnown, (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success', data: 'installed' });
+      });
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      if (server) { await closeServer(server); server = null; }
+    });
+
+    const get = (path) => {
+      if (!server) server = app.listen(0);
+      return request(server).get(path);
+    };
+
+    it('refuses an install until flux-upnpd has said whether the node maps through UPnP', async () => {
+      sinon.stub(upnpd, 'upnpKnown').returns(false);
+
+      const res = await get('/apps/installapplocally/myapp');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.equal('15');
+      expect(res.body.data.message).to.equal('Node does not yet know whether it maps its ports through UPnP');
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('lets an install through once it is known', async () => {
+      sinon.stub(upnpd, 'upnpKnown').returns(true);
+
+      const res = await get('/apps/installapplocally/myapp');
+
+      expect(res.status).to.equal(200);
+      expect(handlerCalls).to.equal(1);
+    });
+  });
+
   describe('requirePolicyReady', () => {
     let app;
     let server;

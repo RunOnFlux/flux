@@ -8,6 +8,7 @@ const globalState = require('./globalState');
 const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
+const upnpd = require('../upnpd');
 
 // What a caller turned away during boot is told to wait. The boot chain is
 // bounded by its own daemon and sync timeouts rather than by this number, so it
@@ -30,6 +31,10 @@ const DAEMON_RETRY_AFTER_SECONDS = 5;
 // costly read as it allows is told to wait: about one full transfer of the
 // permanent message log.
 const BUSY_RETRY_AFTER_SECONDS = 10;
+
+// What a caller turned away because flux-upnpd has not yet said whether the node
+// maps through UPnP is told to wait: flux-upnpd says it as it starts.
+const UPNP_RETRY_AFTER_SECONDS = 15;
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
 const RPC_IN_WARMUP = -28;
@@ -125,6 +130,23 @@ function requireDatabase(req, res, next) {
 function requirePolicyReady(req, res, next) {
   if (globalState.policyReady) return next();
   return serviceUnavailable(res, 'Node has not yet obtained the network policy', POLICY_RETRY_AFTER_SECONDS);
+}
+
+/**
+ * Refuse an install before this node knows whether it maps through UPnP.
+ *
+ * Where flux-upnpd maps the node's ports, it says so as it starts; until then
+ * an install could neither map its port test nor its ports, and taking the node
+ * for one that maps nothing fails the one and skips the other. The internal
+ * installs wait for the same answer (upnpd.whenUpnpKnown).
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), or a 503 carrying a Retry-After
+ */
+function requireUpnpKnown(req, res, next) {
+  if (upnpd.upnpKnown()) return next();
+  return serviceUnavailable(res, 'Node does not yet know whether it maps its ports through UPnP', UPNP_RETRY_AFTER_SECONDS);
 }
 
 /**
@@ -381,4 +403,5 @@ module.exports = {
   requireDatabase,
   requirePolicyReady,
   requireRegistryReady,
+  requireUpnpKnown,
 };

@@ -198,6 +198,32 @@ describe('upnpd tests', () => {
       expect(fake.desired).to.deep.equal([desired]);
     });
 
+    it('should know whether the node maps through UPnP from flux-upnpd\'s first state on, and keep it while no stream is open', async () => {
+      process.env.FLUXUPNPD_CONNECTION = `unix://${socket}`;
+      try {
+        expect(upnpd.upnpKnown()).to.equal(false);
+        const known = sinon.spy();
+        upnpd.whenUpnpKnown().then(known);
+        await fake.listen();
+        await start();
+        await upnpd.whenStated();
+        await new Promise(setImmediate);
+
+        expect(upnpd.upnpKnown()).to.equal(true);
+        sinon.assert.calledOnce(known);
+        await fake.close();
+        await new Promise(setImmediate);
+        expect(upnpd.upnpKnown(), 'kept once the stream ends').to.equal(true);
+      } finally {
+        delete process.env.FLUXUPNPD_CONNECTION;
+      }
+    });
+
+    it('should know at once where flux-upnpd does not map the node\'s ports', async () => {
+      expect(upnpd.upnpKnown()).to.equal(true);
+      await upnpd.whenUpnpKnown();
+    });
+
     it('should say when boot has declared every port, and forget it when stopped', async () => {
       const opened = sinon.spy();
       upnpd.whenDesiredOpen().then(opened);

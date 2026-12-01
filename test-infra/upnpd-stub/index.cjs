@@ -11,8 +11,8 @@
 // - POST /map {port, description, protocols}: {ticket}; the port joins the set, and `mapped` with
 //   the ticket follows: ok, or the first protocol that failed with its failure, the rest not tried.
 // - mappingState on every change of a wanted mapping's state.
-// - A restart ends every stream, removes the socket's directory (systemd's RuntimeDirectory) and
-//   forgets the set, then listens again.
+// - The socket is systemd's, open across restarts and while the service is stopped: a restart
+//   ends every stream and forgets the set, and a request made while it is stopped waits for it.
 //
 // Control:
 // - GET /control: every set FluxOS sent and every map it asked, each numbered `seq` from one
@@ -21,6 +21,8 @@
 //   from now on, its map included, reported as failing for forSeconds already (default 0).
 // - POST /control/heal {port, protocol}: it maps again.
 // - POST /control/restart: restarts as flux-upnpd does.
+// - POST /control/stop, POST /control/start: the service stops, its socket left open as systemd
+//   leaves it, and starts again, answering what was asked while it was stopped.
 // - POST /control/upnp {on}: UPnP turned on or off, as configd turns it (an `upnp` event); while
 //   it is off, /status and /events say upnp false and /desired and /map are refused (409).
 
@@ -50,6 +52,9 @@ let nextTicket = 1;
 let restarts = 0;
 let server = null;
 let upnp = true;
+// Whether the service is stopped; the requests its socket took meanwhile, answered at its start.
+let stopped = false;
+const parked = [];
 
 const keyOf = (port, protocol) => `${port}/${protocol}`;
 
@@ -198,20 +203,30 @@ async function api(req, res) {
 function listen() {
   fs.mkdirSync(DIR, { recursive: true, mode: 0o750 });
   fs.rmSync(SOCKET, { force: true });
-  server = http.createServer((req, res) => { api(req, res); });
+  server = http.createServer((req, res) => {
+    if (stopped) parked.push([req, res]);
+    else api(req, res);
+  });
   server.listen(SOCKET, () => fs.chmodSync(SOCKET, 0o660));
+}
+
+function stop() {
+  stopped = true;
+  streams.forEach((stream) => stream.end());
+  streams.clear();
+  declared.clear();
+  states.clear();
+}
+
+function start() {
+  stopped = false;
+  parked.splice(0).forEach(([req, res]) => api(req, res));
 }
 
 function restart() {
   restarts += 1;
-  streams.forEach((stream) => stream.end());
-  streams.clear();
-  server.closeAllConnections();
-  server.close();
-  fs.rmSync(DIR, { recursive: true, force: true });
-  declared.clear();
-  states.clear();
-  setTimeout(listen, RESTART_GAP_MS);
+  stop();
+  setTimeout(start, RESTART_GAP_MS);
 }
 
 http.createServer(async (req, res) => {
@@ -241,6 +256,12 @@ http.createServer(async (req, res) => {
   }
   if (req.method === 'POST' && req.url === '/control/restart') {
     restart();
+    json(res, 200, {});
+    return;
+  }
+  if (req.method === 'POST' && (req.url === '/control/stop' || req.url === '/control/start')) {
+    if (req.url === '/control/stop') stop();
+    else start();
     json(res, 200, {});
     return;
   }

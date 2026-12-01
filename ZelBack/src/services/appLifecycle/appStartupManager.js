@@ -531,9 +531,10 @@ async function manageAppsOnBoot(bootContext) {
     }
 
     // A UPnP node is ready once its router has taken its own ports, as it is once
-    // its database is: both within the one deadline.
+    // its database is: both within the one deadline. Where flux-upnpd maps the
+    // node's ports, mapping them is flux-upnpd's and boot waits on nothing of it.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
-    const upnpNode = upnpService.isUPNP();
+    const upnpNode = !upnpd.connection() && upnpService.isUPNP();
     try {
       if (await awaitWithin(unlessTakenOut(Promise.all([globalState.waitForDbReady(), upnpNode ? upnpService.whenUPNPReady() : null])), SYNC_TIMEOUT_MS, 'sync_timeout') === OUT_OF_SERVICE) {
         leaveToItsRemoval();

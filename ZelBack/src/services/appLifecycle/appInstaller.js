@@ -27,6 +27,7 @@ const { startAppMonitoring } = require('../appManagement/appInspector');
 const imageVerifier = require('../utils/imageVerifier');
 const registryCredentialHelper = require('../utils/registryCredentialHelper');
 const upnpService = require('../upnpService');
+const upnpd = require('../upnpd');
 const portReconciler = require('../portReconciler');
 const portClaims = require('../appNetwork/portClaims');
 const globalState = require('../utils/globalState');
@@ -669,6 +670,8 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
  */
 async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage = false, { parent = null, wait = true, onRecorded = null } = {}) {
   await fluxosTrial.settled();
+  // whether the install maps its ports is the node's UPnP state, which flux-upnpd gives as it starts
+  await upnpd.whenUpnpKnown();
   // Published for every outcome but INSTALLED, which has app:installed of its own.
   const announce = (outcome) => {
     if (outcome === InstallOutcome.INSTALLED) return;

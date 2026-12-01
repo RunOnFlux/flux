@@ -788,6 +788,22 @@ describe('appStartupManager tests', () => {
         }
       });
 
+      it('waits on nothing of flux-upnpd where it maps the node\'s ports, and never holds the node out for it', async () => {
+        const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
+          upnpServiceStub.whenUPNPReady.returns(new Promise(() => {}));
+
+          await appStartupManager.manageAppsOnBoot(KEEP);
+
+          sinon.assert.notCalled(upnpServiceStub.whenUPNPReady);
+          sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
+          expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'reconciled').to.equal(true);
+        } finally {
+          clock.restore();
+        }
+      });
+
       it('ends the upnpRouter hold once the router takes its ports', () => {
         nodeDosStateStub.isStickyDosHeldBy.withArgs('upnpRouter').returns(true);
 

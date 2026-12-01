@@ -25,6 +25,7 @@ const {
   requireDatabase,
   requirePolicyReady,
   requireRegistryReady,
+  requireUpnpKnown,
 } = require('./services/utils/routeGuards');
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
@@ -1064,10 +1065,10 @@ module.exports = (app) => {
   app.get('/apps/appremove/:appname?/:force?/:global?', alwaysRespond, requireBootSettled, asyncRoute((req, res) => {
     return appUninstaller.removeAppLocallyApi(req, res);
   }));
-  app.get('/apps/installapplocally/:appname?', requireBootSettled, requirePolicyReady, asyncRoute((req, res) => {
+  app.get('/apps/installapplocally/:appname?', requireBootSettled, requirePolicyReady, requireUpnpKnown, asyncRoute((req, res) => {
     return appInstaller.installAppLocally(req, res);
   }));
-  app.get('/apps/testappinstall/:appname?', refuseBannedCaller, requireBootSettled, requirePolicyReady, asyncRoute((req, res) => {
+  app.get('/apps/testappinstall/:appname?', refuseBannedCaller, requireBootSettled, requirePolicyReady, requireUpnpKnown, asyncRoute((req, res) => {
     return appInstaller.testAppInstall(req, res);
   }));
   app.get('/apps/createfluxnetwork', asyncRoute((req, res) => {

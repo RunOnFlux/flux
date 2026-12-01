@@ -147,6 +147,22 @@ async function verifyAndMap(apiport) {
   return { verified, mapped };
 }
 
+let followingUpnpd = false;
+
+/**
+ * Where flux-upnpd maps the node's ports, follows it from here on, waiting on
+ * nothing it says: the node is ready for its apps' ports while flux-upnpd says it
+ * maps through UPnP, from its first state on (upnpd.whenUpnpKnown). The router
+ * and its tests are flux-upnpd's.
+ */
+function followUpnpd() {
+  if (!followingUpnpd) {
+    followingUpnpd = true;
+    upnpd.events.on('upnp', setUpnpReady);
+  }
+  upnpd.start({ desired: portReconciler.desiredPorts });
+}
+
 /**
  * Verifies the router and maps this node's own ports (verifyAndMap), and asks
  * again after each failure - config.upnp.verifyRetryFirstMs, the wait doubling up
@@ -159,24 +175,6 @@ async function verifyAndMap(apiport) {
  * @returns {Promise<boolean>} whether the first attempt mapped them; the attempts
  *   after it run on
  */
-let followingUpnpd = false;
-
-/**
- * Where flux-upnpd maps the node's ports, follows it: this waits for flux-upnpd's
- * first state, and the node is ready for its apps' ports while flux-upnpd says it
- * maps through UPnP. The router and its tests are flux-upnpd's.
- * @returns {Promise<void>}
- */
-async function followUpnpd() {
-  if (!followingUpnpd) {
-    followingUpnpd = true;
-    upnpd.events.on('upnp', setUpnpReady);
-  }
-  await upnpd.start({ desired: portReconciler.desiredPorts });
-  await upnpd.whenStated();
-  setUpnpReady(upnpd.upnpOn() === true);
-}
-
 function startMapping(apiport, { attempt = verifyAndMap, learn = learnLeaseRenewal } = {}) {
   if (mapping) return mapping.first;
   let firstAnswer;

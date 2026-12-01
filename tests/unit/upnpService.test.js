@@ -180,20 +180,13 @@ describe('upnpService tests', () => {
       });
 
       [[true, true], [false, false]].forEach(([said, ready]) => {
-        it(`should be ${ready ? '' : 'not '}ready for apps' ports once flux-upnpd's first state says UPnP is ${said ? 'on' : 'off'}, asking the router nothing`, async () => {
-          const start = sinon.stub(upnpd, 'start').resolves(true);
-          let stated;
-          sinon.stub(upnpd, 'whenStated').returns(new Promise((resolve) => { stated = resolve; }));
-          sinon.stub(upnpd, 'upnpOn').returns(said);
+        it(`should be ${ready ? '' : 'not '}ready for apps' ports once flux-upnpd's first state says UPnP is ${said ? 'on' : 'off'}, asking the router nothing`, () => {
+          const start = sinon.stub(upnpd, 'start').returns(new Promise(() => {}));
           const createMapping = sinon.stub(natUpnp.Client.prototype, 'createMapping').resolves();
 
-          const loading = upnpService.followUpnpd();
-          let loaded = false;
-          loading.then(() => { loaded = true; });
-          await new Promise((resolve) => { setImmediate(resolve); });
-          expect(loaded, 'waits for the first state').to.equal(false);
-          stated();
-          await loading;
+          expect(upnpService.followUpnpd(), 'waits on nothing flux-upnpd says').to.equal(undefined);
+          expect(upnpService.isUPNPReady()).to.equal(false);
+          upnpd.events.emit('upnp', said);
 
           sinon.assert.calledOnce(start);
           expect(upnpService.isUPNPReady()).to.equal(ready);
@@ -201,11 +194,10 @@ describe('upnpService tests', () => {
         });
       });
 
-      it('should follow UPnP turned off and on after boot', async () => {
+      it('should follow UPnP turned off and on after boot', () => {
         sinon.stub(upnpd, 'start').resolves(true);
-        sinon.stub(upnpd, 'whenStated').resolves();
-        sinon.stub(upnpd, 'upnpOn').returns(true);
-        await upnpService.followUpnpd();
+        upnpService.followUpnpd();
+        upnpd.events.emit('upnp', true);
         expect(upnpService.isUPNPReady()).to.equal(true);
         upnpd.events.emit('upnp', false);
         expect(upnpService.isUPNPReady()).to.equal(false);

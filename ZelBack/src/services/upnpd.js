@@ -13,10 +13,11 @@
  *
  * The event stream (GET /events) starts with flux-upnpd's state, each wanted mapping's state and
  * how long it has been in it among it, then carries every event after that. A map's `mapped`
- * arrives only on a stream, so a map is sent only while one is open. The socket is found by
- * watching for it: its directory is flux-upnpd's RuntimeDirectory, gone while flux-upnpd is
- * stopped, so the watch follows it from its parent, and flux-upnpd sets the socket's mode once it
- * listens. A stream that ends after its state, the socket still there, is opened again at once.
+ * arrives only on a stream, so a map is sent only while one is open. The socket is systemd's
+ * (flux-upnpd.socket), open across flux-upnpd's restarts: a stream opened while flux-upnpd
+ * restarts gets its state once flux-upnpd runs again, and nothing here waits for that. The socket
+ * is found by watching for it from its directory's parent. A stream that ends after its state,
+ * the socket still there, is opened again at once.
  */
 
 const { EventEmitter } = require('node:events');
@@ -245,6 +246,23 @@ function upnpOn() {
  */
 function whenStated() {
   return firstState;
+}
+
+/**
+ * Whether FluxOS knows if the node maps through UPnP: always where flux-upnpd does not map the
+ * node's ports, else from flux-upnpd's first state on. What flux-upnpd last said is kept while
+ * no stream is open, so once known it stays known.
+ * @returns {boolean}
+ */
+function upnpKnown() {
+  return !connection() || upnp !== null;
+}
+
+/**
+ * @returns {Promise<void>} resolves once upnpKnown()
+ */
+function whenUpnpKnown() {
+  return connection() ? firstState : Promise.resolve();
 }
 
 /**
@@ -488,7 +506,9 @@ module.exports = {
   openDesired,
   start,
   stop,
+  upnpKnown,
   upnpOn,
   whenDesiredOpen,
   whenStated,
+  whenUpnpKnown,
 };

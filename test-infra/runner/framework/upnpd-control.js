@@ -38,7 +38,17 @@ export function setUpnpdUpnp(nodeIp, on) {
   return post(`${base(nodeIp)}/upnp`, { on });
 }
 
-/** flux-upnpd restarts: every stream ends, its socket goes and comes back, its set is forgotten. */
+/** flux-upnpd restarts: every stream ends and its set is forgotten; its socket stays open. */
 export function restartUpnpd(nodeIp) {
   return post(`${base(nodeIp)}/restart`);
+}
+
+/** flux-upnpd stops, its socket left open: what is asked of it waits for its start. */
+export function stopUpnpd(nodeIp) {
+  return post(`${base(nodeIp)}/stop`);
+}
+
+/** flux-upnpd starts again, answering what was asked while it was stopped. */
+export function startUpnpd(nodeIp) {
+  return post(`${base(nodeIp)}/start`);
 }

@@ -7,7 +7,9 @@
  * app whose port flux-upnpd has reported failing for upnp.failingAppRemovalMs is removed, also
  * when the port was already failing that long when FluxOS started. While UPnP is off the node
  * still keeps its installed apps' ports, through a boot, an install and a removal, and flux-upnpd
- * is given exactly them once UPnP comes on.
+ * is given exactly them once UPnP comes on. A FluxOS that starts while flux-upnpd is stopped
+ * serves its API and is not held out of service for it; installs wait until flux-upnpd says
+ * whether the node maps through UPnP.
  *
  * Every node runs the flux-upnpd stand-in (test-infra/upnpd-stub), eight behind one router as
  * production runs them. It maps every port it is asked for unless the suite makes one fail, and
@@ -34,7 +36,7 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { releaseFluxos, restartFluxos, shutdownFluxosGracefully } from '../framework/container.js';
 import {
-  failUpnpdMapping, restartUpnpd, setUpnpdUpnp, upnpdState,
+  failUpnpdMapping, restartUpnpd, setUpnpdUpnp, startUpnpd, stopUpnpd, upnpdState,
 } from '../framework/upnpd-control.js';
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
@@ -293,5 +295,29 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
       expect(sentPorts, `the app ports in the set: ${JSON.stringify(desired.at(-1))}`).to.deep.equal(installedPorts);
       return true;
     }, { timeout: 120000, interval: 2000, label: 'the installed apps\' ports given to flux-upnpd once UPnP came on' });
+  });
+
+  it('serves its API and stays in service while flux-upnpd is stopped, and installs once flux-upnpd says whether it maps through UPnP', async function () {
+    this.timeout(1200000);
+    const waiting = `e2eupnpdwait${Date.now()}`;
+    await pushImage(waiting, 'v1');
+    const app = await appPinnedTo(waiting, SUBJECT);
+
+    await stopUpnpd(subjectIp);
+    const restarted = client.getLastEventId();
+    await restartFluxos(client.container);
+    await waitForBootSettled(client, 240000, { afterId: restarted });
+    const teamAuth = (await authenticate(client.url, fluxTeamKey())).zelidauth;
+
+    const refused = await client.installAppLocally(waiting, teamAuth);
+    expect(refused, 'an install before flux-upnpd has spoken').to.include('does not yet know whether it maps its ports through UPnP');
+    const dos = (await client.getDOSState()).data;
+    expect(dos.dosMessage ?? '', `the node's DOS state: ${JSON.stringify(dos)}`).to.not.match(/upnp/i);
+
+    const mark = client.getLastEventId();
+    await seedSpawnerApp(env, app);
+    await client.waitForEvent('spawner:blocked', (d) => d.reason === 'upnp_unknown', 300000, { afterId: mark });
+    await startUpnpd(subjectIp);
+    await waitForAppInstalled(client, waiting, 600000, { afterId: mark });
   });
 });

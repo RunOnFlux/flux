@@ -155,7 +155,7 @@ async function loadUpnpIfRequired() {
   try {
     await upnpService.declareUpnpIfUnset();
     if (upnpd.connection()) {
-      await upnpService.followUpnpd();
+      upnpService.followUpnpd();
       return;
     }
     if (!upnpService.isUPNP()) return;
