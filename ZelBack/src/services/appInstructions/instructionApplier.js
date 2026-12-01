@@ -7,9 +7,12 @@ const appPlacements = require('../appManagement/appPlacements');
 const advancedWorkflows = require('../appLifecycle/advancedWorkflows');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../utils/removalOutcome');
+const { OperationRefusedError } = require('../utils/operationRegistry');
+const appQueryService = require('../appQuery/appQueryService');
 const registryManager = require('../appDatabase/registryManager');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { normalizeSocketAddress } = require('../utils/socketAddressUtils');
+const globalState = require('../utils/globalState');
 const appInstructionStore = require('./appInstructionStore');
 const appliedInstructions = require('./appliedInstructions');
 const appInstructions = require('./appInstructions');
@@ -242,7 +245,98 @@ async function applyOneOffs(name) {
   return { applied, retryAt };
 }
 
+/**
+ * Whether a component an install is creating is to stay stopped by the app's
+ * instructions. When its instructed run state is newer than the last change to its
+ * stop lock, the lock takes it, dated with the instruction, before anything starts the
+ * component; the install holds the app, so the lock is written directly.
+ * @param {string} appName
+ * @param {string} id - the component's runtime identifier
+ * @returns {Promise<boolean>} true when the instructions keep it stopped
+ */
+async function holdIfInstructedStopped(appName, id) {
+  const app = await appInstructions.registeredApp(appName);
+  if (!app) return false;
+  const record = await appInstructionStore.instructionRecord(app.name);
+  if (!record || record.registration !== app.registration) return false;
+  const instructed = instructedRunState(record, componentOf(id));
+  if (!instructed) return false;
+  const changedAt = (await appsRuntimeState.getState(id))?.operatorChangedAt ?? -Infinity;
+  if (instructed.date < changedAt) return false;
+  const stopped = instructed.change === 'stopped';
+  if (instructed.date > changedAt) {
+    await appsRuntimeState.setOperatorStopped(id, stopped, { at: instructed.date, force: instructed.force });
+    await appliedInstructions.markApplied(app.name, app.registration, instructed.component, instructed.kind, instructed.date);
+  }
+  return stopped;
+}
+
+// One pass at a time for each app, and at most one waiting.
+const passes = new Map(); // app name, lower case -> {timer, at}
+const running = new Map(); // app name, lower case -> Promise
+
+/**
+ * Bring this node's copy of an app to its instructions: its run state, then its
+ * one-offs. A pass another operation refused, or with a one-off waiting for its turn,
+ * is run again later.
+ * @param {string} name
+ * @returns {Promise<void>}
+ */
+async function applyInstructions(name) {
+  const key = name.toLowerCase();
+  const previous = running.get(key) ?? Promise.resolve();
+  const pass = previous.then(async () => {
+    try {
+      await applyRunState(name);
+      const { retryAt } = await applyOneOffs(name);
+      if (retryAt !== null) applyInstructionsSoon(name, retryAt - Date.now());
+    } catch (error) {
+      if (!(error instanceof OperationRefusedError)) log.error(`instructionApplier - ${name}: ${error.message}`);
+      applyInstructionsSoon(name, REFUSED_RETRY_MS);
+    }
+  });
+  running.set(key, pass);
+  await pass;
+  if (running.get(key) === pass) running.delete(key);
+}
+
+/**
+ * Run applyInstructions for an app after a delay, or sooner if a pass is already
+ * waiting for an earlier time.
+ * @param {string} name
+ * @param {number} [delayMs]
+ * @returns {void}
+ */
+function applyInstructionsSoon(name, delayMs = 0) {
+  const key = name.toLowerCase();
+  const at = Date.now() + Math.max(0, delayMs);
+  const waiting = passes.get(key);
+  if (waiting && waiting.at <= at) return;
+  if (waiting) clearTimeout(waiting.timer);
+  const timer = setTimeout(() => {
+    passes.delete(key);
+    applyInstructions(name).catch((error) => log.error(`instructionApplier - ${name}: ${error.message}`));
+  }, at - Date.now());
+  if (timer.unref) timer.unref();
+  passes.set(key, { timer, at });
+}
+
+/**
+ * Bring every app installed on this node to its instructions, once the containers
+ * this node found at boot are settled.
+ * @returns {Promise<void>}
+ */
+async function applyInstalledApps() {
+  await globalState.waitForBootContainerStateSettled();
+  const installed = await appQueryService.installedAppSpecs();
+  installed.forEach(({ name }) => applyInstructionsSoon(name));
+}
+
 module.exports = {
+  applyInstalledApps,
+  applyInstructions,
+  applyInstructionsSoon,
+  holdIfInstructedStopped,
   applyOneOffs,
   turnOf,
   applyRunState,
