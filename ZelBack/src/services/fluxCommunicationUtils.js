@@ -273,6 +273,11 @@ async function checkBeforeSignature(broadcast, now) {
   if (now < timestamp - BROADCAST_CLOCK_SKEW_MS) {
     return { refused: { result: VerifyResult.MALFORMED, reason: 'VerifyBroadcast: Message from future, rejecting' } };
   }
+  // broadcastedAt orders a node's announcements, removals and shutdowns against each other, so it
+  // is held to the same bound: one dated ahead would outrank what the node says after it.
+  if (payload.broadcastedAt !== undefined && now < new Date(payload.broadcastedAt).getTime() - BROADCAST_CLOCK_SKEW_MS) {
+    return { refused: { result: VerifyResult.MALFORMED, reason: 'VerifyBroadcast: broadcastedAt from future, rejecting' } };
+  }
 
   const { target, error } = await broadcastTarget(payload, pubKey);
   if (target === null) return { refused: { result: VerifyResult.NODE_NOT_FOUND, reason: error } };

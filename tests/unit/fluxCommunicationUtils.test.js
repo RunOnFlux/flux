@@ -786,5 +786,50 @@ describe('fluxCommunicationUtils tests', () => {
 
       expect(isValid).to.equal(VerifyResult.MALFORMED);
     });
+
+    [
+      ['a number', (ms) => ms],
+      ['a date string', (ms) => new Date(ms).toISOString()],
+    ].forEach(([form, dated]) => {
+      it(`should refuse a message whose broadcastedAt, ${form}, is past the clock skew ahead of now, its timestamp now`, async () => {
+        const nodeIp = '192.168.1.100:16127';
+        const data = {
+          type: 'fluxnodesigterm',
+          ip: nodeIp,
+          broadcastedAt: dated(Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS + 60000),
+          version: 1,
+        };
+        const timestamp = Date.now();
+        const version = 1;
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+        networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+        const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+          version, pubKey, timestamp, data, signature,
+        });
+
+        expect(isValid).to.equal(VerifyResult.MALFORMED);
+      });
+    });
+
+    it('should take a message whose broadcastedAt is within the clock skew ahead of now', async () => {
+      const nodeIp = '192.168.1.100:16127';
+      const data = {
+        type: 'fluxnodesigterm',
+        ip: nodeIp,
+        broadcastedAt: Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS - 60000,
+        version: 1,
+      };
+      const timestamp = Date.now();
+      const version = 1;
+      const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+      networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+      const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+        version, pubKey, timestamp, data, signature,
+      });
+
+      expect(isValid).to.equal(VerifyResult.OK);
+    });
   });
 });
