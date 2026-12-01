@@ -40,6 +40,7 @@ describe('messageStore tests', () => {
       findOneInDatabase: sinon.stub(),
       insertOneToDatabase: sinon.stub(),
       updateOneInDatabase: sinon.stub(),
+      replaceOneInDatabase: sinon.stub(),
       updateInDatabase: sinon.stub(),
       removeDocumentsFromCollection: sinon.stub(),
       findOneAndDeleteInDatabase: sinon.stub(),
@@ -1532,7 +1533,7 @@ describe('messageStore tests', () => {
     // covered above; these two paths had no coverage at all.
     beforeEach(() => {
       dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('database') });
-      dbHelperStub.updateOneInDatabase.resolves({});
+      dbHelperStub.replaceOneInDatabase.resolves({});
     });
 
     function installingBroadcast(ageMs) {
@@ -1550,20 +1551,20 @@ describe('messageStore tests', () => {
     it('stores an installing claim broadcast inside the window', () => {
       messageStore.storeSignedAppInstallingBroadcast(installingBroadcast(60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.calledOnce).to.equal(true);
+      expect(dbHelperStub.replaceOneInDatabase.calledOnce).to.equal(true);
     });
 
     it('refuses an installing claim broadcast older than the window', () => {
       // INSTALLING_EXPIRY_MS is stubbed at 15 minutes above.
       messageStore.storeSignedAppInstallingBroadcast(installingBroadcast(16 * 60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.called).to.equal(false);
+      expect(dbHelperStub.replaceOneInDatabase.called).to.equal(false);
     });
 
     it('stores an install-error broadcast inside the window', () => {
       messageStore.storeSignedAppInstallingErrorBroadcast(installingBroadcast(60 * 60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.calledOnce).to.equal(true);
+      expect(dbHelperStub.replaceOneInDatabase.calledOnce).to.equal(true);
     });
 
     [
@@ -1576,7 +1577,7 @@ describe('messageStore tests', () => {
 
         messageStore.storeSignedAppInstallingErrorBroadcast(broadcast);
 
-        expect(dbHelperStub.updateOneInDatabase.called).to.equal(stored);
+        expect(dbHelperStub.replaceOneInDatabase.called).to.equal(stored);
       });
     });
 
@@ -1584,7 +1585,7 @@ describe('messageStore tests', () => {
       // INSTALLING_ERRORS_EXPIRY_MS is stubbed at 24 hours above.
       messageStore.storeSignedAppInstallingErrorBroadcast(installingBroadcast(25 * 60 * 60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.called).to.equal(false);
+      expect(dbHelperStub.replaceOneInDatabase.called).to.equal(false);
     });
 
     it('expires the stored record at the sender\'s clock, not the receiver\'s', () => {
@@ -1601,8 +1602,8 @@ describe('messageStore tests', () => {
         },
       });
 
-      const { $set } = dbHelperStub.updateOneInDatabase.firstCall.args[3];
-      expect($set.expireAt.getTime()).to.equal(broadcastedAt + (15 * 60 * 1000));
+      const row = dbHelperStub.replaceOneInDatabase.firstCall.args[3];
+      expect(row.expireAt.getTime()).to.equal(broadcastedAt + (15 * 60 * 1000));
     });
   });
 
@@ -1676,7 +1677,7 @@ describe('messageStore tests', () => {
     });
 
     it('rejects a signed claim it could not record', async () => {
-      dbHelperStub.updateOneInDatabase.rejects(new Error('connection timed out'));
+      dbHelperStub.replaceOneInDatabase.rejects(new Error('connection timed out'));
       const broadcast = {
         version: 1, timestamp: now(), pubKey: 'k', signature: 's',
         data: {

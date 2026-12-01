@@ -1,7 +1,8 @@
-// A version 2 broadcast, signed by a runtime key under a real certificate, stored by the writers
-// that keep it and read back the ways it is read: as a holder of an app (signedHoldersOf), and
-// as state sync sends it on, through the verifier a receiving node runs.
+// A version 2 broadcast, signed by a runtime key under a certificate its node key made, stored by
+// the writers that keep it and read back the ways it is read: as a holder of an app
+// (signedHoldersOf), and as state sync sends it on, through the verifier a receiving node runs.
 const crypto = require('node:crypto');
+const secp256k1 = require('secp256k1');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
@@ -9,7 +10,6 @@ const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
-
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
 const { specHash } = require('./fixtures/specHash');
@@ -17,24 +17,39 @@ const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 const { VerifyResult } = fluxCommunicationUtils;
 
-// fluxd's regtest vectors (runtimeCertificate.test.js): the runtime key is SHA256("a runtime
-// key"), certified for COLLATERAL until NOT_AFTER by the node key SHA256("a node key").
+const sha256 = (buffer) => crypto.createHash('sha256').update(buffer).digest();
+const publicKeyOf = (secret) => Buffer.from(secp256k1.publicKeyCreate(secret, true)).toString('hex');
+
 const TXHASH = `${'aa'.repeat(31)}01`;
 const COLLATERAL = `${TXHASH}:3`;
-const NODE_KEY = '026dcbb0065476a4db0b89d45903a9f1cf4acf1d7c1d37ed59899523c179dcbdb4';
-const CERT = 'ANJJayB4rLiO9TcZvpMuSKHUyncReWTSx34i19dnaxZAEqddAlGCe+cxmpBvSn9c8/5Xw5Wiieti9fdocJeQB3eujB+x';
-const NOT_AFTER_MS = 1800000000 * 1000;
-const RUNTIME_SECRET = crypto.createHash('sha256').update('a runtime key').digest();
+const NODE_SECRET = sha256('the node key of the stored broadcasts');
+const RUNTIME_SECRET = sha256('the runtime key of the stored broadcasts');
+const NODE_KEY = publicKeyOf(NODE_SECRET);
 const IP = '10.20.30.40:16127';
 const NODE = {
   ip: IP, pubkey: NODE_KEY, txhash: TXHASH, outidx: '3',
 };
 
-/** A version 2 frame of `data`, signed by the runtime key the certificate names. */
-function frameOf(data, timestamp) {
+/**
+ * The certificate fluxd makes (certifyruntimekey): the node key's signature that the runtime key
+ * speaks for COLLATERAL until `notAfter`, in the form utils/runtimeCertificate.js reads.
+ */
+function certificateUntil(notAfter) {
+  const expiry = Buffer.alloc(4);
+  expiry.writeUInt32LE(notAfter);
+  const index = Buffer.alloc(4);
+  index.writeUInt32LE(3);
+  const covered = sha256(Buffer.concat([Buffer.from(TXHASH, 'hex').reverse(), index, Buffer.from(publicKeyOf(RUNTIME_SECRET), 'hex'), expiry]));
+  const digest = sha256(sha256(Buffer.concat([Buffer.from('FLUXRTK1', 'ascii'), covered])));
+  const { signature, recid } = secp256k1.ecdsaSign(digest, NODE_SECRET);
+  return Buffer.concat([expiry, Buffer.from([27 + recid + 4]), Buffer.from(signature)]).toString('base64');
+}
+
+/** A version 2 frame of `data`, signed by the certified runtime key. */
+function frameOf(data, timestamp, cert) {
   const signature = bitcoinMessage.sign(`2${COLLATERAL}${JSON.stringify(data)}${timestamp}`, RUNTIME_SECRET, true, crypto.randomBytes(32)).toString('base64');
   return {
-    version: 2, timestamp, from: COLLATERAL, cert: CERT, signature, data,
+    version: 2, timestamp, from: COLLATERAL, cert, signature, data,
   };
 }
 
@@ -44,14 +59,14 @@ describe('stored version 2 broadcasts', () => {
 
   let database;
   let now;
+  let cert;
   const events = config.database.appsglobal.collections.appStateEvents;
   const installing = config.database.appsglobal.collections.appsInstallingBroadcasts;
   const installErrors = config.database.appsglobal.collections.appsInstallingErrorsBroadcasts;
 
   beforeEach(async () => {
-    // inside the certificate's life
-    now = NOT_AFTER_MS - 30 * 24 * 3600 * 1000;
-    sinon.useFakeTimers({ now, toFake: ['Date'] });
+    now = Date.now();
+    cert = certificateUntil(Math.floor(now / 1000) + 24 * 3600);
     await dbHelper.initiateDB();
     database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
     await Promise.all([events, installing, installErrors].map((name) => database.collection(name).deleteMany({})));
@@ -77,7 +92,7 @@ describe('stored version 2 broadcasts', () => {
       staticIp: false,
       apps: [{ name: 'TestApp', hash: specHash('h'), runningSince: new Date(now - 60000).toISOString() }],
     };
-    await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPRUNNING, { signedBroadcast: frameOf(data, now) });
+    await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPRUNNING, { signedBroadcast: frameOf(data, now, cert) });
 
     const row = await sentRow(events, { ip: IP, type: 'apprunning' });
     expect(row.envelope).to.have.keys(['version', 'timestamp', 'from', 'cert', 'signature']);
@@ -96,7 +111,7 @@ describe('stored version 2 broadcasts', () => {
     }), (frame) => messageStore.storeSignedAppInstallingErrorBroadcast(frame)],
   ].forEach(([what, collection, dataOf, store]) => {
     it(`keeps ${what}'s collateral and certificate, and it verifies as sync sends it`, async () => {
-      await store(frameOf(dataOf(), now));
+      await store(frameOf(dataOf(), now, cert));
 
       const row = await sentRow(collection, { 'data.ip': IP });
       expect(row).to.include.keys(['version', 'timestamp', 'from', 'cert', 'signature', 'data']);
@@ -110,12 +125,12 @@ describe('stored version 2 broadcasts', () => {
         version: 1, timestamp: now - 5000, pubKey: NODE_KEY, signature: 'old', data: { ...dataOf(), broadcastedAt: now - 5000 },
       });
 
-      await store(frameOf(dataOf(), now));
+      await store(frameOf(dataOf(), now, cert));
 
       const rows = await database.collection(collection).find({ 'data.ip': IP }).toArray();
       expect(rows).to.have.length(1);
       expect(rows[0]).to.not.have.property('pubKey');
-      expect(rows[0]).to.include({ version: 2, from: COLLATERAL, cert: CERT });
+      expect(rows[0]).to.include({ version: 2, from: COLLATERAL, cert });
     });
   });
 });
