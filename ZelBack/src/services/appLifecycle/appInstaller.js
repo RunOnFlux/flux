@@ -16,6 +16,14 @@ const appTestRun = require('./appTestRun');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const { storeAppInstallingErrorMessage, storeSignedAppInstallingErrorBroadcast } = require('../appMessaging/messageStore');
 
+// Asked for each component this install creates, before anything starts it, whether
+// the app's instructions keep it stopped: it then takes their stop lock, which the
+// election and the reconciler honour, and this install does not start it.
+let instructedStop = async () => false;
+function setInstructedStop(callback) {
+  instructedStop = callback;
+}
+
 let onInstallComplete = null;
 function setOnInstallComplete(callback) {
   onInstallComplete = callback;
@@ -795,7 +803,8 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  if (!appSpecifications.containerData.includes('r:') && !appSpecifications.containerData.includes('g:')) {
+  const instructedStopped = await instructedStop(appName, isComponent ? `${appSpecifications.name}_${appName}` : appName);
+  if (!appSpecifications.containerData.includes('r:') && !appSpecifications.containerData.includes('g:') && !instructedStopped) {
     const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
     const app = await dockerService.appDockerStart(identifier);
     if (!app) {
@@ -885,8 +894,9 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  const startedHere = start && !appSpecifications.containerData.includes('g:');
   const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  const instructedStopped = await instructedStop(appName, componentId);
+  const startedHere = start && !appSpecifications.containerData.includes('g:') && !instructedStopped;
   // A soft install keeps the volume, and with it a restore that did not finish
   // on it: such a component is not started here, and the reconciler keeps it
   // stopped until the record is cleared. An unread record holds it too.
@@ -1247,6 +1257,7 @@ module.exports = {
   checkAppRequirements,
   testAppInstall,
   pendingMessageSignerOf,
+  setInstructedStop,
   setOnInstallComplete,
   setupApplicationPorts,
 };

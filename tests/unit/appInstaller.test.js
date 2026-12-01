@@ -320,6 +320,22 @@ describe('appInstaller tests', () => {
       });
     });
 
+    it('does not start a component its app\'s instructions keep stopped', async () => {
+      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() });
+      const instructedStop = sinon.stub().resolves(true);
+      installer.setInstructedStop(instructedStop);
+      const { appDockerStart } = baseStubs['../dockerService'];
+      appDockerStart.resetHistory();
+      const spec = {
+        name: 'web', repotag: 'a/b:1', containerData: '/data', ports: [], domains: [], environmentParameters: [], commands: [],
+      };
+
+      await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: true });
+
+      sinon.assert.calledOnceWithExactly(instructedStop, 'myapp', 'web_myapp');
+      expect(appDockerStart.called, 'the instructed stop was started').to.equal(false);
+    });
+
     it('clears the record of a removal once the container is created', async () => {
       const clearRemovedByFluxOs = sinon.stub().resolves();
       const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, undefined, clearRemovedByFluxOs);
@@ -1839,6 +1855,20 @@ describe('appInstaller tests', () => {
 
         expect(result).to.equal(InstallOutcome.INSTALLED);
         expect(heldAtStart).to.include({ kind: portClaims.ClaimKind.INSTALL, owner: 'testapp' });
+      });
+
+      it('starts no container its app\'s instructions keep stopped, and installs it', async () => {
+        const dockerService = makeDockerServiceStub();
+        const installer = buildSucceedingInstaller(dockerService);
+        const instructedStop = sinon.stub().resolves(true);
+        installer.setInstructedStop(instructedStop);
+
+        const result = await installer.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() });
+
+        expect(result).to.equal(InstallOutcome.INSTALLED);
+        sinon.assert.calledWith(instructedStop, appSpec.name);
+        sinon.assert.notCalled(dockerService.appDockerStart);
+        sinon.assert.called(dockerService.appDockerCreate);
       });
 
       it('releases the app\'s ports when the install fails', async () => {
