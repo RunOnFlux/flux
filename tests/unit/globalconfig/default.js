@@ -104,6 +104,7 @@ module.exports = {
         appsInformation: 'zelappsinformation',
         appsRuntimeState: 'zelappsruntimestate',
         appsPlacements: 'zelappsplacements',
+        appsInstructionsApplied: 'zelappsinstructionsapplied',
       },
     },
     appsglobal: {

@@ -132,6 +132,7 @@ module.exports = {
         appsInformation: 'zelappsinformation',
         appsRuntimeState: 'zelappsruntimestate', // node-local per-component controller state: desiredState, restartHistory (crash backoff), last exit
         appsPlacements: 'zelappsplacements', // when this node took each app it holds, kept through redeploys
+        appsInstructionsApplied: 'zelappsinstructionsapplied', // the app instructions this node has carried out, kept through reinstalls
       },
     },
     appsglobal: {
