@@ -947,7 +947,9 @@ async function componentStates(req, res) {
 
 module.exports = {
   componentStates,
+  operatorTargetIds,
   restartUnlessStopped,
+  setAppOperatorStopped,
   executeAppGlobalCommand,
   deliverGlobalCommand,
   appStart,
