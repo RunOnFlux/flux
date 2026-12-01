@@ -55,9 +55,11 @@ const issueId = () => {
   return res.json.firstCall.args[0].data.paymentId;
 };
 
-const fakeSocket = () => ({
+/** A browser socket that offered `flux-json`, or one that offered nothing. */
+const fakeSocket = (protocol = 'flux-json') => ({
   send: sinon.fake(),
   close: sinon.fake(),
+  protocol,
 });
 
 describe('paymentRelayService tests', () => {
@@ -269,6 +271,19 @@ describe('paymentRelayService tests', () => {
       expect(sent.status).to.equal('success');
       expect(sent.data.txid).to.equal('abc123');
       sinon.assert.calledWith(ws.close, 4012);
+    });
+
+    it('hands a browser that did not ask for JSON the transaction id in the form encoding', () => {
+      const paymentId = issueId();
+      pending.set(paymentId, { txid: 'abc123' });
+      const ws = fakeSocket('');
+
+      paymentRelayService.wsRespondPayment(ws, paymentId);
+
+      sinon.assert.calledOnceWithExactly(
+        ws.send,
+        `status=success&data%5Bmessage%5D=Payment%20received&data%5BpaymentId%5D=${paymentId}&data%5Btxid%5D=abc123`,
+      );
     });
 
     // Delivered once, the id is spent: its slot frees on delivery rather than
