@@ -291,6 +291,8 @@ const POLICY = {
   'POST /id/providesign': 'public',
   'POST /id/checkprivilege': 'public reports',
   'POST /session/revoke': 'public',
+  'POST /apps/instruction': 'public',
+  'GET /apps/instructions/:appname': 'public',
   'POST /zelid/verifylogin': 'public',
   'POST /zelid/providesign': 'public',
   'POST /zelid/checkprivilege': 'public reports',
