@@ -44,7 +44,8 @@ const RECONNECT_JITTER = 0.2;
 
 // 'states' when a stream's first line has replaced every mapping's state, 'mappingState' with the
 // entry when one changes, 'routerFailure' when the router fails a mapping for a reason of its own,
-// 'upnp' with whether the node maps through UPnP when that changes.
+// 'upnp' with whether the node maps through UPnP when that changes, 'ended' when a stream that
+// gave its state ends and with it what is known of every mapping.
 const events = new EventEmitter();
 
 // Whether the node maps through UPnP, as flux-upnpd last said; null until its first state. Kept
@@ -287,8 +288,10 @@ function streamEnded() {
   stream = null;
   generation += 1;
   ended.clear();
+  states.clear();
   [...waiters.values()].forEach((waiter) => waiter(NOT_RUNNING));
   waiters.clear();
+  if (hadState) events.emit('ended');
   // eslint-disable-next-line no-use-before-define
   if (hadState) attemptEnded();
 }

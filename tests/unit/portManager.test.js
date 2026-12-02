@@ -873,16 +873,24 @@ describe('portManager tests', () => {
     let states;
     let declared;
     let openDesired;
+    let upnpOn;
     const minute = 60 * 1000;
     const nowMs = () => Number(process.hrtime.bigint() / 1000000n);
-    const failing = (port, protocol, forMs) => ({
-      port, protocol, state: 'failing', failure: 'refused', holder: null, reason: 'NoPortMapsAvailable', sinceMs: nowMs() - forMs,
+    const failing = (port, protocol, forMs, failure = 'refused') => ({
+      port, protocol, state: 'failing', failure, holder: null, reason: 'NoPortMapsAvailable', sinceMs: nowMs() - forMs,
     });
+    // flux-upnpd reports a mapping's new state, as upnpd.js keeps and announces it.
+    const report = (entry) => {
+      states = [...states.filter(({ port, protocol }) => port !== entry.port || protocol !== entry.protocol), entry];
+      upnpd.events.emit('mappingState', entry);
+    };
 
     beforeEach(() => {
       clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
       states = [];
+      upnpOn = true;
       sinon.stub(upnpd, 'mappingStates').callsFake(() => states);
+      sinon.stub(upnpd, 'upnpOn').callsFake(() => upnpOn);
       sinon.stub(localRemovalQueue, 'queueRemovals');
       declared = [];
       sinon.stub(portReconciler, 'desiredAppPorts').callsFake(() => declared);
@@ -925,7 +933,7 @@ describe('portManager tests', () => {
 
     it('times a port flux-upnpd reports failing from the report', async () => {
       await follow();
-      upnpd.events.emit('mappingState', failing(31001, 'tcp', 0));
+      report(failing(31001, 'tcp', 0));
 
       clock.tick(config.upnp.failingAppRemovalMs - 1);
       sinon.assert.notCalled(localRemovalQueue.queueRemovals);
@@ -938,7 +946,7 @@ describe('portManager tests', () => {
       await follow();
 
       clock.tick(5 * minute);
-      upnpd.events.emit('mappingState', {
+      report({
         port: 31000, protocol: 'tcp', state: 'mapped', failure: null, holder: null, reason: null, sinceMs: nowMs(),
       });
       clock.tick(config.upnp.failingAppRemovalMs);
@@ -963,6 +971,66 @@ describe('portManager tests', () => {
       states = [failing(32000, 'tcp', 0)];
       await follow();
 
+      clock.tick(config.upnp.failingAppRemovalMs);
+
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+    });
+
+    ['held', 'lapsed'].forEach((failure) => {
+      it(`times a port failing ${failure}, which says the port is not working`, async () => {
+        await follow();
+        report(failing(31000, 'tcp', 0, failure));
+
+        clock.tick(config.upnp.failingAppRemovalMs);
+        sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+      });
+    });
+
+    // Not known not to work: the router did not answer a write over a mapping that may still be
+    // there, the node is leaving its address, or flux-upnpd stopped.
+    ['unanswered', 'leaving', 'stopped'].forEach((failure) => {
+      it(`starts no timer for a port failing ${failure}`, async () => {
+        states = [failing(31000, 'tcp', 20 * minute, failure)];
+        await follow();
+        report(failing(31001, 'tcp', 0, failure));
+
+        clock.tick(config.upnp.failingAppRemovalMs);
+        sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+      });
+    });
+
+    it('ends every timer when UPnP goes off, and times them again when it comes back on', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+      clock.tick(5 * minute);
+
+      upnpOn = false;
+      upnpd.events.emit('upnp', false);
+      clock.tick(config.upnp.failingAppRemovalMs);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+
+      upnpOn = true;
+      upnpd.events.emit('upnp', true);
+      clock.tick(0);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+    });
+
+    it('ends every timer when the stream ends', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+
+      states = [];
+      upnpd.events.emit('ended');
+      clock.tick(config.upnp.failingAppRemovalMs);
+
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+    });
+
+    it('removes nothing where the port\'s state no longer says it is not working when its timer ends', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+
+      states = [failing(31000, 'tcp', 0, 'leaving')];
       clock.tick(config.upnp.failingAppRemovalMs);
 
       sinon.assert.notCalled(localRemovalQueue.queueRemovals);

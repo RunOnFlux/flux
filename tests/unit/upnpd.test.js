@@ -406,6 +406,19 @@ describe('upnpd tests', () => {
       expect(upnpd.mappingStates()).to.have.length(1);
     });
 
+    it('should forget every mapping\'s state, and say so, when the stream ends', async () => {
+      fake.state.mappings = [{ port: 31000, protocol: 'tcp', state: 'failing', failure: 'refused', forSeconds: 600 }];
+      await fake.listen();
+      await start();
+      expect(upnpd.mappingStates()).to.have.length(1);
+      const ended = new Promise((resolve) => { upnpd.events.once('ended', resolve); });
+
+      await fake.close();
+      await ended;
+
+      expect(upnpd.mappingStates()).to.deep.equal([]);
+    });
+
     it('should report the router\'s own failures, and no other', async () => {
       await fake.listen();
       await start();

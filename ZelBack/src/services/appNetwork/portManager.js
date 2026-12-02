@@ -385,6 +385,19 @@ async function restoreAppsPortsPass() {
 
 // The timer of each app port flux-upnpd reports failing, by `port/protocol`.
 const failingTimers = new Map();
+// The failures that say an app's port is not working: the router refused the mapping, a host
+// outside the node's ring holds the port, or the lease flux-upnpd last wrote for it ran out with
+// the router not answering since.
+const APP_PORT_FAILURES = new Set(['refused', 'held', 'lapsed']);
+
+/**
+ * Whether a mapping's state says its app's port is not working, on a node that maps through UPnP.
+ * @param {{state: string, failure: string|null}|undefined} entry
+ * @returns {boolean}
+ */
+function appPortNotWorking(entry) {
+  return upnpd.upnpOn() === true && entry?.state === 'failing' && APP_PORT_FAILURES.has(entry.failure);
+}
 
 /**
  * Queues the removal of the app whose port has been failing since `entry.sinceMs`, if the port
@@ -393,6 +406,8 @@ const failingTimers = new Map();
  */
 function removeAppOfFailingPort(entry) {
   failingTimers.delete(`${entry.port}/${entry.protocol}`);
+  const now = upnpd.mappingStates().find(({ port, protocol }) => port === entry.port && protocol === entry.protocol);
+  if (!appPortNotWorking(now)) return;
   const app = portReconciler.desiredAppPorts().find(({ port }) => port === entry.port);
   if (!app) return;
   const name = app.description.slice(APP_DESCRIPTION_PREFIX.length);
@@ -406,32 +421,41 @@ function removeAppOfFailingPort(entry) {
 }
 
 /**
- * Times a mapping's state: a failing one removes its app once it has been failing for
- * config.upnp.failingAppRemovalMs; any other ends its timer.
- * @param {{port: number, protocol: string, state: string, sinceMs: number}} entry
+ * Times a mapping's state: one that says its app's port is not working removes the app once it
+ * has said so for config.upnp.failingAppRemovalMs; any other ends its timer.
+ * @param {{port: number, protocol: string, state: string, failure: string|null, sinceMs: number}} entry
  */
 function timeMappingState(entry) {
   const key = `${entry.port}/${entry.protocol}`;
   clearTimeout(failingTimers.get(key));
   failingTimers.delete(key);
-  if (entry.state !== 'failing') return;
+  if (!appPortNotWorking(entry)) return;
   const waitMs = Math.max(0, entry.sinceMs + config.upnp.failingAppRemovalMs - monotonicMs());
   failingTimers.set(key, setTimeout(() => removeAppOfFailingPort(entry), waitMs));
 }
 
 /**
- * Times every mapping's state again, from flux-upnpd's state on a new event stream.
+ * Ends every mapping's timer: nothing is known of them, or the node no longer maps through UPnP.
  */
-function timeMappingStates() {
+function endMappingTimers() {
   failingTimers.forEach((timer) => clearTimeout(timer));
   failingTimers.clear();
+}
+
+/**
+ * Times every mapping's state again, from flux-upnpd's state on a new event stream or as UPnP
+ * comes on.
+ */
+function timeMappingStates() {
+  endMappingTimers();
   upnpd.mappingStates().forEach(timeMappingState);
 }
 
 /**
- * Where flux-upnpd maps the node's ports: removes an app once any of its ports has been failing
- * to map for config.upnp.failingAppRemovalMs, from the state flux-upnpd gives each mapping and
- * how long it has been in it. Follows flux-upnpd once boot has declared the installed apps'
+ * Where flux-upnpd maps the node's ports: removes an app once any of its ports has been known
+ * not to work (appPortNotWorking) for config.upnp.failingAppRemovalMs, from the state flux-upnpd
+ * gives each mapping and how long it has been in it. UPnP going off and a stream ending end every
+ * timer; the next state times them again. Follows flux-upnpd once boot has declared the installed apps'
  * ports (upnpd.whenDesiredOpen), the set a failing port's app is found in; the returned function
  * stops it.
  * @returns {function(): void}
@@ -442,14 +466,17 @@ function removeAppsWithFailingPorts() {
     if (stopped) return;
     upnpd.events.on('states', timeMappingStates);
     upnpd.events.on('mappingState', timeMappingState);
+    upnpd.events.on('upnp', timeMappingStates);
+    upnpd.events.on('ended', endMappingTimers);
     timeMappingStates();
   });
   return () => {
     stopped = true;
     upnpd.events.off('states', timeMappingStates);
     upnpd.events.off('mappingState', timeMappingState);
-    failingTimers.forEach((timer) => clearTimeout(timer));
-    failingTimers.clear();
+    upnpd.events.off('upnp', timeMappingStates);
+    upnpd.events.off('ended', endMappingTimers);
+    endMappingTimers();
   };
 }
 
