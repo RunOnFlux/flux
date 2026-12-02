@@ -141,6 +141,25 @@ describe('peerComponent tests', () => {
       expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.NOT_RUNNING);
     });
 
+    // A peer not on the network yet answers 503 to the signed question and to
+    // the identity check alike. Its syncthing shows no connection, as a peer
+    // whose boot is held has none: only its answer keeps the app from a second
+    // writer.
+    it('does not free the app while a peer answers that it cannot say yet what it holds', async () => {
+      peerIdentityService.askSigned.resolves({
+        verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE, status: 503, data: null, mayReadUnsigned: false,
+      });
+      sinon.stub(axios, 'get').rejects(new Error('connect ECONNREFUSED'));
+      sinon.stub(syncthingService, 'getConfigDevices').resolves([{ name: PEER, deviceID: 'PEERDEVICE' }]);
+      sinon.stub(syncthingService, 'getDbCompletion').resolves({ remoteState: 'notSharing' });
+      sinon.stub(syncthingService, 'getDeviceStats').resolves({ PEERDEVICE: { lastSeen: '2026-10-16T10:00:00Z' } });
+      sinon.stub(syncthingService, 'getSystemStatus').resolves({ startTime: '2026-10-16T09:00:00Z' });
+      sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
+      globalState.syncthingDevicesIDCache.clear();
+
+      expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.UNKNOWN);
+    });
+
     describe('a peer that does not answer', () => {
       // This node's syncthing saw the peer after it started, and holds no live
       // connection to it for whichever folders the test names.

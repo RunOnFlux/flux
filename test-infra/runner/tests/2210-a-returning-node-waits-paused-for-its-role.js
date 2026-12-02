@@ -50,9 +50,10 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //     promotion, the returned one does not start, and its unsent write is
 //     discarded.
 //   - A primary that crashed returns paused and its boot cannot finish. It
-//     answers peers that it holds the component, from syncthing, before its boot
-//     settles and before the monitor's first pass; promotedfolders still answers
-//     that it is not ready. Once its boot finishes it resumes as primary.
+//     says it holds the component, from syncthing, before its boot settles and
+//     before the monitor's first pass; promotedfolders still answers that it is
+//     not ready, and the other holder, asked as it is not yet on the network,
+//     does not rule it out. Once its boot finishes it resumes as primary.
 //
 // Throughout, at most one node runs the component.
 
@@ -604,7 +605,7 @@ describe('a returning node waits paused until its role is decided', function () 
       if (other !== undefined) await client(other).releaseAllCheckpoints().catch(() => {});
     });
 
-    it('answers that it holds the component from syncthing before its boot settles, and resumes as primary once it does', async function () {
+    it('is not ruled out by the other holder before its boot settles, and resumes as primary once it does', async function () {
       this.timeout(1200000);
       await waitFor(async () => (await runners()).length === 1, {
         timeout: 300000, interval: 2000, label: 'fixture: one node runs the component',
@@ -639,14 +640,15 @@ describe('a returning node waits paused until its role is decided', function () 
       expect(await client(primary).getDecisionCount('syncthing:folderPass', folder, 'evaluated'), 'monitor passes over the folder on the returned primary').to.equal(0);
       expect((await client(primary).get('/apps/promotedfolders'))?.data?.ready, 'promotedfolders, before the monitor has run').to.equal(false);
 
-      // Released, the other holder's election asks the returned primary, finds it
-      // holds the component, and starts nothing.
-      const heldFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'heldOnPeer');
+      // Released, the other holder's election asks the returned primary, which is
+      // not on the network until its boot settles and answers that it cannot say
+      // yet what it holds; the other holder starts nothing.
+      const notReadyFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerNotReady');
       const passesFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'evaluated');
       await client(other).releaseCheckpoint('masterSlave:beforeDecision', identifier);
-      await waitFor(async () => (await client(other).getDecisionCount('masterSlave:decision', identifier, 'heldOnPeer')) > heldFrom
+      await waitFor(async () => (await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerNotReady')) > notReadyFrom
         && (await client(other).getDecisionCount('masterSlave:decision', identifier, 'evaluated')) >= passesFrom + 3, {
-        timeout: 300000, interval: 2000, label: 'three election passes on the other holder, finding the returned primary holds the component',
+        timeout: 300000, interval: 2000, label: 'three election passes on the other holder, finding the returned primary not ready',
       });
       expect(await runners(), 'the component while the returned primary\'s boot is held').to.deep.equal([]);
 

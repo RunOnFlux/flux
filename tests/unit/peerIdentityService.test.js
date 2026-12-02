@@ -776,13 +776,13 @@ describe('peerIdentityService', () => {
       expect(result.mayReadUnsigned).to.equal(false);
     });
 
-    it('is UNREACHABLE where the node asked is not on the network yet, and no unsigned answer is read', async () => {
+    // A node not on the network yet answers: it is up, not silent.
+    it('is an answer, carrying its 503, where the node asked is not on the network yet, and no unsigned answer is read', async () => {
       sinon.stub(axios, 'post').rejects(Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }));
 
       const result = await peerIdentityService.askSigned(ADDR.b, HELD, AnswerPurpose.HELD_COMPONENTS);
 
-      expect(result.verdict).to.equal(IdentityVerdict.UNREACHABLE);
-      expect(result).to.not.have.property('mayReadUnsigned');
+      expect(result).to.include({ verdict: IdentityVerdict.UNVERIFIABLE, status: 503, mayReadUnsigned: false });
     });
 
     it('does not let a verified identity vouch for a peer with no such route', async () => {

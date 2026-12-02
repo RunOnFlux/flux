@@ -609,7 +609,6 @@ async function askSigned(socketAddress, path, purpose, body = {}, options = {}) 
     });
   } catch (error) {
     if (!replied(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: error.message };
-    if (notOnNetwork(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: 'not on the network yet' };
     if (!error.response) return { verdict: IdentityVerdict.UNVERIFIABLE, reason: error.message, mayReadUnsigned: false };
     return unprovenReply(dialled, { status: error.response.status, data: error.response.data });
   }
