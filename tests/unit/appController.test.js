@@ -786,7 +786,7 @@ describe('appController tests', () => {
       expect(res.json.firstCall.args[0]).to.deep.equal({
         status: 'success',
         data: [{
-          component: 'TestApp', running: false, desired: false, reason: 'restoreUnfinished', startedAt: null, health: null,
+          component: 'TestApp', running: false, desired: false, reason: 'restoreUnfinished', exists: true, startedAt: null, health: null,
         }],
       });
     });
@@ -817,7 +817,19 @@ describe('appController tests', () => {
 
       await appController.componentStates({ params: { appname: 'TestApp' }, query: {} }, res);
 
-      expect(res.json.firstCall.args[0].data[0].running).to.equal(null);
+      expect(res.json.firstCall.args[0].data[0]).to.deep.include({ running: null, exists: null });
+    });
+
+    it('says a component whose container docker does not hold does not exist', async () => {
+      verificationHelperStub.resolves(true);
+      stubInstalledApp({ name: 'TestApp', version: 3 });
+      sinon.stub(appReconciler, 'dockerActual').resolves({ reachable: true, exists: false, running: false, exitCode: null });
+      sinon.stub(appReconciler, 'desiredRunState').resolves({ desired: true, reason: 'running', force: false });
+      const res = { json: sinon.fake((param) => param) };
+
+      await appController.componentStates({ params: { appname: 'TestApp' }, query: {} }, res);
+
+      expect(res.json.firstCall.args[0].data[0]).to.deep.include({ running: false, exists: false });
     });
   });
 

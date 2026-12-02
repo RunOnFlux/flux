@@ -1021,7 +1021,7 @@ module.exports = (app) => {
   app.get('/apps/requestmessage/:hash', asyncRoute((req, res) => {
     return messageVerifier.requestAppMessageAPI(req, res);
   }));
-  // Whether each component of an app runs here, why one does not, since when, and its health.
+  // Whether each component of an app exists and runs here, why one does not, since when, and its health.
   app.get('/apps/componentstates/:appname?', asyncRoute((req, res) => {
     return appController.componentStates(req, res);
   }));
