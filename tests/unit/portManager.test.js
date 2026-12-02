@@ -873,14 +873,22 @@ describe('portManager tests', () => {
       sinon.assert.notCalled(portReconciler.keep);
     });
 
-    it('leaves flux-upnpd the set it was last given when the installed apps cannot be read', async () => {
+    it('gives flux-upnpd no set while the installed apps cannot be read, and gives it once they can', async () => {
       sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
       sinon.stub(upnpd, 'openDesired').resolves();
-      sinon.stub(dbHelper, 'findInDatabase').rejects(new Error('database gone'));
+      const find = dbHelper.findInDatabase;
+      const reads = sinon.stub(dbHelper, 'findInDatabase').rejects(new Error('database gone'));
+      let retry;
+      sinon.stub(serviceHelper, 'delay').callsFake(() => new Promise((resolve) => { retry = resolve; }));
 
-      await portManager.declareInstalledAppsPorts();
-
+      const declaring = portManager.declareInstalledAppsPorts();
+      await new Promise((resolve) => { setImmediate(resolve); });
       sinon.assert.notCalled(upnpd.openDesired);
+
+      reads.callsFake(find);
+      retry();
+      await declaring;
+      sinon.assert.calledOnce(upnpd.openDesired);
     });
   });
 
