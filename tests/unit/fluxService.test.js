@@ -1462,6 +1462,28 @@ describe('fluxService tests', () => {
       }
     });
 
+    it('downloads a published debug log spelled through another name for the data directory, at its real path', async () => {
+      verifyPrivilegeStub.returns(true);
+      const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-names-'));
+      try {
+        const dataDir = path.join(parent, 'data');
+        await fs.mkdir(path.join(dataDir, 'log'), { recursive: true });
+        await fs.symlink('data', path.join(parent, 'alias'));
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns(dataDir);
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
+          debuglog: path.join(parent, 'alias', 'log', 'debug.log'),
+          chain: path.join(parent, 'alias', 'chain'),
+        });
+        const res = generateResponse();
+
+        await fluxService.daemonDebug(undefined, res);
+
+        sinon.assert.calledOnceWithExactly(res.download, path.join(await fs.realpath(dataDir), 'log', 'debug.log'), 'debug.log');
+      } finally {
+        await fs.rm(parent, { recursive: true, force: true });
+      }
+    });
+
     it('downloads the debug.log where fluxd publishes it', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');

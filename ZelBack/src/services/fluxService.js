@@ -1173,8 +1173,9 @@ function getMarketplaceURL(req, res) {
 
 /**
  * Where fluxd keeps its debug log and its chain: where fluxd publishes them,
- * otherwise the network's directory of fluxd's data directory. Published paths
- * are refused unless they resolve inside fluxd's data directory.
+ * otherwise the network's directory of fluxd's data directory. A published path
+ * is taken as its real path, and refused unless that lands inside fluxd's data
+ * directory.
  * @returns {Promise<{debuglog: string, chain: string}>}
  */
 async function fluxdDirs() {
@@ -1184,9 +1185,9 @@ async function fluxdDirs() {
     const chain = path.join(dataDir, config.daemon.chainSubdir);
     return { debuglog: path.join(chain, 'debug.log'), chain };
   }
-  await Promise.all([dirs.debuglog, dirs.chain].map((dir) => pathSecurity.verifyRealPathOfExistingPath(dir, dataDir)
+  const [debuglog, chain] = await Promise.all([dirs.debuglog, dirs.chain].map((dir) => pathSecurity.realPathWithin(dir, dataDir)
     .catch((error) => { throw new Error(`fluxd's ${dir} is refused outside ${dataDir}: ${error.message}`); })));
-  return dirs;
+  return { debuglog, chain };
 }
 
 /**
