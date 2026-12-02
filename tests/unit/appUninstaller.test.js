@@ -91,7 +91,6 @@ describe('appUninstaller tests', () => {
   let sendToAllStub;
   let messageStoreStub;
   let canSendMessagesStub;
-  let namesSeveralAppsStub;
   let runCommandStub;
   let dockerServiceStub;
   let imageReaperStub;
@@ -850,7 +849,6 @@ describe('appUninstaller tests', () => {
         storeAppRemovedMessage: sinon.stub().resolves(true),
       };
       canSendMessagesStub = sinon.stub().returns(true);
-      namesSeveralAppsStub = sinon.stub().returns(false);
       globalStateStub = {
         departingApps,
         unconfirmedApps,
@@ -936,7 +934,6 @@ describe('appUninstaller tests', () => {
         },
         '../appMessaging/messageStore': messageStoreStub,
         '../nodeConfirmationService': { canSendMessages: canSendMessagesStub },
-        '../utils/appRemovedMessage': { namesSeveralApps: namesSeveralAppsStub },
         '../appDatabase/registryManager': {
           availableApps: sinon.stub().resolves([]),
         },
@@ -1646,7 +1643,7 @@ describe('appUninstaller tests', () => {
           await uninstaller.removeAppLocally('testapp', res, true, true, true);
 
           const message = signStub.firstCall.args[0];
-          expect(message).to.include({ type: 'fluxappremoved', appName: 'testapp', ip: ADDRESS });
+          expect(message).to.deep.include({ type: 'fluxappremoved', apps: ['testapp'], ip: ADDRESS });
           sinon.assert.calledOnceWithExactly(messageStoreStub.storeAppStateEvent, 'appremoved', {
             message,
             envelope: {
@@ -1692,7 +1689,7 @@ describe('appUninstaller tests', () => {
 
           await uninstaller.announceKeptRemovals(new Set(['back']), ADDRESS);
 
-          sinon.assert.calledOnceWithMatch(signStub, { type: 'fluxappremoved', appName: 'gone', ip: ADDRESS });
+          sinon.assert.calledOnceWithMatch(signStub, { type: 'fluxappremoved', apps: ['gone'], ip: ADDRESS });
           expect(removeStub.getCalls().map((call) => call.args[2].appName)).to.deep.equal(['gone', 'lapsed', 'back']);
         });
 
@@ -1705,7 +1702,7 @@ describe('appUninstaller tests', () => {
           await uninstaller.announceKeptRemovals(new Set(), ADDRESS);
 
           const message = signStub.firstCall.args[0];
-          expect(message).to.include({ type: 'fluxappremoved', appName: 'gone', ip: ADDRESS });
+          expect(message).to.deep.include({ type: 'fluxappremoved', apps: ['gone'], ip: ADDRESS });
           sinon.assert.calledOnceWithMatch(messageStoreStub.storeAppStateEvent, 'appremoved', { message });
           sinon.assert.calledOnceWithExactly(messageStoreStub.storeAppRemovedMessage, message);
           sinon.assert.callOrder(messageStoreStub.storeAppRemovedMessage, sendToAllStub);
@@ -1722,28 +1719,12 @@ describe('appUninstaller tests', () => {
           sinon.assert.notCalled(removeStub);
         });
 
-        it('sends the rest when one cannot be sent, and keeps that one for a later cycle', async () => {
-          const future = new Date(Date.now() + 600000);
-          const uninstaller = buildUninstaller(v2Spec, {}, {
-            findInDatabase: kept([{ appName: 'first', expireAt: future }, { appName: 'second', expireAt: future }]),
-            removeDocumentsFromCollection: removeStub,
-          });
-          signStub.onFirstCall().rejects(new Error('signing failed'));
-
-          await uninstaller.announceKeptRemovals(new Set(), ADDRESS);
-
-          sinon.assert.calledTwice(signStub);
-          sinon.assert.calledWithMatch(signStub.secondCall, { type: 'fluxappremoved', appName: 'second' });
-          expect(removeStub.getCalls().map((call) => call.args[2].appName)).to.deep.equal(['second']);
-        });
-
         it('keeps every one a message naming them all could not send', async () => {
           const future = new Date(Date.now() + 600000);
           const uninstaller = buildUninstaller(v2Spec, {}, {
             findInDatabase: kept([{ appName: 'first', expireAt: future }, { appName: 'second', expireAt: future }]),
             removeDocumentsFromCollection: removeStub,
           });
-          namesSeveralAppsStub.returns(true);
           signStub.rejects(new Error('signing failed'));
 
           await uninstaller.announceKeptRemovals(new Set(), ADDRESS);
@@ -1751,13 +1732,12 @@ describe('appUninstaller tests', () => {
           sinon.assert.notCalled(removeStub);
         });
 
-        it('sends every one in one message once the network reads that', async () => {
+        it('sends every one in one message', async () => {
           const future = new Date(Date.now() + 600000);
           const uninstaller = buildUninstaller(v2Spec, {}, {
             findInDatabase: kept([{ appName: 'first', expireAt: future }, { appName: 'second', expireAt: future }]),
             removeDocumentsFromCollection: removeStub,
           });
-          namesSeveralAppsStub.returns(true);
 
           await uninstaller.announceKeptRemovals(new Set(), ADDRESS);
 
@@ -1768,8 +1748,7 @@ describe('appUninstaller tests', () => {
         });
       });
 
-      // Removals announced while one is being sent share the next message, once
-      // every node reads a removal naming several apps.
+      // Removals announced while one is being sent share the next message.
       describe('announcing removals together', () => {
         const ADDRESS = '10.0.0.3:16127';
 
@@ -1787,20 +1766,10 @@ describe('appUninstaller tests', () => {
         it('names the removals asked while one is sent in the next message', async () => {
           const uninstaller = buildUninstaller(v2Spec);
           getLocalSocketAddressStub.resolves(ADDRESS);
-          namesSeveralAppsStub.returns(true);
 
           const sent = await announceThreeWhileTheFirstIsSent(uninstaller);
 
           expect(sent.map(({ version, apps }) => [version, apps])).to.deep.equal([[2, ['a']], [2, ['b', 'c']]]);
-        });
-
-        it('sends one message per removal until the network reads one naming several', async () => {
-          const uninstaller = buildUninstaller(v2Spec);
-          getLocalSocketAddressStub.resolves(ADDRESS);
-
-          const sent = await announceThreeWhileTheFirstIsSent(uninstaller);
-
-          expect(sent.map(({ version, appName }) => [version, appName])).to.deep.equal([[1, 'a'], [1, 'b'], [1, 'c']]);
         });
       });
 
@@ -1818,7 +1787,7 @@ describe('appUninstaller tests', () => {
         announceCycle.disable();
         await removal;
 
-        sinon.assert.calledOnceWithMatch(signStub, { type: 'fluxappremoved', appName: 'testapp' });
+        sinon.assert.calledOnceWithMatch(signStub, { type: 'fluxappremoved', apps: ['testapp'] });
       });
 
       // A redeploy tells the network nothing, so it contradicts no announcement and

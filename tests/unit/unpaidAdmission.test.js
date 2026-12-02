@@ -26,7 +26,6 @@ describe('unpaidAdmission tests', () => {
   let allowed;
   let submitterCap;
   let unpaidAdmission;
-  let floor = '8.22.0';
 
   // An app message in the order its admitting node signs it.
   const message = (fields = {}) => ({
@@ -68,8 +67,6 @@ describe('unpaidAdmission tests', () => {
     unpaidAdmission = proxyquire('../../ZelBack/src/services/appMessaging/unpaidAdmission', {
       config: {
         database: { appsglobal: { database: 'appsglobal', collections: { appsHeldMessages: 'heldrows' } }, daemon: { database: 'daemon' } },
-        minimumFluxOSAllowedVersion: floor,
-        fluxapps: { untaggedRefusedFrom: '8.24.0' },
       },
       '../utils/unpaidAllowances': { allowances: () => allowed, submitterCap },
       '../dbHelper': dbHelper,
@@ -245,12 +242,6 @@ describe('unpaidAdmission tests', () => {
       expect(admission).to.deep.equal({ refused: 'its arcaneSender is not a boolean' });
     });
 
-    it('takes a live untagged frame whatever else it carries, storing no origin', async () => {
-      const data = message({ padding: 'x'.repeat(64) });
-
-      expect(await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP })).to.deep.equal({ fields: {} });
-    });
-
     it('refuses a malformed tag and a tag height that is not current', async () => {
       const malformed = tagged({ clientTag: 'AB' });
       const stale = tagged({ clientTagHeight: TAG_HEIGHT - 240 });
@@ -419,57 +410,13 @@ describe('unpaidAdmission tests', () => {
   });
 
   describe('admitUnpaid: a message without a tag', () => {
-    it('takes it without counting anything, and stores nothing beside it', async () => {
-      // its frame may be an old node's rebuilt reply, which names whoever answered
-      const data = message();
-
-      const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data, RELAY_KEY), daemonHeight: TIP });
-
-      expect(admission).to.deep.equal({ fields: {} });
-      sinon.assert.notCalled(dbHelper.findInDatabase);
-    });
-
-    it('takes it from an operator that has used its allowance for tagged messages', async () => {
-      holding({ originKey: ENTRY_KEY }, 5);
+    it('refuses it, and reads nothing', async () => {
       const data = message();
 
       const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
 
-      expect(admission).to.deep.equal({ fields: {} });
-    });
-
-    describe('while the version floor is the last release that does not tag', () => {
-      before(() => { floor = '8.23.1'; });
-      after(() => { floor = '8.22.0'; });
-
-      it('takes it', async () => {
-        const data = message();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission).to.deep.equal({ fields: {} });
-      });
-    });
-
-    describe('once the version floor is the first release that tags', () => {
-      before(() => { floor = '8.24.0'; });
-      after(() => { floor = '8.22.0'; });
-
-      it('refuses it', async () => {
-        const data = message();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission).to.deep.equal({ refused: 'it carries no client tag' });
-      });
-
-      it('still takes a tagged message', async () => {
-        const data = tagged();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission.fields.clientTag).to.equal(TAG);
-      });
+      expect(admission).to.deep.equal({ refused: 'it carries no client tag' });
+      sinon.assert.notCalled(dbHelper.findInDatabase);
     });
   });
 

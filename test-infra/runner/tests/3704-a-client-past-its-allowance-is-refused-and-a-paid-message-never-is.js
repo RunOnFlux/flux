@@ -1,12 +1,6 @@
 /*
- * An unpaid app message without a client tag is taken without a count, and a
+ * An unpaid app message for a client past its allowance is refused, and a
  * message whose payment is on chain is never refused.
- *
- * A message without a tag is one admitted, or rebuilt from storage, by a release
- * that does not tag. The stub peer sends such messages as an old node would:
- * more of them than the operator allowance, every one taken, because counting
- * them would let anyone submitting through old nodes use up an allowance every
- * other client of those nodes shares.
  *
  * The allowances are live in this fleet: the stub admits two messages for one
  * client, the client allowance, and its third for that client is refused. Then an
@@ -34,7 +28,7 @@ const OBSERVER = 1;
 const CLIENT_TAG_CAP = 2;
 const ORIGIN_KEY_CAP = 3;
 
-describe('an untagged unpaid message is taken uncapped, and a paid message is never refused', function () {
+describe('a client past its allowance is refused, and a paid message never is', function () {
   let env;
   let stub;
   const stamp = Date.now();
@@ -45,10 +39,10 @@ describe('an untagged unpaid message is taken uncapped, and a paid message is ne
   let appCount = 0;
   const unpaidApp = () => {
     appCount += 1;
-    return buildSeedableApp({ env, name: `e2euntagged${appCount}x${stamp}`, instances: 1 });
+    return buildSeedableApp({ env, name: `e2eallowance${appCount}x${stamp}`, instances: 1 });
   };
 
-  const send = async (fields = {}) => {
+  const send = async (fields) => {
     const app = await unpaidApp();
     const mark = env.clients[OBSERVER].getLastEventId();
     await stub.broadcast(pendingMessage(app, fields));
@@ -78,17 +72,6 @@ describe('an untagged unpaid message is taken uncapped, and a paid message is ne
 
   afterTeardown(async function () {
     await env?.teardown();
-  });
-
-  it('takes untagged messages past the operator allowance, every one', async function () {
-    this.timeout(240000);
-    for (let i = 0; i <= ORIGIN_KEY_CAP; i += 1) {
-      // eslint-disable-next-line no-await-in-loop
-      const { app, decision } = await send();
-      expect(decision, `message ${i}: ${JSON.stringify(decision)}`).to.include({ taken: true, clientTag: null, originKey: null });
-      // eslint-disable-next-line no-await-in-loop
-      await heldByObserver(app, `untagged message ${i} held by the observer`);
-    }
   });
 
   it('refuses a tagged message once its client has used its allowance', async function () {

@@ -169,8 +169,6 @@ describe('nodeStatusMonitor tests', () => {
     let confirmed;
     let bus;
     let globalState;
-    let namesSeveral;
-    const SPACING = 5000;
     const never = () => new Promise(() => {});
     const installed = (...names) => sinon.stub().resolves({ status: 'success', data: names.map((name) => ({ name })) });
 
@@ -178,7 +176,6 @@ describe('nodeStatusMonitor tests', () => {
       clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       dos = false;
       confirmed = true;
-      namesSeveral = false;
       bus = { publish: sinon.stub() };
       appKill = {
         readContainers: sinon.stub().resolves([]),
@@ -193,13 +190,13 @@ describe('nodeStatusMonitor tests', () => {
       globalState = proxyquire('../../ZelBack/src/services/utils/globalState', {});
       monitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {
         config: {
-          fluxapps: { appRemovalDeadlineMs: DEADLINE, nodeMonitorRemovalDelayMs: SPACING },
+          fluxapps: { appRemovalDeadlineMs: DEADLINE },
           hostStall: { stopWindowMs: STOP_WINDOW },
           database: { appsglobal: { collections: {} } },
         },
         '../dbHelper': {},
-        // the spacing between removals runs on the clock, and the wait before the next pass never ends
-        '../serviceHelper': { delay: sinon.stub().callsFake((ms) => (ms === SPACING ? new Promise((resolve) => { setTimeout(resolve, ms); }) : never())) },
+        // the wait before the next pass never ends
+        '../serviceHelper': { delay: sinon.stub().callsFake(never) },
         '../nodeDosState': { isNodeDos: () => dos, onStickyDos: (listener) => { onHold = listener; }, StickyDosOwner: { HOST_STALL: 'hostStall' } },
         '../fluxCommunicationUtils': {},
         '../appMessaging/messageStore': {},
@@ -215,7 +212,6 @@ describe('nodeStatusMonitor tests', () => {
         '../dockerService': dockerService,
         '../utils/fluxEventBus': bus,
         '../utils/globalState': globalState,
-        '../utils/appRemovedMessage': { namesSeveralApps: () => namesSeveral },
         '../../lib/log': logStub,
       });
     });
@@ -514,7 +510,7 @@ describe('nodeStatusMonitor tests', () => {
       remove.withArgs('next').resolves('removed');
 
       monitor.monitorNodeStatus(installed('stuck', 'next'), remove);
-      await clock.tickAsync(DEADLINE + SPACING);
+      await clock.tickAsync(DEADLINE);
 
       sinon.assert.calledWith(remove, 'next');
       sinon.assert.calledWithMatch(logStub.error, /stuck was not removed within 300s, moving on/);
@@ -532,7 +528,7 @@ describe('nodeStatusMonitor tests', () => {
           const remove = sinon.stub().resolves('removed');
 
           monitor.monitorNodeStatus(installed('oldapp'), remove);
-          await clock.tickAsync(SPACING);
+          await clock.tickAsync(0);
 
           expect(removedNames(remove)).to.deep.equal(['oldapp', 'newapp']);
         });
@@ -543,31 +539,14 @@ describe('nodeStatusMonitor tests', () => {
         const remove = sinon.stub().resolves('removed');
 
         monitor.monitorNodeStatus(installed('app'), remove);
-        await clock.tickAsync(SPACING);
+        await clock.tickAsync(0);
 
         expect(removedNames(remove)).to.deep.equal(['app']);
       });
     });
 
-    it('starts each DOS removal nodeMonitorRemovalDelayMs after the one before it returns', async () => {
+    it('starts every DOS removal at once', async () => {
       dos = true;
-      const remove = sinon.stub().resolves('removed');
-      const removed = () => remove.getCalls().map((call) => call.args[0]);
-
-      monitor.monitorNodeStatus(installed('one', 'two', 'three'), remove);
-      await clock.tickAsync(0);
-      expect(removed()).to.deep.equal(['one']);
-      await clock.tickAsync(SPACING - 1);
-      expect(removed(), 'the next removal started before the spacing').to.deep.equal(['one']);
-      await clock.tickAsync(1);
-      expect(removed()).to.deep.equal(['one', 'two']);
-      await clock.tickAsync(SPACING);
-      expect(removed()).to.deep.equal(['one', 'two', 'three']);
-    });
-
-    it('starts every DOS removal at once once the network reads a removal naming several apps', async () => {
-      dos = true;
-      namesSeveral = true;
       const remove = sinon.stub().callsFake(never);
 
       monitor.monitorNodeStatus(installed('one', 'two', 'three'), remove);

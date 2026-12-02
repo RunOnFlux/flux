@@ -66,6 +66,17 @@ export function pendingMessage(app, fields = {}) {
 }
 
 /**
+ * The unpaid message of an app under a client tag of its own at the current tag
+ * height, as every release the network allows admits one.
+ * @param {object} app
+ * @param {object} [fields]
+ * @returns {Promise<object>}
+ */
+export async function taggedMessage(app, fields = {}) {
+  return pendingMessage(app, { clientTag: freshClientTag(), clientTagHeight: await currentTagHeight(), ...fields });
+}
+
+/**
  * A broadcast frame over `data`, signed with `key` as a node signs one.
  * @param {object} data
  * @param {{pubkey: string, privkey: string}} key

@@ -596,9 +596,7 @@ module.exports = {
     // late means this node is behind. hashFetchesMax is how many messages are
     // fetched at once. A peer's connection ends at hashFetchMissesToDisconnect
     // misses within hashFetchMissWindowMs, while it has missed more than
-    // hashFetchMissesPerServed for each message it served there, once
-    // minimumFluxOSAllowedVersion is at least hashFetchDisconnectFrom, the first
-    // release that fetches from one peer.
+    // hashFetchMissesPerServed for each message it served there.
     hashFetchRttMultiplier: 3,
     hashFetchBaseMs: 100,
     hashFetchDefaultMs: 500,
@@ -608,19 +606,9 @@ module.exports = {
     hashFetchMissesToDisconnect: 20,
     hashFetchMissesPerServed: 10,
     hashFetchMissWindowMs: 600000,
-    hashFetchDisconnectFrom: '8.24.0',
     // A connection between two Arcane nodes joins the peer set when its link
     // handshake settles, or unauthenticated at this deadline.
     linkHandshakeDeadlineMs: 10000,
-    // The first release that tags every unpaid app message it admits. Once
-    // minimumFluxOSAllowedVersion is at least this, an unpaid message without a
-    // client tag is refused; below it one is taken from any peer, uncounted
-    // (services/appMessaging/unpaidAdmission.js).
-    untaggedRefusedFrom: '8.24.0',
-    // The first release that reads a fluxappremoved naming several apps. Once
-    // minimumFluxOSAllowedVersion is at least this, the removals a node announces
-    // while one is being sent go out in one message (utils/appRemovedMessage.js).
-    appRemovedListFrom: '8.25.0',
     // Admitting an unpaid app message (services/appMessaging/admissionQuorum.js).
     // Only an ArcaneOS node admits one, only while it holds admissionQuorum
     // authenticated links on distinct IPs, and answers success only once peers on
@@ -702,8 +690,6 @@ module.exports = {
     // image change, a log read. Past it the request is cancelled and fails; docker may
     // still complete it.
     dockerRequestTimeoutMs: 120000,
-    // between a node's removals of its own apps when it goes out of service (nodeStatusMonitor)
-    nodeMonitorRemovalDelayMs: 5000,
     // events per message of an answer to a peer's state sync
     syncAnswerBatchSize: 2000,
     // bytes of events per message of an answer to a peer's state sync. At least
