@@ -786,9 +786,26 @@ describe('appController tests', () => {
       expect(res.json.firstCall.args[0]).to.deep.equal({
         status: 'success',
         data: [{
-          component: 'TestApp', running: false, desired: false, reason: 'restoreUnfinished',
+          component: 'TestApp', running: false, desired: false, reason: 'restoreUnfinished', startedAt: null, health: null,
         }],
       });
+    });
+
+    it('answers since when each component runs and its health, from one inspect of its container', async () => {
+      verificationHelperStub.resolves(true);
+      stubInstalledApp({ name: 'TestApp', version: 3 });
+      const actual = {
+        reachable: true, exists: true, running: true, exitCode: 0, startedAt: 1764662400000, health: 'healthy',
+      };
+      sinon.stub(appReconciler, 'dockerActual').resolves(actual);
+      sinon.stub(appReconciler, 'desiredRunState').resolves({ desired: true, reason: 'running', force: false });
+      const res = { json: sinon.fake((param) => param) };
+
+      await appController.componentStates({ params: { appname: 'TestApp' }, query: {} }, res);
+
+      expect(res.json.firstCall.args[0].data[0]).to.deep.include({ running: true, startedAt: 1764662400000, health: 'healthy' });
+      sinon.assert.calledOnce(appReconciler.dockerActual);
+      sinon.assert.calledOnceWithExactly(appReconciler.desiredRunState, 'TestApp', actual);
     });
 
     it('says running is unknown when docker cannot tell', async () => {
