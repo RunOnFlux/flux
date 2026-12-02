@@ -223,43 +223,51 @@ function answerDaemonUnavailable(res, error) {
 }
 
 /**
- * Refuse a query string on an endpoint that reads none.
+ * Answers 400 to a request whose query string names a parameter the endpoint does
+ * not read, or names one twice.
  *
  * The cache keys on the full request URL, so anything a caller puts in the query
- * string becomes part of the key whether or not the handler reads it. On an
- * endpoint that reads none, that turns the cache from a bound on the work into a
- * way of multiplying it: every novel parameter is a guaranteed miss that
- * recomputes the answer and retains another copy of it for the cache window.
- *
- * This runs BEFORE the cache middleware, so a refused request never reaches the
- * store.
+ * string becomes part of the key whether or not the handler reads it: every novel
+ * parameter would be a miss that recomputes the answer and keeps another copy of
+ * it for the cache window.
  *
  * Decided on the RAW url, not on req.query, because the raw url is what the
  * cache keys on and parsing does not preserve it: express resolves '?=1' to an
- * empty query object, so a guard reading req.query waves it through while the
- * cache still files it under a key of its own. Anything that can vary the key
- * has to be answered here, whether or not it survives parsing.
- *
+ * empty query object, while the cache still files it under a key of its own.
  * A trailing '?' with nothing after it carries no parameter and is allowed.
- *
- * Rejecting rather than ignoring is the point. A caller sending parameters an
- * endpoint does not accept has made a mistake, and quietly serving them an
- * answer hides it - while still costing a cache entry apiece.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {string[]} accepted The query parameters the endpoint reads.
+ * @returns {boolean} Whether the request was refused.
+ */
+function refusedQuery(req, res, accepted) {
+  const url = req.originalUrl ?? req.url ?? '';
+  const queryStart = url.indexOf('?');
+  if (queryStart === -1 || queryStart === url.length - 1) return false;
+  // one name per '&'-separated part, an empty part naming '': URLSearchParams drops those
+  const named = url.slice(queryStart + 1).split('&').map((part) => new URLSearchParams(part).keys().next().value ?? '');
+  if (named.every((name, at) => accepted.includes(name) && named.indexOf(name) === at)) return false;
+  const errMessage = messageHelper.createErrorMessage(
+    accepted.length
+      ? `This endpoint takes only the query parameters ${accepted.join(', ')}, each once`
+      : 'This endpoint takes no query parameters',
+    'BadRequest',
+    400,
+  );
+  res.status(400).json(errMessage);
+  return true;
+}
+
+/**
+ * Refuse a query string on an endpoint that reads none (refusedQuery).
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
  * @returns {*} next(), or a 400
  */
 function rejectQueryParameters(req, res, next) {
-  const url = req.originalUrl ?? req.url ?? '';
-  const queryStart = url.indexOf('?');
-  if (queryStart === -1 || queryStart === url.length - 1) return next();
-  const errMessage = messageHelper.createErrorMessage(
-    'This endpoint takes no query parameters',
-    'BadRequest',
-    400,
-  );
-  return res.status(400).json(errMessage);
+  if (refusedQuery(req, res, [])) return undefined;
+  return next();
 }
 
 /**
@@ -373,18 +381,22 @@ function answeredWithoutFailure(_req, res) {
  *
  * A caller cannot skip the cache: apicache serves any request carrying
  * x-apicache-bypass or x-apicache-force-fetch from the handler, so both are
- * removed before it looks.
+ * removed before it looks, and a query string naming a parameter the endpoint
+ * does not read is refused (refusedQuery).
  * @param {string} duration apicache duration, e.g. '30 seconds'
- * @param {string} [group] the apicache group the answers are kept in, for an owner that empties
- *   them when what they were drawn from changes (apicache.clear(group))
+ * @param {object} [options]
+ * @param {string[]} [options.query] the query parameters the endpoint reads; none when omitted
+ * @param {string} [options.group] the apicache group the answers are kept in, for an owner that
+ *   empties them when what they were drawn from changes (apicache.clear(group))
  * @returns {Function} express middleware
  */
-function cache(duration, group) {
+function cache(duration, { query = [], group } = {}) {
   const remember = apicache.middleware(duration, answeredWithoutFailure);
 
   // Named for what the route table shows: routeWiring.test.js finds the store in
   // a chain by this name when it checks that a guard runs ahead of it.
   return function cache(req, res, next) {
+    if (refusedQuery(req, res, query)) return undefined;
     delete req.headers['x-apicache-bypass'];
     delete req.headers['x-apicache-force-fetch'];
     if (group) req.apicacheGroup = group;

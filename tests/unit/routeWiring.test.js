@@ -101,7 +101,7 @@ const METHODS = new Set(['get', 'post', 'put', 'delete', 'ws', 'use']);
  * for. By the time express holds a chain entry it is a closure, so the module
  * function behind it is gone; and the wrapper asyncRoute returns is a
  * three-argument middleware indistinguishable from any other.
- * @returns {Array<{method: string, path: string, cached: boolean, wrapped: boolean, handlers: Array<{module: string, fn: string}>}>}
+ * @returns {Array<{method: string, path: string, cached: boolean, cacheQuery: string[]|null, wrapped: boolean, handlers: Array<{module: string, fn: string}>}>}
  */
 function recordRegistrations() {
   const ast = parse(fs.readFileSync(path.join(SRC_DIR, 'routes.js'), 'utf8'));
@@ -126,10 +126,14 @@ function recordRegistrations() {
       return null;
     }));
 
+    const cacheCall = chain.find((arg) => arg.type === 'CallExpression' && arg.callee.name === 'cache');
+    const queryOption = cacheCall?.arguments[1]?.properties?.find((prop) => prop.key?.name === 'query');
     registrations.push({
       method: node.callee.property.name,
       path: node.arguments[0].value,
-      cached: chain.some((arg) => arg.type === 'CallExpression' && arg.callee.name === 'cache'),
+      cached: Boolean(cacheCall),
+      // the query parameters a cached route declares it reads; null on a route with no cache
+      cacheQuery: cacheCall ? (queryOption?.value.elements ?? []).map((element) => element.value) : null,
       wrapped: handler.type === 'CallExpression' && handler.callee.type === 'Identifier'
         && handler.callee.name === 'asyncRoute',
       handlers,
@@ -140,6 +144,53 @@ function recordRegistrations() {
   return registrations;
 }
 
+
+/**
+ * The query fields a handler reads, following the request into the functions of
+ * its own module it hands it to. A read of the whole query, or a request handed to
+ * another module, is named as such, so it cannot pass unseen.
+ * @param {string} modulePath routes.js's require path for the handler's module
+ * @param {string} fnName
+ * @returns {string[]}
+ */
+function queryFieldsRead(modulePath, fnName) {
+  const ast = parse(fs.readFileSync(path.join(SRC_DIR, `${modulePath}.js`), 'utf8'));
+  const functions = new Map();
+  walk(ast, (node) => {
+    if (node.type === 'FunctionDeclaration' && node.id) functions.set(node.id.name, node);
+    if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier'
+        && ['ArrowFunctionExpression', 'FunctionExpression'].includes(node.init?.type)) functions.set(node.id.name, node.init);
+    return null;
+  });
+  const fields = new Set();
+  const seen = new Set();
+  const isQuery = (node, req) => node?.type === 'MemberExpression' && node.object.name === req && node.property.name === 'query';
+  const read = (fn, req) => {
+    if (seen.has(fn)) return;
+    seen.add(fn);
+    walk(fn.body, (node) => {
+      if (node.type === 'MemberExpression' && isQuery(node.object, req)) fields.add(node.computed ? '[computed]' : node.property.name);
+      if (node.type === 'VariableDeclarator' && isQuery(node.init, req)) {
+        if (node.id.type === 'ObjectPattern') node.id.properties.forEach((prop) => fields.add(prop.key?.name ?? '[rest]'));
+        else fields.add('[the whole query]');
+      }
+      if (node.type === 'CallExpression') {
+        if (node.arguments.some((arg) => isQuery(arg, req))) fields.add('[the whole query]');
+        const at = node.arguments.findIndex((arg) => arg.type === 'Identifier' && arg.name === req);
+        if (at !== -1) {
+          const local = node.callee.type === 'Identifier' && functions.get(node.callee.name);
+          if (local && local.params[at]?.type === 'Identifier') read(local, local.params[at].name);
+          else fields.add('[the request, handed to another module]');
+        }
+      }
+      return null;
+    });
+  };
+  const fn = functions.get(fnName);
+  if (!fn) return [`[${fnName} not found]`];
+  if (fn.params[0]?.type === 'Identifier') read(fn, fn.params[0].name);
+  return [...fields];
+}
 
 describe('route wiring', () => {
   let table;
@@ -195,6 +246,25 @@ describe('route wiring', () => {
       expect(post, '/flux/identity is not registered as a POST').to.not.equal(undefined);
       expect(get, '/flux/identity is registered as a GET').to.equal(undefined);
       expect(post.chain.some((fn) => fn && fn.name === 'cache')).to.equal(false);
+    });
+  });
+
+  // A cached answer is filed under the request url, so a query parameter the
+  // route does not read would be a new entry, and a miss, apiece: cache()
+  // refuses every parameter its route does not declare, and so each route
+  // declares every one its handler reads.
+  describe('cached endpoints and the query parameters they read', () => {
+    const cachedGets = recordRegistrations().filter((entry) => entry.method === 'get' && entry.cached);
+
+    it('finds the cached routes', () => {
+      expect(cachedGets.length).to.be.greaterThan(100);
+    });
+
+    cachedGets.forEach((route) => {
+      it(`${route.path} declares every query parameter its handler reads`, () => {
+        const read = route.handlers.flatMap(({ module, fn }) => queryFieldsRead(module, fn));
+        expect(read.filter((field) => !route.cacheQuery.includes(field))).to.deep.equal([]);
+      });
     });
   });
 
@@ -393,7 +463,6 @@ describe('route wiring', () => {
 
       expect(await open('/apps/permanentmessages?owner=alice').answered).to.equal(503);
       expect(await open('/apps/permanentmessages?appname=logapp').answered).to.equal(503);
-      expect(await open('/apps/permanentmessages?probe=1').answered).to.equal(503);
       expect(held).to.have.lengthOf(1);
     });
 

@@ -92,7 +92,7 @@ const permanentMessageLogLimit = limitConcurrent(4, 'This node is already servin
 
 module.exports = (app) => {
   // GET PUBLIC methods
-  app.get('/daemon/help/:command?', cache('1 hour'), asyncRoute((req, res) => { // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
+  app.get('/daemon/help/:command?', cache('1 hour', { query: ['command'] }), asyncRoute((req, res) => { // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
     return daemonServiceControlRpcs.help(req, res);
   }));
   app.get('/daemon/getinfo', asyncRoute((req, res) => {
@@ -104,16 +104,16 @@ module.exports = (app) => {
   app.get('/daemon/getzelnodestatus', cache('60 seconds'), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.getFluxNodeStatusApi(req, res);
   }));
-  app.get('/daemon/listfluxnodes/:filter?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/listfluxnodes/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
-  app.get('/daemon/listzelnodes/:filter?', cache('30 seconds'), asyncRoute((req, res) => { // DEPRECATED
+  app.get('/daemon/listzelnodes/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
-  app.get('/daemon/viewdeterministicfluxnodelist/:filter?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/viewdeterministicfluxnodelist/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
-  app.get('/daemon/viewdeterministiczelnodelist/:filter?', cache('30 seconds'), asyncRoute((req, res) => { // DEPRECATED
+  app.get('/daemon/viewdeterministiczelnodelist/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
   app.get('/daemon/getfluxnodecount', cache('30 seconds'), asyncRoute((req, res) => {
@@ -134,7 +134,7 @@ module.exports = (app) => {
   app.get('/daemon/getbestblockhash', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBestBlockHash(req, res);
   }));
-  app.get('/daemon/getblock/:hashheight?/:verbosity?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblock/:hashheight?/:verbosity?', cache('30 seconds', { query: ['hashheight', 'verbosity'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlock(req, res);
   }));
   app.get('/daemon/getblockchaininfo', cache('30 seconds'), asyncRoute((req, res) => {
@@ -143,16 +143,16 @@ module.exports = (app) => {
   app.get('/daemon/getblockcount', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockCount(req, res);
   }));
-  app.get('/daemon/getblockdeltas/:hash?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockdeltas/:hash?', cache('30 seconds', { query: ['hash'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockDeltas(req, res);
   }));
-  app.get('/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache('30 seconds', { query: ['high', 'logicalTimes', 'low', 'noOrphans'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockHashes(req, res);
   }));
-  app.get('/daemon/getblockhash/:index?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockhash/:index?', cache('30 seconds', { query: ['index'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockHash(req, res);
   }));
-  app.get('/daemon/getblockheader/:hash?/:verbose?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockheader/:hash?/:verbose?', cache('30 seconds', { query: ['hash', 'verbose'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockHeader(req, res);
   }));
   app.get('/daemon/getdifficulty', cache('30 seconds'), asyncRoute((req, res) => {
@@ -161,28 +161,28 @@ module.exports = (app) => {
   app.get('/daemon/getmempoolinfo', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getMempoolInfo(req, res);
   }));
-  app.get('/daemon/getrawmempool/:verbose?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getrawmempool/:verbose?', cache('30 seconds', { query: ['verbose'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getRawMemPool(req, res);
   }));
-  app.get('/daemon/gettxout/:txid?/:n?/:includemempool?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/gettxout/:txid?/:n?/:includemempool?', cache('30 seconds', { query: ['includemempool', 'n', 'txid'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getTxOut(req, res);
   }));
-  app.get('/daemon/gettxoutproof/:txids?/:blockhash?', cache('30 seconds'), asyncRoute((req, res) => { // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
+  app.get('/daemon/gettxoutproof/:txids?/:blockhash?', cache('30 seconds', { query: ['blockhash', 'txids'] }), asyncRoute((req, res) => { // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
     return daemonServiceBlockchainRpcs.getTxOutProof(req, res);
   }));
   app.get('/daemon/gettxoutsetinfo', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getTxOutSetInfo(req, res);
   }));
-  app.get('/daemon/verifytxoutproof/:proof?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/verifytxoutproof/:proof?', cache('30 seconds', { query: ['proof'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.verifyTxOutProof(req, res);
   }));
-  app.get('/daemon/getspentinfo/:txid?/:index?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getspentinfo/:txid?/:index?', cache('30 seconds', { query: ['index', 'txid'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getSpentInfo(req, res);
   }));
-  app.get('/daemon/getblocksubsidy/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblocksubsidy/:height?', cache('30 seconds', { query: ['height'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getBlockSubsidy(req, res);
   }));
-  app.get('/daemon/getblocktemplate/:jsonrequestobject?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblocktemplate/:jsonrequestobject?', cache('30 seconds', { query: ['jsonrequestobject'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getBlockTemplate(req, res);
   }));
   app.get('/daemon/getlocalsolps', cache('30 seconds'), asyncRoute((req, res) => {
@@ -191,10 +191,10 @@ module.exports = (app) => {
   app.get('/daemon/getmininginfo', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getMiningInfo(req, res);
   }));
-  app.get('/daemon/getnetworkhashps/:blocks?/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getnetworkhashps/:blocks?/:height?', cache('30 seconds', { query: ['blocks', 'height'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getNetworkHashPs(req, res);
   }));
-  app.get('/daemon/getnetworksolps/:blocks?/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getnetworksolps/:blocks?/:height?', cache('30 seconds', { query: ['blocks', 'height'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getNetworkSolPs(req, res);
   }));
   app.get('/daemon/getconnectioncount', cache('30 seconds'), asyncRoute((req, res) => {
@@ -218,10 +218,10 @@ module.exports = (app) => {
   app.get('/daemon/createrawtransaction/:transactions?/:addresses?/:locktime?/:expiryheight?', asyncRoute((req, res) => {
     return daemonServiceTransactionRpcs.createRawTransaction(req, res);
   }));
-  app.get('/daemon/decoderawtransaction/:hexstring?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/decoderawtransaction/:hexstring?', cache('30 seconds', { query: ['hexstring'] }), asyncRoute((req, res) => {
     return daemonServiceTransactionRpcs.decodeRawTransaction(req, res);
   }));
-  app.get('/daemon/decodescript/:hex?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/decodescript/:hex?', cache('30 seconds', { query: ['hex'] }), asyncRoute((req, res) => {
     return daemonServiceTransactionRpcs.decodeScript(req, res);
   }));
   app.get('/daemon/getrawtransaction/:txid?/:verbose?', asyncRoute((req, res) => {
@@ -248,19 +248,19 @@ module.exports = (app) => {
   app.get('/daemon/createmultisig/:n?/:keys?', asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.createMultiSig(req, res);
   }));
-  app.get('/daemon/estimatefee/:nblocks?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/estimatefee/:nblocks?', cache('30 seconds', { query: ['nblocks'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.estimateFee(req, res);
   }));
-  app.get('/daemon/estimatepriority/:nblocks?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/estimatepriority/:nblocks?', cache('30 seconds', { query: ['nblocks'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.estimatePriority(req, res);
   }));
   app.get('/daemon/validateaddress/:fluxaddress?', asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.validateAddress(req, res);
   }));
-  app.get('/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache('30 seconds', { query: ['fluxaddress', 'message', 'signature'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.verifyMessage(req, res);
   }));
-  app.get('/daemon/zvalidateaddress/:zaddr?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/zvalidateaddress/:zaddr?', cache('30 seconds', { query: ['zaddr'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.zValidateAddress(req, res);
   }));
   app.get('/daemon/getbenchmarks', cache('30 seconds'), asyncRoute((req, res) => {
@@ -348,7 +348,7 @@ module.exports = (app) => {
   app.get('/flux/dosstate', cache('30 seconds'), asyncRoute((req, res) => {
     return fluxNetworkHelper.getDOSState(req, res);
   }));
-  app.get('/flux/health', rejectQueryParameters, cache('30 seconds', HEALTH_CACHE_GROUP), asyncRoute((req, res) => {
+  app.get('/flux/health', rejectQueryParameters, cache('30 seconds', { group: HEALTH_CACHE_GROUP }), asyncRoute((req, res) => {
     return nodeHealthService.nodeHealth(req, res);
   }));
   app.post('/flux/dosstate', asyncRoute((req, res) => {
@@ -495,7 +495,7 @@ module.exports = (app) => {
   app.get('/apps/listappsimages', asyncRoute((req, res) => {
     return appInspector.listAppsImagesApi(req, res);
   }));
-  app.get('/apps/installedapps/:appname?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/installedapps/:appname?', cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return appQueryService.installedApps(req, res);
   }));
   app.get('/apps/availableapps', cache('30 seconds'), asyncRoute((req, res) => {
@@ -510,10 +510,10 @@ module.exports = (app) => {
   app.get('/apps/registrationinformation', cache('30 seconds'), asyncRoute((req, res) => {
     return registryManager.registrationInformation(req, res);
   }));
-  app.get('/apps/temporarymessages/:hash?', cache('5 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/temporarymessages/:hash?', cache('5 seconds', { query: ['hash'] }), asyncRoute((req, res) => {
     return messageVerifier.getAppsTemporaryMessages(req, res);
   }));
-  app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('2 minutes'), permanentMessageQueryLimit, asyncRoute((req, res) => {
+  app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('2 minutes', { query: ['appname', 'hash', 'owner'] }), permanentMessageQueryLimit, asyncRoute((req, res) => {
     return messageVerifier.getAppsPermanentMessages(req, res);
   }));
   // Each app's newest message, of an owner's apps or of one app: small, and keyed on the path alone.
@@ -530,7 +530,7 @@ module.exports = (app) => {
   app.get('/apps/permanentmessagesbyheight', permanentMessageLogLimit, asyncRoute((req, res) => {
     return permanentMessageLog.getPermanentMessagesByHeightAPI(req, res);
   }));
-  app.get('/apps/globalappsspecifications/:hash?/:owner?/:appname?', requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/globalappsspecifications/:hash?/:owner?/:appname?', requireRegistryReady, cache('30 seconds', { query: ['appname', 'hash', 'owner'] }), asyncRoute((req, res) => {
     return registryManager.getGlobalAppsSpecifications(req, res);
   }));
   app.get('/apps/latestspecificationversion', cache('5 minutes'), asyncRoute((req, res) => {
@@ -554,13 +554,13 @@ module.exports = (app) => {
   app.get('/apps/appcomponentnames/:appname?', requireRegistryReady, asyncRoute((req, res) => {
     return registryManager.getApplicationComponentNamesAPI(req, res);
   }));
-  app.get('/apps/appowner/:appname?', requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/appowner/:appname?', requireRegistryReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getApplicationOwnerAPI(req, res);
   }));
-  app.get('/apps/apporiginalowner/:appname?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/apporiginalowner/:appname?', cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return appQueryService.getApplicationOriginalOwner(req, res);
   }));
-  app.get('/apps/messagescount/:appowner?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/messagescount/:appowner?', cache('30 seconds', { query: ['appowner'] }), asyncRoute((req, res) => {
     return appQueryService.getAppsMessagesCount(req, res);
   }));
   app.get('/apps/hashes', cache('30 seconds'), asyncRoute((req, res) => {
@@ -569,19 +569,19 @@ module.exports = (app) => {
   app.get('/apps/registrystatus', rejectQueryParameters, cache('10 seconds'), asyncRoute((req, res) => {
     return registryManager.getRegistryStatus(req, res);
   }));
-  app.get('/apps/location/:appname?', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/location/:appname?', requireAppStateReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getAppsLocation(req, res);
   }));
   app.get('/apps/locations', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
     return registryManager.getAppsLocations(req, res);
   }));
-  app.get('/apps/installinglocation/:appname?', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/installinglocation/:appname?', requireAppStateReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getAppInstallingLocation(req, res);
   }));
   app.get('/apps/installinglocations', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
     return appQueryService.getAppsInstallingLocations(req, res);
   }));
-  app.get('/apps/installingerrorslocation/:appname?', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/installingerrorslocation/:appname?', requireAppStateReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getAppInstallingErrorsLocation(req, res);
   }));
   app.get('/apps/installingerrorslocations', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
@@ -617,7 +617,7 @@ module.exports = (app) => {
   app.get('/apps/getappspecsusdprice', cache('30 minutes'), asyncRoute((req, res) => {
     return deploymentInfoService.getAppSpecsUSDPrice(req, res);
   }));
-  app.get('/apps/tamperingevents/:appname?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/tamperingevents/:appname?', cache('30 seconds', { query: ['appname', 'limit'] }), asyncRoute((req, res) => {
     return appTamperingDetectionService.getEvents(req, res);
   }));
 
@@ -631,13 +631,13 @@ module.exports = (app) => {
   //   explorerService.getAllAddresses(req, res);
   // });
 
-  app.get('/explorer/utxo/:address?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/explorer/utxo/:address?', cache('30 seconds', { query: ['address'] }), asyncRoute((req, res) => {
     return explorerService.getAddressUtxos(req, res);
   }));
-  app.get('/explorer/transactions/:address?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/explorer/transactions/:address?', cache('30 seconds', { query: ['address'] }), asyncRoute((req, res) => {
     return explorerService.getAddressTransactions(req, res);
   }));
-  app.get('/explorer/balance/:address?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/explorer/balance/:address?', cache('30 seconds', { query: ['address'] }), asyncRoute((req, res) => {
     return explorerService.getAddressBalance(req, res);
   }));
   app.get('/explorer/scannedheight', cache('30 seconds'), asyncRoute((req, res) => {
@@ -682,7 +682,7 @@ module.exports = (app) => {
   app.get('/benchmark/getstatus', cache('30 seconds'), asyncRoute((req, res) => {
     return benchmarkService.getStatus(req, res);
   }));
-  app.get('/benchmark/help/:command?', cache('1 hour'), asyncRoute((req, res) => {
+  app.get('/benchmark/help/:command?', cache('1 hour', { query: ['command'] }), asyncRoute((req, res) => {
     return benchmarkService.help(req, res);
   }));
   app.get('/benchmark/getbenchmarks', cache('30 seconds'), asyncRoute((req, res) => {

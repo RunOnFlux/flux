@@ -512,7 +512,7 @@ describe('routeGuards', () => {
       clearCache();
       calls = { grouped: 0, other: 0 };
       const app = express();
-      app.get('/grouped', cache('60 seconds', 'testGroup'), (req, res) => {
+      app.get('/grouped', cache('60 seconds', { group: 'testGroup' }), (req, res) => {
         calls.grouped += 1;
         res.json({ status: 'success', data: calls.grouped });
       });
@@ -547,6 +547,71 @@ describe('routeGuards', () => {
         await request(server).get('/other').set(header, 'true');
         expect(calls.other).to.equal(1);
       });
+    });
+  });
+
+  describe('cache with the query parameters it reads', () => {
+    let server;
+    let calls;
+
+    beforeEach(() => {
+      clearCache();
+      calls = 0;
+      const app = express();
+      app.get('/owned', cache('60 seconds', { query: ['owner'] }), (req, res) => {
+        calls += 1;
+        res.json({ status: 'success', data: req.query.owner ?? null });
+      });
+      app.get('/none', cache('60 seconds'), (req, res) => {
+        calls += 1;
+        res.json({ status: 'success', data: calls });
+      });
+      server = app.listen(0);
+    });
+
+    afterEach(async () => {
+      clearCache();
+      await closeServer(server);
+    });
+
+    it('answers each value of a parameter it reads once, from the cache after', async () => {
+      await request(server).get('/owned?owner=a');
+      await request(server).get('/owned?owner=a');
+      const other = await request(server).get('/owned?owner=b');
+
+      expect(other.body.data).to.equal('b');
+      expect(calls).to.equal(2);
+    });
+
+    it('refuses a parameter it does not read, naming the ones it takes, before the handler runs', async () => {
+      const res = await request(server).get('/owned?owner=a&_=1');
+
+      expect(res.status).to.equal(400);
+      expect(res.body.data.message).to.equal('This endpoint takes only the query parameters owner, each once');
+      expect(calls).to.equal(0);
+    });
+
+    it('refuses a parameter it reads named twice', async () => {
+      expect((await request(server).get('/owned?owner=a&owner=b')).status).to.equal(400);
+      expect(calls).to.equal(0);
+    });
+
+    it('refuses any query string on a route that reads none', async () => {
+      const res = await request(server).get('/none?timestamp=1');
+
+      expect(res.status).to.equal(400);
+      expect(res.body.data.message).to.equal('This endpoint takes no query parameters');
+      expect(calls).to.equal(0);
+    });
+
+    it('keeps one entry however many parameters it does not read are tried', async () => {
+      await request(server).get('/owned?owner=a');
+      await request(server).get('/owned?owner=a&x=1');
+      await request(server).get('/owned?owner=a&x=2');
+      await request(server).get('/owned?y=3');
+
+      expect(calls).to.equal(1);
+      expect(apicache.getIndex().all.filter((key) => key.includes('/owned'))).to.have.lengthOf(1);
     });
   });
 
