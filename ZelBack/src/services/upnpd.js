@@ -243,6 +243,7 @@ function setUpnp(on) {
   if (on === upnp) return;
   upnp = on;
   events.emit('upnp', on);
+  fluxEventBus.publish('upnp:changed', { upnp: on });
   // eslint-disable-next-line no-use-before-define
   if (on) sendDesired();
 }
