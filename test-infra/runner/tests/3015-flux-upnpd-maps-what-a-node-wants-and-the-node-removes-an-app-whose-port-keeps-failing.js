@@ -5,7 +5,8 @@
  * availability check maps its test port through it; flux-upnpd is given every port the node
  * wants, again whenever it restarts, and only once boot has declared the installed apps; and an
  * app whose port flux-upnpd has reported failing for upnp.failingAppRemovalMs is removed, also
- * when the port was already failing that long when FluxOS started. While UPnP is off the node
+ * when the port was already failing that long when FluxOS started; UPnP turned off while FluxOS
+ * runs removes none. While UPnP is off the node
  * still keeps its installed apps' ports, through a boot, an install and a removal, and flux-upnpd
  * is given exactly them once UPnP comes on. A FluxOS that starts while flux-upnpd is not running
  * serves its API and is not held out of service for it; installs wait until flux-upnpd says
@@ -40,7 +41,7 @@ import {
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
 import {
-  waitFor, waitForAppInstalled, waitForAppRemoved, waitForBootSettled,
+  assertNoEvent, waitFor, waitForAppInstalled, waitForAppRemoved, waitForBootSettled,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -240,6 +241,25 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     const removed = await client.waitForEvent('upnp:failingAppRemoved', (d) => d.app === already, 240000, { afterId: restarted });
     expect(removed.data).to.include({ port: alreadyPort, protocol: 'tcp', failure: 'held' });
     await waitForAppRemoved(client, already, 240000, { afterId: restarted });
+  });
+
+  it('removes no app when UPnP goes off while FluxOS runs, however long it stays off', async function () {
+    this.timeout(900000);
+    const stays = `e2eupnpdstays${Date.now()}`;
+    await pushImage(stays, 'v1');
+    const installing = client.getLastEventId();
+    await seedSpawnerApp(env, await appPinnedTo(stays, SUBJECT));
+    await waitForAppInstalled(client, stays, 600000, { afterId: installing });
+
+    const off = client.getLastEventId();
+    await setUpnpdUpnp(client.container, false);
+    try {
+      await client.waitForEvent('upnp:changed', (d) => d.upnp === false, 120000, { afterId: off });
+      await assertNoEvent(client, 'upnp:failingAppRemoved', () => true, FAILING_REMOVAL_MS * 3, { afterId: off });
+      expect((await installedApps(client)).map((entry) => entry.name), 'the installed apps').to.include(stays);
+    } finally {
+      await setUpnpdUpnp(client.container, true);
+    }
   });
 
   it('gives flux-upnpd exactly the installed apps\' ports once UPnP comes on, after a boot, an install and a removal while it was off', async function () {
