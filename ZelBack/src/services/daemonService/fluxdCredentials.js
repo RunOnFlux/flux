@@ -15,7 +15,7 @@ const path = require('node:path');
 
 const NODE_KEY_CREDENTIAL = 'node-key';
 const RPC_COOKIE_FILE = '/run/fluxd/rpc.cookie';
-// fluxd's published facts, {address, pid, rpcport, dirs}: written at its start,
+// fluxd's published facts, {address, pid, rpcport}: written at its start,
 // removed when it stops.
 const FLUXD_FILE = '/run/fluxd/fluxd.json';
 // Where fluxd keeps each class of file, written at each start and kept when it
