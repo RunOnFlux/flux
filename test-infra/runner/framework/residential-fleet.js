@@ -172,7 +172,7 @@ export async function retireSeededApps(env) {
 
 /** Refuse a fixture whose node holds anything besides `appName`. */
 export async function expectHoldsOnly(env, node, appName) {
-  const installed = await env.clients[node - 1].get(`/apps/installedapps?_=${Date.now()}`);
+  const installed = await env.clients[node - 1].installedApps();
   const names = installed.data.map((a) => a.name);
   if (names.length !== 1 || names[0] !== appName) {
     throw new Error(`fixture: node ${node} holds ${JSON.stringify(names)}, not ${appName} alone`);

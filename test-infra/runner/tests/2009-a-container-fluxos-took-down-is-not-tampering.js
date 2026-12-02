@@ -28,6 +28,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
@@ -63,12 +64,7 @@ describe('a container FluxOS took down is not tampering', function () {
   const container = async () => (await listAppContainers(holder.container, { all: true }))
     .find((c) => c.name === containerName) ?? null;
 
-  // The route is cached on its URL; the unique parameter makes each read a fresh one.
-  async function tamperingEvents() {
-    const res = await holder.get(`/apps/tamperingevents/${appName}?_=${Date.now()}`);
-    expect(res.status, `tamperingevents refused: ${JSON.stringify(res)}`).to.equal('success');
-    return res.data;
-  }
+  const tamperingEvents = () => dbClient(holder.num).tamperingEvents(appName);
 
   before(async function () {
     this.timeout(420000);

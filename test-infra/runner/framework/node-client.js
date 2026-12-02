@@ -3,6 +3,7 @@ import { controlFetch } from './control-fetch.js';
 import { EventSource } from 'eventsource';
 import { getSubnetConfig } from './subnet-config.js';
 import { infraDeathError, offInfraDeath, onInfraDeath } from './infra-death.js';
+import { dbClient } from './db-client.js';
 
 export function nodeClient(nodeNum) {
   // Not constants: a node's address can change, and a client bound to where the
@@ -588,6 +589,9 @@ export function nodeClient(nodeNum) {
     get url() { return url; },
     followTo,
     num: nodeNum,
+    // The apps this node holds, answered as /apps/installedapps answers, from its
+    // own table: the route is cached.
+    installedApps: async () => ({ status: 'success', data: await dbClient(nodeNum).localApps() }),
     get,
     getAuthed,
     post,
@@ -629,7 +633,10 @@ export function nodeClient(nodeNum) {
     getExplorerHeight: () => get('/explorer/scannedheight'),
     isExplorerSynced: () => get('/explorer/issynced'),
     getFluxInfo: () => get('/flux/info'),
-    getDOSState: () => get(`/flux/dosstate?_=${Date.now()}`),
+    // What /flux/dosstate answers, read now rather than from the route's cache.
+    getDOSState: async () => ({ status: 'success', data: await getTestState('dos') }),
+    // The node list as this node holds it now, each entry as the daemon lists it.
+    getNodeList: async () => (await getTestState('networkState')).nodes ?? [],
     setDOSState: (dosState, dosMessage, zelidauth) =>
       post('/flux/dosstate', { dosState, dosMessage }, { zelidauth }),
     getAppLocations: (name) => get(`/apps/location/${name}`),

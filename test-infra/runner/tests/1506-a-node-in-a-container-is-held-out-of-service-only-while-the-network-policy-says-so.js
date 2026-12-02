@@ -30,7 +30,7 @@ const OBSERVED = [1, 2];
 
 const IN_CONTAINER = /running in a container/;
 
-const containerRuntimeOf = async (client) => (await client.get(`/flux/info?_=${Date.now()}`))?.data?.flux?.containerRuntime;
+const containerRuntimeOf = async (client) => (await client.get(`/flux/info`))?.data?.flux?.containerRuntime;
 
 describe('a node in a container is held out of service only while the network policy says so', function () {
   let env;
@@ -61,7 +61,7 @@ describe('a node in a container is held out of service only while the network po
       expect(status, `node ${index} reports no container runtime`).to.include({ inContainer: true, dosEnabled: false });
       expect(status.pidNamespace, `node ${index} reports the host's PID namespace`).to.not.equal(4026531836);
       // eslint-disable-next-line no-await-in-loop
-      const dos = await client.get(`/flux/dosstate?_=${Date.now()}`);
+      const dos = await client.getDOSState();
       expect(dos?.data?.dosMessage ?? '', `node ${index} is held for its container under no policy`).to.not.match(IN_CONTAINER);
     }
   });
@@ -81,7 +81,7 @@ describe('a node in a container is held out of service only while the network po
     for (const index of OBSERVED) {
       // eslint-disable-next-line no-await-in-loop
       await waitFor(async () => {
-        const dos = await env.clients[index].get(`/flux/dosstate?_=${Date.now()}`);
+        const dos = await env.clients[index].getDOSState();
         const status = await containerRuntimeOf(env.clients[index]);
         return dos?.data?.dosState === 100 && IN_CONTAINER.test(dos.data.dosMessage ?? '') && status?.dosEnabled === true;
       }, { timeout: 30000, interval: 2000, label: `node ${index}'s API reports it held for its container` });

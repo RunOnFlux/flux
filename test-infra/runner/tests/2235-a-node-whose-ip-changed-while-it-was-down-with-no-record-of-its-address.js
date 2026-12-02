@@ -43,7 +43,7 @@ describe('a node whose IP changed while it was down, with no record of its addre
   const appName = `e2edownmove${Date.now()}`;
   const client = (i) => env.clients[i];
   const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:16127`);
-  const nodeList = async () => (await client(bystander).get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`)).data || [];
+  const nodeList = () => client(bystander).getNodeList();
   // Read before the node moves: its key is what finds its entry wherever it is listed.
   const keyOf = async (i) => (await nodeList()).find((node) => socketOf(node.ip) === socketOf(client(i).ip)).pubkey;
   const listedAt = async (pubkey) => {

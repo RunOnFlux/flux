@@ -76,7 +76,7 @@ describe('a node whose fluxd keeps no address index is held out of service', fun
 
     await held.waitForEvent('dos:changed', (d) => d.dosState === 100 && d.dosMessage === UNINDEXED, 120000, { afterId: mark });
     await waitFor(async () => {
-      const state = await held.get(`/flux/dosstate?_=${Date.now()}`);
+      const state = await held.getDOSState();
       return state?.data?.dosState === 100 && state.data.dosMessage === UNINDEXED;
     }, { timeout: 60000, interval: 2000, label: 'the API reports the node out of service for its fluxd' });
   });
@@ -85,7 +85,7 @@ describe('a node whose fluxd keeps no address index is held out of service', fun
     this.timeout(300000);
     await held.waitForEvent('app:removed', (d) => d.name === name, 240000, { afterId: mark });
     await waitFor(async () => {
-      const installed = await held.get(`/apps/installedapps?_=${Date.now()}`);
+      const installed = await held.installedApps();
       return installed?.status === 'success' && !installed.data.some((app) => app.name === name);
     }, { timeout: 60000, interval: 2000, label: 'the app is no longer installed on the held node' });
   });

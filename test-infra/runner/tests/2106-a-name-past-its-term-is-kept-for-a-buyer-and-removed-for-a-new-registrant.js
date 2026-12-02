@@ -130,7 +130,7 @@ describe('a name past its installed term is kept for a buyer and removed for a n
   };
   // A holder's installed record, past the route's 30-second cache.
   const installedRecord = async (holder, name) => {
-    const res = await holder.get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await holder.installedApps();
     return (res.data ?? []).find((app) => app.name === name) ?? null;
   };
   const aliceFilePath = (name) => `${volumeRoot(name)}/${aliceFile}`;

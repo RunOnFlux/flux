@@ -11,7 +11,7 @@ describe('nodeDosState tests', () => {
   function loadModule() {
     publishStub = sinon.stub();
     return proxyquire('../../ZelBack/src/services/nodeDosState', {
-      './utils/fluxEventBus': { publish: publishStub },
+      './utils/fluxEventBus': { publish: publishStub, snapshot: () => {} },
       '../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },
     });
   }

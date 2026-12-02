@@ -19,6 +19,7 @@ import {
   currentTagHeight, freshClientTag, pendingMessage, admissionOf, pendingMessageOn,
 } from './unpaid-messages.js';
 import { waitFor } from './wait.js';
+import { dbClient } from './db-client.js';
 
 export const REAL = Array.from({ length: 12 }, (_, i) => i);
 export const ARCANE_STUB = 12;
@@ -130,10 +131,9 @@ export function mixedNetworkChecks(getEnv, { legacy, observer }) {
       await plainStub.loadMessage(app.permanentMessage);
       await queueAppTx(app.hash);
       await advanceBlock();
-      await waitFor(async () => {
-        const response = await env.clients[observer].get(`/apps/permanentmessages/${app.hash}?_=${Date.now()}`);
-        return response.status === 'success' && response.data?.length > 0;
-      }, { timeout: 120000, interval: 2000, label: 'the observer holds the paid message the plain stub served' });
+      await waitFor(() => dbClient(observer + 1).holdsPermanentMessage(app.hash), {
+        timeout: 120000, interval: 2000, label: 'the observer holds the paid message the plain stub served',
+      });
     },
 
     async unpaidMessageThroughLegacyOnlyIsStoredNowhere() {

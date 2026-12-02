@@ -38,9 +38,9 @@ describe('a second machine on a primary\'s collateral', function () {
   const client = (i) => fleet.env.clients[i];
   const listedAt = (i) => socketAddr(i + 1);
   const collateralAt = async () => {
-    const list = await client(C).get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`);
+    const list = await client(C).getNodeList();
     const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:16127`);
-    return (list.data || []).map((node) => socketOf(node.ip)).find((ip) => ip === listedAt(B) || ip === listedAt(COPY)) ?? null;
+    return list.map((node) => socketOf(node.ip)).find((ip) => ip === listedAt(B) || ip === listedAt(COPY)) ?? null;
   };
   const movesOf = async (i) => (await dbClient(i + 1).getAppStateEvents({ ip: listedAt(B), type: 'ipchanged' }));
 

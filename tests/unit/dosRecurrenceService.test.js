@@ -15,7 +15,7 @@ describe('dosRecurrenceService tests', () => {
 
   function load() {
     nodeDosState = proxyquire('../../ZelBack/src/services/nodeDosState', {
-      './utils/fluxEventBus': { publish: () => {} },
+      './utils/fluxEventBus': { publish: () => {}, snapshot: () => {} },
       '../lib/log': { error: () => {}, info: () => {}, warn: () => {} },
     });
     // Mongo's answers to a filtered upsert: a match replaces the record, no

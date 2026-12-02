@@ -137,6 +137,9 @@ function getDosData() {
   return { dosState: effectiveDosState(), dosMessage: getDosMessage() };
 }
 
+// What /flux/dosstate answers, read at the moment of asking - harness-only, see fluxEventBus.js.
+fluxEventBus.snapshot('dos', getDosData);
+
 /**
  * Runs after every write: publishes the state a reader now sees, and tells the
  * listeners when the write took the node into DOS or out of it.

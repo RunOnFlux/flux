@@ -123,7 +123,7 @@ describe('a node held for its IP changes tells the network of a removal once it 
     // the fixture: held while the chain still lists the node where it was
     await assertNoEvent(subject(), 'messageCapability:changed', (d) => d.capable === true, 1, { afterId: lost.id });
     await assertNoEvent(subject(), 'app:removed', (d) => d.name === installing, LEFT_TO_INSTALL_MS, { afterId: movedAt });
-    const res = await subject().get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await subject().installedApps();
     expect(res?.data?.map((app) => app.name), 'the record of the app being installed').to.include(installing);
   });
 

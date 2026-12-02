@@ -40,7 +40,7 @@ describe('a node out of service stops an install and removes its app', function 
   const installing = `e2eoosinstalling${Date.now()}`;
   const client = () => env.clients[SUBJECT];
   const installedNames = async () => {
-    const res = await client().get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await client().installedApps();
     expect(res?.status, `installed apps: ${JSON.stringify(res)}`).to.equal('success');
     return res.data.map((app) => app.name);
   };

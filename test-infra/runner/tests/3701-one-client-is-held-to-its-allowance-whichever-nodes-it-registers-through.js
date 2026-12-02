@@ -22,6 +22,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { appOwnerKey, nodeKey } from '../framework/keys.js';
 import { buildAppSpec, registerApp } from '../framework/app-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
@@ -146,10 +147,7 @@ describe('one client is held to its allowance of unpaid app messages, whichever 
     this.timeout(240000);
     await queueAppTx(heldByA[0]);
     await advanceBlock();
-    await waitFor(async () => {
-      const response = await env.clients[ENTRIES[2]].get(`/apps/permanentmessages/${heldByA[0]}?_=${Date.now()}`);
-      return response.status === 'success' && response.data?.length > 0;
-    }, { timeout: 120000, interval: 2000, label: 'A\'s first registration paid and promoted on the node A registers through next' });
+    await waitFor(() => dbClient(env.clients[ENTRIES[2]].num).holdsPermanentMessage(heldByA[0]), { timeout: 120000, interval: 2000, label: 'A\'s first registration paid and promoted on the node A registers through next' });
     expect(await currentTagHeight(), 'the chain left the tag epoch, so A\'s tag changed').to.equal(tagHeight);
 
     taken(await register(ENTRIES[2], CLIENT_A, 'a4'));

@@ -11,6 +11,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { queueAppTx } from '../framework/daemon-control.js';
@@ -100,8 +101,7 @@ describe('a client past its allowance is refused, and a paid message never is', 
     await stub.broadcast(pendingMessage(app, { clientTag: fullClient, clientTagHeight: await currentTagHeight() }));
 
     await waitFor(async () => {
-      const promoted = await Promise.all(REAL.map((i) => env.clients[i].get(`/apps/permanentmessages/${app.hash}?_=${Date.now()}`)
-        .then((r) => r.status === 'success' && r.data?.length > 0).catch(() => false)));
+      const promoted = await Promise.all(REAL.map((i) => dbClient(i + 1).holdsPermanentMessage(app.hash)));
       return promoted.every(Boolean);
     }, { timeout: 180000, interval: 3000, label: 'the paid message promoted on every node' });
     await Promise.all(REAL.map((i) => assertNoEvent(env.clients[i], 'appmessage:admission', (d) => d.hash === app.hash, 0, { afterId: marks[i] })));

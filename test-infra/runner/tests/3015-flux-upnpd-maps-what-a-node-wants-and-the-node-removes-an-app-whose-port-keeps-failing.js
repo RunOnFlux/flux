@@ -80,7 +80,7 @@ const holds = (ports, port) => ports.some((entry) => entry.port === port);
 const appPortsOf = (ports) => ports.filter((entry) => entry.description.startsWith('Flux_App_')).map((entry) => entry.port).sort();
 // the router's mappings of a port to the subject
 const subjectMappings = async (port) => (await routerTable()).filter((e) => e.external === port && e.host === subjectIp);
-const installedApps = async (client) => (await client.get(`/apps/installedapps?_=${Date.now()}`)).data ?? [];
+const installedApps = async (client) => (await client.installedApps()).data ?? [];
 
 describe('flux-upnpd maps what a node wants, and the node removes an app whose port keeps failing', function () {
   let env;
