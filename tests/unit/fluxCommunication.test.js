@@ -202,17 +202,18 @@ describe('fluxCommunication tests', () => {
     // 1391ms on a live node holding 6091 nodes - short, but it is the whole of
     // the window the node was turning real peers away in.
     let onConfirmationChange;
-    let onRename;
+    let onChange;
     let onReady;
     let allowConnections;
     let disconnectAll;
 
     beforeEach(() => {
       onConfirmationChange = sinon.stub(nodeConfirmationService, 'onConfirmationChange');
-      onRename = sinon.stub(nodeConfirmationService, 'onRename');
       onReady = sinon.stub(networkStateService, 'onReady');
       // eslint-disable-next-line global-require
-      sinon.stub(require('../../ZelBack/src/services/utils/ownCollateral'), 'get').returns(`${'ab'.repeat(32)}:1`);
+      const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
+      sinon.stub(ownCollateral, 'get').returns(`${'ab'.repeat(32)}:1`);
+      onChange = sinon.stub(ownCollateral, 'onChange');
       allowConnections = sinon.stub(peerManager, 'allowConnections');
       disconnectAll = sinon.stub(peerManager, 'disconnectAll');
       sinon.stub(log, 'info');
@@ -285,7 +286,7 @@ describe('fluxCommunication tests', () => {
       sinon.stub(nodeConfirmationService, 'isConfirmed').returns(true);
       fluxCommunication.initializeDiscovery();
 
-      onRename.firstCall.args[0](`${'cd'.repeat(32)}:0`);
+      onChange.firstCall.args[0](`${'cd'.repeat(32)}:0`, `${'ab'.repeat(32)}:1`);
       onReady.firstCall.args[0]();
 
       sinon.assert.callOrder(disconnectAll, allowConnections);

@@ -2620,7 +2620,7 @@ function initializeDiscovery() {
     open();
   });
   // Every peer joined this node under its old collateral.
-  nodeConfirmationService.onRename(() => {
+  ownCollateral.onChange(() => {
     log.info('fluxDiscovery - This node\'s collateral changed, disconnecting all peers');
     peerManager.disconnectAll();
     open();

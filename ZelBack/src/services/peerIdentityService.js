@@ -135,13 +135,13 @@ function replied(error) {
 }
 
 /**
- * Whether a reply says its node is not on the network yet: it answers what other
- * nodes sign only once it knows who it is (routeGuards requireOnNetwork). Such a
- * node is not up, rather than one that cannot prove who it is.
+ * Whether a reply says its node does not know who it is yet: it answers what other
+ * nodes sign only once it knows its collateral (routeGuards requireOwnIdentity).
+ * Such a node is not up yet, rather than one that cannot prove who it is.
  * @param {Error} error
  * @returns {boolean}
  */
-function notOnNetwork(error) {
+function identityUnknown(error) {
   return error.response?.status === 503;
 }
 
@@ -477,7 +477,7 @@ async function askIdentity(dialled) {
       maxBodyLength: MAX_ANSWER_BYTES,
     });
   } catch (error) {
-    if (notOnNetwork(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: 'not on the network yet' };
+    if (identityUnknown(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: 'does not know its collateral yet' };
     // A status is an answer from something alive that cannot say who it is:
     // a node too old for the endpoint answers 404.
     if (error.response) {

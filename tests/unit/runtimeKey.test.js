@@ -244,12 +244,8 @@ describe('runtimeKey', () => {
         ...(fluxd.pending && { identity_pending_node_pubkey: publicOf(fluxd.pending.secret) }),
       });
       sinon.stub(networkStateService, 'getFluxnodeByCollateral').callsFake(async (c) => (c === ownCollateral.get() ? listed() : null));
-      ownCollateral.set(COLLATERAL);
+      sinon.stub(ownCollateral, 'get').returns(COLLATERAL);
       runtimeKey.start();
-    });
-
-    afterEach(() => {
-      ownCollateral.set(null);
     });
 
     describe('taking one', () => {
@@ -352,7 +348,7 @@ describe('runtimeKey', () => {
 
       it('takes a new certificate when this node is listed under another collateral than it certifies', async () => {
         await reportHeight();
-        ownCollateral.set(`${'c2'.repeat(32)}:1`);
+        ownCollateral.get.returns(`${'c2'.repeat(32)}:1`);
         await listUpdated();
         expect(certifications()).to.equal(2);
       });

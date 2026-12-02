@@ -337,7 +337,7 @@ describe('peerIdentityService', () => {
       expect(result.verdict).to.equal(IdentityVerdict.UNVERIFIABLE);
     });
 
-    it('is UNREACHABLE, and asked again a minute on, for a node not on the network yet', async () => {
+    it('is UNREACHABLE, and asked again a minute on, for a node that does not know its collateral yet', async () => {
       const post = sinon.stub(axios, 'post').rejects(Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }));
 
       const result = await peerIdentityService.verifyPeer(ADDR.b);
@@ -776,8 +776,8 @@ describe('peerIdentityService', () => {
       expect(result.mayReadUnsigned).to.equal(false);
     });
 
-    // A node not on the network yet answers: it is up, not silent.
-    it('is an answer, carrying its 503, where the node asked is not on the network yet, and no unsigned answer is read', async () => {
+    // A node that does not know its collateral yet answers: it is up, not silent.
+    it('is an answer, carrying its 503, where the node asked does not know its collateral yet, and no unsigned answer is read', async () => {
       sinon.stub(axios, 'post').rejects(Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }));
 
       const result = await peerIdentityService.askSigned(ADDR.b, HELD, AnswerPurpose.HELD_COMPONENTS);

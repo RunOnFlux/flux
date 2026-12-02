@@ -10,7 +10,7 @@ const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
 const upnpd = require('../upnpd');
-const { peerManager } = require('./peerState');
+const ownCollateral = require('./ownCollateral');
 
 // What a caller turned away during boot is told to wait. The boot chain is
 // bounded by its own daemon and sync timeouts rather than by this number, so it
@@ -38,9 +38,9 @@ const BUSY_RETRY_AFTER_SECONDS = 10;
 // maps through UPnP is told to wait: flux-upnpd says it as it starts.
 const UPNP_RETRY_AFTER_SECONDS = 15;
 
-// What a node that is not yet on the network tells another node to wait: fluxd's
-// status, which says whether it is confirmed, is read every 30 s.
-const NETWORK_RETRY_AFTER_SECONDS = 30;
+// What a node that does not know its collateral yet tells another node to wait:
+// fluxd's status, which names it, is read every 30 s.
+const IDENTITY_RETRY_AFTER_SECONDS = 30;
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
 const RPC_IN_WARMUP = -28;
@@ -156,18 +156,17 @@ function requireUpnpKnown(req, res, next) {
 }
 
 /**
- * Refuse a request another node signs until this node is on the network: it is
- * confirmed, knows its collateral and holds the node list, the state in which it
- * accepts peers. Before that it cannot say whether a request is for it, nor whose
- * signature it carries.
+ * Refuse a request another node signs until this node knows its collateral, which
+ * fluxd names in its first answer: before that it cannot say whether a request is
+ * for it, nor sign as itself.
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
  * @returns {*} next(), or a 503 carrying a Retry-After
  */
-function requireOnNetwork(req, res, next) {
-  if (peerManager.acceptingConnections) return next();
-  return serviceUnavailable(res, 'Node is not on the network yet', NETWORK_RETRY_AFTER_SECONDS);
+function requireOwnIdentity(req, res, next) {
+  if (ownCollateral.get() !== null) return next();
+  return serviceUnavailable(res, 'Node does not know its collateral yet', IDENTITY_RETRY_AFTER_SECONDS);
 }
 
 /**
@@ -479,7 +478,7 @@ module.exports = {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
-  requireOnNetwork,
+  requireOwnIdentity,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,

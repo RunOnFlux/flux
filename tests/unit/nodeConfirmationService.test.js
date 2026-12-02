@@ -503,7 +503,7 @@ describe('nodeConfirmationService', () => {
   });
 
   describe('this node\'s collateral', () => {
-    it('is unknown before fluxd reports the node confirmed', () => {
+    it('is unknown before fluxd names it', () => {
       expect(ownCollateral.get()).to.equal(null);
     });
 
@@ -524,12 +524,28 @@ describe('nodeConfirmationService', () => {
       expect(ownCollateral.isFor(null)).to.equal(false);
     });
 
-    it('is forgotten when fluxd stops confirming the node', async () => {
+    it('is known from a status that does not confirm the node', async () => {
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'expired', collateral: COLLATERAL_STATUS } });
+      await service.start();
+      expect(service.isConfirmed()).to.equal(false);
+      expect(ownCollateral.get()).to.equal(COLLATERAL);
+    });
+
+    it('is kept when fluxd stops confirming the node', async () => {
+      setupConfirmed();
+      await service.start();
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'expired', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+      expect(service.isConfirmed()).to.equal(false);
+      expect(ownCollateral.get()).to.equal(COLLATERAL);
+    });
+
+    it('is kept when fluxd\'s status names none', async () => {
       setupConfirmed();
       await service.start();
       setupNotConfirmed();
       await advancePoll();
-      expect(ownCollateral.get()).to.equal(null);
+      expect(ownCollateral.get()).to.equal(COLLATERAL);
     });
 
     it('is kept while fluxd does not answer', async () => {
@@ -540,10 +556,10 @@ describe('nodeConfirmationService', () => {
       expect(ownCollateral.get()).to.equal(COLLATERAL);
     });
 
-    it('is told to the rename listeners, and not as a lost confirmation, when fluxd reports another', async () => {
+    it('is told to its change listeners, and not as a lost confirmation, when fluxd reports another', async () => {
       const renamed = sinon.spy();
       const confirmation = sinon.spy();
-      service.onRename(renamed);
+      ownCollateral.onChange(renamed);
       service.onConfirmationChange(confirmation);
       setupConfirmed();
       await service.start();
@@ -552,14 +568,14 @@ describe('nodeConfirmationService', () => {
       getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: other } });
       await advancePoll();
 
-      sinon.assert.calledOnceWithExactly(renamed, `${'cd'.repeat(32)}:0`);
+      sinon.assert.calledOnceWithExactly(renamed, `${'cd'.repeat(32)}:0`, COLLATERAL);
       sinon.assert.calledOnceWithExactly(confirmation, true);
       expect(ownCollateral.get()).to.equal(`${'cd'.repeat(32)}:0`);
     });
 
-    it('tells the rename listeners nothing while it stays the same', async () => {
+    it('tells its change listeners nothing while it stays the same, or as it first becomes known', async () => {
       const renamed = sinon.spy();
-      service.onRename(renamed);
+      ownCollateral.onChange(renamed);
       setupConfirmed();
       await service.start();
       await advancePoll();

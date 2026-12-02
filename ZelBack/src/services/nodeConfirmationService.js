@@ -24,7 +24,6 @@ const confirmationStatusGate = new AsyncGate();
 const confirmationListeners = [];
 const daemonStaleListeners = [];
 const messageCapabilityListeners = [];
-const renameListeners = [];
 
 /**
  * The collateral fluxd's status names, `<txid>:<index>`.
@@ -71,14 +70,6 @@ function onConfirmationChange(callback) {
   confirmationListeners.push(callback);
 }
 
-/**
- * Calls `callback` when fluxd reports this confirmed node under another collateral:
- * another node, which joins the network again under its own name.
- * @param {function(string): void} callback Given the new collateral.
- */
-function onRename(callback) {
-  renameListeners.push(callback);
-}
 
 function onDaemonStale(callback) {
   daemonStaleListeners.push(callback);
@@ -109,7 +100,6 @@ function recheckWhileCapable() {
 async function poll() {
   const prevDaemonConfirmed = daemonConfirmed;
   const prevMessageCapable = messageCapable;
-  const prevCollateral = ownCollateral.get();
   let rpcReachable = false;
   try {
     const response = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
@@ -118,12 +108,11 @@ async function poll() {
       lastSuccessfulPoll = Date.now();
       daemonStale = false;
       daemonConfirmed = response.data?.status === 'CONFIRMED';
-      ownCollateral.set(daemonConfirmed ? collateralOf(response.data) : null);
+      ownCollateral.set(collateralOf(response.data));
     }
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value
   }
-  const renamed = daemonConfirmed && prevDaemonConfirmed && prevCollateral !== null && ownCollateral.get() !== prevCollateral;
 
   // Future: use in-band NAK-based confirmation check instead of timeout.
   // See dev/in-band-confirmation-check.md
@@ -142,7 +131,6 @@ async function poll() {
     // 320 min — definitively expired on-chain, set daemonConfirmed false
     if (elapsed > DAEMON_EXPIRED_MS && daemonConfirmed) {
       daemonConfirmed = false;
-      ownCollateral.set(null);
       confirmedGate.close();
       log.warn('nodeConfirmationService - Daemon unreachable for full expiration window, confirmation lost');
       announceConfirmation(false);
@@ -159,13 +147,6 @@ async function poll() {
       const direction = daemonConfirmed ? 'gained' : 'lost';
       log.info(`nodeConfirmationService - Confirmation ${direction}`);
       announceConfirmation(daemonConfirmed);
-    } else if (renamed) {
-      const collateral = ownCollateral.get();
-      log.info(`nodeConfirmationService - This node's collateral is now ${collateral}, was ${prevCollateral}`);
-      fluxEventBus.publish('confirmation:renamed', { collateral, was: prevCollateral });
-      for (const cb of renameListeners) {
-        try { cb(collateral); } catch (e) { log.error(e); }
-      }
     }
   }
 
@@ -180,7 +161,7 @@ async function poll() {
     return;
   }
 
-  if (prevDaemonConfirmed !== daemonConfirmed || renamed) await checkMessageCapability();
+  if (prevDaemonConfirmed !== daemonConfirmed) await checkMessageCapability();
 }
 
 /**
@@ -251,6 +232,7 @@ async function start() {
   networkStateService.onUpdated(recheckMessageCapability);
   peerManager.on('peerThresholdReached', recheckMessageCapability);
   peerManager.on('peersBelowThreshold', recheckMessageCapability);
+  ownCollateral.onChange(recheckMessageCapability);
   await poll();
   confirmationStatusGate.open();
   scheduleNext();
@@ -266,6 +248,5 @@ module.exports = {
   onConfirmationChange,
   onDaemonStale,
   onMessageCapabilityChange,
-  onRename,
   start,
 };

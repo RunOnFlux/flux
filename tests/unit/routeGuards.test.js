@@ -26,12 +26,13 @@ const {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
-  requireOnNetwork,
+  requireOwnIdentity,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
+const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const upnpd = require('../../ZelBack/src/services/upnpd');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -255,24 +256,22 @@ describe('routeGuards', () => {
   });
 
   // A request another node signs, on a node that does not yet know who it is.
-  describe('requireOnNetwork', () => {
+  describe('requireOwnIdentity', () => {
     let app;
     let server;
     let handlerCalls;
-    let accepting;
 
     beforeEach(() => {
       handlerCalls = 0;
-      accepting = peerManager.acceptingConnections;
       app = express();
-      app.post('/flux/identity', requireOnNetwork, (req, res) => {
+      app.post('/flux/identity', requireOwnIdentity, (req, res) => {
         handlerCalls += 1;
         res.json({ status: 'success', data: 'answered' });
       });
     });
 
     afterEach(async () => {
-      peerManager.acceptingConnections = accepting;
+      sinon.restore();
       if (server) { await closeServer(server); server = null; }
     });
 
@@ -281,21 +280,24 @@ describe('routeGuards', () => {
       return request(server).post(path);
     };
 
-    it('refuses until the node accepts peers: confirmed, under its collateral, holding the node list', async () => {
-      peerManager.acceptingConnections = false;
+    it('refuses until the node knows its collateral', async () => {
+      sinon.stub(ownCollateral, 'get').returns(null);
 
       const res = await post('/flux/identity');
 
       expect(res.status).to.equal(503);
       expect(res.headers['retry-after']).to.equal('30');
-      expect(res.body.data.message).to.equal('Node is not on the network yet');
+      expect(res.body.data.message).to.equal('Node does not know its collateral yet');
       expect(handlerCalls).to.equal(0);
     });
 
-    it('answers once the node accepts peers', async () => {
-      peerManager.acceptingConnections = true;
+    // Not on the peer door: a node fluxd no longer confirms still answers as itself.
+    it('answers once the node knows its collateral, whether or not it accepts peers', async () => {
+      sinon.stub(ownCollateral, 'get').returns(`${'ab'.repeat(32)}:1`);
+      const accepting = peerManager.acceptingConnections;
+      peerManager.acceptingConnections = false;
 
-      const res = await post('/flux/identity');
+      const res = await post('/flux/identity').finally(() => { peerManager.acceptingConnections = accepting; });
 
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);
