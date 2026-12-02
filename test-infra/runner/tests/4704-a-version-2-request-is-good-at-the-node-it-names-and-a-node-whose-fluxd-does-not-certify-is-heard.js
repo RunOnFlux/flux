@@ -11,7 +11,9 @@
  * certificate the listed node key signed for the sender's collateral, so each is
  * refused at the recipient check alone. The route is /flux/keepupnpportsopen,
  * which answers 401 for a body it cannot verify and goes on to the caller's
- * ports for one it can.
+ * ports for one it can. The caller here serves no API port, so a request taken
+ * ends in the route's own 503, which carries no body; a node off the network
+ * answers 503 with a Retry-After and says so.
  *
  * Out of reach: a node whose fluxd stops certifying while it runs; a certificate
  * past its expiry (unit tests, runtimeKey.test.js).
@@ -43,6 +45,9 @@ const HEARD_MS = 180000;
 // How long a node takes to read a change of its confirmation: fluxd's status is
 // read every 30 s.
 const CONFIRMATION_MS = 90000;
+const REFUSED = 'refused';
+const OFF_NETWORK = 'off the network';
+const TAKEN = 'taken';
 
 describe('a version 2 request is good at the node it names, and an uncertified node is heard', function () {
   let env;
@@ -57,7 +62,8 @@ describe('a version 2 request is good at the node it names, and an uncertified n
   };
   const collateralOf = (i) => env.turnHolderOf(i + 1).collateral;
 
-  // A keep-alive request from SENDER, for `to`, posted to node `at`: the status it answers.
+  // A keep-alive request from SENDER, for `to`, posted to node `at`: whether the
+  // node refused it, was off the network, or took it.
   const keepAliveAt = async (at, to) => {
     const body = await version2Request({
       collateral: collateralOf(SENDER),
@@ -66,7 +72,9 @@ describe('a version 2 request is good at the node it names, and an uncertified n
       fields: { apiPort: 16127, ports: [16127], timestamp: Math.floor(Date.now() / 1000) },
     });
     const res = await env.clients[at].request('POST', '/flux/keepupnpportsopen', { body });
-    return res.status;
+    if (res.status === 401) return REFUSED;
+    if (res.status === 503 && res.headers['retry-after']) return OFF_NETWORK;
+    return TAKEN;
   };
 
   before(async function () {
@@ -89,22 +97,22 @@ describe('a version 2 request is good at the node it names, and an uncertified n
 
   it('a request is taken by the node it names', async function () {
     this.timeout(30000);
-    expect(await keepAliveAt(NAMED, collateralOf(NAMED))).to.not.equal(401);
+    expect(await keepAliveAt(NAMED, collateralOf(NAMED))).to.equal(TAKEN);
   });
 
   it('a request for one node is refused by another', async function () {
     this.timeout(30000);
-    expect(await keepAliveAt(OTHER, collateralOf(NAMED))).to.equal(401);
+    expect(await keepAliveAt(OTHER, collateralOf(NAMED))).to.equal(REFUSED);
   });
 
   it('a request that names no node is refused by an addressed route', async function () {
     this.timeout(30000);
-    expect(await keepAliveAt(NAMED, undefined)).to.equal(401);
+    expect(await keepAliveAt(NAMED, undefined)).to.equal(REFUSED);
   });
 
   it('a request whose recipient is null is refused, by an addressed route or not', async function () {
     this.timeout(30000);
-    expect(await keepAliveAt(NAMED, null)).to.equal(401);
+    expect(await keepAliveAt(NAMED, null)).to.equal(REFUSED);
   });
 
   it('a node whose fluxd does not certify signs in version 1, and every node takes its announcement', async function () {
@@ -132,11 +140,11 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     this.timeout(CONFIRMATION_MS * 2 + 30000);
     const namedIp = subnet.nodeIp(NAMED + 1);
     await setNodeStatus(namedIp, 'EXPIRED');
-    await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === 503, {
+    await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === OFF_NETWORK, {
       timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node answers 503',
     });
     await clearNodeStatus(namedIp);
-    await waitFor(async () => ![503, 401].includes(await keepAliveAt(NAMED, collateralOf(NAMED))), {
+    await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === TAKEN, {
       timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node takes the request again',
     });
   });
