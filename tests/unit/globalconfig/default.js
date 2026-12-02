@@ -468,7 +468,6 @@ module.exports = {
     syncAnswerBatchBytes: 8 * 1024 * 1024,
     gossipMessageMaxBytes: 8 * 1024 * 1024,
     peerFrameMaxBytes: (8 * 1024 * 1024) + (64 * 1024),
-    wsMaxPayloadBytes: 100 * 1024 * 1024,
     residentialCheckIntervalMs: 21600000,
     residentialSettleMs: 86400000,
     residentialEvacuationIntervalMs: 21600000,

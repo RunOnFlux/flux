@@ -17,9 +17,9 @@ describe('FluxSocketServer tests', () => {
     sinon.restore();
   });
 
-  it('takes no websocket message larger than wsMaxPayloadBytes', () => {
+  it('takes no websocket message larger than peerFrameMaxBytes', () => {
     const server = new socketServer.FluxWebsocketServer({ routes });
-    expect(server.wsServer.options.maxPayload).to.equal(config.fluxapps.wsMaxPayloadBytes);
+    expect(server.wsServer.options.maxPayload).to.equal(config.fluxapps.peerFrameMaxBytes);
   });
 
   it('should build route matchers from route parameters', () => {

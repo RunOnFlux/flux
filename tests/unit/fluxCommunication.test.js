@@ -86,9 +86,12 @@ function loadArcaneFluxCommunication(stubs = {}) {
 class UnansweredWebSocket extends EventEmitter {
   static dialled = [];
 
-  constructor(uri) {
+  static options = [];
+
+  constructor(uri, options) {
     super();
     UnansweredWebSocket.dialled.push(uri);
+    UnansweredWebSocket.options.push(options);
     this.readyState = WebSocket.CONNECTING;
   }
 
@@ -2163,6 +2166,12 @@ describe('fluxCommunication tests', () => {
 
     it('still connects to a different node at the same port', async () => {
       expect(await dialFrom('44.192.51.12:16127')).to.deep.equal(['44.192.51.12:16127']);
+    });
+
+    it('takes no websocket message larger than peerFrameMaxBytes from the peer it dials', async () => {
+      UnansweredWebSocket.options = [];
+      await dialFrom('44.192.51.12:16127');
+      expect(UnansweredWebSocket.options.map((options) => options.maxPayload)).to.deep.equal([config.fluxapps.peerFrameMaxBytes]);
     });
 
   });

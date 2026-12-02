@@ -1897,7 +1897,7 @@ async function initiateAndHandleConnection(connection, source = PEER_SOURCE.RAND
     }
     const options = {
       handshakeTimeout: config.fluxapps.wsHandshakeTimeoutMs ?? 10000,
-      maxPayload: config.fluxapps.wsMaxPayloadBytes,
+      maxPayload: config.fluxapps.peerFrameMaxBytes,
       perMessageDeflate: {
         zlibDeflateOptions: {
         // See zlib defaults.
@@ -1980,7 +1980,7 @@ function openEphemeralConnection(connection) {
       }
       const options = {
         handshakeTimeout: config.fluxapps.wsHandshakeTimeoutMs ?? 10000,
-        maxPayload: config.fluxapps.wsMaxPayloadBytes,
+        maxPayload: config.fluxapps.peerFrameMaxBytes,
         headers: {
           'X-Flux-Capabilities': FLUX_CAPABILITIES.filter((capability) => capability !== arcaneLink.CAPABILITY).join(','),
           'X-Flux-Version': FLUX_VERSION,

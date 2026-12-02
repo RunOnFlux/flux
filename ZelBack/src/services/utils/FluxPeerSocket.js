@@ -505,6 +505,13 @@ class FluxPeerSocket {
 
     ws.onerror = (evt) => {
       log.info(`${this.direction === DIRECTION.INBOUND ? 'Incoming' : 'Outgoing'} connection ${this.direction === DIRECTION.INBOUND ? 'from' : 'to'} ${this.key} errored with code ${evt.code}`);
+      // ws refuses a message over its maxPayload (peerFrameMaxBytes) unparsed, and closes with 1009
+      if (evt.error?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+        log.warn(`Closing ${this.direction} connection ${this.key}: a frame over ${config.fluxapps.peerFrameMaxBytes} bytes`);
+        fluxEventBus.publish('peers:frameDropped', {
+          ip: this.ip, port: this.port, type: null, bytes: null, reason: 'frameLimit',
+        });
+      }
       // Per WS spec, error is always followed by close — no need to remove here
     };
 
@@ -519,14 +526,6 @@ class FluxPeerSocket {
       if (!rateOK) return;
 
       const bytes = Buffer.isBuffer(evt.data) ? evt.data.length : Buffer.byteLength(evt.data, 'utf8');
-      if (bytes > config.fluxapps.peerFrameMaxBytes && !this.#owesCountBatchedSyncAnswer()) {
-        log.warn(`Closing ${this.direction} connection ${this.key}: a ${bytes} byte frame, over ${config.fluxapps.peerFrameMaxBytes} bytes`);
-        fluxEventBus.publish('peers:frameDropped', {
-          ip: this.ip, port: this.port, type: null, bytes, reason: 'frameLimit',
-        });
-        this.close(this.closeCodes.invalidMsg, 'frame over the limit');
-        return;
-      }
 
       let frame = { data: evt.data, bytes, linkVerified: false };
       // A frame under a link MAC is opened here, as it arrives: the frames reach
@@ -573,17 +572,6 @@ class FluxPeerSocket {
         log.error(`Frame from ${this.key} could not be handled: ${error.message}`);
       }
     };
-  }
-
-  /**
-   * Whether this peer may send a frame over peerFrameMaxBytes: a release that
-   * batches sync answers by count alone, while it owes this node one. A peer
-   * claiming arcaneLink batches by bytes. Once minimumFluxOSAllowedVersion is at
-   * least 8.24.0 every release does, and this goes.
-   * @returns {boolean}
-   */
-  #owesCountBatchedSyncAnswer() {
-    return !this.remoteCapabilities.has(linkCrypto.CAPABILITY) && this.manager.isSyncArrivalWanted(this);
   }
 
   /**

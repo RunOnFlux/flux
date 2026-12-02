@@ -231,6 +231,6 @@ describe('a peer sending what no node takes is refused at every node and relayed
     const entryIp = getSubnetConfig().nodeIp(ENTRY + 1);
     const codes = closes.filter((c) => c.ip === entryIp && c.at >= sentAt).map((c) => c.code);
     expect(codes, JSON.stringify(closes)).to.have.length(1);
-    expect(codes[0], 'closed as an invalid message, inbound or outbound').to.be.oneOf([4016, 4017]);
+    expect(codes[0], 'closed as a message too big to take').to.equal(1009);
   });
 });
