@@ -18,7 +18,6 @@ const verificationHelperUtils = require('./verificationHelperUtils');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
-const pathSecurity = require('./utils/pathSecurity');
 const fluxdCredentials = require('./daemonService/fluxdCredentials');
 const daemonServiceBlockchainRpcs = require('./daemonService/daemonServiceBlockchainRpcs');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
@@ -1172,22 +1171,46 @@ function getMarketplaceURL(req, res) {
 }
 
 /**
+ * One of fluxd's published paths as its real path, when that is fluxd's own: a
+ * file or directory, links followed, owned by `owner`.
+ * @param {string} published
+ * @param {number} owner fluxd's uid.
+ * @param {'file'|'directory'} kind
+ * @returns {Promise<string>}
+ * @throws {Error} saying why it is refused.
+ */
+async function fluxdOwnPath(published, owner, kind) {
+  let real;
+  let stats;
+  try {
+    real = await fs.realpath(published);
+    stats = await fs.stat(real);
+  } catch (error) {
+    throw new Error(`fluxd's ${published} cannot be read: ${error.message}`);
+  }
+  if (kind === 'file' ? !stats.isFile() : !stats.isDirectory()) throw new Error(`fluxd's ${published} is not a ${kind}`);
+  if (stats.uid !== owner) throw new Error(`fluxd's ${published} is not fluxd's: ${real} belongs to uid ${stats.uid}`);
+  return real;
+}
+
+/**
  * Where fluxd keeps its debug log and its chain: where fluxd publishes them,
  * otherwise the network's directory of fluxd's data directory. A published path
- * is taken as its real path, and refused unless that lands inside fluxd's data
- * directory.
- * @returns {Promise<{debuglog: string, chain: string}>}
+ * is taken as its real path, and only where that is fluxd's own.
+ * @returns {Promise<{debuglog: string, chain: string, owner: number|null}>} owner
+ *   is fluxd's uid where fluxd publishes its directories.
  */
 async function fluxdDirs() {
-  const dataDir = daemonServiceUtils.fluxdDataDir();
   const dirs = await fluxdCredentials.readFluxdDirs();
   if (!dirs) {
-    const chain = path.join(dataDir, config.daemon.chainSubdir);
-    return { debuglog: path.join(chain, 'debug.log'), chain };
+    const chain = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir);
+    return { debuglog: path.join(chain, 'debug.log'), chain, owner: null };
   }
-  const [debuglog, chain] = await Promise.all([dirs.debuglog, dirs.chain].map((dir) => pathSecurity.realPathWithin(dir, dataDir)
-    .catch((error) => { throw new Error(`fluxd's ${dir} is refused outside ${dataDir}: ${error.message}`); })));
-  return { debuglog, chain };
+  const [debuglog, chain] = await Promise.all([
+    fluxdOwnPath(dirs.debuglog, dirs.owner, 'file'),
+    fluxdOwnPath(dirs.chain, dirs.owner, 'directory'),
+  ]);
+  return { debuglog, chain, owner: dirs.owner };
 }
 
 /**
@@ -2210,7 +2233,10 @@ async function streamChain(req, res) {
 
     log.info(`Stream chain request received from: ${ip}`);
 
-    const base = (await fluxdDirs()).chain;
+    const { chain: base, owner } = await fluxdDirs();
+    // Where fluxd publishes its chain only fluxd's own files are streamed, a link
+    // never followed: FluxOS may read what fluxd may not.
+    const fluxdOwns = (stats) => owner === null || (!stats.isSymbolicLink() && stats.uid === owner);
 
     // the order can matter when doing the stream live, the level db's can be volatile
     const folders = [
@@ -2221,8 +2247,8 @@ async function streamChain(req, res) {
 
     const folderPromises = folders.map(async (f) => {
       try {
-        const stats = await fs.stat(path.join(base, f));
-        return stats.isDirectory();
+        const stats = owner === null ? await fs.stat(path.join(base, f)) : await fs.lstat(path.join(base, f));
+        return stats.isDirectory() && fluxdOwns(stats);
       } catch {
         return false;
       }
@@ -2324,7 +2350,7 @@ async function streamChain(req, res) {
       bytesTransferred += chunk.byteLength;
     });
 
-    const readStream = tar.create({ cwd: base }, folders);
+    const readStream = tar.create({ cwd: base, filter: (entry, stats) => fluxdOwns(stats) }, folders);
 
     workflow.push(readStream, passThrough);
 

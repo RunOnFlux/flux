@@ -14,7 +14,6 @@ const {
   verifyRealPath,
   verifyRealPathOfExistingPath,
   realLandingPath,
-  realPathWithin,
   rejectBackslashes,
   openNoFollow,
 } = require('../../ZelBack/src/services/utils/pathSecurity');
@@ -334,48 +333,6 @@ describe('pathSecurity', () => {
         await fs.rm(realBase, { recursive: true, force: true });
         await fs.rm(linkParent, { recursive: true, force: true });
       }
-    });
-  });
-
-  describe('realPathWithin', () => {
-    let tempDir;
-    let real;
-
-    beforeEach(async () => {
-      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pathsec-within-test-'));
-      real = await fs.realpath(tempDir);
-      await fs.mkdir(path.join(tempDir, 'data', 'chain'), { recursive: true });
-      await fs.mkdir(path.join(tempDir, 'outside'));
-      // A second name for the data directory, as a mount or a link gives one.
-      await fs.symlink('data', path.join(tempDir, 'alias'));
-    });
-
-    afterEach(async () => {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    });
-
-    it('takes a path spelled through another name for the base, as its real path', async () => {
-      expect(await realPathWithin(path.join(tempDir, 'alias', 'chain'), path.join(tempDir, 'data')))
-        .to.equal(path.join(real, 'data', 'chain'));
-      expect(await realPathWithin(path.join(tempDir, 'data', 'chain'), path.join(tempDir, 'alias')))
-        .to.equal(path.join(real, 'data', 'chain'));
-    });
-
-    it('takes a part that does not exist yet as spelled, below the real path of the rest', async () => {
-      expect(await realPathWithin(path.join(tempDir, 'alias', 'log', 'debug.log'), path.join(tempDir, 'data')))
-        .to.equal(path.join(real, 'data', 'log', 'debug.log'));
-    });
-
-    it('refuses a path a link takes outside the base', async () => {
-      await fs.symlink('../outside', path.join(tempDir, 'data', 'log'));
-      await expect(realPathWithin(path.join(tempDir, 'data', 'log', 'debug.log'), path.join(tempDir, 'data')))
-        .to.be.rejectedWith('outside allowed directory');
-    });
-
-    it('refuses a path through a link that resolves nowhere', async () => {
-      await fs.symlink('gone', path.join(tempDir, 'data', 'log'));
-      await expect(realPathWithin(path.join(tempDir, 'data', 'log', 'debug.log'), path.join(tempDir, 'data')))
-        .to.be.rejectedWith('does not resolve');
     });
   });
 

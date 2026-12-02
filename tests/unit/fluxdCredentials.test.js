@@ -2,6 +2,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const chai = require('chai');
+const sinon = require('sinon');
 const chaiAsPromised = require('chai-as-promised');
 
 const fluxdCredentials = require('../../ZelBack/src/services/daemonService/fluxdCredentials');
@@ -135,6 +136,11 @@ describe('fluxdCredentials tests', () => {
 
   describe('readFluxdDirs', () => {
     const file = () => path.join(dir, 'dirs.json');
+    // As fluxd writes it: its owner's alone, whatever the umask.
+    const write = async (text) => {
+      await fs.writeFile(file(), text);
+      await fs.chmod(file(), 0o644);
+    };
     const sorted = {
       layout: 'sorted',
       data: '/dat/var/lib/fluxd/labnet',
@@ -142,12 +148,39 @@ describe('fluxdCredentials tests', () => {
       debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
     };
 
-    it('reads the debug log and the chain directory fluxd published', async () => {
-      await fs.writeFile(file(), JSON.stringify(sorted));
+    it('reads the debug log and the chain directory fluxd published, and fluxd as the file\'s owner', async () => {
+      await write(JSON.stringify(sorted));
       expect(await fluxdCredentials.readFluxdDirs(file())).to.eql({
         debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
         chain: '/dat/var/lib/fluxd/chain/labnet',
+        owner: (await fs.stat(file())).uid,
       });
+    });
+
+    it('refuses a link in place of the file', async () => {
+      const target = path.join(dir, 'elsewhere.json');
+      await fs.writeFile(target, JSON.stringify(sorted), { mode: 0o644 });
+      await fs.symlink(target, file());
+      await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('is a link');
+    });
+
+    it('refuses a file others than its owner can write', async () => {
+      await fs.writeFile(file(), JSON.stringify(sorted));
+      await fs.chmod(file(), 0o664);
+      await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('can be written by others');
+    });
+
+    it('refuses a file root owns', async () => {
+      await write(JSON.stringify(sorted));
+      const realStat = fs.stat;
+      const handleStat = sinon.stub().callsFake(async () => ({ ...(await realStat(file())), uid: 0, isFile: () => true }));
+      const realOpen = fs.open;
+      sinon.stub(fs, 'open').callsFake(async (...args) => Object.assign(await realOpen(...args), { stat: handleStat }));
+      try {
+        await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('is root\'s');
+      } finally {
+        sinon.restore();
+      }
     });
 
     it('is null while fluxd has published nothing', async () => {
@@ -160,15 +193,16 @@ describe('fluxdCredentials tests', () => {
       ['a relative chain', { ...sorted, chain: 'chain' }],
       ['a debug log that is no string', { ...sorted, debuglog: 7 }],
       ['no object', 7],
+      ['null', null],
     ].forEach(([what, dirs]) => {
       it(`refuses directories that are ${what}`, async () => {
-        await fs.writeFile(file(), JSON.stringify(dirs));
+        await write(JSON.stringify(dirs));
         await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('names no usable dirs');
       });
     });
 
     it('refuses a file that is not JSON', async () => {
-      await fs.writeFile(file(), '{"chain":');
+      await write('{"chain":');
       await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('is not JSON');
     });
   });

@@ -316,28 +316,15 @@ async function verifyRealPath(targetPath, basePath) {
  * @returns {Promise<string|null>} the real path the target lands at, or null
  */
 async function realLandingPath(targetPath, basePath) {
-  return landing(targetPath, basePath);
-}
-
-/**
- * Where a path lands, as realLandingPath, walked towards `basePath` when one is
- * given and refused once spelled outside it, and otherwise towards the root.
- * @param {string} targetPath
- * @param {string|null} basePath
- * @returns {Promise<string|null>}
- */
-async function landing(targetPath, basePath) {
-  const normalizedBase = basePath === null ? null : path.resolve(basePath);
+  const normalizedBase = path.resolve(basePath);
   let existing = path.resolve(targetPath);
   const below = [];
-  // Every iteration either returns or moves one level towards the base or the root.
+  // Every iteration either returns or moves one level towards the base.
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    if (normalizedBase !== null) {
-      const relativePath = path.relative(normalizedBase, existing);
-      if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
-        throw new Error('Invalid path: access outside allowed directory denied');
-      }
+    const relativePath = path.relative(normalizedBase, existing);
+    if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+      throw new Error('Invalid path: access outside allowed directory denied');
     }
     try {
       // eslint-disable-next-line no-await-in-loop
@@ -354,31 +341,9 @@ async function landing(targetPath, basePath) {
     if (present) return null;
     // A base that is not there at all is taken as itself, as verifyRealPath does.
     if (existing === normalizedBase) return path.join(existing, ...below);
-    const parent = path.dirname(existing);
-    if (parent === existing) return path.join(existing, ...below);
     below.unshift(path.basename(existing));
-    existing = parent;
+    existing = path.dirname(existing);
   }
-}
-
-/**
- * The real path of `targetPath`, links followed, when it lands inside where
- * `basePath` lands; links followed on both, so the two may be spelled through
- * different links to one directory. A part that does not exist yet is taken as
- * spelled. The caller opens the path returned, which is the path checked.
- *
- * @param {string} targetPath
- * @param {string} basePath
- * @returns {Promise<string>} the real path
- * @throws {Error} where it lands outside, or a link in it does not resolve
- */
-async function realPathWithin(targetPath, basePath) {
-  const [real, realBase] = await Promise.all([landing(targetPath, null), landing(basePath, null)]);
-  if (real === null || realBase === null) throw new Error('Invalid path: a link in the path does not resolve');
-  if (real !== realBase && !real.startsWith(realBase + path.sep)) {
-    throw new Error('Invalid path: access outside allowed directory denied');
-  }
-  return real;
 }
 
 /**
@@ -591,6 +556,5 @@ module.exports = {
   verifyRealPath,
   verifyRealPathOfExistingPath,
   realLandingPath,
-  realPathWithin,
   rejectBackslashes,
 };

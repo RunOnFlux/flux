@@ -103,6 +103,22 @@ const labFluxService = proxyquire(
   },
 );
 
+// fluxd's published directories laid out on this machine, as fluxd keeps them:
+// a chain with its three databases and a debug log, owned by this test's user.
+async function fluxdLayout() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-layout-'));
+  await Promise.all(['determ_zelnodes', 'chainstate', 'blocks'].map((db) => fs.mkdir(path.join(dir, 'chain', db), { recursive: true })));
+  await fs.mkdir(path.join(dir, 'log'));
+  await fs.writeFile(path.join(dir, 'log', 'debug.log'), '');
+  const real = await fs.realpath(dir);
+  return {
+    published: { debuglog: path.join(dir, 'log', 'debug.log'), chain: path.join(dir, 'chain'), owner: process.getuid() },
+    realLog: path.join(real, 'log', 'debug.log'),
+    realChain: path.join(real, 'chain'),
+    remove: () => fs.rm(dir, { recursive: true, force: true }),
+  };
+}
+
 const generateResponse = () => {
   const res = { test: 'testing' };
   res.status = sinon.stub().returns(res);
@@ -1441,61 +1457,45 @@ describe('fluxService tests', () => {
       sinon.assert.calledOnceWithExactly(res.download, '/home/flux/.flux/labnet/debug.log', 'debug.log');
     });
 
-    it('refuses a published debug log whose directory links outside fluxd\'s data directory', async () => {
+    it('refuses a published debug log that is not fluxd\'s', async () => {
       verifyPrivilegeStub.returns(true);
-      const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-data-'));
-      const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-outside-'));
+      const layout = await fluxdLayout();
       try {
-        await fs.symlink(outside, path.join(dataDir, 'log'));
-        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns(dataDir);
-        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-          debuglog: path.join(dataDir, 'log', 'debug.log'),
-          chain: path.join(dataDir, 'chain'),
-        });
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ ...layout.published, owner: process.getuid() + 1 });
         const res = generateResponse();
 
-        await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('is refused outside');
+        await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('is not fluxd\'s');
         sinon.assert.notCalled(res.download);
       } finally {
-        await fs.rm(dataDir, { recursive: true, force: true });
-        await fs.rm(outside, { recursive: true, force: true });
+        await layout.remove();
       }
     });
 
-    it('downloads a published debug log spelled through another name for the data directory, at its real path', async () => {
+    it('refuses a published debug log FluxOS cannot read, and says so', async () => {
       verifyPrivilegeStub.returns(true);
-      const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-names-'));
-      try {
-        const dataDir = path.join(parent, 'data');
-        await fs.mkdir(path.join(dataDir, 'log'), { recursive: true });
-        await fs.symlink('data', path.join(parent, 'alias'));
-        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns(dataDir);
-        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-          debuglog: path.join(parent, 'alias', 'log', 'debug.log'),
-          chain: path.join(parent, 'alias', 'chain'),
-        });
-        const res = generateResponse();
-
-        await fluxService.daemonDebug(undefined, res);
-
-        sinon.assert.calledOnceWithExactly(res.download, path.join(await fs.realpath(dataDir), 'log', 'debug.log'), 'debug.log');
-      } finally {
-        await fs.rm(parent, { recursive: true, force: true });
-      }
-    });
-
-    it('downloads the debug.log where fluxd publishes it', async () => {
-      verifyPrivilegeStub.returns(true);
-      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
       sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-        debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
-        chain: '/dat/var/lib/fluxd/chain/labnet',
+        debuglog: '/nowhere/log/debug.log', chain: '/nowhere/chain', owner: process.getuid(),
       });
       const res = generateResponse();
 
-      await labFluxService.daemonDebug(undefined, res);
+      await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('cannot be read');
+      sinon.assert.notCalled(res.download);
+    });
 
-      sinon.assert.calledOnceWithExactly(res.download, '/dat/var/lib/fluxd/log/labnet/debug.log', 'debug.log');
+    it('downloads fluxd\'s own debug log wherever fluxd keeps it, at its real path', async () => {
+      verifyPrivilegeStub.returns(true);
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
+        const res = generateResponse();
+
+        await labFluxService.daemonDebug(undefined, res);
+
+        sinon.assert.calledOnceWithExactly(res.download, layout.realLog, 'debug.log');
+      } finally {
+        await layout.remove();
+      }
     });
   });
 
@@ -1620,18 +1620,20 @@ describe('fluxService tests', () => {
       sinon.assert.calledWithMatch(runCmdStub, 'tail', { params: ['-n', '100', '/dat/var/lib/fluxd/labnet/debug.log'] });
     });
 
-    it('tails the debug.log where fluxd publishes it', async () => {
+    it('tails the debug.log where fluxd publishes it, at its real path', async () => {
       verifyPrivilegeStub.returns(true);
       runCmdStub.resolves({ error: null, stdout: 'tail' });
-      sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-        debuglog: '/dat/var/lib/fluxd/log/debug.log',
-        chain: '/dat/var/lib/fluxd/chain',
-      });
-      const res = generateResponse();
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
+        const res = generateResponse();
 
-      await fluxService.tailDaemonDebug(undefined, res);
+        await fluxService.tailDaemonDebug(undefined, res);
 
-      sinon.assert.calledWithMatch(runCmdStub, 'tail', { params: ['-n', '100', '/dat/var/lib/fluxd/log/debug.log'] });
+        sinon.assert.calledWithMatch(runCmdStub, 'tail', { params: ['-n', '100', layout.realLog] });
+      } finally {
+        await layout.remove();
+      }
     });
   });
 
@@ -3287,23 +3289,37 @@ describe('fluxService tests', () => {
     it('streams the chain from the directory fluxd publishes', async () => {
       const res = generateResponse();
       const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
-      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
-      sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-        debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
-        chain: '/dat/var/lib/fluxd/chain/labnet',
-      });
-      fsPromisesStubs.stat.callsFake(async (dir) => {
-        if (dir.startsWith('/dat/var/lib/fluxd/chain/labnet/')) return { isDirectory: () => true };
-        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      });
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
 
-      await labFluxService.streamChain(req, res);
+        await labFluxService.streamChain(req, res);
 
-      // Past the chain check: the next refusal is the unsafe-compression one.
-      expect(res.statusMessage).to.equal('Unable to compress blockchain in unsafe mode, it will corrupt new db.');
-      ['determ_zelnodes', 'chainstate', 'blocks'].forEach((folder) => {
-        sinon.assert.calledWith(fsPromisesStubs.stat, `/dat/var/lib/fluxd/chain/labnet/${folder}`);
-      });
+        // Past the chain check: the next refusal is the unsafe-compression one.
+        expect(res.statusMessage).to.equal('Unable to compress blockchain in unsafe mode, it will corrupt new db.');
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('answers 500 for a published chain one of whose databases is a link', async () => {
+      const res = generateResponse();
+      const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
+      const layout = await fluxdLayout();
+      try {
+        await fs.rm(path.join(layout.published.chain, 'blocks'), { recursive: true });
+        await fs.symlink(os.tmpdir(), path.join(layout.published.chain, 'blocks'));
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+
+        await labFluxService.streamChain(req, res);
+
+        expect(res.statusMessage).to.equal('Unable to find chain');
+        sinon.assert.calledWithExactly(res.status, 500);
+      } finally {
+        await layout.remove();
+      }
     });
 
     it('answers 500 when the chain directory cannot be read', async () => {
@@ -3318,19 +3334,21 @@ describe('fluxService tests', () => {
       sinon.assert.calledOnce(res.end);
     });
 
-    it('answers 500 for a published chain outside fluxd\'s data directory', async () => {
+    it('answers 500 for a published chain that is not fluxd\'s', async () => {
       const res = generateResponse();
       const req = { socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } };
-      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
-      sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-        debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
-        chain: '/root',
-      });
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ ...layout.published, owner: process.getuid() + 1 });
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
 
-      await labFluxService.streamChain(req, res);
+        await labFluxService.streamChain(req, res);
 
-      sinon.assert.calledWithExactly(res.status, 500);
-      sinon.assert.notCalled(fsPromisesStubs.stat);
+        expect(res.statusMessage).to.equal('Unable to stream the chain');
+        sinon.assert.calledWithExactly(res.status, 500);
+      } finally {
+        await layout.remove();
+      }
     });
 
     it('streams the chain fluxd keeps for the network', async () => {
@@ -4213,39 +4231,47 @@ describe('fluxService tests', () => {
       expect(fluxServiceOnArcane.getStreamLock()).to.equal(false);
     });
 
-    it('a safe stream after a preparation reads the chain where fluxd publishes it', async () => {
+    it('a safe stream after a preparation streams only fluxd\'s own entries of the chain fluxd publishes', async () => {
       delete process.env.FLUXOS_API_SOCKET;
-      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
-      const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
-      await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
-      readFluxdDirs.resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
-      daemonServiceUtils.buildFluxdClient.rejects(
-        Object.assign(new Error('no RPC port'), { code: daemonServiceUtils.FLUXD_RPC_PORT_UNPUBLISHED }),
-      );
-      sinon.stub(serviceHelper, 'dirInfo').resolves({ count: 0, size: 0 });
-      fsPromisesStubs.stat = sinon.stub().callsFake(async (dir) => {
-        if (dir.startsWith('/home/flux/.flux/chain/')) return { isDirectory: () => true };
-        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      });
-      const tarCreate = sinon.stub(tar, 'create').throws(new Error('stop here'));
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
+        const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
+        await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
+        readFluxdDirs.resolves(layout.published);
+        daemonServiceUtils.buildFluxdClient.rejects(
+          Object.assign(new Error('no RPC port'), { code: daemonServiceUtils.FLUXD_RPC_PORT_UNPUBLISHED }),
+        );
+        sinon.stub(serviceHelper, 'dirInfo').resolves({ count: 0, size: 0 });
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+        const tarCreate = sinon.stub(tar, 'create').throws(new Error('stop here'));
 
-      await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, generateResponse());
+        await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, generateResponse());
 
-      sinon.assert.calledOnceWithMatch(tarCreate, { cwd: '/home/flux/.flux/chain' });
+        sinon.assert.calledOnceWithMatch(tarCreate, { cwd: layout.realChain });
+        const { filter } = tarCreate.firstCall.args[0];
+        const entry = (uid, link = false) => ({ uid, isSymbolicLink: () => link });
+        expect(filter('blocks/blk00000.dat', entry(process.getuid())), 'fluxd\'s own file').to.equal(true);
+        expect(filter('blocks/x', entry(process.getuid(), true)), 'a link').to.equal(false);
+        expect(filter('blocks/y', entry(0)), 'root\'s file').to.equal(false);
+      } finally {
+        await layout.remove();
+      }
     });
 
     it('a stream with no preparation reads the chain where fluxd publishes it', async () => {
-      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
-      sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ debuglog: '/home/flux/.flux/log/debug.log', chain: '/home/flux/.flux/chain' });
-      fsPromisesStubs.stat = sinon.stub().callsFake(async (dir) => {
-        if (dir.startsWith('/home/flux/.flux/chain/')) return { isDirectory: () => true };
-        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      });
-      const res = generateResponse();
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+        const res = generateResponse();
 
-      await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } }, res);
+        await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: { unsafe: true, compress: true } }, res);
 
-      expect(res.statusMessage).to.equal('Unable to compress blockchain in unsafe mode, it will corrupt new db.');
+        expect(res.statusMessage).to.equal('Unable to compress blockchain in unsafe mode, it will corrupt new db.');
+      } finally {
+        await layout.remove();
+      }
     });
 
     it('off ArcaneOS the preparation stops the pm2 watchdog and zelcash', async () => {

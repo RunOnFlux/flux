@@ -1,4 +1,5 @@
 const fs = require('node:fs/promises');
+const { constants: fsConstants } = require('node:fs');
 const path = require('node:path');
 
 /**
@@ -115,18 +116,46 @@ async function readFluxdRpcPort(file = FLUXD_FILE) {
 
 /**
  * Where fluxd keeps its debug log and its chain (blocks, chainstate,
- * determ_zelnodes) on its network, whether or not it is running.
+ * determ_zelnodes) on its network, whether or not it is running, and who fluxd
+ * is: the owner of the file. Only fluxd's own files are served from it, so the
+ * file must be fluxd's alone: not a link, not root's, written by no one else.
  * @param {string} file
- * @returns {Promise<{debuglog: string, chain: string}|null>} Null when fluxd
- *   publishes none, which means the unsorted layout.
+ * @returns {Promise<{debuglog: string, chain: string, owner: number}|null>} Null
+ *   when fluxd publishes none, which means the unsorted layout.
  */
 async function readFluxdDirs(file = FLUXD_DIRS_FILE) {
-  const dirs = await readPublished(file);
-  if (dirs === null) return null;
-  const { debuglog, chain } = dirs;
+  let handle;
+  try {
+    handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (error.code === 'ELOOP') throw new Error(`${file} is a link, not fluxd's file`);
+    throw new Error(`${file} cannot be read: ${error.message}`);
+  }
+  let stats;
+  let text;
+  try {
+    stats = await handle.stat();
+    text = await handle.readFile('utf8');
+  } catch (error) {
+    throw new Error(`${file} cannot be read: ${error.message}`);
+  } finally {
+    await handle.close();
+  }
+  if (!stats.isFile()) throw new Error(`${file} is not a file`);
+  if (stats.uid === 0) throw new Error(`${file} is root's, not fluxd's`);
+  // eslint-disable-next-line no-bitwise
+  if (stats.mode & 0o022) throw new Error(`${file} can be written by others than its owner`);
+  let dirs;
+  try {
+    dirs = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${file} is not JSON: ${error.message}`);
+  }
+  const { debuglog, chain } = dirs ?? {};
   const usable = [debuglog, chain].every((value) => typeof value === 'string' && path.isAbsolute(value));
   if (!usable) throw new Error(`${file} names no usable dirs: ${JSON.stringify(dirs)}`);
-  return { debuglog, chain };
+  return { debuglog, chain, owner: stats.uid };
 }
 
 module.exports = {
