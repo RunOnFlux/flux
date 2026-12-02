@@ -5,7 +5,9 @@
  * fluxd does not certify holds no certificate, signs in version 1 as the release
  * before does, and every node takes what it announces. A node fluxd no longer
  * confirms is still the node it was, and takes a request for it; a node whose
- * fluxd has not yet named its collateral answers a signed route 503 until it does.
+ * fluxd has not yet named its collateral answers a signed route 503 while boot
+ * waits for fluxd, and 403, out of service with a DOS saying why, once it has
+ * stopped waiting, until fluxd names it.
  *
  * The requests are made here, as a node makes them: a fresh runtime key under a
  * certificate the listed node key signed for the sender's collateral, so each is
@@ -50,6 +52,9 @@ const HEARD_MS = 180000;
 const CONFIRMATION_MS = 90000;
 const REFUSED = 'refused';
 const IDENTITY_UNKNOWN = 'identity unknown';
+const OUT_OF_SERVICE = 'out of service';
+// What a node out of service says of itself (identityWindow.OUT_OF_SERVICE).
+const UNNAMED = 'fluxd has not named this node\'s collateral';
 const TAKEN = 'taken';
 
 describe('a version 2 request is good at the node it names, and an uncertified node is heard', function () {
@@ -66,7 +71,7 @@ describe('a version 2 request is good at the node it names, and an uncertified n
   const collateralOf = (i) => env.turnHolderOf(i + 1).collateral;
 
   // A keep-alive request from SENDER, for `to`, posted to node `at`: whether the
-  // node refused it, did not know its collateral yet, or took it.
+  // node refused it, did not know its collateral yet, was out of service, or took it.
   const keepAliveAt = async (at, to) => {
     const body = await version2Request({
       collateral: collateralOf(SENDER),
@@ -76,6 +81,7 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     });
     const res = await env.clients[at].request('POST', '/flux/keepupnpportsopen', { body });
     if (res.status === 401) return REFUSED;
+    if (res.status === 403) return OUT_OF_SERVICE;
     if (res.status === 503 && res.headers['retry-after']) return IDENTITY_UNKNOWN;
     return TAKEN;
   };
@@ -167,5 +173,26 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === TAKEN, {
       timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node takes the request again',
     });
+  });
+
+  it('a node whose fluxd has not named its collateral when boot stops waiting is out of service until fluxd does', async function () {
+    this.timeout(CONFIRMATION_MS * 3 + 150000);
+    const named = env.clients[NAMED];
+    const namedIp = subnet.nodeIp(NAMED + 1);
+    const dosMessage = async () => (await named.getDOSState())?.data?.dosMessage ?? '';
+    await enableRpcFailure(namedIp);
+    try {
+      await restartFluxos(named.container);
+      await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === OUT_OF_SERVICE, {
+        timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node answers 403',
+      });
+      expect(await dosMessage(), 'what its API says').to.include(UNNAMED);
+    } finally {
+      await disableRpcFailure(namedIp);
+    }
+    await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === TAKEN, {
+      timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node takes the request again',
+    });
+    expect(await dosMessage(), 'the DOS once fluxd named the node').to.not.include(UNNAMED);
   });
 });
