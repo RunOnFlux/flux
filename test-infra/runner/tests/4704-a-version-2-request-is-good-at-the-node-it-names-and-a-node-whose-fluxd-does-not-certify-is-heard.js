@@ -3,17 +3,17 @@
  * node it names alone: the node it names takes it, another node refuses it, and
  * an addressed route refuses one that names nobody, or names null. A node whose
  * fluxd does not certify holds no certificate, signs in version 1 as the release
- * before does, and every node takes what it announces. A node that is not on the
- * network - fluxd no longer confirms it - answers a signed route 503 until it is
- * again.
+ * before does, and every node takes what it announces. A node fluxd no longer
+ * confirms is still the node it was, and takes a request for it; a node whose
+ * fluxd has not yet named its collateral answers a signed route 503 until it does.
  *
  * The requests are made here, as a node makes them: a fresh runtime key under a
  * certificate the listed node key signed for the sender's collateral, so each is
  * refused at the recipient check alone. The route is /flux/keepupnpportsopen,
  * which answers 401 for a body it cannot verify and goes on to the caller's
  * ports for one it can. The caller here serves no API port, so a request taken
- * ends in the route's own 503, which carries no body; a node off the network
- * answers 503 with a Retry-After and says so.
+ * ends in the route's own 503, which carries no body; a node that does not know
+ * its collateral yet answers 503 with a Retry-After and says so.
  *
  * Out of reach: a node whose fluxd stops certifying while it runs; a certificate
  * past its expiry (unit tests, runtimeKey.test.js).
@@ -25,7 +25,10 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { version2Request } from '../framework/runtime-key.js';
-import { setNodeStatus, clearNodeStatus } from '../framework/daemon-control.js';
+import {
+  setNodeStatus, clearNodeStatus, enableRpcFailure, disableRpcFailure,
+} from '../framework/daemon-control.js';
+import { restartFluxos } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
@@ -46,7 +49,7 @@ const HEARD_MS = 180000;
 // read every 30 s.
 const CONFIRMATION_MS = 90000;
 const REFUSED = 'refused';
-const OFF_NETWORK = 'off the network';
+const IDENTITY_UNKNOWN = 'identity unknown';
 const TAKEN = 'taken';
 
 describe('a version 2 request is good at the node it names, and an uncertified node is heard', function () {
@@ -63,7 +66,7 @@ describe('a version 2 request is good at the node it names, and an uncertified n
   const collateralOf = (i) => env.turnHolderOf(i + 1).collateral;
 
   // A keep-alive request from SENDER, for `to`, posted to node `at`: whether the
-  // node refused it, was off the network, or took it.
+  // node refused it, did not know its collateral yet, or took it.
   const keepAliveAt = async (at, to) => {
     const body = await version2Request({
       collateral: collateralOf(SENDER),
@@ -73,7 +76,7 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     });
     const res = await env.clients[at].request('POST', '/flux/keepupnpportsopen', { body });
     if (res.status === 401) return REFUSED;
-    if (res.status === 503 && res.headers['retry-after']) return OFF_NETWORK;
+    if (res.status === 503 && res.headers['retry-after']) return IDENTITY_UNKNOWN;
     return TAKEN;
   };
 
@@ -136,14 +139,31 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     expect(await counter(UNCERTIFIED, 'signer:version', '2'), 'it signed in version 2').to.equal(before.v2);
   });
 
-  it('a node fluxd no longer confirms answers a signed route 503, and answers it again once it is confirmed', async function () {
-    this.timeout(CONFIRMATION_MS * 2 + 30000);
+  it('a node fluxd no longer confirms still takes a request for it', async function () {
+    this.timeout(CONFIRMATION_MS + 60000);
     const namedIp = subnet.nodeIp(NAMED + 1);
+    const mark = env.clients[NAMED].getLastEventId();
     await setNodeStatus(namedIp, 'EXPIRED');
-    await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === OFF_NETWORK, {
-      timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node answers 503',
-    });
-    await clearNodeStatus(namedIp);
+    try {
+      await env.clients[NAMED].waitForEvent('confirmation:changed', (d) => d.confirmed === false, CONFIRMATION_MS, { afterId: mark });
+      expect(await keepAliveAt(NAMED, collateralOf(NAMED))).to.equal(TAKEN);
+    } finally {
+      await clearNodeStatus(namedIp);
+    }
+  });
+
+  it('a node whose fluxd has not yet named its collateral answers a signed route 503, and takes it once fluxd does', async function () {
+    this.timeout(CONFIRMATION_MS * 2 + 150000);
+    const namedIp = subnet.nodeIp(NAMED + 1);
+    await enableRpcFailure(namedIp);
+    try {
+      await restartFluxos(env.clients[NAMED].container);
+      await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === IDENTITY_UNKNOWN, {
+        timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node answers 503',
+      });
+    } finally {
+      await disableRpcFailure(namedIp);
+    }
     await waitFor(async () => (await keepAliveAt(NAMED, collateralOf(NAMED))) === TAKEN, {
       timeout: CONFIRMATION_MS, interval: 2000, label: 'the named node takes the request again',
     });
