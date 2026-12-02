@@ -29,6 +29,10 @@ describe('getNewestAppSpecifications', () => {
     sinon.restore();
   });
 
+  after(async () => {
+    await dbHelper.closeDbConnection();
+  });
+
   const answer = async (params) => {
     const res = { json: sinon.spy() };
     await messageVerifier.getNewestAppSpecifications({ params }, res);
