@@ -296,8 +296,12 @@ describe('routeGuards', () => {
       sinon.stub(ownCollateral, 'get').returns(`${'ab'.repeat(32)}:1`);
       const accepting = peerManager.acceptingConnections;
       peerManager.acceptingConnections = false;
-
-      const res = await post('/flux/identity').finally(() => { peerManager.acceptingConnections = accepting; });
+      let res;
+      try {
+        res = await post('/flux/identity');
+      } finally {
+        peerManager.acceptingConnections = accepting;
+      }
 
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);
