@@ -10,6 +10,7 @@ const upnpd = require('../../ZelBack/src/services/upnpd');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+const { BOOT_STEP_RETRY_MS } = require('../../ZelBack/src/services/utils/untilSucceeds');
 const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/localRemovalQueue');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const { EventEmitter } = require('node:events');
@@ -791,6 +792,22 @@ describe('portManager tests', () => {
       sinon.stub(portReconciler, 'declare').resolves();
       sinon.stub(portReconciler, 'keep').resolves(MAPPED);
       sinon.stub(portReconciler, 'want').resolves(MAPPED);
+    });
+
+    it('reads the installed apps again until it can, and wants their ports then', async () => {
+      const read = portManager.assignedPortsInstalledApps;
+      const reads = sinon.stub(portManager, 'assignedPortsInstalledApps').callsFake(() => read());
+      reads.onFirstCall().rejects(new Error('the database did not answer'));
+      sinon.stub(serviceHelper, 'delay').resolves();
+
+      await portManager.declareInstalledAppsPorts();
+
+      sinon.assert.calledTwice(portManager.assignedPortsInstalledApps);
+      sinon.assert.calledOnceWithExactly(serviceHelper.delay, BOOT_STEP_RETRY_MS);
+      expect(portReconciler.declare.getCalls().map((call) => call.args).sort()).to.deep.equal([
+        [30001, 'Flux_App_App1'],
+        [30002, 'Flux_App_App2'],
+      ]);
     });
 
     it('wants every installed app\'s ports, described as the app\'s, before it resolves', async () => {

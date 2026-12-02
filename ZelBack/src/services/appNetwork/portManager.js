@@ -23,6 +23,7 @@ const appUtilities = require('../utils/appUtilities');
 const { Privilege, authOf } = require('../utils/privileges');
 const fluxCaching = require('../utils/cacheManager');
 const globalState = require('../utils/globalState');
+const { untilSucceeds } = require('../utils/untilSucceeds');
 const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
 const { nodeSigner } = require('../utils/nodeSigner');
@@ -573,7 +574,9 @@ async function mapDeclaredPorts(declared) {
 async function declareInstalledAppsPorts() {
   try {
     const throughUpnpd = Boolean(upnpd.connection());
-    const installedApps = await assignedPortsInstalledApps();
+    // A boot step: held until the installed apps can be read, since the ports wanted mapped are
+    // known from them alone.
+    const installedApps = await untilSucceeds('Reading the installed apps\' ports', () => module.exports.assignedPortsInstalledApps());
     const declared = [];
     // eslint-disable-next-line no-restricted-syntax
     for (const application of installedApps) {
