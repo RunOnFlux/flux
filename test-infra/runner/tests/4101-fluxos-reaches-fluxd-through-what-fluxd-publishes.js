@@ -32,6 +32,8 @@ const FLUXD_DEFAULT_PORT = 16124;
 const BENCHD_PORT = 16224;
 // createTestEnv's FLUXD_PATH.
 const FLUXD_PATH = '/dat/var/lib/fluxd';
+// fluxdCredentials.FLUXD_DIRS_FILE.
+const FLUXD_DIRS_FILE = '/var/lib/fluxd/dirs.json';
 
 describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes the node key', function () {
   let env;
@@ -131,5 +133,52 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
     const download = await node().request('GET', '/flux/daemondebug', { headers: { zelidauth: node().zelidauth } });
     expect(download.status, String(download.data).slice(0, 300)).to.equal(200);
     expect(download.data).to.be.a('string').and.include(marker);
+  });
+
+  it('the fluxd log endpoints serve fluxd\'s own log wherever fluxd publishes it, and nothing that is not fluxd\'s', async function () {
+    this.timeout(120000);
+    const marker = `fluxd-own-log-${Date.now()}`;
+    const secret = `root-secret-${Date.now()}`;
+    const elsewhere = '/srv/fluxd-elsewhere';
+    const sh = async (command) => {
+      const r = await execInContainer(node().container, command);
+      expect(r.exitCode, `${command}: ${r.output}`).to.equal(0);
+    };
+    // dirs.json written as fluxd writes it, by fluxd, naming its log.
+    const publish = (debuglog, as = 'fluxd') => sh(`printf '%s' '${JSON.stringify({ debuglog, chain: `${elsewhere}/chain` })}' > /tmp/dirs.json`
+      + ` && install -o ${as} -g ${as} -m 644 /tmp/dirs.json ${FLUXD_DIRS_FILE}`);
+    const tail = () => node().request('GET', '/flux/taildaemondebug', { headers: { zelidauth: node().zelidauth } });
+    const download = () => node().request('GET', '/flux/daemondebug', { headers: { zelidauth: node().zelidauth } });
+
+    await sh(`(id fluxd || useradd -r -M -U fluxd) && install -d -o fluxd -g fluxd -m 755 /var/lib/fluxd ${elsewhere} ${elsewhere}/log ${elsewhere}/chain`
+      + ` && echo ${marker} > ${elsewhere}/log/debug.log && chown fluxd:fluxd ${elsewhere}/log/debug.log`
+      + ` && echo ${secret} > /root/fluxd-test-secret && chmod 600 /root/fluxd-test-secret`
+      + ` && ln -sfn /root/fluxd-test-secret ${elsewhere}/log/linked.log && chown -h fluxd:fluxd ${elsewhere}/log/linked.log`);
+    try {
+      // fluxd's own log, outside FLUXD_PATH.
+      await publish(`${elsewhere}/log/debug.log`);
+      const own = await tail();
+      expect({ status: own.status, answer: own.data?.status }, JSON.stringify(own.data).slice(0, 300)).to.eql({ status: 200, answer: 'success' });
+      expect(own.data.data.message).to.include(marker);
+      const fetched = await download();
+      expect(fetched.status).to.equal(200);
+      expect(fetched.data).to.be.a('string').and.include(marker);
+
+      // A file of root's, named directly and through a link fluxd owns.
+      for (const debuglog of ['/root/fluxd-test-secret', `${elsewhere}/log/linked.log`]) {
+        // eslint-disable-next-line no-await-in-loop
+        await publish(debuglog);
+        // eslint-disable-next-line no-await-in-loop
+        const refused = await download();
+        expect(refused.status, `${debuglog}: ${String(refused.data).slice(0, 200)}`).to.equal(500);
+        expect(String(refused.data)).to.not.include(secret);
+      }
+
+      // A dirs.json root wrote names no one as fluxd.
+      await publish(`${elsewhere}/log/debug.log`, 'root');
+      expect((await download()).status).to.equal(500);
+    } finally {
+      await execInContainer(node().container, `rm -rf ${FLUXD_DIRS_FILE} ${elsewhere} /root/fluxd-test-secret /tmp/dirs.json`);
+    }
   });
 });
