@@ -142,6 +142,9 @@ try {
 } catch (e) {
   console.error('Failed to load key fixtures:', e.message);
 }
+// Node IPs whose fluxd is a release with neither getindexinfo nor getzmqnotifications,
+// so their FluxOS reads its indexes and ZMQ endpoints from flux.conf.
+const releasedFluxdNodes = new Set();
 // Node IPs whose fluxd certifies: of the identity release, which reports the identity
 // upgrade in getblockchaininfo.
 const certifyingNodes = new Set();
@@ -453,13 +456,19 @@ const rpcHandlers = {
 
   getblockcount: (params, sourceIp) => localHeightFor(sourceIp),
 
-  getindexinfo: () => ({
-    addressindex: { synced: true, best_block_height: currentHeight },
-    spentindex: { synced: true, best_block_height: currentHeight },
-    timestampindex: { synced: true, best_block_height: currentHeight },
-  }),
+  getindexinfo: (params, sourceIp) => {
+    if (releasedFluxdNodes.has(sourceIp.replace('::ffff:', ''))) throw rpcError(-32601, 'Method not found');
+    return {
+      addressindex: { synced: true, best_block_height: currentHeight },
+      spentindex: { synced: true, best_block_height: currentHeight },
+      timestampindex: { synced: true, best_block_height: currentHeight },
+    };
+  },
 
-  getzmqnotifications: () => [],
+  getzmqnotifications: (params, sourceIp) => {
+    if (releasedFluxdNodes.has(sourceIp.replace('::ffff:', ''))) throw rpcError(-32601, 'Method not found');
+    return [];
+  },
 
   getinfo: () => ({
     version: DAEMON_VERSION,
@@ -1452,6 +1461,11 @@ control.post('/rpc-fail/all', (req, res) => {
   res.json({ rpcFailing: true, count: deterministicNodeList.length });
 });
 
+control.post('/released-fluxd/:ip', (req, res) => {
+  releasedFluxdNodes.add(req.params.ip);
+  res.json({ ip: req.params.ip, releasedFluxd: true });
+});
+
 control.delete('/rpc-fail/all', (req, res) => {
   rpcFailures.clear();
   res.json({ rpcFailing: false, cleared: true });
@@ -1738,6 +1752,7 @@ control.post('/reset', (req, res) => {
   unresolvedNodes.clear();
   rpcFailures.clear();
   rpcMethodFailures.clear();
+  releasedFluxdNodes.clear();
   // Answered, not dropped: a call left waiting on a hold outlives the reset and
   // hangs whatever made it.
   for (const ip of [...rpcHolds.keys()]) releaseHolds(ip);

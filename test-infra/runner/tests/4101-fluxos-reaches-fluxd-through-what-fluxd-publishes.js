@@ -1,7 +1,6 @@
 /*
- * A node whose unit passes the node key as a credential reaches fluxd only through
- * what fluxd publishes: the cookie and the RPC port in /run/fluxd. It has no
- * flux.conf.
+ * A node with no flux.conf reaches fluxd only through what fluxd publishes in
+ * /run/fluxd/fluxd.json: the RPC port, and where the cookie is.
  *
  * Node 1 is that node; nodes 0 and 2 read flux.conf. The stub serves fluxd on its
  * default port, 16124, and on the port fluxd publishes, 16125, and accepts from
@@ -35,7 +34,7 @@ const FLUXD_PATH = '/dat/var/lib/fluxd';
 // fluxdCredentials.FLUXD_DIRS_FILE.
 const FLUXD_DIRS_FILE = '/var/lib/fluxd/dirs.json';
 
-describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes the node key', function () {
+describe('FluxOS reaches fluxd through what fluxd publishes when the node has no flux.conf', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
@@ -54,17 +53,15 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
     await env?.teardown();
   });
 
-  it('a node with no flux.conf takes its key from the credential and calls fluxd on the published port with the cookie', async function () {
+  it('a node with no flux.conf calls fluxd on the published port with the published cookie', async function () {
     this.timeout(60000);
     const noConf = await execInContainer(node().container, 'test ! -e /dat/var/lib/fluxd/flux.conf');
     expect(noConf.exitCode, 'the node has no flux.conf').to.equal(0);
 
-    expect(await node().getTestState('fluxd')).to.include({ selfReporting: true });
     expect([...await portsUsed(node())]).to.eql([FLUXD_PUBLISHED_PORT]);
 
     // The canary: a node that reads flux.conf calls fluxd on its default port.
     const fluxConf = env.clients[FLUX_CONF];
-    expect(await fluxConf.getTestState('fluxd')).to.include({ selfReporting: false });
     expect([...await portsUsed(fluxConf)]).to.eql([FLUXD_DEFAULT_PORT]);
   });
 

@@ -481,6 +481,16 @@ export async function clearSystemSecure() {
 
 // -- RPC failure --
 
+/**
+ * Make one node's fluxd a release with neither getindexinfo nor
+ * getzmqnotifications, until the stub is reset. Its FluxOS reads both from
+ * flux.conf from its next start.
+ * @param {string} ip Node's fleet IP, without a port.
+ */
+export async function runReleasedFluxd(ip) {
+  return assertControlled(await post(`/released-fluxd/${ip}`), 'runReleasedFluxd');
+}
+
 export async function enableRpcFailure(ip) {
   return post(`/rpc-fail/${ip}`);
 }

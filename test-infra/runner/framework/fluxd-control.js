@@ -58,8 +58,8 @@ export async function stopFluxd(client) {
 }
 
 /**
- * fluxd starts: a new cookie, then fluxd.json naming its port, and the port
- * answers.
+ * fluxd starts: a new cookie, then fluxd.json naming its port and its cookie,
+ * and the port answers.
  * @param {object} client The node's client.
  * @returns {Promise<string>} The new login.
  */
@@ -68,7 +68,7 @@ export async function startFluxd(client) {
   await setFluxdLogin(client.ip, login);
   await run(client, 'startFluxd', `install -d -m 755 ${RUN_DIR} && `
     + `printf '%s' '${login}' > ${RUN_DIR}/rpc.cookie && chmod 640 ${RUN_DIR}/rpc.cookie && `
-    + `printf '{"address":"%s","pid":1,"rpcport":%s}\\n' '${client.ip}' ${FLUXD_PUBLISHED_PORT} > ${RUN_DIR}/fluxd.json && `
+    + `printf '{"address":"%s","pid":1,"rpcport":%s,"dirs":{"rpccookie":"%s"}}\\n' '${client.ip}' ${FLUXD_PUBLISHED_PORT} ${RUN_DIR}/rpc.cookie > ${RUN_DIR}/fluxd.json && `
     + `while iptables -D ${REFUSE_RULE} 2>/dev/null; do :; done`);
   return login;
 }
