@@ -329,7 +329,8 @@ module.exports = (app) => {
   app.get('/flux/kadena', cache('30 seconds'), asyncRoute((req, res) => {
     return fluxService.getFluxKadena(req, res);
   }));
-  app.get('/flux/routerip', cache('1 day'), asyncRoute((req, res) => {
+  // Not cached: it reads one value from memory, and a cache would only answer a router IP since changed.
+  app.get('/flux/routerip', asyncRoute((req, res) => {
     return fluxService.getRouterIP(req, res);
   }));
   app.get('/flux/apiport', asyncRoute((req, res) => {
