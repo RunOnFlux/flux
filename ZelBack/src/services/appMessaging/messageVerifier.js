@@ -735,6 +735,33 @@ async function getAppsPermanentMessages(req, res) {
 }
 
 /**
+ * The newest message of each app `owner` has registered, or of the app `appname`: one entry per
+ * app, read through the owner index and newestAppMessageByName.
+ * @param {object} req Request, with `owner` or `appname` in its path.
+ * @param {object} res Response.
+ * @returns {Promise<void>}
+ */
+async function getNewestAppSpecifications(req, res) {
+  try {
+    const { owner, appname } = req.params;
+    const match = owner ? { 'appSpecifications.owner': owner } : { 'appSpecifications.name': appname };
+    const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+    const newest = await dbHelper.aggregateInDatabase(database, globalAppsMessages, [
+      { $match: match },
+      { $sort: dbHelper.NEWEST_APP_MESSAGE_SORT },
+      { $group: { _id: '$appSpecifications.name', message: { $first: '$$ROOT' } } },
+      { $replaceRoot: { newRoot: '$message' } },
+      { $project: { _id: 0, hash: 1, height: 1, appSpecifications: 1 } },
+      { $sort: { 'appSpecifications.name': 1 } },
+    ]);
+    res.json(messageHelper.createDataMessage(newest));
+  } catch (error) {
+    log.error(error);
+    res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));
+  }
+}
+
+/**
  * Check if app message exists and request it if not found
  * @param {string} hash - Message hash
  * @param {string} txid - Transaction ID
@@ -1137,6 +1164,7 @@ module.exports = {
   appHashHasMessageNotFound,
   getAppsTemporaryMessages,
   getAppsPermanentMessages,
+  getNewestAppSpecifications,
   checkAndRequestApp,
   checkAndRequestMultipleApps,
 };

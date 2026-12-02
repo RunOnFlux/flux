@@ -515,6 +515,15 @@ module.exports = (app) => {
   app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('2 minutes'), permanentMessageQueryLimit, asyncRoute((req, res) => {
     return messageVerifier.getAppsPermanentMessages(req, res);
   }));
+  // Each app's newest message, of an owner's apps or of one app: small, and keyed on the path alone.
+  // Public, as the messages are; answered once the registry is current, as an answer from an
+  // incomplete message store cannot be told from a complete one.
+  app.get('/apps/newestspecifications/owner/:owner', rejectQueryParameters, requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+    return messageVerifier.getNewestAppSpecifications(req, res);
+  }));
+  app.get('/apps/newestspecifications/app/:appname', rejectQueryParameters, requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+    return messageVerifier.getNewestAppSpecifications(req, res);
+  }));
   // Streamed from the database as it is read, so it takes no cache: an entry would hold the whole
   // body in memory.
   app.get('/apps/permanentmessagesbyheight', permanentMessageLogLimit, asyncRoute((req, res) => {
