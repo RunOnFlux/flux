@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const chai = require('chai');
@@ -147,6 +148,42 @@ describe('upnpd tests', () => {
       expect(streamsAsked()).to.equal(2);
       await clock.tickAsync(1);
       await until(() => streamsAsked() === 3, 'the third attempt');
+    });
+
+    it('should end an attempt that has no state in 10 s, and open the stream once flux-upnpd gives one', async () => {
+      fake.withholdState = true;
+      await fake.listen();
+      await start();
+      await until(() => streamsAsked() === 1, 'the first attempt');
+
+      await clock.tickAsync(9999);
+      expect(clock.countTimers(), 'the attempt still waiting').to.equal(1);
+      await clock.tickAsync(1);
+      await until(() => clock.countTimers() === 1 && streamsAsked() === 1, 'the attempt ended, the next timed');
+
+      fake.withholdState = false;
+      await clock.tickAsync(1000);
+      await until(() => streamsAsked() === 2, 'the next attempt');
+      await upnpd.whenStated();
+      expect(upnpd.upnpOn()).to.equal(true);
+    });
+
+    it('should answer a map and send no set while a socket takes the connection and never answers, and wait no longer than an attempt', async () => {
+      const silent = net.createServer(() => {});
+      await new Promise((resolve) => { silent.listen(socket, resolve); });
+      try {
+        await start();
+        const mapped = upnpd.map(31000, 'Flux_App_x', ['tcp']);
+        const opened = upnpd.openDesired();
+
+        await clock.tickAsync(10_000);
+
+        expect(await mapped).to.include({ ok: false, failure: 'stopped' });
+        await opened;
+      } finally {
+        upnpd.stop();
+        await new Promise((resolve) => { silent.close(resolve); });
+      }
     });
 
     it('should open a stream again at once after one that lived, and start the backoff again', async () => {

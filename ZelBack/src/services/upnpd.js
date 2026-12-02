@@ -33,6 +33,10 @@ const log = require('../lib/log');
 const fluxEventBus = require('./utils/fluxEventBus');
 
 const REQUEST_TIMEOUT_MS = 10_000;
+// An attempt to open the event stream that has had no state from flux-upnpd in this long ends,
+// and the backoff starts the next: a socket that takes the connection and never answers (a
+// flux-upnpd that hangs, its socket still held) holds nothing waiting on it.
+const STREAM_OPEN_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 // The failures that are the router's own: no answer, or a refusal. A port another host holds, a
 // node leaving its address and a mapper that stopped are not.
 const ROUTER_FAILURES = new Set(['unanswered', 'refused']);
@@ -73,6 +77,8 @@ let desiredOpened;
 let whenOpen = new Promise((resolve) => { desiredOpened = resolve; });
 let desiredQueued = false;
 let lane = Promise.resolve();
+// Ends the attempt to open a stream that is under way, if one is.
+let endAttempt = null;
 // The waiter of each ticket, and the ends that arrived before their POST was answered.
 const waiters = new Map();
 const ended = new Map();
@@ -326,14 +332,26 @@ function connect() {
   attemptStartedMs = monotonicMs();
   connecting = new Promise((resolve) => {
     let answered = false;
+    let req = null;
     const answer = (open) => {
       if (answered) return;
       answered = true;
+      // eslint-disable-next-line no-use-before-define
+      clearTimeout(deadline);
+      endAttempt = null;
       connecting = null;
       resolve(open);
       if (!open) attemptEnded();
     };
-    const req = http.get({ socketPath: socket, path: '/events', agent: false }, (res) => {
+    endAttempt = () => {
+      answer(false);
+      req?.destroy();
+    };
+    const deadline = setTimeout(() => {
+      log.warn(`flux-upnpd - no state on its event stream within ${STREAM_OPEN_TIMEOUT_MS} ms; trying again`);
+      endAttempt();
+    }, STREAM_OPEN_TIMEOUT_MS);
+    req = http.get({ socketPath: socket, path: '/events', agent: false }, (res) => {
       if (res.statusCode !== 200) {
         res.resume();
         res.on('end', () => { req.destroy(); });
@@ -430,6 +448,7 @@ function stop() {
   dirWatch = null;
   const open = stream;
   socket = null;
+  endAttempt?.();
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
   attemptStartedMs = null;
