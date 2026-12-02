@@ -153,13 +153,14 @@ describe('upnpd tests', () => {
     it('should end an attempt that has no state in 10 s, and open the stream once flux-upnpd gives one', async () => {
       fake.withholdState = true;
       await fake.listen();
-      await start();
+      const first = start();
       await until(() => streamsAsked() === 1, 'the first attempt');
 
       await clock.tickAsync(9999);
       expect(clock.countTimers(), 'the attempt still waiting').to.equal(1);
       await clock.tickAsync(1);
-      await until(() => clock.countTimers() === 1 && streamsAsked() === 1, 'the attempt ended, the next timed');
+      expect(await first, 'the first attempt opened no stream').to.equal(false);
+      await until(() => clock.countTimers() === 1 && streamsAsked() === 1, 'the next attempt timed');
 
       fake.withholdState = false;
       await clock.tickAsync(1000);
@@ -169,19 +170,22 @@ describe('upnpd tests', () => {
     });
 
     it('should answer a map and send no set while a socket takes the connection and never answers, and wait no longer than an attempt', async () => {
-      const silent = net.createServer(() => {});
+      const taken = new Set();
+      const silent = net.createServer((connection) => { taken.add(connection); });
       await new Promise((resolve) => { silent.listen(socket, resolve); });
       try {
-        await start();
+        const first = start();
         const mapped = upnpd.map(31000, 'Flux_App_x', ['tcp']);
         const opened = upnpd.openDesired();
 
         await clock.tickAsync(10_000);
 
+        expect(await first, 'the attempt opened no stream').to.equal(false);
         expect(await mapped).to.include({ ok: false, failure: 'stopped' });
         await opened;
       } finally {
         upnpd.stop();
+        taken.forEach((connection) => connection.destroy());
         await new Promise((resolve) => { silent.close(resolve); });
       }
     });
