@@ -337,14 +337,25 @@ describe('peerIdentityService', () => {
       expect(result.verdict).to.equal(IdentityVerdict.UNVERIFIABLE);
     });
 
-    it('is UNREACHABLE, and asked again a minute on, for a node that does not know its collateral yet', async () => {
+    // A node that does not know its collateral says where it stands on every call.
+    it('is STARTING for a node starting, and asked again at the next call', async () => {
       const post = sinon.stub(axios, 'post').rejects(Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }));
 
       const result = await peerIdentityService.verifyPeer(ADDR.b);
 
-      expect(result.verdict).to.equal(IdentityVerdict.UNREACHABLE);
+      expect(result.verdict).to.equal(IdentityVerdict.STARTING);
       await peerIdentityService.verifyPeer(ADDR.b);
-      sinon.assert.calledOnce(post);
+      sinon.assert.calledTwice(post);
+    });
+
+    it('is OUT_OF_SERVICE for a node out of service, and asked again at the next call', async () => {
+      const post = sinon.stub(axios, 'post').rejects(Object.assign(new Error('Request failed with status code 403'), { response: { status: 403 } }));
+
+      const result = await peerIdentityService.verifyPeer(ADDR.b);
+
+      expect(result.verdict).to.equal(IdentityVerdict.OUT_OF_SERVICE);
+      await peerIdentityService.verifyPeer(ADDR.b);
+      sinon.assert.calledTwice(post);
     });
 
     it('is UNVERIFIABLE for a peer that refuses to say', async () => {
@@ -776,13 +787,17 @@ describe('peerIdentityService', () => {
       expect(result.mayReadUnsigned).to.equal(false);
     });
 
-    // A node that does not know its collateral yet answers: it is up, not silent.
-    it('is an answer, carrying its 503, where the node asked does not know its collateral yet, and no unsigned answer is read', async () => {
-      sinon.stub(axios, 'post').rejects(Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }));
+    // A node that does not know its collateral answers: it is up, not silent, and
+    // its answer is the caller's to read, not the identity check's to hold.
+    [503, 403].forEach((status) => {
+      it(`hands back a ${status} as the answer, asking nothing of who the node is`, async () => {
+        const post = sinon.stub(axios, 'post').rejects(Object.assign(new Error(`Request failed with status code ${status}`), { response: { status } }));
 
-      const result = await peerIdentityService.askSigned(ADDR.b, HELD, AnswerPurpose.HELD_COMPONENTS);
+        const result = await peerIdentityService.askSigned(ADDR.b, HELD, AnswerPurpose.HELD_COMPONENTS);
 
-      expect(result).to.include({ verdict: IdentityVerdict.UNVERIFIABLE, status: 503, mayReadUnsigned: false });
+        expect(result).to.include({ verdict: IdentityVerdict.UNVERIFIABLE, status, mayReadUnsigned: false });
+        sinon.assert.calledOnce(post);
+      });
     });
 
     it('does not let a verified identity vouch for a peer with no such route', async () => {

@@ -85,7 +85,14 @@ describe('daemonServiceUtils tests', () => {
     } = {}) => {
       const state = {
         cookieReads: 0, cookiePaths: [], clients: [], batches: [], parsed: 0, resolved: 0, delays: 0, portReads: 0,
+        // What getfluxnodestatus answers; each ask is counted apart from the batches.
+        status: { status: 'CONFIRMED', collateral: `COutPoint(${'ab'.repeat(32)}, 1)` },
+        statusAsks: 0,
       };
+      const ownCollateral = proxyquire('../../ZelBack/src/services/utils/ownCollateral', {
+        '../../lib/log': { info: () => {}, error: () => {} },
+        './fluxEventBus': { publish: () => {} },
+      });
       class DaemonConfig {
         constructor() { this.configElements = {}; }
 
@@ -134,6 +141,12 @@ describe('daemonServiceUtils tests', () => {
         }
 
         async runBatch(calls) {
+          if (calls.length === 1 && calls[0].method === 'getfluxnodestatus') {
+            state.statusAsks += 1;
+            return state.status instanceof Error
+              ? [{ id: 0, result: null, error: { code: -1, message: state.status.message } }]
+              : [{ id: 0, result: state.status, error: null }];
+          }
           state.batches.push(calls.map((c) => c.method));
           if (state.batchGate) await state.batchGate;
           if (state.refuse && state.refuse(this)) {
@@ -166,6 +179,7 @@ describe('daemonServiceUtils tests', () => {
       const module = proxyquire('../../ZelBack/src/services/daemonService/daemonServiceUtils', {
         '../utils/daemonConfig': { DaemonConfig },
         '../utils/fluxRpc': { FluxRpc },
+        '../utils/ownCollateral': ownCollateral,
         // The wait's poll delay is one turn of the event loop.
         '../serviceHelper': {
           ...serviceHelper,
@@ -193,10 +207,30 @@ describe('daemonServiceUtils tests', () => {
           fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/fluxos.sock` : null),
         },
       });
-      return { module, state };
+      return { module, state, ownCollateral };
     };
     const cookieA = { username: '__cookie__', password: 'a' };
     const cookieB = { username: '__cookie__', password: 'b' };
+
+    // fluxd names the node before its chain has loaded, while the calls the wait
+    // ends on are still refused.
+    it('takes the node\'s collateral from fluxd\'s status while fluxd still refuses the rest', async () => {
+      const { module, state, ownCollateral } = node();
+      state.methodFails = { getblockcount: 2 };
+      await module.waitForFluxd();
+      expect(ownCollateral.get()).to.equal(`${'ab'.repeat(32)}:1`);
+      expect(state.statusAsks, 'asked until fluxd named it, and not again').to.equal(1);
+      expect(state.batches).to.have.length(3);
+    });
+
+    it('asks fluxd\'s status again at each turn of the wait until fluxd names the node', async () => {
+      const { module, state, ownCollateral } = node();
+      state.status = new Error('This is not a Flux Node');
+      state.methodFails = { getblockcount: 2 };
+      await module.waitForFluxd();
+      expect(ownCollateral.get()).to.equal(null);
+      expect(state.statusAsks).to.equal(3);
+    });
 
     it('reads flux.conf beside a fluxd that publishes nothing and reports nothing', async () => {
       const { module, state } = node();

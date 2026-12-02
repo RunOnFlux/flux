@@ -10,7 +10,6 @@ const log = require('../lib/log');
 
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
 const DAEMON_EXPIRED_MS = config.confirmation.daemonExpiredMs;
-const OUTPOINT = /^COutPoint\(([0-9a-f]{64}), (\d+)\)$/;
 
 let daemonConfirmed = null;
 let daemonStale = false;
@@ -24,16 +23,6 @@ const confirmationStatusGate = new AsyncGate();
 const confirmationListeners = [];
 const daemonStaleListeners = [];
 const messageCapabilityListeners = [];
-
-/**
- * The collateral fluxd's status names, `<txid>:<index>`.
- * @param {object} status getzelnodestatus's answer.
- * @returns {string|null}
- */
-function collateralOf(status) {
-  const match = OUTPOINT.exec(status?.collateral ?? '');
-  return match ? `${match[1]}:${Number(match[2])}` : null;
-}
 
 /**
  * Tells the confirmation listeners the node is confirmed or not.
@@ -108,7 +97,7 @@ async function poll() {
       lastSuccessfulPoll = Date.now();
       daemonStale = false;
       daemonConfirmed = response.data?.status === 'CONFIRMED';
-      ownCollateral.set(collateralOf(response.data));
+      ownCollateral.set(ownCollateral.fromStatus(response.data));
     }
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value

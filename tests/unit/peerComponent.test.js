@@ -152,6 +152,16 @@ describe('peerComponent tests', () => {
       expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.UNKNOWN);
     });
 
+    it('reads a peer out of service as holding nothing, asking it nothing more', async () => {
+      peerIdentityService.askSigned.resolves({
+        verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE, status: 403, data: null, mayReadUnsigned: false,
+      });
+      peersAnswer({ [PEER]: { held: ['fluxdb_a'] } });
+
+      expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.NOT_RUNNING);
+      sinon.assert.notCalled(axios.get);
+    });
+
     describe('a peer that does not answer', () => {
       // This node's syncthing saw the peer after it started, and holds no live
       // connection to it for whichever folders the test names.

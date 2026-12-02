@@ -10,7 +10,7 @@ const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
 const upnpd = require('../upnpd');
-const ownCollateral = require('./ownCollateral');
+const identityWindow = require('./identityWindow');
 
 // What a caller turned away during boot is told to wait. The boot chain is
 // bounded by its own daemon and sync timeouts rather than by this number, so it
@@ -38,9 +38,6 @@ const BUSY_RETRY_AFTER_SECONDS = 10;
 // maps through UPnP is told to wait: flux-upnpd says it as it starts.
 const UPNP_RETRY_AFTER_SECONDS = 15;
 
-// What a node that does not know its collateral yet tells another node to wait:
-// fluxd's status, which names it, is read every 30 s.
-const IDENTITY_RETRY_AFTER_SECONDS = 30;
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
 const RPC_IN_WARMUP = -28;
@@ -156,17 +153,23 @@ function requireUpnpKnown(req, res, next) {
 }
 
 /**
- * Refuse a request another node signs until this node knows its collateral, which
- * fluxd names in its first answer: before that it cannot say whether a request is
- * for it, nor sign as itself.
+ * Refuse a request another node makes of this node until this node knows its
+ * collateral, which fluxd names: before that it cannot say whether a request is
+ * for it, nor sign as itself. While boot still waits for fluxd the node is
+ * starting, a 503 whose Retry-After is the time left; once it has stopped
+ * waiting the node is out of service, a 403, until fluxd names it.
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
- * @returns {*} next(), or a 503 carrying a Retry-After
+ * @returns {*} next(), a 503 carrying a Retry-After, or a 403
  */
 function requireOwnIdentity(req, res, next) {
-  if (ownCollateral.get() !== null) return next();
-  return serviceUnavailable(res, 'Node does not know its collateral yet', IDENTITY_RETRY_AFTER_SECONDS);
+  const standing = identityWindow.standing();
+  if (standing.state === 'known') return next();
+  if (standing.state === 'starting') {
+    return serviceUnavailable(res, 'Node is starting and does not know its collateral yet', standing.secondsLeft);
+  }
+  return res.status(403).json(messageHelper.createErrorMessage(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`, 'OutOfService', 403));
 }
 
 /**

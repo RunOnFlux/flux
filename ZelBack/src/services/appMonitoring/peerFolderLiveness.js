@@ -34,6 +34,9 @@ const PROBE_TIMEOUT_MS = 10 * 1000;
 // to answer this yet. Distinguished from every other status because it is the one that
 // means "ask me again", and the caller blocks a promotion on it.
 const SERVICE_UNAVAILABLE = 503;
+// What a node answers once its boot has stopped waiting for fluxd to name it: out
+// of service, holding no app.
+const OUT_OF_SERVICE = 403;
 
 // What proportion of this node's peers must still be answering before it will
 // conclude that an unreachable holder is dead rather than that it is itself cut
@@ -183,6 +186,11 @@ async function probePeer(socketAddr) {
   if (asked.status === SERVICE_UNAVAILABLE) {
     log.info(`peerFolderLiveness - ${ip} is up and not ready yet`);
     return notReady();
+  }
+  // Out of service: its boot removed every app it held.
+  if (asked.status === OUT_OF_SERVICE) {
+    log.info(`peerFolderLiveness - ${ip} is out of service and holds no folder`);
+    return readAnswer({ ready: true, folders: [] });
   }
   if (!asked.mayReadUnsigned) {
     log.info(`peerFolderLiveness - a reply from ${ip} does not prove it came from that node; nothing it holds is known`);

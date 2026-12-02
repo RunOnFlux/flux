@@ -83,6 +83,10 @@ const IdentityVerdict = Object.freeze({
   UNVERIFIABLE: 'unverifiable',
   // No answer at all.
   UNREACHABLE: 'unreachable',
+  // Up, and not knowing its collateral while boot waits for fluxd.
+  STARTING: 'starting',
+  // Up, and not knowing its collateral after boot stopped waiting for fluxd.
+  OUT_OF_SERVICE: 'outOfService',
 });
 
 const TIMEOUT_MS = config.fluxapps.peerIdentityTimeoutMs ?? 5 * 1000;
@@ -135,14 +139,20 @@ function replied(error) {
 }
 
 /**
- * Whether a reply says its node does not know who it is yet: it answers what other
- * nodes sign only once it knows its collateral (routeGuards requireOwnIdentity).
- * Such a node is not up yet, rather than one that cannot prove who it is.
+ * A node that does not know its collateral answers what other nodes ask of it
+ * with one of these (routeGuards requireOwnIdentity): it is up, and says on each
+ * call where it stands, so nothing of it is held.
+ */
+const STARTING_STATUS = 503;
+const OUT_OF_SERVICE_STATUS = 403;
+
+/**
+ * Whether a reply is a node saying it is starting or out of service.
  * @param {Error} error
  * @returns {boolean}
  */
-function identityUnknown(error) {
-  return error.response?.status === 503;
+function saysWhereItStands(error) {
+  return [STARTING_STATUS, OUT_OF_SERVICE_STATUS].includes(error.response?.status);
 }
 
 /**
@@ -477,7 +487,8 @@ async function askIdentity(dialled) {
       maxBodyLength: MAX_ANSWER_BYTES,
     });
   } catch (error) {
-    if (identityUnknown(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: 'does not know its collateral yet' };
+    if (error.response?.status === STARTING_STATUS) return { verdict: IdentityVerdict.STARTING, reason: 'starting' };
+    if (error.response?.status === OUT_OF_SERVICE_STATUS) return { verdict: IdentityVerdict.OUT_OF_SERVICE, reason: 'out of service' };
     // A status is an answer from something alive that cannot say who it is:
     // a node too old for the endpoint answers 404.
     if (error.response) {
@@ -522,7 +533,8 @@ async function askAndRecord(dialled) {
   } catch (error) {
     result = { verdict: IdentityVerdict.UNVERIFIABLE, reason: error.message };
   }
-  recordVerdict(dialled, result);
+  // A node starting or out of service says so on every call.
+  if (TTL_MS[result.verdict] !== undefined) recordVerdict(dialled, result);
   return result;
 }
 
@@ -610,6 +622,11 @@ async function askSigned(socketAddress, path, purpose, body = {}, options = {}) 
   } catch (error) {
     if (!replied(error)) return { verdict: IdentityVerdict.UNREACHABLE, reason: error.message };
     if (!error.response) return { verdict: IdentityVerdict.UNVERIFIABLE, reason: error.message, mayReadUnsigned: false };
+    if (saysWhereItStands(error)) {
+      return {
+        verdict: IdentityVerdict.UNVERIFIABLE, status: error.response.status, data: error.response.data, mayReadUnsigned: false,
+      };
+    }
     return unprovenReply(dialled, { status: error.response.status, data: error.response.data });
   }
 

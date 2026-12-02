@@ -195,6 +195,17 @@ describe('peerFolderLiveness', () => {
       sinon.assert.notCalled(axiosMock.get);
     });
 
+    it('reads a peer out of service as ready and holding no folder, asking it nothing more', async () => {
+      axiosMock.post.rejects(Object.assign(new Error('Request failed with status code 403'), { response: { status: 403 } }));
+
+      const liveness = createPeerFolderLiveness();
+      const answer = await liveness.read('10.0.0.2:16127');
+
+      expect(answer).to.include({ ready: true });
+      expect(answer.folders).to.deep.equal([]);
+      sinon.assert.notCalled(axiosMock.get);
+    });
+
     // The answer is signed whether or not the request is: the peer proves who it is
     // to anyone who asks, and withholds only `holding`.
     it('asks unsigned, for a signed answer, when this node cannot sign as itself', async () => {

@@ -35,6 +35,20 @@ describe('ownCollateral', () => {
     expect(ownCollateral.get()).to.equal(A);
   });
 
+  it('reads the collateral fluxd\'s status names, whatever the status', () => {
+    expect(ownCollateral.fromStatus({ status: 'expired', collateral: `COutPoint(${'ab'.repeat(32)}, 1)` })).to.equal(A);
+    expect(ownCollateral.fromStatus({ status: 'CONFIRMED' })).to.equal(null);
+    expect(ownCollateral.fromStatus(null)).to.equal(null);
+  });
+
+  it('tells its known listeners once, as it first becomes known', () => {
+    const known = sinon.spy();
+    ownCollateral.onKnown(known);
+    ownCollateral.set(A);
+    ownCollateral.set(B);
+    sinon.assert.calledOnceWithExactly(known, A);
+  });
+
   it('tells its change listeners when fluxd names another, and not as it first becomes known', () => {
     const changed = sinon.spy();
     ownCollateral.onChange(changed);

@@ -32,7 +32,7 @@ const {
   requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
-const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
+const identityWindow = require('../../ZelBack/src/services/utils/identityWindow');
 const upnpd = require('../../ZelBack/src/services/upnpd');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -280,20 +280,31 @@ describe('routeGuards', () => {
       return request(server).post(path);
     };
 
-    it('refuses until the node knows its collateral', async () => {
-      sinon.stub(ownCollateral, 'get').returns(null);
+    it('answers 503 while the node is starting, with the time left before boot stops waiting for fluxd', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'starting', secondsLeft: 217 });
 
       const res = await post('/flux/identity');
 
       expect(res.status).to.equal(503);
-      expect(res.headers['retry-after']).to.equal('30');
-      expect(res.body.data.message).to.equal('Node does not know its collateral yet');
+      expect(res.headers['retry-after']).to.equal('217');
+      expect(res.body.data.message).to.equal('Node is starting and does not know its collateral yet');
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('answers 403 once boot has stopped waiting for fluxd, and says it is out of service', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+
+      const res = await post('/flux/identity');
+
+      expect(res.status).to.equal(403);
+      expect(res.headers['retry-after']).to.equal(undefined);
+      expect(res.body.data.message).to.equal(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`);
       expect(handlerCalls).to.equal(0);
     });
 
     // Not on the peer door: a node fluxd no longer confirms still answers as itself.
     it('answers once the node knows its collateral, whether or not it accepts peers', async () => {
-      sinon.stub(ownCollateral, 'get').returns(`${'ab'.repeat(32)}:1`);
+      sinon.stub(identityWindow, 'standing').returns({ state: 'known' });
       const accepting = peerManager.acceptingConnections;
       peerManager.acceptingConnections = false;
       let res;

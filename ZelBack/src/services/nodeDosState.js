@@ -40,6 +40,7 @@ const StickyDosOwner = Object.freeze({
   IP_CHANGES: 'ipChanges',
   UPNP_ROUTER: 'upnpRouter',
   DOS_RECURRENCE: 'dosRecurrence',
+  IDENTITY: 'identity',
 });
 
 // owner -> reason, rather than one slot. A single slot cannot express two
