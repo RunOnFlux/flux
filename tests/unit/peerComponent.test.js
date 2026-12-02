@@ -141,21 +141,13 @@ describe('peerComponent tests', () => {
       expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.NOT_RUNNING);
     });
 
-    // A peer not on the network yet answers 503 to the signed question and to
-    // the identity check alike. Its syncthing shows no connection, as a peer
-    // whose boot is held has none: only its answer keeps the app from a second
-    // writer.
+    // A 503 to the signed question is the peer saying it cannot answer yet:
+    // nothing it says unsigned stands in for that answer.
     it('does not free the app while a peer answers that it cannot say yet what it holds', async () => {
       peerIdentityService.askSigned.resolves({
-        verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE, status: 503, data: null, mayReadUnsigned: false,
+        verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE, status: 503, data: null, mayReadUnsigned: true,
       });
-      sinon.stub(axios, 'get').rejects(new Error('connect ECONNREFUSED'));
-      sinon.stub(syncthingService, 'getConfigDevices').resolves([{ name: PEER, deviceID: 'PEERDEVICE' }]);
-      sinon.stub(syncthingService, 'getDbCompletion').resolves({ remoteState: 'notSharing' });
-      sinon.stub(syncthingService, 'getDeviceStats').resolves({ PEERDEVICE: { lastSeen: '2026-10-16T10:00:00Z' } });
-      sinon.stub(syncthingService, 'getSystemStatus').resolves({ startTime: '2026-10-16T09:00:00Z' });
-      sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
-      globalState.syncthingDevicesIDCache.clear();
+      peersAnswer({ [PEER]: { held: [] } });
 
       expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.UNKNOWN);
     });
