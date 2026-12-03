@@ -24,42 +24,54 @@ describe('daemonServiceAddressRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should return transactions\' ids for specified address(es)', async () => {
-      daemonServiceUtilsStub.resolves('success');
-      const params = {
-        addresses: '12QSasdfggYy4sditOpQzsee',
-        start: 1670654443,
-        end: 167068000,
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
+    async function post(body) {
+      const mockStream = requestWithBody(JSON.stringify(body));
       const res = generateResponse();
-
       await daemonServiceAddressRpcs.getAddressTxids(mockStream, res);
-
-      // await because of the async nature of the request processing
       await serviceHelper.delay(150);
+      return res;
+    }
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [params]);
+    it('asks for the transaction ids of one address within a block range', async () => {
+      daemonServiceUtilsStub.resolves('success');
+
+      const res = await post({ addresses: ['t1abc'], start: 3159931, end: 3159954 });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [{ addresses: ['t1abc'], start: 3159931, end: 3159954 }]);
       sinon.assert.calledOnceWithExactly(res.json, 'success');
     });
 
-    it('should call rpc even without parameters', async () => {
-      daemonServiceUtilsStub.resolves('NoParamsGiven');
-      const params = {
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-      const res = generateResponse();
+    it('takes one address given as a string', async () => {
+      daemonServiceUtilsStub.resolves('success');
 
-      await daemonServiceAddressRpcs.getAddressTxids(mockStream, res);
+      await post({ addresses: 't1abc', start: 1, end: 10001 });
 
-      // await because of the async nature of the request processing
-      await serviceHelper.delay(150);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [{ addresses: ['t1abc'], start: 1, end: 10001 }]);
+    });
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [{ addresses: undefined }]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParamsGiven');
+    it('refuses more than one address', async () => {
+      const res = await post({ addresses: ['t1abc', 't1def'], start: 1, end: 2 });
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
+    });
+
+    [
+      ['no range', {}],
+      ['a start without an end', { start: 5 }],
+      ['a start of zero, which fluxd reads as the whole history', { start: 0, end: 5 }],
+      ['an end before its start', { start: 10, end: 5 }],
+      ['a range longer than 10000 blocks', { start: 1, end: 10002 }],
+      ['heights that are not whole numbers', { start: 1.5, end: 3 }],
+    ].forEach(([what, range]) => {
+      it(`refuses ${what}`, async () => {
+        const res = await post({ addresses: ['t1abc'], ...range });
+
+        sinon.assert.notCalled(daemonServiceUtilsStub);
+        expect(res.json.firstCall.args[0].status).to.equal('error');
+      });
     });
   });
-
   describe('getSingleAddresssTxids tests', () => {
     let daemonServiceUtilsStub;
 
@@ -71,76 +83,56 @@ describe('daemonServiceAddressRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should execute RPC if parameters are passed in params, no response passed', async () => {
-      const req = {
-        params: {
-          address: '12QSasdfggYy4sditOpQzsee',
-          start: 1670654443,
-          end: 167068000,
-        },
-      };
-      daemonServiceUtilsStub.returns('success');
-      const expectedParams = {
-        addresses: [req.params.address],
-        start: req.params.start,
-        end: req.params.end,
-      };
+    it('takes the address and range from the path, no response passed', async () => {
+      const req = { params: { address: 't1abc', start: '3159931', end: '3159954' } };
+      daemonServiceUtilsStub.resolves('success');
 
       const result = await daemonServiceAddressRpcs.getSingleAddresssTxids(req);
 
       expect(result).to.eql('success');
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [expectedParams]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [{ addresses: ['t1abc'], start: 3159931, end: 3159954 }]);
     });
 
-    it('should execute RPC if parameters are passed in query, response passed', async () => {
-      const req = {
-        params: {
-          test: 'test',
-        },
-        query: {
-          address: '12QSasdfggYy4sditOpQzsee',
-          start: 1670654443,
-          end: 167068000,
-        },
-      };
-      daemonServiceUtilsStub.returns('success');
-      const expectedParams = {
-        addresses: [req.query.address],
-        start: req.query.start,
-        end: req.query.end,
-      };
+    it('takes the address and range from the query, response passed', async () => {
+      const req = { params: {}, query: { address: 't1abc', start: '100', end: '135' } };
+      daemonServiceUtilsStub.resolves('success');
       const res = generateResponse();
 
       const result = await daemonServiceAddressRpcs.getSingleAddresssTxids(req, res);
 
       expect(result).to.eql('success');
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [expectedParams]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [{ addresses: ['t1abc'], start: 100, end: 135 }]);
       sinon.assert.calledOnceWithExactly(res.json, 'success');
     });
 
-    it('should execute RPC if no params are given', async () => {
-      const req = {
-        params: {
-          test: 'test',
-        },
-        query: {
-          test2: 'test2',
-        },
-      };
-      daemonServiceUtilsStub.returns('NoParams');
-      const expectedParams = {
-        addresses: [req.query.address],
-      };
+    it('refuses a request without a range', async () => {
+      const req = { params: { address: 't1abc' }, query: {} };
       const res = generateResponse();
 
       const result = await daemonServiceAddressRpcs.getSingleAddresssTxids(req, res);
 
-      expect(result).to.eql('NoParams');
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddresstxids', [expectedParams]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParams');
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(result.status).to.equal('error');
+    });
+
+    it('refuses a range longer than 10000 blocks', async () => {
+      const req = { params: { address: 't1abc', start: '1', end: '10002' }, query: {} };
+
+      const result = await daemonServiceAddressRpcs.getSingleAddresssTxids(req);
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(result.status).to.equal('error');
+    });
+
+    it('refuses a request without an address', async () => {
+      const req = { params: { start: '1', end: '2' }, query: {} };
+
+      const result = await daemonServiceAddressRpcs.getSingleAddresssTxids(req);
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(result.status).to.equal('error');
     });
   });
-
   describe('getAddressBalance tests', () => {
     let daemonServiceUtilsStub;
 
@@ -152,40 +144,48 @@ describe('daemonServiceAddressRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should call getAddressBalance rpc', async () => {
-      daemonServiceUtilsStub.resolves('success');
-      const params = {
-        addresses: '12QSasdfggYy4sditOpQzsee',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
+    async function post(body) {
+      const mockStream = requestWithBody(JSON.stringify(body));
       const res = generateResponse();
-
       await daemonServiceAddressRpcs.getAddressBalance(mockStream, res);
-
-      // await because of the async nature of the request processing
       await serviceHelper.delay(150);
+      return res;
+    }
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressbalance', [params]);
+    it('asks for up to 10 addresses', async () => {
+      daemonServiceUtilsStub.resolves('success');
+      const addresses = Array.from({ length: 10 }, (_, i) => `t1addr${i}`);
+
+      const res = await post({ addresses });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressbalance', [{ addresses }]);
       sinon.assert.calledOnceWithExactly(res.json, 'success');
     });
 
-    it('should call rpc even without parameters', async () => {
-      daemonServiceUtilsStub.resolves('NoParamsGiven');
-      const params = {
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-      const res = generateResponse();
+    it('takes one address given as a string', async () => {
+      daemonServiceUtilsStub.resolves('success');
 
-      await daemonServiceAddressRpcs.getAddressBalance(mockStream, res);
+      await post({ addresses: 't1abc' });
 
-      // await because of the async nature of the request processing
-      await serviceHelper.delay(150);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressbalance', [{ addresses: ['t1abc'] }]);
+    });
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressbalance', [{ addresses: undefined }]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParamsGiven');
+    it('refuses more than 10 addresses', async () => {
+      const addresses = Array.from({ length: 11 }, (_, i) => `t1addr${i}`);
+
+      const res = await post({ addresses });
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
+    });
+
+    it('refuses a request without addresses', async () => {
+      const res = await post({});
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
     });
   });
-
   describe('getSingleAddressBalance tests', () => {
     let daemonServiceUtilsStub;
 
@@ -260,152 +260,6 @@ describe('daemonServiceAddressRpcs tests', () => {
     });
   });
 
-  describe('getAddressDeltas tests', () => {
-    let daemonServiceUtilsStub;
-
-    beforeEach(() => {
-      daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
-    });
-
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should call getAddressDeltas rpc', async () => {
-      daemonServiceUtilsStub.resolves('success');
-      const params = {
-        addresses: '12QSasdfggYy4sditOpQzsee',
-        start: 1670654443,
-        end: 167068000,
-        chaininfo: true,
-      };
-
-      const expectedParams = {
-        addresses: '12QSasdfggYy4sditOpQzsee',
-        start: 1670654443,
-        end: 167068000,
-        chainInfo: true,
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-      const res = generateResponse();
-
-      await daemonServiceAddressRpcs.getAddressDeltas(mockStream, res);
-
-      // await because of the async nature of the request processing
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressdeltas', [expectedParams]);
-      sinon.assert.calledOnceWithExactly(res.json, 'success');
-    });
-
-    it('should call rpc even without parameters', async () => {
-      daemonServiceUtilsStub.resolves('NoParamsGiven');
-      const params = {
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-      const res = generateResponse();
-
-      await daemonServiceAddressRpcs.getAddressDeltas(mockStream, res);
-
-      // await because of the async nature of the request processing
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressdeltas', [{
-        addresses: undefined,
-      }]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParamsGiven');
-    });
-  });
-
-  describe('getSingleAddressDeltas tests', () => {
-    let daemonServiceUtilsStub;
-
-    beforeEach(() => {
-      daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'executeCall');
-    });
-
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should execute RPC if parameters are passed in params, response passed', async () => {
-      const req = {
-        params: {
-          address: '12QSasdfggYy4sditOpQzsee',
-          start: 1670654443,
-          end: 167068000,
-          chaininfo: true,
-        },
-      };
-      daemonServiceUtilsStub.returns('success');
-      const expectedParams = {
-        addresses: [req.params.address],
-        start: req.params.start,
-        end: req.params.end,
-        chainInfo: req.params.chaininfo,
-      };
-
-      const res = generateResponse();
-      await daemonServiceAddressRpcs.getSingleAddressDeltas(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, 'success');
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressdeltas', [expectedParams]);
-    });
-
-    it('should execute RPC if parameters are passed in query, response passed', async () => {
-      const req = {
-        params: {
-          test: 'test',
-        },
-        query: {
-          address: '12QSasdfggYy4sditOpQzsee',
-          start: 1670654443,
-          end: 167068000,
-          chaininfo: true,
-        },
-      };
-      daemonServiceUtilsStub.returns('success');
-      const expectedParams = {
-        addresses: [req.query.address],
-        start: req.query.start,
-        end: req.query.end,
-        chainInfo: req.query.chaininfo,
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceAddressRpcs.getSingleAddressDeltas(req, res);
-
-      expect(result).to.eql('success');
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressdeltas', [expectedParams]);
-      sinon.assert.calledOnceWithExactly(res.json, 'success');
-    });
-
-    it('should execute RPC if no params are given', async () => {
-      const req = {
-        params: {
-          test: 'test',
-        },
-        query: {
-          test2: 'test2',
-        },
-      };
-      daemonServiceUtilsStub.returns('NoParams');
-      const expectedParams = {
-        addresses: [req.query.address],
-        start: req.query.start,
-        end: req.query.end,
-        chainInfo: req.query.chaininfo,
-      };
-      const res = generateResponse();
-
-      const result = await daemonServiceAddressRpcs.getSingleAddressDeltas(req, res);
-
-      expect(result).to.eql('NoParams');
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressdeltas', [{ addresses: expectedParams.addresses }]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParams');
-    });
-  });
-
   describe('getAddressUtxos tests', () => {
     let daemonServiceUtilsStub;
 
@@ -417,41 +271,48 @@ describe('daemonServiceAddressRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should call getAddressDeltas rpc', async () => {
-      daemonServiceUtilsStub.resolves('success');
-      const params = {
-        addresses: '12QSasdfggYy4sditOpQzsee',
-        chainInfo: true,
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
+    async function post(body) {
+      const mockStream = requestWithBody(JSON.stringify(body));
       const res = generateResponse();
-
       await daemonServiceAddressRpcs.getAddressUtxos(mockStream, res);
-
-      // await because of the async nature of the request processing
       await serviceHelper.delay(150);
+      return res;
+    }
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressutxos', [params]);
+    it('asks for up to 10 addresses', async () => {
+      daemonServiceUtilsStub.resolves('success');
+      const addresses = Array.from({ length: 10 }, (_, i) => `t1addr${i}`);
+
+      const res = await post({ addresses, chainInfo: true });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressutxos', [{ addresses, chainInfo: true }]);
       sinon.assert.calledOnceWithExactly(res.json, 'success');
     });
 
-    it('should call rpc even without parameters', async () => {
-      daemonServiceUtilsStub.resolves('NoParamsGiven');
-      const params = {
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-      const res = generateResponse();
+    it('takes one address given as a string', async () => {
+      daemonServiceUtilsStub.resolves('success');
 
-      await daemonServiceAddressRpcs.getAddressUtxos(mockStream, res);
+      await post({ addresses: 't1abc', chainInfo: true });
 
-      // await because of the async nature of the request processing
-      await serviceHelper.delay(150);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressutxos', [{ addresses: ['t1abc'], chainInfo: true }]);
+    });
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressutxos', [{ addresses: undefined, chainInfo: undefined }]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParamsGiven');
+    it('refuses more than 10 addresses', async () => {
+      const addresses = Array.from({ length: 11 }, (_, i) => `t1addr${i}`);
+
+      const res = await post({ addresses });
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
+    });
+
+    it('refuses a request without addresses', async () => {
+      const res = await post({});
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
     });
   });
-
   describe('getSingleAddressUtxos tests', () => {
     let daemonServiceUtilsStub;
 
@@ -542,40 +403,48 @@ describe('daemonServiceAddressRpcs tests', () => {
       sinon.restore();
     });
 
-    it('should call getAddressMempool rpc', async () => {
-      daemonServiceUtilsStub.resolves('success');
-      const params = {
-        addresses: '12QSasdfggYy4sditOpQzsee',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
+    async function post(body) {
+      const mockStream = requestWithBody(JSON.stringify(body));
       const res = generateResponse();
-
       await daemonServiceAddressRpcs.getAddressMempool(mockStream, res);
-
-      // await because of the async nature of the request processing
       await serviceHelper.delay(150);
+      return res;
+    }
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressmempool', [params]);
+    it('asks for up to 10 addresses', async () => {
+      daemonServiceUtilsStub.resolves('success');
+      const addresses = Array.from({ length: 10 }, (_, i) => `t1addr${i}`);
+
+      const res = await post({ addresses });
+
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressmempool', [{ addresses }]);
       sinon.assert.calledOnceWithExactly(res.json, 'success');
     });
 
-    it('should call rpc even without parameters', async () => {
-      daemonServiceUtilsStub.resolves('NoParamsGiven');
-      const params = {
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-      const res = generateResponse();
+    it('takes one address given as a string', async () => {
+      daemonServiceUtilsStub.resolves('success');
 
-      await daemonServiceAddressRpcs.getAddressMempool(mockStream, res);
+      await post({ addresses: 't1abc' });
 
-      // await because of the async nature of the request processing
-      await serviceHelper.delay(150);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressmempool', [{ addresses: ['t1abc'] }]);
+    });
 
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getaddressmempool', [{ addresses: undefined }]);
-      sinon.assert.calledOnceWithExactly(res.json, 'NoParamsGiven');
+    it('refuses more than 10 addresses', async () => {
+      const addresses = Array.from({ length: 11 }, (_, i) => `t1addr${i}`);
+
+      const res = await post({ addresses });
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
+    });
+
+    it('refuses a request without addresses', async () => {
+      const res = await post({});
+
+      sinon.assert.notCalled(daemonServiceUtilsStub);
+      expect(res.json.firstCall.args[0].status).to.equal('error');
     });
   });
-
   describe('getSingleAddressMempool tests', () => {
     let daemonServiceUtilsStub;
 
