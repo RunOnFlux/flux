@@ -77,9 +77,9 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-22.04]
-        # The oldest Node the fleet runs, so a feature newer than it fails here first.
+        # The oldest Node and MongoDB the fleet runs, so a feature newer than either fails here first.
         node-version: [24.14.1]
-        mongodb-version: ['7.0']
+        mongodb-version: ['8.0.20']
 
     services:
       mongodb:
