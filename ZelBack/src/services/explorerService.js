@@ -1434,49 +1434,6 @@ async function getAllAddresses(req, res) {
 }
 
 /**
- * To get all UTXOs for a specific address.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function getAddressUtxos(req, res) {
-  try {
-    let { address } = req?.params || {}; // we accept both help/command and help?command=getinfo
-    address = address || req?.query?.address;
-    if (!address) {
-      throw new Error('No address provided');
-    }
-    const daemonRequest = {
-      params: {
-        address,
-      },
-      query: {},
-    };
-    const insightResult = await daemonServiceAddressRpcs.getSingleAddressUtxos(daemonRequest);
-    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-    const curHeight = syncStatus.data.height;
-    const utxos = [];
-    insightResult.data.forEach((utxo) => {
-      const adjustedUtxo = {
-        address: utxo.address,
-        txid: utxo.txid,
-        vout: utxo.outputIndex,
-        height: utxo.height,
-        satoshis: utxo.satoshis,
-        scriptPubKey: utxo.script,
-        confirmations: curHeight - utxo.height, // HERE DIFFERS, insight more compatible with zelcore as coinbase is spendable after 100
-      };
-      utxos.push(adjustedUtxo);
-    });
-    const resMessage = messageHelper.createDataMessage(utxos);
-    res.json(resMessage);
-  } catch (error) {
-    log.error(error);
-    const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
-    res.json(errMessage);
-  }
-}
-
-/**
  * To get UTXOs for a specific Fusion/Coinbase address.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -1497,13 +1454,21 @@ async function getAddressTransactions(req, res) {
     if (!address) {
       throw new Error('No address provided');
     }
+    const start = req.params.start ?? req.query?.start;
+    const end = req.params.end ?? req.query?.end;
     const daemonRequest = {
       params: {
         address,
+        start,
+        end,
       },
       query: {},
     };
     const insightResult = await daemonServiceAddressRpcs.getSingleAddresssTxids(daemonRequest);
+    if (insightResult.status !== 'success') {
+      res.json(insightResult);
+      return;
+    }
     const txids = insightResult.data.reverse(); // from newest txid to lastest [{txid:'abc'}, {txid: 'efg'}]
     const txidsOK = [];
     txids.forEach((txid) => {
@@ -1777,7 +1742,6 @@ module.exports = {
   getAllUtxos,
   getAllAddressesWithTransactions,
   getAllAddresses,
-  getAddressUtxos,
   getAddressTransactions,
   getAddressBalance,
   getScannedHeight,
