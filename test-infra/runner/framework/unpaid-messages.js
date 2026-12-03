@@ -73,17 +73,20 @@ export function pendingMessage(app, fields = {}) {
  * @returns {Promise<object>}
  */
 export async function taggedMessage(app, fields = {}) {
-  return pendingMessage(app, { clientTag: freshClientTag(), clientTagHeight: await currentTagHeight(), ...fields });
+  return unpaidMessage(app.permanentMessage, fields);
 }
 
 /**
- * A message as a client sends it, under a client tag of its own at the current
- * tag height.
- * @param {object} message
+ * A signed app message as an Arcane node relays it unpaid: under a client tag of
+ * its own at the current tag height.
+ * @param {object} message A message as app-helper's buildAppMessage builds it.
+ * @param {object} [fields]
  * @returns {Promise<object>}
  */
-export async function withClientTag(message) {
-  return { ...message, clientTag: freshClientTag(), clientTagHeight: await currentTagHeight() };
+export async function unpaidMessage(message, fields = {}) {
+  return pendingMessage({ permanentMessage: message }, {
+    clientTag: freshClientTag(), clientTagHeight: await currentTagHeight(), ...fields,
+  });
 }
 
 /**
