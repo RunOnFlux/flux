@@ -22,7 +22,9 @@ const subnet = getSubnetConfig();
 //
 // rpcFailures is the real condition rather than an imitation of it: the daemon
 // stub answers every RPC from this node with code -28, "Loading block index...",
-// which is exactly what the boot wait for fluxd loops on.
+// which is exactly what the boot wait for fluxd loops on. It names the node's
+// collateral meanwhile (namesCollateral), as fluxd does while it loads, so the node
+// knows who it is and stays in service whatever bootDaemonTimeoutMs is.
 //
 // Legacy, because the syncthing term only decides fitness on nodes whose
 // syncthing FluxOS owns. On Arcane it is carved out and this suite would pass
@@ -53,7 +55,7 @@ describe('Node health: a daemon still warming is not a syncthing fault', functio
       // fitness assertions below cannot fail, whatever the node reports.
       syncthing: 'binary',
       tickerAutostart: false,
-      rpcFailures: [subnet.nodeIp(NODE)],
+      rpcFailures: [{ ip: subnet.nodeIp(NODE), namesCollateral: true }],
       configOverrides: {
         syncthing: {
           healthWindowMs: HEALTH_WINDOW_MS,

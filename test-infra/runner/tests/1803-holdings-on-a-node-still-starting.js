@@ -23,7 +23,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // answers every RPC from that node with "Loading block index...", so its network state
 // genuinely never starts, for as long as the suite wants it. It is also the only way to
 // reach this state: a node whose list has already arrived stays ready even if the
-// daemon stops answering afterwards.
+// daemon stops answering afterwards. The stub names the node's collateral meanwhile
+// (namesCollateral), as fluxd does while it loads, so the node stays in service.
 
 const subnet = getSubnetConfig();
 
@@ -56,7 +57,7 @@ describe('holdings on a node that has not finished starting', function () {
       hookCtx: this,
       nodes: 2,
       tickerAutostart: false,
-      rpcFailures: [subnet.nodeIp(STARTING + 1)],
+      rpcFailures: [{ ip: subnet.nodeIp(STARTING + 1), namesCollateral: true }],
     });
   });
 
