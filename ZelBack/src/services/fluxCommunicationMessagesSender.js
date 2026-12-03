@@ -109,12 +109,8 @@ async function respondWithAppMessage(msgObj, peer) {
           hash: appMessage.hash,
           timestamp: appMessage.timestamp,
           signature: appMessage.signature,
-          // Compatibility shim: pre-upgrade nodes still gate enterprise messages on
-          // arcaneSender being truthy. Permanent storage doesn't retain the field, so
-          // default to true when responding from permanent. Preserve the original value
-          // when responding from temp storage. Remove once all nodes have upgraded past
-          // the check removal in messageStore.js.
-          arcaneSender: appMessage.arcaneSender ?? true,
+          // Part of what an unpaid message's admitting node signed, where it set one.
+          arcaneSender: appMessage.arcaneSender,
           // An unpaid message's client tag, the cap a submitter range granted its
           // client, and the signature of the node that admitted it over the
           // message. A permanent message has none of them.

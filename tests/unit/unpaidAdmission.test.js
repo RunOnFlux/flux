@@ -242,6 +242,15 @@ describe('unpaidAdmission tests', () => {
       expect(admission).to.deep.equal({ refused: 'its arcaneSender is not a boolean' });
     });
 
+    it('takes a tagged message that carries no arcaneSender', async () => {
+      const data = tagged();
+      delete data.arcaneSender;
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
+
+      expect(admission.refused).to.equal(undefined);
+    });
+
     it('refuses a malformed tag and a tag height that is not current', async () => {
       const malformed = tagged({ clientTag: 'AB' });
       const stale = tagged({ clientTagHeight: TAG_HEIGHT - 240 });

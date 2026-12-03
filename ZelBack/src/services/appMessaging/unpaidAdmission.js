@@ -316,7 +316,7 @@ async function admitUnpaid(message, { frame, daemonHeight }) {
 
   if (typeof clientTag !== 'string' || !TAG_PATTERN.test(clientTag)) return { refused: 'its client tag is malformed' };
   if (!tagHeightIsCurrent(clientTagHeight, daemonHeight)) return { refused: `its client tag height ${clientTagHeight} is not current` };
-  if (typeof arcaneSender !== 'boolean') return { refused: 'its arcaneSender is not a boolean' };
+  if (arcaneSender !== undefined && typeof arcaneSender !== 'boolean') return { refused: 'its arcaneSender is not a boolean' };
   if (clientTagCap !== undefined) {
     if (!Number.isInteger(clientTagCap) || clientTagCap <= 0) return { refused: 'its client cap is malformed' };
     const { largestClientCap } = unpaidAllowances.allowances();
