@@ -127,6 +127,11 @@ const inFlight = new Map();
 // turn only for its two indexed reads.
 let allowanceTurn = Promise.resolve();
 
+// How many places have left inFlight. A place leaves once its message is written,
+// refused, dropped or leaves the queue, so the store's count for some sender may
+// have grown since a read taken at a lower number.
+let placesLeft = 0;
+
 /**
  * Run a task once every earlier check and release has finished.
  * @param {function(): (Promise<*>|*)} task
@@ -185,12 +190,36 @@ function pendingCount(stored, field, value) {
  * @param {{clientTag?: string, originKey?: string}} sender
  * @returns {Promise<{byTag: string[], byKey: string[]}>}
  */
-async function storedFor({ clientTag, originKey }) {
+async function storedFor({ clientTag, originKey }, reads = null) {
+  const read = (query) => (reads ? reads.storedUnpaid(query) : storedUnpaid(query));
   const [byTag, byKey] = await Promise.all([
-    clientTag ? storedUnpaid({ clientTag }) : [],
-    originKey ? storedUnpaid({ originKey }) : [],
+    clientTag ? read({ clientTag }) : [],
+    originKey ? read({ originKey }) : [],
   ]);
   return { byTag, byKey };
+}
+
+/**
+ * Reads of the store for a run of admissions, such as one sync batch: each
+ * client's and each operator's stored messages are read once, and again only
+ * once a place has left inFlight since, when a write may have added to them.
+ * Each message admitted in the run holds a place until the run's write, so it is
+ * counted from inFlight. A stored message removed during the run is still counted
+ * until the next read, which errs towards refusing.
+ * @returns {{storedUnpaid: function(object): Promise<string[]>}} Called in turn.
+ */
+function storeReads() {
+  const reads = new Map();
+  return {
+    async storedUnpaid(query) {
+      const key = JSON.stringify(query);
+      const kept = reads.get(key);
+      if (kept && kept.placesLeft === placesLeft) return kept.hashes;
+      const hashes = await storedUnpaid(query);
+      reads.set(key, { placesLeft, hashes });
+      return hashes;
+    },
+  };
 }
 
 /**
@@ -230,11 +259,12 @@ async function overAllowance(sender) {
  * hash is written once.
  * @param {string} hash
  * @param {{clientTag: string, originKey: string}} sender
+ * @param {object|null} reads storeReads, for a run of admissions.
  * @returns {Promise<{refused: string}|{release: function(): void}>}
  */
-function reserve(hash, sender) {
+function reserve(hash, sender, reads) {
   return inTurn(async () => {
-    const stored = await storedFor(sender);
+    const stored = await storedFor(sender, reads);
     // A hash already counted, stored, held or in flight, takes no further place.
     const counted = inFlight.has(hash) || stored.byTag.includes(hash) || stored.byKey.includes(hash);
     if (!counted) {
@@ -266,7 +296,10 @@ function placeIn(hash, sender) {
       released = true;
       inTurn(() => {
         entry.holders -= 1;
-        if (entry.holders === 0) inFlight.delete(hash);
+        if (entry.holders === 0) {
+          inFlight.delete(hash);
+          placesLeft += 1;
+        }
       });
     };
   };
@@ -302,13 +335,14 @@ function placeOf(hash, fields) {
  * @param {object} options
  * @param {object} [options.frame] The frame it arrived in, when it arrived alone.
  * @param {number} options.daemonHeight
+ * @param {object} [options.reads] storeReads, when the message is one of a run.
  * @returns {Promise<{refused: string}|{fields: object, release?: function(): void,
  *   keep?: function(): function(): void}>} A tagged message that is taken holds its
  *   place in both allowances until the caller calls `release`, once the message is
  *   written, refused or let go. `keep` takes a further hold on the same place for
  *   whatever keeps the message beyond that, and returns that hold's release.
  */
-async function admitUnpaid(message, { frame, daemonHeight }) {
+async function admitUnpaid(message, { frame, daemonHeight, reads = null }) {
   const {
     clientTag, clientTagHeight, clientTagCap, arcaneSender,
   } = message;
@@ -326,7 +360,7 @@ async function admitUnpaid(message, { frame, daemonHeight }) {
   const resolved = await resolveOrigin(message, frame);
   if (resolved.refused) return { refused: resolved.refused };
 
-  const place = await reserve(message.hash, countedAgainst({ clientTag, originKey: resolved.originKey, clientTagCap }));
+  const place = await reserve(message.hash, countedAgainst({ clientTag, originKey: resolved.originKey, clientTagCap }), reads);
   if (place.refused) return { refused: place.refused };
 
   return {
@@ -365,6 +399,7 @@ async function tagSubmission(client, daemonHeight) {
 module.exports = {
   admitUnpaid,
   placeOf,
+  storeReads,
   admittedMessage,
   overAllowance,
   tagSubmission,

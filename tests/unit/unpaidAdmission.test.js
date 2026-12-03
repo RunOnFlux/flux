@@ -262,6 +262,52 @@ describe('unpaidAdmission tests', () => {
     });
   });
 
+  describe('admitUnpaid: a run of admissions', () => {
+    const operatorReads = () => dbHelper.findInDatabase.getCalls()
+      .filter(({ args: [, collection, query] }) => collection === 'temp' && query.originKey === ENTRY_KEY).length;
+    const admitInRun = (i, reads) => {
+      const data = tagged({ hash: `run${i}`, clientTag: String(i + 1).repeat(64) });
+      return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
+    };
+
+    it('reads an operator\'s stored messages once for the run', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, undefined, undefined]);
+      expect(operatorReads()).to.equal(1);
+    });
+
+    it('holds the run to the allowance by what it admitted', async () => {
+      holding({ originKey: ENTRY_KEY }, 3);
+      const reads = unpaidAdmission.storeReads();
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([
+        undefined, undefined, 'its admitting operator already has 5 unpaid app messages pending',
+      ]);
+    });
+
+    it('reads the store again once a place has left', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      const first = await admitInRun(0, reads);
+      first.release();
+      await admitInRun(1, reads);
+
+      expect(operatorReads()).to.equal(2);
+    });
+
+    it('reads the store for each message outside a run', async () => {
+      await admitInRun(0);
+      await admitInRun(1);
+
+      expect(operatorReads()).to.equal(2);
+    });
+  });
+
   describe('admitUnpaid: on a node that is not ArcaneOS', () => {
     beforeEach(() => {
       delete process.env.FLUXOS_PATH;

@@ -39,7 +39,7 @@ describe('tempMessageHold', () => {
   const loadHold = () => {
     const loadedHold = proxyquire('../../ZelBack/src/services/appMessaging/tempMessageHold', {
       './messageStore': { storeAppTemporaryMessage: (...args) => store(...args) },
-      './unpaidAdmission': { admitUnpaid: (...args) => admit(...args) },
+      './unpaidAdmission': { admitUnpaid: (...args) => admit(...args), storeReads: () => ({ run: Symbol('run') }) },
     });
     loaded.push(loadedHold);
     return loadedHold;
@@ -333,6 +333,18 @@ describe('tempMessageHold', () => {
 
       sinon.assert.notCalled(admit);
       expect(await rows.countDocuments({})).to.equal(0);
+    });
+
+    it('admits a batch with one set of store reads, and the next batch with its own', async () => {
+      admit.resolves({ fields });
+
+      await hold.hold([{ message: fresh('a'), authenticated: true }, { message: fresh('b'), authenticated: true }]);
+      await hold.hold([{ message: fresh('c'), authenticated: true }]);
+
+      const reads = admit.getCalls().map((call) => call.args[1].reads);
+      expect(reads).to.have.lengthOf(3);
+      expect(reads[0], 'one batch read the store twice').to.equal(reads[1]);
+      expect(reads[2], 'two batches shared their reads').to.not.equal(reads[0]);
     });
 
     it('admits each of a batch after the ones before it, so a batch is held to the allowance', async () => {
