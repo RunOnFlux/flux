@@ -69,13 +69,17 @@ jobs:
 
   build:
     runs-on: ${{ matrix.os }}
+    # id-token lets the Codecov upload prove which repository and run it comes from.
+    permissions:
+      contents: read
+      id-token: write
 
     strategy:
       matrix:
         os: [ubuntu-22.04]
-        # The oldest Node the fleet runs, so a feature newer than it fails here first.
+        # The oldest Node and MongoDB the fleet runs, so a feature newer than either fails here first.
         node-version: [24.14.1]
-        mongodb-version: ['7.0']
+        mongodb-version: ['8.0.20']
 
     services:
       mongodb:
@@ -106,7 +110,13 @@ jobs:
         env:
           CI: true
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v3
+        if: github.repository == 'RunOnFlux/flux'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          files: coverage/lcov.info
+          disable_search: true
+          fail_ci_if_error: true
       # Only development publishes the docs. Without the ref condition every branch build races for
       # fluxjsdocs master, so the published JSDocs are whichever branch happened to build last --
       # an unmerged feature branch as often as not.

@@ -5,7 +5,7 @@
 services:
   mongo:
     # CI's version (.github/workflows/nodejs.yml)
-    image: "mongo:7.0@sha256:8bb4442761a63a8dda452744082cdac9644b429807eb977b42324a63cef59ca4"
+    image: "mongo:8.0.20@sha256:098862b1339f031900ca66cf8fef799e616d6324fa41b9a263f2ec899552c1ef"
     init: true
     # Its data in memory: a collection or index the suite creates does not wait on
     # the host's disk, however busy the host is.

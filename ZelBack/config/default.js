@@ -225,7 +225,7 @@ module.exports = {
   // $group or $sort past the memory limit spills to disk rather than failing,
   // which the registry rebuild and the duplicate merges at boot rely on; the
   // patch level is the oldest 6.0 release the fleet runs in numbers.
-  minimumMongoDbAllowedVersion: '6.0.27',
+  minimumMongoDbAllowedVersion: '8.0.20',
   fluxTeamFluxID: net.fluxTeamFluxID,
   fluxSupportTeamFluxID: net.fluxSupportTeamFluxID,
   deterministicNodesStart: 558000,

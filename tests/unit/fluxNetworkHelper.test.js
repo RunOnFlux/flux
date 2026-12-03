@@ -1366,7 +1366,7 @@ describe('fluxNetworkHelper tests', () => {
   });
 
   describe('checkMongoDbVersionAllowed tests', () => {
-    // minimumMongoDbAllowedVersion = '6.0.27'
+    // minimumMongoDbAllowedVersion = '8.0.20'
     const { MONGODB_FLOOR } = nodeDosState.StickyDosOwner;
 
     afterEach(() => {
@@ -1375,24 +1375,24 @@ describe('fluxNetworkHelper tests', () => {
       nodeDosState.setDosMessage(null);
     });
 
-    it('allows the MongoDB the fleet runs, and the floor itself', () => {
-      ['8.0.20', '7.0.31', '6.0.27'].forEach((version) => {
+    it('allows the floor and every release above it', () => {
+      ['8.0.20', '8.0.21', '8.2.1'].forEach((version) => {
         expect(fluxNetworkHelper.checkMongoDbVersionAllowed(version), version).to.equal(true);
       });
       expect(nodeDosState.getStickyDosMessage()).to.equal(null);
     });
 
     it('takes a node below the floor out of service, and says which version it found and what to do', () => {
-      expect(fluxNetworkHelper.checkMongoDbVersionAllowed('6.0.26')).to.equal(false);
+      expect(fluxNetworkHelper.checkMongoDbVersionAllowed('7.0.31')).to.equal(false);
       const reported = fluxNetworkHelper.getDOSState().data;
-      expect(reported.dosMessage).to.include('6.0.27');
-      expect(reported.dosMessage).to.include('6.0.26');
+      expect(reported.dosMessage).to.include('8.0.20');
+      expect(reported.dosMessage).to.include('7.0.31');
       expect(reported.dosMessage).to.include('restart FluxOS');
       expect(reported.dosState).to.equal(100);
     });
 
-    it('refuses every release below the floor the fleet still runs, and a pre-release of the floor', () => {
-      ['4.4.29', '4.4.18', '6.0.26', '6.0.27-rc0'].forEach((version) => {
+    it('refuses every release below the floor, and a pre-release of the floor', () => {
+      ['6.0.27', '7.0.31', '8.0.19', '8.0.20-rc0'].forEach((version) => {
         nodeDosState.clearStickyDos(MONGODB_FLOOR);
         expect(fluxNetworkHelper.checkMongoDbVersionAllowed(version), version).to.equal(false);
       });
