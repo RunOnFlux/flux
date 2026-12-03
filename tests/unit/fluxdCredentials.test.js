@@ -97,7 +97,7 @@ describe('fluxdCredentials tests', () => {
 
     it('refuses a file it cannot read, naming the file and why', async () => {
       await fs.mkdir(file());
-      await expect(fluxdCredentials.readFluxdRpcPort(file())).to.be.rejectedWith(`${file()} cannot be read: EISDIR`);
+      await expect(fluxdCredentials.readPublished(file())).to.be.rejectedWith(`${file()} cannot be read: EISDIR`);
     });
   });
 
