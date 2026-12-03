@@ -521,6 +521,112 @@ describe('route wiring', () => {
     });
   });
 
+  // Public daemon queries share fluxd's call slots with the node's own work. One limit, shared by
+  // every public daemon route, keeps them to fewer places than there are slots.
+  describe('public daemon queries', () => {
+    const explorerAddressRoutes = ['/explorer/balance/:address?', '/explorer/transactions/:address?/:start?/:end?'];
+    const isPublicDaemonQuery = (route) => route.auth.privilege === PUBLIC
+      && (route.path.startsWith('/daemon/') || explorerAddressRoutes.includes(route.path));
+    const recorded = (route) => table.find((entry) => entry.path === route.path && entry.method === route.method);
+    const limitOf = (chain) => chain.find((fn) => fn && fn.name === 'limitConcurrent');
+
+    let server;
+    let url;
+    let held;
+
+    async function serveRoutes(routePaths) {
+      held = [];
+      const app = express();
+      routePaths.forEach((routePath) => {
+        const route = table.find((entry) => entry.path === routePath && entry.method === 'get');
+        expect(route, `${routePath} is not registered as a GET`).to.not.equal(undefined);
+        app.get(routePath, ...route.chain.slice(0, -1), function holdRequest(req, res) {
+          held.push(res);
+        });
+      });
+      server = http.createServer(app);
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      url = `http://127.0.0.1:${server.address().port}`;
+    }
+
+    afterEach(async () => {
+      if (!server) return;
+      const released = held.map((res) => once(res, 'close'));
+      server.closeAllConnections();
+      server.close();
+      await Promise.all([...released, once(server, 'close')]);
+      server = undefined;
+      clearCache();
+    });
+
+    function open(requestPath, from) {
+      const req = http.get(`${url}${requestPath}`, { localAddress: from });
+      req.answered = new Promise((resolve) => {
+        req.on('response', function readStatus(res) {
+          res.resume();
+          resolve(res.statusCode);
+        });
+      });
+      req.on('error', () => {});
+      return req;
+    }
+
+    async function untilHeld(count) {
+      const deadline = Date.now() + 1000;
+      while (held.length < count && Date.now() < deadline) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setTimeout(resolve, 5); });
+      }
+      expect(held).to.have.lengthOf(count);
+    }
+
+    it('every public daemon route waits for a place in one shared limit, after its cache', () => {
+      const routes = routeTable.filter(isPublicDaemonQuery).map(recorded);
+      expect(routes.length).to.be.greaterThan(40);
+      const shared = limitOf(routes[0].chain);
+      expect(shared, `${routes[0].path} carries no limit`).to.not.equal(undefined);
+
+      routes.forEach((route) => {
+        expect(limitOf(route.chain), `${route.method} ${route.path}`).to.equal(shared);
+        const cacheAt = route.chain.findIndex((fn) => fn && fn.name === 'cache');
+        if (cacheAt !== -1) expect(route.chain.indexOf(shared), route.path).to.be.greaterThan(cacheAt);
+      });
+    });
+
+    it('no daemon route for the operator or the team waits in it', () => {
+      const privileged = routeTable.filter((route) => route.path.startsWith('/daemon/') && route.auth.privilege !== PUBLIC);
+      expect(privileged.length).to.be.greaterThan(0);
+      privileged.forEach((route) => {
+        expect(limitOf(recorded(route).chain), route.path).to.equal(undefined);
+      });
+    });
+
+    it('answers three public daemon queries at a time, whichever routes they are for', async () => {
+      await serveRoutes(['/daemon/getblock/:hashheight?/:verbosity?', '/daemon/getaddressbalance/:address?', '/explorer/balance/:address?']);
+
+      open('/daemon/getblock/1', '127.0.0.1');
+      open('/daemon/getaddressbalance/t1a', '127.0.0.2');
+      open('/explorer/balance/t1b', '127.0.0.3');
+      await untilHeld(3);
+
+      expect(await open('/daemon/getblock/2', '127.0.0.4').answered).to.equal(503);
+      expect(held).to.have.lengthOf(3);
+    });
+
+    it('holds two places for one caller', async () => {
+      await serveRoutes(['/daemon/getblock/:hashheight?/:verbosity?']);
+
+      open('/daemon/getblock/1', '127.0.0.1');
+      open('/daemon/getblock/2', '127.0.0.1');
+      await untilHeld(2);
+
+      expect(await open('/daemon/getblock/3', '127.0.0.1').answered).to.equal(503);
+      open('/daemon/getblock/4', '127.0.0.2');
+      await untilHeld(3);
+    });
+  });
+
   // Every route hands its failures to express, which answers 500 - so a failure
   // is a response now, and apicache stores whatever a handler produced. Without
   // a bound on what may be stored, one transient rejection is served to every
@@ -683,7 +789,6 @@ describe('route wiring', () => {
       'get /daemon/fluxnodecurrentwinner',
       'get /daemon/getaddednodeinfo/:dns?/:node?',
       'get /daemon/getaddressbalance/:address?',
-      'get /daemon/getaddressdeltas/:address?/:start?/:end?/:chaininfo?',
       'get /daemon/getaddressmempool/:address?',
       'get /daemon/getaddresstxids/:address?/:start?/:end?',
       'get /daemon/getaddressutxos/:address?/:chaininfo?',
@@ -695,7 +800,6 @@ describe('route wiring', () => {
       'get /daemon/getblockcount',
       'get /daemon/getblockdeltas/:hash?',
       'get /daemon/getblockhash/:index?',
-      'get /daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?',
       'get /daemon/getblockheader/:hash?/:verbose?',
       'get /daemon/getblocksubsidy/:height?',
       'get /daemon/getconnectioncount',
@@ -748,11 +852,9 @@ describe('route wiring', () => {
       'post /daemon/decoderawtransaction',
       'post /daemon/decodescript',
       'post /daemon/getaddressbalance',
-      'post /daemon/getaddressdeltas',
       'post /daemon/getaddressmempool',
       'post /daemon/getaddresstxids',
       'post /daemon/getaddressutxos',
-      'post /daemon/getblockhashes',
       'post /daemon/getspentinfo',
       'post /daemon/sendrawtransaction',
       'post /daemon/verifymessage',
