@@ -425,6 +425,16 @@ async function movesForView(addresses) {
 }
 
 /**
+ * When a listed node became active, epoch ms; 0 when the list does not say.
+ * @param {{activesince?: string|number}} node A node list entry.
+ * @returns {number}
+ */
+function activeSinceMs(node) {
+  const seconds = Number(node.activesince);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+/**
  * Every way an address can be stored: with its port, and without it when the
  * port is the default.
  * @param {string[]} addresses Socket addresses.
@@ -448,8 +458,9 @@ function storedAddressForms(addresses) {
  * A node is its collateral. An announcement speaks for the node at the address
  * it was made from, or where that node's recorded moves made since lead, and
  * counts only when the node list shows a node there under the key that signed
- * it. One key signs for every node its operator runs, so it never stands for
- * one node.
+ * it, and only when it was made after that node became active: one made before
+ * was made by another node of that key that held the address. One key signs for
+ * every node its operator runs, so it never stands for one node.
  *
  * Unsigned evictions are not read. They trim the location table, each node on
  * its own probe and any peer it syncs from, so the table can count an app's
@@ -528,6 +539,7 @@ async function signedHoldersOf(appName, atMs, nodeAt) {
   standingHolders.forEach(([address, event], index) => {
     const node = listed[index];
     if (!node || !event.envelope?.pubKey || node.pubkey !== event.envelope.pubKey) return;
+    if (madeAt(event) < activeSinceMs(node)) return;
     holders.push({
       collateral: collateralOutpoint({ txhash: node.txhash, txindex: Number(node.outidx) }),
       key: node.pubkey,

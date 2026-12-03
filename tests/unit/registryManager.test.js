@@ -497,9 +497,11 @@ describe('registryManager tests', () => {
     });
     // the node list: each address with its signing key and collateral
     let listed;
-    const list = (ip, pubkey, txhash) => listed.set(ip, {
-      ip, pubkey, txhash, outidx: '0',
+    const list = (ip, pubkey, txhash, activesince) => listed.set(ip, {
+      ip, pubkey, txhash, outidx: '0', ...(activesince !== undefined && { activesince }),
     });
+    // the node list's activesince: whole seconds, as a string
+    const activeAt = (ms) => String(Math.floor(ms / 1000));
     const nodeAt = async (address) => listed.get(address) ?? null;
     const holdersOf = () => registryManager.signedHoldersOf('TestApp', AT, nodeAt);
     const collaterals = async () => (await holdersOf()).map((holder) => holder.collateral).sort();
@@ -620,6 +622,69 @@ describe('registryManager tests', () => {
       ]);
 
       expect(await collaterals()).to.eql([]);
+    });
+
+    it('counts no announcement made before the node listed at its address became active', async () => {
+      // tx-b is listed at the address under the key that signed it, active since after the announcement
+      list('1.1.1.1:16127', 'key-shared', 'tx-b', activeAt(AT - 60000));
+      list('2.2.2.2:16127', 'key-shared', 'tx-c', activeAt(AT - 3600000));
+      await database.collection(events).insertMany([
+        running('key-shared', '1.1.1.1:16127', AT - 120000),
+        running('key-shared', '2.2.2.2:16127', AT - 120000),
+      ]);
+
+      expect(await collaterals()).to.eql(['tx-c:0']);
+    });
+
+    it('counts an announcement made in the second the node became active, and after it', async () => {
+      list('1.1.1.1:16127', 'key-a', 'tx-a', activeAt(AT - 60000));
+      list('2.2.2.2:16127', 'key-b', 'tx-b', activeAt(AT - 60000));
+      await database.collection(events).insertMany([
+        running('key-a', '1.1.1.1:16127', AT - 60000),
+        running('key-b', '2.2.2.2:16127', AT - 1000),
+      ]);
+
+      expect(await collaterals()).to.eql(['tx-a:0', 'tx-b:0']);
+    });
+
+    it('counts the node listed at an address once it announces there, whatever was announced there before it', async () => {
+      list('1.1.1.1:16127', 'key-shared', 'tx-b', activeAt(AT - 60000));
+      await database.collection(events).insertOne(running('key-shared', '1.1.1.1:16127', AT - 120000));
+
+      expect(await collaterals(), 'before it announces').to.eql([]);
+
+      await database.collection(events).insertOne(running('key-shared', '1.1.1.1:16127', AT - 1000));
+
+      expect(await collaterals(), 'once it announces').to.eql(['tx-b:0']);
+    });
+
+    it('counts a node that moved by what it announced at the address it left, made after it became active', async () => {
+      list('1.1.1.1:16137', 'key-a', 'tx-a', activeAt(AT - 3600000));
+      await database.collection(events).insertMany([
+        running('key-a', '1.1.1.1:16127', AT - 5000),
+        {
+          ...signed('ipchanged', 'key-a', '1.1.1.1:16127', AT - 3000, { version: 1, oldIP: '1.1.1.1:16127', newIP: '1.1.1.1:16137' }),
+          expireAt: new Date(Date.now() + LIFE),
+        },
+      ]);
+
+      expect(await collaterals()).to.eql(['tx-a:0']);
+    });
+
+    ['', '0', 'not a time'].forEach((activesince) => {
+      it(`counts an announcement when the node list gives activesince as '${activesince}'`, async () => {
+        list('1.1.1.1:16127', 'key-a', 'tx-a', activesince);
+        await database.collection(events).insertOne(running('key-a', '1.1.1.1:16127', AT - 1000));
+
+        expect(await collaterals()).to.eql(['tx-a:0']);
+      });
+    });
+
+    it('counts an announcement when the node list gives no activesince', async () => {
+      list('1.1.1.1:16127', 'key-a', 'tx-a');
+      await database.collection(events).insertOne(running('key-a', '1.1.1.1:16127', AT - 1000));
+
+      expect(await collaterals()).to.eql(['tx-a:0']);
     });
 
     it('counts only records standing at the instant judged', async () => {
