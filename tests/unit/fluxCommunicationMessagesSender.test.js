@@ -803,7 +803,8 @@ describe('fluxCommunicationMessagesSender tests', () => {
         version: 1,
         data: { type: 'fluxapprequest', hash: 'test1', version: 1 },
       };
-      const { arcaneSender, ...permanent } = message;
+      const permanent = { ...message };
+      delete permanent.arcaneSender;
       sinon.stub(messageVerifier, 'checkAppMessageExistence').returns(permanent);
       sinon.stub(FluxTTLCache.prototype, 'has').returns(false);
       const myMessageCacheSetStub = sinon.stub(FluxTTLCache.prototype, 'set').returns(undefined);
