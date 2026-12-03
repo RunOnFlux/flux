@@ -41,7 +41,6 @@ A node's API port is 16127 by default; one of 16137, 16147 … 16197 lets severa
 
 | Port | Default | Use |
 | --- | --- | --- |
-| API port − 5 | 16122 | The node's own SSH server (ArcaneOS) |
 | API port − 1 | 16126 | Web interface |
 | API port | 16127 | API |
 | API port + 1 | 16128 | API over TLS |
