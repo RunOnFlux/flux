@@ -14,6 +14,7 @@ const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const spawnerControl = require('../../ZelBack/src/services/utils/spawnerControl');
 const { GeoVerdict, GeoSource } = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+const messageHelper = require('../../ZelBack/src/services/messageHelper');
 
 // what portReconciler.want answers for a port mapped, and for one the router refused
 const MAPPED = {
@@ -109,11 +110,12 @@ describe('appInstaller tests', () => {
       verifyPrivilege: sinon.stub(),
     };
 
+    // the messages the installer writes are the real ones; a test overrides one where it needs to
     messageHelperStub = {
-      createDataMessage: sinon.stub(),
-      createErrorMessage: sinon.stub(),
-      createSuccessMessage: sinon.stub(),
-      createWarningMessage: sinon.stub(),
+      createDataMessage: sinon.stub().callsFake(messageHelper.createDataMessage),
+      createErrorMessage: sinon.stub().callsFake(messageHelper.createErrorMessage),
+      createSuccessMessage: sinon.stub().callsFake(messageHelper.createSuccessMessage),
+      createWarningMessage: sinon.stub().callsFake(messageHelper.createWarningMessage),
       errUnauthorizedMessage: sinon.stub(),
     };
 
@@ -2055,11 +2057,10 @@ describe('appInstaller tests', () => {
 
     describe('the line an install closes with', () => {
       const closingLine = async (spec) => {
-        messageHelperStub.createSuccessMessage.callsFake((message) => ({ status: 'success', data: { message } }));
         const res = { write: sinon.stub(), end: sinon.stub() };
         const result = await buildSucceedingInstaller().registerAppLocally(spec, false, res);
         expect(result).to.equal(InstallOutcome.INSTALLED);
-        const closing = res.write.args.map(([chunk]) => chunk).filter((chunk) => typeof chunk === 'string' && chunk.includes('successfully installed'));
+        const closing = res.write.args.map(([chunk]) => chunk).filter((chunk) => chunk.includes('successfully installed'));
         expect(closing).to.have.lengthOf(1);
         return closing[0];
       };
