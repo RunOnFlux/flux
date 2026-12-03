@@ -24,6 +24,9 @@ const confirmationListeners = [];
 const daemonStaleListeners = [];
 const messageCapabilityListeners = [];
 
+// The status getfluxnodestatus gives while fluxd loads its chain.
+const LOADING_CHAIN = 'LOADING_CHAIN';
+
 /**
  * Tells the confirmation listeners the node is confirmed or not.
  * @param {boolean} confirmed
@@ -96,7 +99,9 @@ async function poll() {
       rpcReachable = true;
       lastSuccessfulPoll = Date.now();
       daemonStale = false;
-      daemonConfirmed = response.data?.status === 'CONFIRMED';
+      // A fluxd still loading its chain names its collateral, not yet whether the
+      // chain confirms the node: the confirmation stays as it was.
+      if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
       ownCollateral.set(ownCollateral.fromStatus(response.data));
     }
   } catch (error) {

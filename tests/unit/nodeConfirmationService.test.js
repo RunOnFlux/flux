@@ -126,6 +126,28 @@ describe('nodeConfirmationService', () => {
       expect(service.isConfirmed()).to.be.true;
     });
 
+    it('keeps a confirmation through a fluxd that is loading its chain', async () => {
+      setupConfirmed();
+      await service.start();
+      const changes = [];
+      service.onConfirmationChange((confirmed) => changes.push(confirmed));
+
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: 'COutPoint(aaaa, 0)' } });
+      await advancePoll();
+
+      expect(service.isConfirmed()).to.be.true;
+      expect(changes).to.deep.equal([]);
+    });
+
+    it('takes the collateral a fluxd loading its chain names, and no verdict from it', async () => {
+      const txid = 'b'.repeat(64);
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: `COutPoint(${txid}, 1)` } });
+      await service.start();
+
+      expect(ownCollateral.get()).to.equal(`${txid}:1`);
+      expect(service.isConfirmed()).to.be.null;
+    });
+
     it('should remain null on first poll when RPC fails', async () => {
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
       await service.start();
