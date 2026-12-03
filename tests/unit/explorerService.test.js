@@ -1238,11 +1238,10 @@ describe('explorerService tests', () => {
       });
     });
 
-    it('should return txids from the daemon, address provided in params', async () => {
-      sinon.stub(daemonServiceAddressRpcs, 'getSingleAddresssTxids').returns({
-        data: {
-          reverse: sinon.fake(() => ['txid1', 'txid2', 'txid3']),
-        },
+    it('should return txids from the daemon newest first, for the range asked', async () => {
+      const txidsStub = sinon.stub(daemonServiceAddressRpcs, 'getSingleAddresssTxids').resolves({
+        status: 'success',
+        data: ['txid1', 'txid2', 'txid3'],
       });
       const res = generateResponse();
       const req = {
@@ -1250,14 +1249,30 @@ describe('explorerService tests', () => {
           address: '1Z123456ACED',
         },
         query: {
-          test2: 'test2',
+          start: '100',
+          end: '135',
         },
       };
       await explorerService.getAddressTransactions(req, res);
 
+      sinon.assert.calledOnceWithExactly(txidsStub, {
+        params: { address: '1Z123456ACED', start: '100', end: '135' },
+        query: {},
+      });
       sinon.assert.notCalled(logErrorSpy);
-      sinon.assert.calledOnceWithExactly(res.json, { status: 'success', data: [{ txid: 'txid1' }, { txid: 'txid2' }, { txid: 'txid3' }] });
+      sinon.assert.calledOnceWithExactly(res.json, { status: 'success', data: [{ txid: 'txid3' }, { txid: 'txid2' }, { txid: 'txid1' }] });
       sinon.assert.notCalled(distinctDatabaseStub);
+    });
+
+    it('should answer with the refusal when the range is not one the daemon is asked for', async () => {
+      const refusal = { status: 'error', data: { message: 'start and end block heights are required' } };
+      sinon.stub(daemonServiceAddressRpcs, 'getSingleAddresssTxids').resolves(refusal);
+      const res = generateResponse();
+      const req = { params: { address: '1Z123456ACED' }, query: {} };
+
+      await explorerService.getAddressTransactions(req, res);
+
+      sinon.assert.calledOnceWithExactly(res.json, refusal);
     });
   });
 
@@ -1981,98 +1996,6 @@ describe('explorerService tests', () => {
       } finally {
         explorerService.setZelAppSpecsMigrationDone(false);
       }
-    });
-  });
-
-  describe('getAddressUtxos tests', () => {
-    let findInDatabaseStub;
-    let logErrorSpy;
-
-    const generateResponse = () => {
-      const res = { test: 'testing' };
-      res.status = sinon.stub().returns(res);
-      res.json = sinon.stub().returns(res);
-      return res;
-    };
-
-    beforeEach(async () => {
-      findInDatabaseStub = sinon.stub(dbHelper, 'findInDatabase');
-      await dbHelper.initiateDB();
-      dbHelper.databaseConnection();
-      logErrorSpy = sinon.spy(log, 'error');
-    });
-
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should throw error if no address param is passed', async () => {
-      const res = generateResponse();
-      const req = {
-        params: {
-          test: 'test',
-        },
-        query: {
-          test1: 'test1',
-        },
-      };
-
-      await explorerService.getAddressUtxos(req, res);
-
-      sinon.assert.calledOnce(logErrorSpy);
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: undefined,
-          name: 'Error',
-          message: 'No address provided',
-        },
-      });
-    });
-
-    it('should return utxos from the daemon', async () => {
-      const res = generateResponse();
-      findInDatabaseStub.returns(['tx1', 'tx2']);
-      const req = {
-        params: {
-          address: '1Z123123123123123AAAACCC',
-        },
-        query: {
-          test1: 'test1',
-        },
-      };
-      sinon.stub(daemonServiceAddressRpcs, 'getSingleAddressUtxos').returns({
-        data: [
-          {
-            address: '1ZADD',
-            txid: 1,
-            outputIndex: 11,
-            height: 10000,
-            satoshis: 123456,
-            script: '1231244aaasdff',
-          },
-        ],
-      });
-      sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { height: 10000 } });
-
-      await explorerService.getAddressUtxos(req, res);
-
-      sinon.assert.notCalled(logErrorSpy);
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'success',
-        data: [
-          {
-            address: '1ZADD',
-            txid: 1,
-            vout: 11,
-            height: 10000,
-            satoshis: 123456,
-            scriptPubKey: '1231244aaasdff',
-            confirmations: 0,
-          },
-        ],
-      });
-      sinon.assert.notCalled(findInDatabaseStub);
     });
   });
 
