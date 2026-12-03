@@ -43,7 +43,7 @@ describe('Boot manager: FluxOS-only restart', function () {
 
   before(async function () {
     this.timeout(120000);
-    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, bootContext: 'running' });
+    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: true, bootContext: 'running' });
     await waitForDaemonReady(env.clients[0]);
     settled = await waitForBootSettled(env.clients[0], 50000);
   });
@@ -72,7 +72,7 @@ describe('Boot manager: machine reboot with clean shutdown', function () {
 
   before(async function () {
     this.timeout(120000);
-    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, bootContext: 'rebooted' });
+    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: true, bootContext: 'rebooted' });
     await waitForDaemonReady(env.clients[0]);
     settled = await waitForBootSettled(env.clients[0], 50000);
   });
@@ -103,7 +103,7 @@ describe('Boot manager: first boot', function () {
 
   before(async function () {
     this.timeout(120000);
-    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, bootContext: 'firstBoot' });
+    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: true, bootContext: 'firstBoot' });
     await waitForDaemonReady(env.clients[0]);
     settled = await waitForBootSettled(env.clients[0], 50000);
   });
