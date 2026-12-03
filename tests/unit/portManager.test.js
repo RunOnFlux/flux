@@ -10,6 +10,7 @@ const upnpd = require('../../ZelBack/src/services/upnpd');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+const log = require('../../ZelBack/src/lib/log');
 const { BOOT_STEP_RETRY_MS } = require('../../ZelBack/src/services/utils/untilSucceeds');
 const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/localRemovalQueue');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
@@ -940,6 +941,22 @@ describe('portManager tests', () => {
       await settle();
       expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1'], [30002, 'Flux_App_App2']]);
       sinon.assert.calledTwice(serviceHelper.delay);
+    });
+
+    it('logs a read that fails and reads again at the next retry', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+      await portManager.declareInstalledAppsPorts();
+      const logError = sinon.stub(log, 'error');
+
+      portManager.installedAppsWithPorts.onCall(1).rejects(new Error('database unreachable'));
+      retry();
+      await settle();
+      sinon.assert.calledWithExactly(logError, 'declareOnceReadable - database unreachable');
+
+      readable.App2 = true;
+      retry();
+      await settle();
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1'], [30002, 'Flux_App_App2']]);
     });
 
     it('lets go of an application removed before its specification reads', async () => {
