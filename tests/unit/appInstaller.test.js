@@ -2019,6 +2019,62 @@ describe('appInstaller tests', () => {
       });
     };
 
+    describe('what a hard install says it started', () => {
+      const written = (res) => res.write.args.map(([chunk]) => chunk).join('\n');
+      const install = async (containerData) => {
+        const dockerService = makeDockerServiceStub();
+        const spec = { ...appSpec, containerData };
+        const res = { write: sinon.stub(), flush: sinon.stub() };
+        const started = await buildSucceedingInstaller(dockerService).installApplicationHard(spec, 'testapp', false, res, spec);
+        return { started, said: written(res), dockerService };
+      };
+
+      it('starts a container and says so', async () => {
+        const { started, said, dockerService } = await install('/config');
+        expect(started).to.equal(true);
+        expect(said).to.include('Starting Flux App testapp...');
+        sinon.assert.calledOnceWithExactly(dockerService.appDockerStart, 'testapp');
+      });
+
+      it('leaves a g: container to the primary election, and says so', async () => {
+        const { started, said, dockerService } = await install('g:/config');
+        expect(started).to.equal(false);
+        expect(said).to.include('Flux App testapp is created and not started here: the primary election starts it');
+        expect(said).to.not.include('Starting');
+        sinon.assert.notCalled(dockerService.appDockerStart);
+      });
+
+      it('leaves an r: container to its synced folder, and says so', async () => {
+        const { started, said, dockerService } = await install('r:/config');
+        expect(started).to.equal(false);
+        expect(said).to.include('Flux App testapp is created and not started here: it starts once its folder has synced');
+        expect(said).to.not.include('Starting');
+        sinon.assert.notCalled(dockerService.appDockerStart);
+      });
+    });
+
+    describe('the line an install closes with', () => {
+      const closingLine = async (spec) => {
+        messageHelperStub.createSuccessMessage.callsFake((message) => ({ status: 'success', data: { message } }));
+        const res = { write: sinon.stub(), end: sinon.stub() };
+        const result = await buildSucceedingInstaller().registerAppLocally(spec, false, res);
+        expect(result).to.equal(InstallOutcome.INSTALLED);
+        const closing = res.write.args.map(([chunk]) => chunk).filter((chunk) => chunk.includes('successfully installed'));
+        expect(closing).to.have.lengthOf(1);
+        return closing[0];
+      };
+
+      it('says launched when every container was started here', async () => {
+        expect(await closingLine(appSpec)).to.include('Flux App testapp successfully installed and launched');
+      });
+
+      it('does not say launched when a container was left for something else to start', async () => {
+        const said = await closingLine({ ...appSpec, containerData: 'g:/config' });
+        expect(said).to.include('Flux App testapp successfully installed');
+        expect(said).to.not.include('launched');
+      });
+    });
+
     describe('the caller told the app is recorded', () => {
       it('is told once the app\'s row and placement are written, before any container is made', async () => {
         const dockerService = makeDockerServiceStub();
