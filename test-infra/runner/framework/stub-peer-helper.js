@@ -8,11 +8,12 @@ export function stubPeerClient(ip) {
     ip,
     controlUrl,
 
-    async loadMessage(permanentMessage) {
+    // `servedOnlyTo` names the node addresses this peer hands the message to; unset, every node.
+    async loadMessage(permanentMessage, { servedOnlyTo } = {}) {
       const res = await controlFetch(`${controlUrl}/load-message`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(permanentMessage),
+        body: JSON.stringify({ ...permanentMessage, ...(servedOnlyTo && { servedOnlyTo }) }),
       });
       return res.json();
     },

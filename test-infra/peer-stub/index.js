@@ -53,6 +53,8 @@ const SYNC_REQUEST_RESPONSES = Object.freeze({
 });
 
 const messages = new Map();
+// The nodes a loaded message is served to, by hash; a message not named here is served to every node.
+const servedOnlyTo = new Map();
 // Events this peer answers each sync request type with, by response type.
 let syncAnswers = {};
 let syncAnswersSent = 0;
@@ -412,7 +414,7 @@ async function handleMessage(ws, received, peerIp) {
     let served = 0;
     for (const hash of hashes) {
       const stored = messages.get(hash);
-      if (stored) {
+      if (stored && (!servedOnlyTo.has(hash) || servedOnlyTo.get(hash).includes(peerIp))) {
         const response = await serialiseAndSignBroadcast(stored);
         sendTo(ws, response);
         messagesServed++;
@@ -1047,6 +1049,8 @@ const controlServer = http.createServer(async (req, res) => {
         signature: msg.signature,
         arcaneSender: msg.arcaneSender ?? true,
       });
+      if (Array.isArray(msg.servedOnlyTo)) servedOnlyTo.set(msg.hash, msg.servedOnlyTo);
+      else servedOnlyTo.delete(msg.hash);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', hash: msg.hash }));
       return;

@@ -144,14 +144,14 @@ export function mixedNetworkChecks(getEnv, { legacy, observer }) {
       const env = getEnv();
       const { plainStub } = stubs();
       const app = await buildSeedableApp({ env, name: name('paid'), instances: 1 });
-      // only the plain stub can hand it over when the payment sends the observer asking
-      await plainStub.loadMessage(app.permanentMessage);
+      const observerIp = getSubnetConfig().nodeIp(observer + 1);
+      // The plain stub hands it to the observer alone, so no other node holds it before the observer does.
+      await plainStub.loadMessage(app.permanentMessage, { servedOnlyTo: [observerIp] });
       await queueAppTx(app.hash);
       await advanceBlock();
       await waitFor(() => dbClient(observer + 1).holdsPermanentMessage(app.hash), {
         timeout: 120000, interval: 2000, label: 'the observer holds the paid message the plain stub served',
       });
-      const observerIp = getSubnetConfig().nodeIp(observer + 1);
       const { requestLog } = await plainStub.getStats();
       const served = requestLog.filter((r) => r.from === observerIp && r.hashes.includes(app.hash) && r.served > 0);
       expect(served, `the plain stub served the observer: ${JSON.stringify(requestLog)}`).to.not.be.empty;
