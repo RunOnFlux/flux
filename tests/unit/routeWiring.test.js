@@ -28,7 +28,7 @@ const messageVerifier = require('../../ZelBack/src/services/appMessaging/message
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
-const { registryChanged } = require('../../ZelBack/src/services/utils/registryCache');
+const { registryWritten } = require('../../ZelBack/src/services/utils/registryCache');
 const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 const { FluxRpc } = require('../../ZelBack/src/services/utils/fluxRpc');
 const {
@@ -569,7 +569,7 @@ describe('route wiring', () => {
         await request(app).get(url).expect(200);
         expect(handler.callCount, 'answered again before the registry changed').to.equal(1);
 
-        registryChanged();
+        registryWritten();
         await request(app).get(url).expect(200);
         expect(handler.callCount, 'answered from the cache after the registry changed').to.equal(2);
       });
