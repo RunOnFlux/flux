@@ -151,6 +151,10 @@ export function mixedNetworkChecks(getEnv, { legacy, observer }) {
       await waitFor(() => dbClient(observer + 1).holdsPermanentMessage(app.hash), {
         timeout: 120000, interval: 2000, label: 'the observer holds the paid message the plain stub served',
       });
+      const observerIp = getSubnetConfig().nodeIp(observer + 1);
+      const { requestLog } = await plainStub.getStats();
+      const served = requestLog.filter((r) => r.from === observerIp && r.hashes.includes(app.hash) && r.served > 0);
+      expect(served, `the plain stub served the observer: ${JSON.stringify(requestLog)}`).to.not.be.empty;
     },
 
     async unpaidMessageThroughLegacyOnlyIsStoredNowhere() {

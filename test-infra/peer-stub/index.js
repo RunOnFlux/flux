@@ -72,6 +72,7 @@ let policyAsksAnswered = 0;
 // only way a suite can see the difference.
 let policyAnnouncementsReceived = 0;
 let unverifiableResponsesSent = 0;
+// Each fluxapprequest: { timestamp, from (the asking node's address), hashes, served }.
 const requestLog = [];
 
 // What this peer answers when a node asks what it is holding, and when it was
@@ -346,7 +347,7 @@ async function answerSyncRequest(ws, rawData) {
   }
 }
 
-async function handleMessage(ws, received) {
+async function handleMessage(ws, received, peerIp) {
   let rawData = received;
   // A frame under a link MAC is taken only when the MAC is the node's and its
   // number is past the last taken.
@@ -419,7 +420,9 @@ async function handleMessage(ws, received) {
       }
     }
 
-    requestLog.push({ timestamp: Date.now(), hashes, served });
+    requestLog.push({
+      timestamp: Date.now(), from: peerIp, hashes, served,
+    });
   } catch (e) {
     console.error('Error handling message:', e.message);
   }
@@ -482,7 +485,7 @@ function adoptConnection(ws, peerIp, capabilitiesHeader) {
     const link = links.get(ws);
     if (link) linkLog(link, `closed ${code} (${link.authenticated ? 'authenticated' : 'not authenticated'})`);
   });
-  ws.on('message', (data) => handleMessage(ws, data));
+  ws.on('message', (data) => handleMessage(ws, data, peerIp));
   ws.on('error', () => {});
 }
 
