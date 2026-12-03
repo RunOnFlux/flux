@@ -317,6 +317,21 @@ describe('unpaidAdmission tests', () => {
       expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)] } }]);
     });
 
+    it('reads every client of a run again in one read once a place has left', async () => {
+      const tags = ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)];
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', tags);
+
+      const first = await admitInRun(0, reads);
+      first.release();
+      await admitInRun(1, reads);
+      await admitInRun(2, reads);
+
+      const clientReads = dbHelper.findInDatabase.getCalls()
+        .filter(({ args: [, collection, query] }) => collection === 'temp' && 'clientTag' in query);
+      expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: tags } }, { clientTag: { $in: tags } }]);
+    });
+
     it('holds each client of a run to its allowance by the run\'s read', async () => {
       holding({ clientTag: '1'.repeat(64) }, 2);
       keptForChecking({ clientTag: '1'.repeat(64) }, ['k0']);

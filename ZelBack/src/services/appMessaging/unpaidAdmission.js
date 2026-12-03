@@ -247,19 +247,31 @@ async function storedFor({ clientTag, originKey }, reads = null) {
  */
 function storeReads() {
   const reads = new Map();
-  const keep = (field, value, hashes) => reads.set(JSON.stringify({ [field]: value }), { placesLeft, hashes });
+  // The values of each field the run will ask for, read together whenever any is read.
+  const prepared = new Map();
+  const readPrepared = async (field) => {
+    (await storedUnpaidOf(field, [...prepared.get(field)])).forEach((hashes, value) => {
+      reads.set(JSON.stringify({ [field]: value }), { placesLeft, hashes });
+    });
+  };
   return {
     // Reads every value of `field` the run will ask for, in one read.
     prepare(field, values) {
       return inTurn(async () => {
         if (values.length === 0) return;
-        (await storedUnpaidOf(field, values)).forEach((hashes, value) => keep(field, value, hashes));
+        prepared.set(field, new Set(values));
+        await readPrepared(field);
       });
     },
     async storedUnpaid(query) {
       const key = JSON.stringify(query);
       const kept = reads.get(key);
       if (kept && kept.placesLeft === placesLeft) return kept.hashes;
+      const [[field, value]] = Object.entries(query);
+      if (prepared.get(field)?.has(value)) {
+        await readPrepared(field);
+        return reads.get(key).hashes;
+      }
       const hashes = await storedUnpaid(query);
       reads.set(key, { placesLeft, hashes });
       return hashes;
