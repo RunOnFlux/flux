@@ -18,7 +18,9 @@ const PRODUCTION_EXPIRIES = { fluxapps: PRODUCTION_LOCATION_EXPIRIES };
 
 // The boot context (firstBoot / machineRebooted / cleanShutdown) is read from
 // orchestrator:started, and what boot decided for the apps from boot:settled's
-// `decision`, which each block's before() waits for.
+// `decision`, which each block's before() waits for. A lone node's app database
+// is ready only once its state sync falls back, which it checks at each block,
+// so a block that expects boot to reconcile runs the ticker.
 
 const IDENTITY_OUT_OF_SERVICE = 'fluxd has not named this node\'s collateral';
 
@@ -41,7 +43,7 @@ describe('Boot manager: FluxOS-only restart', function () {
 
   before(async function () {
     this.timeout(120000);
-    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'running' });
+    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, bootContext: 'running' });
     await waitForDaemonReady(env.clients[0]);
     settled = await waitForBootSettled(env.clients[0], 50000);
   });
@@ -70,7 +72,7 @@ describe('Boot manager: machine reboot with clean shutdown', function () {
 
   before(async function () {
     this.timeout(120000);
-    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'rebooted' });
+    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, bootContext: 'rebooted' });
     await waitForDaemonReady(env.clients[0]);
     settled = await waitForBootSettled(env.clients[0], 50000);
   });
@@ -101,7 +103,7 @@ describe('Boot manager: first boot', function () {
 
   before(async function () {
     this.timeout(120000);
-    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'firstBoot' });
+    env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, bootContext: 'firstBoot' });
     await waitForDaemonReady(env.clients[0]);
     settled = await waitForBootSettled(env.clients[0], 50000);
   });
