@@ -30,7 +30,7 @@ const {
 } = require('../utils/appConstants');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const globalState = require('../utils/globalState');
-const { registryChanged } = require('../utils/registryCache');
+const { registryOperation, registryWritten } = require('../utils/registryCache');
 const { Privilege, authOf } = require('../utils/privileges');
 
 /**
@@ -557,7 +557,7 @@ async function moveStoredMessagesToPayments(records) {
   });
   if (operations.length) {
     await dbHelper.bulkWriteInDatabase(appsDatabase, globalAppsMessages, operations);
-    registryChanged();
+    registryWritten();
   }
   return [...moved];
 }
@@ -587,17 +587,19 @@ async function storeGoverningAppSpecifications(appNames) {
  * @returns {Promise<string[]>} the names of the apps with a message that moved
  */
 async function alignStoredMessagesWithPayments(records) {
-  const moved = await moveStoredMessagesToPayments(records);
-  if (records.length === 0) return moved;
-  const appsDatabase = dbHelper.databaseConnection().db(config.database.appsglobal.database);
-  const stored = await dbHelper.findInDatabase(
-    appsDatabase,
-    globalAppsMessages,
-    { hash: { $in: records.map((record) => record.hash) } },
-    { projection: { _id: 0, 'appSpecifications.name': 1 } },
-  );
-  await storeGoverningAppSpecifications([...new Set(stored.map((message) => message.appSpecifications.name))]);
-  return moved;
+  return registryOperation(async () => {
+    const moved = await moveStoredMessagesToPayments(records);
+    if (records.length === 0) return moved;
+    const appsDatabase = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+    const stored = await dbHelper.findInDatabase(
+      appsDatabase,
+      globalAppsMessages,
+      { hash: { $in: records.map((record) => record.hash) } },
+      { projection: { _id: 0, 'appSpecifications.name': 1 } },
+    );
+    await storeGoverningAppSpecifications([...new Set(stored.map((message) => message.appSpecifications.name))]);
+    return moved;
+  });
 }
 
 /**
@@ -807,19 +809,21 @@ async function paymentRecordOf(hash) {
  *   could not be read: the hash stays unresolved and is asked about again.
  */
 async function checkAndRequestApp(hash, txid, height, valueSat, i = 0) {
-  let record;
-  try {
-    record = await paymentRecordOf(hash);
-  } catch (error) {
-    log.error(`checkAndRequestApp - payment record for ${hash} could not be read, left unresolved: ${error.message}`);
-    return false;
-  }
-  if (!record) {
-    log.warn(`checkAndRequestApp - no payment recorded for ${hash} (requested from txid ${txid}), not stored`);
-    return false;
-  }
-  // eslint-disable-next-line no-use-before-define
-  return checkAndRequestRecordedApp(hash, record.txid, record.height, record.value, i);
+  return registryOperation(async () => {
+    let record;
+    try {
+      record = await paymentRecordOf(hash);
+    } catch (error) {
+      log.error(`checkAndRequestApp - payment record for ${hash} could not be read, left unresolved: ${error.message}`);
+      return false;
+    }
+    if (!record) {
+      log.warn(`checkAndRequestApp - no payment recorded for ${hash} (requested from txid ${txid}), not stored`);
+      return false;
+    }
+    // eslint-disable-next-line no-use-before-define
+    return checkAndRequestRecordedApp(hash, record.txid, record.height, record.value, i);
+  });
 }
 
 async function checkAndRequestRecordedApp(hash, txid, height, valueSat, i = 0) {
@@ -1074,6 +1078,7 @@ async function checkAndRequestRecordedApp(hash, txid, height, valueSat, i = 0) {
             if (existingGlobalApp) {
               log.warn(`Removing expired app ${specifications.name} from global apps database`);
               await dbHelper.findOneAndDeleteInDatabase(databaseGlobal, globalAppsInformation, queryDeleteApp, projectionApps);
+              registryWritten();
             }
           });
 

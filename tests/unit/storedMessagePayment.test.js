@@ -98,11 +98,14 @@ describe('a stored message follows this node\'s payment record', () => {
         ...message('MovedApp', 'movedhash', before).appSpecifications, hash: 'movedhash', height: HEIGHT,
       });
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: HEIGHT + 10 } });
+      const clear = sinon.stub(apicache, 'clear');
 
       await messageVerifier.alignStoredMessagesWithPayments([payment('movedhash', after)]);
 
       const rows = await globalDb.collection(appsInformation).find({ name: 'MovedApp' }).toArray();
       expect(rows.map((row) => [row.hash, row.height])).to.deep.equal([['movedhash', HEIGHT + 3]]);
+      // The message and its registry row are written by one operation, which empties the cached answers once.
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
     });
 
     it('leaves the registry row of an app whose message did not move', async () => {
@@ -156,8 +159,10 @@ describe('a stored message follows this node\'s payment record', () => {
       });
       await daemonDb.collection(appsHashes).insertOne(payment('promotedhash', remined));
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: HEIGHT + 10 } });
+      const clear = sinon.stub(apicache, 'clear');
 
       expect(await messageVerifier.checkAndRequestApp('promotedhash', 'tx-remined', HEIGHT + 7, 100)).to.equal(true);
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
 
       const stored = await globalDb.collection(appsMessages).findOne({ hash: 'promotedhash' });
       expect([stored.txid, stored.height]).to.deep.equal(['tx-remined', HEIGHT + 7]);

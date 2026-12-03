@@ -14,13 +14,11 @@
 // not call another that takes it.
 
 const { AsyncLock } = require('../utils/asyncLock');
-const { registryChanged } = require('../utils/registryCache');
 
 const lock = new AsyncLock();
 
 /**
- * Run fn holding the registry write lock, releasing it however fn ends. The cached
- * registry answers are emptied once as it ends, whatever it wrote.
+ * Run fn holding the registry write lock, releasing it however fn ends.
  * @template T
  * @param {() => Promise<T>} fn The registry write
  * @returns {Promise<T>} What fn resolved to
@@ -30,7 +28,6 @@ async function withRegistryWrite(fn) {
   try {
     return await fn();
   } finally {
-    registryChanged();
     lock.disable();
   }
 }

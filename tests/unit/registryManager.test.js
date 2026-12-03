@@ -20,6 +20,8 @@ const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/local
 const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyncEvents');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 
 chai.use(chaiAsPromised);
 
@@ -1400,6 +1402,18 @@ describe('registryManager tests', () => {
 
         expect(queued()).to.deep.equal(['LeftApp']);
       });
+    });
+
+    it('empties the cached registry answers once for a pass that expires several apps, and not for one that expires none', async () => {
+      await database.collection(appsInformation).insertMany([spec('DeadApp', 'd', 3000000, 100), spec('GoneApp', 'g', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)]);
+      const clear = sinon.stub(apicache, 'clear');
+
+      await registryManager.expireGlobalApplications();
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
+
+      clear.resetHistory();
+      await registryManager.expireGlobalApplications();
+      sinon.assert.notCalled(clear);
     });
 
     it('should expire an app at its expiration height, installed or only global', async () => {

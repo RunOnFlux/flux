@@ -2,7 +2,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const apicache = require('apicache');
-const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
+const { REGISTRY_CACHE_GROUP, registryWritten } = require('../../ZelBack/src/services/utils/registryCache');
 
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
@@ -1496,6 +1496,21 @@ describe('appHashSyncService tests', () => {
       // the write that marks a hash's message as held
       const hashMarks = () => localCollectionStub.bulkWrite.getCalls()
         .filter((call) => call.args[0].some((op) => op.updateOne?.update?.$set?.message === true));
+
+      it('empties the cached registry answers once for a batch, its messages and their registry rows together', async () => {
+        streamOne();
+        localMessageVerifierStub.storeGoverningAppSpecifications.callsFake(async (apps) => {
+          apps.forEach(() => registryWritten());
+          registryWritten();
+        });
+        const clear = sinon.stub(apicache, 'clear');
+
+        await localModule.syncMissingHashes();
+
+        expect(localCollectionStub.insertMany.called, 'the fixture stored nothing').to.be.true;
+        sinon.assert.calledOnce(localMessageVerifierStub.storeGoverningAppSpecifications);
+        sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
+      });
 
       it('writes them on a node whose registry is built, before it marks their hashes', async () => {
         streamOne();

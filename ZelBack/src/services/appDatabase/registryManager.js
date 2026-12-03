@@ -40,6 +40,7 @@ const {
 } = require('../utils/socketAddressUtils');
 const bodyLimit = require('../utils/bodyLimit');
 const { callerAddress } = require('../utils/apiSocket');
+const { registryOperation, registryWritten } = require('../utils/registryCache');
 
 // The most moves followed from one address. A node announces each move it makes,
 // so a real chain is one or two long; the bound only ends a chain that loops.
@@ -1634,130 +1635,133 @@ function registrationInformation(_req, res) {
  * @returns {Promise<void>} Completion status
  */
 async function expireGlobalApplications() {
-  // check if synced
-  try {
-    // get current height
-    const dbopen = dbHelper.databaseConnection();
-    const database = dbopen.db(config.database.daemon.database);
-    const query = { generalScannedHeight: { $gte: 0 } };
-    const projection = {
-      projection: {
-        _id: 0,
-        generalScannedHeight: 1,
-      },
-    };
-    const result = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
-    if (!result) {
-      throw new Error('Scanning not initiated');
-    }
-    const explorerHeight = serviceHelper.ensureNumber(result.generalScannedHeight);
-    // get all global applications specifications and evaluate expiration per app below
-    const databaseApps = dbopen.db(config.database.appsglobal.database);
-    const queryApps = {};
-    const projectionApps = {
-      projection: {
-        _id: 0, name: 1, hash: 1, expire: 1, height: 1,
-      },
-    };
-    // Read, decide and delete under the registry write lock: a promotion cannot store a renewal
-    // between the read and the delete, and a rebuild's rename cannot bring back an app deleted here.
-    const appNamesToExpire = await withRegistryWrite(async () => {
-      const results = await dbHelper.findInDatabase(databaseApps, globalAppsInformation, queryApps, projectionApps);
-      const appsToExpire = results.filter((appSpecs) => !appMessageChain.isInForce(appSpecs.height, appSpecs.expire, explorerHeight));
-      const expired = [];
-      // eslint-disable-next-line no-restricted-syntax
-      for (const app of appsToExpire) {
-        // Delete the spec that was read as expired, not whatever holds the name now.
-        // eslint-disable-next-line no-await-in-loop
-        const deleted = await dbHelper.findOneAndDeleteInDatabase(databaseApps, globalAppsInformation, { name: app.name, hash: app.hash }, projectionApps);
-        if (!deleted) {
-          log.info(`Application ${app.name} was updated while expiring, keeping it`);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        log.info(`Expiring application ${app.name}`);
-        expired.push(app.name);
-
-        const queryDeleteAppErrors = { name: app.name };
-        // eslint-disable-next-line no-await-in-loop
-        await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsLocations, queryDeleteAppErrors);
-        // eslint-disable-next-line no-await-in-loop
-        await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsBroadcasts, { 'data.name': app.name });
-      }
-      return expired;
-    });
-
-    // get list of locally installed apps.
-    // Use dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const appQueryService = require('../appQuery/appQueryService');
-    const installedAppsRes = await appQueryService.installedApps();
-    if (installedAppsRes.status !== 'success') {
-      throw new Error('Failed to get installed Apps');
-    }
-    const appsInstalled = installedAppsRes.data;
-    // remove any installed app which height is lower (or not present) but is not infinite app
-    const appsToRemove = [];
-    const locallyExpired = [];
-    appsInstalled.forEach((app) => {
-      if (appNamesToExpire.includes(app.name)) {
-        appsToRemove.push(app);
-      } else if (!app.height) {
-        appsToRemove.push(app);
-      } else if (app.height === 0) {
-        // do nothing, forever lasting local app
-      } else if (!appMessageChain.isInForce(app.height, app.expire, explorerHeight)) {
-        locallyExpired.push(app);
-      }
-    });
-    // The installed record is only refreshed from a renewal or a transfer by
-    // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
-    // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
-    // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
-    // tenure only when that owner registered it after the installed term (a transfer is an
-    // update, never a registration); that is the case the install is removed for.
-    if (locallyExpired.length) {
-      const globalSpecs = await dbHelper.findInDatabase(
-        databaseApps,
-        globalAppsInformation,
-        { name: { $in: locallyExpired.map((app) => app.name) } },
-        {
-          projection: {
-            _id: 0, name: 1, owner: 1, expire: 1, height: 1,
-          },
+  return registryOperation(async () => {
+    // check if synced
+    try {
+      // get current height
+      const dbopen = dbHelper.databaseConnection();
+      const database = dbopen.db(config.database.daemon.database);
+      const query = { generalScannedHeight: { $gte: 0 } };
+      const projection = {
+        projection: {
+          _id: 0,
+          generalScannedHeight: 1,
         },
-      );
-      // eslint-disable-next-line no-restricted-syntax
-      for (const app of locallyExpired) {
-        const globalSpec = globalSpecs.find((spec) => spec.name === app.name);
-        const inForce = globalSpec && appMessageChain.isInForce(globalSpec.height, globalSpec.expire, explorerHeight);
-        const sameOwner = inForce && signatureVerifier.sameSigningIdentity(globalSpec.owner, app.owner);
-        const keep = sameOwner || (inForce && !appMessageChain.registeredByAnotherAfterTerm(
+      };
+      const result = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
+      if (!result) {
+        throw new Error('Scanning not initiated');
+      }
+      const explorerHeight = serviceHelper.ensureNumber(result.generalScannedHeight);
+      // get all global applications specifications and evaluate expiration per app below
+      const databaseApps = dbopen.db(config.database.appsglobal.database);
+      const queryApps = {};
+      const projectionApps = {
+        projection: {
+          _id: 0, name: 1, hash: 1, expire: 1, height: 1,
+        },
+      };
+      // Read, decide and delete under the registry write lock: a promotion cannot store a renewal
+      // between the read and the delete, and a rebuild's rename cannot bring back an app deleted here.
+      const appNamesToExpire = await withRegistryWrite(async () => {
+        const results = await dbHelper.findInDatabase(databaseApps, globalAppsInformation, queryApps, projectionApps);
+        const appsToExpire = results.filter((appSpecs) => !appMessageChain.isInForce(appSpecs.height, appSpecs.expire, explorerHeight));
+        const expired = [];
+        // eslint-disable-next-line no-restricted-syntax
+        for (const app of appsToExpire) {
+          // Delete the spec that was read as expired, not whatever holds the name now.
           // eslint-disable-next-line no-await-in-loop
-          await appMessagesThatCount(app.name),
-          app.height,
-          app.expire,
-          app.owner,
-          signatureVerifier.sameSigningIdentity,
-        ));
-        if (keep) {
-          log.info(`Application ${app.name} is expired locally but in force on the network, keeping it`);
-          fluxEventBus.count('expiry:installedApp', app.name, 'kept');
-        } else {
+          const deleted = await dbHelper.findOneAndDeleteInDatabase(databaseApps, globalAppsInformation, { name: app.name, hash: app.hash }, projectionApps);
+          if (!deleted) {
+            log.info(`Application ${app.name} was updated while expiring, keeping it`);
+            // eslint-disable-next-line no-continue
+            continue;
+          }
+          registryWritten();
+          log.info(`Expiring application ${app.name}`);
+          expired.push(app.name);
+
+          const queryDeleteAppErrors = { name: app.name };
+          // eslint-disable-next-line no-await-in-loop
+          await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsLocations, queryDeleteAppErrors);
+          // eslint-disable-next-line no-await-in-loop
+          await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsBroadcasts, { 'data.name': app.name });
+        }
+        return expired;
+      });
+
+      // get list of locally installed apps.
+      // Use dynamic require to avoid circular dependency
+      // eslint-disable-next-line global-require
+      const appQueryService = require('../appQuery/appQueryService');
+      const installedAppsRes = await appQueryService.installedApps();
+      if (installedAppsRes.status !== 'success') {
+        throw new Error('Failed to get installed Apps');
+      }
+      const appsInstalled = installedAppsRes.data;
+      // remove any installed app which height is lower (or not present) but is not infinite app
+      const appsToRemove = [];
+      const locallyExpired = [];
+      appsInstalled.forEach((app) => {
+        if (appNamesToExpire.includes(app.name)) {
           appsToRemove.push(app);
+        } else if (!app.height) {
+          appsToRemove.push(app);
+        } else if (app.height === 0) {
+          // do nothing, forever lasting local app
+        } else if (!appMessageChain.isInForce(app.height, app.expire, explorerHeight)) {
+          locallyExpired.push(app);
+        }
+      });
+      // The installed record is only refreshed from a renewal or a transfer by
+      // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
+      // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
+      // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
+      // tenure only when that owner registered it after the installed term (a transfer is an
+      // update, never a registration); that is the case the install is removed for.
+      if (locallyExpired.length) {
+        const globalSpecs = await dbHelper.findInDatabase(
+          databaseApps,
+          globalAppsInformation,
+          { name: { $in: locallyExpired.map((app) => app.name) } },
+          {
+            projection: {
+              _id: 0, name: 1, owner: 1, expire: 1, height: 1,
+            },
+          },
+        );
+        // eslint-disable-next-line no-restricted-syntax
+        for (const app of locallyExpired) {
+          const globalSpec = globalSpecs.find((spec) => spec.name === app.name);
+          const inForce = globalSpec && appMessageChain.isInForce(globalSpec.height, globalSpec.expire, explorerHeight);
+          const sameOwner = inForce && signatureVerifier.sameSigningIdentity(globalSpec.owner, app.owner);
+          const keep = sameOwner || (inForce && !appMessageChain.registeredByAnotherAfterTerm(
+            // eslint-disable-next-line no-await-in-loop
+            await appMessagesThatCount(app.name),
+            app.height,
+            app.expire,
+            app.owner,
+            signatureVerifier.sameSigningIdentity,
+          ));
+          if (keep) {
+            log.info(`Application ${app.name} is expired locally but in force on the network, keeping it`);
+            fluxEventBus.count('expiry:installedApp', app.name, 'kept');
+          } else {
+            appsToRemove.push(app);
+          }
         }
       }
+      const appsToRemoveNames = appsToRemove.map((app) => app.name);
+      appsToRemoveNames.forEach((appName) => {
+        log.warn(`Application ${appName} is expired, removing`);
+        log.warn(`REMOVAL REASON: App expired - ${appName} reached expiration date (registryManager)`);
+        fluxEventBus.count('expiry:installedApp', appName, 'removed');
+      });
+      localRemovalQueue.queueRemovals(appsToRemoveNames);
+    } catch (error) {
+      log.error(error);
     }
-    const appsToRemoveNames = appsToRemove.map((app) => app.name);
-    appsToRemoveNames.forEach((appName) => {
-      log.warn(`Application ${appName} is expired, removing`);
-      log.warn(`REMOVAL REASON: App expired - ${appName} reached expiration date (registryManager)`);
-      fluxEventBus.count('expiry:installedApp', appName, 'removed');
-    });
-    localRemovalQueue.queueRemovals(appsToRemoveNames);
-  } catch (error) {
-    log.error(error);
-  }
+  });
 }
 
 /**
@@ -1833,6 +1837,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     const held = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, { projection: { _id: 0, hash: 1, height: 1 } });
     if (held && held.hash === appSpecs.hash && held.height === appSpecs.height) return decide('alreadyHeld', governingHash, currentHeight);
     await dbHelper.replaceOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, appSpecs, { upsert: true });
+    registryWritten();
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });

@@ -11,7 +11,7 @@ const serviceHelper = require('./serviceHelper');
 const { withRegistryWrite } = require('./appDatabase/registryWriteLock');
 const appMessageChain = require('./utils/appMessageChain');
 const fluxEventBus = require('./utils/fluxEventBus');
-const { registryChanged } = require('./utils/registryCache');
+const { registryOperation, registryWritten } = require('./utils/registryCache');
 
 const { MongoClient } = mongodb;
 const mongoUrl = `mongodb://${config.database.url}:${config.database.port}/`;
@@ -807,17 +807,19 @@ const VALUESAT_REPAIR_MARKER = 'appsMessagesValueSatRepaired';
  * @returns {Promise<void>}
  */
 async function repairNanInAppsMessagesDb({ force = false } = {}) {
-  const local = databaseConnection().db(config.database.local.database);
-  const tracker = config.database.local.collections.nodeStartupTracker;
-  if (!force && await findOneInDatabase(local, tracker, { _id: VALUESAT_REPAIR_MARKER })) return;
+  return registryOperation(async () => {
+    const local = databaseConnection().db(config.database.local.database);
+    const tracker = config.database.local.collections.nodeStartupTracker;
+    if (!force && await findOneInDatabase(local, tracker, { _id: VALUESAT_REPAIR_MARKER })) return;
 
-  const brokenHashes = await findValueSatNanInAppsMessages();
-  if (brokenHashes.length) {
-    const hashMap = await findValueSatInAppsHashes();
-    await updateValueSatInAppsMessages(brokenHashes, hashMap);
-    registryChanged();
-  }
-  await updateOneInDatabase(local, tracker, { _id: VALUESAT_REPAIR_MARKER }, { $set: { repairedAt: new Date() } }, { upsert: true });
+    const brokenHashes = await findValueSatNanInAppsMessages();
+    if (brokenHashes.length) {
+      const hashMap = await findValueSatInAppsHashes();
+      await updateValueSatInAppsMessages(brokenHashes, hashMap);
+      registryWritten();
+    }
+    await updateOneInDatabase(local, tracker, { _id: VALUESAT_REPAIR_MARKER }, { $set: { repairedAt: new Date() } }, { upsert: true });
+  });
 }
 
 /**
@@ -1198,102 +1200,105 @@ async function reindexGlobalAppsInformation(
   scannedHeight,
   daemonDb,
 ) {
-  return withRegistryWrite(async () => {
-    const stagingCol = `${globalAppsInformationCol}_rebuild`;
-    // A staging collection left by a rebuild that did not finish is discarded;
-    // the live registry was never touched by it.
-    await dropCollection(appsGlobalDb, stagingCol).catch((error) => {
-      if (error.message !== 'ns not found') throw error;
-    });
+  return registryOperation(async () => {
+    return withRegistryWrite(async () => {
+      const stagingCol = `${globalAppsInformationCol}_rebuild`;
+      // A staging collection left by a rebuild that did not finish is discarded;
+      // the live registry was never touched by it.
+      await dropCollection(appsGlobalDb, stagingCol).catch((error) => {
+        if (error.message !== 'ns not found') throw error;
+      });
 
-    // The index builds and the $group below run on the maintenance client.
-    const longGlobalDb = onMaintenanceClient(appsGlobalDb);
-    const infoCol = longGlobalDb.collection(stagingCol);
-    await infoCol.createIndexes([
-      { key: { name: 1 }, name: 'query for getting zelapp based on zelapp specs name' },
-      { key: { owner: 1 }, name: 'query for getting zelapp based on zelapp specs owner' },
-      { key: { repotag: 1 }, name: 'query for getting zelapp based on image' },
-      { key: { height: 1 }, name: 'query for getting zelapp based on last height update' },
-      { key: { hash: 1 }, name: 'query for getting zelapp based on last hash' },
-    ]);
-    await ensureNewestAppMessageIndex(longGlobalDb.collection(globalAppsMessagesCol));
+      // The index builds and the $group below run on the maintenance client.
+      const longGlobalDb = onMaintenanceClient(appsGlobalDb);
+      const infoCol = longGlobalDb.collection(stagingCol);
+      await infoCol.createIndexes([
+        { key: { name: 1 }, name: 'query for getting zelapp based on zelapp specs name' },
+        { key: { owner: 1 }, name: 'query for getting zelapp based on zelapp specs owner' },
+        { key: { repotag: 1 }, name: 'query for getting zelapp based on image' },
+        { key: { height: 1 }, name: 'query for getting zelapp based on last height update' },
+        { key: { hash: 1 }, name: 'query for getting zelapp based on last hash' },
+      ]);
+      await ensureNewestAppMessageIndex(longGlobalDb.collection(globalAppsMessagesCol));
 
-    const pipeline = [
-      { $sort: NEWEST_APP_MESSAGE_SORT },
-      {
-        $group: {
-          _id: '$appSpecifications.name',
-          maxHeightMsg: { $first: '$$ROOT' },
+      const pipeline = [
+        { $sort: NEWEST_APP_MESSAGE_SORT },
+        {
+          $group: {
+            _id: '$appSpecifications.name',
+            maxHeightMsg: { $first: '$$ROOT' },
+          },
         },
-      },
-      {
-        $match: {
-          $expr: {
-            $gt: [
-              expireHeightExpr(
-                '$maxHeightMsg.height',
-                '$maxHeightMsg.appSpecifications.expire',
-              ),
-              scannedHeight,
+        {
+          $match: {
+            $expr: {
+              $gt: [
+                expireHeightExpr(
+                  '$maxHeightMsg.height',
+                  '$maxHeightMsg.appSpecifications.expire',
+                ),
+                scannedHeight,
+              ],
+            },
+          },
+        },
+        {
+          $replaceWith: {
+            $mergeObjects: [
+              '$maxHeightMsg.appSpecifications',
+              {
+                hash: '$maxHeightMsg.hash',
+                height: '$maxHeightMsg.height',
+              },
             ],
           },
         },
-      },
-      {
-        $replaceWith: {
-          $mergeObjects: [
-            '$maxHeightMsg.appSpecifications',
-            {
-              hash: '$maxHeightMsg.hash',
-              height: '$maxHeightMsg.height',
-            },
-          ],
-        },
-      },
-    ];
+      ];
 
-    const resultCursor = await aggregateInDatabase(
-      longGlobalDb,
-      globalAppsMessagesCol,
-      pipeline,
-      { returnArray: false },
-    );
+      const resultCursor = await aggregateInDatabase(
+        longGlobalDb,
+        globalAppsMessagesCol,
+        pipeline,
+        { returnArray: false },
+      );
 
-    const appsToRemove = await syncAppsInformationCollection(
-      resultCursor,
-      appsGlobalDb,
-      appsLocalDb,
-      stagingCol,
-      localAppsInformationCol,
-    );
+      const appsToRemove = await syncAppsInformationCollection(
+        resultCursor,
+        appsGlobalDb,
+        appsLocalDb,
+        stagingCol,
+        localAppsInformationCol,
+      );
 
-    const decided = await appNamesTheNameRuleDecides(appsGlobalDb, globalAppsMessagesCol, daemonDb);
-    // eslint-disable-next-line no-restricted-syntax
-    for (const name of decided) {
-      // eslint-disable-next-line no-await-in-loop
-      const row = await liveAppRow(appsGlobalDb, globalAppsMessagesCol, daemonDb, name, scannedHeight);
-      const removalAt = appsToRemove.indexOf(name);
-      if (row) {
+      const decided = await appNamesTheNameRuleDecides(appsGlobalDb, globalAppsMessagesCol, daemonDb);
+      // eslint-disable-next-line no-restricted-syntax
+      for (const name of decided) {
         // eslint-disable-next-line no-await-in-loop
-        await infoCol.replaceOne({ name }, row, { upsert: true });
-        if (removalAt !== -1) appsToRemove.splice(removalAt, 1);
-      } else {
-        // eslint-disable-next-line no-await-in-loop
-        await infoCol.deleteOne({ name });
-        // eslint-disable-next-line no-await-in-loop
-        const installed = await findOneInDatabase(appsLocalDb, localAppsInformationCol, { name }, { projection: { _id: 0, name: 1 } });
-        if (installed && removalAt === -1) appsToRemove.push(name);
+        const row = await liveAppRow(appsGlobalDb, globalAppsMessagesCol, daemonDb, name, scannedHeight);
+        const removalAt = appsToRemove.indexOf(name);
+        if (row) {
+          // eslint-disable-next-line no-await-in-loop
+          await infoCol.replaceOne({ name }, row, { upsert: true });
+          if (removalAt !== -1) appsToRemove.splice(removalAt, 1);
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          await infoCol.deleteOne({ name });
+          // eslint-disable-next-line no-await-in-loop
+          const installed = await findOneInDatabase(appsLocalDb, localAppsInformationCol, { name }, { projection: { _id: 0, name: 1 } });
+          if (installed && removalAt === -1) appsToRemove.push(name);
+        }
       }
-    }
 
-    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REGISTRY_BEFORE_SWAP);
-    await infoCol.rename(globalAppsInformationCol, { dropTarget: true });
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REGISTRY_BEFORE_SWAP);
+      await infoCol.rename(globalAppsInformationCol, { dropTarget: true });
+      registryWritten();
 
-    log.info(
-      `Reindexing of global applications finished. Local apps to be removed: ${JSON.stringify(appsToRemove)}`,
-    );
+      log.info(
+        `Reindexing of global applications finished. Local apps to be removed: ${JSON.stringify(appsToRemove)}`,
+      );
 
-    return appsToRemove;
+      return appsToRemove;
+    });
   });
 }
 
