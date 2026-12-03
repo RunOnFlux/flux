@@ -236,6 +236,20 @@ describe('route wiring', () => {
     });
   });
 
+  describe('the peers this node holds', () => {
+    // Read from memory, and asked with a query string by callers that predate the
+    // cache's refusal of one.
+    ['/flux/connectedpeers', '/flux/connectedpeersinfo', '/flux/incomingconnections', '/flux/incomingconnectionsinfo'].forEach((path) => {
+      it(`${path} answers from memory and takes a query string it does not read`, () => {
+        const get = table.find((entry) => entry.path === path && entry.method === 'get');
+
+        expect(get, `${path} is not registered as a GET`).to.not.equal(undefined);
+        expect(get.chain.some((fn) => fn && fn.name === 'cache'), `${path} is cached`).to.equal(false);
+        expect(get.chain, `${path} refuses a query string`).to.not.include(rejectQueryParameters);
+      });
+    });
+  });
+
   describe('which node this is', () => {
     // Every answer is to one caller's challenge. A cached answer is a recording,
     // and refusing a recording is what the challenge is for.

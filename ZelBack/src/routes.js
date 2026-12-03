@@ -373,17 +373,18 @@ module.exports = (app) => {
   app.get('/flux/networkpaths', asyncRoute((req, res) => {
     return fluxCommunication.getNetworkPaths(req, res);
   }));
-  // Deprecated peer endpoints — kept for backward compatibility
-  app.get('/flux/connectedpeers', cache('30 seconds'), asyncRoute((req, res) => {
+  // Deprecated peer endpoints — kept for backward compatibility. Not cached: each
+  // reads the peers this node holds in memory.
+  app.get('/flux/connectedpeers', asyncRoute((req, res) => {
     return fluxCommunication.connectedPeers(req, res);
   }));
-  app.get('/flux/connectedpeersinfo', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/connectedpeersinfo', asyncRoute((req, res) => {
     return fluxCommunication.connectedPeersInfo(req, res);
   }));
-  app.get('/flux/incomingconnections', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/incomingconnections', asyncRoute((req, res) => {
     return fluxNetworkHelper.getIncomingConnections(req, res);
   }));
-  app.get('/flux/incomingconnectionsinfo', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/incomingconnectionsinfo', asyncRoute((req, res) => {
     return fluxNetworkHelper.getIncomingConnectionsInfo(req, res);
   }));
   // Not cached: the answer is whether this node lists the address and reaches it
