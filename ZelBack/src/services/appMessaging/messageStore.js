@@ -35,6 +35,7 @@ const { appsInstallingBroadcasts } = config.database.appsglobal.collections;
 const { specificationFormatter } = require('../utils/appSpecHelpers');
 const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../utils/appSyncEvents');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/addressMoveEvents');
+const { registryChanged } = require('../utils/registryCache');
 
 const {
   GOSSIP_VALIDITY_MS,
@@ -356,6 +357,7 @@ async function storeAppPermanentMessage(message) {
     log.error(error);
     throw error;
   });
+  registryChanged();
   return true;
 }
 

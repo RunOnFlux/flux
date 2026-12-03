@@ -71,6 +71,7 @@ const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 
 const { HEALTH_CACHE_GROUP } = nodeHealthService;
+const { REGISTRY_CACHE_GROUP } = require('./services/utils/registryCache');
 
 /**
  * Whether a permanent message lookup names no message hash. One that does reads a single message;
@@ -514,7 +515,7 @@ module.exports = (app) => {
   app.get('/apps/temporarymessages/:hash?', cache('5 seconds', { query: ['hash'] }), asyncRoute((req, res) => {
     return messageVerifier.getAppsTemporaryMessages(req, res);
   }));
-  app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('2 minutes', { query: ['appname', 'hash', 'owner'] }), permanentMessageQueryLimit, asyncRoute((req, res) => {
+  app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('15 minutes', { query: ['appname', 'hash', 'owner'], group: REGISTRY_CACHE_GROUP }), permanentMessageQueryLimit, asyncRoute((req, res) => {
     return messageVerifier.getAppsPermanentMessages(req, res);
   }));
   // Each app's newest message, of an owner's apps or of one app: small, and keyed on the path alone.
@@ -531,7 +532,7 @@ module.exports = (app) => {
   app.get('/apps/permanentmessagesbyheight', permanentMessageLogLimit, asyncRoute((req, res) => {
     return permanentMessageLog.getPermanentMessagesByHeightAPI(req, res);
   }));
-  app.get('/apps/globalappsspecifications/:hash?/:owner?/:appname?', requireRegistryReady, cache('30 seconds', { query: ['appname', 'hash', 'owner'] }), asyncRoute((req, res) => {
+  app.get('/apps/globalappsspecifications/:hash?/:owner?/:appname?', requireRegistryReady, cache('15 minutes', { query: ['appname', 'hash', 'owner'], group: REGISTRY_CACHE_GROUP }), asyncRoute((req, res) => {
     return registryManager.getGlobalAppsSpecifications(req, res);
   }));
   app.get('/apps/latestspecificationversion', cache('5 minutes'), asyncRoute((req, res) => {
@@ -555,10 +556,10 @@ module.exports = (app) => {
   app.get('/apps/appcomponentnames/:appname?', requireRegistryReady, asyncRoute((req, res) => {
     return registryManager.getApplicationComponentNamesAPI(req, res);
   }));
-  app.get('/apps/appowner/:appname?', requireRegistryReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
+  app.get('/apps/appowner/:appname?', requireRegistryReady, cache('15 minutes', { query: ['appname'], group: REGISTRY_CACHE_GROUP }), asyncRoute((req, res) => {
     return registryManager.getApplicationOwnerAPI(req, res);
   }));
-  app.get('/apps/apporiginalowner/:appname?', cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
+  app.get('/apps/apporiginalowner/:appname?', cache('15 minutes', { query: ['appname'], group: REGISTRY_CACHE_GROUP }), asyncRoute((req, res) => {
     return appQueryService.getApplicationOriginalOwner(req, res);
   }));
   app.get('/apps/messagescount/:appowner?', cache('30 seconds', { query: ['appowner'] }), asyncRoute((req, res) => {

@@ -1,6 +1,8 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
@@ -906,8 +908,12 @@ describe('appHashSyncService tests', () => {
       dbHelperStub.findOneInDatabase.resolves({ generalScannedHeight: 2555000 });
 
       serviceHelperStub.axiosGet.callsFake(() => Promise.resolve(makeStreamResponse(bulkFetchResult)));
+      const clear = sinon.stub(apicache, 'clear');
 
       await appHashSyncService.syncMissingHashes();
+
+      // The four messages are written in one insert, which empties the cached registry answers once.
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
 
       // The stored messages follow this node's payment records: those found locally, and those the
       // bulk fetch finds already stored.

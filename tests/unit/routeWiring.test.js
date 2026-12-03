@@ -21,8 +21,14 @@ const espree = require('espree');
 const express = require('express');
 const request = require('supertest');
 const apicache = require('apicache');
+const sinon = require('sinon');
 
 const registerRoutes = require('../../ZelBack/src/routes');
+const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
+const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
+const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
+const globalState = require('../../ZelBack/src/services/utils/globalState');
+const { registryChanged } = require('../../ZelBack/src/services/utils/registryCache');
 const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 const { FluxRpc } = require('../../ZelBack/src/services/utils/fluxRpc');
 const {
@@ -529,6 +535,47 @@ describe('route wiring', () => {
   // Asserted through a real express stack rather than by reading the options
   // back: the property is that a failure is not remembered, and the options are
   // only the mechanism that currently delivers it.
+  // Each answers from what the permanent messages and the specifications in force
+  // hold, kept until either is written.
+  describe('answers drawn from the registry', () => {
+    const drawn = [
+      ['/apps/permanentmessages/:hash?/:owner?/:appname?', '/apps/permanentmessages?owner=someone', messageVerifier, 'getAppsPermanentMessages'],
+      ['/apps/globalappsspecifications/:hash?/:owner?/:appname?', '/apps/globalappsspecifications?owner=someone', registryManager, 'getGlobalAppsSpecifications'],
+      ['/apps/appowner/:appname?', '/apps/appowner/someapp', registryManager, 'getApplicationOwnerAPI'],
+      ['/apps/apporiginalowner/:appname?', '/apps/apporiginalowner/someapp', appQueryService, 'getApplicationOriginalOwner'],
+    ];
+    let wasReady;
+
+    beforeEach(() => {
+      clearCache();
+      wasReady = globalState.dbReady;
+      globalState.dbReady = true;
+    });
+
+    afterEach(() => {
+      globalState.dbReady = wasReady;
+      sinon.restore();
+      clearCache();
+    });
+
+    drawn.forEach(([routePath, url, module, fn]) => {
+      it(`${url} answers from its cache until the registry changes`, async () => {
+        const handler = sinon.stub(module, fn).callsFake((req, res) => res.json({ status: 'success', data: [] }));
+        const entry = table.find((route) => route.path === routePath && route.method === 'get');
+        const app = express();
+        app.get(entry.path, ...entry.chain);
+
+        await request(app).get(url).expect(200);
+        await request(app).get(url).expect(200);
+        expect(handler.callCount, 'answered again before the registry changed').to.equal(1);
+
+        registryChanged();
+        await request(app).get(url).expect(200);
+        expect(handler.callCount, 'answered from the cache after the registry changed').to.equal(2);
+      });
+    });
+  });
+
   describe('what a cache is allowed to remember', () => {
     let app;
     let calls;

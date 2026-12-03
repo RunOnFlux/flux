@@ -30,6 +30,7 @@ const {
 } = require('../utils/appConstants');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const globalState = require('../utils/globalState');
+const { registryChanged } = require('../utils/registryCache');
 const { Privilege, authOf } = require('../utils/privileges');
 
 /**
@@ -554,7 +555,10 @@ async function moveStoredMessagesToPayments(records) {
     });
     moved.add(message.appSpecifications.name);
   });
-  if (operations.length) await dbHelper.bulkWriteInDatabase(appsDatabase, globalAppsMessages, operations);
+  if (operations.length) {
+    await dbHelper.bulkWriteInDatabase(appsDatabase, globalAppsMessages, operations);
+    registryChanged();
+  }
   return [...moved];
 }
 

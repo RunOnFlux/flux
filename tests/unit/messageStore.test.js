@@ -1,6 +1,8 @@
 const { expect } = require('chai');
 const { specHash } = require('./fixtures/specHash');
 const sinon = require('sinon');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 const proxyquire = require('proxyquire').noCallThru();
 const fluxService = require('../../ZelBack/src/services/fluxService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -773,10 +775,13 @@ describe('messageStore tests', () => {
       dbHelperStub.databaseConnection.returns(mockDb);
       dbHelperStub.insertOneToDatabase.resolves({ acknowledged: true });
 
+      const clear = sinon.stub(apicache, 'clear');
+
       const result = await messageStore.storeAppPermanentMessage(message);
 
       expect(result).to.be.true;
       expect(dbHelperStub.insertOneToDatabase.calledOnce).to.be.true;
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
     });
   });
 

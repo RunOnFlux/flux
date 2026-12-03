@@ -5,6 +5,8 @@
 
 const { expect } = require('chai');
 const sinon = require('sinon');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 const config = require('config');
 
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
@@ -133,7 +135,10 @@ describe('a stored message follows this node\'s payment record', () => {
       });
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: HEIGHT + 10 } });
 
+      const clear = sinon.stub(apicache, 'clear');
+
       expect(await messageVerifier.moveStoredMessagesToPayments([payment('movedhash', after)])).to.deep.equal(['MovedApp']);
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
 
       expect((await globalDb.collection(appsMessages).findOne({ hash: 'movedhash' })).height).to.equal(HEIGHT + 3);
       const row = await globalDb.collection(appsInformation).findOne({ name: 'MovedApp' });

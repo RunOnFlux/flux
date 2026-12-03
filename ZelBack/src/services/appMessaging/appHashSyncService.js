@@ -28,6 +28,7 @@ const { invalidMessages } = require('../invalidMessages');
 const { readMessageLog } = require('./permanentMessageLog');
 const { MessageStage } = require('./messageStage');
 const { forEachLimited } = require('../utils/forEachLimited');
+const { registryChanged } = require('../utils/registryCache');
 const { Privilege, authOf } = require('../utils/privileges');
 
 const appsHashesCollection = config.database.daemon.collections.appsHashes;
@@ -667,6 +668,7 @@ async function processMessages(messages, records, onProgress, decryptedSpecs = n
           hashMarkOps = hashMarkOps.slice(0, inserted);
           log.error(`processMessages insertMany: ${inserted}/${permInserts.length} inserted — ${err.message}`);
         });
+      if (inserted > 0) registryChanged();
       processed += inserted;
     }
 

@@ -11,6 +11,7 @@ const serviceHelper = require('./serviceHelper');
 const { withRegistryWrite } = require('./appDatabase/registryWriteLock');
 const appMessageChain = require('./utils/appMessageChain');
 const fluxEventBus = require('./utils/fluxEventBus');
+const { registryChanged } = require('./utils/registryCache');
 
 const { MongoClient } = mongodb;
 const mongoUrl = `mongodb://${config.database.url}:${config.database.port}/`;
@@ -814,6 +815,7 @@ async function repairNanInAppsMessagesDb({ force = false } = {}) {
   if (brokenHashes.length) {
     const hashMap = await findValueSatInAppsHashes();
     await updateValueSatInAppsMessages(brokenHashes, hashMap);
+    registryChanged();
   }
   await updateOneInDatabase(local, tracker, { _id: VALUESAT_REPAIR_MARKER }, { $set: { repairedAt: new Date() } }, { upsert: true });
 }
