@@ -132,6 +132,11 @@ describe('fluxdCredentials tests', () => {
       await fs.writeFile(file(), '{not json');
       await expect(fluxdCredentials.readFluxdRpcPort(file())).to.be.rejectedWith('is not JSON');
     });
+
+    it('refuses a file it cannot read, naming the file and why', async () => {
+      await fs.mkdir(file());
+      await expect(fluxdCredentials.readFluxdRpcPort(file())).to.be.rejectedWith(`${file()} cannot be read: EISDIR`);
+    });
   });
 
   describe('readFluxdDirs', () => {
@@ -204,6 +209,18 @@ describe('fluxdCredentials tests', () => {
     it('refuses a file that is not JSON', async () => {
       await write('{"chain":');
       await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith('is not JSON');
+    });
+
+    it('refuses a file it cannot open, naming the file and why', async () => {
+      const blocked = path.join(dir, 'plain');
+      await fs.writeFile(blocked, '');
+      const under = path.join(blocked, 'dirs.json');
+      await expect(fluxdCredentials.readFluxdDirs(under)).to.be.rejectedWith(`${under} cannot be read: ENOTDIR`);
+    });
+
+    it('refuses a file it opens and cannot read, naming the file and why', async () => {
+      await fs.mkdir(file());
+      await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith(`${file()} cannot be read: EISDIR`);
     });
   });
 });
