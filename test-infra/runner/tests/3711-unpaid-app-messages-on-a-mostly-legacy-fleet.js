@@ -29,6 +29,7 @@ describe('unpaid app messages on a mostly legacy fleet', function () {
     this.timeout(900000);
     env = await createTestEnv({ hookCtx: this, ...mixedFleet(MIX) });
     await bootAndPeer(env);
+    await checks.peerPlainStub();
   });
 
   afterTeardown(async function () {

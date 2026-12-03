@@ -23,6 +23,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { waitFor, waitForOrchestratorState } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
+import { askablePeers } from '../framework/stub-peer-helper.js';
 import { loadSharedConfig } from '../framework/coupled-knobs.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
@@ -60,14 +61,6 @@ describe('a peer that sends a message the database cannot store costs only that 
   let verifyHeld;
   let bulkFetched;
   let stubAsks;
-
-  // The peers of the joiner a bulk fetch may ask, as ip:port.
-  async function askablePeers(client) {
-    const peers = await client.getTestState('peers');
-    return [...(peers.outbound ?? []), ...(peers.inbound ?? [])]
-      .filter((peer) => !peer.handshaking && peer.source !== 'deterministic')
-      .map((peer) => `${peer.ip}:${peer.port}`);
-  }
 
   before(async function () {
     this.timeout(1800000);

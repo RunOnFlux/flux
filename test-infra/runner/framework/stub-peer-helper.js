@@ -355,3 +355,16 @@ export function stubPeerClient(ip) {
     },
   };
 }
+
+/**
+ * A node's peers that a bulk hash fetch may ask, as ip:port: every settled peer
+ * but those it dialled at their request (its deterministic peers).
+ * @param {object} client the node's client
+ * @returns {Promise<string[]>}
+ */
+export async function askablePeers(client) {
+  const peers = await client.getTestState('peers');
+  return [...(peers.outbound ?? []), ...(peers.inbound ?? [])]
+    .filter((peer) => !peer.handshaking && peer.source !== 'deterministic')
+    .map((peer) => `${peer.ip}:${peer.port}`);
+}
