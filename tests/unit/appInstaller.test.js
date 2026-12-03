@@ -2059,7 +2059,7 @@ describe('appInstaller tests', () => {
         const res = { write: sinon.stub(), end: sinon.stub() };
         const result = await buildSucceedingInstaller().registerAppLocally(spec, false, res);
         expect(result).to.equal(InstallOutcome.INSTALLED);
-        const closing = res.write.args.map(([chunk]) => chunk).filter((chunk) => chunk.includes('successfully installed'));
+        const closing = res.write.args.map(([chunk]) => chunk).filter((chunk) => typeof chunk === 'string' && chunk.includes('successfully installed'));
         expect(closing).to.have.lengthOf(1);
         return closing[0];
       };
