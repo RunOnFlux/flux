@@ -57,4 +57,10 @@ describe('certifiedSignature', () => {
   it('recovers no runtime key from a signature of the wrong length', () => {
     expect(certifiedSignature.runtimeKeyOf(text, Buffer.alloc(64, 1).toString('base64'))).to.equal(null);
   });
+
+  it('recovers no runtime key from a signature no key could have made', () => {
+    const unrecoverable = Buffer.alloc(65);
+    unrecoverable[0] = 31;
+    expect(certifiedSignature.runtimeKeyOf(text, unrecoverable.toString('base64'))).to.equal(null);
+  });
 });

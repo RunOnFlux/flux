@@ -1,3 +1,4 @@
+const config = require('config');
 const sinon = require('sinon');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
@@ -305,6 +306,112 @@ describe('daemonServiceMiscRpcs tests', () => {
       } finally {
         stop();
         daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
+      }
+    });
+  });
+
+  describe('the identity upgrade fluxd reports', () => {
+    beforeEach(() => {
+      sinon.stub(log, 'info');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+      daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
+    });
+
+    const polled = async (upgrades) => {
+      sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { blocks: 100, headers: 100, upgrades } });
+      await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
+      return daemonServiceMiscRpcs.getIdentityUpgrade();
+    };
+
+    it('is its activation height, and whether it is active, as fluxd last reported it', async () => {
+      expect(await polled({ '76b809bb': { name: 'Identity', activationheight: 2000, status: 'pending' } }))
+        .to.eql({ activationHeight: 2000, active: false });
+      sinon.restore();
+      expect(await polled({ '76b809bb': { name: 'Identity', activationheight: 2000, status: 'active' } }))
+        .to.eql({ activationHeight: 2000, active: true });
+    });
+
+    it('is null where fluxd reports no identity upgrade, or one without a height', async () => {
+      expect(await polled({ '76b809bb': { name: 'Overwinter', activationheight: 1, status: 'active' } })).to.equal(null);
+      sinon.restore();
+      expect(await polled({ '76b809bb': { name: 'Identity', status: 'pending' } })).to.equal(null);
+      sinon.restore();
+      expect(await polled(undefined)).to.equal(null);
+    });
+  });
+
+  describe('daemonBlockchainInfoService', () => {
+    const interval = config.fluxapps.daemonInfoIntervalMs ?? 30000;
+    const answered = { status: 'success', data: { blocks: 100, headers: 100 } };
+    const unanswered = { status: 'error', data: { message: 'Connection refused' } };
+    let clock;
+    let executeCall;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
+      executeCall = sinon.stub(daemonServiceUtils, 'executeCall');
+      sinon.stub(log, 'info');
+      sinon.stub(log, 'error');
+    });
+
+    afterEach(() => {
+      clock.restore();
+      sinon.restore();
+      daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
+    });
+
+    it('calls each recovered listener when fluxd answers a poll after one it did not, and not for its first answer', async () => {
+      const listener = sinon.stub();
+      const stop = daemonServiceMiscRpcs.onDaemonRecovered(listener);
+      try {
+        executeCall.onCall(0).resolves(answered);
+        executeCall.onCall(1).resolves(unanswered);
+        executeCall.onCall(2).resolves(answered);
+        executeCall.onCall(3).resolves(answered);
+
+        await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+        await clock.tickAsync(interval);
+        sinon.assert.notCalled(listener);
+
+        await clock.tickAsync(interval);
+        sinon.assert.calledOnce(listener);
+
+        await clock.tickAsync(interval);
+        sinon.assert.calledOnce(listener);
+      } finally {
+        stop();
+      }
+    });
+
+    it('calls no listener once it is stopped', async () => {
+      const listener = sinon.stub();
+      daemonServiceMiscRpcs.onDaemonRecovered(listener)();
+      executeCall.onCall(0).resolves(unanswered);
+      executeCall.onCall(1).resolves(answered);
+
+      await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+      await clock.tickAsync(interval);
+
+      sinon.assert.notCalled(listener);
+    });
+
+    it('logs a recovered listener that fails and keeps polling', async () => {
+      const stop = daemonServiceMiscRpcs.onDaemonRecovered(() => Promise.reject(new Error('listener failed')));
+      try {
+        executeCall.onCall(0).resolves(unanswered);
+        executeCall.resolves(answered);
+
+        await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+        await clock.tickAsync(interval);
+        await clock.tickAsync(interval);
+
+        sinon.assert.calledWithMatch(log.error, sinon.match({ message: 'listener failed' }));
+        sinon.assert.callCount(executeCall, 3);
+      } finally {
+        stop();
       }
     });
   });

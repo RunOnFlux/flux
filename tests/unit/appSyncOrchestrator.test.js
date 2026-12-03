@@ -1738,6 +1738,41 @@ describe('AppSyncOrchestrator', () => {
       await orchestrator.stop();
     });
 
+    it('asks no peer while the list shows none of them, and asks each once the list does', async () => {
+      // eslint-disable-next-line global-require
+      const codec = require('../../ZelBack/src/services/utils/peerCodec');
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const listedAt = new Map();
+      ({ AppSyncOrchestrator } = proxyquire('../../ZelBack/src/services/appMessaging/appSyncOrchestrator', {
+        ...proxyquireMap,
+        '../utils/peerCodec': codec,
+        '../utils/nodeSigner': {
+          nodeSigner: async () => ({
+            version: 2,
+            from: `${'0f'.repeat(32)}:3`,
+            cert: Buffer.alloc(69, 9).toString('base64'),
+            sign: async () => Buffer.alloc(65, 8).toString('base64'),
+          }),
+        },
+        '../fluxCommunicationUtils': { collateralAt: async (key) => listedAt.get(key) ?? null },
+      }));
+
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+
+      for (const peer of peers) expect(peer.send.callCount, 'a peer the list does not show was asked').to.equal(0);
+
+      peers.forEach((peer, i) => listedAt.set(peer.key, `${String(i + 1).padStart(2, '0').repeat(32)}:0`));
+      peerEmitter.emit('peerConnected', peers[0].key, 99);
+      await clock.tickAsync(0);
+
+      for (const peer of peers) expect(peer.send.callCount, 'a peer was left marked asked by a pass that sent nothing').to.equal(4);
+      await orchestrator.stop();
+    });
+
     // The round's budget and the per-peer deadlines used to be kept in separate
     // places: the budget cleared the asked-marks and left the deadlines armed,
     // so a peer that was streaming perfectly went quiet only because this node

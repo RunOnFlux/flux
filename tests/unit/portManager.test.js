@@ -1262,6 +1262,18 @@ describe('portManager tests', () => {
       sinon.stub(verificationHelper, 'signMessage').returns('signature');
     };
 
+    it('asks no sibling it cannot sign for, and answers null', async () => {
+      sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves('04pubkey');
+      sinon.stub(fluxNetworkHelper, 'getFluxNodePrivateKey').resolves('Kwif');
+      sinon.stub(verificationHelper, 'signMessage').returns(null);
+      sinon.stub(networkStateService, 'isReady').returns(true);
+      sinon.stub(networkStateService, 'networkState').returns(nodesAt(ours, SIBLING));
+      const post = sinon.stub(axios, 'post').callsFake(respond([31000]));
+
+      expect(await portManager.siblingHoldingPort(ports, ours)).to.equal(null);
+      sinon.assert.notCalled(post);
+    });
+
     it('answers null when no other Flux node shares our address', async () => {
       canSign();
       sinon.stub(networkStateService, 'isReady').returns(true);
