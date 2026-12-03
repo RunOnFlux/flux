@@ -257,7 +257,7 @@ describe('a name past its installed term is kept for a buyer and removed for a n
     expect(await exists(takenHolder.container, aliceFilePath(takenName)), 'Alice\'s file after the removal').to.equal(false);
     const ipOf = (address) => String(address).split(':')[0];
     await waitFor(async () => {
-      const removals = await dbClient(OBSERVER + 1).appStateEvents({ type: 'appremoved', 'data.appName': takenName });
+      const removals = await dbClient(OBSERVER + 1).removalsOf(takenName);
       return removals.some((e) => ipOf(e.ip) === subnet.nodeIp(TAKEN_HOLDER + 1));
     }, { timeout: 30000, interval: 1000, label: `node ${OBSERVER} hears the holder's removal of ${takenName}` });
   });

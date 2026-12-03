@@ -30,7 +30,10 @@ const OBSERVED = [1, 2];
 
 const IN_CONTAINER = /running in a container/;
 
+// What the node reports in /flux/info, the report this suite is about. The route is
+// cached for 60 seconds, so a wait for the report to change outlasts that.
 const containerRuntimeOf = async (client) => (await client.get(`/flux/info`))?.data?.flux?.containerRuntime;
+const REPORT_WAIT_MS = 60000 + 15000;
 
 describe('a node in a container is held out of service only while the network policy says so', function () {
   let env;
@@ -67,7 +70,7 @@ describe('a node in a container is held out of service only while the network po
   });
 
   it('is held out of service once a bundle turning the policy on reaches it', async function () {
-    this.timeout(120000);
+    this.timeout(90000 + 2 * REPORT_WAIT_MS);
     const marks = OBSERVED.map((index) => env.clients[index].getLastEventId());
     const { seq } = await setPolicyDocuments({ containerdos: true });
     expect(seq, 'the publish returned a sequence').to.be.a('number');
@@ -84,12 +87,12 @@ describe('a node in a container is held out of service only while the network po
         const dos = await env.clients[index].getDOSState();
         const status = await containerRuntimeOf(env.clients[index]);
         return dos?.data?.dosState === 100 && IN_CONTAINER.test(dos.data.dosMessage ?? '') && status?.dosEnabled === true;
-      }, { timeout: 30000, interval: 2000, label: `node ${index}'s API reports it held for its container` });
+      }, { timeout: REPORT_WAIT_MS, interval: 2000, label: `node ${index}'s API reports it held for its container` });
     }
   });
 
   it('is released once a bundle turning the policy off reaches it', async function () {
-    this.timeout(120000);
+    this.timeout(90000 + 2 * REPORT_WAIT_MS);
     const marks = OBSERVED.map((index) => env.clients[index].getLastEventId());
     await setPolicyDocuments({ containerdos: null });
 
@@ -101,8 +104,10 @@ describe('a node in a container is held out of service only while the network po
     )));
     for (const index of OBSERVED) {
       // eslint-disable-next-line no-await-in-loop
-      const status = await containerRuntimeOf(env.clients[index]);
-      expect(status, `node ${index} after the release`).to.include({ inContainer: true, dosEnabled: false });
+      await waitFor(async () => {
+        const status = await containerRuntimeOf(env.clients[index]);
+        return status?.inContainer === true && status.dosEnabled === false;
+      }, { timeout: REPORT_WAIT_MS, interval: 2000, label: `node ${index}'s API reports it released` });
     }
   });
 });

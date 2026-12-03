@@ -326,6 +326,14 @@ export function dbClient(nodeNum) {
       return globalDb.collection('appstateevents').find(query).toArray();
     },
 
+    // The removals of an app this node has stored, from any node, whichever
+    // message form carried them.
+    async removalsOf(appName) {
+      const globalDb = await db('appsGlobal');
+      return globalDb.collection('appstateevents')
+        .find({ type: 'appremoved', removedNames: appName.toLowerCase() }).toArray();
+    },
+
     // This node's stored state events for one node, optionally of one type.
     async getAppStateEvents({ ip, type } = {}) {
       const globalDb = await db('appsGlobal');

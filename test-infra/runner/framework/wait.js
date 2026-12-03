@@ -472,7 +472,7 @@ export async function electionDecisionCount(node, identifier, decision) {
 
 // --- reconciler (appReconciler) ---
 
-// action: 'started' | 'stopped' | 'backoff' | 'recreated' | 'recreateFailed' (omit to match any)
+// action: 'started' | 'stopped' | 'restarted' | 'backoff' | 'recreated' | 'recreateFailed' (omit to match any)
 export async function waitForReconcileActuated(node, identifier, action, timeout = 60000, opts) {
   return node.waitForEvent(
     'reconciler:actuated',

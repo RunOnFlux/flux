@@ -6,6 +6,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { buildAppSpec, buildAppMessage, registerApp } from '../framework/app-helper.js';
 import { buildEnterpriseBlob } from '../framework/enterprise-helper.js';
+import { withClientTag } from '../framework/unpaid-messages.js';
 import { appOwnerKey, nodeKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
@@ -81,8 +82,8 @@ describe('an enterprise message carrying its compose in plain is taken by no nod
     this.timeout(120000);
     const afterIds = marks();
 
-    await stub.broadcast(plainMessage);
-    await stub.broadcast(canaryMessage);
+    await stub.broadcast(await withClientTag(plainMessage));
+    await stub.broadcast(await withClientTag(canaryMessage));
 
     await Promise.all(realNodes.map(async (i) => {
       const client = env.clients[i];

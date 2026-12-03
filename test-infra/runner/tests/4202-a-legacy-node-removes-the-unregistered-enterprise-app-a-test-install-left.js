@@ -9,6 +9,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildAppSpec, buildAppMessage } from '../framework/app-helper.js';
 import { buildEnterpriseBlob } from '../framework/enterprise-helper.js';
+import { withClientTag } from '../framework/unpaid-messages.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { appOwnerKey } from '../framework/keys.js';
@@ -90,7 +91,7 @@ describe('a legacy node removes the unregistered enterprise app a test install l
 
     const plain = buildAppSpec({ name: leftName });
     const message = await buildAppMessage({ ...plain, enterprise: buildEnterpriseBlob(plain.compose, plain.contacts) });
-    await stub.broadcast(message);
+    await stub.broadcast(await withClientTag(message));
     await waitFor(async () => (await legacy().getTempMessages(message.hash)).data?.length > 0, {
       timeout: 60000, interval: 2000, label: 'the legacy node holds the message',
     });

@@ -77,6 +77,16 @@ export async function taggedMessage(app, fields = {}) {
 }
 
 /**
+ * A message as a client sends it, under a client tag of its own at the current
+ * tag height.
+ * @param {object} message
+ * @returns {Promise<object>}
+ */
+export async function withClientTag(message) {
+  return { ...message, clientTag: freshClientTag(), clientTagHeight: await currentTagHeight() };
+}
+
+/**
  * A broadcast frame over `data`, signed with `key` as a node signs one.
  * @param {object} data
  * @param {{pubkey: string, privkey: string}} key
