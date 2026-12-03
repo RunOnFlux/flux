@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const { tagHeightIsCurrent } = require('../../ZelBack/src/services/utils/clientTag');
 const realAllowances = require('../../ZelBack/src/services/utils/unpaidAllowances');
+const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 
 const TIP = 3081700;
 const TAG_HEIGHT = 3081600;
@@ -269,7 +270,7 @@ describe('unpaidAdmission tests', () => {
 
   describe('admitUnpaid: a run of admissions', () => {
     const operatorReads = () => dbHelper.findInDatabase.getCalls()
-      .filter(({ args: [, collection, query] }) => collection === 'temp' && query.originKey === ENTRY_KEY).length;
+      .filter(({ args: [, collection, query] }) => collection === 'temp' && query.originKey?.$in?.includes(ENTRY_KEY)).length;
     const admitInRun = (i, reads) => {
       const data = tagged({ hash: `run${i}`, clientTag: String(i + 1).repeat(64) });
       return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
@@ -347,6 +348,39 @@ describe('unpaidAdmission tests', () => {
       const admissions = [await sameClient('run0'), await sameClient('run1')];
 
       expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, 'its client already has 3 unpaid app messages pending']);
+    });
+
+    it('reads the store again once a payment or a removal is counted as a change', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      await admitInRun(0, reads);
+      pendingStoreChanges.changed();
+      await admitInRun(1, reads);
+
+      expect(operatorReads()).to.equal(2);
+    });
+
+    it('stops counting a stored message as it expires, part way through a run', async () => {
+      const clock = sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+      held.set(JSON.stringify({ originKey: ENTRY_KEY }), [0, 1, 2, 3].map((i) => ({ hash: `stored${i}`, expireAt: new Date(Date.now() + 60_000) }))
+        .concat([{ hash: 'stored4', expireAt: new Date(Date.now() + 1_000) }]));
+      const reads = unpaidAdmission.storeReads();
+
+      const atCap = await admitInRun(0, reads);
+      clock.tick(1_001);
+      const afterExpiry = await admitInRun(1, reads);
+
+      expect(atCap).to.deep.equal({ refused: 'its admitting operator already has 5 unpaid app messages pending' });
+      expect(afterExpiry.refused).to.equal(undefined);
+      expect(operatorReads(), 'the expiry needed a read').to.equal(1);
+    });
+
+    it('does not count a stored message that has expired', async () => {
+      held.set(JSON.stringify({ originKey: ENTRY_KEY }), [0, 1, 2, 3, 4].map((i) => ({ hash: `stored${i}`, expireAt: new Date(Date.now() - (i === 0 ? 1 : -60_000)) })));
+
+      const admission = await admitInRun(0);
+
+      expect(admission.refused).to.equal(undefined);
     });
 
     it('reads the store for each message outside a run', async () => {

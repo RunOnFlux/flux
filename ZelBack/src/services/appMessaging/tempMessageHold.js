@@ -6,6 +6,7 @@ const globalState = require('../utils/globalState');
 const messageStore = require('./messageStore');
 const unpaidAdmission = require('./unpaidAdmission');
 const { temporaryMessageExpiry } = require('./temporaryMessageRecord');
+const pendingStoreChanges = require('./pendingStoreChanges');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { envelopeOf } = require('../utils/fluxBroadcastHelper');
@@ -233,6 +234,7 @@ async function check(row) {
     settle(error);
   }
   await rows().deleteOne({ _id: row._id }); // eslint-disable-line no-underscore-dangle
+  pendingStoreChanges.changed();
   return true;
 }
 

@@ -6,6 +6,7 @@ const { expect } = chai;
 const sinon = require('sinon');
 const config = require('config');
 const proxyquire = require('proxyquire');
+const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
@@ -84,6 +85,14 @@ describe('tempMessageHold', () => {
     globalState.dbReady = true;
     await until(async () => await rows.countDocuments({}) === 0);
     expect(store.args.map(([m]) => m.hash).sort()).to.deep.equal(['a', 'b']);
+  });
+
+  it('counts each row it removes as a change to what an allowance counts', async () => {
+    await hold.hold([{ message: message('a') }, { message: message('b') }]);
+    const before = pendingStoreChanges.count();
+    globalState.dbReady = true;
+    await until(async () => await rows.countDocuments({}) === 0);
+    expect(pendingStoreChanges.count() - before).to.equal(2);
   });
 
   it('keeps one row for every copy, so six peers sending one batch cost one check', async () => {

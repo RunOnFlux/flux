@@ -27,6 +27,7 @@ const { Privilege, authOf } = require('./utils/privileges');
 const { BlockCadence } = require('./utils/blockCadence');
 const { FluxController } = require('./utils/fluxController');
 const { registryOperation } = require('./utils/registryCache');
+const pendingStoreChanges = require('./appMessaging/pendingStoreChanges');
 
 const appsHashesCollection = config.database.daemon.collections.appsHashes;
 const scannedHeightCollection = config.database.daemon.collections.scannedHeight;
@@ -265,6 +266,7 @@ async function recordAppPayment(database, payment) {
   });
   if (held && !held.notOnChain && held.replaced === undefined) return false;
   await dbHelper.replaceOneInDatabase(database, appsHashesCollection, { hash }, payment, { upsert: true });
+  pendingStoreChanges.changed();
   if (held) log.info(`Explorer - payment of ${hash} at height ${height} takes the place of the record at txid ${held.txid} height ${held.height}`);
   return true;
 }
@@ -413,6 +415,7 @@ async function insertTransactions(transactions, database) {
         }
       }
     }
+    pendingStoreChanges.changed();
     if (unrecorded) throw unrecorded;
   }
 }
@@ -745,6 +748,7 @@ async function resetExplorerCollections() {
       if (error.message !== 'ns not found') throw error;
     });
   }
+  pendingStoreChanges.changed();
   await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
   await prepareCollections();
   log.info('Preparation done');
@@ -768,6 +772,7 @@ async function restoreDatabaseToBlockheightState(height) {
 
   // restore appsHashes collection
   await dbHelper.removeDocumentsFromCollection(database, appsHashesCollection, { ...query, replaced: { $exists: false } });
+  pendingStoreChanges.changed();
   await fluxnodeAddressRecord.restoreToHeight(height, database);
   log.info('Rescanning Blockchain Parameters!');
   const databaseUpdates = dbHelper.onMaintenanceClient(dbopen.db(config.database.chainparams.database));

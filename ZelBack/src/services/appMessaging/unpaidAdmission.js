@@ -7,6 +7,7 @@ const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { clientTagFor, tagHeightIsCurrent } = require('../utils/clientTag');
 const unpaidAllowances = require('../utils/unpaidAllowances');
 const { globalAppsTempMessages, appsHashesCollection } = require('../utils/appConstants');
+const pendingStoreChanges = require('./pendingStoreChanges');
 
 // Whether a node takes an unpaid app message, by how many it already holds from
 // the same client and from the same admitting operator.
@@ -127,11 +128,6 @@ const inFlight = new Map();
 // turn only for its two indexed reads.
 let allowanceTurn = Promise.resolve();
 
-// How many places have left inFlight. A place leaves once its message is written,
-// refused, dropped or leaves the queue, so the store's count for some sender may
-// have grown since a read taken at a lower number.
-let placesLeft = 0;
-
 /**
  * Run a task once every earlier check and release has finished.
  * @param {function(): (Promise<*>|*)} task
@@ -141,27 +137,6 @@ function inTurn(task) {
   const run = allowanceTurn.then(task);
   allowanceTurn = run.catch(() => {});
   return run;
-}
-
-/**
- * The hashes of the unpaid messages that match a query, stored in the temporary
- * store or held for checking (tempMessageHold) under the admission they were
- * taken with. A message both held and stored is one hash.
- * @param {{clientTag?: string, originKey?: string}} query
- * @returns {Promise<string[]>}
- */
-async function storedUnpaid(query) {
-  const db = dbHelper.databaseConnection();
-  const appsGlobal = db.db(config.database.appsglobal.database);
-  const heldQuery = Object.fromEntries(Object.entries(query).map(([field, value]) => [`admission.${field}`, value]));
-  const [stored, held] = await Promise.all([
-    dbHelper.findInDatabase(appsGlobal, globalAppsTempMessages, query, { projection: { _id: 0, hash: 1 } }),
-    dbHelper.findInDatabase(appsGlobal, config.database.appsglobal.collections.appsHeldMessages, heldQuery, { projection: { _id: 0, 'message.hash': 1 } }),
-  ]);
-  const hashes = [...new Set([...stored.map((doc) => doc.hash), ...held.map((doc) => doc.message?.hash)])]
-    .filter((hash) => typeof hash === 'string');
-  const paid = await paidOf(hashes);
-  return hashes.filter((hash) => !paid.has(hash));
 }
 
 /**
@@ -181,30 +156,48 @@ async function paidOf(hashes) {
 }
 
 /**
- * storedUnpaid for each of many values of one field, in one read.
+ * The unpaid messages of each of many values of one field, in one read: stored in
+ * the temporary store, or held for checking (tempMessageHold) under the admission
+ * they were taken with. A message both held and stored is one hash, kept until the
+ * later of its two expiries.
  * @param {'clientTag'|'originKey'} field
  * @param {string[]} values
- * @returns {Promise<Map<string, string[]>>} Each value's hashes.
+ * @returns {Promise<Map<string, Map<string, number>>>} Each value's hashes, each
+ *   with when it expires (ms since the epoch; Infinity when it carries none).
  */
 async function storedUnpaidOf(field, values) {
   const appsGlobal = dbHelper.databaseConnection().db(config.database.appsglobal.database);
   const [stored, held] = await Promise.all([
-    dbHelper.findInDatabase(appsGlobal, globalAppsTempMessages, { [field]: { $in: values } }, { projection: { _id: 0, hash: 1, [field]: 1 } }),
+    dbHelper.findInDatabase(appsGlobal, globalAppsTempMessages, { [field]: { $in: values } }, { projection: { _id: 0, hash: 1, expireAt: 1, [field]: 1 } }),
     dbHelper.findInDatabase(
       appsGlobal,
       config.database.appsglobal.collections.appsHeldMessages,
       { [`admission.${field}`]: { $in: values } },
-      { projection: { _id: 0, 'message.hash': 1, [`admission.${field}`]: 1 } },
+      { projection: { _id: 0, 'message.hash': 1, expireAt: 1, [`admission.${field}`]: 1 } },
     ),
   ]);
-  const byValue = new Map(values.map((value) => [value, new Set()]));
-  stored.forEach((doc) => byValue.get(doc[field])?.add(doc.hash));
-  held.forEach((doc) => byValue.get(doc.admission?.[field])?.add(doc.message?.hash));
-  const paid = await paidOf([...new Set([...byValue.values()].flatMap((hashes) => [...hashes]))]
-    .filter((hash) => typeof hash === 'string'));
-  return new Map([...byValue].map(([value, hashes]) => [
-    value, [...hashes].filter((hash) => typeof hash === 'string' && !paid.has(hash)),
-  ]));
+  const byValue = new Map(values.map((value) => [value, new Map()]));
+  const add = (value, hash, expireAt) => {
+    const hashes = byValue.get(value);
+    if (!hashes || typeof hash !== 'string') return;
+    const expires = expireAt instanceof Date ? expireAt.getTime() : Infinity;
+    hashes.set(hash, Math.max(hashes.get(hash) ?? -Infinity, expires));
+  };
+  stored.forEach((doc) => add(doc[field], doc.hash, doc.expireAt));
+  held.forEach((doc) => add(doc.admission?.[field], doc.message?.hash, doc.expireAt));
+  const paid = await paidOf([...new Set([...byValue.values()].flatMap((hashes) => [...hashes.keys()]))]);
+  byValue.forEach((hashes) => paid.forEach((hash) => hashes.delete(hash)));
+  return byValue;
+}
+
+/**
+ * storedUnpaidOf for one query.
+ * @param {{clientTag: string}|{originKey: string}} query
+ * @returns {Promise<Map<string, number>>}
+ */
+async function storedUnpaid(query) {
+  const [[field, value]] = Object.entries(query);
+  return (await storedUnpaidOf(field, [value])).get(value);
 }
 
 /**
@@ -222,36 +215,39 @@ function pendingCount(stored, field, value) {
 }
 
 /**
- * The stored unpaid messages of a client and of an operator.
+ * The stored unpaid messages of a client and of an operator that have not expired.
  * @param {{clientTag?: string, originKey?: string}} sender
+ * @param {object|null} reads storeReads, for a run of admissions.
  * @returns {Promise<{byTag: string[], byKey: string[]}>}
  */
 async function storedFor({ clientTag, originKey }, reads = null) {
   const read = (query) => (reads ? reads.storedUnpaid(query) : storedUnpaid(query));
-  const [byTag, byKey] = await Promise.all([
-    clientTag ? read({ clientTag }) : [],
-    originKey ? read({ originKey }) : [],
+  const [tagged, keyed] = await Promise.all([
+    clientTag ? read({ clientTag }) : new Map(),
+    originKey ? read({ originKey }) : new Map(),
   ]);
-  return { byTag, byKey };
+  const now = Date.now();
+  const live = (hashes) => [...hashes].filter(([, expires]) => expires > now).map(([hash]) => hash);
+  return { byTag: live(tagged), byKey: live(keyed) };
 }
 
 /**
  * Reads of the store for a run of admissions, such as one sync batch: each
- * client's and each operator's stored messages are read once, and again only
- * once a place has left inFlight since, when a write may have added to them.
- * Each message admitted in the run holds a place until the run's write, so it is
- * counted from inFlight. A stored message removed during the run is still counted
- * until the next read, which errs towards refusing.
+ * client's and each operator's stored messages are read once, and again whenever
+ * pendingStoreChanges counts a change since the read. Each message admitted in
+ * the run holds a place until the run's write, so it is counted from inFlight.
  * @returns {{prepare: function(string, string[]): Promise<void>,
- *   storedUnpaid: function(object): Promise<string[]>}} storedUnpaid is called in turn.
+ *   storedUnpaid: function(object): Promise<Map<string, number>>}} storedUnpaid is
+ *   called in turn.
  */
 function storeReads() {
   const reads = new Map();
   // The values of each field the run will ask for, read together whenever any is read.
   const prepared = new Map();
   const readPrepared = async (field) => {
+    const asOf = pendingStoreChanges.count();
     (await storedUnpaidOf(field, [...prepared.get(field)])).forEach((hashes, value) => {
-      reads.set(JSON.stringify({ [field]: value }), { placesLeft, hashes });
+      reads.set(JSON.stringify({ [field]: value }), { asOf, hashes });
     });
   };
   return {
@@ -266,14 +262,15 @@ function storeReads() {
     async storedUnpaid(query) {
       const key = JSON.stringify(query);
       const kept = reads.get(key);
-      if (kept && kept.placesLeft === placesLeft) return kept.hashes;
+      if (kept && kept.asOf === pendingStoreChanges.count()) return kept.hashes;
       const [[field, value]] = Object.entries(query);
       if (prepared.get(field)?.has(value)) {
         await readPrepared(field);
         return reads.get(key).hashes;
       }
+      const asOf = pendingStoreChanges.count();
       const hashes = await storedUnpaid(query);
-      reads.set(key, { placesLeft, hashes });
+      reads.set(key, { asOf, hashes });
       return hashes;
     },
   };
@@ -355,7 +352,7 @@ function placeIn(hash, sender) {
         entry.holders -= 1;
         if (entry.holders === 0) {
           inFlight.delete(hash);
-          placesLeft += 1;
+          pendingStoreChanges.changed();
         }
       });
     };
