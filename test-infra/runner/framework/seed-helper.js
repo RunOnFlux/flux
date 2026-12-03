@@ -8,6 +8,7 @@ import { appOwnerKey } from './keys.js';
 import { REGISTRY_REPO_HOST } from './subnet-config.js';
 import { assertHermeticRepotags } from './app-helper.js';
 import { allocatePortFor, assignPorts } from './port-allocator.js';
+import { admittingSignature, currentTagHeight, freshClientTag } from './unpaid-messages.js';
 import chainStart from './chain-start.cjs';
 
 const { DEFAULT_INITIAL_HEIGHT } = chainStart;
@@ -168,13 +169,17 @@ export async function buildSeedableApp({
 
 /**
  * Temp messages as a peer stores them: unpaid registrations, signed by their owner, which a
- * node checks in full. Ports are shared, as nothing installs them.
+ * node checks in full, each admitted by the node whose key is `admittedBy` under a client
+ * tag of its own at the current tag height, with that node's signature over the message as
+ * it admitted it. Ports are shared, as nothing installs them.
  * @param {number} count
  * @param {number} ttlMs How long they are held.
+ * @param {{admittedBy: {pubkey: string, privkey: string}}} options A listed node's key.
  * @returns {Promise<object[]>} Rows for dbClient.seedTempMessages.
  */
-export async function buildTempMessages(count, ttlMs) {
+export async function buildTempMessages(count, ttlMs, { admittedBy }) {
   const stamp = Date.now();
+  const clientTagHeight = await currentTagHeight();
   const rows = [];
   for (let i = 0; i < count; i += 1) {
     // eslint-disable-next-line no-await-in-loop
@@ -183,8 +188,14 @@ export async function buildTempMessages(count, ttlMs) {
     const {
       type, version, appSpecifications, hash, timestamp, signature,
     } = permanentMessage;
+    // The fields, in the order, its admitting node signs.
+    const admitted = {
+      type, version, appSpecifications, hash, timestamp, signature, arcaneSender: true, clientTag: freshClientTag(), clientTagHeight,
+    };
+    // eslint-disable-next-line no-await-in-loop
+    const origin = await admittingSignature(admitted, admittedBy);
     rows.push({
-      type, version, appSpecifications, hash, timestamp, signature, receivedAt, expireAt: new Date(receivedAt.getTime() + ttlMs), arcaneSender: true,
+      ...admitted, receivedAt, expireAt: new Date(receivedAt.getTime() + ttlMs), origin, originKey: admittedBy.pubkey,
     });
   }
   return rows;

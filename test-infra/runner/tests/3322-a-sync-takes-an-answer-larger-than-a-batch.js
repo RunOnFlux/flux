@@ -8,8 +8,10 @@
  * messages at once, which is what stored a message twice.
  *
  * The messages are seeded as a peer stores them, because a real registration through the
- * door takes a quorum of checks per message and 2,200 of them do not fit a suite. Their
- * specifications, hashes and signatures are real, and the node under test checks them.
+ * door takes a quorum of checks per message and 2,200 of them do not fit a suite: each
+ * admitted by one answerer under a client tag of its own, the joining node given an
+ * allowance that holds them all. Their specifications, hashes, signatures and admitting
+ * signatures are real, and the node under test checks them.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -17,6 +19,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { buildTempMessages } from '../framework/seed-helper.js';
 import { dbClient } from '../framework/db-client.js';
+import { nodeKey } from '../framework/keys.js';
 import { waitForDaemonReady, waitForNodeStatus } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -43,12 +46,15 @@ describe('a sync takes an answer larger than a batch', function () {
       deferredNodes: 1,
       syncedNodes: ANSWERERS,
       configOverrides: {
-        fluxapps: { syncTimeoutMs: BUDGET_MS, appSyncMinCompletions: ANSWERERS.length, tempMsgTtlS: TTL_S },
+        // One answerer admitted every message, more than an admitting node's allowance holds.
+        fluxapps: {
+          syncTimeoutMs: BUDGET_MS, appSyncMinCompletions: ANSWERERS.length, tempMsgTtlS: TTL_S, originKeyCap: MESSAGES,
+        },
       },
     });
     await bootAndPeer(env);
 
-    const rows = await buildTempMessages(MESSAGES, TTL_S * 1000);
+    const rows = await buildTempMessages(MESSAGES, TTL_S * 1000, { admittedBy: nodeKey(ANSWERERS[0] + 1) });
     seeded = rows.map((row) => row.hash).sort();
     await Promise.all(ANSWERERS.map((index) => dbClient(index + 1).seedTempMessages(rows)));
 
