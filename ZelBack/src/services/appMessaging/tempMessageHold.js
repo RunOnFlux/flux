@@ -145,6 +145,9 @@ async function hold(arrivals) {
   const paid = await paidOf([...new Set(valid.map(({ message }) => message.hash))]);
   const daemonHeight = daemonServiceMiscRpcs.isDaemonSynced().data.height;
   const reads = unpaidAdmission.storeReads();
+  await reads.prepare('clientTag', [...new Set(valid
+    .filter(({ message }) => !paid.has(message.hash) && typeof message.clientTag === 'string')
+    .map(({ message }) => message.clientTag))]);
   const operations = [];
   const places = [];
   try {

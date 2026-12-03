@@ -160,15 +160,51 @@ async function storedUnpaid(query) {
   ]);
   const hashes = [...new Set([...stored.map((doc) => doc.hash), ...held.map((doc) => doc.message?.hash)])]
     .filter((hash) => typeof hash === 'string');
-  if (hashes.length === 0) return [];
+  const paid = await paidOf(hashes);
+  return hashes.filter((hash) => !paid.has(hash));
+}
+
+/**
+ * The hashes of `hashes` the chain has paid for.
+ * @param {string[]} hashes
+ * @returns {Promise<Set<string>>}
+ */
+async function paidOf(hashes) {
+  if (hashes.length === 0) return new Set();
   const paid = await dbHelper.findInDatabase(
-    db.db(config.database.daemon.database),
+    dbHelper.databaseConnection().db(config.database.daemon.database),
     appsHashesCollection,
     { hash: { $in: hashes } },
     { projection: { _id: 0, hash: 1 } },
   );
-  const paidHashes = new Set(paid.map((doc) => doc.hash));
-  return hashes.filter((hash) => !paidHashes.has(hash));
+  return new Set(paid.map((doc) => doc.hash));
+}
+
+/**
+ * storedUnpaid for each of many values of one field, in one read.
+ * @param {'clientTag'|'originKey'} field
+ * @param {string[]} values
+ * @returns {Promise<Map<string, string[]>>} Each value's hashes.
+ */
+async function storedUnpaidOf(field, values) {
+  const appsGlobal = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  const [stored, held] = await Promise.all([
+    dbHelper.findInDatabase(appsGlobal, globalAppsTempMessages, { [field]: { $in: values } }, { projection: { _id: 0, hash: 1, [field]: 1 } }),
+    dbHelper.findInDatabase(
+      appsGlobal,
+      config.database.appsglobal.collections.appsHeldMessages,
+      { [`admission.${field}`]: { $in: values } },
+      { projection: { _id: 0, 'message.hash': 1, [`admission.${field}`]: 1 } },
+    ),
+  ]);
+  const byValue = new Map(values.map((value) => [value, new Set()]));
+  stored.forEach((doc) => byValue.get(doc[field])?.add(doc.hash));
+  held.forEach((doc) => byValue.get(doc.admission?.[field])?.add(doc.message?.hash));
+  const paid = await paidOf([...new Set([...byValue.values()].flatMap((hashes) => [...hashes]))]
+    .filter((hash) => typeof hash === 'string'));
+  return new Map([...byValue].map(([value, hashes]) => [
+    value, [...hashes].filter((hash) => typeof hash === 'string' && !paid.has(hash)),
+  ]));
 }
 
 /**
@@ -206,11 +242,20 @@ async function storedFor({ clientTag, originKey }, reads = null) {
  * Each message admitted in the run holds a place until the run's write, so it is
  * counted from inFlight. A stored message removed during the run is still counted
  * until the next read, which errs towards refusing.
- * @returns {{storedUnpaid: function(object): Promise<string[]>}} Called in turn.
+ * @returns {{prepare: function(string, string[]): Promise<void>,
+ *   storedUnpaid: function(object): Promise<string[]>}} storedUnpaid is called in turn.
  */
 function storeReads() {
   const reads = new Map();
+  const keep = (field, value, hashes) => reads.set(JSON.stringify({ [field]: value }), { placesLeft, hashes });
   return {
+    // Reads every value of `field` the run will ask for, in one read.
+    prepare(field, values) {
+      return inTurn(async () => {
+        if (values.length === 0) return;
+        (await storedUnpaidOf(field, values)).forEach((hashes, value) => keep(field, value, hashes));
+      });
+    },
     async storedUnpaid(query) {
       const key = JSON.stringify(query);
       const kept = reads.get(key);

@@ -30,6 +30,7 @@ describe('tempMessageHold', () => {
   });
   let store;
   let admit;
+  let storeReads;
   let hold;
   let rows;
   let relay;
@@ -39,7 +40,7 @@ describe('tempMessageHold', () => {
   const loadHold = () => {
     const loadedHold = proxyquire('../../ZelBack/src/services/appMessaging/tempMessageHold', {
       './messageStore': { storeAppTemporaryMessage: (...args) => store(...args) },
-      './unpaidAdmission': { admitUnpaid: (...args) => admit(...args), storeReads: () => ({ run: Symbol('run') }) },
+      './unpaidAdmission': { admitUnpaid: (...args) => admit(...args), storeReads: () => storeReads() },
     });
     loaded.push(loadedHold);
     return loadedHold;
@@ -60,6 +61,7 @@ describe('tempMessageHold', () => {
     store = sinon.stub().resolves(true);
     // an unpaid message is taken, untagged, unless a case says
     admit = sinon.stub().resolves({ fields: {} });
+    storeReads = sinon.stub().callsFake(() => ({ prepare: sinon.stub().resolves() }));
     relay = sinon.stub();
     await hold.start(relay);
   });
@@ -345,6 +347,16 @@ describe('tempMessageHold', () => {
       expect(reads).to.have.lengthOf(3);
       expect(reads[0], 'one batch read the store twice').to.equal(reads[1]);
       expect(reads[2], 'two batches shared their reads').to.not.equal(reads[0]);
+    });
+
+    it('reads the clients of a batch\'s unpaid messages in one read, before admitting any', async () => {
+      admit.resolves({ fields });
+
+      await hold.hold(['a', 'b', 'c'].map((h, i) => ({ message: fresh(h, { clientTag: (i ? 'u' : 't').repeat(64) }), authenticated: true })));
+
+      const { prepare } = storeReads.firstCall.returnValue;
+      sinon.assert.calledOnceWithExactly(prepare, 'clientTag', ['t'.repeat(64), 'u'.repeat(64)]);
+      sinon.assert.callOrder(prepare, admit);
     });
 
     it('admits each of a batch after the ones before it, so a batch is held to the allowance', async () => {

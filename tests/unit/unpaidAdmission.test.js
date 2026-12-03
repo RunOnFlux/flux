@@ -55,8 +55,13 @@ describe('unpaidAdmission tests', () => {
       databaseConnection: sinon.stub().returns({ db: (name) => name }),
       findInDatabase: sinon.stub().callsFake(async (database, collection, query) => {
         if (collection === 'hashes') return query.hash.$in.filter((hash) => paid.has(hash)).map((hash) => ({ hash }));
-        if (collection === 'heldrows') return heldForChecking.get(JSON.stringify(query)) ?? [];
-        return held.get(JSON.stringify(query)) ?? [];
+        const rows = collection === 'heldrows' ? heldForChecking : held;
+        const [[field, value]] = Object.entries(query);
+        if (!value?.$in) return rows.get(JSON.stringify(query)) ?? [];
+        // a read of many values: each row carries the value it matched
+        return value.$in.flatMap((one) => (rows.get(JSON.stringify({ [field]: one })) ?? []).map((doc) => (field.startsWith('admission.')
+          ? { ...doc, admission: { [field.slice('admission.'.length)]: one } }
+          : { ...doc, [field]: one })));
       }),
     };
     verifyBroadcasts = sinon.stub().resolves([{ result: VerifyResult.OK }]);
@@ -298,6 +303,35 @@ describe('unpaidAdmission tests', () => {
       await admitInRun(1, reads);
 
       expect(operatorReads()).to.equal(2);
+    });
+
+    it('reads every client of a run in one read', async () => {
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)]);
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, undefined, undefined]);
+      const clientReads = dbHelper.findInDatabase.getCalls()
+        .filter(({ args: [, collection, query] }) => collection === 'temp' && 'clientTag' in query);
+      expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)] } }]);
+    });
+
+    it('holds each client of a run to its allowance by the run\'s read', async () => {
+      holding({ clientTag: '1'.repeat(64) }, 2);
+      keptForChecking({ clientTag: '1'.repeat(64) }, ['k0']);
+      paid.add('held1');
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', ['1'.repeat(64), '2'.repeat(64)]);
+
+      const sameClient = (hash) => {
+        const data = tagged({ hash, clientTag: '1'.repeat(64) });
+        return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
+      };
+
+      const admissions = [await sameClient('run0'), await sameClient('run1')];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, 'its client already has 3 unpaid app messages pending']);
     });
 
     it('reads the store for each message outside a run', async () => {
