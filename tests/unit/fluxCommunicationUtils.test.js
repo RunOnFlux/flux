@@ -812,6 +812,31 @@ describe('fluxCommunicationUtils tests', () => {
       });
     });
 
+    [
+      ['past the largest date', 8.64e15 + 1],
+      ['a string that names no date', 'soon'],
+    ].forEach(([form, broadcastedAt]) => {
+      it(`should refuse a message whose broadcastedAt is ${form}`, async () => {
+        const nodeIp = '192.168.1.100:16127';
+        const data = {
+          type: 'fluxnodesigterm',
+          ip: nodeIp,
+          broadcastedAt,
+          version: 1,
+        };
+        const timestamp = Date.now();
+        const version = 1;
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+        networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+        const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+          version, pubKey, timestamp, data, signature,
+        });
+
+        expect(isValid).to.equal(VerifyResult.MALFORMED);
+      });
+    });
+
     it('should take a message whose broadcastedAt is within the clock skew ahead of now', async () => {
       const nodeIp = '192.168.1.100:16127';
       const data = {
