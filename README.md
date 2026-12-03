@@ -27,8 +27,9 @@ A production node is installed either as ArcaneOS, or on Ubuntu with [fluxnode-m
 
 ## Requirements
 
-- Node.js 24.14.1 or later (`engines` in `package.json`), so Linux with glibc 2.28 or later
-- MongoDB 4.4 or later
+- Ubuntu 22.04 or later, or Debian 12 or later
+- Node.js 24.14.1 or later (`engines` in `package.json`)
+- MongoDB 8.0.20 or later
 - Docker
 - Syncthing
 - fluxd and fluxbenchd, running on the same machine
