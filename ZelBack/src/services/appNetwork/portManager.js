@@ -24,6 +24,10 @@ const { Privilege, authOf } = require('../utils/privileges');
 const fluxCaching = require('../utils/cacheManager');
 const globalState = require('../utils/globalState');
 const { untilSucceeds } = require('../utils/untilSucceeds');
+
+// How often the ports of an installed application whose specification did not
+// read at boot are asked for again.
+const UNREADABLE_RETRY_MS = 15 * 1000;
 const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
 const { nodeSigner } = require('../utils/nodeSigner');
@@ -159,19 +163,26 @@ async function appsWithPorts(specs) {
  *   and the ports each holds
  */
 async function assignedPortsInstalledApps() {
-  const dbopen = dbHelper.databaseConnection();
-  const database = dbopen.db(config.database.appslocal.database);
-  const query = {};
-  const projection = { projection: { _id: 0 } };
-  const results = await dbHelper.findInDatabase(database, localAppsInformation, query, projection);
-
-  const { apps, unreadable } = await appsWithPorts(results);
+  const { apps, unreadable } = await module.exports.installedAppsWithPorts();
 
   if (unreadable.length) {
-    throw new Error(`Cannot list ports in use: ${unreadable.length} of ${results.length} application specifications could not be read`);
+    throw new Error(`Cannot list ports in use: ${unreadable.length} of ${apps.length + unreadable.length} application specifications could not be read`);
   }
 
   return apps;
+}
+
+/**
+ * The applications installed on this node, those whose specification reads with
+ * the ports each holds, and those whose specification does not.
+ * @returns {Promise<{apps: Array<{name: string, ports: number[]}>, unreadable: Array<object>}>}
+ *   Rejects only when the installed applications cannot be read at all.
+ */
+async function installedAppsWithPorts() {
+  const dbopen = dbHelper.databaseConnection();
+  const database = dbopen.db(config.database.appslocal.database);
+  const results = await dbHelper.findInDatabase(database, localAppsInformation, {}, { projection: { _id: 0 } });
+  return appsWithPorts(results);
 }
 
 /**
@@ -571,25 +582,62 @@ async function mapDeclaredPorts(declared) {
  * renews them from then on (restoreAppsPortsSupport).
  * @returns {Promise<void>}
  */
+async function declareAppPorts(apps) {
+  const declared = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const application of apps) {
+    // eslint-disable-next-line no-restricted-syntax
+    for (const port of application.ports) {
+      const entry = { port: serviceHelper.ensureNumber(port), description: `${APP_DESCRIPTION_PREFIX}${application.name}` };
+      // eslint-disable-next-line no-await-in-loop
+      await portReconciler.declare(entry.port, entry.description);
+      declared.push(entry);
+    }
+  }
+  return declared;
+}
+
+/**
+ * Declares the ports of installed applications whose specification did not read
+ * at boot, each once it reads, asking again every UNREADABLE_RETRY_MS. An
+ * application no longer installed is let go.
+ * @param {string[]} names
+ * @returns {Promise<void>}
+ */
+async function declareOnceReadable(names) {
+  let pending = new Set(names);
+  while (pending.size) {
+    // eslint-disable-next-line no-await-in-loop
+    await serviceHelper.delay(UNREADABLE_RETRY_MS);
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const { apps, unreadable } = await module.exports.installedAppsWithPorts();
+      // eslint-disable-next-line no-await-in-loop
+      const declared = await declareAppPorts(apps.filter((app) => pending.has(app.name)));
+      if (declared.length && !upnpd.connection() && upnpService.isUPNP()) mapDeclaredPorts(declared);
+      const stillUnreadable = new Set(unreadable.map((spec) => spec.name));
+      pending = new Set([...pending].filter((name) => stillUnreadable.has(name)));
+    } catch (error) {
+      log.error(`declareOnceReadable - ${error.message}`);
+    }
+  }
+}
+
 async function declareInstalledAppsPorts() {
   try {
     const throughUpnpd = Boolean(upnpd.connection());
-    // A boot step: held until the installed apps can be read, since the ports wanted mapped are
-    // known from them alone.
-    const installedApps = await untilSucceeds('Reading the installed apps\' ports', () => module.exports.assignedPortsInstalledApps());
-    const declared = [];
-    // eslint-disable-next-line no-restricted-syntax
-    for (const application of installedApps) {
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of application.ports) {
-        const entry = { port: serviceHelper.ensureNumber(port), description: `${APP_DESCRIPTION_PREFIX}${application.name}` };
-        // eslint-disable-next-line no-await-in-loop
-        await portReconciler.declare(entry.port, entry.description);
-        declared.push(entry);
-      }
-    }
+    // A boot step: held until the installed apps can be read. An application whose
+    // specification does not read (an enterprise one, before fluxbenchd can decrypt
+    // it) holds no boot: its ports are declared once it reads.
+    const { apps, unreadable } = await untilSucceeds('Reading the installed apps\' ports', () => module.exports.installedAppsWithPorts());
+    const declared = await declareAppPorts(apps);
     if (throughUpnpd) await upnpd.openDesired();
     else if (upnpService.isUPNP()) mapDeclaredPorts(declared);
+    if (unreadable.length) {
+      const names = unreadable.map((spec) => spec.name);
+      log.warn(`declareInstalledAppsPorts - the ports of ${names.join(', ')} are declared once their specifications read`);
+      declareOnceReadable(names);
+    }
   } catch (error) {
     log.error(`declareInstalledAppsPorts - ${error.message}`);
   }
@@ -1735,6 +1783,8 @@ module.exports = {
   ensureAppUniquePorts,
   appsWithPorts,
   assignedPortsInstalledApps,
+  installedAppsWithPorts,
+  UNREADABLE_RETRY_MS,
   assignedPortsGlobalApps,
   ensureApplicationPortsNotUsed,
   restoreFluxPortsSupport,

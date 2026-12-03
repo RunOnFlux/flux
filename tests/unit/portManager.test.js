@@ -795,14 +795,14 @@ describe('portManager tests', () => {
     });
 
     it('reads the installed apps again until it can, and wants their ports then', async () => {
-      const read = portManager.assignedPortsInstalledApps;
-      const reads = sinon.stub(portManager, 'assignedPortsInstalledApps').callsFake(() => read());
+      const read = portManager.installedAppsWithPorts;
+      const reads = sinon.stub(portManager, 'installedAppsWithPorts').callsFake(() => read());
       reads.onFirstCall().rejects(new Error('the database did not answer'));
       sinon.stub(serviceHelper, 'delay').resolves();
 
       await portManager.declareInstalledAppsPorts();
 
-      sinon.assert.calledTwice(portManager.assignedPortsInstalledApps);
+      sinon.assert.calledTwice(portManager.installedAppsWithPorts);
       sinon.assert.calledOnceWithExactly(serviceHelper.delay, BOOT_STEP_RETRY_MS);
       expect(portReconciler.declare.getCalls().map((call) => call.args).sort()).to.deep.equal([
         [30001, 'Flux_App_App1'],
@@ -889,6 +889,70 @@ describe('portManager tests', () => {
       retry();
       await declaring;
       sinon.assert.calledOnce(upnpd.openDesired);
+    });
+  });
+
+  describe('declareInstalledAppsPorts with an application whose specification does not read', () => {
+    let readable;
+    let retry;
+
+    beforeEach(() => {
+      readable = { App1: true, App2: false };
+      sinon.stub(appQueryService, 'decryptEnterpriseApps').callsFake(async (specs) => ({
+        readable: specs.filter((spec) => readable[spec.name]),
+        unreadable: specs.filter((spec) => !readable[spec.name]),
+      }));
+      sinon.stub(portManager, 'installedAppsWithPorts').callsFake(async () => {
+        const { readable: opened, unreadable } = await appQueryService.decryptEnterpriseApps(installedSpecs());
+        return { apps: opened.map((app) => ({ name: app.name, ports: app.ports })), unreadable };
+      });
+      sinon.stub(upnpService, 'isUPNP').returns(false);
+      sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+      sinon.stub(upnpd, 'openDesired').resolves();
+      sinon.stub(portReconciler, 'declare').resolves();
+      sinon.stub(serviceHelper, 'delay').callsFake(() => new Promise((resolve) => { retry = resolve; }));
+    });
+
+    let installed;
+    const installedSpecs = () => installed;
+    const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+    it('declares the readable applications\' ports and finishes, without waiting on the other', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+
+      await portManager.declareInstalledAppsPorts();
+
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1']]);
+      sinon.assert.calledOnce(upnpd.openDesired);
+      sinon.assert.calledOnceWithExactly(serviceHelper.delay, portManager.UNREADABLE_RETRY_MS);
+    });
+
+    it('declares the other\'s ports once its specification reads', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+      await portManager.declareInstalledAppsPorts();
+
+      retry();
+      await settle();
+      expect(portReconciler.declare.getCalls().map((call) => call.args), 'still unreadable').to.deep.equal([[30001, 'Flux_App_App1']]);
+
+      readable.App2 = true;
+      retry();
+      await settle();
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1'], [30002, 'Flux_App_App2']]);
+      sinon.assert.calledTwice(serviceHelper.delay);
+    });
+
+    it('lets go of an application removed before its specification reads', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+      await portManager.declareInstalledAppsPorts();
+
+      installed = [{ name: 'App1', ports: [30001] }];
+      readable.App2 = true;
+      retry();
+      await settle();
+
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1']]);
+      sinon.assert.calledOnce(serviceHelper.delay);
     });
   });
 
