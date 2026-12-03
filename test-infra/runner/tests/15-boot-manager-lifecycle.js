@@ -1,9 +1,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import {
-  waitForDaemonReady, waitForBootSettledAndLogged,
-} from '../framework/wait.js';
+import { waitForDaemonReady, waitForBootSettled } from '../framework/wait.js';
 import {
   clearAllNodeStatus,
 } from '../framework/daemon-control.js';
@@ -18,16 +16,11 @@ const subnet = getSubnetConfig();
 // boot, so a node expires its locations exactly when a real node would.
 const PRODUCTION_EXPIRIES = { fluxapps: PRODUCTION_LOCATION_EXPIRIES };
 
-// Assertion conventions in this suite:
-// - Boot-context FACTS (firstBoot / machineRebooted / cleanShutdown) are
-//   asserted on the orchestrator:started event payload — the contract-grade
-//   observable — never via log substrings.
-// - Settle TIMING is bounded once per block by waitForBootSettledAndLogged in
-//   before(), which also anchors the log pipeline (FIFO: once the settle line
-//   has arrived, every earlier line has too). Tests are order-independent.
-// - LOG asserts are reserved for branch decisions that have no event (which
-//   removal/wait path the boot took) and run instantly behind the anchor,
-//   where they are race-free — including absence asserts.
+// The boot context (firstBoot / machineRebooted / cleanShutdown) is read from
+// orchestrator:started, and what boot decided for the apps from boot:settled's
+// `decision`, which each block's before() waits for.
+
+const IDENTITY_OUT_OF_SERVICE = 'fluxd has not named this node\'s collateral';
 
 // Suite 1: FluxOS-only restart (bootContext='running')
 //
@@ -43,13 +36,14 @@ const PRODUCTION_EXPIRIES = { fluxapps: PRODUCTION_LOCATION_EXPIRIES };
 
 describe('Boot manager: FluxOS-only restart', function () {
   let env;
+  let settled;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'running' });
     await waitForDaemonReady(env.clients[0]);
-    await waitForBootSettledAndLogged(env);
+    settled = await waitForBootSettled(env.clients[0], 50000);
   });
 
   afterTeardown(async function () {
@@ -62,8 +56,8 @@ describe('Boot manager: FluxOS-only restart', function () {
     expect(event.data.bootContext.machineRebooted).to.equal(false);
   });
 
-  it('does not expire locations (near-zero downtime)', function () {
-    expect(env.nodeHasLog(0, 'Locations expired')).to.equal(false);
+  it('reconciles its apps rather than expiring its locations (near-zero downtime)', function () {
+    expect(settled.data.decision).to.equal('reconciled');
   });
 });
 
@@ -71,13 +65,14 @@ describe('Boot manager: FluxOS-only restart', function () {
 
 describe('Boot manager: machine reboot with clean shutdown', function () {
   let env;
+  let settled;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'rebooted' });
     await waitForDaemonReady(env.clients[0]);
-    await waitForBootSettledAndLogged(env);
+    settled = await waitForBootSettled(env.clients[0], 50000);
   });
 
   afterTeardown(async function () {
@@ -92,8 +87,8 @@ describe('Boot manager: machine reboot with clean shutdown', function () {
     expect(event.data.bootContext.firstBoot).to.equal(false);
   });
 
-  it('should not report locations expired (downtime within SIGTERM window)', function () {
-    expect(env.nodeHasLog(0, 'Locations expired')).to.equal(false);
+  it('reconciles its apps rather than expiring its locations (downtime within the SIGTERM window)', function () {
+    expect(settled.data.decision).to.equal('reconciled');
   });
 });
 
@@ -101,13 +96,14 @@ describe('Boot manager: machine reboot with clean shutdown', function () {
 
 describe('Boot manager: first boot', function () {
   let env;
+  let settled;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'firstBoot' });
     await waitForDaemonReady(env.clients[0]);
-    await waitForBootSettledAndLogged(env);
+    settled = await waitForBootSettled(env.clients[0], 50000);
   });
 
   afterTeardown(async function () {
@@ -121,36 +117,72 @@ describe('Boot manager: first boot', function () {
     expect(event.data.bootContext.machineRebooted).to.equal(true);
   });
 
-  it('should take the wait-for-sync branch', function () {
-    // branch decision has no event — the log line is the only observable
-    expect(env.nodeHasLog(0, 'First boot')).to.equal(true);
+  it('waits for sync and reconciles its apps, with no locations to expire', function () {
+    expect(settled.data.decision).to.equal('reconciled');
   });
 });
 
-// Suite 4: Daemon timeout during boot
+// Suite 4: fluxd never answers at boot
 //
-// The daemon RPC fails for this node, so the boot path is: daemon wait times
-// out → removeAllApps('Daemon timeout') → settle (the finally block always
-// settles). Settle is anchored in before(); the test asserts the branch.
+// Boot gives fluxd bootDaemonTimeoutMs to name this node's collateral; a fluxd
+// that answers nothing names none, so the node holds itself out of service
+// (identityWindow) and boot leaves the apps to the removal that hold starts.
 
-describe('Boot manager: daemon timeout', function () {
+describe('Boot manager: fluxd never answers', function () {
   let env;
+  let settled;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'rebooted', rpcFailures: [subnet.nodeIp(1)] });
-    await waitForBootSettledAndLogged(env, 0, { timeout: 60000 });
+    settled = await waitForBootSettled(env.clients[0], 60000);
   });
 
   afterTeardown(async function () {
     await env?.teardown();
   });
 
-  it('should remove all apps when daemon times out', function () {
-    expect(
-      env.nodeHasLog(0, 'Daemon not ready after') || env.nodeHasLog(0, 'daemon_timeout'),
-    ).to.equal(true);
+  it('holds itself out of service, and boot leaves its apps to that removal', async function () {
+    expect(settled.data.decision).to.equal('outOfService');
+    const { data: dos } = await env.clients[0].getDOSState();
+    expect(dos).to.deep.equal({ dosState: 100, dosMessage: IDENTITY_OUT_OF_SERVICE });
+  });
+});
+
+// Suite 4b: fluxd names the collateral and never finishes loading
+//
+// A fluxd loading its chain answers getfluxnodestatus with LOADING_CHAIN and the
+// collateral, and every other call with -28: the node knows who it is, so it
+// stays in service, and boot removes all apps once fluxd is not ready within
+// bootDaemonTimeoutMs.
+
+describe('Boot manager: fluxd still loading its chain', function () {
+  let env;
+  let settled;
+  dumpLogsOnFailure(() => env);
+
+  before(async function () {
+    this.timeout(120000);
+    env = await createTestEnv({
+      hookCtx: this,
+      configOverrides: PRODUCTION_EXPIRIES,
+      nodes: 1,
+      tickerAutostart: false,
+      bootContext: 'rebooted',
+      rpcFailures: [{ ip: subnet.nodeIp(1), namesCollateral: true }],
+    });
+    settled = await waitForBootSettled(env.clients[0], 60000);
+  });
+
+  afterTeardown(async function () {
+    await env?.teardown();
+  });
+
+  it('removes all apps once fluxd is not ready within the boot deadline', async function () {
+    expect(settled.data.decision).to.equal('daemonTimeout');
+    const { data: dos } = await env.clients[0].getDOSState();
+    expect(dos.dosMessage, 'the node held itself out of service as if fluxd had named nothing').to.not.equal(IDENTITY_OUT_OF_SERVICE);
   });
 });
 
@@ -158,6 +190,7 @@ describe('Boot manager: daemon timeout', function () {
 
 describe('Boot manager: not confirmed', function () {
   let env;
+  let settled;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
@@ -168,7 +201,7 @@ describe('Boot manager: not confirmed', function () {
       bootContext: 'rebooted',
       nodeStatusOverrides: { [subnet.nodeIp(1)]: 'EXPIRED' },
     });
-    await waitForBootSettledAndLogged(env, 0, { timeout: 60000 });
+    settled = await waitForBootSettled(env.clients[0], 60000);
   });
 
   afterTeardown(async function () {
@@ -176,8 +209,8 @@ describe('Boot manager: not confirmed', function () {
     await env?.teardown();
   });
 
-  it('should remove all apps when node not confirmed at boot', function () {
-    expect(env.nodeHasLog(0, 'Node not confirmed')).to.equal(true);
+  it('removes all apps when the node is not confirmed at boot', function () {
+    expect(settled.data.decision).to.equal('notConfirmed');
   });
 });
 

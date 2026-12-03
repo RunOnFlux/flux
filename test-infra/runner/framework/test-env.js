@@ -1612,8 +1612,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     });
   }
 
-  for (const ip of rpcFailures) {
-    await fetch(`http://${DAEMON_IP}:18232/rpc-fail/${ip}`, { method: 'POST' });
+  for (const failure of rpcFailures) {
+    const { ip, namesCollateral = false } = typeof failure === 'string' ? { ip: failure } : failure;
+    await fetch(`http://${DAEMON_IP}:18232/rpc-fail/${ip}${namesCollateral ? '?namesCollateral=1' : ''}`, { method: 'POST' });
   }
 
   // A node without FLUXOS_PATH is never attested.
@@ -2206,7 +2207,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   // and emit daemon:polled (suite 21's waitForDaemonReady has always passed on
   // them) — an earlier exemption left all-legacy fleets booting outside the
   // lock and suite 21 failed on exactly the contention this wait prevents.
-  const rpcFailSet = new Set(rpcFailures);
+  const rpcFailSet = new Set(rpcFailures.map((failure) => (typeof failure === 'string' ? failure : failure.ip)));
   await Promise.all(clients
     .filter((c, i) => c && !rpcFailSet.has(c.ip) && !fluxosHeldNodes.includes(i))
     .map((c) => c.waitForEvent('daemon:polled', () => true, 90000)));

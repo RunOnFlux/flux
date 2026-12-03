@@ -891,7 +891,7 @@ describe('appStartupManager tests', () => {
       it('is left to the hold\'s removal when it is held before boot decides, even with its locations expired', async () => {
         holdNode('insightExplorer', 'fluxd is running without insightexplorer=1');
 
-        await appStartupManager.manageAppsOnBoot(EXPIRED);
+        expect(await appStartupManager.manageAppsOnBoot(EXPIRED)).to.equal('outOfService');
 
         leftToTheHold();
         sinon.assert.notCalled(globalStateStub.waitForDaemonReady);
@@ -956,7 +956,7 @@ describe('appStartupManager tests', () => {
         });
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'AppA' }] });
 
-        await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('appsUndecided');
 
         sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'AppA');
         sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Apps not decided at boot - removing AppA/);
@@ -967,11 +967,38 @@ describe('appStartupManager tests', () => {
       }
     });
 
+    it('removes every app when fluxd is not ready within the boot deadline', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        globalStateStub.waitForDaemonReady.returns(new Promise(() => {}));
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        await clock.tickAsync(config.system.bootDaemonTimeoutMs);
+
+        expect(await boot).to.equal('daemonTimeout');
+        sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+        sinon.assert.notCalled(confirmationStub.waitForConfirmationStatus);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('removes every app when the node is not confirmed at boot', async () => {
+      confirmationStub.isConfirmed.returns(false);
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('notConfirmed');
+
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      sinon.assert.notCalled(globalStateStub.waitForDbReady);
+    });
+
     it('removes every app of a node in DOS that no owner holds', async () => {
       nodeDosStateStub.isNodeDos.returns(true);
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-      await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('nodeDos');
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
       sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Node DOS - removing app1/);
@@ -1087,10 +1114,9 @@ describe('appStartupManager tests', () => {
         data: [{ name: 'app1' }],
       });
 
-      await appStartupManager.manageAppsOnBoot(bootContext);
+      expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('locationsExpired');
 
       expect(appUninstallerStub.removeAppLocally.calledOnce).to.be.true;
-      expect(logStub.info.calledWithMatch(/Locations expired/)).to.be.true;
     });
 
     it('should wait for dbReady then start apps when machine rebooted with valid locations', async () => {
@@ -1101,27 +1127,25 @@ describe('appStartupManager tests', () => {
       dockerServiceStub.dockerListContainers.resolves([]);
       dbHelperStub.findInDatabase.resolves([]);
 
-      await appStartupManager.manageAppsOnBoot(bootContext);
+      expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('reconciled');
 
       expect(globalStateStub.waitForDbReady.calledOnce).to.be.true;
-      expect(logStub.info.calledWithMatch(/node confirmed, reconciling/)).to.be.true;
     });
 
-    it('should remove all apps on sync timeout', async () => {
-      // waitForDbReady never resolves — simulate timeout
-      globalStateStub.waitForDbReady.returns(new Promise(() => {}));
-      appQueryServiceStub.installedApps.resolves({
-        status: 'success',
-        data: [{ name: 'app1' }],
-      });
+    it('removes every app when the app database is not ready within the boot deadline', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        globalStateStub.waitForDbReady.returns(new Promise(() => {}));
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-      // manageAppsOnBoot will race waitForDbReady vs 5min timeout.
-      // We can't wait 5 minutes in a test, so we'll test the timeout path
-      // by temporarily overriding SYNC_TIMEOUT_MS. Since it's a const in the
-      // module, we test the behavior indirectly: verify that when dbReady
-      // resolves, apps are started (tested above). The timeout path is
-      // structurally identical to the locations-expired path (calls removeAllApps).
-      // Full integration testing of the 5-minute timeout is done on a live node.
+        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        await clock.tickAsync(config.system.bootSyncTimeoutMs);
+
+        expect(await boot).to.equal('syncTimeout');
+        sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      } finally {
+        clock.restore();
+      }
     });
 
     it('should not remove apps on clean shutdown with short downtime', async () => {

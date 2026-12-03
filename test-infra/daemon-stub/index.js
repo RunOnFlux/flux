@@ -74,6 +74,9 @@ function blockTimeOf(height) {
 }
 
 const nodeStatusOverrides = new Map();
+// ip -> { namesCollateral }: every call answers -28, as a fluxd loading its chain
+// does; namesCollateral answers getfluxnodestatus with LOADING_CHAIN and the
+// node's collateral, as a fluxd that reports its status while loading does.
 const rpcFailures = new Map();
 // ip -> Map(method -> Set(resolve)). A held method does not answer until the suite
 // releases it. Failing an RPC ends the operation waiting on it; holding one keeps
@@ -813,6 +816,11 @@ async function answerRpc(handlers, request, sourceIp, port) {
   if (requestJournal.length > MAX_JOURNAL_SIZE) requestJournal.shift();
 
   if (rpcFailures.has(cleanIp)) {
+    const statusAsked = ['getfluxnodestatus', 'getzelnodestatus'].includes(method.toLowerCase());
+    if (statusAsked && rpcFailures.get(cleanIp).namesCollateral) {
+      const node = nodeBySourceIp(cleanIp);
+      return { body: { result: { status: 'LOADING_CHAIN', collateral: node?.collateral ?? null }, error: null, id } };
+    }
     return { body: { result: null, error: { code: -28, message: 'Loading block index...' }, id } };
   }
 
@@ -1456,7 +1464,7 @@ control.delete('/system-secure', (req, res) => {
 
 control.post('/rpc-fail/all', (req, res) => {
   for (const node of deterministicNodeList) {
-    rpcFailures.set(node.ip.split(':')[0], true);
+    rpcFailures.set(node.ip.split(':')[0], { namesCollateral: false });
   }
   res.json({ rpcFailing: true, count: deterministicNodeList.length });
 });
@@ -1473,7 +1481,7 @@ control.delete('/rpc-fail/all', (req, res) => {
 
 control.post('/rpc-fail/:ip', (req, res) => {
   if (req.params.ip === 'all') return res.status(500).json({ error: 'route order regressed: /rpc-fail/all must be registered first' });
-  rpcFailures.set(req.params.ip, true);
+  rpcFailures.set(req.params.ip, { namesCollateral: req.query.namesCollateral === '1' });
   return res.json({ ip: req.params.ip, rpcFailing: true });
 });
 

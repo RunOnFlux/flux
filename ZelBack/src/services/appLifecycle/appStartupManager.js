@@ -457,7 +457,8 @@ const OUT_OF_SERVICE = Symbol('outOfService');
  * is left to the removal the hold starts (nodeStatusMonitor.initialize): boot
  * removes nothing for it and starts nothing. Boot settles however it ends.
  * @param {object} bootContext AppSyncOrchestrator.readBootContext
- * @returns {Promise<void>}
+ * @returns {Promise<'outOfService'|'locationsExpired'|'daemonTimeout'|'notConfirmed'|'nodeDos'|'syncTimeout'|'reconciled'|'appsUndecided'>}
+ *   What boot decided for the apps, as boot:settled publishes it.
  */
 async function manageAppsOnBoot(bootContext) {
   let stopWatching = () => {};
@@ -474,14 +475,19 @@ async function manageAppsOnBoot(bootContext) {
     const done = await work;
     return isOutOfService() ? OUT_OF_SERVICE : done;
   };
-  const leaveToItsRemoval = () => log.error(`appStartupManager - Node is out of service (${nodeDosState.getStickyDosMessage()}); its removal unloads the apps, and boot starts none`);
+  const leaveToItsRemoval = () => {
+    log.error(`appStartupManager - Node is out of service (${nodeDosState.getStickyDosMessage()}); its removal unloads the apps, and boot starts none`);
+    return 'outOfService';
+  };
+  // What boot decided for the apps, published as it settles; null when it ended in an error.
+  let decision = null;
   try {
     await tidyPlacementsOnBoot();
     // ahead of every container start, so no slice in use can be empty here
     await appSlice.stopEmptySlices();
     if (isOutOfService()) {
-      leaveToItsRemoval();
-      return;
+      decision = leaveToItsRemoval();
+      return decision;
     }
     if (bootContext.firstBoot) {
       log.info('appStartupManager - First boot (no heartbeat history), waiting for sync');
@@ -493,8 +499,9 @@ async function manageAppsOnBoot(bootContext) {
 
       if (locationsExpired) {
         log.info(`appStartupManager - Locations expired (downtime ${Math.round(bootContext.downtimeMs / 1000)}s, cleanShutdown=${bootContext.cleanShutdown}), removing all apps`);
+        decision = 'locationsExpired';
         await removeAllApps('Locations expired');
-        return;
+        return decision;
       }
     }
 
@@ -502,32 +509,35 @@ async function manageAppsOnBoot(bootContext) {
     const DAEMON_TIMEOUT_MS = config.system.bootDaemonTimeoutMs ?? 300000;
     try {
       if (await awaitWithin(unlessTakenOut(globalState.waitForDaemonReady()), DAEMON_TIMEOUT_MS, 'daemon_timeout') === OUT_OF_SERVICE) {
-        leaveToItsRemoval();
-        return;
+        decision = leaveToItsRemoval();
+        return decision;
       }
     } catch (error) {
       if (error.message === 'daemon_timeout') {
         log.error(`appStartupManager - Daemon not ready after ${DAEMON_TIMEOUT_MS / 1000}s, removing all apps`);
+        decision = 'daemonTimeout';
         await removeAllApps('Daemon unavailable');
-        return;
+        return decision;
       }
       throw error;
     }
 
     if (await unlessTakenOut(nodeConfirmationService.waitForConfirmationStatus()) === OUT_OF_SERVICE) {
-      leaveToItsRemoval();
-      return;
+      decision = leaveToItsRemoval();
+      return decision;
     }
     if (!nodeConfirmationService.isConfirmed()) {
       log.info('appStartupManager - Node not confirmed, removing all apps');
+      decision = 'notConfirmed';
       await removeAllApps('Node not confirmed');
-      return;
+      return decision;
     }
 
     if (nodeDosState.isNodeDos()) {
       log.error('appStartupManager - Node is in DOS state, removing all apps');
+      decision = 'nodeDos';
       await removeAllApps('Node DOS');
-      return;
+      return decision;
     }
 
     // A UPnP node is ready once its router has taken its own ports, as it is once
@@ -537,20 +547,21 @@ async function manageAppsOnBoot(bootContext) {
     const upnpNode = !upnpd.connection() && upnpService.isUPNP();
     try {
       if (await awaitWithin(unlessTakenOut(Promise.all([globalState.waitForDbReady(), upnpNode ? upnpService.whenUPNPReady() : null])), SYNC_TIMEOUT_MS, 'sync_timeout') === OUT_OF_SERVICE) {
-        leaveToItsRemoval();
-        return;
+        decision = leaveToItsRemoval();
+        return decision;
       }
     } catch (error) {
       if (error.message === 'sync_timeout') {
         if (upnpNode && !upnpService.isUPNPReady()) {
           const reason = `UPnP: the router has not taken this node's ports within ${SYNC_TIMEOUT_MS / 1000}s of its start`;
           nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.UPNP_ROUTER, reason);
-          leaveToItsRemoval();
-          return;
+          decision = leaveToItsRemoval();
+          return decision;
         }
         log.error(`appStartupManager - DB not ready after ${SYNC_TIMEOUT_MS / 1000}s, removing all apps`);
+        decision = 'syncTimeout';
         await removeAllApps('Sync timeout');
-        return;
+        return decision;
       }
       throw error;
     }
@@ -564,9 +575,11 @@ async function manageAppsOnBoot(bootContext) {
     if (!upnpd.connection()) await portManager.declareInstalledAppsPorts();
     try {
       await reconcileAppsOnBoot();
+      decision = 'reconciled';
     } catch (error) {
       if (!(error instanceof BootAppsReconcileTimeout)) throw error;
       log.error(`appStartupManager - ${error.message}, removing all apps`);
+      decision = 'appsUndecided';
       await removeAllApps('Apps not decided at boot');
     }
   } finally {
@@ -575,9 +588,10 @@ async function manageAppsOnBoot(bootContext) {
     // installed; until then it keeps the set it was last given.
     if (upnpd.connection()) await portManager.declareInstalledAppsPorts();
     globalState.bootContainerStateSettled = true;
-    fluxEventBus.publish('boot:settled', {});
+    fluxEventBus.publish('boot:settled', { decision });
     log.info('appStartupManager - Boot container state settled');
   }
+  return decision;
 }
 
 module.exports = {
