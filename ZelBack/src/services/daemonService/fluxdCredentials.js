@@ -126,7 +126,8 @@ async function readFluxdRpcPort(file = FLUXD_FILE) {
 async function readFluxdDirs(file = FLUXD_DIRS_FILE) {
   let handle;
   try {
-    handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    // O_NONBLOCK: a FIFO opens at once, to be refused below rather than wait for a writer.
+    handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     if (error.code === 'ELOOP') throw new Error(`${file} is a link, not fluxd's file`);
@@ -136,7 +137,7 @@ async function readFluxdDirs(file = FLUXD_DIRS_FILE) {
   let text;
   try {
     stats = await handle.stat();
-    text = await handle.readFile('utf8');
+    if (stats.isFile()) text = await handle.readFile('utf8');
   } catch (error) {
     throw new Error(`${file} cannot be read: ${error.message}`);
   } finally {

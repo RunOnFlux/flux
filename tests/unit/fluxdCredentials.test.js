@@ -1,6 +1,8 @@
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { promisify } = require('node:util');
+const execFile = promisify(require('node:child_process').execFile);
 const chai = require('chai');
 const sinon = require('sinon');
 const chaiAsPromised = require('chai-as-promised');
@@ -218,9 +220,27 @@ describe('fluxdCredentials tests', () => {
       await expect(fluxdCredentials.readFluxdDirs(under)).to.be.rejectedWith(`${under} cannot be read: ENOTDIR`);
     });
 
-    it('refuses a file it opens and cannot read, naming the file and why', async () => {
+    it('refuses a directory in place of the file', async () => {
       await fs.mkdir(file());
-      await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith(`${file()} cannot be read: EISDIR`);
+      await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith(`${file()} is not a file`);
+    });
+
+    it('refuses a FIFO in place of the file without waiting for a writer', async () => {
+      await execFile('mkfifo', ['-m', '644', file()]);
+      await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith(`${file()} is not a file`);
+    });
+
+    it('refuses a file it opens and cannot read, naming the file and why', async () => {
+      await write(JSON.stringify(sorted));
+      const realOpen = fs.open;
+      sinon.stub(fs, 'open').callsFake(async (...args) => Object.assign(await realOpen(...args), {
+        readFile: sinon.stub().rejects(Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' })),
+      }));
+      try {
+        await expect(fluxdCredentials.readFluxdDirs(file())).to.be.rejectedWith(`${file()} cannot be read: EIO`);
+      } finally {
+        sinon.restore();
+      }
     });
   });
 });
