@@ -10,7 +10,7 @@
  * still keeps its installed apps' ports, through a boot, an install and a removal, and flux-upnpd
  * is given exactly them once UPnP comes on. A FluxOS that starts while flux-upnpd is not running
  * serves its API and is not held out of service for it; installs wait until flux-upnpd says
- * whether the node maps through UPnP.
+ * whether the node maps through UPnP, and a hard redeploy leaves the app running until then.
  *
  * Every node runs the real flux-upnpd (the pin's build, test-infra/flux-upnpd), eight behind one
  * router as production runs them: routersim playing a surveyed model. What FluxOS gave flux-upnpd
@@ -326,6 +326,34 @@ describe('flux-upnpd maps what a node wants, and the node removes an app whose p
     await seedSpawnerApp(env, app);
     await startUpnpd(client.container);
     await waitForAppInstalled(client, waiting, 600000, { afterId: mark });
+  });
+
+  it('leaves an app running when it is hard redeployed before flux-upnpd has said whether it maps through UPnP, and redeploys it once flux-upnpd has', async function () {
+    this.timeout(1200000);
+    const rebuilt = `e2eupnpdrebuild${Date.now()}`;
+    await pushImage(rebuilt, 'v1');
+    const installMark = client.getLastEventId();
+    await seedSpawnerApp(env, await appPinnedTo(rebuilt, SUBJECT));
+    await waitForAppInstalled(client, rebuilt, 600000, { afterId: installMark });
+
+    await stopUpnpd(client.container);
+    const restarted = client.getLastEventId();
+    await restartFluxos(client.container);
+    await waitForBootSettled(client, 240000, { afterId: restarted });
+    const teamAuth = (await authenticate(client.url, fluxTeamKey())).zelidauth;
+
+    const deferredMark = client.getLastEventId();
+    const answer = await client.redeployApp(rebuilt, teamAuth, { force: true });
+    expect(answer, 'the hard redeploy\'s answer').to.include('not ready to install yet, and the app is left as it is');
+    await client.waitForEvent('app:rebuilt', (d) => d.name === rebuilt && d.outcome === 'deferred', 60000, { afterId: deferredMark });
+    expect((await installedApps(client)).map((app) => app.name), 'the installed apps').to.include(rebuilt);
+
+    const upnpdBack = client.getLastEventId();
+    await startUpnpd(client.container);
+    await client.waitForEvent('upnpd:desiredSent', () => true, 120000, { afterId: upnpdBack });
+    const redeployMark = client.getLastEventId();
+    await client.redeployApp(rebuilt, teamAuth, { force: true });
+    await client.waitForEvent('app:rebuilt', (d) => d.name === rebuilt && d.outcome === 'installed', 600000, { afterId: redeployMark });
   });
 
   it('releases every availability test port to flux-upnpd once UPnP comes on, after a flux-upnpd restart and a boot while UPnP was off', async function () {
