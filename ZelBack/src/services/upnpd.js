@@ -547,6 +547,9 @@ async function map(port, description, protocols) {
     return result;
   }
   if (sent.at !== generation) return NOT_RUNNING;
+  // No deadline of its own: flux-upnpd answers every map it takes with `mapped` within its
+  // retry bound, and one that stops answering is restarted by systemd (WatchdogSec=60s,
+  // Restart=always), which ends the stream, and streamEnded settles this as stopped.
   return new Promise((resolve) => { waiters.set(sent.ticket, resolve); });
 }
 
