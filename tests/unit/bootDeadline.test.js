@@ -23,6 +23,7 @@ describe('bootDeadline', () => {
       isMet: () => met,
       whenMet: () => whenMet,
       meet: () => { met = true; meet(); },
+      lose: () => { met = false; },
     };
   };
 
@@ -66,6 +67,21 @@ describe('bootDeadline', () => {
     await clock.tickAsync(DEADLINE_MS);
 
     sinon.assert.notCalled(nodeDosState.setStickyDos);
+  });
+
+  // The node's app database is ready, then not, when its peers go: boot was done.
+  it('is cancelled once every condition is met: a condition lost after that holds nothing', async () => {
+    const database = condition('the app database ready');
+    bootDeadline.start([database]);
+    ownCollateral.set(COLLATERAL);
+    database.meet();
+    await clock.tickAsync(0);
+    database.lose();
+
+    await clock.tickAsync(DEADLINE_MS);
+
+    sinon.assert.notCalled(nodeDosState.setStickyDos);
+    expect(clock.countTimers(), 'the deadline is cancelled').to.equal(0);
   });
 
   it('holds the node out of service at the deadline, naming every condition not met', async () => {

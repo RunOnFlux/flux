@@ -12,7 +12,9 @@ const ownCollateral = require('./ownCollateral');
  * Every condition boot needs is met by the deadline, or the node is out of service,
  * held by StickyDosOwner.BOOT under a reason naming the conditions not met, and the
  * hold's removal unloads its apps. The hold lifts once every one of them is met.
- * Until the deadline the node is starting.
+ * Until the deadline the node is starting. Once every condition has been met the
+ * deadline is cancelled and boot is done: a condition lost after that is answered
+ * by what loses it, not by boot.
  */
 const DEADLINE_MS = config.system.bootDeadlineMs ?? 300000;
 // FluxOS's own start: the process's, the earliest point FluxOS controls.
@@ -20,7 +22,10 @@ const STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
 const COLLATERAL = 'fluxd naming this node\'s collateral';
 
 let conditions = null;
+// The conditions boot has not met yet.
 const unmet = new Set();
+let deadline = null;
+let passed = false;
 
 /** @returns {number} When the deadline falls, epoch ms. */
 function at() {
@@ -39,28 +44,33 @@ function holdReason() {
   return `boot did not meet ${[...unmet].join(', ')} within ${DEADLINE_MS / 1000}s of FluxOS's start`;
 }
 
-function judge() {
-  conditions.forEach(({ name, isMet, whenMet }) => {
-    if (isMet()) return;
-    unmet.add(name);
-    whenMet().then(() => {
-      unmet.delete(name);
-      if (unmet.size) {
-        nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.BOOT, holdReason());
-        return;
-      }
-      log.info('bootDeadline - every boot condition is met; the node is back in service');
-      nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.BOOT);
-    });
-  });
-  if (!unmet.size) return;
+function conditionMet(name) {
+  if (!unmet.delete(name)) return;
+  if (!passed) {
+    if (unmet.size) return;
+    clearTimeout(deadline);
+    deadline = null;
+    log.info('bootDeadline - boot met every condition before its deadline');
+    return;
+  }
+  if (unmet.size) {
+    nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.BOOT, holdReason());
+    return;
+  }
+  log.info('bootDeadline - every boot condition is met; the node is back in service');
+  nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.BOOT);
+}
+
+function deadlinePassed() {
+  deadline = null;
+  passed = true;
   log.error(`bootDeadline - ${holdReason()}`);
   nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.BOOT, holdReason());
 }
 
 /**
  * Starts the deadline over what boot needs. Each condition says whether it is met and
- * resolves once it is; one already met at the deadline is not waited on.
+ * resolves once it is; one met already is not waited on.
  * @param {Array<{name: string, isMet: function(): boolean, whenMet: function(): Promise<*>}>} needed
  *   Beside fluxd naming this node's collateral, which is always needed.
  * @returns {void}
@@ -72,7 +82,12 @@ function start(needed) {
     isMet: () => ownCollateral.get() !== null,
     whenMet: () => new Promise((resolve) => { ownCollateral.onKnown(resolve); }),
   }, ...needed];
-  setTimeout(judge, msLeft());
+  conditions.forEach(({ name, isMet, whenMet }) => {
+    if (isMet()) return;
+    unmet.add(name);
+    whenMet().then(() => conditionMet(name));
+  });
+  if (unmet.size) deadline = setTimeout(deadlinePassed, msLeft());
 }
 
 /**
