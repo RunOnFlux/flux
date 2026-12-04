@@ -549,7 +549,7 @@ describe('routeGuards', () => {
       await request(server).get('/grouped');
       await request(server).get('/grouped');
       await request(server).get('/other');
-      expect(calls).to.eql({ grouped: 1, other: 1 });
+      expect(calls).to.eql({ grouped: 1, other: 1, slow: 0 });
 
       cacheGroups.changed('testGroup');
       await request(server).get('/grouped');
