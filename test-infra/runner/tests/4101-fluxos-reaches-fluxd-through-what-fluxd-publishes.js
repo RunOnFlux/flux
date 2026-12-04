@@ -135,7 +135,7 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
     expect(download.data).to.be.a('string').and.include(marker);
   });
 
-  it('the fluxd log endpoints serve fluxd\'s own log wherever fluxd publishes it, and nothing that is not fluxd\'s', async function () {
+  it('the fluxd log endpoints and the chain stream serve fluxd\'s own files wherever fluxd publishes them, and nothing that is not fluxd\'s', async function () {
     this.timeout(120000);
     const marker = `fluxd-own-log-${Date.now()}`;
     const secret = `root-secret-${Date.now()}`;
@@ -149,11 +149,18 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
       + ` && install -o ${as} -g ${as} -m 644 /tmp/dirs.json ${FLUXD_DIRS_FILE}`);
     const tail = () => node().request('GET', '/flux/taildaemondebug', { headers: { zelidauth: node().zelidauth } });
     const download = () => node().request('GET', '/flux/daemondebug', { headers: { zelidauth: node().zelidauth } });
+    // unsafe: the stub's fluxd answers, and a safe stream waits for fluxd to stop.
+    const streamChain = () => node().request('POST', '/flux/streamchain', { body: { unsafe: true } });
+    const chain = `${elsewhere}/chain`;
 
-    await sh(`(id fluxd || useradd -r -M -U fluxd) && install -d -o fluxd -g fluxd -m 755 /var/lib/fluxd ${elsewhere} ${elsewhere}/log ${elsewhere}/chain`
+    await sh(`(id fluxd || useradd -r -M -U fluxd) && install -d -o fluxd -g fluxd -m 755 /var/lib/fluxd ${elsewhere} ${elsewhere}/log ${chain}`
+      + ` ${chain}/determ_zelnodes ${chain}/chainstate ${chain}/blocks`
       + ` && echo ${marker} > ${elsewhere}/log/debug.log && chown fluxd:fluxd ${elsewhere}/log/debug.log`
       + ` && echo ${secret} > /root/fluxd-test-secret && chmod 600 /root/fluxd-test-secret`
-      + ` && ln -sfn /root/fluxd-test-secret ${elsewhere}/log/linked.log && chown -h fluxd:fluxd ${elsewhere}/log/linked.log`);
+      + ` && ln -sfn /root/fluxd-test-secret ${elsewhere}/log/linked.log && chown -h fluxd:fluxd ${elsewhere}/log/linked.log`
+      + ` && echo ${marker} > ${chain}/blocks/blk00000.dat && chown fluxd:fluxd ${chain}/blocks/blk00000.dat`
+      + ` && ln -sfn /root/fluxd-test-secret ${chain}/chainstate/linked && chown -h fluxd:fluxd ${chain}/chainstate/linked`
+      + ` && echo ${secret} > ${chain}/determ_zelnodes/roots`);
     try {
       // fluxd's own log, outside FLUXD_PATH.
       await publish(`${elsewhere}/log/debug.log`);
@@ -164,6 +171,13 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
       expect(fetched.status).to.equal(200);
       expect(fetched.data).to.be.a('string').and.include(marker);
 
+      // fluxd's own chain, leaving out a link fluxd made to root's file and a file of root's.
+      const streamed = await streamChain();
+      expect(streamed.status, String(streamed.data).slice(0, 300)).to.equal(200);
+      expect(streamed.data).to.be.a('string').and.include('blocks/blk00000.dat').and.include(marker);
+      expect(streamed.data).to.not.include(secret);
+      expect(streamed.data).to.not.include('determ_zelnodes/roots');
+
       // A file of root's, named directly and through a link fluxd owns.
       for (const debuglog of ['/root/fluxd-test-secret', `${elsewhere}/log/linked.log`]) {
         // eslint-disable-next-line no-await-in-loop
@@ -172,6 +186,11 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
         const refused = await download();
         expect(refused.status, `${debuglog}: ${String(refused.data).slice(0, 200)}`).to.equal(500);
         expect(String(refused.data)).to.not.include(secret);
+        // eslint-disable-next-line no-await-in-loop
+        const tailed = await tail();
+        expect({ status: tailed.status, answer: tailed.data?.status }, `${debuglog}: ${JSON.stringify(tailed.data).slice(0, 200)}`)
+          .to.eql({ status: 200, answer: 'error' });
+        expect(JSON.stringify(tailed.data)).to.include('is not fluxd\'s').and.not.include(secret);
       }
 
       // A dirs.json root wrote names no one as fluxd.
