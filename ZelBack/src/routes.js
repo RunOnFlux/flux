@@ -24,6 +24,7 @@ const {
   requireBootSettled,
   requireDatabase,
   requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,
@@ -91,6 +92,10 @@ const permanentMessageQueryLimit = limitConcurrent(1, 'This node is already answ
 // Each message log being served keeps a processor core compressing it for its whole transfer. One
 // caller is served one log at a time, so one caller cannot hold every place.
 const permanentMessageLogLimit = limitConcurrent(4, 'This node is already serving as many message logs as it allows', { perCaller: 1 });
+
+// What this node holds - containers, committed components, sending folders - as the
+// open /apps/heldcomponents answers it; null while it cannot say.
+const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.held ?? null;
 
 module.exports = (app) => {
   // GET PUBLIC methods
@@ -474,7 +479,7 @@ module.exports = (app) => {
   // the caller can show that the node it dialled is the node that answered. Not
   // cached here: each answer is for one call, and the handler bounds the docker
   // read behind it instead.
-  app.post('/apps/heldcomponents', requireOwnIdentity, asyncRoute((req, res) => {
+  app.post('/apps/heldcomponents', requireOwnIdentityHoldingNothingWhenOut(heldByThisNode), asyncRoute((req, res) => {
     return appQueryService.heldComponentsAnswer(req, res);
   }));
   // promotedfolders needs no cache: it is served from the set the syncthing monitor
@@ -490,7 +495,7 @@ module.exports = (app) => {
   // without it rather than refused, because a peer too old to sign is not doing anything
   // wrong. POST because a signature needs a body to be over. Signed back over the
   // challenge the body carries, as heldcomponents is.
-  app.post('/apps/promotedfolders', requireOwnIdentity, asyncRoute((req, res) => {
+  app.post('/apps/promotedfolders', requireOwnIdentityHoldingNothingWhenOut(heldByThisNode), asyncRoute((req, res) => {
     return appQueryService.promotedFolderHoldings(req, res);
   }));
   // Answers a node or the Flux team, on the terms of the holdings above, so it takes no

@@ -1009,6 +1009,7 @@ async function promotedFolderHoldings(req, res) {
 }
 
 module.exports = {
+  holdingsAccount,
   installedAppSpecs,
   installedApps,
   installedAppsListedAt,

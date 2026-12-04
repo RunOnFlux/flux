@@ -37,6 +37,8 @@ const BUSY_RETRY_AFTER_SECONDS = 10;
 // What a caller turned away because flux-upnpd has not yet said whether the node
 // maps through UPnP is told to wait: flux-upnpd says it as it starts.
 const UPNP_RETRY_AFTER_SECONDS = 15;
+// An out-of-service node still removing what it holds: removals take seconds to minutes.
+const REMOVAL_RETRY_AFTER_SECONDS = 15;
 
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
@@ -170,6 +172,33 @@ function requireOwnIdentity(req, res, next) {
     return serviceUnavailable(res, 'Node is starting and does not know its collateral yet', standing.secondsLeft);
   }
   return res.status(403).json(messageHelper.createErrorMessage(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`, 'OutOfService', 403));
+}
+
+/**
+ * requireOwnIdentity for a route whose callers read the out-of-service 403 as "this
+ * node holds nothing": the 403 is answered only once `held` finds nothing, and a 503
+ * until then. An out-of-service node removes its apps as it goes out of service,
+ * and until that finishes its containers may still run.
+ * @param {function(): Promise<Array|null>} held What the node holds; null while it
+ *   cannot say. Read at most once a second.
+ * @returns {Function} express middleware
+ */
+function requireOwnIdentityHoldingNothingWhenOut(held) {
+  let read = null;
+  const holdings = () => {
+    if (!read || Date.now() - read.at >= 1000) {
+      read = { at: Date.now(), list: Promise.resolve().then(held).catch(() => null) };
+    }
+    return read.list;
+  };
+  return async function requireOwnIdentityHolding(req, res, next) {
+    if (identityWindow.standing().state !== 'outOfService') return requireOwnIdentity(req, res, next);
+    const list = await holdings();
+    if (list === null || list.length) {
+      return serviceUnavailable(res, 'Node is out of service and still removing what it holds', REMOVAL_RETRY_AFTER_SECONDS);
+    }
+    return requireOwnIdentity(req, res, next);
+  };
 }
 
 /**
@@ -482,6 +511,7 @@ module.exports = {
   requireBootSettled,
   requireDatabase,
   requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,

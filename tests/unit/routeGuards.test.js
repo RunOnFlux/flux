@@ -27,6 +27,7 @@ const {
   requireBootSettled,
   requireDatabase,
   requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,
@@ -256,6 +257,85 @@ describe('routeGuards', () => {
   });
 
   // A request another node signs, on a node that does not yet know who it is.
+  // A caller reads this 403 as "the node holds nothing" and may start a second primary on it.
+  describe('requireOwnIdentityHoldingNothingWhenOut', () => {
+    let server;
+    let held;
+    let handlerCalls;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      held = sinon.stub();
+      const app = express();
+      app.post('/apps/heldcomponents', requireOwnIdentityHoldingNothingWhenOut(held), (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success', data: 'answered' });
+      });
+      server = app.listen(0);
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      await closeServer(server);
+    });
+
+    it('answers 503 while an out-of-service node still holds something, and does not run the handler', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      held.resolves(['fluxgame_myapp']);
+
+      const res = await request(server).post('/apps/heldcomponents');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.equal('15');
+      expect(res.body.data.message).to.equal('Node is out of service and still removing what it holds');
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('answers 503 while an out-of-service node cannot say what it holds', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      held.resolves(null);
+
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
+    });
+
+    it('answers 503 when reading what it holds fails', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      held.rejects(new Error('docker did not answer'));
+
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
+    });
+
+    it('answers 403 once an out-of-service node holds nothing', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      held.resolves([]);
+
+      const res = await request(server).post('/apps/heldcomponents');
+
+      expect(res.status).to.equal(403);
+      expect(res.body.data.message).to.equal(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`);
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('reads what it holds at most once a second', async () => {
+      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      held.resolves(['fluxgame_myapp']);
+
+      await request(server).post('/apps/heldcomponents');
+      await request(server).post('/apps/heldcomponents');
+
+      sinon.assert.calledOnce(held);
+    });
+
+    it('is requireOwnIdentity for a node that knows its collateral, or is starting', async () => {
+      const standing = sinon.stub(identityWindow, 'standing').returns({ state: 'known' });
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(200);
+
+      standing.returns({ state: 'starting', secondsLeft: 20 });
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
+      sinon.assert.notCalled(held);
+    });
+  });
+
   describe('requireOwnIdentity', () => {
     let app;
     let server;
