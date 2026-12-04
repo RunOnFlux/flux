@@ -232,6 +232,9 @@ function answerDaemonUnavailable(res, error) {
  * own for an answer that ignores it, and an empty value one whose meaning each
  * handler would decide for itself.
  *
+ * A query that is not percent-encoded UTF-8 is refused too: it has no one reading,
+ * and the cache's key and the handler's req.query would each read it their own way.
+ *
  * Decided on the RAW url, not on req.query, because parsing does not preserve it:
  * express resolves '?=1' to an empty query object. A trailing '?' with nothing after
  * it carries no parameter and is allowed.
@@ -244,13 +247,23 @@ function refusedQuery(req, res, accepted) {
   const url = req.originalUrl ?? req.url ?? '';
   const queryStart = url.indexOf('?');
   if (queryStart === -1 || queryStart === url.length - 1) return false;
-  // one [name, value] per '&'-separated part, an empty part naming '': URLSearchParams drops those
-  const given = url.slice(queryStart + 1).split('&').map((part) => new URLSearchParams(part).entries().next().value ?? ['', '']);
-  const named = given.map(([name]) => name);
+  const parts = url.slice(queryStart + 1).split('&');
   const refuse = (message) => {
     res.status(400).json(messageHelper.createErrorMessage(message, 'BadRequest', 400));
     return true;
   };
+  const decodes = (part) => {
+    try {
+      decodeURIComponent(part.replace(/\+/g, ' '));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!parts.every(decodes)) return refuse('The query string is not percent-encoded UTF-8');
+  // one [name, value] per '&'-separated part, an empty part naming '': URLSearchParams drops those
+  const given = parts.map((part) => new URLSearchParams(part).entries().next().value ?? ['', '']);
+  const named = given.map(([name]) => name);
   if (!named.every((name, at) => accepted.includes(name) && named.indexOf(name) === at)) {
     return refuse(accepted.length
       ? `This endpoint takes only the query parameters ${accepted.join(', ')}, each once`

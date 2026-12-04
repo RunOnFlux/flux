@@ -673,6 +673,25 @@ describe('routeGuards', () => {
       });
     });
 
+    // A value that is not UTF-8 has no one reading: the cache key would read %FE and %FF
+    // alike, and the handler as two raw strings.
+    ['/owned?owner=pay%FE', '/owned?owner=pay%FF', '/owned?owner=pay%E', '/owned?owner=pay%ZZ', '/owned?own%FFer=a'].forEach((url) => {
+      it(`refuses a query that is not percent-encoded UTF-8 (${url}), before the cache or the handler`, async () => {
+        const res = await request(server).get(url);
+
+        expect(res.status).to.equal(400);
+        expect(res.body.data.message).to.equal('The query string is not percent-encoded UTF-8');
+        expect(calls).to.equal(0);
+        expect(apicache.getIndex().all).to.have.lengthOf(0);
+      });
+    });
+
+    it('answers a value in percent-encoded UTF-8, and a + as a space, as the handler reads them', async () => {
+      expect((await request(server).get('/owned?owner=caf%C3%A9')).body.data).to.equal('café');
+      expect((await request(server).get('/owned?owner=a+b')).body.data).to.equal('a b');
+      expect(calls).to.equal(2);
+    });
+
     it('refuses a parameter it reads named twice', async () => {
       expect((await request(server).get('/owned?owner=a&owner=b')).status).to.equal(400);
       expect(calls).to.equal(0);
