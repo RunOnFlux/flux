@@ -473,7 +473,7 @@ async function startFluxFunctions() {
       { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
       { name: 'the app database ready', isMet: () => globalState.dbReady === true, whenMet: () => globalState.waitForDbReady() },
       ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
-      { name: 'boot deciding the installed apps', isMet: () => globalState.bootContainerStateSettled === true, whenMet: () => globalState.waitForBootContainerStateSettled() },
+      { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
     ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
       log.error(`App startup manager error: ${error.message}`);

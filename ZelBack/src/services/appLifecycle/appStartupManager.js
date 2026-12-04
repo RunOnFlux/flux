@@ -526,6 +526,7 @@ async function manageAppsOnBoot(bootContext) {
     }
   } finally {
     stopWatching();
+    globalState.bootAppsDecided = true;
     // However boot ends, flux-upnpd is given the ports of the apps it leaves
     // installed; until then it keeps the set it was last given.
     if (upnpd.connection()) await portManager.declareInstalledAppsPorts();

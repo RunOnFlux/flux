@@ -825,6 +825,19 @@ describe('appStartupManager tests', () => {
         expect(portManagerStub.declareInstalledAppsPorts.firstCall.calledAfter(reconciled())).to.equal(true);
       });
 
+      it('wait on boot having decided the apps, and boot\'s deadline does not wait on them', async () => {
+        upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
+        const declaring = new Promise((resolve) => {
+          portManagerStub.declareInstalledAppsPorts.callsFake(() => { resolve(); return new Promise(() => {}); });
+        });
+
+        appStartupManager.manageAppsOnBoot(KEEP);
+        await declaring;
+
+        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on flux-upnpd').to.equal(true);
+        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
+      });
+
       it('are the installed apps\' once boot has removed them all', async () => {
         upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
