@@ -717,7 +717,8 @@ describe('a returning node waits paused until its role is decided', function () 
 
       // Its removal finishes: it answers that it is out of service, and the other holder,
       // reading that or the removal it announces, takes the component over.
-      await client(primary).releaseCheckpoint('removal:beforeTeardown', appName);
+      // Held from the start for any key, so released for any key.
+      await client(primary).releaseCheckpoint('removal:beforeTeardown');
       await waitFor(async () => (await client(primary).request('POST', '/apps/heldcomponents', { body: {} })).status === 403, {
         timeout: 300000, interval: 2000, label: 'the out-of-service node answering 403 once it holds nothing',
       });
