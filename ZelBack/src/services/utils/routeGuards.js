@@ -225,17 +225,16 @@ function answerDaemonUnavailable(res, error) {
 
 /**
  * Answers 400 to a request whose query string names a parameter the endpoint does
- * not read, or names one twice.
+ * not read, names one twice, or gives one no value.
  *
- * The cache keys on the full request URL, so anything a caller puts in the query
- * string becomes part of the key whether or not the handler reads it: every novel
- * parameter would be a miss that recomputes the answer and keeps another copy of
- * it for the cache window.
+ * What passes is a request the cache files under one key (requestAsRead) and the
+ * handler reads as it is written: a parameter it does not read would be a key of its
+ * own for an answer that ignores it, and an empty value one whose meaning each
+ * handler would decide for itself.
  *
- * Decided on the RAW url, not on req.query, because the raw url is what the
- * cache keys on and parsing does not preserve it: express resolves '?=1' to an
- * empty query object, while the cache still files it under a key of its own.
- * A trailing '?' with nothing after it carries no parameter and is allowed.
+ * Decided on the RAW url, not on req.query, because parsing does not preserve it:
+ * express resolves '?=1' to an empty query object. A trailing '?' with nothing after
+ * it carries no parameter and is allowed.
  * @param {object} req Request
  * @param {object} res Response
  * @param {string[]} accepted The query parameters the endpoint reads.
@@ -245,18 +244,21 @@ function refusedQuery(req, res, accepted) {
   const url = req.originalUrl ?? req.url ?? '';
   const queryStart = url.indexOf('?');
   if (queryStart === -1 || queryStart === url.length - 1) return false;
-  // one name per '&'-separated part, an empty part naming '': URLSearchParams drops those
-  const named = url.slice(queryStart + 1).split('&').map((part) => new URLSearchParams(part).keys().next().value ?? '');
-  if (named.every((name, at) => accepted.includes(name) && named.indexOf(name) === at)) return false;
-  const errMessage = messageHelper.createErrorMessage(
-    accepted.length
+  // one [name, value] per '&'-separated part, an empty part naming '': URLSearchParams drops those
+  const given = url.slice(queryStart + 1).split('&').map((part) => new URLSearchParams(part).entries().next().value ?? ['', '']);
+  const named = given.map(([name]) => name);
+  const refuse = (message) => {
+    res.status(400).json(messageHelper.createErrorMessage(message, 'BadRequest', 400));
+    return true;
+  };
+  if (!named.every((name, at) => accepted.includes(name) && named.indexOf(name) === at)) {
+    return refuse(accepted.length
       ? `This endpoint takes only the query parameters ${accepted.join(', ')}, each once`
-      : 'This endpoint takes no query parameters',
-    'BadRequest',
-    400,
-  );
-  res.status(400).json(errMessage);
-  return true;
+      : 'This endpoint takes no query parameters');
+  }
+  const empty = given.find(([, value]) => value === '');
+  if (empty) return refuse(`The query parameter ${empty[0]} is given no value`);
+  return false;
 }
 
 /**

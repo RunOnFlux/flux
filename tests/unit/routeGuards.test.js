@@ -663,6 +663,16 @@ describe('routeGuards', () => {
       expect(calls).to.equal(0);
     });
 
+    ['/owned?owner=', '/owned?owner'].forEach((url) => {
+      it(`refuses a parameter it reads given no value (${url}), naming it, before the handler runs`, async () => {
+        const res = await request(server).get(url);
+
+        expect(res.status).to.equal(400);
+        expect(res.body.data.message).to.equal('The query parameter owner is given no value');
+        expect(calls).to.equal(0);
+      });
+    });
+
     it('refuses a parameter it reads named twice', async () => {
       expect((await request(server).get('/owned?owner=a&owner=b')).status).to.equal(400);
       expect(calls).to.equal(0);
