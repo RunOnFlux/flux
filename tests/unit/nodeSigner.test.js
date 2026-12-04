@@ -10,7 +10,9 @@ const log = require('../../ZelBack/src/lib/log');
 // The network reads version 2 from RELEASE on; `floor` is what it requires of a node.
 const RELEASE = '8.26.0';
 const atFloor = (floor) => proxyquire('../../ZelBack/src/services/utils/nodeSigner', {
-  config: { minimumFluxOSAllowedVersion: floor, runtimeKeySignsFrom: RELEASE },
+  './versionTwo': proxyquire('../../ZelBack/src/services/utils/versionTwo', {
+    config: { minimumFluxOSAllowedVersion: floor, runtimeKeySignsFrom: RELEASE },
+  }),
 });
 const { nodeSigner, ownSignerName } = atFloor(RELEASE);
 

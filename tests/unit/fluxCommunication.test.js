@@ -882,6 +882,21 @@ describe('fluxCommunication tests', () => {
       expect(cacheManager.announcementSeen.has(objectHash(data)), 'the misdated message holds its fingerprint').to.equal(false);
     });
 
+    // A node whose fluxd sees the upgrade active a little sooner passes one on in good faith.
+    it('drops a version 2 message before version 2 is in force, without counting it against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+      const data = {
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.6:16127', broadcastedAt: Date.now(),
+      };
+      verify.resolves(fluxCommunicationUtils.VerifyResult.VERSION_NOT_IN_FORCE);
+
+      await peerManager.messageDispatcher(envelope(data), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps, 'the relay was charged').to.have.length(0);
+      sinon.assert.notCalled(peerManager.broadcastHash);
+      expect(cacheManager.announcementSeen.has(objectHash(data)), 'the dropped message holds its fingerprint').to.equal(false);
+    });
+
     it('counts a malformed message against the peer that relayed it', async () => {
       peerSocket.badMessageTimestamps.length = 0;
       verify.resolves(fluxCommunicationUtils.VerifyResult.MALFORMED);

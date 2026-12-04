@@ -6,6 +6,7 @@ const networkStateService = require('../../ZelBack/src/services/networkStateServ
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
 const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
+const versionTwo = require('../../ZelBack/src/services/utils/versionTwo');
 const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
 
 const { VerifyResult } = fluxCommunicationUtils;
@@ -55,6 +56,7 @@ describe('verifyBroadcasts, version 2', () => {
     });
     sinon.stub(networkStateService, 'getFluxnodesByPubkey').rejects(new Error('a version 2 broadcast carries no key to look up'));
     checks = sinon.spy(certifiedSignature, 'check');
+    sinon.stub(versionTwo, 'inForce').returns(true);
   });
 
   afterEach(() => {
@@ -85,6 +87,14 @@ describe('verifyBroadcasts, version 2', () => {
   });
 
   describe('the node list, before any signature work', () => {
+    it('refuses a version 2 broadcast before version 2 is in force, without a mark against the sender, before the node list is read', async () => {
+      versionTwo.inForce.returns(false);
+
+      expect(await verdict(broadcast(running()))).to.equal(VerifyResult.VERSION_NOT_IN_FORCE);
+      sinon.assert.notCalled(networkStateService.getFluxnodeByCollateral);
+      sinon.assert.notCalled(checks);
+    });
+
     it('refuses a collateral that is not listed, without a mark against the sender', async () => {
       listed = [other];
 

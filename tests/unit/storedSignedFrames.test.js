@@ -12,6 +12,7 @@ const registryManager = require('../../ZelBack/src/services/appDatabase/registry
 const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
+const versionTwo = require('../../ZelBack/src/services/utils/versionTwo');
 const { specHash } = require('./fixtures/specHash');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
@@ -73,6 +74,7 @@ describe('stored version 2 broadcasts', () => {
     sinon.stub(networkStateService, 'getFluxnodeByCollateral').callsFake(async (collateral) => (collateral === COLLATERAL ? NODE : null));
     sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').callsFake(async (address) => (address === IP ? NODE : null));
     sinon.stub(networkStateService, 'nodeCount').returns(1);
+    sinon.stub(versionTwo, 'inForce').returns(true);
   });
 
   afterEach(() => {

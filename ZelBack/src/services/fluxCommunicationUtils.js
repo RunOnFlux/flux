@@ -1,4 +1,3 @@
-const config = require('config');
 const log = require('../lib/log');
 const serviceHelper = require('./serviceHelper');
 const verificationHelper = require('./verificationHelper');
@@ -8,7 +7,7 @@ const certificateMemory = require('./utils/certificateMemory');
 const certifiedSignature = require('./utils/certifiedSignature');
 const fluxEventBus = require('./utils/fluxEventBus');
 const runtimeCertificate = require('./utils/runtimeCertificate');
-const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
+const versionTwo = require('./utils/versionTwo');
 
 /**
  * @typedef {{
@@ -124,23 +123,9 @@ const VerifyResult = Object.freeze({
   UNREADABLE: 'unreadable',
   // Signed by its node, with a broadcastedAt that is no date or is dated ahead.
   MISDATED: 'misdated',
-  // Version 2, before it is in force (versionTwoInForce).
+  // Version 2, before it is in force (utils/versionTwo).
   VERSION_NOT_IN_FORCE: 'versionNotInForce',
 });
-
-/**
- * Whether version 2 messages are in force: from the identity upgrade's activation
- * height, as fluxd reports it, where every fluxd on the chain certifies; and once
- * minimumFluxOSAllowedVersion is at least runtimeKeySignsFrom, the first release
- * that reads them, so every node they reach does. Before that a version 2 message
- * is neither signed, taken nor passed on: a node that refuses it charges the peer
- * that sent it.
- * @returns {boolean}
- */
-function versionTwoInForce() {
-  return daemonServiceMiscRpcs.getIdentityUpgrade()?.active === true
-    && serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, config.runtimeKeySignsFrom);
-}
 
 /**
  * listedSignerVerdict's answer when the list shows a move's signer at its new
@@ -432,7 +417,7 @@ async function checkBeforeSignature(broadcast, now) {
   if (version === 2) {
     // Not counted against the relay: a node whose fluxd sees the upgrade active a
     // little sooner takes and passes one on.
-    if (!versionTwoInForce()) return { refused: { result: VerifyResult.VERSION_NOT_IN_FORCE, reason: 'VerifyBroadcast: version 2 is not in force yet' } };
+    if (!versionTwo.inForce()) return { refused: { result: VerifyResult.VERSION_NOT_IN_FORCE, reason: 'VerifyBroadcast: version 2 is not in force yet' } };
     const checked = await checkVersion2BeforeSignature(broadcast, message);
     return checked.item ? { item: { ...checked.item, misdated } } : checked;
   }
@@ -653,7 +638,6 @@ async function verifyOriginalFluxBroadcast(data, currentTimeStamp) {
 }
 
 module.exports = {
-  versionTwoInForce,
   BROADCAST_CLOCK_SKEW_MS,
   collateralAt,
   VerifyResult,

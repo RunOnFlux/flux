@@ -2,6 +2,7 @@
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const runtimeKey = require('../daemonService/runtimeKey');
 const fluxCommunicationUtils = require('../fluxCommunicationUtils');
+const versionTwo = require('./versionTwo');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
 const fluxEventBus = require('./fluxEventBus');
@@ -12,11 +13,11 @@ let certificateInLife = true;
 
 /**
  * Whether this node signs in the version 2 form: while version 2 is in force
- * (fluxCommunicationUtils.versionTwoInForce).
+ * (utils/versionTwo).
  * @returns {boolean}
  */
 function signsVersion2() {
-  return fluxCommunicationUtils.versionTwoInForce();
+  return versionTwo.inForce();
 }
 
 /**
