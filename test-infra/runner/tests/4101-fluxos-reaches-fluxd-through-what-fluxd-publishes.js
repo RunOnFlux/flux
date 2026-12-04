@@ -149,9 +149,19 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
       + ` && install -o ${as} -g ${as} -m 644 /tmp/dirs.json ${FLUXD_DIRS_FILE}`);
     const tail = () => node().request('GET', '/flux/taildaemondebug', { headers: { zelidauth: node().zelidauth } });
     const download = () => node().request('GET', '/flux/daemondebug', { headers: { zelidauth: node().zelidauth } });
-    // unsafe: the stub's fluxd answers, and a safe stream waits for fluxd to stop.
-    const streamChain = () => node().request('POST', '/flux/streamchain', { body: { unsafe: true } });
     const chain = `${elsewhere}/chain`;
+    // The chain is streamed only to a private address, and the harness reaches the node from
+    // another, so the request is made inside the node from a private address of its own. unsafe:
+    // the stub's fluxd answers, and a safe stream waits for fluxd to stop.
+    const privateAddress = '10.99.0.1';
+    const streamChain = async () => {
+      const r = await execInContainer(node().container, `ip addr add ${privateAddress}/32 dev lo 2>/dev/null;`
+        + ` curl -s -m 30 -o /tmp/chain.tar -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"unsafe":true}'`
+        + ` --interface ${privateAddress} http://${privateAddress}:16127/flux/streamchain`);
+      const listed = await execInContainer(node().container, 'tar -tf /tmp/chain.tar && tar -xOf /tmp/chain.tar blocks/blk00000.dat');
+      const leaked = await execInContainer(node().container, `grep -c ${secret} /tmp/chain.tar`);
+      return { status: r.output.trim(), listed: listed.output, leaked: leaked.output.trim() };
+    };
 
     await sh(`(id fluxd || useradd -r -M -U fluxd) && install -d -o fluxd -g fluxd -m 755 /var/lib/fluxd ${elsewhere} ${elsewhere}/log ${chain}`
       + ` ${chain}/determ_zelnodes ${chain}/chainstate ${chain}/blocks`
@@ -173,10 +183,10 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
 
       // fluxd's own chain, leaving out a link fluxd made to root's file and a file of root's.
       const streamed = await streamChain();
-      expect(streamed.status, String(streamed.data).slice(0, 300)).to.equal(200);
-      expect(streamed.data).to.be.a('string').and.include('blocks/blk00000.dat').and.include(marker);
-      expect(streamed.data).to.not.include(secret);
-      expect(streamed.data).to.not.include('determ_zelnodes/roots');
+      expect(streamed.status, streamed.listed).to.equal('200');
+      expect(streamed.listed).to.include('blocks/blk00000.dat').and.include(marker);
+      expect(streamed.listed).to.not.include('determ_zelnodes/roots').and.not.include('chainstate/linked');
+      expect(streamed.leaked, 'the secret in the stream').to.equal('0');
 
       // A file of root's, named directly and through a link fluxd owns.
       for (const debuglog of ['/root/fluxd-test-secret', `${elsewhere}/log/linked.log`]) {
@@ -197,7 +207,8 @@ describe('FluxOS reaches fluxd through what fluxd publishes when its unit passes
       await publish(`${elsewhere}/log/debug.log`, 'root');
       expect((await download()).status).to.equal(500);
     } finally {
-      await execInContainer(node().container, `rm -rf ${FLUXD_DIRS_FILE} ${elsewhere} /root/fluxd-test-secret /tmp/dirs.json`);
+      await execInContainer(node().container, `rm -rf ${FLUXD_DIRS_FILE} ${elsewhere} /root/fluxd-test-secret /tmp/dirs.json /tmp/chain.tar`
+        + `; ip addr del ${privateAddress}/32 dev lo 2>/dev/null; true`);
     }
   });
 });
