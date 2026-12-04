@@ -7,6 +7,7 @@ const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
 const appUninstaller = require('./appUninstaller');
 const appInstaller = require('./appInstaller');
+const upnpd = require('../upnpd');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { InstallOutcome } = require('../utils/installOutcome');
 
@@ -14,7 +15,9 @@ const { InstallOutcome } = require('../utils/installOutcome');
  * Remove the app and install it again at appSpecs.
  *
  * Nothing is taken down unless the node can hold appSpecs, checked without the app
- * itself: a specification that does not fit leaves the app as it was. Nothing is
+ * itself: a specification that does not fit leaves the app as it was. Nor while the
+ * node does not yet know whether it maps its ports through UPnP, which every install
+ * waits for: the app is left as it was, DEFERRED, for a later attempt. Nothing is
  * installed unless the removal finished; a removal that stopped part way is
  * finished by the uninstaller, which removes the whole app and tells the network.
  * Once the removal has finished this node holds nothing of the app, so an install
@@ -27,6 +30,12 @@ const { InstallOutcome } = require('../utils/installOutcome');
  *   FAILED when the removal did not finish.
  */
 async function rebuildApp(appSpecs, res, { parent = null } = {}) {
+  if (!upnpd.upnpKnown()) {
+    log.warn(`appRebuild - ${appSpecs.name} is not rebuilt yet, and is left as it is: the node does not yet know whether it maps its ports through UPnP`);
+    const outcome = InstallOutcome.DEFERRED;
+    fluxEventBus.publish('app:rebuilt', { name: appSpecs.name, outcome });
+    return outcome;
+  }
   try {
     await appInstaller.checkAppRequirements(appSpecs, false, false, false, { replacing: appSpecs.name });
   } catch (error) {
