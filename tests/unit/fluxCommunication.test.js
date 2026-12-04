@@ -920,7 +920,10 @@ describe('fluxCommunication tests', () => {
         sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ status: 'success', data: { synced } });
         verify.resolves(fluxCommunicationUtils.VerifyResult.BAD_SIGNATURE);
 
-        await peerManager.messageDispatcher({ ...envelope({ type: 'fluxapprunning', version: 2, ip: `1.2.3.${version}:16127` }), version }, peerSocket);
+        const signed = version === 2 ? { from: `${'ab'.repeat(32)}:0`, cert: 'cert' } : {};
+        await peerManager.messageDispatcher({
+          ...envelope({ type: 'fluxapprunning', version: 2, ip: `1.2.3.${version}:16127` }), version, ...signed,
+        }, peerSocket);
 
         expect(peerSocket.badMessageTimestamps).to.have.length(charges);
       });
