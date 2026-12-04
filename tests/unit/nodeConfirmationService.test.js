@@ -15,6 +15,7 @@ describe('nodeConfirmationService', () => {
   const COLLATERAL = `${TXID}:1`;
   let service;
   let ownCollateral;
+  let daemonNodeKey;
   let clock;
   let getFluxNodeStatusStub;
   let getLocalSocketAddressStub;
@@ -41,8 +42,10 @@ describe('nodeConfirmationService', () => {
     ownMoveUnderwayStub = sinon.stub().returns(false);
 
     ownCollateral = proxyquire('../../ZelBack/src/services/utils/ownCollateral', {});
+    daemonNodeKey = proxyquire('../../ZelBack/src/services/daemonService/daemonNodeKey', { '../../lib/log': logStub });
     service = proxyquire('../../ZelBack/src/services/nodeConfirmationService', {
       './utils/ownCollateral': ownCollateral,
+      './daemonService/daemonNodeKey': daemonNodeKey,
       './daemonService/daemonServiceFluxnodeRpcs': { getFluxNodeStatus: getFluxNodeStatusStub },
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
@@ -406,6 +409,31 @@ describe('nodeConfirmationService', () => {
       await clock.tickAsync(0);
 
       expect(callback.args).to.deep.equal([[true], [false], [true]]);
+    });
+
+    it('takes the node key from each status, and is capable once fluxd reports the key the list shows', async () => {
+      setupConfirmed();
+      getFluxNodePublicKeyStub.callsFake(async () => daemonNodeKey.get()?.pubKey ?? null);
+      getFluxnodeBySocketAddressStub.resolves({ pubkey: '02bb' });
+      getFluxNodeStatusStub.resolves({
+        status: 'success',
+        data: {
+          status: 'CONFIRMED', collateral: COLLATERAL_STATUS, identity_state: 'Signing', node_pubkey: '02aa',
+        },
+      });
+      await service.start();
+      expect(service.canSendMessages()).to.be.false;
+
+      getFluxNodeStatusStub.resolves({
+        status: 'success',
+        data: {
+          status: 'CONFIRMED', collateral: COLLATERAL_STATUS, identity_state: 'Signing', node_pubkey: '02bb',
+        },
+      });
+      await advancePoll();
+
+      expect(daemonNodeKey.get()).to.eql({ heldByFluxd: true, pubKey: '02bb' });
+      expect(service.canSendMessages()).to.be.true;
     });
 
     it('loses capability when the node list stops holding it', async () => {

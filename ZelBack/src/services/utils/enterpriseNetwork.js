@@ -6,16 +6,17 @@ const enterpriseConfig = require('./enterpriseConfig');
 const signatureVerifier = require('../signatureVerifier');
 const policyStore = require('../policyStore');
 const globalState = require('./globalState');
+const daemonNodeKey = require('../daemonService/daemonNodeKey');
 const log = require('../../lib/log');
 
-// This node's own fluxnode pubkey, cached once resolved. The pubkey never
-// changes, so the expensive daemon/benchmark RPC runs only once. Enterprise
-// membership and the allowed-owner list are NOT cached: both are derived live
-// from the current map (which re-syncs from github every 6h), so adding or
-// removing this node from the map — or changing its owners — takes effect within
-// the sync interval without a node restart. See getCachedEnterpriseIdentity()
-// and getCachedAllowedOwnersForNode().
+// This node's own fluxnode pubkey, resolved again when fluxd reports another
+// (daemonNodeKey). Enterprise membership and the allowed-owner list are NOT
+// cached: both are derived live from the current map (which re-syncs from github
+// every 6h), so adding or removing this node from the map — or changing its
+// owners — takes effect within the sync interval without a node restart. See
+// getCachedEnterpriseIdentity() and getCachedAllowedOwnersForNode().
 let cachedNodePubKey = null;
+let followingNodeKey = false;
 
 // The sweep in progress, and whether anything asked for another while it ran.
 let sweepInFlight = null;
@@ -50,8 +51,8 @@ function isEnterpriseAppOwner(owner) {
  * interval with no restart. resetEnterpriseNodeCache() forces the pubkey to be
  * re-resolved.
  *
- * Throws if the pubkey cannot be read from flux.conf, or if policy has not been
- * obtained. Prefer the boot-time scheduleIdentityResolution() +
+ * Throws if this node's key is not known, or if policy has not been obtained.
+ * Prefer the boot-time scheduleIdentityResolution() +
  * getCachedEnterpriseIdentity() pair over awaiting this from hot paths.
  */
 async function isEnterpriseNode() {
@@ -61,7 +62,7 @@ async function isEnterpriseNode() {
     // used to. What arrives here has to be a key to be usable, and checking
     // that is this function's business whatever its source promises.
     if (!pubKey || typeof pubKey !== 'string') {
-      throw new Error('enterpriseNetwork: unable to resolve fluxnode public key (daemon/benchmark unavailable)');
+      throw new Error('enterpriseNetwork: unable to resolve fluxnode public key');
     }
     cachedNodePubKey = pubKey;
   }
@@ -111,9 +112,17 @@ function getCachedAllowedOwnersForNode() {
 /**
  * Boot-time identity resolution. Calls isEnterpriseNode() to populate the cache,
  * and resolves once it is. Policy arriving is subscribed to; anything else that
- * can fail reschedules every retryDelayMs until a run succeeds.
+ * can fail reschedules every retryDelayMs until a run succeeds. Runs again
+ * whenever fluxd reports another node key.
  */
 function scheduleIdentityResolution({ retryDelayMs = 5 * 60 * 1000 } = {}) {
+  if (!followingNodeKey) {
+    followingNodeKey = true;
+    daemonNodeKey.onChange(() => {
+      cachedNodePubKey = null;
+      scheduleIdentityResolution({ retryDelayMs });
+    });
+  }
   return new Promise((resolve) => {
     let timer = null;
     let unsubscribe = null;

@@ -1,54 +1,57 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
-const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
-const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
+const proxyquire = require('proxyquire').noCallThru();
 
 describe('daemonNodeKey', () => {
   const KEY = '02aa';
-  const ok = (data) => ({ status: 'success', data });
-  const failed = (message) => ({ status: 'error', data: { message } });
-  let call;
+  const COLLATERAL = `COutPoint(${'ab'.repeat(32)}, 1)`;
+  const log = { info: () => {}, warn: () => {}, error: () => {} };
+  let daemonNodeKey;
 
   beforeEach(() => {
-    daemonNodeKey.forget();
-    call = sinon.stub(daemonServiceUtils, 'executeCall');
+    daemonNodeKey = proxyquire('../../ZelBack/src/services/daemonService/daemonNodeKey', { '../../lib/log': log });
   });
 
-  afterEach(() => {
-    sinon.restore();
-    daemonNodeKey.forget();
+  it('is unknown until fluxd\'s status is read', () => {
+    expect(daemonNodeKey.get()).to.equal(null);
   });
 
-  describe('publicKey', () => {
-    it('is the key fluxd reports in its status', async () => {
-      call.resolves(ok({ status: 'CONFIRMED', node_pubkey: KEY }));
+  it('is the key fluxd reports, where fluxd holds it', () => {
+    daemonNodeKey.take({ status: 'CONFIRMED', collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: KEY });
+    expect(daemonNodeKey.get()).to.eql({ heldByFluxd: true, pubKey: KEY });
+  });
 
-      expect(await daemonNodeKey.publicKey()).to.equal(KEY);
-      sinon.assert.calledOnceWithExactly(call, 'getzelnodestatus', [], { useCache: false });
-    });
+  it('is fluxd\'s and unusable where fluxd keeps the node\'s keys and reports none', () => {
+    daemonNodeKey.take({ status: 'CONFIRMED', collateral: COLLATERAL, identity_state: 'Signing' });
+    expect(daemonNodeKey.get()).to.eql({ heldByFluxd: true, pubKey: null });
+  });
 
-    it('is nothing beside a fluxd whose status names no node key', async () => {
-      call.resolves(ok({ status: 'CONFIRMED' }));
+  it('is flux.conf\'s beside a fluxd without node identity', () => {
+    daemonNodeKey.take({ status: 'CONFIRMED', collateral: COLLATERAL });
+    expect(daemonNodeKey.get()).to.eql({ heldByFluxd: false, pubKey: null });
+  });
 
-      expect(await daemonNodeKey.publicKey()).to.equal(null);
-    });
+  it('is unchanged by an answer that is not a status of this node', () => {
+    daemonNodeKey.take({ status: 'CONFIRMED', collateral: COLLATERAL, node_pubkey: KEY });
+    daemonNodeKey.take(null);
+    daemonNodeKey.take({ status: 'CONFIRMED' });
+    expect(daemonNodeKey.get()).to.eql({ heldByFluxd: true, pubKey: KEY });
+  });
 
-    it('is nothing while fluxd does not answer, and is asked again', async () => {
-      call.resolves(failed('Loading block index...'));
-      expect(await daemonNodeKey.publicKey()).to.equal(null);
+  it('tells its change listeners when fluxd reports another key, and not as it first becomes known', () => {
+    const changed = sinon.spy();
+    daemonNodeKey.onChange(changed);
 
-      call.resolves(ok({ node_pubkey: KEY }));
-      expect(await daemonNodeKey.publicKey()).to.equal(KEY);
-    });
+    daemonNodeKey.take({ collateral: COLLATERAL });
+    daemonNodeKey.take({ collateral: COLLATERAL });
+    sinon.assert.notCalled(changed);
 
-    it('asks fluxd again only once its answer is a minute old', async () => {
-      call.resolves(ok({ node_pubkey: KEY }));
+    daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: KEY });
+    sinon.assert.calledOnce(changed);
+    daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: KEY });
+    sinon.assert.calledOnce(changed);
 
-      await daemonNodeKey.publicKey(1000);
-      await daemonNodeKey.publicKey(60999);
-      sinon.assert.calledOnce(call);
-      await daemonNodeKey.publicKey(61000);
-      sinon.assert.calledTwice(call);
-    });
+    daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: '02bb' });
+    sinon.assert.calledTwice(changed);
   });
 });

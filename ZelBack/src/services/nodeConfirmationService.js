@@ -6,6 +6,7 @@ const { AsyncGate } = require('./utils/asyncGate');
 const { peerManager } = require('./utils/FluxPeerManager');
 const fluxEventBus = require('./utils/fluxEventBus');
 const ownCollateral = require('./utils/ownCollateral');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const log = require('../lib/log');
 
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
@@ -103,6 +104,7 @@ async function poll() {
       // chain confirms the node: the confirmation stays as it was.
       if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
       ownCollateral.set(ownCollateral.fromStatus(response.data));
+      daemonNodeKey.take(response.data);
     }
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value
@@ -227,6 +229,7 @@ async function start() {
   peerManager.on('peerThresholdReached', recheckMessageCapability);
   peerManager.on('peersBelowThreshold', recheckMessageCapability);
   ownCollateral.onChange(recheckMessageCapability);
+  daemonNodeKey.onChange(recheckMessageCapability);
   await poll();
   confirmationStatusGate.open();
   scheduleNext();

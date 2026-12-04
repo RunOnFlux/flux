@@ -1,41 +1,66 @@
-const daemonServiceUtils = require('./daemonServiceUtils');
+const log = require('../../lib/log');
 
 /**
- * The node key, where fluxd holds it.
+ * Where this node's key is, as fluxd's status reports it. A fluxd with node
+ * identity keeps the node's keys and reports `identity_state` in every status,
+ * with `node_pubkey` while its key store can sign. A fluxd without node identity
+ * reports neither, and the key is the one in its configuration.
  *
- * A fluxd that keeps the node key reports its public half in its status, and
- * FluxOS holds no key. A fluxd that does not leaves the key in its
- * configuration, where FluxOS reads it.
+ * Taken from every status fluxd gives about this node; boot holds the node out of
+ * service until the first.
  */
-
-// How long fluxd's answer about its key is taken as current.
-const REMEMBER_MS = 60 * 1000;
-
-let remembered = null;
+let reported = null;
+const changeListeners = [];
 
 /**
- * The public half of the node key fluxd holds for this node.
- * @param {number} [now]
- * @returns {Promise<string|null>} Hex, or null when fluxd reports no such key:
- *   it does not hold one, or it did not answer.
+ * Takes what a status of fluxd's says about the node key. A status that names no
+ * collateral is not a status of this node, and changes nothing.
+ * @param {object} status getfluxnodestatus's answer.
  */
-async function publicKey(now = Date.now()) {
-  if (remembered && now - remembered.at < REMEMBER_MS) return remembered.pubKey;
+function take(status) {
+  if (typeof status?.collateral !== 'string' || !status.collateral) return;
+  const key = typeof status.node_pubkey === 'string' && status.node_pubkey ? status.node_pubkey : null;
+  const next = (key || typeof status.identity_state === 'string')
+    ? { heldByFluxd: true, pubKey: key }
+    : { heldByFluxd: false, pubKey: null };
+  if (reported && reported.heldByFluxd === next.heldByFluxd && reported.pubKey === next.pubKey) return;
 
-  const answer = await daemonServiceUtils.executeCall('getzelnodestatus', [], { useCache: false });
-  if (answer.status !== 'success') return null;
-
-  const reported = answer.data?.node_pubkey;
-  const pubKey = typeof reported === 'string' && reported ? reported : null;
-  remembered = { pubKey, at: now };
-  return pubKey;
+  const was = reported;
+  reported = next;
+  if (!next.heldByFluxd) log.info('daemonNodeKey - fluxd does not keep the node key: it is the one in flux.conf');
+  else if (next.pubKey) log.info(`daemonNodeKey - fluxd holds the node key ${next.pubKey}`);
+  else log.warn('daemonNodeKey - fluxd keeps the node key and cannot sign with it now');
+  if (was === null) return;
+  for (const cb of changeListeners) {
+    try { cb(); } catch (e) { log.error(e); }
+  }
 }
 
 /**
- * Forgets what fluxd last reported.
+ * @returns {{heldByFluxd: boolean, pubKey: string|null}|null} Null until fluxd's
+ *   status is read. Where fluxd holds the key, `pubKey` is its public half, or null
+ *   while fluxd cannot sign with it.
+ */
+function get() {
+  return reported;
+}
+
+/**
+ * Calls `callback` when fluxd reports another node key, or another place for it,
+ * than it did.
+ * @param {function(): void} callback
+ */
+function onChange(callback) {
+  changeListeners.push(callback);
+}
+
+/**
+ * Forgets what fluxd reported.
  */
 function forget() {
-  remembered = null;
+  reported = null;
 }
 
-module.exports = { publicKey, forget };
+module.exports = {
+  forget, get, onChange, take,
+};

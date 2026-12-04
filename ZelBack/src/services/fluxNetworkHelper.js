@@ -1386,15 +1386,18 @@ async function getFluxNodePrivateKey(privatekey) {
 }
 
 /**
- * To get FluxNode public key.
- * @param {string} privatekey Private key.
- * @returns {string} Public key.
+ * The public half of `privatekey`, or else of this node's key: fluxd's where fluxd
+ * keeps it (daemonNodeKey), flux.conf's where it does not.
+ * @param {string} [privatekey] Private key.
+ * @returns {Promise<string|null>} Null until fluxd's status is read, and while a
+ *   fluxd that keeps the key cannot sign with it.
  */
 async function getFluxNodePublicKey(privatekey) {
   try {
     if (!privatekey) {
-      const held = await daemonNodeKey.publicKey();
-      if (held) return held;
+      const reported = daemonNodeKey.get();
+      if (!reported) return null;
+      if (reported.heldByFluxd) return reported.pubKey;
     }
     const pkWIF = await getFluxNodePrivateKey(privatekey);
     const { privateKey, compressed } = decodeWIF(pkWIF);

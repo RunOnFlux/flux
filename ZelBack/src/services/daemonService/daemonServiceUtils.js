@@ -7,6 +7,7 @@ const daemonConfig = require('../utils/daemonConfig');
 const fluxdCredentials = require('./fluxdCredentials');
 const fluxEventBus = require('../utils/fluxEventBus');
 const ownCollateral = require('../utils/ownCollateral');
+const daemonNodeKey = require('./daemonNodeKey');
 const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 
@@ -223,12 +224,13 @@ async function callFluxd(call) {
 }
 
 /**
- * Takes this node's collateral from fluxd's status, where fluxd names one.
+ * Takes this node's collateral and node key from fluxd's status, where fluxd names one.
  * @returns {Promise<void>}
  */
-async function learnOwnCollateral() {
+async function learnOwnIdentity() {
   const [status] = await callFluxd((client) => client.runBatch([{ method: 'getfluxnodestatus' }])).catch(() => [null]);
   ownCollateral.set(ownCollateral.fromStatus(status?.result));
+  daemonNodeKey.take(status?.result);
 }
 
 /**
@@ -250,7 +252,7 @@ function waitForFluxd() {
         // Asked on its own: a fluxd that names the node before its chain has loaded
         // gives the node its identity while the calls below are still refused.
         // eslint-disable-next-line no-await-in-loop
-        if (ownCollateral.get() === null) await learnOwnCollateral();
+        if (ownCollateral.get() === null) await learnOwnIdentity();
         const calls = [{ method: 'getblockcount' }, { method: 'getindexinfo' }, { method: 'getzmqnotifications' }];
         // eslint-disable-next-line no-await-in-loop
         const answers = await callFluxd((client) => client.runBatch(calls));

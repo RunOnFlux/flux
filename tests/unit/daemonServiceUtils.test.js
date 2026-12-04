@@ -176,10 +176,14 @@ describe('daemonServiceUtils tests', () => {
           });
         }
       }
+      const daemonNodeKey = proxyquire('../../ZelBack/src/services/daemonService/daemonNodeKey', {
+        '../../lib/log': { info: () => {}, warn: () => {}, error: () => {} },
+      });
       const module = proxyquire('../../ZelBack/src/services/daemonService/daemonServiceUtils', {
         '../utils/daemonConfig': { DaemonConfig },
         '../utils/fluxRpc': { FluxRpc },
         '../utils/ownCollateral': ownCollateral,
+        './daemonNodeKey': daemonNodeKey,
         // The wait's poll delay is one turn of the event loop.
         '../serviceHelper': {
           ...serviceHelper,
@@ -207,7 +211,9 @@ describe('daemonServiceUtils tests', () => {
           fluxosSocket: async (published) => (published?.rpcsockets && state.opens ? `${published.rpcsockets}/fluxos.sock` : null),
         },
       });
-      return { module, state, ownCollateral };
+      return {
+        module, state, ownCollateral, daemonNodeKey,
+      };
     };
     const cookieA = { username: '__cookie__', password: 'a' };
     const cookieB = { username: '__cookie__', password: 'b' };
@@ -221,6 +227,16 @@ describe('daemonServiceUtils tests', () => {
       expect(ownCollateral.get()).to.equal(`${'ab'.repeat(32)}:1`);
       expect(state.statusAsks, 'asked until fluxd named it, and not again').to.equal(1);
       expect(state.batches).to.have.length(3);
+    });
+
+    it('takes the node key from the status that names the node', async () => {
+      const { module, state, daemonNodeKey } = node();
+      state.status = {
+        status: 'WaitingForChain', collateral: `COutPoint(${'ab'.repeat(32)}, 1)`, identity_state: 'WaitingForChain', node_pubkey: '02aa',
+      };
+      state.methodFails = { getblockcount: 1 };
+      await module.waitForFluxd();
+      expect(daemonNodeKey.get()).to.eql({ heldByFluxd: true, pubKey: '02aa' });
     });
 
     it('asks fluxd\'s status again at each turn of the wait until fluxd names the node', async () => {
