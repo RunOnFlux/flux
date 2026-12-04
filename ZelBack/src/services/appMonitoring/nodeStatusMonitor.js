@@ -71,10 +71,9 @@ async function removeOne(removeAppLocallyFn, name, reason) {
 /**
  * Remove every installed app, and every app an operation is installing or
  * redeploying. A removal stops an install or redeploy of its app at that
- * operation's next step, so nothing it goes on to create is left. Once the
- * network reads a removal naming several apps they are removed at once, and the
- * announcements asked while one is being sent go out in one message
- * (appUninstaller.announceRemoval); until then one after another, spaced.
+ * operation's next step, so nothing it goes on to create is left. The apps are
+ * removed at once, and the announcements asked while one is being sent go out in
+ * one message (appUninstaller.announceRemoval).
  * @param {Function} installedAppsFn
  * @param {Function} removeAppLocallyFn
  * @param {string} reason
