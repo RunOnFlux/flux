@@ -25,8 +25,6 @@ const appRebuild = require('./appRebuild');
 const generalService = require('../generalService');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const hwRequirements = require('../appRequirements/hwRequirements');
-// eslint-disable-next-line no-unused-vars
-const upnpService = require('../upnpService');
 const upnpd = require('../upnpd');
 const {
   localAppsInformation,
@@ -4372,7 +4370,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // A version 3 app has no components and a version 4 one has, so nothing of the
     // old one carries over: the app is rebuilt from nothing.
     const outcome = await appRebuild.rebuildApp(appSpecifications, null, { parent: op });
-    log.warn(`Application ${appSpecifications.name} upgraded to v${appSpecifications.version}: ${outcome}`);
+    log.warn(`Application ${appSpecifications.name} upgrade to v${appSpecifications.version}: ${outcome}`);
   } else if (appSpecifications.version <= 3) {
     if (appSpecifications.tiered) {
       const hddTier = `hdd${tier}`;

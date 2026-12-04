@@ -377,6 +377,25 @@ function answeredWithoutFailure(_req, res) {
 }
 
 /**
+ * The request as the route reads it, whatever way it was spelt: the route's own path with the
+ * values given for its parameters, then the query parameters it reads that were given, by name.
+ * Express matches a path in any case and with or without a trailing slash, so each of those
+ * spellings is one request.
+ * @param {object} req Request, matched to its route
+ * @param {string[]} query the query parameters the endpoint reads
+ * @returns {string}
+ */
+function requestAsRead(req, query) {
+  const routePath = req.route.path.replace(/\/:([A-Za-z]+)\??/g, (segment, name) => (
+    req.params[name] === undefined ? '' : `/${encodeURIComponent(req.params[name])}`));
+  const url = req.originalUrl ?? req.url ?? '';
+  const given = new URLSearchParams(url.includes('?') ? url.slice(url.indexOf('?') + 1) : '');
+  const read = query.filter((name) => given.has(name)).sort()
+    .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(given.get(name))}`);
+  return `${req.baseUrl}${routePath}${read.length ? `?${read.join('&')}` : ''}`;
+}
+
+/**
  * apicache's middleware, refusing to remember an answer that reported a failure.
  *
  * The status rule above cannot see these. A handler in this tree reports an
@@ -407,25 +426,6 @@ function answeredWithoutFailure(_req, res) {
  *   what the group is drawn from is never served after it
  * @returns {Function} express middleware
  */
-/**
- * The request as the route reads it, whatever way it was spelt: the route's own path with the
- * values given for its parameters, then the query parameters it reads that were given, by name.
- * Express matches a path in any case and with or without a trailing slash, so each of those
- * spellings is one request.
- * @param {object} req Request, matched to its route
- * @param {string[]} query the query parameters the endpoint reads
- * @returns {string}
- */
-function requestAsRead(req, query) {
-  const routePath = req.route.path.replace(/\/:([A-Za-z]+)\??/g, (segment, name) => (
-    req.params[name] === undefined ? '' : `/${encodeURIComponent(req.params[name])}`));
-  const url = req.originalUrl ?? req.url ?? '';
-  const given = new URLSearchParams(url.includes('?') ? url.slice(url.indexOf('?') + 1) : '');
-  const read = query.filter((name) => given.has(name)).sort()
-    .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(given.get(name))}`);
-  return `${req.baseUrl}${routePath}${read.length ? `?${read.join('&')}` : ''}`;
-}
-
 function cache(duration, { query = [], group } = {}) {
   const remember = apicache.middleware(duration, answeredWithoutFailure, group
     ? { appendKey: () => `${group}@${cacheGroups.version(group)}` }
