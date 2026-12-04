@@ -22,7 +22,6 @@ const PRODUCTION_EXPIRIES = { fluxapps: PRODUCTION_LOCATION_EXPIRIES };
 // is ready only once its state sync falls back, which it checks at each block,
 // so a block that expects boot to reconcile runs the ticker.
 
-const IDENTITY_OUT_OF_SERVICE = 'fluxd has not named this node\'s collateral';
 
 // Suite 1: FluxOS-only restart (bootContext='running')
 //
@@ -126,9 +125,10 @@ describe('Boot manager: first boot', function () {
 
 // Suite 4: fluxd never answers at boot
 //
-// Boot gives fluxd bootDaemonTimeoutMs to name this node's collateral; a fluxd
-// that answers nothing names none, so the node holds itself out of service
-// (identityWindow) and boot leaves the apps to the removal that hold starts.
+// Boot gives fluxd until its deadline (bootDeadlineMs from FluxOS's start) to be
+// ready and name this node's collateral; a fluxd that answers nothing does neither,
+// so boot's deadline holds the node out of service, naming both, and boot leaves
+// the apps to the removal that hold starts.
 
 describe('Boot manager: fluxd never answers', function () {
   let env;
@@ -138,26 +138,27 @@ describe('Boot manager: fluxd never answers', function () {
   before(async function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, configOverrides: PRODUCTION_EXPIRIES, nodes: 1, tickerAutostart: false, bootContext: 'rebooted', rpcFailures: [subnet.nodeIp(1)] });
-    settled = await waitForBootSettled(env.clients[0], 60000);
+    settled = await waitForBootSettled(env.clients[0], 120000);
   });
 
   afterTeardown(async function () {
     await env?.teardown();
   });
 
-  it('holds itself out of service, and boot leaves its apps to that removal', async function () {
+  it('is held out of service by its boot deadline, naming fluxd, and boot leaves its apps to that removal', async function () {
     expect(settled.data.decision).to.equal('outOfService');
     const { data: dos } = await env.clients[0].getDOSState();
-    expect(dos).to.deep.equal({ dosState: 100, dosMessage: IDENTITY_OUT_OF_SERVICE });
+    expect(dos.dosState).to.equal(100);
+    expect(dos.dosMessage).to.match(/^boot did not meet fluxd naming this node's collateral, fluxd ready\b/);
   });
 });
 
 // Suite 4b: fluxd names the collateral and never finishes loading
 //
 // A fluxd loading its chain answers getfluxnodestatus with LOADING_CHAIN and the
-// collateral, and every other call with -28: the node knows who it is, so it
-// stays in service, and boot removes all apps once fluxd is not ready within
-// bootDaemonTimeoutMs.
+// collateral, and every other call with -28: the node knows who it is, but fluxd
+// is not ready by boot's deadline, so the node is held out of service naming
+// fluxd ready and not the collateral.
 
 describe('Boot manager: fluxd still loading its chain', function () {
   let env;
@@ -174,17 +175,18 @@ describe('Boot manager: fluxd still loading its chain', function () {
       bootContext: 'rebooted',
       rpcFailures: [{ ip: subnet.nodeIp(1), namesCollateral: true }],
     });
-    settled = await waitForBootSettled(env.clients[0], 60000);
+    settled = await waitForBootSettled(env.clients[0], 120000);
   });
 
   afterTeardown(async function () {
     await env?.teardown();
   });
 
-  it('removes all apps once fluxd is not ready within the boot deadline', async function () {
-    expect(settled.data.decision).to.equal('daemonTimeout');
+  it('is held out of service by its boot deadline for fluxd not being ready, its collateral known', async function () {
+    expect(settled.data.decision).to.equal('outOfService');
     const { data: dos } = await env.clients[0].getDOSState();
-    expect(dos.dosMessage, 'the node held itself out of service as if fluxd had named nothing').to.not.equal(IDENTITY_OUT_OF_SERVICE);
+    expect(dos.dosMessage).to.match(/^boot did not meet fluxd ready\b/);
+    expect(dos.dosMessage, 'the collateral fluxd named').to.not.match(/collateral/);
   });
 });
 

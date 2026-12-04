@@ -64,9 +64,10 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const APP_UID = 1000;
 const BEFORE_RUN = 'masterSlave:beforeRun';
-const BOOT_DAEMON_TIMEOUT_MS = 600000;
-// The identity window of the start that takes a returning primary out of service.
-const OUT_OF_SERVICE_WINDOW_MS = 30000;
+// Boot's deadline: a boot held at the daemon outlasts the harness's 60s.
+const BOOT_DEADLINE_MS = 600000;
+// Boot's deadline at the start that takes a returning primary out of service.
+const OUT_OF_SERVICE_DEADLINE_MS = 30000;
 const API_PORT = 16127;
 // How long an identity verdict is held, so a redirect put in or taken out is
 // noticed within a pass or two.
@@ -165,9 +166,9 @@ describe('a returning node waits paused until its role is decided', function () 
           sigtermExpiryS: SIGTERM_EXPIRY_S,
           locationTtlS: LOCATION_TTL_S,
         },
-        // A boot held at the daemon outlasts the harness's 30s, after which a
-        // node removes every app.
-        system: { bootDaemonTimeoutMs: BOOT_DAEMON_TIMEOUT_MS },
+        // A boot held at the daemon outlasts the harness's 60s, after which the
+        // node is out of service and removes every app.
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
       },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
@@ -685,20 +686,20 @@ describe('a returning node waits paused until its role is decided', function () 
       await client(other).holdCheckpoint('masterSlave:beforeDecision', identifier);
       await fluxEvent(other, 'checkpoint:held', (d) => d.name === 'masterSlave:beforeDecision' && d.key === identifier, otherMark);
 
-      // fluxd never names the collateral, so the identity window closes and the node
-      // goes out of service, starting the removal of the component; the removal is held
-      // before it tears anything down. The window is the harness's 30 s for this start,
-      // well inside the life of the node's last announcement (LOCATION_TTL_S), so the
-      // other holder still counts it a holder and asks it.
+      // fluxd never answers, so at boot's deadline the node goes out of service,
+      // starting the removal of the component; the removal is held before it tears
+      // anything down. The deadline is 30 s for this start, well inside the life of the
+      // node's last announcement (LOCATION_TTL_S), so the other holder still counts it a
+      // holder and asks it.
       await enableRpcFailure(client(primary).ip);
       await crashFluxos(client(primary).container, { hold: true });
       await patchConfigAtNextStart(client(primary).container, {
         testCheckpointsHeldAtStart: ['removal:beforeTeardown'],
-        system: { bootDaemonTimeoutMs: OUT_OF_SERVICE_WINDOW_MS },
+        system: { bootDeadlineMs: OUT_OF_SERVICE_DEADLINE_MS },
       });
       const returned = client(primary).getLastEventId();
       await releaseFluxos(client(primary).container);
-      await fluxEvent(primary, 'checkpoint:held', (d) => d.name === 'removal:beforeTeardown' && d.key === appName, returned, OUT_OF_SERVICE_WINDOW_MS + 300000);
+      await fluxEvent(primary, 'checkpoint:held', (d) => d.name === 'removal:beforeTeardown' && d.key === appName, returned, OUT_OF_SERVICE_DEADLINE_MS + 300000);
 
       const asked = await client(primary).request('POST', '/apps/heldcomponents', { body: {} });
       expect({ status: asked.status, message: asked.data?.data?.message }, 'the out-of-service node, still holding the component')

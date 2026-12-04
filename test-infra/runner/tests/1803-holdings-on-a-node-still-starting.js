@@ -24,7 +24,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // genuinely never starts, for as long as the suite wants it. It is also the only way to
 // reach this state: a node whose list has already arrived stays ready even if the
 // daemon stops answering afterwards. The stub names the node's collateral meanwhile
-// (namesCollateral), as fluxd does while it loads, so the node stays in service.
+// (namesCollateral), as fluxd does while it loads, so the node knows who it is and the
+// refusal is the route's own, whether or not boot's deadline has passed.
 
 const subnet = getSubnetConfig();
 

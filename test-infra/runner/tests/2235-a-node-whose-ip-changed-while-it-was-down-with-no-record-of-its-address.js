@@ -28,9 +28,10 @@ const subnet = getSubnetConfig();
 // The rows at the old address have to outlive the node's time down, or a node
 // that ran an app there could not show it.
 const LOCATION_TTL_S = 30 * 60;
-// A node back on a new address has this long to sync its app state before it
-// removes every app it holds; production's figure, not the shared fleet's 30s.
-const BOOT_SYNC_TIMEOUT_MS = 300000;
+// A node back on a new address has this long from its start to sync its app state,
+// or it is out of service and gives up every app it holds; production's figure,
+// not the shared fleet's 60s.
+const BOOT_DEADLINE_MS = 300000;
 const ADOPTED_MS = 8 * 60 * 1000;
 
 describe('a node whose IP changed while it was down, with no record of its address', function () {
@@ -61,7 +62,7 @@ describe('a node whose IP changed while it was down, with no record of its addre
       tickerAutostart: false,
       configOverrides: {
         fluxapps: { minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S },
-        system: { bootSyncTimeoutMs: BOOT_SYNC_TIMEOUT_MS },
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
       },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });

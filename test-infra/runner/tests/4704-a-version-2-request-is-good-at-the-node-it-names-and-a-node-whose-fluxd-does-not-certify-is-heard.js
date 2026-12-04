@@ -53,7 +53,7 @@ const CONFIRMATION_MS = 90000;
 const REFUSED = 'refused';
 const IDENTITY_UNKNOWN = 'identity unknown';
 const OUT_OF_SERVICE = 'out of service';
-// What a node out of service says of itself (identityWindow.OUT_OF_SERVICE).
+// What a node out of service says of itself (bootDeadline.OUT_OF_SERVICE).
 const UNNAMED = 'fluxd has not named this node\'s collateral';
 const TAKEN = 'taken';
 

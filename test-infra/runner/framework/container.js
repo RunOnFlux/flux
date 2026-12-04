@@ -557,7 +557,7 @@ const NODE_CONFIG_BEFORE_PATCH = `${NODE_CONFIG}.before-start-patch`;
  * held stopped (crashFluxos with hold), read at its start. Plain objects merge, anything
  * else replaces. restoreStartConfig puts the config back.
  * @param {object} container
- * @param {object} patch e.g. { testCheckpointsHeldAtStart: [...], system: { bootDaemonTimeoutMs } }
+ * @param {object} patch e.g. { testCheckpointsHeldAtStart: [...], system: { bootDeadlineMs } }
  */
 export async function patchConfigAtNextStart(container, patch) {
   const r = await execInContainer(container, `cp -p ${NODE_CONFIG} ${NODE_CONFIG_BEFORE_PATCH} && node -e '

@@ -31,10 +31,10 @@ const LOCATION_TTL_S = 30 * 60;
 // Long enough that the node is not out of service while the case holds its
 // address back, at the harness's 15 s ask interval.
 const PUBLIC_IP_ASKS_BEFORE_DOS = 40;
-// A node syncs its apps only once it can be heard, which needs its address, and
-// removes them when it has not synced within this: long enough to hold the
-// address back and keep the app.
-const BOOT_SYNC_TIMEOUT_MS = 300000;
+// A node syncs its apps only once it can be heard, which needs its address, and is
+// out of service, giving them up, when it has not synced this long after its start:
+// long enough to hold the address back and keep the app.
+const BOOT_DEADLINE_MS = 300000;
 // One harness ask interval and three confirmation polls: a backfill that ran
 // without the address has written by then.
 const UNRESOLVED_WINDOW_MS = 20000;
@@ -62,7 +62,7 @@ describe('a node that boots without its address dates its records once it has on
       tickerAutostart: false,
       configOverrides: {
         fluxapps: { locationTtlS: LOCATION_TTL_S, publicIpAsksBeforeDos: PUBLIC_IP_ASKS_BEFORE_DOS },
-        system: { bootSyncTimeoutMs: BOOT_SYNC_TIMEOUT_MS },
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
       },
     });
     await bootAndPeer(env);
