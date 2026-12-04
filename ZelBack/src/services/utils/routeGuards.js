@@ -1,6 +1,7 @@
 // Guards that answer a request before it reaches a handler.
 
 const apicache = require('apicache');
+const cacheGroups = require('./cacheGroups');
 
 const messageHelper = require('../messageHelper');
 const dbHelper = require('../dbHelper');
@@ -386,12 +387,15 @@ function answeredWithoutFailure(_req, res) {
  * @param {string} duration apicache duration, e.g. '30 seconds'
  * @param {object} [options]
  * @param {string[]} [options.query] the query parameters the endpoint reads; none when omitted
- * @param {string} [options.group] the apicache group the answers are kept in, for an owner that
- *   empties them when what they were drawn from changes (apicache.clear(group))
+ * @param {string} [options.group] the group the answers are kept in (cacheGroups): each is
+ *   filed under the group's version when its request started, so one read before a change to
+ *   what the group is drawn from is never served after it
  * @returns {Function} express middleware
  */
 function cache(duration, { query = [], group } = {}) {
-  const remember = apicache.middleware(duration, answeredWithoutFailure);
+  const remember = apicache.middleware(duration, answeredWithoutFailure, group
+    ? { appendKey: () => `${group}@${cacheGroups.version(group)}` }
+    : undefined);
 
   // Named for what the route table shows: routeWiring.test.js finds the store in
   // a chain by this name when it checks that a guard runs ahead of it.

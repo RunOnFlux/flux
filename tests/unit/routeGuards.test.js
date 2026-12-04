@@ -14,6 +14,7 @@ const sinon = require('sinon');
 const express = require('express');
 const request = require('supertest');
 const apicache = require('apicache');
+const cacheGroups = require('../../ZelBack/src/services/utils/cacheGroups');
 
 const {
   answerDaemonUnavailable,
@@ -37,6 +38,13 @@ const globalState = require('../../ZelBack/src/services/utils/globalState');
 // expiry timer armed; clearing entry by entry stops both.
 function clearCache() {
   apicache.getIndex().all.forEach((key) => apicache.clear(key));
+}
+
+// Resolves once predicate() is truthy, checked between the server's turns.
+async function waitUntil(predicate) {
+  if (predicate()) return;
+  await new Promise((resolve) => { setImmediate(resolve); });
+  await waitUntil(predicate);
 }
 
 async function closeServer(server) {
@@ -507,11 +515,20 @@ describe('routeGuards', () => {
   describe('cache in a group', () => {
     let server;
     let calls;
+    let slowRead;
 
     beforeEach(() => {
       clearCache();
-      calls = { grouped: 0, other: 0 };
+      calls = { grouped: 0, other: 0, slow: 0 };
+      slowRead = null;
       const app = express();
+      // Reads what is stored when it starts, and answers once the test lets it.
+      app.get('/slow', cache('60 seconds', { group: 'testGroup' }), async (req, res) => {
+        calls.slow += 1;
+        const read = calls.slow;
+        await new Promise((resolve) => { slowRead = resolve; });
+        res.json({ status: 'success', data: read });
+      });
       app.get('/grouped', cache('60 seconds', { group: 'testGroup' }), (req, res) => {
         calls.grouped += 1;
         res.json({ status: 'success', data: calls.grouped });
@@ -534,10 +551,27 @@ describe('routeGuards', () => {
       await request(server).get('/other');
       expect(calls).to.eql({ grouped: 1, other: 1 });
 
-      apicache.clear('testGroup');
+      cacheGroups.changed('testGroup');
       await request(server).get('/grouped');
       await request(server).get('/other');
-      expect(calls).to.eql({ grouped: 2, other: 1 });
+      expect(calls).to.eql({ grouped: 2, other: 1, slow: 0 });
+    });
+
+    it('never answers with a read that started before its group changed, however late that read ends', async () => {
+      const started = request(server).get('/slow').then((res) => res);
+      await waitUntil(() => slowRead);
+      const releaseFirst = slowRead;
+      cacheGroups.changed('testGroup');
+      releaseFirst();
+      expect((await started).body.data, 'the read that spanned the change answers its own caller').to.equal(1);
+
+      const after = request(server).get('/slow').then((res) => res);
+      await waitUntil(() => slowRead !== releaseFirst && slowRead);
+      slowRead();
+      expect((await after).body.data, 'the next request reads again').to.equal(2);
+
+      expect((await request(server).get('/slow')).body.data, 'and that read is the one kept').to.equal(2);
+      expect(calls.slow).to.equal(2);
     });
 
     ['x-apicache-bypass', 'x-apicache-force-fetch'].forEach((header) => {

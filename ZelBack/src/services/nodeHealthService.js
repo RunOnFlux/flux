@@ -1,6 +1,6 @@
 const config = require('config');
 const os = require('os');
-const apicache = require('apicache');
+const cacheGroups = require('./utils/cacheGroups');
 const log = require('../lib/log');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
@@ -22,7 +22,7 @@ const { isDaemonUnavailable } = require('./utils/routeGuards');
 // /flux/health's answers are cached for the public, and fluxbench asks it before it signs this
 // node's confirm. The DOS state decides fitness, so every change of it empties the cached answers.
 const HEALTH_CACHE_GROUP = 'nodeHealth';
-nodeDosState.onDosChanged(() => { apicache.clear(HEALTH_CACHE_GROUP); });
+nodeDosState.onDosChanged(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
 
 const CHECK = Object.freeze({
   OK: 'ok',

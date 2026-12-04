@@ -1,16 +1,16 @@
 const { AsyncLocalStorage } = require('node:async_hooks');
-const apicache = require('apicache');
+const cacheGroups = require('./cacheGroups');
 
 // The cached answers drawn from the permanent messages and the specifications in
 // force: /apps/permanentmessages, /apps/apporiginalowner, /apps/globalappsspecifications
-// and /apps/appowner. They are emptied once by each operation that writes either
-// collection, as it ends, so an answer is never older than what is stored.
+// and /apps/appowner. Each operation that writes either collection moves the group on
+// once, as it ends, so no answer read before what is stored is served after it.
 const REGISTRY_CACHE_GROUP = 'appRegistry';
 
 const operations = new AsyncLocalStorage();
 
 function clear() {
-  apicache.clear(REGISTRY_CACHE_GROUP);
+  cacheGroups.changed(REGISTRY_CACHE_GROUP);
 }
 
 /**
