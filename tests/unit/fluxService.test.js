@@ -6,8 +6,6 @@ const path = require('node:path');
 const { Readable, Writable } = require('node:stream');
 const zlib = require('node:zlib');
 
-const tar = require('tar/create');
-
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised');
 
@@ -40,6 +38,7 @@ const daemonServiceBlockchainRpcs = require('../../ZelBack/src/services/daemonSe
 const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const fluxdCredentials = require('../../ZelBack/src/services/daemonService/fluxdCredentials');
+const fluxdFiles = require('../../ZelBack/src/services/daemonService/fluxdFiles');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
@@ -109,14 +108,41 @@ async function fluxdLayout() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-layout-'));
   await Promise.all(['determ_zelnodes', 'chainstate', 'blocks'].map((db) => fs.mkdir(path.join(dir, 'chain', db), { recursive: true })));
   await fs.mkdir(path.join(dir, 'log'));
-  await fs.writeFile(path.join(dir, 'log', 'debug.log'), '');
+  await fs.writeFile(path.join(dir, 'log', 'debug.log'), 'fluxd started\nfluxd synced\n');
   const real = await fs.realpath(dir);
   return {
     published: { debuglog: path.join(dir, 'log', 'debug.log'), chain: path.join(dir, 'chain'), owner: process.getuid() },
-    realLog: path.join(real, 'log', 'debug.log'),
+    log: 'fluxd started\nfluxd synced\n',
     realChain: path.join(real, 'chain'),
     remove: () => fs.rm(dir, { recursive: true, force: true }),
   };
+}
+
+// A response a download is piped into: what was written, and its headers.
+function downloadResponse() {
+  const chunks = [];
+  const res = new Writable({
+    write(chunk, encoding, done) {
+      chunks.push(chunk);
+      done();
+    },
+  });
+  res.attachment = sinon.stub();
+  res.setHeader = sinon.stub();
+  res.json = sinon.stub();
+  res.body = () => Buffer.concat(chunks).toString();
+  return res;
+}
+
+// A debug log FluxOS opens in place of the one asked for, opened as the route
+// opens it, so a test can name a path that does not exist on this machine.
+async function stubDebugLog(text) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-debuglog-'));
+  const file = path.join(dir, 'debug.log');
+  await fs.writeFile(file, text);
+  const real = fluxdFiles.openFluxdFile;
+  const open = sinon.stub(fluxdFiles, 'openFluxdFile').callsFake(() => real(file, null));
+  return { open, remove: () => fs.rm(dir, { recursive: true, force: true }) };
 }
 
 const generateResponse = () => {
@@ -1435,37 +1461,68 @@ describe('fluxService tests', () => {
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
-    it('should return debug log file if the user is an admin', async () => {
+    it('downloads the debug.log fluxd keeps in its data directory', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
-      const res = generateResponse();
-      const expectedResponse = 'File downloaded';
+      const debugLog = await stubDebugLog('line one\nline two\n');
+      try {
+        const res = downloadResponse();
 
-      const result = await fluxService.daemonDebug(undefined, res);
+        await fluxService.daemonDebug(undefined, res);
 
-      expect(result).to.eql(expectedResponse);
-      sinon.assert.calledOnceWithExactly(res.download, '/dat/var/lib/fluxd/debug.log', 'debug.log');
+        sinon.assert.calledOnceWithExactly(debugLog.open, '/dat/var/lib/fluxd/debug.log', null);
+        sinon.assert.calledOnceWithExactly(res.attachment, 'debug.log');
+        sinon.assert.calledWithExactly(res.setHeader, 'Content-Length', 18);
+        expect(res.body()).to.equal('line one\nline two\n');
+      } finally {
+        await debugLog.remove();
+      }
     });
 
     it('downloads the debug.log fluxd keeps for the network', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
-      const res = generateResponse();
+      const debugLog = await stubDebugLog('labnet\n');
+      try {
+        const res = downloadResponse();
 
-      await labFluxService.daemonDebug(undefined, res);
+        await labFluxService.daemonDebug(undefined, res);
 
-      sinon.assert.calledOnceWithExactly(res.download, '/home/flux/.flux/labnet/debug.log', 'debug.log');
+        sinon.assert.calledOnceWithExactly(debugLog.open, '/home/flux/.flux/labnet/debug.log', null);
+        expect(res.body()).to.equal('labnet\n');
+      } finally {
+        await debugLog.remove();
+      }
+    });
+
+    it('answers an empty debug log with an empty download', async () => {
+      verifyPrivilegeStub.returns(true);
+      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
+      const debugLog = await stubDebugLog('');
+      try {
+        const res = downloadResponse();
+        const ended = new Promise((resolve) => { res.on('finish', resolve); });
+
+        await fluxService.daemonDebug(undefined, res);
+        await ended;
+
+        sinon.assert.calledWithExactly(res.setHeader, 'Content-Length', 0);
+        expect(res.body()).to.equal('');
+      } finally {
+        await debugLog.remove();
+      }
     });
 
     it('refuses a published debug log that is not fluxd\'s', async () => {
       verifyPrivilegeStub.returns(true);
       const layout = await fluxdLayout();
       try {
-        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ ...layout.published, owner: process.getuid() + 1 });
-        const res = generateResponse();
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ ...layout.published, debuglog: '/etc/passwd' });
+        const res = downloadResponse();
 
-        await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('is not fluxd\'s');
-        sinon.assert.notCalled(res.download);
+        await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('fluxd\'s /etc/passwd is not fluxd\'s: it belongs to uid 0');
+        sinon.assert.notCalled(res.attachment);
+        expect(res.body()).to.equal('');
       } finally {
         await layout.remove();
       }
@@ -1474,25 +1531,26 @@ describe('fluxService tests', () => {
     it('refuses a published debug log FluxOS cannot read, and says so', async () => {
       verifyPrivilegeStub.returns(true);
       sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({
-        debuglog: '/nowhere/log/debug.log', chain: '/nowhere/chain', owner: process.getuid(),
+        debuglog: '/nowhere/log/debug.log', chain: os.tmpdir(), owner: (await fs.stat(os.tmpdir())).uid,
       });
-      const res = generateResponse();
+      const res = downloadResponse();
 
       await expect(fluxService.daemonDebug(undefined, res)).to.be.rejectedWith('cannot be read');
-      sinon.assert.notCalled(res.download);
+      sinon.assert.notCalled(res.attachment);
     });
 
-    it('downloads fluxd\'s own debug log wherever fluxd keeps it, at its real path', async () => {
+    it('downloads fluxd\'s own debug log wherever fluxd keeps it, read from the file it checked', async () => {
       verifyPrivilegeStub.returns(true);
       const layout = await fluxdLayout();
       try {
-        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
         sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
-        const res = generateResponse();
+        const open = sinon.spy(fluxdFiles, 'openFluxdFile');
+        const res = downloadResponse();
 
         await labFluxService.daemonDebug(undefined, res);
 
-        sinon.assert.calledOnceWithExactly(res.download, layout.realLog, 'debug.log');
+        sinon.assert.calledOnceWithExactly(open, layout.published.debuglog, process.getuid());
+        expect(res.body()).to.equal(layout.log);
       } finally {
         await layout.remove();
       }
@@ -1542,11 +1600,9 @@ describe('fluxService tests', () => {
 
   describe('tailDaemonDebug tests', () => {
     let verifyPrivilegeStub;
-    let runCmdStub;
 
     beforeEach(() => {
       verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
-      runCmdStub = sinon.stub(serviceHelper, 'runCommand');
       sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/dat/var/lib/fluxd');
     });
 
@@ -1571,66 +1627,84 @@ describe('fluxService tests', () => {
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
-    it('should return debug log file if the user is an admin', async () => {
+    it('answers the last 100 lines of the debug.log fluxd keeps in its data directory', async () => {
       verifyPrivilegeStub.returns(true);
-      const res = generateResponse();
-      runCmdStub.resolves({ error: null, stdout: 'success message' });
-
-      await fluxService.tailDaemonDebug(undefined, res);
-      await serviceHelper.delay(200);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'success',
-        data: { code: undefined, name: undefined, message: 'success message' },
-      });
-    });
-
-    it('should return error if cmd exec throws error', async () => {
-      verifyPrivilegeStub.returns(true);
-      runCmdStub.resolves({
-        error: {
-          message: 'This is an error',
-          code: 403,
-          name: 'testing error',
-        },
-      });
-      const nodedpath = '/dat/var/lib/fluxd/debug.log';
-      const expectedResponse = {
-        data: {
-          code: 403,
-          message: 'Error obtaining Daemon debug file: This is an error',
-          name: 'testing error',
-        },
-        status: 'error',
-      };
-      const res = generateResponse();
-      await fluxService.tailDaemonDebug(undefined, res);
-      await serviceHelper.delay(200);
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledWithMatch(runCmdStub, 'tail', { params: ['-n', '100', nodedpath] });
-    });
-
-    it('tails the debug.log fluxd keeps for the network', async () => {
-      verifyPrivilegeStub.returns(true);
-      runCmdStub.resolves({ error: null, stdout: 'tail' });
-      const res = generateResponse();
-
-      await labFluxService.tailDaemonDebug(undefined, res);
-
-      sinon.assert.calledWithMatch(runCmdStub, 'tail', { params: ['-n', '100', '/dat/var/lib/fluxd/labnet/debug.log'] });
-    });
-
-    it('tails the debug.log where fluxd publishes it, at its real path', async () => {
-      verifyPrivilegeStub.returns(true);
-      runCmdStub.resolves({ error: null, stdout: 'tail' });
-      const layout = await fluxdLayout();
+      const lines = [...Array(150).keys()].map((n) => `line ${n}`);
+      const debugLog = await stubDebugLog(`${lines.join('\n')}\n`);
       try {
-        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
         const res = generateResponse();
 
         await fluxService.tailDaemonDebug(undefined, res);
 
-        sinon.assert.calledWithMatch(runCmdStub, 'tail', { params: ['-n', '100', layout.realLog] });
+        sinon.assert.calledOnceWithExactly(debugLog.open, '/dat/var/lib/fluxd/debug.log', null);
+        sinon.assert.calledOnceWithExactly(res.json, {
+          status: 'success',
+          data: { code: undefined, name: undefined, message: `${lines.slice(50).join('\n')}\n` },
+        });
+      } finally {
+        await debugLog.remove();
+      }
+    });
+
+    it('answers an error naming why the debug log cannot be read', async () => {
+      verifyPrivilegeStub.returns(true);
+      sinon.stub(fluxdFiles, 'openFluxdFile').rejects(Object.assign(new Error('fluxd\'s /dat/var/lib/fluxd/debug.log cannot be read: ENOENT'), { code: 'ENOENT' }));
+      const res = generateResponse();
+
+      await fluxService.tailDaemonDebug(undefined, res);
+
+      sinon.assert.calledOnceWithExactly(res.json, {
+        status: 'error',
+        data: {
+          code: 'ENOENT',
+          name: 'Error',
+          message: 'Error obtaining Daemon debug file: fluxd\'s /dat/var/lib/fluxd/debug.log cannot be read: ENOENT',
+        },
+      });
+    });
+
+    it('tails the debug.log fluxd keeps for the network', async () => {
+      verifyPrivilegeStub.returns(true);
+      const debugLog = await stubDebugLog('labnet\n');
+      try {
+        await labFluxService.tailDaemonDebug(undefined, generateResponse());
+
+        sinon.assert.calledOnceWithExactly(debugLog.open, '/dat/var/lib/fluxd/labnet/debug.log', null);
+      } finally {
+        await debugLog.remove();
+      }
+    });
+
+    it('tails fluxd\'s own debug log where fluxd publishes it, read from the file it checked', async () => {
+      verifyPrivilegeStub.returns(true);
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(layout.published);
+        const open = sinon.spy(fluxdFiles, 'openFluxdFile');
+        const res = generateResponse();
+
+        await fluxService.tailDaemonDebug(undefined, res);
+
+        sinon.assert.calledOnceWithExactly(open, layout.published.debuglog, process.getuid());
+        sinon.assert.calledOnceWithExactly(res.json, {
+          status: 'success',
+          data: { code: undefined, name: undefined, message: layout.log },
+        });
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('refuses a published debug log that is not fluxd\'s, and says why', async () => {
+      verifyPrivilegeStub.returns(true);
+      const layout = await fluxdLayout();
+      try {
+        sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves({ ...layout.published, debuglog: '/etc/passwd' });
+        const res = generateResponse();
+
+        await fluxService.tailDaemonDebug(undefined, res);
+
+        sinon.assert.calledOnceWithMatch(res.json, { status: 'error', data: { message: sinon.match('fluxd\'s /etc/passwd is not fluxd\'s: it belongs to uid 0') } });
       } finally {
         await layout.remove();
       }
@@ -3143,7 +3217,7 @@ describe('fluxService tests', () => {
       }
 
       daemonServiceUtilsStub = sinon.stub(daemonServiceUtils, 'buildFluxdClient');
-      tarPackStub = sinon.stub(tar, 'create');
+      tarPackStub = sinon.stub(fluxdFiles, 'chainTar');
       sinon.stub(dockerService, 'getFluxDockerNetworkSubnets').resolves(['172.23.5.0/24']);
     });
 
@@ -4231,7 +4305,7 @@ describe('fluxService tests', () => {
       expect(fluxServiceOnArcane.getStreamLock()).to.equal(false);
     });
 
-    it('a safe stream after a preparation streams only fluxd\'s own entries of the chain fluxd publishes', async () => {
+    it('a safe stream after a preparation streams the chain fluxd publishes, as fluxd\'s', async () => {
       delete process.env.FLUXOS_API_SOCKET;
       const layout = await fluxdLayout();
       try {
@@ -4244,16 +4318,11 @@ describe('fluxService tests', () => {
         );
         sinon.stub(serviceHelper, 'dirInfo').resolves({ count: 0, size: 0 });
         fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
-        const tarCreate = sinon.stub(tar, 'create').throws(new Error('stop here'));
+        const chainTar = sinon.stub(fluxdFiles, 'chainTar').throws(new Error('stop here'));
 
         await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, generateResponse());
 
-        sinon.assert.calledOnceWithMatch(tarCreate, { cwd: layout.realChain });
-        const { filter } = tarCreate.firstCall.args[0];
-        const entry = (uid, link = false) => ({ uid, isSymbolicLink: () => link });
-        expect(filter('blocks/blk00000.dat', entry(process.getuid())), 'fluxd\'s own file').to.equal(true);
-        expect(filter('blocks/x', entry(process.getuid(), true)), 'a link').to.equal(false);
-        expect(filter('blocks/y', entry(0)), 'root\'s file').to.equal(false);
+        sinon.assert.calledOnceWithExactly(chainTar, layout.realChain, ['determ_zelnodes', 'chainstate', 'blocks'], process.getuid());
       } finally {
         await layout.remove();
       }

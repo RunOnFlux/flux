@@ -19,6 +19,7 @@ const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
 const fluxdCredentials = require('./daemonService/fluxdCredentials');
+const fluxdFiles = require('./daemonService/fluxdFiles');
 const daemonServiceBlockchainRpcs = require('./daemonService/daemonServiceBlockchainRpcs');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceControlRpcs = require('./daemonService/daemonServiceControlRpcs');
@@ -41,7 +42,6 @@ const { answerDaemonUnavailable } = require('./utils/routeGuards');
 
 // for streamChain endpoint
 const zlib = require('node:zlib');
-const tar = require('tar/create');
 const stream = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { Privilege, authOf } = require('./utils/privileges');
@@ -1171,15 +1171,14 @@ function getMarketplaceURL(req, res) {
 }
 
 /**
- * One of fluxd's published paths as its real path, when that is fluxd's own: a
- * file or directory, links followed, owned by `owner`.
+ * fluxd's published chain directory as its real path, when that is a directory
+ * owned by fluxd.
  * @param {string} published
  * @param {number} owner fluxd's uid.
- * @param {'file'|'directory'} kind
  * @returns {Promise<string>}
  * @throws {Error} saying why it is refused.
  */
-async function fluxdOwnPath(published, owner, kind) {
+async function fluxdChainDir(published, owner) {
   let real;
   let stats;
   try {
@@ -1188,15 +1187,15 @@ async function fluxdOwnPath(published, owner, kind) {
   } catch (error) {
     throw new Error(`fluxd's ${published} cannot be read: ${error.message}`);
   }
-  if (kind === 'file' ? !stats.isFile() : !stats.isDirectory()) throw new Error(`fluxd's ${published} is not a ${kind}`);
+  if (!stats.isDirectory()) throw new Error(`fluxd's ${published} is not a directory`);
   if (stats.uid !== owner) throw new Error(`fluxd's ${published} is not fluxd's: ${real} belongs to uid ${stats.uid}`);
   return real;
 }
 
 /**
  * Where fluxd keeps its debug log and its chain: where fluxd publishes them,
- * otherwise the network's directory of fluxd's data directory. A published path
- * is taken as its real path, and only where that is fluxd's own.
+ * otherwise the network's directory of fluxd's data directory. The debug log is
+ * checked when it is opened (fluxdFiles.openFluxdFile).
  * @returns {Promise<{debuglog: string, chain: string, owner: number|null}>} owner
  *   is fluxd's uid where fluxd publishes its directories.
  */
@@ -1206,11 +1205,7 @@ async function fluxdDirs() {
     const chain = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir);
     return { debuglog: path.join(chain, 'debug.log'), chain, owner: null };
   }
-  const [debuglog, chain] = await Promise.all([
-    fluxdOwnPath(dirs.debuglog, dirs.owner, 'file'),
-    fluxdOwnPath(dirs.chain, dirs.owner, 'directory'),
-  ]);
-  return { debuglog, chain, owner: dirs.owner };
+  return { debuglog: dirs.debuglog, chain: await fluxdChainDir(dirs.chain, dirs.owner), owner: dirs.owner };
 }
 
 /**
@@ -1225,9 +1220,17 @@ async function daemonDebug(req, res) {
     const errMessage = messageHelper.errUnauthorizedMessage();
     return res.json(errMessage);
   }
-  const filepath = (await fluxdDirs()).debuglog;
-
-  return res.download(filepath, 'debug.log');
+  const { debuglog, owner } = await fluxdDirs();
+  const { handle, stats } = await fluxdFiles.openFluxdFile(debuglog, owner);
+  res.attachment('debug.log');
+  res.setHeader('Content-Length', stats.size);
+  if (!stats.size) {
+    await handle.close();
+    res.end();
+    return;
+  }
+  const error = await pipeline(handle.createReadStream({ start: 0, end: stats.size - 1 }), res).catch((err) => err);
+  if (error) log.warn(`fluxd debug log download ended early: ${error.message}`);
 }
 
 /**
@@ -1268,19 +1271,23 @@ async function tailDaemonDebug(req, res) {
     return;
   }
 
-  const filepath = (await fluxdDirs()).debuglog;
+  const { debuglog, owner } = await fluxdDirs();
 
-  const { stdout, error } = await serviceHelper.runCommand('tail', {
-    params: ['-n', '100', filepath],
-  });
-
-  if (error) {
+  let lines;
+  try {
+    const { handle, stats } = await fluxdFiles.openFluxdFile(debuglog, owner);
+    try {
+      lines = await fluxdFiles.lastLines(handle, stats.size, 100);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
     const errMessage = messageHelper.createErrorMessage(`Error obtaining Daemon debug file: ${error.message}`, error.name, error.code);
     res.json(errMessage);
     return;
   }
 
-  const message = messageHelper.createSuccessMessage(stdout);
+  const message = messageHelper.createSuccessMessage(lines);
   res.json(message);
 }
 
@@ -2350,7 +2357,7 @@ async function streamChain(req, res) {
       bytesTransferred += chunk.byteLength;
     });
 
-    const readStream = tar.create({ cwd: base, filter: (entry, stats) => fluxdOwns(stats) }, folders);
+    const readStream = fluxdFiles.chainTar(base, folders, owner);
 
     workflow.push(readStream, passThrough);
 
