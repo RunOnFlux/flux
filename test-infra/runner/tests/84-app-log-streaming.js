@@ -296,37 +296,16 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     // part of what the container wrote and are not counted as cut from it.
     const perLine = (cut.indexOf(' ') + 1) + BLOB_BYTES - NODE_MAX_LINE_LENGTH;
 
-    // WHAT THE READER LOSES IS ONLY WHAT DOCKER NEVER SENT, AND THAT IS ALWAYS
-    // WHOLE FRAMES.
+    // Every cut line reports exactly what was cut from it, except the first
+    // line of the stream. `tail` counts docker's 16KB entries, not lines, so the
+    // stream can open part-way through a blob, and the node reports nothing for
+    // a line whose start it never saw. That first line is left out of the count.
     //
-    // `tail` counts docker's ENTRIES, not lines, and a blob this size is eighty
-    // of them - so the backfill window can open in the MIDDLE of a line. That
-    // line reaches the reader with its front missing, and the notice for it
-    // honestly reports the overflow of what arrived: short by exactly the frames
-    // docker skipped. No accounting in the reader can recover bytes that never
-    // crossed the socket, and the fragment is not always the first line either -
-    // a run has been seen with two of them, five frames and three, landing in
-    // different notices.
-    //
-    // Measured, never argued. Every shortfall observed across runs on a loaded
-    // box and an idle one: 65,536, 49,152, 98,304, 81,920, 163,840 - each an
-    // exact multiple of 16,384, and the fragments delivered alongside them were
-    // each a whole number of frames plus the line's own stamp.
-    //
-    // So the invariant is the total, against the cut lines actually delivered,
-    // with any difference required to be whole frames. It keeps every tooth the
-    // per-notice form had: a stamp counted as content is 31 bytes and fails, a
-    // line counted twice overshoots and fails, and a line reported in
-    // instalments while its tail was still arriving is an arbitrary remainder
-    // and fails.
     // Both halves read from a stream that has gone quiet, because a notice and
-    // the line it belongs to are flushed together: sampled mid-batch, the count
-    // of delivered lines and the characters reported against them are one blob
-    // apart and the arithmetic is out by a whole line for a reason that is not
-    // a defect.
-    const DOCKER_FRAME_BYTES = 16 * 1024;
+    // the line it belongs to are flushed together: sampled mid-batch, they are
+    // one blob apart.
     const tally = () => ({
-      cutLines: viewer.lines.filter((line) => line.length === NODE_MAX_LINE_LENGTH).length,
+      cutLines: viewer.lines.slice(1).filter((line) => line.length === NODE_MAX_LINE_LENGTH).length,
       reported: viewer.truncated.reduce((total, notice) => total + notice.characters, 0),
     });
     let steady = tally();
@@ -344,11 +323,8 @@ describe('an app log stream loses nothing and is shared between viewers', functi
         .to.equal(viewer.subscribed.container);
     });
 
-    const shortfall = (cutLines * perLine) - reported;
-    expect(shortfall, `${reported} reported against ${cutLines} cut lines of ${perLine} is more than was cut`)
-      .to.be.at.least(0);
-    expect(shortfall % DOCKER_FRAME_BYTES, `${shortfall} missing is not a whole number of docker frames`)
-      .to.equal(0);
+    expect(reported, `what was reported against ${cutLines} cut lines of ${perLine}`)
+      .to.equal(cutLines * perLine);
 
     // And the numbered lines carry on across it: a reader that gave up on the
     // blob must not give up on what followed it. The window is closed by what
