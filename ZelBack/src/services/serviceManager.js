@@ -52,6 +52,7 @@ const hardwareValidationService = require('./appLifecycle/hardwareValidationServ
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
 const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
@@ -765,12 +766,12 @@ async function startFluxFunctions() {
       // Best effort during boot — the reconciler starts monitoring per app as it settles.
       monitoringOrchestrator.startMonitoringOfApps(null).catch((error) => log.error(error));
     }, bootDelay(1 * 60 * 1000));
-    // Resolve this node's enterprise identity once, up front. The key comes off disk and
-    // policy arrives on an event, so this settles at boot rather than on a timer; the
+    // Resolve this node's enterprise identity once fluxd's status has said where its key
+    // is. Policy arrives on an event, so this settles at boot rather than on a timer; the
     // interval is the fallback for a config that cannot be read at all. Once cached, hot
     // paths (spawn loop) read it synchronously via getCachedEnterpriseIdentity() with no
     // network call and no throws.
-    enterpriseNetwork.scheduleIdentityResolution();
+    daemonNodeKey.onKnown(() => enterpriseNetwork.scheduleIdentityResolution());
 
     // Services that read from zelappsinformation wait for the orchestrator
     // to finish rebuilding it rather than guessing a setTimeout delay.

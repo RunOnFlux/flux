@@ -54,4 +54,24 @@ describe('daemonNodeKey', () => {
     daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: '02bb' });
     sinon.assert.calledTwice(changed);
   });
+
+  it('calls a known listener once, when fluxd\'s status is first read', () => {
+    const known = sinon.spy();
+    daemonNodeKey.onKnown(known);
+
+    daemonNodeKey.take({ status: 'CONFIRMED' });
+    sinon.assert.notCalled(known);
+
+    daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: KEY });
+    sinon.assert.calledOnce(known);
+    daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: '02bb' });
+    sinon.assert.calledOnce(known);
+  });
+
+  it('calls a known listener at once where fluxd\'s status is already read', () => {
+    daemonNodeKey.take({ collateral: COLLATERAL });
+    const known = sinon.spy();
+    daemonNodeKey.onKnown(known);
+    sinon.assert.calledOnce(known);
+  });
 });

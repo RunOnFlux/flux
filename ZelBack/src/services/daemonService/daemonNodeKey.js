@@ -10,6 +10,7 @@ const log = require('../../lib/log');
  * service until the first.
  */
 let reported = null;
+const knownListeners = [];
 const changeListeners = [];
 
 /**
@@ -30,7 +31,12 @@ function take(status) {
   if (!next.heldByFluxd) log.info('daemonNodeKey - fluxd does not keep the node key: it is the one in flux.conf');
   else if (next.pubKey) log.info(`daemonNodeKey - fluxd holds the node key ${next.pubKey}`);
   else log.warn('daemonNodeKey - fluxd keeps the node key and cannot sign with it now');
-  if (was === null) return;
+  if (was === null) {
+    for (const cb of knownListeners.splice(0)) {
+      try { cb(); } catch (e) { log.error(e); }
+    }
+    return;
+  }
   for (const cb of changeListeners) {
     try { cb(); } catch (e) { log.error(e); }
   }
@@ -43,6 +49,18 @@ function take(status) {
  */
 function get() {
   return reported;
+}
+
+/**
+ * Calls `callback` once fluxd's status has been read: at once if it has been.
+ * @param {function(): void} callback
+ */
+function onKnown(callback) {
+  if (reported) {
+    callback();
+    return;
+  }
+  knownListeners.push(callback);
 }
 
 /**
@@ -62,5 +80,5 @@ function forget() {
 }
 
 module.exports = {
-  forget, get, onChange, take,
+  forget, get, onChange, onKnown, take,
 };
