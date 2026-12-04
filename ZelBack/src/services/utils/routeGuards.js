@@ -12,9 +12,9 @@ const { callerAddress } = require('./apiSocket');
 const upnpd = require('../upnpd');
 const bootDeadline = require('./bootDeadline');
 
-// What a caller turned away during boot is told to wait. The boot chain is
-// bounded by its own daemon and sync timeouts rather than by this number, so it
-// is a pacing hint and not a deadline: short enough that a dashboard retry feels
+// What a caller turned away during boot is told to wait. Boot is bounded by its
+// one deadline (utils/bootDeadline) rather than by this number, so it is a pacing
+// hint and not a deadline: short enough that a dashboard retry feels
 // responsive, long enough that a client polling through a slow boot is not
 // making a request a second.
 const BOOT_RETRY_AFTER_SECONDS = 15;
@@ -77,8 +77,8 @@ function serviceUnavailable(res, message, retryAfterSeconds) {
  * into bootPending rather than actuating, and crash recovery holds off. This is
  * the same rule at the front door.
  *
- * A refusal rather than a wait: the boot chain can run to its daemon timeout, and
- * holding a request open that long serves the caller worse than telling them when
+ * A refusal rather than a wait: boot can run to its deadline, and holding a
+ * request open that long serves the caller worse than telling them when
  * to come back.
  * @param {object} req Request
  * @param {object} res Response
