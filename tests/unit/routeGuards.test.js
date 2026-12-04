@@ -617,6 +617,44 @@ describe('routeGuards', () => {
       expect(calls).to.equal(2);
     });
 
+    it('answers one request spelt in any case, with or without a trailing slash, from one copy', async () => {
+      const spellings = ['/owned?owner=AbC', '/OWNED?owner=AbC', '/Owned/?owner=AbC', '/owned/?owner=AbC'];
+      // eslint-disable-next-line no-restricted-syntax
+      for (const spelling of spellings) {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await request(server).get(spelling);
+        expect(res.body.data, spelling).to.equal('AbC');
+      }
+      expect(calls, 'the handler ran once').to.equal(1);
+      expect(apicache.getIndex().all, 'one copy kept').to.have.length(1);
+    });
+
+    it('keeps a value\'s own case: two owners differing only in case are two requests', async () => {
+      await request(server).get('/owned?owner=abc');
+      const other = await request(server).get('/owned?owner=ABC');
+
+      expect(other.body.data).to.equal('ABC');
+      expect(calls).to.equal(2);
+    });
+
+    it('answers a route\'s path parameters as given, in any case of the route', async () => {
+      const app = express();
+      let read = 0;
+      app.get('/apps/owned/:owner?', cache('60 seconds', { query: ['owner'] }), (req, res) => {
+        read += 1;
+        res.json({ status: 'success', data: req.params.owner });
+      });
+      const routed = app.listen(0);
+      try {
+        expect((await request(routed).get('/apps/owned/1AbC')).body.data).to.equal('1AbC');
+        expect((await request(routed).get('/APPS/Owned/1AbC/')).body.data).to.equal('1AbC');
+        expect((await request(routed).get('/apps/owned/1abc')).body.data).to.equal('1abc');
+        expect(read).to.equal(2);
+      } finally {
+        await closeServer(routed);
+      }
+    });
+
     it('refuses a parameter it does not read, naming the ones it takes, before the handler runs', async () => {
       const res = await request(server).get('/owned?owner=a&_=1');
 

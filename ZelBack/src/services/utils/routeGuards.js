@@ -392,6 +392,25 @@ function answeredWithoutFailure(_req, res) {
  *   what the group is drawn from is never served after it
  * @returns {Function} express middleware
  */
+/**
+ * The request as the route reads it, whatever way it was spelt: the route's own path with the
+ * values given for its parameters, then the query parameters it reads that were given, by name.
+ * Express matches a path in any case and with or without a trailing slash, so each of those
+ * spellings is one request.
+ * @param {object} req Request, matched to its route
+ * @param {string[]} query the query parameters the endpoint reads
+ * @returns {string}
+ */
+function requestAsRead(req, query) {
+  const routePath = req.route.path.replace(/\/:([A-Za-z]+)\??/g, (segment, name) => (
+    req.params[name] === undefined ? '' : `/${encodeURIComponent(req.params[name])}`));
+  const url = req.originalUrl ?? req.url ?? '';
+  const given = new URLSearchParams(url.includes('?') ? url.slice(url.indexOf('?') + 1) : '');
+  const read = query.filter((name) => given.has(name)).sort()
+    .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(given.get(name))}`);
+  return `${req.baseUrl}${routePath}${read.length ? `?${read.join('&')}` : ''}`;
+}
+
 function cache(duration, { query = [], group } = {}) {
   const remember = apicache.middleware(duration, answeredWithoutFailure, group
     ? { appendKey: () => `${group}@${cacheGroups.version(group)}` }
@@ -409,7 +428,9 @@ function cache(duration, { query = [], group } = {}) {
       res.locals.payloadStatus = (payload && typeof payload === 'object') ? payload.status : undefined;
       return json.call(this, payload);
     };
-    return remember(req, res, next);
+    // apicache keys an answer on originalUrl: it is given the request with the URL as the route
+    // reads it, so every spelling of one request shares one answer.
+    return remember(Object.create(req, { originalUrl: { value: requestAsRead(req, query) } }), res, next);
   };
 }
 
