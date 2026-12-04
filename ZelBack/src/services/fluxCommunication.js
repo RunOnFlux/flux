@@ -1121,17 +1121,20 @@ function noteFetchMiss(peerSocket) {
  * refusal says nothing of that peer: this node's database not answering
  * (UNREADABLE), a date its signer set (MISDATED), version 2 before it is in force,
  * a signer the list does not show
- * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a key the
- * list does not show (KEY_NOT_LISTED) while this node's fluxd is behind the chain.
- * Once fluxd is synced its list shows a new key before any node signs under it
- * (runtimeKey KEY_CHANGE_SPREAD_BLOCKS).
+ * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a version 2
+ * signature that does not verify while this node's fluxd is behind the chain. A
+ * version 2 certificate names no node key - it is recovered from the signature -
+ * so a key the list does not show yet reads as a bad signature; once fluxd is
+ * synced its list shows a new key before any node signs under it (runtimeKey
+ * KEY_CHANGE_SPREAD_BLOCKS).
  * @param {string} verifyResult
+ * @param {number} version The broadcast's.
  * @returns {boolean}
  */
-function chargeable(verifyResult) {
+function chargeable(verifyResult, version) {
   const { VerifyResult } = fluxCommunicationUtils;
   if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MISDATED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
-  if (verifyResult === VerifyResult.KEY_NOT_LISTED) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
+  if (verifyResult === VerifyResult.BAD_SIGNATURE && version === 2) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
   return true;
 }
 
@@ -1147,7 +1150,7 @@ async function verifyHandshakeFrame(msgObj, peerSocket) {
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
-  if (chargeable(verifyResult)) noteBadMessage(peerSocket, verifyResult);
+  if (chargeable(verifyResult, msgObj.version)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
 
@@ -1352,11 +1355,11 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Its node dated it, and signed the date: the relay passed it on as sent.
     log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${signer}`);
-  } else if (verifyResult === VerifyResult.KEY_NOT_LISTED && !chargeable(verifyResult)) {
+  } else if (verifyResult === VerifyResult.BAD_SIGNATURE && !chargeable(verifyResult, msgObj.version)) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // This node's fluxd is behind the chain, so its list may not show the key yet.
-    log.warn(`Dropping a ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: its certificate is by a key this node's list, behind the chain, does not show`);
+    log.warn(`Dropping a version 2 ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: its signature does not verify against this node's list, which is behind the chain`);
   } else if (verifyResult === VerifyResult.VERSION_NOT_IN_FORCE) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);

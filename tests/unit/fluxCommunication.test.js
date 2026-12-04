@@ -907,6 +907,25 @@ describe('fluxCommunication tests', () => {
       peerSocket.badMessageTimestamps.length = 0;
     });
 
+    // A version 2 certificate names no node key, so a key this node's list does not show
+    // yet reads as a bad signature.
+    [
+      ['a version 2 message', 2, false, 0],
+      ['a version 2 message', 2, true, 1],
+      ['a version 1 message', 1, false, 1],
+    ].forEach(([what, version, synced, charges]) => {
+      it(`counts ${what} whose signature does not verify against the relay ${charges ? 'once' : 'not at all'} while this node's fluxd is ${synced ? 'synced' : 'behind'}`, async () => {
+        // eslint-disable-next-line global-require
+        const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+        sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ status: 'success', data: { synced } });
+        verify.resolves(fluxCommunicationUtils.VerifyResult.BAD_SIGNATURE);
+
+        await peerManager.messageDispatcher({ ...envelope({ type: 'fluxapprunning', version: 2, ip: `1.2.3.${version}:16127` }), version }, peerSocket);
+
+        expect(peerSocket.badMessageTimestamps).to.have.length(charges);
+      });
+    });
+
     it('holds a message its database could not verify and dispatches it again, once, later', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout'], shouldAdvanceTime: true });
       const data = {

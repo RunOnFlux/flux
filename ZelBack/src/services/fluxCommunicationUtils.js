@@ -125,25 +125,7 @@ const VerifyResult = Object.freeze({
   MISDATED: 'misdated',
   // Version 2, before it is in force (utils/versionTwo).
   VERSION_NOT_IN_FORCE: 'versionNotInForce',
-  // Version 2, its certificate good but signed by a node key the list does not show
-  // for the collateral: what a list behind the chain sees of a key change.
-  KEY_NOT_LISTED: 'keyNotListed',
 });
-
-/**
- * Whether a version 2 broadcast whose signature check failed carries a good
- * certificate by a node key the list does not show (KEY_NOT_LISTED).
- * @param {object} item What checkBeforeSignature gave for it.
- * @returns {boolean}
- */
-function certifiedByUnlistedKey({
-  messageToVerify, signature, from, cert, nodeKeys,
-}) {
-  if (!cert || !from || !Array.isArray(nodeKeys)) return false;
-  const runtimeKey = certifiedSignature.runtimeKeyOf(messageToVerify, signature);
-  const certified = runtimeKey && runtimeCertificate.signer(cert, from, runtimeKey);
-  return Boolean(certified) && !nodeKeys.includes(certified.nodeKey);
-}
 
 /**
  * listedSignerVerdict's answer when the list shows a move's signer at its new
@@ -528,9 +510,7 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
     const {
       index, signer, proveAt, misdated,
     } = item;
-    if (!signed[i] && certifiedByUnlistedKey(item)) {
-      verdicts[index] = { result: VerifyResult.KEY_NOT_LISTED, reason: `The certificate of ${item.from} is by a node key the list does not show for it` };
-    } else if (!signed[i] || (typeof signer !== 'string' && !certificateCovers(item, signed[i]))) {
+    if (!signed[i] || (typeof signer !== 'string' && !certificateCovers(item, signed[i]))) {
       verdicts[index] = { result: VerifyResult.BAD_SIGNATURE };
     } else if (misdated) {
       verdicts[index] = { result: VerifyResult.MISDATED, reason: misdated };
