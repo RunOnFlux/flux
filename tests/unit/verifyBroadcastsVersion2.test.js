@@ -72,6 +72,13 @@ describe('verifyBroadcasts, version 2', () => {
     expect(await verdict(broadcast({ type: 'fluxappregister', hash: 'abc' }))).to.equal(VerifyResult.OK);
   });
 
+  // A date its node signed: refused once the signature shows the node set it, and not before.
+  it('refuses a broadcast dated ahead as misdated, once its signature verifies', async () => {
+    const ahead = { ...running(), broadcastedAt: NOW + 600_000 };
+    expect(await verdict(broadcast(ahead))).to.equal(VerifyResult.MISDATED);
+    expect(await verdict(broadcast(ahead, { signedText: 'other bytes' }))).to.equal(VerifyResult.BAD_SIGNATURE);
+  });
+
   describe('its shape', () => {
     const malformed = {
       'a collateral that is not one': { from: '10.0.0.1:16127' },
