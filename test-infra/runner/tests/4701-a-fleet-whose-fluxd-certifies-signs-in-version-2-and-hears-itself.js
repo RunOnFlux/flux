@@ -145,7 +145,7 @@ describe('a fleet whose fluxd certifies signs in version 2 and hears itself', fu
     });
   });
 
-  it('an app registered through a node is admitted under that node\'s collateral, and every node holds it', async function () {
+  it('an app registered through a node is signed under its collateral, counted against its payment address, and held by every node', async function () {
     this.timeout(120000);
     const spec = buildAppSpec({ name: `e2erkreg${Date.now()}` });
     const result = await registerApp(env.clients[SUBJECT].url, nodeKey(1), spec);
@@ -155,8 +155,12 @@ describe('a fleet whose fluxd certifies signs in version 2 and hears itself', fu
       rows = await Promise.all(REAL.map((i) => dbClient(i + 1).pendingMessage(result.data)));
       return rows.every(Boolean);
     }, { timeout: 60000, interval: 2000, label: 'every node holds the pending message' });
+    // A version 2 admission counts against the payment address the list shows for the collateral.
+    const listed = (await env.clients[SUBJECT].getNodeList())
+      .find((node) => `${node.txhash}:${Number(node.outidx)}` === collateralOf(SUBJECT));
+    expect(listed?.payment_address, 'the list shows the subject\'s payment address').to.be.a('string');
     rows.forEach((row, i) => {
-      expect(row.originKey, `node ${i}`).to.equal(collateralOf(SUBJECT));
+      expect(row.originKey, `node ${i}`).to.equal(listed.payment_address);
       expect(row.origin, `node ${i}`).to.include({ version: 2, from: collateralOf(SUBJECT) });
     });
   });
