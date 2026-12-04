@@ -12,6 +12,8 @@ const OTHER_TAG = 'b'.repeat(64);
 const ENTRY_KEY = '04entry';
 const RELAY_KEY = '04relay';
 const ENTRY_COLLATERAL = `${'c'.repeat(64)}:1`;
+const ENTRY_SIBLING = `${'d'.repeat(64)}:0`;
+const ENTRY_PAYMENT = 't1EntryOperatorPaymentAddress';
 // 69 bytes in their one base64 spelling: the shape runtimeCertificate.parse takes.
 const CERT = Buffer.alloc(69, 7).toString('base64');
 
@@ -27,6 +29,8 @@ describe('unpaidAdmission tests', () => {
   let verifyBroadcasts;
   let clientTagFor;
   let getFluxNodePublicKey;
+  let ownSender;
+  let listed;
   let allowed;
   let submitterCap;
   let unpaidAdmission;
@@ -75,6 +79,10 @@ describe('unpaidAdmission tests', () => {
     verifyBroadcasts = sinon.stub().resolves([{ result: VerifyResult.OK }]);
     clientTagFor = sinon.stub().resolves({ clientTag: TAG, clientTagHeight: TAG_HEIGHT });
     getFluxNodePublicKey = sinon.stub().resolves(ENTRY_KEY);
+    // what this node signs under: version 1 by its node key, unless a test names a version 2 sender
+    ownSender = null;
+    // the node list, by collateral
+    listed = new Map([[ENTRY_COLLATERAL, { payment_address: ENTRY_PAYMENT }], [ENTRY_SIBLING, { payment_address: ENTRY_PAYMENT }]]);
     allowed = { clientTagCap: 3, originKeyCap: 5, largestClientCap: 3 };
     submitterCap = sinon.stub().returns(null);
     unpaidAdmission = proxyquire('../../ZelBack/src/services/appMessaging/unpaidAdmission', {
@@ -84,8 +92,14 @@ describe('unpaidAdmission tests', () => {
       '../utils/unpaidAllowances': { allowances: () => allowed, submitterCap },
       '../dbHelper': dbHelper,
       '../fluxCommunicationUtils': { verifyBroadcasts, VerifyResult },
-      '../utils/nodeSigner': { ownSignerName: () => getFluxNodePublicKey() },
-      '../utils/fluxBroadcastHelper': { signerName: (signed) => (signed.version === 2 ? signed.from : signed.pubKey) },
+      '../utils/nodeSigner': {
+        nodeSigner: async () => {
+          if (ownSender) return { sender: ownSender };
+          const pubKey = await getFluxNodePublicKey();
+          return pubKey ? { sender: { pubKey } } : null;
+        },
+      },
+      '../networkStateService': { getFluxnodeByCollateral: async (collateral) => listed.get(collateral) ?? null },
       '../utils/clientTag': { clientTagFor, tagHeightIsCurrent },
       '../utils/appConstants': { globalAppsTempMessages: 'temp', appsHashesCollection: 'hashes' },
     });
@@ -145,14 +159,32 @@ describe('unpaidAdmission tests', () => {
       sinon.assert.notCalled(verifyBroadcasts);
     });
 
-    it('takes a frame its admitting node signed in version 2, naming that node by its collateral', async () => {
+    it('takes a frame its admitting node signed in version 2, counted against the payment address the list shows for its collateral', async () => {
       const data = tagged();
 
       const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(), data }, daemonHeight: TIP });
 
       expect(admission.fields).to.deep.equal({
-        clientTag: TAG, clientTagHeight: TAG_HEIGHT, origin: originV2(), originKey: ENTRY_COLLATERAL,
+        clientTag: TAG, clientTagHeight: TAG_HEIGHT, origin: originV2(), originKey: ENTRY_PAYMENT,
       });
+    });
+
+    it('holds an operator\'s version 2 nodes to one allowance, through the payment address they share', async () => {
+      holding({ originKey: ENTRY_PAYMENT }, 5);
+      const data = tagged();
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2({ from: ENTRY_SIBLING }), data }, daemonHeight: TIP });
+
+      expect(admission).to.deep.equal({ refused: 'its admitting operator already has 5 unpaid app messages pending' });
+    });
+
+    it('refuses a version 2 frame from a collateral the node list does not show', async () => {
+      listed.delete(ENTRY_COLLATERAL);
+      const data = tagged();
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(), data }, daemonHeight: TIP });
+
+      expect(admission).to.deep.equal({ refused: 'the node list shows no node for its admitting collateral' });
     });
 
     it('refuses a version 2 frame without a collateral or a certificate in its one form', async () => {
@@ -529,12 +561,12 @@ describe('unpaidAdmission tests', () => {
       expect(JSON.stringify(data)).to.equal(JSON.stringify(tagged()));
     });
 
-    it('checks a version 2 origin as the broadcast it is, and counts it against its node\'s collateral', async () => {
+    it('checks a version 2 origin as the broadcast it is, and counts it against its node\'s payment address', async () => {
       const reply = tagged({ origin: originV2() });
 
       const admission = await unpaidAdmission.admitUnpaid(reply, { daemonHeight: TIP });
 
-      expect(admission.fields.originKey).to.equal(ENTRY_COLLATERAL);
+      expect(admission.fields.originKey).to.equal(ENTRY_PAYMENT);
       sinon.assert.calledOnceWithExactly(verifyBroadcasts, [{ ...originV2(), data: tagged() }]);
     });
 
@@ -792,6 +824,16 @@ describe('unpaidAdmission tests', () => {
       await unpaidAdmission.tagSubmission(client, TIP).then(
         () => expect.fail('should have refused'),
         (error) => expect(error.message).to.equal('This node cannot sign an app message now'),
+      );
+    });
+
+    it('refuses when this node\'s operator has used its allowance, through the payment address of the collateral it signs under in version 2', async () => {
+      ownSender = { version: 2, from: ENTRY_COLLATERAL, cert: CERT };
+      holding({ originKey: ENTRY_PAYMENT }, 5);
+
+      await unpaidAdmission.tagSubmission(client, TIP).then(
+        () => expect.fail('should have refused'),
+        (error) => expect(error.message).to.include('its admitting operator already has 5'),
       );
     });
 

@@ -14,7 +14,7 @@ const atFloor = (floor) => proxyquire('../../ZelBack/src/services/utils/nodeSign
     config: { minimumFluxOSAllowedVersion: floor, runtimeKeySignsFrom: RELEASE },
   }),
 });
-const { nodeSigner, ownSignerName } = atFloor(RELEASE);
+const { nodeSigner } = atFloor(RELEASE);
 
 // The one place that asks whether this node can speak as itself. It exists
 // because the answer used to be a value nobody checked: the key accessors
@@ -119,12 +119,6 @@ describe('nodeSigner', () => {
       sinon.assert.calledTwice(warn);
     });
 
-    it('names this node by the collateral it signs under, and by nothing once its certificate has lapsed', async () => {
-      expect(await ownSignerName()).to.equal(FROM);
-      runtimeKey.signer.returns(null);
-      expect(await ownSignerName()).to.equal(null);
-    });
-
     it('signs nothing when the signature itself fails', async () => {
       runtimeKey.signer.returns({ ...certifiedSigner, sign: () => '' });
 
@@ -161,11 +155,6 @@ describe('nodeSigner', () => {
       expect(signer.pubKey).to.equal(PUB);
       expect(await signer.sign('anything')).to.equal('a-signature');
     });
-  });
-
-  it('names this node by its node key\'s public half in version 1', async () => {
-    keys(PUB, PRIV);
-    expect(await ownSignerName()).to.equal(PUB);
   });
 
   // A key this node holds is not a signature it produced.
