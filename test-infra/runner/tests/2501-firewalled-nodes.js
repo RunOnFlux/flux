@@ -61,12 +61,15 @@ describe('2501 firewalled nodes', function suite() {
   const firewallAdjusted = (index) => env.clients[index].waitForEvent('firewall:adjusted', () => true, FLUXOS_RULES_TIMEOUT_MS);
 
   before(async function hook() {
+    // The fleet is never peered, so no node could sync its app state: every node is
+    // synced from the start, or each would be out of service at boot's deadline.
     env = await createTestEnv({
       hookCtx: this,
       nodes: 3,
       legacyNodes: [LEGACY],
       firewall: [LEGACY, ARCANE],
       tickerAutostart: false,
+      syncedNodes: [0, 1, 2],
     });
   });
 
