@@ -550,33 +550,37 @@ export async function signalFluxos(container, signal, { hold = false, exitTimeou
 // shutdown handling at all. `hold` keeps the node down afterwards, as a machine
 // that lost power stays down; releaseFluxos brings it back.
 const NODE_CONFIG = '/flux/ZelBack/config/local.js';
-const NODE_CONFIG_BEFORE_HOLDS = `${NODE_CONFIG}.before-held-checkpoints`;
+const NODE_CONFIG_BEFORE_PATCH = `${NODE_CONFIG}.before-start-patch`;
 
 /**
- * Holds `names` from the next start of FluxOS, as testCheckpointsHeldAtStart holds a
- * fleet's from its first: written into the node's config while FluxOS is held stopped
- * (crashFluxos with hold), read at its start. restoreStartCheckpoints puts the config
- * back.
+ * Merges `patch` into the node's config for FluxOS's next start: written while FluxOS is
+ * held stopped (crashFluxos with hold), read at its start. Plain objects merge, anything
+ * else replaces. restoreStartConfig puts the config back.
  * @param {object} container
- * @param {string[]} names checkpoint names, each held for every key
+ * @param {object} patch e.g. { testCheckpointsHeldAtStart: [...], system: { bootDaemonTimeoutMs } }
  */
-export async function holdCheckpointsAtNextStart(container, names) {
-  const r = await execInContainer(container, `cp -p ${NODE_CONFIG} ${NODE_CONFIG_BEFORE_HOLDS} && node -e '
+export async function patchConfigAtNextStart(container, patch) {
+  const r = await execInContainer(container, `cp -p ${NODE_CONFIG} ${NODE_CONFIG_BEFORE_PATCH} && node -e '
     const fs = require("fs");
-    const config = require("${NODE_CONFIG}");
-    config.testCheckpointsHeldAtStart = [...(config.testCheckpointsHeldAtStart || []), ...${JSON.stringify(names)}];
+    const isPlain = (v) => v && typeof v === "object" && !Array.isArray(v);
+    const merge = (a, b) => {
+      const out = { ...a };
+      for (const [k, v] of Object.entries(b)) out[k] = isPlain(v) && isPlain(a[k]) ? merge(a[k], v) : v;
+      return out;
+    };
+    const config = merge(require("${NODE_CONFIG}"), ${JSON.stringify(patch)});
     fs.writeFileSync("${NODE_CONFIG}", \`module.exports = \${JSON.stringify(config, null, 2)};\n\`);
   '`);
-  if (r.exitCode !== 0) throw new Error(`holdCheckpointsAtNextStart: ${r.output}`);
+  if (r.exitCode !== 0) throw new Error(`patchConfigAtNextStart: ${r.output}`);
 }
 
 /**
- * Puts back the config holdCheckpointsAtNextStart changed; it takes effect at FluxOS's
- * next start. Nothing to do when it changed nothing.
+ * Puts back the config patchConfigAtNextStart changed; it takes effect at FluxOS's next
+ * start. Nothing to do when it changed nothing.
  * @param {object} container
  */
-export async function restoreStartCheckpoints(container) {
-  await execInContainer(container, `test -f ${NODE_CONFIG_BEFORE_HOLDS} && mv ${NODE_CONFIG_BEFORE_HOLDS} ${NODE_CONFIG}; true`);
+export async function restoreStartConfig(container) {
+  await execInContainer(container, `test -f ${NODE_CONFIG_BEFORE_PATCH} && mv ${NODE_CONFIG_BEFORE_PATCH} ${NODE_CONFIG}; true`);
 }
 
 export async function crashFluxos(container, options = {}) {

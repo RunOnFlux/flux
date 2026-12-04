@@ -5,7 +5,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
   execInContainer, isAppContainerRunning, crashFluxos, releaseFluxos, shutdownFluxosGracefully,
-  redirectOutbound, clearOutboundRedirect, fluxosPid, holdCheckpointsAtNextStart, restoreStartCheckpoints,
+  redirectOutbound, clearOutboundRedirect, fluxosPid, patchConfigAtNextStart, restoreStartConfig,
 } from '../framework/container.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
@@ -65,6 +65,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const APP_UID = 1000;
 const BEFORE_RUN = 'masterSlave:beforeRun';
 const BOOT_DAEMON_TIMEOUT_MS = 600000;
+// The identity window of the start that takes a returning primary out of service.
+const OUT_OF_SERVICE_WINDOW_MS = 30000;
 const API_PORT = 16127;
 // How long an identity verdict is held, so a redirect put in or taken out is
 // noticed within a pass or two.
@@ -608,7 +610,7 @@ describe('a returning node waits paused until its role is decided', function () 
     after(async () => {
       if (primary !== undefined) await disableRpcFailure(client(primary).ip).catch(() => {});
       await Promise.all(HOLDERS.map(async (i) => {
-        await restoreStartCheckpoints(client(i).container).catch(() => {});
+        await restoreStartConfig(client(i).container).catch(() => {});
         await client(i).releaseAllCheckpoints().catch(() => {});
       }));
     });
@@ -685,13 +687,18 @@ describe('a returning node waits paused until its role is decided', function () 
 
       // fluxd never names the collateral, so the identity window closes and the node
       // goes out of service, starting the removal of the component; the removal is held
-      // before it tears anything down.
+      // before it tears anything down. The window is the harness's 30 s for this start,
+      // well inside the life of the node's last announcement (LOCATION_TTL_S), so the
+      // other holder still counts it a holder and asks it.
       await enableRpcFailure(client(primary).ip);
       await crashFluxos(client(primary).container, { hold: true });
-      await holdCheckpointsAtNextStart(client(primary).container, ['removal:beforeTeardown']);
+      await patchConfigAtNextStart(client(primary).container, {
+        testCheckpointsHeldAtStart: ['removal:beforeTeardown'],
+        system: { bootDaemonTimeoutMs: OUT_OF_SERVICE_WINDOW_MS },
+      });
       const returned = client(primary).getLastEventId();
       await releaseFluxos(client(primary).container);
-      await fluxEvent(primary, 'checkpoint:held', (d) => d.name === 'removal:beforeTeardown' && d.key === appName, returned, BOOT_DAEMON_TIMEOUT_MS + 300000);
+      await fluxEvent(primary, 'checkpoint:held', (d) => d.name === 'removal:beforeTeardown' && d.key === appName, returned, OUT_OF_SERVICE_WINDOW_MS + 300000);
 
       const asked = await client(primary).request('POST', '/apps/heldcomponents', { body: {} });
       expect({ status: asked.status, message: asked.data?.data?.message }, 'the out-of-service node, still holding the component')
@@ -708,13 +715,13 @@ describe('a returning node waits paused until its role is decided', function () 
         .to.equal(readAsEmptyFrom);
       expect(await isAppContainerRunning(client(other).container, appName), 'the component on the other holder').to.equal(false);
 
-      const outFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerOutOfService');
+      // Its removal finishes: it answers that it is out of service, and the other holder,
+      // reading that or the removal it announces, takes the component over.
       await client(primary).releaseCheckpoint('removal:beforeTeardown', appName);
       await waitFor(async () => (await client(primary).request('POST', '/apps/heldcomponents', { body: {} })).status === 403, {
         timeout: 300000, interval: 2000, label: 'the out-of-service node answering 403 once it holds nothing',
       });
-      await waitFor(async () => (await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerOutOfService')) > outFrom
-        && (await runners()).length === 1, {
+      await waitFor(async () => (await runners()).length === 1, {
         timeout: 600000, interval: 2000, label: 'the other holder taking the component over',
       });
       expect(await runners(), 'the writer').to.deep.equal([other]);
