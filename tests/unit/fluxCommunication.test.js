@@ -840,6 +840,30 @@ describe('fluxCommunication tests', () => {
       ).to.equal(false);
     });
 
+    // Its node signed the date; a relay on a release that does not check it passes it on as sent.
+    it('drops a misdated message without counting it against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+      const data = {
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: Date.now() + 600000,
+      };
+      verify.resolves(fluxCommunicationUtils.VerifyResult.MISDATED);
+
+      await peerManager.messageDispatcher(envelope(data), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps, 'the relay was charged').to.have.length(0);
+      expect(cacheManager.announcementSeen.has(objectHash(data)), 'the misdated message holds its fingerprint').to.equal(false);
+    });
+
+    it('counts a malformed message against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+      verify.resolves(fluxCommunicationUtils.VerifyResult.MALFORMED);
+
+      await peerManager.messageDispatcher(envelope({ type: 'fluxapprunning', version: 2, ip: '1.2.3.5:16127' }), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps).to.have.length(1);
+      peerSocket.badMessageTimestamps.length = 0;
+    });
+
     it('holds a message its database could not verify and dispatches it again, once, later', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout'], shouldAdvanceTime: true });
       const data = {
