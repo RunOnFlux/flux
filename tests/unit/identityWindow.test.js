@@ -45,6 +45,14 @@ describe('identityWindow', () => {
     expect(identityWindow.standing()).to.deep.equal({ state: 'starting', secondsLeft: 62 });
   });
 
+  it('gives boot the time left until its one deadline, and none once it has passed', () => {
+    identityWindow.start();
+    clock.tick(WINDOW_MS - 1000);
+    expect(identityWindow.msLeft()).to.equal(1000);
+    clock.tick(5000);
+    expect(identityWindow.msLeft()).to.equal(0);
+  });
+
   it('is out of service, held out by a DOS that says why, once the window closes', () => {
     identityWindow.start();
     clock.tick(WINDOW_MS);

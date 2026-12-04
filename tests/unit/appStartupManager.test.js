@@ -13,6 +13,7 @@ describe('appStartupManager tests', () => {
   let dockerServiceStub;
   let fluxNetworkHelperStub;
   let nodeDosStateStub;
+  let identityWindowStub;
   let upnpServiceStub;
   let routerEventsStub;
   let registryManagerStub;
@@ -59,6 +60,7 @@ describe('appStartupManager tests', () => {
       allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
     };
 
+    identityWindowStub = { msLeft: sinon.stub().returns(config.system.bootDaemonTimeoutMs) };
     nodeDosStateStub = {
       isNodeDos: sinon.stub().returns(false),
       isStickyDosHeldBy: sinon.stub().returns(false),
@@ -148,6 +150,7 @@ describe('appStartupManager tests', () => {
       '../upnpRouter': { routerEvents: routerEventsStub },
       '../fluxNetworkHelper': fluxNetworkHelperStub,
       '../nodeDosState': nodeDosStateStub,
+      '../utils/identityWindow': identityWindowStub,
       '../appDatabase/registryManager': registryManagerStub,
       './advancedWorkflows': advancedWorkflowsStub,
       '../appMonitoring/appReconciler': appReconcilerStub,
@@ -979,6 +982,41 @@ describe('appStartupManager tests', () => {
         expect(await boot).to.equal('daemonTimeout');
         sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
         sinon.assert.notCalled(confirmationStub.waitForConfirmationStatus);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('ends its wait for fluxd at boot\'s one deadline, whatever the work before the wait took', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        identityWindowStub.msLeft.returns(1000);
+        globalStateStub.waitForDaemonReady.returns(new Promise(() => {}));
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        await clock.tickAsync(1000);
+
+        expect(await boot).to.equal('daemonTimeout');
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('leaves a node out of service at the deadline to its removal, rather than timing fluxd out', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        identityWindowStub.msLeft.returns(1000);
+        globalStateStub.waitForDaemonReady.returns(new Promise(() => {}));
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+        // what the identity window does at the deadline when fluxd has named no collateral
+        setTimeout(() => nodeDosStateStub.setStickyDos('identity', 'fluxd has not named this node\'s collateral'), 1000);
+
+        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        await clock.tickAsync(1000);
+
+        expect(await boot).to.equal('outOfService');
+        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
       } finally {
         clock.restore();
       }

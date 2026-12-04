@@ -32,6 +32,7 @@ const { localAppsInformation, SIGTERM_EXPIRY_MS, RUNNING_EXPIRY_MS } = require('
 const { getNonGComponentIdentifiers, parseContainerName, appHasValidLocationOnNode } = require('../utils/appUtilities');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
+const identityWindow = require('../utils/identityWindow');
 
 const SYNC_TIMEOUT_MS = config.system.bootSyncTimeoutMs ?? 300000;
 // How long boot takes to decide the apps it finds stopped, start to end; past it
@@ -505,16 +506,21 @@ async function manageAppsOnBoot(bootContext) {
       }
     }
 
-    // Locations still valid — wait for daemon + sync then reconcile.
-    const DAEMON_TIMEOUT_MS = config.system.bootDaemonTimeoutMs ?? 300000;
+    // Locations still valid — wait for daemon + sync then reconcile. The wait ends
+    // at boot's one deadline (identityWindow), however long the work above took.
     try {
-      if (await awaitWithin(unlessTakenOut(globalState.waitForDaemonReady()), DAEMON_TIMEOUT_MS, 'daemon_timeout') === OUT_OF_SERVICE) {
+      if (await awaitWithin(unlessTakenOut(globalState.waitForDaemonReady()), identityWindow.msLeft(), 'daemon_timeout') === OUT_OF_SERVICE) {
         decision = leaveToItsRemoval();
         return decision;
       }
     } catch (error) {
+      // At the deadline a node whose fluxd has not named its collateral is out of service.
+      if (error.message === 'daemon_timeout' && isOutOfService()) {
+        decision = leaveToItsRemoval();
+        return decision;
+      }
       if (error.message === 'daemon_timeout') {
-        log.error(`appStartupManager - Daemon not ready after ${DAEMON_TIMEOUT_MS / 1000}s, removing all apps`);
+        log.error('appStartupManager - Daemon not ready by boot\'s deadline, removing all apps');
         decision = 'daemonTimeout';
         await removeAllApps('Daemon unavailable');
         return decision;
