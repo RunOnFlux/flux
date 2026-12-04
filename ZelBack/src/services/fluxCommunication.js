@@ -2429,6 +2429,9 @@ function stopDiscovery() {
   arcaneReportTimer = null;
 }
 
+// Whether this node looks for peers - harness-only, see fluxEventBus.js.
+fluxEventBus.snapshot('discovery', () => ({ running: discoveryRunning }));
+
 async function startDiscoveryApi(req, res) {
   try {
     const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
