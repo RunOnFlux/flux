@@ -4,11 +4,10 @@
  * an addressed route refuses one that names nobody, or names null. A node whose
  * fluxd refuses to certify (its key store will not sign) holds no certificate,
  * signs in version 1 as the release before does, and every node takes what it
- * announces. A node fluxd no longer
- * confirms is still the node it was, and takes a request for it; a node whose
- * fluxd has not yet named its collateral answers a signed route 503 while boot
- * waits for fluxd, and 403, out of service with a DOS saying why, once it has
- * stopped waiting, until fluxd names it.
+ * announces. A node fluxd no longer confirms is still the node it was, and takes
+ * a request for it; a node whose fluxd has not yet named its collateral answers a
+ * signed route 503 until boot's deadline, and 403 after it, out of service with a
+ * DOS naming the condition, until fluxd names it.
  *
  * The requests are made here, as a node makes them: a fresh runtime key under a
  * certificate the listed node key signed for the sender's collateral, so each is
@@ -54,8 +53,8 @@ const CONFIRMATION_MS = 90000;
 const REFUSED = 'refused';
 const IDENTITY_UNKNOWN = 'identity unknown';
 const OUT_OF_SERVICE = 'out of service';
-// What a node out of service says of itself (bootDeadline.OUT_OF_SERVICE).
-const UNNAMED = 'fluxd has not named this node\'s collateral';
+// The boot condition a node out of service names in its DOS (utils/bootDeadline).
+const UNNAMED = 'fluxd naming this node\'s collateral';
 const TAKEN = 'taken';
 
 describe('a version 2 request is good at the node it names, and an uncertified node is heard', function () {
