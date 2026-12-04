@@ -18,6 +18,8 @@ const verificationHelperUtils = require('./verificationHelperUtils');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const fluxdCredentials = require('./daemonService/fluxdCredentials');
+const fluxdFiles = require('./daemonService/fluxdFiles');
 const daemonServiceBlockchainRpcs = require('./daemonService/daemonServiceBlockchainRpcs');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceControlRpcs = require('./daemonService/daemonServiceControlRpcs');
@@ -40,7 +42,6 @@ const { answerDaemonUnavailable } = require('./utils/routeGuards');
 
 // for streamChain endpoint
 const zlib = require('node:zlib');
-const tar = require('tar/create');
 const stream = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { Privilege, authOf } = require('./utils/privileges');
@@ -1170,6 +1171,44 @@ function getMarketplaceURL(req, res) {
 }
 
 /**
+ * fluxd's published chain directory as its real path, when that is a directory
+ * owned by fluxd.
+ * @param {string} published
+ * @param {number} owner fluxd's uid.
+ * @returns {Promise<string>}
+ * @throws {Error} saying why it is refused.
+ */
+async function fluxdChainDir(published, owner) {
+  let real;
+  let stats;
+  try {
+    real = await fs.realpath(published);
+    stats = await fs.stat(real);
+  } catch (error) {
+    throw new Error(`fluxd's ${published} cannot be read: ${error.message}`);
+  }
+  if (!stats.isDirectory()) throw new Error(`fluxd's ${published} is not a directory`);
+  if (stats.uid !== owner) throw new Error(`fluxd's ${published} is not fluxd's: ${real} belongs to uid ${stats.uid}`);
+  return real;
+}
+
+/**
+ * Where fluxd keeps its debug log and its chain: where fluxd publishes them,
+ * otherwise the network's directory of fluxd's data directory. The debug log is
+ * checked when it is opened (fluxdFiles.openFluxdFile).
+ * @returns {Promise<{debuglog: string, chain: string, owner: number|null}>} owner
+ *   is fluxd's uid where fluxd publishes its directories.
+ */
+async function fluxdDirs() {
+  const dirs = await fluxdCredentials.readFluxdDirs();
+  if (!dirs) {
+    const chain = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir);
+    return { debuglog: path.join(chain, 'debug.log'), chain, owner: null };
+  }
+  return { debuglog: dirs.debuglog, chain: await fluxdChainDir(dirs.chain, dirs.owner), owner: dirs.owner };
+}
+
+/**
  * To download Flux daemon debug logs. Only accessible by admins and Flux team members.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -1181,9 +1220,17 @@ async function daemonDebug(req, res) {
     const errMessage = messageHelper.errUnauthorizedMessage();
     return res.json(errMessage);
   }
-  const filepath = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir, 'debug.log');
-
-  return res.download(filepath, 'debug.log');
+  const { debuglog, owner } = await fluxdDirs();
+  const { handle, stats } = await fluxdFiles.openFluxdFile(debuglog, owner);
+  res.attachment('debug.log');
+  res.setHeader('Content-Length', stats.size);
+  if (!stats.size) {
+    await handle.close();
+    res.end();
+    return;
+  }
+  const error = await pipeline(handle.createReadStream({ start: 0, end: stats.size - 1 }), res).catch((err) => err);
+  if (error) log.warn(`fluxd debug log download ended early: ${error.message}`);
 }
 
 /**
@@ -1224,19 +1271,23 @@ async function tailDaemonDebug(req, res) {
     return;
   }
 
-  const filepath = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir, 'debug.log');
+  const { debuglog, owner } = await fluxdDirs();
 
-  const { stdout, error } = await serviceHelper.runCommand('tail', {
-    params: ['-n', '100', filepath],
-  });
-
-  if (error) {
+  let lines;
+  try {
+    const { handle, stats } = await fluxdFiles.openFluxdFile(debuglog, owner);
+    try {
+      lines = await fluxdFiles.lastLines(handle, stats.size, 100);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
     const errMessage = messageHelper.createErrorMessage(`Error obtaining Daemon debug file: ${error.message}`, error.name, error.code);
     res.json(errMessage);
     return;
   }
 
-  const message = messageHelper.createSuccessMessage(stdout);
+  const message = messageHelper.createSuccessMessage(lines);
   res.json(message);
 }
 
@@ -2189,7 +2240,10 @@ async function streamChain(req, res) {
 
     log.info(`Stream chain request received from: ${ip}`);
 
-    const base = path.join(daemonServiceUtils.fluxdDataDir(), config.daemon.chainSubdir);
+    const { chain: base, owner } = await fluxdDirs();
+    // Where fluxd publishes its chain only fluxd's own files are streamed, a link
+    // never followed: FluxOS may read what fluxd may not.
+    const fluxdOwns = (stats) => owner === null || (!stats.isSymbolicLink() && stats.uid === owner);
 
     // the order can matter when doing the stream live, the level db's can be volatile
     const folders = [
@@ -2200,8 +2254,8 @@ async function streamChain(req, res) {
 
     const folderPromises = folders.map(async (f) => {
       try {
-        const stats = await fs.stat(path.join(base, f));
-        return stats.isDirectory();
+        const stats = owner === null ? await fs.stat(path.join(base, f)) : await fs.lstat(path.join(base, f));
+        return stats.isDirectory() && fluxdOwns(stats);
       } catch {
         return false;
       }
@@ -2303,7 +2357,7 @@ async function streamChain(req, res) {
       bytesTransferred += chunk.byteLength;
     });
 
-    const readStream = tar.create({ cwd: base }, folders);
+    const readStream = fluxdFiles.chainTar(base, folders, owner);
 
     workflow.push(readStream, passThrough);
 
@@ -2319,6 +2373,7 @@ async function streamChain(req, res) {
     if (error) log.warn(`Stream error: ${error.code}`);
   } catch (error) {
     log.error(error);
+    if (!res.headersSent) safeSetResponseStatus(res, 500, 'Unable to stream the chain');
   } finally {
     clearTimeout(monitorTimer);
     // start services
