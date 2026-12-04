@@ -2,6 +2,24 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 
+/**
+ * A line of flux.conf as fluxd reads it (fluxd util.cpp ReadConfigFile): the line
+ * trimmed; a setting where it is not blank, does not start with '#', and holds an
+ * '=', its key before the first '=' and its value after it, each trimmed of the
+ * spaces and tabs beside the '='.
+ * @param {string} text
+ * @returns {{key: string, value: string}|null} Null for a line fluxd skips.
+ */
+function settingOf(text) {
+  const line = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  if (!line || line.startsWith('#')) return null;
+  const eq = line.indexOf('=');
+  if (eq === -1) return null;
+  const key = line.slice(0, eq).replace(/[ \t]+$/, '');
+  if (!key) return null;
+  return { key, value: line.slice(eq + 1).replace(/^[ \t]+/, '') };
+}
+
 class DaemonConfig {
   static daemonConfigPaths = {
     linux: {
@@ -24,7 +42,9 @@ class DaemonConfig {
 
   raw = '';
 
-  configElements = {};
+  // The file's lines in order, blank lines left out: a setting ({key, value}), or a line
+  // fluxd skips kept as written ({text}).
+  #lines = [];
 
   constructor() {
     switch (this.platform) {
@@ -70,15 +90,15 @@ class DaemonConfig {
   }
 
   get rpcuser() {
-    return this.configElements.rpcuser || null;
+    return this.get('rpcuser') || null;
   }
 
   get rpcpassword() {
-    return this.configElements.rpcpassword || null;
+    return this.get('rpcpassword') || null;
   }
 
   get rpcport() {
-    return this.configElements.rpcport || null;
+    return this.get('rpcport') || null;
   }
 
   async resolvePaths() {
@@ -107,42 +127,68 @@ class DaemonConfig {
     if (!this.#absConfigPath) return false;
 
     this.raw = await fs.readFile(this.#absConfigPath, 'utf-8').catch(() => '');
-    const lines = this.raw.split('\n').map((line) => line.trim());
-
-    // As fluxd reads it: a line starting with '#' is a comment, kept whole; otherwise the key
-    // ends and the value starts at the first non-space, non-tab character beside the '='.
-    this.configElements = lines.reduce((acc, line) => {
-      const [key, value] = line.startsWith('#')
-        ? [line, undefined]
-        : line.split(/[ \t]*=[ \t]*(.*)/, 2);
-
-      if (!key && !value) return acc;
-
-      const map = acc;
-
-      if (!(key in map)) map[key] = value;
-      else if (typeof map[key] === 'string') map[key] = [map[key], value];
-      else map[key].push(value);
-
-      return map;
-    }, {});
+    // A blank line is left out; every other line is kept, in order.
+    this.#lines = this.raw.split('\n').filter((text) => text.trim()).map((text) => settingOf(text) ?? { text });
 
     return true;
   }
 
-  get(name) {
-    return this.configElements[name];
+  /**
+   * The settings by key: a key's value, or every value in order where it is given more
+   * than once.
+   * @returns {Object<string, string|string[]>}
+   */
+  get configElements() {
+    return this.#lines.reduce((map, line) => {
+      if (line.key === undefined) return map;
+      const acc = map;
+      if (!(line.key in acc)) acc[line.key] = line.value;
+      else if (typeof acc[line.key] === 'string') acc[line.key] = [acc[line.key], line.value];
+      else acc[line.key].push(line.value);
+      return acc;
+    }, {});
   }
 
-  set(key, value, replace = false) {
-    const map = this.configElements;
+  /**
+   * A setting's value as fluxd takes it: the first, where the key is given more than once.
+   * @param {string} name
+   * @returns {string|undefined}
+   */
+  get(name) {
+    return this.#lines.find((line) => line.key === name)?.value;
+  }
 
-    if (replace || !(key in map)) map[key] = value;
-    else if (typeof map[key] === 'string') map[key] = [map[key], value];
-    else {
-      const index = map[key].indexOf(value);
-      if (index === -1) map[key].push(value);
+  /**
+   * Every value a key is given, in order.
+   * @param {string} name
+   * @returns {string[]}
+   */
+  getAll(name) {
+    return this.#lines.filter((line) => line.key === name).map((line) => line.value);
+  }
+
+  /**
+   * Sets a key. Replacing, its first line takes the value and its other lines go, or the
+   * key is added at the end; otherwise the value is added after the key's last line,
+   * unless the key already has it.
+   * @param {string} key
+   * @param {string} value
+   * @param {boolean} [replace]
+   */
+  set(key, value, replace = false) {
+    const first = this.#lines.findIndex((line) => line.key === key);
+    if (first === -1) {
+      this.#lines.push({ key, value });
+      return;
     }
+    if (replace) {
+      this.#lines = this.#lines.filter((line, index) => index === first || line.key !== key);
+      this.#lines[first] = { key, value };
+      return;
+    }
+    if (this.#lines.some((line) => line.key === key && line.value === value)) return;
+    const last = this.#lines.findLastIndex((line) => line.key === key);
+    this.#lines.splice(last + 1, 0, { key, value });
   }
 
   async write(options = {}) {
@@ -152,16 +198,8 @@ class DaemonConfig {
 
     const writePath = fileName ? path.join(this.configDir, fileName) : this.#absConfigPath;
 
-    const lines = Object.entries(this.configElements).flatMap((entry) => {
-      const [key, value] = entry;
-
-      // a comment won't have a value, so we just return the comment as is
-      if (typeof value === 'string') return `${key}=${value}`;
-      if (typeof value === 'undefined') return key;
-      return value.map((item) => `${key}=${item}`);
-    });
-
-    const fileData = `${lines.join('\n')}\n`;
+    const fileData = this.#lines.map((line) => (line.key === undefined ? line.text : `${line.key}=${line.value}`))
+      .map((text) => `${text}\n`).join('');
 
     const ok = await fs
       .writeFile(writePath, fileData)

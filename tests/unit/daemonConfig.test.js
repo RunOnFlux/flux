@@ -163,7 +163,8 @@ describe('daemonConfig tests', () => {
     expect(dc.get('rpcuser')).to.equal('testuser');
     expect(dc.get('rpcport')).to.equal('16124');
     expect(dc.get('port')).to.equal('16125 # kept, as fluxd keeps it');
-    expect(dc.configElements).to.have.property('# a = b', undefined);
+    expect(dc.configElements, 'a comment is not a setting').to.not.have.property('# a = b');
+    expect(dc.get('# a')).to.equal(undefined);
   });
 
   it('writes a comment holding an = back as it was', async () => {
@@ -372,6 +373,93 @@ describe('daemonConfig tests', () => {
     await dc.write();
 
     sinon.assert.calledOnceWithExactly(writeStub, '/home/testuser/.flux/flux.conf', fluxdConfigs.withArrayItemAdded);
+  });
+
+  describe('a file read and written back', () => {
+    // Read as fluxd reads it, and written back line for line.
+    const readFile = async (text) => {
+      setPlatform('linux');
+      sinon.stub(fs, 'stat').resolves({ found: true });
+      sinon.stub(fs, 'readFile').resolves(text);
+      const writeStub = sinon.stub(fs, 'writeFile').resolves();
+      const dc = new DaemonConfig();
+      await dc.resolvePaths();
+      await dc.parseConfig();
+      const written = async () => {
+        await dc.write();
+        return writeStub.lastCall.args[1];
+      };
+      return { dc, written };
+    };
+
+    it('reads a comment repeated, with and without an =, and writes each line back where it was', async () => {
+      const text = 'rpcuser=a\n#addnode=1.1.1.1\n#addnode=1.1.1.1\n# note\n# note\n#\n#\nrpcpassword=b\n';
+      const { dc, written } = await readFile(text);
+
+      expect(dc.get('rpcuser')).to.equal('a');
+      expect(dc.get('rpcpassword')).to.equal('b');
+      expect(dc.configElements).to.deep.equal({ rpcuser: 'a', rpcpassword: 'b' });
+      expect(await written()).to.equal(text);
+    });
+
+    it('keeps a line that is neither a setting nor a comment, as fluxd skips it', async () => {
+      const text = 'rpcuser=a\nnoequalshere\n=novalue\nrpcport=16124\n';
+      const { dc, written } = await readFile(text);
+
+      expect(dc.configElements).to.deep.equal({ rpcuser: 'a', rpcport: '16124' });
+      expect(await written()).to.equal(text);
+    });
+
+    it('writes a setting back without the spaces beside its =, and leaves out blank lines', async () => {
+      const { written } = await readFile('# head\nrpcuser = a\n\n\trpcport\t=\t16124  \n\n');
+
+      expect(await written()).to.equal('# head\nrpcuser=a\nrpcport=16124\n');
+    });
+
+    it('answers the first value of a key given twice, as fluxd takes it, and every value when asked', async () => {
+      const { dc } = await readFile('zelnodeprivkey=first\nrpcuser=u1\nzelnodeprivkey=second\nrpcuser=u2\n');
+
+      expect(dc.get('zelnodeprivkey')).to.equal('first');
+      expect(dc.rpcuser).to.equal('u1');
+      expect(dc.getAll('zelnodeprivkey')).to.deep.equal(['first', 'second']);
+      expect(dc.getAll('absent')).to.deep.equal([]);
+      expect(dc.get('absent')).to.equal(undefined);
+    });
+
+    it('replaces a key on its first line, removes its later lines, and keeps every line around it', async () => {
+      const { dc, written } = await readFile('# a\nzmqpubhashblock=tcp://old:1\n# b\nzmqpubhashblock=tcp://old:2\n# c\n');
+
+      dc.set('zmqpubhashblock', 'tcp://new:3', true);
+
+      expect(await written()).to.equal('# a\nzmqpubhashblock=tcp://new:3\n# b\n# c\n');
+      expect(dc.getAll('zmqpubhashblock')).to.deep.equal(['tcp://new:3']);
+    });
+
+    it('adds a value after the key\'s last line, and not a second copy of one it has', async () => {
+      const { dc, written } = await readFile('addnode=1.1.1.1\n# between\naddnode=2.2.2.2\n# after\n');
+
+      dc.set('addnode', '3.3.3.3');
+      dc.set('addnode', '1.1.1.1');
+
+      expect(await written()).to.equal('addnode=1.1.1.1\n# between\naddnode=2.2.2.2\naddnode=3.3.3.3\n# after\n');
+    });
+
+    it('adds a key it does not have at the end, replacing or not', async () => {
+      const { dc, written } = await readFile('rpcuser=a\n# end\n');
+
+      dc.set('zmqpubrawtx', 'tcp://x:1', true);
+      dc.set('zmqpubhashtx', 'tcp://x:2');
+
+      expect(await written()).to.equal('rpcuser=a\n# end\nzmqpubrawtx=tcp://x:1\nzmqpubhashtx=tcp://x:2\n');
+    });
+
+    it('writes nothing back but the settings it is given, for an empty file', async () => {
+      const { dc, written } = await readFile('');
+
+      expect(dc.configElements).to.deep.equal({});
+      dc.set('rpcuser', 'a');
+      expect(await written()).to.equal('rpcuser=a\n');
+    });
   });
 
   it('should create backup file with original config, even after it has changed', async () => {
