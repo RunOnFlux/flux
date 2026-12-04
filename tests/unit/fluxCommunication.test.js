@@ -33,6 +33,7 @@ const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const verifyPool = require('../../ZelBack/src/services/utils/verifyPool');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
+const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const announcementFetch = require('../../ZelBack/src/services/utils/announcementFetch');
 const fluxPeerSocketModule = require('../../ZelBack/src/services/utils/FluxPeerSocket');
@@ -4249,6 +4250,7 @@ describe('fluxCommunication tests', () => {
   describe('announcing this node\'s own move', () => {
     const OLD = '72.89.45.236:16137';
     const NEW = '108.6.236.4:16137';
+    const COLLATERAL = `COutPoint(${'ab'.repeat(32)}, 0)`;
     let drop;
     let peers;
     let clock;
@@ -4278,9 +4280,11 @@ describe('fluxCommunication tests', () => {
       sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves('04own');
       // eslint-disable-next-line global-require
       sinon.stub(require('../../ZelBack/src/services/utils/ownCollateral'), 'get').returns('tx-own:0');
+      daemonNodeKey.take({ collateral: COLLATERAL });
     });
 
     afterEach(() => {
+      daemonNodeKey.forget();
       // a move left pending by a test would go on listening into the next one
       peerManager.listeners('peerConnected').forEach((listener) => {
         if (listener.name === 'sendOwnMovesTo') peerManager.off('peerConnected', listener);
@@ -4414,9 +4418,38 @@ describe('fluxCommunication tests', () => {
       registryManager.addressMovesTo.withArgs(NEW).onSecondCall().resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
+      await new Promise((resolve) => { setImmediate(resolve); });
 
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      heardBack('10.0.0.1:16127');
+    });
+
+    it('at startup, reads nothing until fluxd\'s status says where the node key is', async () => {
+      daemonNodeKey.forget();
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
+
+      fluxCommunication.announceRecordedOwnMovesWhenConnected();
       expect(await connect('10.0.0.1:16127')).to.deep.equal([]);
-      expect(peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo')).to.equal(true);
+      sinon.assert.notCalled(registryManager.addressMovesTo);
+
+      daemonNodeKey.take({ collateral: COLLATERAL });
+      expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      heardBack('10.0.0.2:16127');
+    });
+
+    it('at startup, reads the recorded moves again once fluxd can sign with the node key', async () => {
+      daemonNodeKey.forget();
+      fluxNetworkHelper.getFluxNodePublicKey.resolves(null);
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
+      daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'KeyStoreUnavailable' });
+
+      fluxCommunication.announceRecordedOwnMovesWhenConnected();
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([]);
+
+      fluxNetworkHelper.getFluxNodePublicKey.resolves('04own');
+      daemonNodeKey.take({ collateral: COLLATERAL, identity_state: 'Signing', node_pubkey: '04own' });
+      await new Promise((resolve) => { setImmediate(resolve); });
+
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       heardBack('10.0.0.2:16127');
     });

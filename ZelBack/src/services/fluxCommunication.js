@@ -10,6 +10,7 @@ const messageVerifier = require('./appMessaging/messageVerifier');
 const admissionQuorum = require('./appMessaging/admissionQuorum');
 const verificationHelper = require('./verificationHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const policyStore = require('./policyStore');
 const fluxCommunicationUtils = require('./fluxCommunicationUtils');
@@ -722,6 +723,7 @@ const OWN_MOVE_RESIGN_MS = 120 * 1000;
 const pendingOwnMoves = [];
 let sendingOwnMoves = false;
 let recordedLoaded = true;
+let followingNodeKey = false;
 
 /**
  * Sign a move afresh: a new envelope timestamp over the same move.
@@ -765,10 +767,11 @@ function dropExpiredOwnMoves() {
 }
 
 /**
- * The moves this node signed to the address it holds now, read once per
- * process: a restart between noticing a move and the network hearing it would
- * otherwise leave the network without it. A move to this address that another
- * key signed is the previous holder's.
+ * The moves this node signed to the address it holds now, read once fluxd's
+ * status has said where the node key is, and again when that changes: a restart
+ * between noticing a move and the network hearing it would otherwise leave the
+ * network without it. A move to this address that another key signed is the
+ * previous holder's.
  */
 async function loadRecordedOwnMoves() {
   try {
@@ -793,7 +796,7 @@ async function loadRecordedOwnMoves() {
  * @param {string} peerKey
  */
 async function sendOwnMovesTo(peerKey) {
-  if (!recordedLoaded) await loadRecordedOwnMoves();
+  if (!recordedLoaded && daemonNodeKey.get() !== null) await loadRecordedOwnMoves();
   dropExpiredOwnMoves();
   const peer = peerManager.get(peerKey);
   if (!peer) return;
@@ -929,6 +932,14 @@ async function handleOwnAddressMove(oldIp, newIp, broadcastedAt) {
 function announceRecordedOwnMovesWhenConnected() {
   recordedLoaded = false;
   startSendingOwnMoves();
+  daemonNodeKey.onKnown(loadRecordedOwnMoves);
+  if (followingNodeKey) return;
+  followingNodeKey = true;
+  daemonNodeKey.onChange(() => {
+    recordedLoaded = false;
+    startSendingOwnMoves();
+    loadRecordedOwnMoves();
+  });
 }
 
 /**
