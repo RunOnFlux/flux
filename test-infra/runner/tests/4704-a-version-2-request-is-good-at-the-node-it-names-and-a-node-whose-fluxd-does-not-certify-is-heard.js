@@ -2,8 +2,9 @@
  * On a network whose floor reads version 2, a version 2 request is good at the
  * node it names alone: the node it names takes it, another node refuses it, and
  * an addressed route refuses one that names nobody, or names null. A node whose
- * fluxd does not certify holds no certificate, signs in version 1 as the release
- * before does, and every node takes what it announces. A node fluxd no longer
+ * fluxd refuses to certify (its key store will not sign) holds no certificate,
+ * signs in version 1 as the release before does, and every node takes what it
+ * announces. A node fluxd no longer
  * confirms is still the node it was, and takes a request for it; a node whose
  * fluxd has not yet named its collateral answers a signed route 503 while boot
  * waits for fluxd, and 403, out of service with a DOS saying why, once it has
@@ -36,7 +37,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const NODES = 5;
 const REAL = [0, 1, 2, 3, 4];
-// fluxd certifies on every node but this one.
+// fluxd refuses to certify on this node, and certifies on every other.
 const UNCERTIFIED = 4;
 const CERTIFYING = REAL.filter((i) => i !== UNCERTIFIED);
 // The request's sender, the node it names, and a node it does not name.
@@ -91,7 +92,8 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     env = await createTestEnv({
       hookCtx: this,
       nodes: NODES,
-      certifyingNodes: CERTIFYING,
+      certifyingNodes: REAL,
+      certifyRefusedNodes: [UNCERTIFIED],
       configOverrides: { runtimeKeySignsFrom: FLOOR },
     });
     await bootAndPeer(env);
