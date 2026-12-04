@@ -1117,6 +1117,25 @@ function noteFetchMiss(peerSocket) {
 }
 
 /**
+ * Whether a refused broadcast counts against the peer that sent it. Not where the
+ * refusal says nothing of that peer: this node's database not answering
+ * (UNREADABLE), a date its signer set (MISDATED), version 2 before it is in force,
+ * a signer the list does not show
+ * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a key the
+ * list does not show (KEY_NOT_LISTED) while this node's fluxd is behind the chain.
+ * Once fluxd is synced its list shows a new key before any node signs under it
+ * (runtimeKey KEY_CHANGE_SPREAD_BLOCKS).
+ * @param {string} verifyResult
+ * @returns {boolean}
+ */
+function chargeable(verifyResult) {
+  const { VerifyResult } = fluxCommunicationUtils;
+  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MISDATED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
+  if (verifyResult === VerifyResult.KEY_NOT_LISTED) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
+  return true;
+}
+
+/**
  * Whether a link handshake frame may be handled: it is signed by a listed node,
  * and it is inside the broadcast window.
  * @param {object} msgObj
@@ -1128,7 +1147,7 @@ async function verifyHandshakeFrame(msgObj, peerSocket) {
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
-  if (![VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) noteBadMessage(peerSocket, verifyResult);
+  if (chargeable(verifyResult)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
 
@@ -1333,6 +1352,11 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Its node dated it, and signed the date: the relay passed it on as sent.
     log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${signer}`);
+  } else if (verifyResult === VerifyResult.KEY_NOT_LISTED && !chargeable(verifyResult)) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    // This node's fluxd is behind the chain, so its list may not show the key yet.
+    log.warn(`Dropping a ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: its certificate is by a key this node's list, behind the chain, does not show`);
   } else if (verifyResult === VerifyResult.VERSION_NOT_IN_FORCE) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
