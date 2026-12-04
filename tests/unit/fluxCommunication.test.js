@@ -776,6 +776,7 @@ describe('fluxCommunication tests', () => {
 
     beforeEach(() => {
       cacheManager.announcementSeen.clear();
+      peerSocket.badMessageTimestamps.length = 0;
       verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast')
         .resolves(fluxCommunicationUtils.VerifyResult.OK);
       sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
@@ -884,7 +885,6 @@ describe('fluxCommunication tests', () => {
 
     // A node whose fluxd sees the upgrade active a little sooner passes one on in good faith.
     it('drops a version 2 message before version 2 is in force, without counting it against the peer that relayed it', async () => {
-      peerSocket.badMessageTimestamps.length = 0;
       const data = {
         type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.6:16127', broadcastedAt: Date.now(),
       };
