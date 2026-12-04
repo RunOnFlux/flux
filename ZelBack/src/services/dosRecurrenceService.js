@@ -39,7 +39,7 @@ const DUPLICATE_KEY = 11000;
 const OWNER = nodeDosState.StickyDosOwner.DOS_RECURRENCE;
 const PLACEMENT_OWNER = fluxNetworkHelper.PlacementHoldOwner.DOS_RECURRENCE;
 const FAILURE_OWNERS = [
-  nodeDosState.StickyDosOwner.UPNP_ROUTER,
+  nodeDosState.StickyDosOwner.BOOT,
   nodeDosState.StickyDosOwner.HOST_STALL,
   nodeDosState.StickyDosOwner.PEER_SET_STABILITY,
 ];

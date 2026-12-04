@@ -47,7 +47,7 @@ const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
 const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
-const identityWindow = require('./utils/identityWindow');
+const bootDeadline = require('./utils/bootDeadline');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
@@ -466,7 +466,15 @@ async function startFluxFunctions() {
     nodeStatusMonitor.initialize(appQueryService.installedApps, appUninstaller.removeAppLocally);
     // App startup manager owns all boot-time container lifecycle decisions:
     // Locations expired → remove all. Otherwise wait for daemon/DB, then reconcile.
-    identityWindow.start();
+    // What boot needs by its deadline, beside fluxd naming this node's collateral.
+    // The router's ports only where FluxOS maps them itself (no flux-upnpd).
+    const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
+    bootDeadline.start([
+      { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
+      { name: 'the app database ready', isMet: () => globalState.dbReady === true, whenMet: () => globalState.waitForDbReady() },
+      ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
+      { name: 'boot deciding the installed apps', isMet: () => globalState.bootContainerStateSettled === true, whenMet: () => globalState.waitForBootContainerStateSettled() },
+    ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
       log.error(`App startup manager error: ${error.message}`);
     });

@@ -38,9 +38,9 @@ const StickyDosOwner = Object.freeze({
   INSIGHT_EXPLORER: 'insightExplorer',
   HOST_STALL: 'hostStall',
   IP_CHANGES: 'ipChanges',
-  UPNP_ROUTER: 'upnpRouter',
   DOS_RECURRENCE: 'dosRecurrence',
-  IDENTITY: 'identity',
+  // Boot did not meet what it needs within its deadline (utils/bootDeadline).
+  BOOT: 'boot',
 });
 
 // owner -> reason, rather than one slot. A single slot cannot express two

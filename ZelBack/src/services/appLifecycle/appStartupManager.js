@@ -24,7 +24,6 @@ const { TIMED_OUT } = require('../utils/withinDeadline');
 const portManager = require('../appNetwork/portManager');
 const upnpService = require('../upnpService');
 const upnpd = require('../upnpd');
-const { routerEvents } = require('../upnpRouter');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const nodeConfirmationService = require('../nodeConfirmationService');
@@ -32,41 +31,7 @@ const { localAppsInformation, SIGTERM_EXPIRY_MS, RUNNING_EXPIRY_MS } = require('
 const { getNonGComponentIdentifiers, parseContainerName, appHasValidLocationOnNode } = require('../utils/appUtilities');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
-const identityWindow = require('../utils/identityWindow');
-
-const SYNC_TIMEOUT_MS = config.system.bootSyncTimeoutMs ?? 300000;
-// How long boot takes to decide the apps it finds stopped, start to end; past it
-// every app is removed.
-const BOOT_APPS_RECONCILE_TIMEOUT_MS = config.system.bootAppsReconcileTimeoutMs ?? 300000;
-
-// The router taking this node's ports ends the hold boot put on it for not taking them.
-routerEvents.on('upnpReady', () => {
-  if (nodeDosState.isStickyDosHeldBy(nodeDosState.StickyDosOwner.UPNP_ROUTER)) {
-    nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.UPNP_ROUTER);
-  }
-});
-
-/**
- * Await a promise, giving up after a deadline. The timer is cleared however the
- * race ends, so work that finishes early leaves nothing pending behind it.
- * @param {Promise<any>} work What to wait for.
- * @param {number} timeoutMs How long to wait.
- * @param {string} reason Message of the error thrown when the deadline passes.
- * @returns {Promise<any>} Whatever `work` resolved to.
- */
-async function awaitWithin(work, timeoutMs, reason) {
-  let timer;
-  try {
-    return await Promise.race([
-      work,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(reason)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const bootDeadline = require('../utils/bootDeadline');
 
 /**
  * Get all installed apps from local database
@@ -166,12 +131,11 @@ function startAtBoot(componentsToStart) {
 }
 
 /**
- * Boot did not decide every app it found stopped within
- * BOOT_APPS_RECONCILE_TIMEOUT_MS.
+ * Boot did not decide every app it found stopped by its deadline (utils/bootDeadline).
  */
 class BootAppsReconcileTimeout extends Error {
   constructor() {
-    super(`boot did not decide its apps within ${BOOT_APPS_RECONCILE_TIMEOUT_MS / 1000}s`);
+    super('boot did not decide its apps by its deadline');
   }
 }
 
@@ -259,7 +223,7 @@ async function reconcileAppsOnBoot() {
     appsFailed: [],
   };
 
-  const deadline = Date.now() + BOOT_APPS_RECONCILE_TIMEOUT_MS;
+  const deadline = bootDeadline.at();
   try {
     log.info('appStartupManager - Starting boot reconciliation check');
 
@@ -454,11 +418,13 @@ const OUT_OF_SERVICE = Symbol('outOfService');
 /**
  * Decide the apps this node runs after boot: remove them all when the node may
  * run none, otherwise wait for fluxd, confirmation and the app database and
- * reconcile them. A node an owner holds out of service, at any point of this,
- * is left to the removal the hold starts (nodeStatusMonitor.initialize): boot
- * removes nothing for it and starts nothing. Boot settles however it ends.
+ * reconcile them, all by boot's deadline (utils/bootDeadline): a wait not met by
+ * then ends on the hold the deadline puts on the node. A node an owner holds out
+ * of service, at any point of this, is left to the removal the hold starts
+ * (nodeStatusMonitor.initialize): boot removes nothing for it and starts nothing.
+ * Boot settles however it ends.
  * @param {object} bootContext AppSyncOrchestrator.readBootContext
- * @returns {Promise<'outOfService'|'locationsExpired'|'daemonTimeout'|'notConfirmed'|'nodeDos'|'syncTimeout'|'reconciled'|'appsUndecided'>}
+ * @returns {Promise<'outOfService'|'locationsExpired'|'notConfirmed'|'nodeDos'|'reconciled'|'appsUndecided'>}
  *   What boot decided for the apps, as boot:settled publishes it.
  */
 async function manageAppsOnBoot(bootContext) {
@@ -506,26 +472,12 @@ async function manageAppsOnBoot(bootContext) {
       }
     }
 
-    // Locations still valid — wait for daemon + sync then reconcile. The wait ends
-    // at boot's one deadline (identityWindow), however long the work above took.
-    try {
-      if (await awaitWithin(unlessTakenOut(globalState.waitForDaemonReady()), identityWindow.msLeft(), 'daemon_timeout') === OUT_OF_SERVICE) {
-        decision = leaveToItsRemoval();
-        return decision;
-      }
-    } catch (error) {
-      // At the deadline a node whose fluxd has not named its collateral is out of service.
-      if (error.message === 'daemon_timeout' && isOutOfService()) {
-        decision = leaveToItsRemoval();
-        return decision;
-      }
-      if (error.message === 'daemon_timeout') {
-        log.error('appStartupManager - Daemon not ready by boot\'s deadline, removing all apps');
-        decision = 'daemonTimeout';
-        await removeAllApps('Daemon unavailable');
-        return decision;
-      }
-      throw error;
+    // Locations still valid — wait for daemon + sync then reconcile. Each wait ends
+    // when it is met or when boot's deadline holds the node out of service
+    // (utils/bootDeadline).
+    if (await unlessTakenOut(globalState.waitForDaemonReady()) === OUT_OF_SERVICE) {
+      decision = leaveToItsRemoval();
+      return decision;
     }
 
     if (await unlessTakenOut(nodeConfirmationService.waitForConfirmationStatus()) === OUT_OF_SERVICE) {
@@ -551,25 +503,9 @@ async function manageAppsOnBoot(bootContext) {
     // node's ports, mapping them is flux-upnpd's and boot waits on nothing of it.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const upnpNode = !upnpd.connection() && upnpService.isUPNP();
-    try {
-      if (await awaitWithin(unlessTakenOut(Promise.all([globalState.waitForDbReady(), upnpNode ? upnpService.whenUPNPReady() : null])), SYNC_TIMEOUT_MS, 'sync_timeout') === OUT_OF_SERVICE) {
-        decision = leaveToItsRemoval();
-        return decision;
-      }
-    } catch (error) {
-      if (error.message === 'sync_timeout') {
-        if (upnpNode && !upnpService.isUPNPReady()) {
-          const reason = `UPnP: the router has not taken this node's ports within ${SYNC_TIMEOUT_MS / 1000}s of its start`;
-          nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.UPNP_ROUTER, reason);
-          decision = leaveToItsRemoval();
-          return decision;
-        }
-        log.error(`appStartupManager - DB not ready after ${SYNC_TIMEOUT_MS / 1000}s, removing all apps`);
-        decision = 'syncTimeout';
-        await removeAllApps('Sync timeout');
-        return decision;
-      }
-      throw error;
+    if (await unlessTakenOut(Promise.all([globalState.waitForDbReady(), upnpNode ? upnpService.whenUPNPReady() : null])) === OUT_OF_SERVICE) {
+      decision = leaveToItsRemoval();
+      return decision;
     }
 
     log.info('appStartupManager - Daemon, DB, and node confirmed, reconciling apps');

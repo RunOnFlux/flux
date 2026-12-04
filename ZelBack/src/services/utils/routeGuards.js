@@ -10,7 +10,7 @@ const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
 const upnpd = require('../upnpd');
-const identityWindow = require('./identityWindow');
+const bootDeadline = require('./bootDeadline');
 
 // What a caller turned away during boot is told to wait. The boot chain is
 // bounded by its own daemon and sync timeouts rather than by this number, so it
@@ -157,21 +157,21 @@ function requireUpnpKnown(req, res, next) {
 /**
  * Refuse a request another node makes of this node until this node knows its
  * collateral, which fluxd names: before that it cannot say whether a request is
- * for it, nor sign as itself. While boot still waits for fluxd the node is
- * starting, a 503 whose Retry-After is the time left; once it has stopped
- * waiting the node is out of service, a 403, until fluxd names it.
+ * for it, nor sign as itself. Until boot's deadline (utils/bootDeadline) the node
+ * is starting, a 503 whose Retry-After is the time left; after it the node is out
+ * of service, a 403, until fluxd names it.
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
  * @returns {*} next(), a 503 carrying a Retry-After, or a 403
  */
 function requireOwnIdentity(req, res, next) {
-  const standing = identityWindow.standing();
+  const standing = bootDeadline.standing();
   if (standing.state === 'known') return next();
   if (standing.state === 'starting') {
     return serviceUnavailable(res, 'Node is starting and does not know its collateral yet', standing.secondsLeft);
   }
-  return res.status(403).json(messageHelper.createErrorMessage(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`, 'OutOfService', 403));
+  return res.status(403).json(messageHelper.createErrorMessage(`Node is out of service: ${bootDeadline.OUT_OF_SERVICE}`, 'OutOfService', 403));
 }
 
 /**
@@ -192,7 +192,7 @@ function requireOwnIdentityHoldingNothingWhenOut(held) {
     return read.list;
   };
   return async function requireOwnIdentityHolding(req, res, next) {
-    if (identityWindow.standing().state !== 'outOfService') return requireOwnIdentity(req, res, next);
+    if (bootDeadline.standing().state !== 'outOfService') return requireOwnIdentity(req, res, next);
     const list = await holdings();
     if (list === null || list.length) {
       return serviceUnavailable(res, 'Node is out of service and still removing what it holds', REMOVAL_RETRY_AFTER_SECONDS);

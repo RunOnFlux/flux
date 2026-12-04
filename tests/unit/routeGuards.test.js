@@ -33,7 +33,7 @@ const {
   requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
-const identityWindow = require('../../ZelBack/src/services/utils/identityWindow');
+const bootDeadline = require('../../ZelBack/src/services/utils/bootDeadline');
 const upnpd = require('../../ZelBack/src/services/upnpd');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -280,7 +280,7 @@ describe('routeGuards', () => {
     });
 
     it('answers 503 while an out-of-service node still holds something, and does not run the handler', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
       held.resolves(['fluxgame_myapp']);
 
       const res = await request(server).post('/apps/heldcomponents');
@@ -292,32 +292,32 @@ describe('routeGuards', () => {
     });
 
     it('answers 503 while an out-of-service node cannot say what it holds', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
       held.resolves(null);
 
       expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
     });
 
     it('answers 503 when reading what it holds fails', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
       held.rejects(new Error('docker did not answer'));
 
       expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
     });
 
     it('answers 403 once an out-of-service node holds nothing', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
       held.resolves([]);
 
       const res = await request(server).post('/apps/heldcomponents');
 
       expect(res.status).to.equal(403);
-      expect(res.body.data.message).to.equal(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`);
+      expect(res.body.data.message).to.equal(`Node is out of service: ${bootDeadline.OUT_OF_SERVICE}`);
       expect(handlerCalls).to.equal(0);
     });
 
     it('reads what it holds at most once a second', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
       held.resolves(['fluxgame_myapp']);
 
       await request(server).post('/apps/heldcomponents');
@@ -327,7 +327,7 @@ describe('routeGuards', () => {
     });
 
     it('is requireOwnIdentity for a node that knows its collateral, or is starting', async () => {
-      const standing = sinon.stub(identityWindow, 'standing').returns({ state: 'known' });
+      const standing = sinon.stub(bootDeadline, 'standing').returns({ state: 'known' });
       expect((await request(server).post('/apps/heldcomponents')).status).to.equal(200);
 
       standing.returns({ state: 'starting', secondsLeft: 20 });
@@ -361,7 +361,7 @@ describe('routeGuards', () => {
     };
 
     it('answers 503 while the node is starting, with the time left before boot stops waiting for fluxd', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'starting', secondsLeft: 217 });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'starting', secondsLeft: 217 });
 
       const res = await post('/flux/identity');
 
@@ -372,19 +372,19 @@ describe('routeGuards', () => {
     });
 
     it('answers 403 once boot has stopped waiting for fluxd, and says it is out of service', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'outOfService' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
 
       const res = await post('/flux/identity');
 
       expect(res.status).to.equal(403);
       expect(res.headers['retry-after']).to.equal(undefined);
-      expect(res.body.data.message).to.equal(`Node is out of service: ${identityWindow.OUT_OF_SERVICE}`);
+      expect(res.body.data.message).to.equal(`Node is out of service: ${bootDeadline.OUT_OF_SERVICE}`);
       expect(handlerCalls).to.equal(0);
     });
 
     // Not on the peer door: a node fluxd no longer confirms still answers as itself.
     it('answers once the node knows its collateral, whether or not it accepts peers', async () => {
-      sinon.stub(identityWindow, 'standing').returns({ state: 'known' });
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'known' });
       const accepting = peerManager.acceptingConnections;
       peerManager.acceptingConnections = false;
       let res;

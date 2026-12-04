@@ -17,9 +17,9 @@ module.exports = {
   system: {
     bootIdPath: '/proc/sys/kernel/random/boot_id',
     heartbeatIntervalMs: 30000,
-    bootSyncTimeoutMs: 300000,
-    bootDaemonTimeoutMs: 300000,
-    bootAppsReconcileTimeoutMs: 300000,
+    // Boot's one deadline from FluxOS's start (services/utils/bootDeadline.js): the
+    // shutdown grace (fluxapps.sigtermExpiryS) less the time a machine takes to come back.
+    bootDeadlineMs: 300000,
   },
   peers: {
     wsPingIntervalMs: 15000,
