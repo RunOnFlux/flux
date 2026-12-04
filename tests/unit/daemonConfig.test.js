@@ -150,6 +150,36 @@ describe('daemonConfig tests', () => {
     expect(dc.configElements).to.deep.equal(fluxdConfigs.standardParsed);
   });
 
+  it('reads a key and its value as fluxd does, with the spaces and tabs beside the = left out', async () => {
+    setPlatform('linux');
+    sinon.stub(fs, 'stat').resolves({ found: true });
+    sinon.stub(fs, 'readFile').resolves('zelnodeprivkey= 5Kkey\nrpcuser =testuser\nrpcport\t=\t16124\nport=16125 # kept, as fluxd keeps it\n# a = b\n');
+
+    const dc = new DaemonConfig();
+    await dc.resolvePaths();
+    await dc.parseConfig();
+
+    expect(dc.get('zelnodeprivkey')).to.equal('5Kkey');
+    expect(dc.get('rpcuser')).to.equal('testuser');
+    expect(dc.get('rpcport')).to.equal('16124');
+    expect(dc.get('port')).to.equal('16125 # kept, as fluxd keeps it');
+    expect(dc.configElements).to.have.property('# a = b', undefined);
+  });
+
+  it('writes a comment holding an = back as it was', async () => {
+    setPlatform('linux');
+    sinon.stub(fs, 'stat').resolves({ found: true });
+    sinon.stub(fs, 'readFile').resolves('# a = b\nrpcport=16124\n');
+    const writeStub = sinon.stub(fs, 'writeFile').resolves();
+
+    const dc = new DaemonConfig();
+    await dc.resolvePaths();
+    await dc.parseConfig();
+    await dc.write();
+
+    sinon.assert.calledOnceWithExactly(writeStub, '/home/testuser/.flux/flux.conf', '# a = b\nrpcport=16124\n');
+  });
+
   it('should write the same config file that it parsed including comments', async () => {
     setPlatform('linux');
     sinon.stub(fs, 'stat').resolves({ found: true });

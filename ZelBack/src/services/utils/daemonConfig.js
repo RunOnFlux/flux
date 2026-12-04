@@ -109,8 +109,12 @@ class DaemonConfig {
     this.raw = await fs.readFile(this.#absConfigPath, 'utf-8').catch(() => '');
     const lines = this.raw.split('\n').map((line) => line.trim());
 
+    // As fluxd reads it: a line starting with '#' is a comment, kept whole; otherwise the key
+    // ends and the value starts at the first non-space, non-tab character beside the '='.
     this.configElements = lines.reduce((acc, line) => {
-      const [key, value] = line.split(/=(.*)/, 2);
+      const [key, value] = line.startsWith('#')
+        ? [line, undefined]
+        : line.split(/[ \t]*=[ \t]*(.*)/, 2);
 
       if (!key && !value) return acc;
 
