@@ -321,8 +321,8 @@ async function currentAddressesOf(sayings) {
 /**
  * The listed node whose recorded moves end at `address`, or null: an address
  * it moved on from is no longer the node's. A node moves only itself, so every
- * move followed is one signed by the key the list holds for the node, and each
- * is newer than the one before it.
+ * move followed is one the node signed (signedByNode: its key, or in version 2 its
+ * collateral), and each is newer than the one before it.
  * @param {string} address A socket address.
  * @param {Array<{ip: string, pubkey: string}>} nodeList The deterministic list.
  * @returns {Promise<object|null>}
@@ -340,7 +340,7 @@ async function listedNodeMovedTo(address, nodeList) {
     let since = 0;
     for (let hop = 0; hop < MAX_ADDRESS_MOVES_FOLLOWED; hop += 1) {
       const move = moves.get(current);
-      if (!move || move.at <= since || move.signer !== node.pubkey) break;
+      if (!move || move.at <= since || !signedByNode(move.signer, node)) break;
       current = move.to;
       since = move.at;
     }
