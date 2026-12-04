@@ -260,6 +260,8 @@ describe('a node behind UPnP tests one protocol a pass', function () {
     });
     nodeIp = subnet.nodeIp(NODE + 1);
     const node = env.clients[NODE];
+    // Peered first, as a node always is: a node rejoins its peers when it restarts.
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     await waitForBootSettled(node);
     await enableUpnpGateway(nodeIp);
     await setNodeApiPort(node.container, 16127);
