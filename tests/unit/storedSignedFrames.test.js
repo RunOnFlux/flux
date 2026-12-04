@@ -135,4 +135,46 @@ describe('stored version 2 broadcasts', () => {
       expect(rows[0]).to.include({ version: 2, from: COLLATERAL, cert });
     });
   });
+
+  // State sync stores what it is sent through the batch writers.
+  describe('stored by state sync', () => {
+    it('keeps a running announcement\'s collateral and certificate, and it verifies as sync sends it', async () => {
+      const data = {
+        type: 'fluxapprunning',
+        version: 2,
+        ip: IP,
+        broadcastedAt: now,
+        osUptime: 1000,
+        staticIp: false,
+        apps: [{ name: 'TestApp', hash: specHash('h'), runningSince: new Date(now - 60000).toISOString() }],
+      };
+      await messageStore.storeBatchAppRunningEvents([frameOf(data, now, cert)]);
+
+      const row = await sentRow(events, { ip: IP, type: 'apprunning' });
+      expect(row.envelope).to.have.keys(['version', 'timestamp', 'from', 'cert', 'signature']);
+      const holders = await registryManager.signedHoldersOf('TestApp', now + 1000, async (address) => (address === IP ? NODE : null));
+      expect(holders.map((holder) => holder.collateral)).to.eql([COLLATERAL]);
+      const [verdict] = await fluxCommunicationUtils.verifyBroadcasts([{ ...row.envelope, data: row.data }]);
+      expect(verdict).to.eql({ result: VerifyResult.OK });
+    });
+
+    [
+      ['an installing broadcast', installing, () => ({
+        type: 'fluxappinstalling', ip: IP, name: 'TestApp', broadcastedAt: now,
+      }), (frames) => messageStore.storeBatchAppInstallingMessages(frames)],
+      ['an installing error broadcast', installErrors, () => ({
+        type: 'fluxappinstallingerror', ip: IP, name: 'TestApp', hash: specHash('h'), error: 'pull refused', broadcastedAt: now,
+      }), (frames) => messageStore.storeBatchAppInstallingErrorMessages(frames)],
+    ].forEach(([what, collection, dataOf, store]) => {
+      it(`keeps ${what}'s collateral and certificate, and it verifies as sync sends it`, async () => {
+        await store([frameOf(dataOf(), now, cert)]);
+
+        const row = await sentRow(collection, { 'data.ip': IP });
+        expect(row).to.include.keys(['version', 'timestamp', 'from', 'cert', 'signature', 'data']);
+        expect(row).to.not.have.property('pubKey');
+        const [verdict] = await fluxCommunicationUtils.verifyBroadcasts([row]);
+        expect(verdict).to.eql({ result: VerifyResult.OK });
+      });
+    });
+  });
 });
