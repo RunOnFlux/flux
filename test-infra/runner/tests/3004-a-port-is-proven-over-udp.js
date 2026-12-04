@@ -121,6 +121,8 @@ describe('a port is proven over UDP', function () {
         [BLOCKED]: { fluxapps: { appsPortCheck: APPS_PORT_CHECK } },
       },
     });
+    // Peered first, as a node always is: a node rejoins its peers when it restarts.
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     // the first boot writes userconfig.js (its identity); a node with an api port
     // in it verifies UPnP when it starts
     const upnp = env.clients[EVERY_OTHER];
