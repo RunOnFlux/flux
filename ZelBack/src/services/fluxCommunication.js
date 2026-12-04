@@ -1128,7 +1128,7 @@ async function verifyHandshakeFrame(msgObj, peerSocket) {
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
-  if (![VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND].includes(verifyResult)) noteBadMessage(peerSocket, verifyResult);
+  if (![VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
 
@@ -1333,6 +1333,11 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Its node dated it, and signed the date: the relay passed it on as sent.
     log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${signer}`);
+  } else if (verifyResult === VerifyResult.VERSION_NOT_IN_FORCE) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    // Neither taken nor passed on; the relay may have taken it in good faith.
+    log.warn(`Dropping a version 2 ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: version 2 is not in force yet`);
   } else {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);

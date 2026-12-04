@@ -1,28 +1,22 @@
-const config = require('config');
 
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const runtimeKey = require('../daemonService/runtimeKey');
-const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxCommunicationUtils = require('../fluxCommunicationUtils');
-const serviceHelper = require('../serviceHelper');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
 const fluxEventBus = require('./fluxEventBus');
 
-/**
- * Whether this node signs in the version 2 form: from the identity upgrade's
- * activation height, as fluxd reports it, where every fluxd on the chain
- * certifies; and once minimumFluxOSAllowedVersion is at least runtimeKeySignsFrom,
- * the first release that reads it, so every node it speaks to does.
- * @returns {boolean}
- */
 // Whether the last version 2 signer asked for could sign: the lapse of a
 // certificate is logged once, as it is first met.
 let certificateInLife = true;
 
+/**
+ * Whether this node signs in the version 2 form: while version 2 is in force
+ * (fluxCommunicationUtils.versionTwoInForce).
+ * @returns {boolean}
+ */
 function signsVersion2() {
-  return daemonServiceMiscRpcs.getIdentityUpgrade()?.active === true
-    && serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, config.runtimeKeySignsFrom);
+  return fluxCommunicationUtils.versionTwoInForce();
 }
 
 /**
