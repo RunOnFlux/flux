@@ -47,6 +47,8 @@ let operationBlocked = false;
 // hash sync finds every payment without a message.
 let paymentsToRequest = [];
 let isSynced = false;
+// Whether this run of the block processor has said it is at the tip (blocksProcessed).
+let tipReported = false;
 // The last block the explorer processed: the explorer's records hold the chain up
 // to it, so the next block must name its hash as parent. Null when no block has
 // been processed since the scanned height was last set without a hash.
@@ -592,6 +594,7 @@ async function processBlock(blockHeight) {
     // passed is run once, on that last block.
     isSynced = !(blockDataVerbose.confirmations >= 2);
     if (isSynced) {
+      tipReported = true;
       blockEmitter.emit('blocksProcessed', scannedHeight);
 
       if (globalState.dbReady && blockDataVerbose.height >= config.fluxapps.epochstart) {
@@ -1204,6 +1207,13 @@ async function pollForNewBlocks() {
 
     if (daemonHeight > scannedBlockHeight) return after(Step.block(scannedBlockHeight + 1));
 
+    // At the synced chain's tip with no block to process, as an explorer that starts
+    // at the tip is: said once, as a block processed at the tip says it.
+    if (!tipReported) {
+      tipReported = true;
+      isSynced = true;
+      blockEmitter.emit('blocksProcessed', scannedBlockHeight);
+    }
     return after(Step.poll(), POLL_INTERVAL_MS);
   } catch (error) {
     log.error(`Explorer poll error: ${error.message}`);
@@ -1264,6 +1274,7 @@ async function recoverAndRestart(restoreDatabase, deepRestore) {
  * @returns {Promise<{next: object, waitMs: number}>}
  */
 async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
+  tipReported = false;
   const syncWaitMs = untilDaemonSyncedMs();
   if (syncWaitMs) return after(Step.init(restoreDatabase, deepRestore), syncWaitMs);
   try {
