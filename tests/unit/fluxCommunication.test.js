@@ -3715,6 +3715,20 @@ describe('fluxCommunication tests', () => {
         });
       });
 
+      it('counts misdated broadcasts on their own, not as node lookup failures', async () => {
+        const { VerifyResult } = fluxCommunicationUtils;
+        fluxCommunicationUtils.verifyBroadcasts.callsFake(async () => [
+          { result: VerifyResult.MISDATED }, { result: VerifyResult.NODE_NOT_FOUND }, { result: VerifyResult.OK },
+        ]);
+        const info = sinon.stub(log, 'info');
+        const warn = sinon.stub(log, 'warn');
+
+        await respond('handleAppInstallingSyncResponse', 'fluxappinstallingsync', [broadcast(), broadcast(), broadcast()], true);
+
+        sinon.assert.calledWith(info, 'handleAppInstallingSyncResponse - Verified 1/3 broadcasts (1 node lookup failures, 1 misdated, 0 signature failures)');
+        sinon.assert.calledWith(warn, 'handleAppInstallingSyncResponse - 1 broadcasts failed node lookup');
+      });
+
       it('ends the appinstalling request when its store throws', async () => {
         messageStore.storeBatchAppInstallingMessages.rejects(new Error('operation exceeded time limit'));
 
