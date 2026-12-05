@@ -1126,7 +1126,7 @@ async function verifyHandshakeFrame(msgObj, peerSocket) {
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
-  if (![VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MISDATED].includes(verifyResult)) noteBadMessage(peerSocket, verifyResult);
+  if (![VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND].includes(verifyResult)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
 
