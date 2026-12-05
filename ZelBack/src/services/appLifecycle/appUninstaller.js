@@ -1092,12 +1092,10 @@ const removalsInFlight = new Map();
  * @param {boolean} endResponse - Whether to end response
  * @param {boolean} sendMessage - Whether to send message to network
  * @param {object} [options]
- * @param {object} [options.specifications] - The specification to remove the app by,
- *   used as given in place of the stored one
  * @param {object} [options.parent] - The operation this removal is a step of
  * @returns {Promise<string>} One of RemovalOutcome.
  */
-async function removeAppLocally(app, res, force = false, endResponse = true, sendMessage = false, { specifications = null, parent = null } = {}) {
+async function removeAppLocally(app, res, force = false, endResponse = true, sendMessage = false, { parent = null } = {}) {
   await fluxosTrial.settled();
   // Normalise to the bare identifier this function reasons about: a caller may
   // pass the flux-prefixed docker name (e.g. the syncthing flow), which would
@@ -1110,7 +1108,7 @@ async function removeAppLocally(app, res, force = false, endResponse = true, sen
   const callerLine = stack.split('\n')[2]?.trim();
   log.warn(`APP REMOVAL TRIGGERED: ${app} | force=${force} | sendMessage=${sendMessage} | caller: ${callerLine}`);
 
-  if (!app) return removeAppHolding(app, res, endResponse, sendMessage, { specifications, force });
+  if (!app) return removeAppHolding(app, res, endResponse, sendMessage, { force });
 
   const appName = app.includes('_') ? app.split('_')[1] : app;
   let inFlight = parent ? null : removalsInFlight.get(app);
@@ -1122,7 +1120,7 @@ async function removeAppLocally(app, res, force = false, endResponse = true, sen
   let ran = false;
   const removal = operationRegistry.submit(appName, 'remove', () => {
     ran = true;
-    return removeAppHolding(app, res, endResponse, sendMessage, { specifications, force, inFlight });
+    return removeAppHolding(app, res, endResponse, sendMessage, { force, inFlight });
   }, {
     owner: callerLine,
     target: app,
@@ -1182,12 +1180,11 @@ async function removeAppLocally(app, res, force = false, endResponse = true, sen
  * @param {boolean} endResponse - Whether to end response
  * @param {boolean} sendMessage - Whether to send message to network
  * @param {object} options
- * @param {object} [options.specifications] - As removeAppLocally's
  * @param {boolean} options.force - Force removal
  * @param {{announced: boolean}} [options.inFlight] - Told when the network is told
  * @returns {Promise<string>} One of RemovalOutcome.
  */
-async function removeAppHolding(app, res, endResponse, sendMessage, { specifications = null, force = false, inFlight = null }) {
+async function removeAppHolding(app, res, endResponse, sendMessage, { force = false, inFlight = null }) {
   // Names what this call marked as departing, and nothing else.
   let departingName = null;
   // Set once a teardown has begun: a failure from there on leaves the app part
@@ -1218,8 +1215,7 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { specificat
 
     const appsQuery = { name: appName };
     const appsProjection = {};
-    let appSpecifications = specifications
-      ?? await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
+    let appSpecifications = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
     if (!appSpecifications) {
       if (!force) {
         throw new AppNotFoundError();
@@ -1252,11 +1248,9 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { specificat
 
     let appId = dockerService.getAppIdentifier(app); // get app or app component identifier
 
-    if (!specifications) {
-      // do this temporarily - otherwise we have to move a bunch of functions around
-      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-      appSpecifications = specificationFormatter(appSpecifications);
-    }
+    // do this temporarily - otherwise we have to move a bunch of functions around
+    appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+    appSpecifications = specificationFormatter(appSpecifications);
 
     // Told before the teardown, which can take as long as deleting the volume: a
     // holder that counts this copy while it is being deleted could hand its own back
