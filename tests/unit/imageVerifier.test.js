@@ -647,6 +647,145 @@ describe('imageVerifier tests', () => {
     });
   });
 
+  describe('fetchImageConfigDigests tests', () => {
+    let axiosGetStub;
+
+    beforeEach(() => {
+      axiosGetStub = sinon.stub(serviceHelper, 'axiosGet');
+      sinon.stub(serviceHelper, 'axiosInstance').returns({ get: axiosGetStub, interceptors: { request: { use: sinon.stub() } } });
+    });
+
+    const index = 'sha256:d1db443d67e3c5247279a4e050dc9a0b600b63c45ee639f2c922570afa67df63';
+    const amd64 = 'sha256:01ac8f2c08746e20b29a3b4652954b7f5216481d932906849fb315e773a84d75';
+    const attestation = 'sha256:21d4872995ca8e285e8c17833f079be59ecc5e8ce1f7e582612b13144dfc9eab';
+    const config = 'sha256:8f7cf3812dba27c6e587cd5e1e38a3dfd10a345d8513fb89cda532e759265d9d';
+
+    it('returns the platform image config of an oci index and leaves its attestation out', async () => {
+      axiosGetStub.callsFake(async (url) => {
+        if (url === `runonflux/game/manifests/${index}`) {
+          return {
+            data: {
+              schemaVersion: 2,
+              mediaType: 'application/vnd.oci.image.index.v1+json',
+              manifests: [
+                { mediaType: 'application/vnd.oci.image.manifest.v1+json', digest: amd64, platform: { architecture: 'amd64', os: 'linux' } },
+                {
+                  mediaType: 'application/vnd.oci.image.manifest.v1+json',
+                  digest: attestation,
+                  platform: { architecture: 'unknown', os: 'unknown' },
+                  annotations: { 'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': amd64 },
+                },
+              ],
+            },
+          };
+        }
+        if (url === `runonflux/game/manifests/${amd64}`) {
+          return { data: { schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json', config: { digest: config }, layers: [] } };
+        }
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const result = await verifier.fetchImageConfigDigests(index);
+
+      expect(result).to.deep.equal([config]);
+      sinon.assert.calledTwice(axiosGetStub);
+      sinon.assert.neverCalledWith(axiosGetStub, `runonflux/game/manifests/${attestation}`);
+      expect(verifier.error).to.equal(false);
+    });
+
+    it('returns the config of a single image manifest without another request', async () => {
+      axiosGetStub.resolves({
+        data: { schemaVersion: 2, mediaType: 'application/vnd.docker.distribution.manifest.v2+json', config: { digest: config }, layers: [] },
+      });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const result = await verifier.fetchImageConfigDigests('latest');
+
+      expect(result).to.deep.equal([config]);
+      sinon.assert.calledOnceWithExactly(axiosGetStub, 'runonflux/game/manifests/latest');
+    });
+
+    it('returns one config per platform of a manifest list, a second apart', async () => {
+      const clock = sinon.useFakeTimers();
+      const arm64 = 'sha256:aaaa';
+      axiosGetStub.callsFake(async (url) => {
+        if (url === `runonflux/game/manifests/${index}`) {
+          return {
+            data: {
+              schemaVersion: 2,
+              mediaType: 'application/vnd.docker.distribution.manifest.list.v2+json',
+              manifests: [
+                { digest: amd64, platform: { architecture: 'amd64', os: 'linux' } },
+                { digest: arm64, platform: { architecture: 'arm64', os: 'linux' } },
+              ],
+            },
+          };
+        }
+        if (url === `runonflux/game/manifests/${amd64}`) return { data: { config: { digest: config } } };
+        if (url === `runonflux/game/manifests/${arm64}`) return { data: { config: { digest: 'sha256:armconfig' } } };
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const promise = verifier.fetchImageConfigDigests(index);
+      await clock.tickAsync(1000);
+      const result = await promise;
+
+      expect(result).to.deep.equal([config, 'sha256:armconfig']);
+      sinon.assert.calledThrice(axiosGetStub);
+    });
+
+    it('reads only the platform image of the architecture asked for', async () => {
+      axiosGetStub.callsFake(async (url) => {
+        if (url === `runonflux/game/manifests/${index}`) {
+          return {
+            data: {
+              schemaVersion: 2,
+              mediaType: 'application/vnd.oci.image.index.v1+json',
+              manifests: [
+                { digest: 'sha256:arm', platform: { architecture: 'arm64', os: 'linux' } },
+                { digest: amd64, platform: { architecture: 'amd64', os: 'linux' } },
+              ],
+            },
+          };
+        }
+        if (url === `runonflux/game/manifests/${amd64}`) return { data: { config: { digest: config } } };
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const result = await verifier.fetchImageConfigDigests(index, { architecture: 'amd64' });
+
+      expect(result).to.deep.equal([config]);
+      sinon.assert.calledTwice(axiosGetStub);
+    });
+
+    it('returns null and keeps the error when the registry refuses', async () => {
+      axiosGetStub.callsFake(async () => {
+        const error = new Error('Request failed with status code 404');
+        error.code = 'ERR_BAD_REQUEST';
+        error.response = { status: 404, statusText: 'Not Found', headers: {} };
+        throw error;
+      });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const result = await verifier.fetchImageConfigDigests(index);
+
+      expect(result).to.equal(null);
+      expect(verifier.error).to.equal(true);
+    });
+
+    it('returns null for a media type that is not an image', async () => {
+      axiosGetStub.resolves({ data: { schemaVersion: 2, mediaType: 'application/vnd.example+json' } });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const result = await verifier.fetchImageConfigDigests(index);
+
+      expect(result).to.equal(null);
+    });
+  });
+
   describe('errorMeta tests', () => {
     let axiosInstanceStub;
     // eslint-disable-next-line no-unused-vars
