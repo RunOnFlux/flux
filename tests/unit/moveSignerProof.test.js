@@ -226,6 +226,16 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
       sinon.assert.notCalled(reads);
     });
 
+    it('is refused as misdated, without reading the record, when the chain moved its node but its broadcastedAt is ahead of the clock skew', async () => {
+      await confirmed(OLD);
+      listed(NEW, await confirmed(NEW));
+      const reads = sinon.spy(fluxnodeAddressRecord, 'movedBetween');
+      const ahead = Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS + MINUTE;
+
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move(OLD, NEW, { broadcastedAt: ahead }))).to.equal(VerifyResult.MISDATED);
+      sinon.assert.notCalled(reads);
+    });
+
     it('is proved once the signature checker given accepts it', async () => {
       await confirmed(OLD);
       listed(NEW, await confirmed(NEW));
