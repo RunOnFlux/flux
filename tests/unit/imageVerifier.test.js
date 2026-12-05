@@ -776,6 +776,21 @@ describe('imageVerifier tests', () => {
       expect(verifier.error).to.equal(true);
     });
 
+    it('tells an index without a mediaType in its body by its shape', async () => {
+      axiosGetStub.callsFake(async (url) => {
+        if (url === `runonflux/game/manifests/${index}`) {
+          return { data: { schemaVersion: 2, manifests: [{ digest: amd64, platform: { architecture: 'amd64', os: 'linux' } }] } };
+        }
+        if (url === `runonflux/game/manifests/${amd64}`) return { data: { schemaVersion: 2, config: { digest: config }, layers: [] } };
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const verifier = new ImageVerifier('runonflux/game:latest');
+      const result = await verifier.fetchImageConfigDigests(index);
+
+      expect(result).to.deep.equal([config]);
+    });
+
     it('returns null for a media type that is not an image', async () => {
       axiosGetStub.resolves({ data: { schemaVersion: 2, mediaType: 'application/vnd.example+json' } });
 

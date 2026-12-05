@@ -585,7 +585,12 @@ class ImageVerifier {
     const configOf = (manifest) => (manifest && manifest.config && typeof manifest.config.digest === 'string'
       ? manifest.config.digest : null);
 
-    switch (top.mediaType) {
+    // OCI only says SHOULD for mediaType in the body: without it, the shape tells.
+    let kind = top.mediaType;
+    if (!kind && Array.isArray(top.manifests)) kind = 'application/vnd.oci.image.index.v1+json';
+    if (!kind && top.config) kind = 'application/vnd.oci.image.manifest.v1+json';
+
+    switch (kind) {
       case 'application/vnd.oci.image.manifest.v1+json':
       case 'application/vnd.docker.distribution.manifest.v2+json': {
         const digest = configOf(top);

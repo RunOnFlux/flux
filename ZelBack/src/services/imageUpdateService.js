@@ -211,10 +211,23 @@ async function getRemoteManifestDigest(repotag, repoauth, specVersion, appName) 
 }
 
 // Remote digests already found to name the very image a container runs, by
-// container: { imageId, digests }. A tag republished with identical content
+// container: { appName, imageId, digests }. A tag republished with identical content
 // keeps a new digest that docker never recorded (nothing pulled it), so without
 // this every cycle would read the registry's configs again to learn the same.
 const sameImageDigests = new Map();
+// A tag is republished a few times at most between two real updates; past this
+// the oldest digest learned is forgotten (and read again if it ever comes back).
+const SAME_IMAGE_DIGESTS_KEPT = 8;
+
+/**
+ * Forgets what was learned for containers of apps no longer installed here.
+ * @param {Set<string>} installedAppNames Names of the apps installed now
+ */
+function pruneSameImageDigests(installedAppNames) {
+  [...sameImageDigests.entries()].forEach(([containerName, entry]) => {
+    if (!installedAppNames.has(entry.appName)) sameImageDigests.delete(containerName);
+  });
+}
 
 // The registry's name for this node's architecture. FluxOS runs on the node
 // itself, so its own process architecture is the node's.
@@ -227,12 +240,13 @@ const NODE_ARCHITECTURE = { x64: 'amd64', arm64: 'arm64' }[process.arch] || null
  * Redeploying onto it would pull the image the node has and restart the app for
  * nothing.
  * @param {string} containerName Full container name
+ * @param {string} appName Application name
  * @param {{id: string}} localImage The container's image
  * @param {string} remoteDigest The digest the tag names now
  * @param {ImageVerifier} verifier A verifier for the tag's repository
  * @returns {Promise<{rateLimited: boolean, same: boolean}>} Whether it is the same image
  */
-async function isSameImage(containerName, localImage, remoteDigest, verifier) {
+async function isSameImage(containerName, appName, localImage, remoteDigest, verifier) {
   const known = sameImageDigests.get(containerName);
   if (known && known.imageId === localImage.id && known.digests.has(remoteDigest)) {
     return { rateLimited: false, same: true };
@@ -252,8 +266,9 @@ async function isSameImage(containerName, localImage, remoteDigest, verifier) {
     return { rateLimited: false, same: false };
   }
 
-  const entry = known && known.imageId === localImage.id ? known : { imageId: localImage.id, digests: new Set() };
+  const entry = known && known.imageId === localImage.id ? known : { appName, imageId: localImage.id, digests: new Set() };
   entry.digests.add(remoteDigest);
+  if (entry.digests.size > SAME_IMAGE_DIGESTS_KEPT) entry.digests.delete(entry.digests.values().next().value);
   sameImageDigests.set(containerName, entry);
   return { rateLimited: false, same: true };
 }
@@ -293,10 +308,12 @@ async function checkContainerForUpdate(containerName, label, repotag, repoauth, 
     return { rateLimited: false, update: null };
   }
 
-  const sameImage = await isSameImage(containerName, localImage, remoteResult.digest, remoteResult.verifier);
+  // A limit or an error while reading the configs leaves it unknown whether the
+  // tag still names this image: redeploy, as this check did before it could tell.
+  // The next HEAD meets the same limit and ends the cycle there.
+  const sameImage = await isSameImage(containerName, appName, localImage, remoteResult.digest, remoteResult.verifier);
   if (sameImage.rateLimited) {
-    log.warn(`Rate limited while reading the image configs of ${repotag}`);
-    return { rateLimited: true, update: null };
+    log.warn(`Rate limited while reading the image configs of ${repotag}; treating ${remoteResult.digest} as an update`);
   }
   if (sameImage.same) {
     log.info(`${label}: ${repotag} moved to ${remoteResult.digest}, which is the image already running (${localImage.id}); no redeploy`);
@@ -435,6 +452,7 @@ async function checkForImageUpdates() {
       log.warn(`Skipping image update checks for undecryptable apps: ${unreadable.map((app) => app.name).join(', ')}`);
     }
     log.info(`Checking ${apps.length} installed apps for image updates`);
+    pruneSameImageDigests(new Set(installedAppsResponse.data.map((app) => app.name)));
 
     let updatesTriggered = 0;
     let appsChecked = 0;
@@ -539,6 +557,7 @@ module.exports = {
   getLocalImage,
   getRemoteManifestDigest,
   isSameImage,
+  resetSameImageDigests: () => sameImageDigests.clear(),
   checkAppForUpdates,
   triggerAppUpdate,
 };
