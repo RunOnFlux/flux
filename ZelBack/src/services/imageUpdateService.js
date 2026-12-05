@@ -92,20 +92,27 @@ async function removeWatchtowerContainer() {
 }
 
 /**
- * Gets the local image digest for a container.
+ * Gets the image of a container: its id and every registry digest it is known by.
+ *
+ * One image id can carry several RepoDigests: a registry can publish the same
+ * image under a new manifest (an index rebuilt with a fresh attestation, a
+ * re-push, a copy under another name), and each pull that resolves to the
+ * same id appends its digest to the list in pull order. Any one of them names
+ * this image, so the list is returned whole - comparing only the first one
+ * makes an image that is already current look outdated forever, and every
+ * check then soft redeploys the app.
  * @param {string} containerName Full container name (e.g., 'fluxMyApp' or 'fluxweb_MyApp')
- * @returns {Promise<string|null>} The image digest (sha256:xxx) or null if not found
+ * @returns {Promise<{id: string, digests: string[]}|null>} The image id and its digests
+ *   (sha256:xxx), or null if the image has no digest
  */
-async function getLocalImageDigest(containerName) {
+async function getLocalImage(containerName) {
   try {
-    // Inspect the container to get the image ID
     const containerInfo = await dockerService.dockerContainerInspect(containerName);
     if (!containerInfo || !containerInfo.Image) {
       log.warn(`Container ${containerName} not found or has no image`);
       return null;
     }
 
-    // Get the image digest from RepoDigests
     const images = await dockerService.dockerListImages();
     const containerImage = images.find((img) => img.Id === containerInfo.Image);
 
@@ -115,21 +122,59 @@ async function getLocalImageDigest(containerName) {
     }
 
     // RepoDigests contains entries like "repo@sha256:xxx"
-    if (containerImage.RepoDigests && containerImage.RepoDigests.length > 0) {
-      // Extract digest from format "repo@sha256:xxx"
-      const repoDigest = containerImage.RepoDigests[0];
-      const digestMatch = repoDigest.match(/@(sha256:[a-f0-9]+)$/);
-      if (digestMatch) {
-        return digestMatch[1];
-      }
-    }
+    const digests = [];
+    (containerImage.RepoDigests || []).forEach((repoDigest) => {
+      const digestMatch = typeof repoDigest === 'string' && repoDigest.match(/@(sha256:[a-f0-9]+)$/);
+      if (digestMatch && !digests.includes(digestMatch[1])) digests.push(digestMatch[1]);
+    });
+
+    if (digests.length) return { id: containerImage.Id, digests };
 
     log.warn(`No RepoDigests found for container ${containerName}`);
     return null;
   } catch (error) {
-    log.warn(`Error getting local image digest for ${containerName}: ${error.message}`);
+    log.warn(`Error getting local image digests for ${containerName}: ${error.message}`);
     return null;
   }
+}
+
+/**
+ * Builds an ImageVerifier for an app's image, with the app's registry credentials.
+ * @param {string} repotag Image tag (e.g., 'nginx:latest')
+ * @param {string|null} repoauth Authentication string (encrypted for v7, plain for v8+)
+ * @param {number} specVersion Application specification version
+ * @param {string} appName Application name (for credential caching)
+ * @returns {Promise<{error: string|null, verifier: ImageVerifier|null}>} The verifier, or why there is none
+ */
+async function createVerifier(repotag, repoauth, specVersion, appName) {
+  const verifierOptions = {};
+
+  // Get credentials if authentication is required
+  if (repoauth && specVersion >= 7) {
+    try {
+      const credentials = await registryCredentialHelper.getCredentials(
+        repotag,
+        repoauth,
+        specVersion,
+        appName,
+      );
+      if (credentials) {
+        verifierOptions.credentials = credentials;
+      }
+    } catch (credError) {
+      log.warn(`Failed to get credentials for ${appName}/${repotag}: ${credError.message}`);
+      return { error: 'credentials_failed', verifier: null };
+    }
+  }
+
+  const verifier = new ImageVerifier(repotag, verifierOptions);
+
+  if (verifier.parseError) {
+    log.warn(`Failed to parse image tag ${repotag}: ${verifier.errorDetail}`);
+    return { error: 'parse_error', verifier: null };
+  }
+
+  return { error: null, verifier };
 }
 
 /**
@@ -138,36 +183,13 @@ async function getLocalImageDigest(containerName) {
  * @param {string|null} repoauth Authentication string (encrypted for v7, plain for v8+)
  * @param {number} specVersion Application specification version
  * @param {string} appName Application name (for credential caching)
- * @returns {Promise<{error: string|null, digest: string|null}>} Result object with error and digest
+ * @returns {Promise<{error: string|null, digest: string|null, verifier: ImageVerifier|null}>} Result
+ *   object with error and digest, and the verifier that asked (to ask the same registry more)
  */
 async function getRemoteManifestDigest(repotag, repoauth, specVersion, appName) {
   try {
-    const verifierOptions = {};
-
-    // Get credentials if authentication is required
-    if (repoauth && specVersion >= 7) {
-      try {
-        const credentials = await registryCredentialHelper.getCredentials(
-          repotag,
-          repoauth,
-          specVersion,
-          appName,
-        );
-        if (credentials) {
-          verifierOptions.credentials = credentials;
-        }
-      } catch (credError) {
-        log.warn(`Failed to get credentials for ${appName}/${repotag}: ${credError.message}`);
-        return { error: 'credentials_failed', digest: null };
-      }
-    }
-
-    const verifier = new ImageVerifier(repotag, verifierOptions);
-
-    if (verifier.parseError) {
-      log.warn(`Failed to parse image tag ${repotag}: ${verifier.errorDetail}`);
-      return { error: 'parse_error', digest: null };
-    }
+    const { error, verifier } = await createVerifier(repotag, repoauth, specVersion, appName);
+    if (error) return { error, digest: null, verifier: null };
 
     const digest = await verifier.fetchManifestDigestOnly();
 
@@ -175,17 +197,138 @@ async function getRemoteManifestDigest(repotag, repoauth, specVersion, appName) 
       const { errorMeta } = verifier;
       if (errorMeta && errorMeta.errorType === 'rate_limit') {
         log.warn(`Rate limited while checking ${repotag}`);
-        return { error: 'rate_limited', digest: null };
+        return { error: 'rate_limited', digest: null, verifier: null };
       }
       log.warn(`Failed to fetch manifest digest for ${repotag}: ${verifier.errorDetail}`);
-      return { error: 'fetch_failed', digest: null };
+      return { error: 'fetch_failed', digest: null, verifier: null };
     }
 
-    return { error: null, digest };
+    return { error: null, digest, verifier };
   } catch (error) {
     log.warn(`Error getting remote manifest digest for ${repotag}: ${error.message}`);
-    return { error: 'exception', digest: null };
+    return { error: 'exception', digest: null, verifier: null };
   }
+}
+
+// Remote digests already found to name the very image a container runs, by
+// container: { appName, imageId, digests }. A tag republished with identical content
+// keeps a new digest that docker never recorded (nothing pulled it), so without
+// this every cycle would read the registry's configs again to learn the same.
+const sameImageDigests = new Map();
+// A tag is republished a few times at most between two real updates; past this
+// the oldest digest learned is forgotten (and read again if it ever comes back).
+const SAME_IMAGE_DIGESTS_KEPT = 8;
+
+/**
+ * Forgets what was learned for containers of apps no longer installed here.
+ * @param {Set<string>} installedAppNames Names of the apps installed now
+ */
+function pruneSameImageDigests(installedAppNames) {
+  [...sameImageDigests.entries()].forEach(([containerName, entry]) => {
+    if (!installedAppNames.has(entry.appName)) sameImageDigests.delete(containerName);
+  });
+}
+
+// The registry's name for this node's architecture. FluxOS runs on the node
+// itself, so its own process architecture is the node's.
+const NODE_ARCHITECTURE = { x64: 'amd64', arm64: 'arm64' }[process.arch] || null;
+
+/**
+ * Whether a remote digest names the image a container already runs: the same
+ * image republished under a new manifest (a fresh index or attestation) has a
+ * new digest but the same config, and the config digest is the image's id.
+ * Redeploying onto it would pull the image the node has and restart the app for
+ * nothing.
+ * @param {string} containerName Full container name
+ * @param {string} appName Application name
+ * @param {{id: string}} localImage The container's image
+ * @param {string} remoteDigest The digest the tag names now
+ * @param {ImageVerifier} verifier A verifier for the tag's repository
+ * @returns {Promise<{rateLimited: boolean, same: boolean}>} Whether it is the same image
+ */
+async function isSameImage(containerName, appName, localImage, remoteDigest, verifier) {
+  const known = sameImageDigests.get(containerName);
+  if (known && known.imageId === localImage.id && known.digests.has(remoteDigest)) {
+    return { rateLimited: false, same: true };
+  }
+
+  try {
+    const configDigests = await verifier.fetchImageConfigDigests(remoteDigest, { architecture: NODE_ARCHITECTURE });
+    if (verifier.error) {
+      const { errorMeta } = verifier;
+      if (errorMeta && errorMeta.errorType === 'rate_limit') return { rateLimited: true, same: false };
+      log.warn(`Could not read the image configs of ${remoteDigest} for ${containerName}: ${verifier.errorDetail}`);
+      return { rateLimited: false, same: false };
+    }
+    if (!configDigests || !configDigests.includes(localImage.id)) return { rateLimited: false, same: false };
+  } catch (error) {
+    log.warn(`Error reading the image configs of ${remoteDigest} for ${containerName}: ${error.message}`);
+    return { rateLimited: false, same: false };
+  }
+
+  const entry = known && known.imageId === localImage.id ? known : { appName, imageId: localImage.id, digests: new Set() };
+  entry.digests.add(remoteDigest);
+  if (entry.digests.size > SAME_IMAGE_DIGESTS_KEPT) entry.digests.delete(entry.digests.values().next().value);
+  sameImageDigests.set(containerName, entry);
+  return { rateLimited: false, same: true };
+}
+
+/**
+ * Compares one container's image with its tag in the registry.
+ * @param {string} containerName Full container name
+ * @param {string} label App name, or app/component, for the log
+ * @param {string} repotag Image tag of the container
+ * @param {string|null} repoauth Registry authentication
+ * @param {number} specVersion Application specification version
+ * @param {string} appName Application name (for credential caching)
+ * @returns {Promise<{rateLimited: boolean, update: object|null}>} The update found, if any
+ */
+async function checkContainerForUpdate(containerName, label, repotag, repoauth, specVersion, appName) {
+  const localImage = await getLocalImage(containerName);
+
+  if (!localImage) {
+    log.debug(`Could not get local digest for ${label}, skipping`);
+    return { rateLimited: false, update: null };
+  }
+
+  const remoteResult = await getRemoteManifestDigest(repotag, repoauth || null, specVersion, appName);
+
+  if (remoteResult.error === 'rate_limited') {
+    return { rateLimited: true, update: null };
+  }
+
+  if (!remoteResult.digest) {
+    log.warn(`Could not get remote digest for ${label}, skipping`);
+    return { rateLimited: false, update: null };
+  }
+
+  // The tag still names this image when its digest is any of the image's
+  // digests, not only the first one docker recorded.
+  if (localImage.digests.includes(remoteResult.digest)) {
+    return { rateLimited: false, update: null };
+  }
+
+  // A limit or an error while reading the configs leaves it unknown whether the
+  // tag still names this image: redeploy, as this check did before it could tell.
+  // The next HEAD meets the same limit and ends the cycle there.
+  const sameImage = await isSameImage(containerName, appName, localImage, remoteResult.digest, remoteResult.verifier);
+  if (sameImage.rateLimited) {
+    log.warn(`Rate limited while reading the image configs of ${repotag}; treating ${remoteResult.digest} as an update`);
+  }
+  if (sameImage.same) {
+    log.info(`${label}: ${repotag} moved to ${remoteResult.digest}, which is the image already running (${localImage.id}); no redeploy`);
+    return { rateLimited: false, update: null };
+  }
+
+  log.info(`Update available for ${label}: ${localImage.digests.join(', ')} -> ${remoteResult.digest}`);
+  return {
+    rateLimited: false,
+    update: {
+      repotag,
+      localDigests: localImage.digests,
+      remoteDigest: remoteResult.digest,
+    },
+  };
 }
 
 /**
@@ -199,40 +342,23 @@ async function checkAppForUpdates(appSpec) {
   try {
     // Handle v1-v3 apps (single container)
     if (appSpec.version < 4) {
-      const containerName = dockerService.getAppIdentifier(appSpec.name);
-      const localDigest = await getLocalImageDigest(containerName);
-
-      if (!localDigest) {
-        log.debug(`Could not get local digest for ${appSpec.name}, skipping`);
-        return result;
-      }
-
-      const remoteResult = await getRemoteManifestDigest(
+      const checked = await checkContainerForUpdate(
+        dockerService.getAppIdentifier(appSpec.name),
+        appSpec.name,
         appSpec.repotag,
-        appSpec.repoauth || null,
+        appSpec.repoauth,
         appSpec.version,
         appSpec.name,
       );
 
-      if (remoteResult.error === 'rate_limited') {
+      if (checked.rateLimited) {
         result.rateLimited = true;
         return result;
       }
 
-      if (!remoteResult.digest) {
-        log.warn(`Could not get remote digest for ${appSpec.name}, skipping`);
-        return result;
-      }
-
-      if (localDigest !== remoteResult.digest) {
-        log.info(`Update available for ${appSpec.name}: ${localDigest} -> ${remoteResult.digest}`);
+      if (checked.update) {
         result.needsUpdate = true;
-        result.components.push({
-          name: appSpec.name,
-          repotag: appSpec.repotag,
-          localDigest,
-          remoteDigest: remoteResult.digest,
-        });
+        result.components.push({ name: appSpec.name, ...checked.update });
       }
 
       return result;
@@ -247,45 +373,24 @@ async function checkAppForUpdates(appSpec) {
     // eslint-disable-next-line no-restricted-syntax
     for (const component of appSpec.compose) {
       // Container naming: flux{componentName}_{appName}
-      const containerName = `${dockerService.getAppIdentifier(component.name)}_${appSpec.name}`;
-
       // eslint-disable-next-line no-await-in-loop
-      const localDigest = await getLocalImageDigest(containerName);
-
-      if (!localDigest) {
-        log.debug(`Could not get local digest for ${appSpec.name}/${component.name}, skipping component`);
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-
-      // eslint-disable-next-line no-await-in-loop
-      const remoteResult = await getRemoteManifestDigest(
+      const checked = await checkContainerForUpdate(
+        `${dockerService.getAppIdentifier(component.name)}_${appSpec.name}`,
+        `${appSpec.name}/${component.name}`,
         component.repotag,
-        component.repoauth || null,
+        component.repoauth,
         appSpec.version,
         appSpec.name,
       );
 
-      if (remoteResult.error === 'rate_limited') {
+      if (checked.rateLimited) {
         result.rateLimited = true;
         return result;
       }
 
-      if (!remoteResult.digest) {
-        log.warn(`Could not get remote digest for ${appSpec.name}/${component.name}, skipping component`);
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-
-      if (localDigest !== remoteResult.digest) {
-        log.info(`Update available for ${appSpec.name}/${component.name}: ${localDigest} -> ${remoteResult.digest}`);
+      if (checked.update) {
         result.needsUpdate = true;
-        result.components.push({
-          name: component.name,
-          repotag: component.repotag,
-          localDigest,
-          remoteDigest: remoteResult.digest,
-        });
+        result.components.push({ name: component.name, ...checked.update });
       }
 
       // Add delay between component checks for rate limiting
@@ -347,6 +452,7 @@ async function checkForImageUpdates() {
       log.warn(`Skipping image update checks for undecryptable apps: ${unreadable.map((app) => app.name).join(', ')}`);
     }
     log.info(`Checking ${apps.length} installed apps for image updates`);
+    pruneSameImageDigests(new Set(installedAppsResponse.data.map((app) => app.name)));
 
     let updatesTriggered = 0;
     let appsChecked = 0;
@@ -448,8 +554,10 @@ module.exports = {
   stopImageUpdateService,
   checkForImageUpdates,
   // Exported for testing
-  getLocalImageDigest,
+  getLocalImage,
   getRemoteManifestDigest,
+  isSameImage,
+  resetSameImageDigests: () => sameImageDigests.clear(),
   checkAppForUpdates,
   triggerAppUpdate,
 };
