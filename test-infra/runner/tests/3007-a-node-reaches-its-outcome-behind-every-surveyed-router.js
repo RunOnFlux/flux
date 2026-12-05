@@ -61,6 +61,8 @@ describe('a node reaches its outcome behind every surveyed router', function () 
         upnp: { renewalTestLeaseS: RENEWAL_TEST_LEASE_S },
       },
     });
+    // Peered first, as a node always is: a node rejoins its peers when it restarts.
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     // the first boot writes userconfig.js; a node with an api port in it verifies UPnP when
     // it starts
     await waitForBootSettled(env.clients[NODE]);

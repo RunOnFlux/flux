@@ -1,6 +1,24 @@
+
 const fluxNetworkHelper = require('../fluxNetworkHelper');
+const runtimeKey = require('../daemonService/runtimeKey');
+const fluxCommunicationUtils = require('../fluxCommunicationUtils');
+const versionTwo = require('./versionTwo');
 const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
+const fluxEventBus = require('./fluxEventBus');
+
+// Whether the last version 2 signer asked for could sign: the lapse of a
+// certificate is logged once, as it is first met.
+let certificateInLife = true;
+
+/**
+ * Whether this node signs in the version 2 form: while version 2 is in force
+ * (utils/versionTwo).
+ * @returns {boolean}
+ */
+function signsVersion2() {
+  return versionTwo.inForce();
+}
 
 /**
  * This node's identity, ready to sign - or nothing, when it has none to hand.
@@ -21,25 +39,99 @@ const log = require('../../lib/log');
  * answers null and its callers say so; a key that exists is not the same as a
  * signing operation that worked.
  *
- * @param {string} [privatekey] - an explicit key, otherwise the daemon config's
- * @returns {Promise<{pubKey: string, sign: (message: string) => string|null}|null>}
+ * Two forms. Version 2, where fluxd has certified this FluxOS's runtime key and
+ * the network reads the form: the runtime key signs, and the message names the
+ * node by its collateral and carries the certificate. Such a node signs with
+ * nothing else, so past its certificate's expiry the answer is nothing. Version 1
+ * everywhere else: the node key of the daemon config signs, and the message
+ * carries its public half.
+ *
+ * `sender` is what a signed body carries to say who signed it.
+ *
+ * @param {string} [privatekey] - an explicit node key, otherwise this node's
+ * @returns {Promise<
+ *   {version: 1, pubKey: string, sender: {pubKey: string}, sign: (message: string) => Promise<string|null>}
+ *   |{version: 2, from: string, cert: string, sender: {version: 2, from: string, cert: string}, sign: (message: string) => Promise<string|null>}
+ *   |null>}
  */
 async function nodeSigner(privatekey) {
-  const pubKey = await fluxNetworkHelper.getFluxNodePublicKey(privatekey);
-  const privKey = await fluxNetworkHelper.getFluxNodePrivateKey(privatekey);
+  if (!privatekey && runtimeKey.certified() && signsVersion2()) {
+    const certified = runtimeKey.signer();
+    if (!certified) {
+      fluxEventBus.count('signer:version', 'none');
+      if (certificateInLife) log.warn('nodeSigner - this node cannot sign as itself until fluxd certifies its key again: its certificate has expired');
+      certificateInLife = false;
+      return null;
+    }
+    certificateInLife = true;
+    const { from, cert } = certified;
+    fluxEventBus.count('signer:version', '2');
+    return {
+      version: 2,
+      from,
+      cert,
+      sender: { version: 2, from, cert },
+      sign: async (message) => {
+        const signature = certified.sign(message);
+        return typeof signature === 'string' && signature ? signature : null;
+      },
+    };
+  }
 
-  if (!pubKey || typeof pubKey !== 'string' || !privKey || typeof privKey !== 'string') {
+  const privKey = await fluxNetworkHelper.getFluxNodePrivateKey(privatekey);
+  const pubKey = privKey && typeof privKey === 'string' ? await fluxNetworkHelper.getFluxNodePublicKey(privKey) : null;
+
+  if (!pubKey || typeof pubKey !== 'string') {
     log.warn('nodeSigner - this node cannot sign as itself; its key is unavailable');
     return null;
   }
 
+  fluxEventBus.count('signer:version', '1');
   return {
+    version: 1,
     pubKey,
-    sign: (message) => {
+    sender: { pubKey },
+    sign: async (message) => {
       const signature = verificationHelper.signMessage(message, privKey);
       return typeof signature === 'string' && signature ? signature : null;
     },
   };
 }
 
-module.exports = { nodeSigner };
+/**
+ * What a request to the node at `socketAddress` carries to say who signed it.
+ * In version 2 that names the recipient too, by its collateral (`to`), so the
+ * request is good at no other node.
+ * @param {object} signer From nodeSigner.
+ * @param {string} socketAddress The node being asked.
+ * @returns {Promise<object|null>} Null when the signer is version 2 and the list
+ *   shows no node at `socketAddress`.
+ */
+async function senderTo(signer, socketAddress) {
+  if (signer.version !== 2) return signer.sender;
+  const to = await fluxCommunicationUtils.collateralAt(socketAddress);
+  return to ? { ...signer.sender, to } : null;
+}
+
+/**
+ * `fields` as a request this node signs for the node at `socketAddress`: the
+ * fields, then who signed it and, in version 2, who it is for, then the
+ * signature over all of that as JSON. What says who signed comes after the
+ * fields, so no field takes its place.
+ * @param {object} signer From nodeSigner.
+ * @param {string} socketAddress The node being asked.
+ * @param {object} fields What the request carries.
+ * @returns {Promise<object|null>} Null when the signer is version 2 and the list
+ *   shows no node at `socketAddress`, or the signature fails.
+ */
+async function signedRequestTo(signer, socketAddress, fields) {
+  const sender = await senderTo(signer, socketAddress);
+  if (!sender) return null;
+  const request = { ...fields, ...sender };
+  const signature = await signer.sign(JSON.stringify(request));
+  return signature ? { ...request, signature } : null;
+}
+
+module.exports = {
+  nodeSigner, senderTo, signedRequestTo, signsVersion2,
+};

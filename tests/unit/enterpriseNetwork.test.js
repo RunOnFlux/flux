@@ -5,6 +5,7 @@ const proxyquire = require('proxyquire').noCallThru();
 // Listeners enterpriseNetwork registers with policyStore, so a test can fire the bundle
 // event without reaching into the module.
 const bundleListeners = [];
+const nodeKeyListeners = [];
 
 const MODULE_PATH = '../../ZelBack/src/services/utils/enterpriseNetwork';
 
@@ -56,6 +57,7 @@ function loadModule(overrides = {}) {
   };
 
   bundleListeners.length = 0;
+  nodeKeyListeners.length = 0;
   const stubs = {
     config: overrides.config || defaultConfig,
     './enterpriseConfig': overrides.enterpriseConfig || {
@@ -70,6 +72,10 @@ function loadModule(overrides = {}) {
     },
     '../fluxNetworkHelper': overrides.fluxNetworkHelper || {
       getFluxNodePublicKey: sinon.stub().resolves('pubA'),
+    },
+    // Captured so a test can report another node key the way fluxd's status does.
+    '../daemonService/daemonNodeKey': {
+      onChange: (listener) => { nodeKeyListeners.push(listener); },
     },
     './appConstants': overrides.appConstants || {
       localAppsInformation: 'zelappsinformation',
@@ -298,6 +304,20 @@ describe('enterpriseNetwork', () => {
       });
       await m.scheduleIdentityResolution({ retryDelayMs: 1000 });
       expect(m.getCachedEnterpriseIdentity()).to.equal(true);
+    });
+
+    it('resolves again under the key fluxd reports next', async () => {
+      const getPubKey = sinon.stub().resolves('pubA');
+      const { module: m } = loadModule({ fluxNetworkHelper: { getFluxNodePublicKey: getPubKey } });
+      await m.scheduleIdentityResolution({ retryDelayMs: 1000 });
+      expect(m.getCachedAllowedOwnersForNode()).to.deep.equal(NODE_OWNER_MAP.pubA);
+
+      getPubKey.resolves('pubOther');
+      nodeKeyListeners.forEach((listener) => listener());
+      await clock.tickAsync(0);
+
+      expect(m.getCachedEnterpriseIdentity()).to.equal(false);
+      expect(m.getCachedAllowedOwnersForNode()).to.deep.equal([]);
     });
 
     it('resolves on the bundle arriving, without waiting out the retry', async () => {

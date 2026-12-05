@@ -245,6 +245,12 @@ const runLabels = () => (RUN_LABEL ? { 'flux-e2e-run': RUN_LABEL } : {});
 // the default keeps single-branch use exactly as it was.
 const IMAGE_TAG = process.env.FLUX_E2E_TAG || 'latest';
 
+// Whether a node's FluxOS is the build under test: the image it booted, or the one it
+// was last upgraded to. A node on a release answers none of what this build added.
+function markBuild(client, node) {
+  Object.defineProperty(client, 'runsBuildUnderTest', { get: () => node.imageTag === IMAGE_TAG, enumerable: true });
+}
+
 const image = (name) => `${name}:${IMAGE_TAG}`;
 
 const NODE_IMAGE = 'flux-e2e-fluxos-01';
@@ -1137,6 +1143,15 @@ export async function createTestEnv({
   // route through routersim, which the fleet then runs at subnet.router as their router
   // (controlled through framework/upnpd-control.js); FluxOS is given its socket.
   upnpdNodes = [],
+  // Nodes whose fluxd certifies FluxOS's runtime key (certifyruntimekey), by node
+  // index, as fluxd does from the identity release. A node beside a fluxd that does
+  // not signs with its configured key. Each node's certificate is its listed node
+  // key's (framework/daemon-control.js setPendingNodeKey, bringNodeKeyIntoForce).
+  certifyingNodes = [],
+  // Certifying nodes whose fluxd refuses to certify, as one whose key store will not
+  // sign does: of the identity release, so it reports the identity upgrade, and gives
+  // no certificate. Such a node signs with its configured key.
+  certifyRefusedNodes = [],
   // Firewalled nodes boot with ufw active as their install leaves it - the legacy
   // installer's rules on a legacy node, the ISO's on an Arcane one - and FluxOS
   // adds its own on top. true for every node, or a list of node indices. Off
@@ -1200,6 +1215,12 @@ export async function createTestEnv({
     const index = Number(key);
     if (!legacyNodes.includes(index)) throw new Error(`createTestEnv: pm2 node ${index} is not a legacy node`);
     if (unprivilegedNodes.includes(index)) throw new Error(`createTestEnv: pm2 node ${index} cannot also be unprivileged`);
+  }
+  for (const index of certifyingNodes) {
+    if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: certifyingNodes names node ${index}, which is not a node of the fleet`);
+  }
+  for (const index of certifyRefusedNodes) {
+    if (!certifyingNodes.includes(index)) throw new Error(`createTestEnv: certifyRefusedNodes names node ${index}, which is not a certifying node`);
   }
   for (const index of upnpdNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: upnpdNodes names node ${index}, which is not a node of the fleet`);
@@ -1435,7 +1456,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1473,7 +1494,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = []) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = []) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1572,6 +1593,19 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ nodes: runNodeList }),
   });
+  // Before any node boots, so FluxOS's first certificate request is answered.
+  if (certifyingNodes.length) {
+    await fetch(`http://${DAEMON_IP}:18232/certifying`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ips: certifyingNodes.map((index) => subnet.nodeIp(index + 1)) }),
+    });
+  }
+  await Promise.all(certifyRefusedNodes.map((index) => fetch(`http://${DAEMON_IP}:18232/certify-refused/${subnet.nodeIp(index + 1)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refused: true }),
+  })));
   await fetch(`http://${DAEMON_IP}:18232/collateral-aliases`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1596,8 +1630,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     });
   }
 
-  for (const ip of rpcFailures) {
-    await fetch(`http://${DAEMON_IP}:18232/rpc-fail/${ip}`, { method: 'POST' });
+  for (const failure of rpcFailures) {
+    const { ip, namesCollateral = false } = typeof failure === 'string' ? { ip: failure } : failure;
+    await fetch(`http://${DAEMON_IP}:18232/rpc-fail/${ip}${namesCollateral ? '?namesCollateral=1' : ''}`, { method: 'POST' });
   }
 
   // A node without FLUXOS_PATH is never attested.
@@ -2168,6 +2203,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     }
     const client = nodeClient(n.num);
     client.container = n.container;
+    markBuild(client, n);
     clients.push(client);
   }
 
@@ -2190,7 +2226,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   // and emit daemon:polled (suite 21's waitForDaemonReady has always passed on
   // them) — an earlier exemption left all-legacy fleets booting outside the
   // lock and suite 21 failed on exactly the contention this wait prevents.
-  const rpcFailSet = new Set(rpcFailures);
+  const rpcFailSet = new Set(rpcFailures.map((failure) => (typeof failure === 'string' ? failure : failure.ip)));
   await Promise.all(clients
     .filter((c, i) => c && !rpcFailSet.has(c.ip) && !fluxosHeldNodes.includes(i))
     .map((c) => c.waitForEvent('daemon:polled', () => true, 90000)));
@@ -2278,6 +2314,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       fluxNodes[index].container = container;
       const client = nodeClient(fluxNodes[index].num);
       client.container = container;
+      markBuild(client, fluxNodes[index]);
       await client.connectEventStream();
       clients[index] = client;
       env.syncedDataKeeper?.watch(client);

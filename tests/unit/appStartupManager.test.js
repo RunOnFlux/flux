@@ -1,7 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const { EventEmitter } = require('node:events');
 const { resetGlobalState } = require('./fixtures/globalState');
 const proxyquire = require('proxyquire').noCallThru();
 
@@ -13,8 +12,8 @@ describe('appStartupManager tests', () => {
   let dockerServiceStub;
   let fluxNetworkHelperStub;
   let nodeDosStateStub;
+  let bootDeadlineStub;
   let upnpServiceStub;
-  let routerEventsStub;
   let registryManagerStub;
   let advancedWorkflowsStub;
   let appReconcilerStub;
@@ -59,12 +58,14 @@ describe('appStartupManager tests', () => {
       allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
     };
 
+    // Boot's apps step ends at the deadline; read where the step starts.
+    bootDeadlineStub = { at: sinon.stub().callsFake(() => Date.now() + config.system.bootDeadlineMs) };
     nodeDosStateStub = {
       isNodeDos: sinon.stub().returns(false),
       isStickyDosHeldBy: sinon.stub().returns(false),
       setStickyDos: sinon.stub().callsFake((owner, reason) => holdNode(owner, reason)),
       clearStickyDos: sinon.stub(),
-      StickyDosOwner: { HOST_STALL: 'hostStall', UPNP_ROUTER: 'upnpRouter' },
+      StickyDosOwner: { HOST_STALL: 'hostStall', BOOT: 'boot' },
       onStickyDos: (listener) => {
         holdListeners.push(listener);
         stickyHolds.forEach((reason, owner) => listener(owner, reason));
@@ -78,7 +79,6 @@ describe('appStartupManager tests', () => {
       isUPNPReady: sinon.stub().returns(false),
       whenUPNPReady: sinon.stub().resolves(),
     };
-    routerEventsStub = new EventEmitter();
 
     portManagerStub = {
       appsWithPorts: sinon.stub().resolves({ apps: [], unreadable: [] }),
@@ -145,9 +145,9 @@ describe('appStartupManager tests', () => {
       '../serviceHelper': { delay: sinon.stub().resolves(), ensureNumber: (value) => Number(value) },
       '../appNetwork/portManager': portManagerStub,
       '../upnpService': upnpServiceStub,
-      '../upnpRouter': { routerEvents: routerEventsStub },
       '../fluxNetworkHelper': fluxNetworkHelperStub,
       '../nodeDosState': nodeDosStateStub,
+      '../utils/bootDeadline': bootDeadlineStub,
       '../appDatabase/registryManager': registryManagerStub,
       './advancedWorkflows': advancedWorkflowsStub,
       '../appMonitoring/appReconciler': appReconcilerStub,
@@ -462,7 +462,7 @@ describe('appStartupManager tests', () => {
 
           const outcome = await appStartupManager.reconcileAppsOnBoot().then(() => null, (error) => error);
 
-          expect(outcome?.message).to.match(/did not decide its apps within 300s/);
+          expect(outcome?.message).to.match(/did not decide its apps by its deadline/);
           expect(appReconcilerStub.enqueue.called, 'an app whose location is unknown was started').to.equal(false);
           expect(appUninstallerStub.removeAppLocally.called, 'an app whose location is unknown was removed').to.equal(false);
         } finally {
@@ -766,26 +766,18 @@ describe('appStartupManager tests', () => {
         sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
       });
 
-      it('holds the node out of service as upnpRouter when the router has not taken its ports by the boot deadline, and leaves its apps to the hold\'s removal', async () => {
-        const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-        try {
-          upnpServiceStub.whenUPNPReady.returns(new Promise(() => {}));
-          appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+      it('waits for the router until boot\'s deadline holds the node out, and leaves its apps to the hold\'s removal', async () => {
+        upnpServiceStub.whenUPNPReady.returns(new Promise(() => {}));
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-          const booting = appStartupManager.manageAppsOnBoot(KEEP);
-          await clock.tickAsync(config.system.bootSyncTimeoutMs - 1);
-          sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
-          await clock.tickAsync(1);
-          await booting;
+        const booting = appStartupManager.manageAppsOnBoot(KEEP);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        nodeDosStateStub.setStickyDos('boot', 'boot did not meet the router taking this node\'s ports within 300s of FluxOS\'s start');
 
-          sinon.assert.calledOnceWithMatch(nodeDosStateStub.setStickyDos, 'upnpRouter', sinon.match(/router has not taken this node's ports/));
-          sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-          sinon.assert.calledWithMatch(logStub.error, /out of service \(UPnP: the router has not taken this node's ports/);
-          expect(globalStateStub.bootContainerStateSettled).to.equal(true);
-          expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'no reconcile').to.equal(false);
-        } finally {
-          clock.restore();
-        }
+        expect(await booting).to.equal('outOfService');
+        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+        expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'no reconcile').to.equal(false);
       });
 
       it('waits on nothing of flux-upnpd where it maps the node\'s ports, and never holds the node out for it', async () => {
@@ -804,13 +796,6 @@ describe('appStartupManager tests', () => {
         }
       });
 
-      it('ends the upnpRouter hold once the router takes its ports', () => {
-        nodeDosStateStub.isStickyDosHeldBy.withArgs('upnpRouter').returns(true);
-
-        routerEventsStub.emit('upnpReady');
-
-        sinon.assert.calledOnceWithExactly(nodeDosStateStub.clearStickyDos, 'upnpRouter');
-      });
     });
 
     describe('the ports flux-upnpd is given', () => {
@@ -838,6 +823,19 @@ describe('appStartupManager tests', () => {
 
         sinon.assert.calledOnce(portManagerStub.declareInstalledAppsPorts);
         expect(portManagerStub.declareInstalledAppsPorts.firstCall.calledAfter(reconciled())).to.equal(true);
+      });
+
+      it('wait on boot having decided the apps, and boot\'s deadline does not wait on them', async () => {
+        upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
+        const declaring = new Promise((resolve) => {
+          portManagerStub.declareInstalledAppsPorts.callsFake(() => { resolve(); return new Promise(() => {}); });
+        });
+
+        appStartupManager.manageAppsOnBoot(KEEP);
+        await declaring;
+
+        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on flux-upnpd').to.equal(true);
+        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
       });
 
       it('are the installed apps\' once boot has removed them all', async () => {
@@ -891,7 +889,7 @@ describe('appStartupManager tests', () => {
       it('is left to the hold\'s removal when it is held before boot decides, even with its locations expired', async () => {
         holdNode('insightExplorer', 'fluxd is running without insightexplorer=1');
 
-        await appStartupManager.manageAppsOnBoot(EXPIRED);
+        expect(await appStartupManager.manageAppsOnBoot(EXPIRED)).to.equal('outOfService');
 
         leftToTheHold();
         sinon.assert.notCalled(globalStateStub.waitForDaemonReady);
@@ -956,7 +954,7 @@ describe('appStartupManager tests', () => {
         });
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'AppA' }] });
 
-        await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('appsUndecided');
 
         sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'AppA');
         sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Apps not decided at boot - removing AppA/);
@@ -967,11 +965,40 @@ describe('appStartupManager tests', () => {
       }
     });
 
+    [
+      ['fluxd is not ready', () => globalStateStub.waitForDaemonReady.returns(new Promise(() => {}))],
+      ['the app database is not ready', () => globalStateStub.waitForDbReady.returns(new Promise(() => {}))],
+    ].forEach(([what, arrange]) => {
+      it(`waits while ${what} until boot's deadline holds the node out, and leaves its apps to the hold's removal`, async () => {
+        arrange();
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        await new Promise((resolve) => { setImmediate(resolve); });
+        expect(globalStateStub.bootContainerStateSettled, 'settled before the deadline').to.not.equal(true);
+        nodeDosStateStub.setStickyDos('boot', 'boot did not meet fluxd ready within 300s of FluxOS\'s start');
+
+        expect(await boot).to.equal('outOfService');
+        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+      });
+    });
+
+    it('removes every app when the node is not confirmed at boot', async () => {
+      confirmationStub.isConfirmed.returns(false);
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('notConfirmed');
+
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      sinon.assert.notCalled(globalStateStub.waitForDbReady);
+    });
+
     it('removes every app of a node in DOS that no owner holds', async () => {
       nodeDosStateStub.isNodeDos.returns(true);
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-      await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('nodeDos');
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
       sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Node DOS - removing app1/);
@@ -1087,10 +1114,9 @@ describe('appStartupManager tests', () => {
         data: [{ name: 'app1' }],
       });
 
-      await appStartupManager.manageAppsOnBoot(bootContext);
+      expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('locationsExpired');
 
       expect(appUninstallerStub.removeAppLocally.calledOnce).to.be.true;
-      expect(logStub.info.calledWithMatch(/Locations expired/)).to.be.true;
     });
 
     it('should wait for dbReady then start apps when machine rebooted with valid locations', async () => {
@@ -1101,27 +1127,9 @@ describe('appStartupManager tests', () => {
       dockerServiceStub.dockerListContainers.resolves([]);
       dbHelperStub.findInDatabase.resolves([]);
 
-      await appStartupManager.manageAppsOnBoot(bootContext);
+      expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('reconciled');
 
       expect(globalStateStub.waitForDbReady.calledOnce).to.be.true;
-      expect(logStub.info.calledWithMatch(/node confirmed, reconciling/)).to.be.true;
-    });
-
-    it('should remove all apps on sync timeout', async () => {
-      // waitForDbReady never resolves — simulate timeout
-      globalStateStub.waitForDbReady.returns(new Promise(() => {}));
-      appQueryServiceStub.installedApps.resolves({
-        status: 'success',
-        data: [{ name: 'app1' }],
-      });
-
-      // manageAppsOnBoot will race waitForDbReady vs 5min timeout.
-      // We can't wait 5 minutes in a test, so we'll test the timeout path
-      // by temporarily overriding SYNC_TIMEOUT_MS. Since it's a const in the
-      // module, we test the behavior indirectly: verify that when dbReady
-      // resolves, apps are started (tested above). The timeout path is
-      // structurally identical to the locations-expired path (calls removeAllApps).
-      // Full integration testing of the 5-minute timeout is done on a live node.
     });
 
     it('should not remove apps on clean shutdown with short downtime', async () => {

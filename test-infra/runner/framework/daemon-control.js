@@ -399,6 +399,68 @@ export async function resetNodeList() {
 
 // -- Node tier --
 
+/**
+ * The nodes at `ips` have a fluxd that certifies FluxOS's runtime key
+ * (`certifyruntimekey`), as fluxd does from the identity release.
+ * @param {string[]} ips
+ */
+export async function setCertifying(ips) {
+  return post('/certifying', { ips });
+}
+
+/**
+ * The node at `ip`'s owner sets new keys: `privkey` (hex) is listed as the node's
+ * pending node key from the current height, and fluxd certifies under it beside
+ * the key in force.
+ * @param {string} ip
+ * @param {string} privkey
+ * @returns {Promise<{ip: string, pending_node_pubkey: string, since: number}>}
+ */
+export async function setPendingNodeKey(ip, privkey) {
+  return post(`/node-key/${ip}/pending`, { privkey });
+}
+
+/**
+ * The node at `ip`'s pending node key comes into force: the list shows it.
+ * @param {string} ip
+ * @returns {Promise<{ip: string, node_pubkey: string, height: number}>}
+ */
+export async function bringNodeKeyIntoForce(ip) {
+  return post(`/node-key/${ip}/in-force`);
+}
+
+/**
+ * The certificates the node at `ip`'s fluxd gives last `seconds`; null restores fluxd's seven days.
+ * @param {string} ip
+ * @param {number|null} seconds
+ * @returns {Promise<{ip: string, seconds: number}>}
+ */
+export async function setCertificateLife(ip, seconds) {
+  return post(`/certificate-life/${ip}`, { seconds });
+}
+
+/**
+ * The node at `ip`'s fluxd refuses to certify, as one whose key store will not sign does, or
+ * certifies again.
+ * @param {string} ip
+ * @param {boolean} refused
+ * @returns {Promise<{ip: string, refused: boolean}>}
+ */
+export async function setCertifyRefused(ip, refused) {
+  return post(`/certify-refused/${ip}`, { refused });
+}
+
+/**
+ * The node at `ip`'s key is replaced with no pending phase, as a fluxd whose key
+ * change wait is 0 does: the list shows `privkey`'s public key from now on.
+ * @param {string} ip
+ * @param {string} privkey
+ * @returns {Promise<{ip: string, node_pubkey: string, height: number}>}
+ */
+export async function replaceNodeKey(ip, privkey) {
+  return post(`/node-key/${ip}/replace`, { privkey });
+}
+
 export async function setNodeTier(ip, tier) {
   return post(`/node-tier/${ip}`, { tier });
 }
@@ -418,6 +480,16 @@ export async function clearSystemSecure() {
 }
 
 // -- RPC failure --
+
+/**
+ * Make one node's fluxd a release with neither getindexinfo nor
+ * getzmqnotifications, until the stub is reset. Its FluxOS reads both from
+ * flux.conf from its next start.
+ * @param {string} ip Node's fleet IP, without a port.
+ */
+export async function runReleasedFluxd(ip) {
+  return assertControlled(await post(`/released-fluxd/${ip}`), 'runReleasedFluxd');
+}
 
 export async function enableRpcFailure(ip) {
   return post(`/rpc-fail/${ip}`);

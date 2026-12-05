@@ -23,6 +23,8 @@ const {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,
@@ -91,6 +93,10 @@ const permanentMessageQueryLimit = limitConcurrent(1, 'This node is already answ
 // caller is served one log at a time, so one caller cannot hold every place.
 const permanentMessageLogLimit = limitConcurrent(4, 'This node is already serving as many message logs as it allows', { perCaller: 1 });
 
+// What this node holds - containers, committed components, sending folders - as the
+// open /apps/heldcomponents answers it; null while it cannot say.
+const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.held ?? null;
+
 module.exports = (app) => {
   // GET PUBLIC methods
   app.get('/daemon/help/:command?', cache('1 hour', { query: ['command'] }), asyncRoute((req, res) => { // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
@@ -116,6 +122,15 @@ module.exports = (app) => {
   }));
   app.get('/daemon/viewdeterministiczelnodelist/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
+  }));
+  app.get('/daemon/listfluxnodedelegates/:txid?/:index?', cache('30 seconds', { query: ['txid', 'index'] }), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.listFluxNodeDelegates(req, res);
+  }));
+  app.get('/daemon/getidentitykey/:txid?/:index?/:height?', cache('30 seconds', { query: ['txid', 'index', 'height'] }), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.getIdentityKey(req, res);
+  }));
+  app.get('/daemon/getidentitystate/:txid?/:index?', cache('30 seconds', { query: ['txid', 'index'] }), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.getIdentityState(req, res);
   }));
   app.get('/daemon/getfluxnodecount', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.getFluxNodeCount(req, res);
@@ -393,10 +408,10 @@ module.exports = (app) => {
   app.get('/flux/checkfluxavailability/:ip?/:port?', asyncRoute((req, res) => {
     return fluxNetworkHelper.checkFluxAvailability(req, res);
   }));
-  app.post('/flux/checkappavailability', asyncRoute((req, res) => {
+  app.post('/flux/checkappavailability', requireOwnIdentity, asyncRoute((req, res) => {
     return fluxNetworkHelper.checkAppAvailability(req, res);
   }));
-  app.post('/flux/keepupnpportsopen', asyncRoute((req, res) => {
+  app.post('/flux/keepupnpportsopen', requireOwnIdentity, asyncRoute((req, res) => {
     return fluxNetworkHelper.keepUPNPPortsOpen(req, res);
   }));
   // POST because the ask carries a signature, which makes it a body and not a
@@ -408,14 +423,14 @@ module.exports = (app) => {
   //
   // What this endpoint is for, who may call it and why it is signed is on
   // portsInUseApi, with the code that enforces it.
-  app.post('/flux/portsinuse', asyncRoute((req, res) => {
+  app.post('/flux/portsinuse', requireOwnIdentity, asyncRoute((req, res) => {
     return portManager.portsInUseApi(req, res);
   }));
   // Which node this is, signed over the caller's challenge. POST because the
   // challenge is a body, and uncached because every answer is to one challenge:
   // a cached one would be a recording, which is what the challenge exists to
   // refuse.
-  app.post('/flux/identity', asyncRoute((req, res) => {
+  app.post('/flux/identity', requireOwnIdentity, asyncRoute((req, res) => {
     return peerIdentityService.identityAnswerAPI(req, res);
   }));
   // Whether this node's calls to other nodes reach them. Served from the state
@@ -464,7 +479,7 @@ module.exports = (app) => {
   // the caller can show that the node it dialled is the node that answered. Not
   // cached here: each answer is for one call, and the handler bounds the docker
   // read behind it instead.
-  app.post('/apps/heldcomponents', asyncRoute((req, res) => {
+  app.post('/apps/heldcomponents', requireOwnIdentityHoldingNothingWhenOut(heldByThisNode), asyncRoute((req, res) => {
     return appQueryService.heldComponentsAnswer(req, res);
   }));
   // promotedfolders needs no cache: it is served from the set the syncthing monitor
@@ -480,12 +495,12 @@ module.exports = (app) => {
   // without it rather than refused, because a peer too old to sign is not doing anything
   // wrong. POST because a signature needs a body to be over. Signed back over the
   // challenge the body carries, as heldcomponents is.
-  app.post('/apps/promotedfolders', asyncRoute((req, res) => {
+  app.post('/apps/promotedfolders', requireOwnIdentityHoldingNothingWhenOut(heldByThisNode), asyncRoute((req, res) => {
     return appQueryService.promotedFolderHoldings(req, res);
   }));
   // Answers a node or the Flux team, on the terms of the holdings above, so it takes no
   // cache either.
-  app.post('/apps/folderrecords', asyncRoute((req, res) => {
+  app.post('/apps/folderrecords', requireOwnIdentity, asyncRoute((req, res) => {
     return appQueryService.folderRecords(req, res);
   }));
   app.get('/apps/listallapps', cache('30 seconds'), asyncRoute((req, res) => {
@@ -945,7 +960,7 @@ module.exports = (app) => {
   app.get('/flux/removepeer/:ip?', asyncRoute((req, res) => {
     return fluxCommunication.removePeer(req, res);
   }));
-  app.get('/flux/addoutgoingpeer/:ip?', asyncRoute((req, res) => {
+  app.get('/flux/addoutgoingpeer/:ip?', requireOwnIdentity, asyncRoute((req, res) => {
     return fluxCommunication.addOutgoingPeer(req, res);
   }));
   app.get('/flux/removeincomingpeer/:ip?', asyncRoute((req, res) => {

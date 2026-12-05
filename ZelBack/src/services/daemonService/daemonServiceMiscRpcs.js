@@ -9,6 +9,12 @@ let currentDaemonHeader = config.daemon.initialHeaderFloor;
 let lastSuccessfulRpcCall = null; // Track last successful getBlockchainInfo call
 // Called with the daemon's height after each poll that reads it.
 const heightListeners = new Set();
+// Called when the daemon answers a poll after one it did not answer.
+const recoveredListeners = new Set();
+// The identity upgrade as fluxd last reported it: {activationHeight, active}, or
+// null where fluxd reports none, as every fluxd before the identity release.
+let identityUpgrade = null;
+const IDENTITY_UPGRADE = 'Identity';
 
 /**
  * Whether fluxd keeps the insight explorer's indexes. False only before fluxd
@@ -60,6 +66,10 @@ async function fluxDaemonBlockchainInfo() {
       return false;
     }
     currentDaemonHeight = daemonBlockChainInfo.data.blocks;
+    const upgrade = Object.values(daemonBlockChainInfo.data.upgrades ?? {}).find((u) => u?.name === IDENTITY_UPGRADE);
+    identityUpgrade = Number.isSafeInteger(upgrade?.activationheight)
+      ? { activationHeight: upgrade.activationheight, active: upgrade.status === 'active' }
+      : null;
     if (daemonBlockChainInfo.data.headers >= currentDaemonHeader) {
       currentDaemonHeader = daemonBlockChainInfo.data.headers;
     }
@@ -84,8 +94,14 @@ async function daemonBlockchainInfoService() {
   async function pollAndEmit() {
     const succeeded = await fluxDaemonBlockchainInfo();
     if (reachable !== succeeded) {
+      const recovered = reachable === false;
       reachable = succeeded;
       fluxEventBus.publish(succeeded ? 'daemon:recovered' : 'daemon:unreachable', {});
+      if (recovered) {
+        recoveredListeners.forEach((listener) => {
+          Promise.resolve().then(() => listener()).catch((error) => log.error(error));
+        });
+      }
     }
   }
   await pollAndEmit();
@@ -106,6 +122,27 @@ async function daemonBlockchainInfoService() {
 function onDaemonHeight(listener) {
   heightListeners.add(listener);
   return () => { heightListeners.delete(listener); };
+}
+
+/**
+ * Calls `listener` when the daemon answers a poll after one it did not answer.
+ * @param {function(): (void|Promise<void>)} listener
+ * @returns {function(): void} Stops the calls.
+ */
+function onDaemonRecovered(listener) {
+  recoveredListeners.add(listener);
+  return () => { recoveredListeners.delete(listener); };
+}
+
+/**
+ * The identity upgrade as fluxd last reported it in getblockchaininfo's
+ * `upgrades`. A fluxd that reports it is of the identity release, and certifies
+ * FluxOS's runtime key.
+ * @returns {{activationHeight: number, active: boolean}|null} Null where fluxd
+ *   reports no identity upgrade.
+ */
+function getIdentityUpgrade() {
+  return identityUpgrade;
 }
 
 function setCurrentDaemonHeight(newValue) {
@@ -157,6 +194,8 @@ module.exports = {
   chainHeight,
   daemonBlockchainInfoService,
   onDaemonHeight,
+  onDaemonRecovered,
+  getIdentityUpgrade,
 
   // exports for testing purposes
   fluxDaemonBlockchainInfo,

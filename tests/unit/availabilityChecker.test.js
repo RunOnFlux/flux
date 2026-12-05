@@ -22,7 +22,10 @@ const policyStore = require('../../ZelBack/src/services/policyStore');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
 
-const signer = { pubKey: 'pubkey', sign: () => 'signature' };
+const { senderTo, signedRequestTo, version1Signer } = require('./nodeSignerTestDouble');
+
+// What the node signs its port test with; a test may put another in its place.
+let signer = version1Signer('pubkey', () => 'signature');
 // The test server's own close, for a server whose listen is stubbed: it ends
 // what the server's 'listening' started, and answers the callback as the close
 // of a server that bound its port does.
@@ -34,12 +37,12 @@ function closeUnbound(callback) {
 
 // the check with a node that can sign its port test
 const signingAvailabilityChecker = proxyquire('../../ZelBack/src/services/appMonitoring/availabilityChecker', {
-  '../utils/nodeSigner': { nodeSigner: async () => signer },
+  '../utils/nodeSigner': { nodeSigner: async () => signer, senderTo, signedRequestTo },
 });
 
 // the check with a node that cannot sign its port test: it throws once it is listening
 const unsignedAvailabilityChecker = proxyquire('../../ZelBack/src/services/appMonitoring/availabilityChecker', {
-  '../utils/nodeSigner': { nodeSigner: async () => null },
+  '../utils/nodeSigner': { nodeSigner: async () => null, senderTo, signedRequestTo },
 });
 
 describe('availabilityChecker tests', () => {
@@ -442,6 +445,34 @@ describe('availabilityChecker tests', () => {
         await pass();
 
         expect(mockDosState.portFailureScore ?? 0).to.equal(0);
+      });
+
+      it('signs the port test it sends, with the node\'s key in it', async () => {
+        await pass();
+
+        const body = JSON.parse(portTestStub.firstCall.args[1]);
+        expect(body).to.include({ appname: 'appPortsTest', pubKey: 'pubkey', signature: 'signature' });
+        expect(body).to.not.have.property('to');
+      });
+
+      // The observer is the one node the test is good at.
+      it('signs the port test for the observer it asks, where the node signs with a runtime key', async () => {
+        const version1 = signer;
+        const sender = { version: 2, from: `${'c1'.repeat(32)}:0`, cert: 'a-certificate' };
+        const signed = [];
+        signer = { ...sender, sender, sign: async (text) => { signed.push(text); return 'runtime-signature'; } };
+        sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').withArgs('192.168.1.200:16127').resolves({ txhash: 'c2'.repeat(32), outidx: '1' });
+        try {
+          await pass();
+        } finally {
+          signer = version1;
+        }
+
+        const { signature, ...body } = JSON.parse(portTestStub.firstCall.args[1]);
+        expect(body).to.include({ ...sender, to: `${'c2'.repeat(32)}:1`, appname: 'appPortsTest' });
+        expect(body).to.not.have.property('pubKey');
+        expect(signature).to.equal('runtime-signature');
+        expect(signed).to.deep.equal([JSON.stringify(body)]);
       });
 
       // A pass costs the router one mapping and one removal.

@@ -535,6 +535,35 @@ describe('registryManager tests', () => {
       ]);
     });
 
+    // A bound node signs in version 2: its announcement names it by collateral, under a
+    // certificate, and carries no public key.
+    const runningV2 = (collateral, ip, at, apps = ['TestApp']) => ({
+      ...running(undefined, ip, at, apps),
+      envelope: {
+        version: 2, from: collateral, cert: 'cert', signature: 'sig',
+      },
+    });
+
+    it('counts a node whose announcement is signed in version 2 under the collateral listed there', async () => {
+      list('1.1.1.1:16127', 'key-a', 'tx-a');
+      list('2.2.2.2:16127', 'key-b', 'tx-b');
+      await database.collection(events).insertMany([
+        runningV2('tx-a:0', '1.1.1.1:16127', AT - 1000),
+        running('key-b', '2.2.2.2:16127', AT - 1000),
+      ]);
+
+      expect(await collaterals()).to.eql(['tx-a:0', 'tx-b:0']);
+    });
+
+    it('does not count a version 2 announcement from another collateral than the one listed at its address', async () => {
+      list('1.1.1.1:16127', 'key-a', 'tx-a');
+      await database.collection(events).insertMany([
+        runningV2('tx-other:0', '1.1.1.1:16127', AT - 1000),
+      ]);
+
+      expect(await collaterals()).to.eql([]);
+    });
+
     it('counts every node on one signing key, whichever of them announced last', async () => {
       list('1.1.1.1:16127', 'key-shared', 'tx-a');
       list('1.1.1.1:16137', 'key-shared', 'tx-b');
@@ -842,6 +871,26 @@ describe('registryManager tests', () => {
         const moves = await registryManager.addressMovesTo('10.0.0.9');
         expect([...moves.keys()]).to.deep.equal(['10.0.0.1:16127']);
         expect(moves.get('10.0.0.1:16127')).to.deep.equal({ to: '10.0.0.9:16127', signer: '04signer', at: at.getTime() });
+      });
+
+      it('names a move signed in version 2 by the collateral that signed it', async () => {
+        const at = minutesAgo(5);
+        await database.collection(events).insertOne({
+          ip: '10.0.0.1:16127',
+          type: 'ipchanged',
+          dedupKey: 'ipchanged',
+          broadcastedAt: at,
+          expireAt: new Date(Date.now() + HOUR),
+          data: { version: 1, newIP: '10.0.0.9:16127' },
+          envelope: {
+            version: 2, from: 'tx-a:0', cert: 'cert', signature: 'sig',
+          },
+        });
+
+        const moves = await registryManager.addressMovesTo('10.0.0.9');
+        expect(moves.get('10.0.0.1:16127')).to.deep.equal({ to: '10.0.0.9:16127', signer: 'tx-a:0', at: at.getTime() });
+        expect(registryManager.signedByNode('tx-a:0', { pubkey: '04key', txhash: 'tx-a', outidx: '0' })).to.equal(true);
+        expect(registryManager.signedByNode('tx-a:0', { pubkey: '04key', txhash: 'tx-b', outidx: '0' })).to.equal(false);
       });
     });
 

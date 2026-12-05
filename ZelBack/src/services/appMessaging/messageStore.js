@@ -1033,7 +1033,7 @@ async function handleAppRunningEvent({ signedBroadcast }) {
   }
 
   const dedupKey = 'v2';
-  const envelope = { version: signedBroadcast.version, timestamp: signedBroadcast.timestamp, pubKey: signedBroadcast.pubKey, signature: signedBroadcast.signature };
+  const envelope = envelopeOf(signedBroadcast);
 
   await database.collection(globalAppStateEvents).updateOne(
     { ip: data.ip, type: APP_STATE_EVENT_TYPES.APPRUNNING, dedupKey },
@@ -1141,7 +1141,7 @@ async function moveHereAwaitsChain(ip) {
   for (const [from, { at, signer }] of moves) {
     // eslint-disable-next-line no-await-in-loop
     const node = await networkStateService.getFluxnodeBySocketAddress(from);
-    if (Date.now() - at < ADDRESS_MOVE_WAIT_MS && node && (!signer || node.pubkey === signer)) return true;
+    if (Date.now() - at < ADDRESS_MOVE_WAIT_MS && node && (!signer || registryManager.signedByNode(signer, node))) return true;
   }
   return false;
 }
@@ -1172,6 +1172,27 @@ async function rowsAwaitMove(ip) {
   }
   if (!moved || fluxnodeAddressRecord.highestRecorded() - moved.height >= ADDRESS_MOVE_GRACE_BLOCKS) return false;
   return networkStateService.socketAddressInNetworkState(moved.to);
+}
+
+/**
+ * A signed broadcast as an installing collection keeps it: its signature as
+ * envelopeOf gives it, its data, and when it was made, expires and was received.
+ * State sync sends the row on as the broadcast, so the row is written whole: a
+ * row of one version never keeps the other's signature fields.
+ * @param {object} broadcast The verified broadcast.
+ * @param {number} expiryMs How long after it was made it stands.
+ * @param {Date} receivedAt
+ * @returns {object}
+ */
+function signedRow(broadcast, expiryMs, receivedAt) {
+  const { data } = broadcast;
+  return {
+    ...envelopeOf(broadcast),
+    data,
+    broadcastedAt: new Date(data.broadcastedAt),
+    expireAt: new Date(data.broadcastedAt + expiryMs),
+    receivedAt,
+  };
 }
 
 /**
@@ -1247,7 +1268,7 @@ async function storeBatchAppRunningEvents(verifiedBroadcasts) {
     if (data.version !== 2 || !Array.isArray(data.apps)) continue;
 
     const dedupKey = 'v2';
-    const envelope = { version: broadcast.version, timestamp: broadcast.timestamp, pubKey: broadcast.pubKey, signature: broadcast.signature };
+    const envelope = envelopeOf(broadcast);
 
     ops.push({
       updateOne: {
@@ -1283,20 +1304,10 @@ function storeSignedAppInstallingBroadcast(signedBroadcast) {
   if (data.broadcastedAt + INSTALLING_EXPIRY_MS < Date.now()) return;
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.appsglobal.database);
-  const doc = {
-    version: signedBroadcast.version,
-    timestamp: signedBroadcast.timestamp,
-    pubKey: signedBroadcast.pubKey,
-    signature: signedBroadcast.signature,
-    data,
-    broadcastedAt: new Date(data.broadcastedAt),
-    expireAt: new Date(data.broadcastedAt + INSTALLING_EXPIRY_MS),
-    receivedAt: new Date(),
-  };
-  return dbHelper.updateOneInDatabase(
+  return dbHelper.replaceOneInDatabase(
     database, appsInstallingBroadcasts,
     { 'data.name': data.name, 'data.ip': data.ip },
-    { $set: doc },
+    signedRow(signedBroadcast, INSTALLING_EXPIRY_MS, new Date()),
     { upsert: true },
   );
 }
@@ -1339,20 +1350,9 @@ async function storeBatchAppInstallingMessages(verifiedBroadcasts) {
     }
 
     signedOps.push({
-      updateOne: {
+      replaceOne: {
         filter: { 'data.name': data.name, 'data.ip': data.ip },
-        update: {
-          $set: {
-            version: broadcast.version,
-            timestamp: broadcast.timestamp,
-            pubKey: broadcast.pubKey,
-            signature: broadcast.signature,
-            data,
-            broadcastedAt: new Date(data.broadcastedAt),
-            expireAt: new Date(validTill),
-            receivedAt: new Date(broadcast.receivedAt),
-          },
-        },
+        replacement: signedRow(broadcast, INSTALLING_EXPIRY_MS, new Date(broadcast.receivedAt)),
         upsert: true,
       },
     });
@@ -1414,20 +1414,10 @@ function storeSignedAppInstallingErrorBroadcast(signedBroadcast) {
   if (data.broadcastedAt + INSTALLING_ERRORS_EXPIRY_MS < Date.now()) return;
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.appsglobal.database);
-  const doc = {
-    version: signedBroadcast.version,
-    timestamp: signedBroadcast.timestamp,
-    pubKey: signedBroadcast.pubKey,
-    signature: signedBroadcast.signature,
-    data,
-    broadcastedAt: new Date(data.broadcastedAt),
-    expireAt: new Date(data.broadcastedAt + INSTALLING_ERRORS_EXPIRY_MS),
-    receivedAt: new Date(),
-  };
-  return dbHelper.updateOneInDatabase(
+  return dbHelper.replaceOneInDatabase(
     database, globalAppsInstallingErrorsBroadcasts,
     { 'data.name': data.name, 'data.hash': data.hash, 'data.ip': data.ip },
-    { $set: doc },
+    signedRow(signedBroadcast, INSTALLING_ERRORS_EXPIRY_MS, new Date()),
     { upsert: true },
   );
 }
@@ -1455,20 +1445,9 @@ async function storeBatchAppInstallingErrorMessages(verifiedBroadcasts) {
     const incomingExpiry = new Date(validTill);
 
     signedOps.push({
-      updateOne: {
+      replaceOne: {
         filter: { 'data.name': data.name, 'data.hash': data.hash, 'data.ip': data.ip },
-        update: {
-          $set: {
-            version: broadcast.version,
-            timestamp: broadcast.timestamp,
-            pubKey: broadcast.pubKey,
-            signature: broadcast.signature,
-            data,
-            broadcastedAt: incomingDate,
-            expireAt: incomingExpiry,
-            receivedAt: new Date(broadcast.receivedAt),
-          },
-        },
+        replacement: signedRow(broadcast, INSTALLING_ERRORS_EXPIRY_MS, new Date(broadcast.receivedAt)),
         upsert: true,
       },
     });

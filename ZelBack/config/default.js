@@ -17,9 +17,9 @@ module.exports = {
   system: {
     bootIdPath: '/proc/sys/kernel/random/boot_id',
     heartbeatIntervalMs: 30000,
-    bootSyncTimeoutMs: 300000,
-    bootDaemonTimeoutMs: 300000,
-    bootAppsReconcileTimeoutMs: 300000,
+    // Boot's one deadline from FluxOS's start (services/utils/bootDeadline.js): the
+    // shutdown grace (fluxapps.sigtermExpiryS) less the time a machine takes to come back.
+    bootDeadlineMs: 300000,
   },
   peers: {
     wsPingIntervalMs: 15000,
@@ -213,7 +213,12 @@ module.exports = {
     zmqport: 16123,
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
-  minimumFluxOSAllowedVersion: '8.25.0',
+  minimumFluxOSAllowedVersion: net.minimumFluxOSAllowedVersion,
+  // The first release that reads a message signed by a runtime key (version 2:
+  // the sender's collateral and fluxd's certificate in place of a public key).
+  // Once minimumFluxOSAllowedVersion is at least this, a node whose fluxd
+  // certifies its runtime key signs in that form (services/utils/nodeSigner.js).
+  runtimeKeySignsFrom: '8.26.0',
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in

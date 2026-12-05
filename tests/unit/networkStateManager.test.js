@@ -409,6 +409,22 @@ describe('networkStateManager tests', () => {
     expect(response).to.equal(null);
   });
 
+  it('finds a node by its collateral, and none by a collateral that is not listed', async () => {
+    fetcher.resolves(defaultNetworkState);
+
+    const nsm = new NetworkStateManager(fetcher, { stateEvent: 'blocksProcessed', stateEmitter: new EventEmitter() });
+    await nsm.start();
+
+    const node = await nsm.search('44.192.51.11:16147', 'socketAddress');
+    expect(node.txhash).to.equal('43c9ae0313fc128d0fb4327f5babc7868fe557135b58e0a7cb475cdd8819f8c8');
+
+    expect(await nsm.search(`${node.txhash}:0`, 'collateral')).to.deep.equal(node);
+    expect(await nsm.includes(`${node.txhash}:0`, 'collateral')).to.equal(true);
+    expect(await nsm.search(`${node.txhash}:1`, 'collateral')).to.equal(null);
+    // The collateral's one spelling, not the daemon's display form.
+    expect(await nsm.search(node.collateral, 'collateral')).to.equal(null);
+  });
+
   it('should return null if searching by non existent socketAddress', async () => {
     const blockEmitter = new EventEmitter();
 

@@ -12,6 +12,52 @@ const peerCodec = require('../utils/peerCodec');
 const { appSyncEvents, EVENTS } = require('../utils/appSyncEvents');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
+const fluxCommunicationUtils = require('../fluxCommunicationUtils');
+
+// The four state-sync requests, in the order they are sent.
+const SYNC_REQUESTS = [
+  { type: peerCodec.MSG_TYPE.REQUEST_TEMP_MESSAGES, label: 'temp messages', encode: peerCodec.encodeRequestTempMessages },
+  { type: peerCodec.MSG_TYPE.REQUEST_APP_RUNNING, label: 'apprunning', encode: peerCodec.encodeRequestAppRunning },
+  { type: peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING, label: 'appinstalling', encode: peerCodec.encodeRequestAppInstalling },
+  { type: peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, label: 'apperrors', encode: peerCodec.encodeRequestAppInstallingErrors },
+];
+
+/**
+ * The four sync requests for each peer, in SYNC_REQUESTS order, signed. In version 1
+ * every peer gets the same four. In version 2 each is signed for the peer it goes to,
+ * by the collateral the list shows at its address, and a peer the list shows nothing
+ * at is left out.
+ * @param {object} signer From nodeSigner.
+ * @param {Array<{key: string}>} peers
+ * @param {number} requestTs
+ * @returns {Promise<Map<string, Buffer[]>|null>} By peer key; null when a signature failed.
+ */
+async function signedSyncRequests(signer, peers, requestTs) {
+  const frames = new Map();
+  if (signer.version === 2) {
+    for (const peer of peers) {
+      // eslint-disable-next-line no-await-in-loop
+      const to = await fluxCommunicationUtils.collateralAt(peer.key);
+      if (!to) {
+        log.info(`AppSyncOrchestrator - ${peer.key} is not listed: no sync request is signed for it`);
+        continue;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      const signatures = await Promise.all(SYNC_REQUESTS.map(({ type }) => signer.sign(
+        peerCodec.buildSyncSignatureMessageV2(type, 0, requestTs, signer.from, to),
+      )));
+      if (signatures.some((signature) => !signature)) return null;
+      const sender = { from: signer.from, to, cert: signer.cert };
+      frames.set(peer.key, SYNC_REQUESTS.map(({ type }, i) => peerCodec.encodeSignedSyncRequestV2(type, 0, requestTs, sender, signatures[i])));
+    }
+    return frames;
+  }
+  const signatures = await Promise.all(SYNC_REQUESTS.map(({ type }) => signer.sign(peerCodec.buildSyncSignatureMessage(type, 0, requestTs))));
+  if (signatures.some((signature) => !signature)) return null;
+  const same = SYNC_REQUESTS.map(({ encode }, i) => encode(0, requestTs, signer.pubKey, signatures[i]));
+  peers.forEach((peer) => frames.set(peer.key, same));
+  return frames;
+}
 
 const startupCollection = config.database.local.collections.nodeStartupTracker;
 
@@ -821,37 +867,33 @@ class AppSyncOrchestrator {
     }
 
     const requestTs = Date.now();
-    const pubkey = signer.pubKey;
-    const signMsg = (type, sinceTs) => signer.sign(peerCodec.buildSyncSignatureMessage(type, sinceTs, requestTs));
 
     // Every signature is in hand before the first record opens. Signing can
     // still fail once the key is known - it answers null rather than throwing -
     // and a record opened ahead of one is a peer marked asked with a deadline
     // armed and nothing sent.
-    const tempSig = signMsg(peerCodec.MSG_TYPE.REQUEST_TEMP_MESSAGES, 0);
-    const runningSig = signMsg(peerCodec.MSG_TYPE.REQUEST_APP_RUNNING, 0);
-    const installingSig = signMsg(peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING, 0);
-    const errorsSig = signMsg(peerCodec.MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS, 0);
-
-    if (!tempSig || !runningSig || !installingSig || !errorsSig) {
+    const frames = await signedSyncRequests(signer, peersToAsk, requestTs);
+    if (!frames) {
       log.error('AppSyncOrchestrator - Failed to sign sync requests: this node could not sign as itself');
       return;
     }
+    const asked = peersToAsk.filter((peer) => frames.has(peer.key));
+    if (!asked.length) {
+      log.info('AppSyncOrchestrator - No peer left to ask is listed, so none can be asked in version 2');
+      return;
+    }
 
-    for (const peer of peersToAsk) this.#openRequest(peer);
+    for (const peer of asked) this.#openRequest(peer);
 
-    this.#sendRequests(peersToAsk, 'temp messages', peerCodec.encodeRequestTempMessages(0, requestTs, pubkey, tempSig));
-    this.#sendRequests(peersToAsk, 'apprunning', peerCodec.encodeRequestAppRunning(0, requestTs, pubkey, runningSig));
-    this.#sendRequests(peersToAsk, 'appinstalling', peerCodec.encodeRequestAppInstalling(0, requestTs, pubkey, installingSig));
-    this.#sendRequests(peersToAsk, 'apperrors', peerCodec.encodeRequestAppInstallingErrors(0, requestTs, pubkey, errorsSig));
+    SYNC_REQUESTS.forEach(({ label }, i) => this.#sendRequests(asked, label, (peer) => frames.get(peer.key)[i]));
     // OUTSTANDING IS THE POOL CAP ITSELF, and it is published because nothing
     // outside can work it out. A round's own size is not the cap - two rounds
     // opened in one pass are two events, and a decline is answered here without
     // reaching the event stream at all, so the peers named across events cannot
     // be added up into the number of requests actually open at any moment.
     fluxEventBus.publish('ephemeralSync:requested', {
-      peerCount: peersToAsk.length,
-      peers: peersToAsk.map((p) => p.key),
+      peerCount: asked.length,
+      peers: asked.map((p) => p.key),
       outstanding: this.#requests.openCount(),
     });
 
@@ -876,12 +918,12 @@ class AppSyncOrchestrator {
     }
   }
 
-  #sendRequests(peers, label, message) {
+  #sendRequests(peers, label, frameFor) {
     const peerKeys = peers.map((p) => p.key).join(', ');
     log.info(`AppSyncOrchestrator - Requesting ${label} sync from ${peers.length} peers: ${peerKeys}`);
     for (const peer of peers) {
       try {
-        peer.send(message);
+        peer.send(frameFor(peer));
       } catch (error) {
         log.error(`AppSyncOrchestrator - Failed to request ${label} from ${peer.key}: ${error.message}`);
       }

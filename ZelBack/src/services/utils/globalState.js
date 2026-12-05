@@ -9,6 +9,7 @@ let masterSlaveAppsRunning = false;
 let shutdownInProgress = false;
 const daemonReadyGate = new AsyncGate();
 const bootContainerStateSettledGate = new AsyncGate();
+const bootAppsDecidedGate = new AsyncGate();
 const dbReadyGate = new AsyncGate();
 const policyReadyGate = new AsyncGate();
 let appStateAuthoritative = false;
@@ -193,6 +194,12 @@ module.exports = {
   get bootContainerStateSettled() { return bootContainerStateSettledGate.ready; },
   set bootContainerStateSettled(value) { if (value) bootContainerStateSettledGate.open(); else bootContainerStateSettledGate.close(); },
   waitForBootContainerStateSettled() { return bootContainerStateSettledGate.wait(); },
+
+  // Boot has decided which installed apps this node runs; set before flux-upnpd is
+  // given their ports, which boot's deadline does not wait on.
+  get bootAppsDecided() { return bootAppsDecidedGate.ready; },
+  set bootAppsDecided(value) { if (value) bootAppsDecidedGate.open(); else bootAppsDecidedGate.close(); },
+  waitForBootAppsDecided() { return bootAppsDecidedGate.wait(); },
 
   get dbReady() { return dbReadyGate.ready; },
   set dbReady(value) { if (value) dbReadyGate.open(); else dbReadyGate.close(); },

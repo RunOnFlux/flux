@@ -45,6 +45,10 @@ class NetworkStateManager extends EventEmitter {
 
   #socketAddressIndex = new Map();
 
+  // A node by its collateral, `<txhash>:<outidx>`: its name, which neither its
+  // address nor its keys change.
+  #collateralIndex = new Map();
+
   // Which nodes are known to be Arcane, held against the node entries
   // themselves: by the key of the peer that reported the node as one of its
   // authenticated links, or SELF_REPORTED for a link this node authenticated.
@@ -289,12 +293,14 @@ class NetworkStateManager extends EventEmitter {
     return {
       pubkey: this.#pubkeyIndex,
       socketAddress: this.#socketAddressIndex,
+      collateral: this.#collateralIndex,
     };
   }
 
-  #setIndexes(pubkeyIndex, socketAddressIndex) {
+  #setIndexes(pubkeyIndex, socketAddressIndex, collateralIndex) {
     this.#pubkeyIndex = pubkeyIndex;
     this.#socketAddressIndex = socketAddressIndex;
+    this.#collateralIndex = collateralIndex;
   }
 
   async #buildIndexes(nodes) {
@@ -306,6 +312,7 @@ class NetworkStateManager extends EventEmitter {
 
     const pubkeyIndex = new Map();
     const socketAddressIndex = new Map();
+    const collateralIndex = new Map();
     const previousIndex = this.#socketAddressIndex;
     const arcaneReporter = this.#arcaneReporter;
 
@@ -324,6 +331,7 @@ class NetworkStateManager extends EventEmitter {
         // through unchanged. Lookups normalize the same way, so both forms resolve.
         const socketAddress = normalizeSocketAddress(node.ip);
         socketAddressIndex.set(socketAddress, node);
+        collateralIndex.set(`${node.txhash}:${Number(node.outidx)}`, node);
         const previous = previousIndex.get(socketAddress);
         const reporter = previous && arcaneReporter.get(previous);
         if (reporter) arcaneReporter.set(node, reporter);
@@ -344,7 +352,7 @@ class NetworkStateManager extends EventEmitter {
 
     return new Promise((resolve) => {
       iterIndexes(0, () => {
-        this.#setIndexes(pubkeyIndex, socketAddressIndex);
+        this.#setIndexes(pubkeyIndex, socketAddressIndex, collateralIndex);
         this.#controller.lock.disable();
         resolve();
       });
@@ -536,6 +544,7 @@ class NetworkStateManager extends EventEmitter {
     this.#stateEmitter = null;
     this.#pubkeyIndex = new Map();
     this.#socketAddressIndex = new Map();
+    this.#collateralIndex = new Map();
     this.#state = [];
     // Back to un-started, which is the whole point of this method: the indexes
     // above are empty again, so the manager must not go on saying it can answer
@@ -730,10 +739,10 @@ class NetworkStateManager extends EventEmitter {
   }
 
   /**
-   * Find node(s) in the fluxnode network state by either pubkey or socketAddress
+   * Find node(s) in the fluxnode network state by pubkey, socketAddress or collateral
    *
-   * @param {string} filter pubkey or socketAddress (ip:port)
-   * @param {"pubkey" | "socketAddress"} type
+   * @param {string} filter pubkey, socketAddress (ip:port) or collateral (txhash:outidx)
+   * @param {"pubkey" | "socketAddress" | "collateral"} type
    * @returns {Promise<Map<string, Fluxnode>> | Fluxnode | null>} Clone of the state
    */
   async search(filter, type) {
@@ -755,8 +764,8 @@ class NetworkStateManager extends EventEmitter {
   /**
    * Verify if node is in network state. Filter by either pubkey or socketAddress
    *
-   * @param {string} filter pubkey or socketAddress (ip:port)
-   * @param {"pubkey" | "socketAddress"} type
+   * @param {string} filter pubkey, socketAddress (ip:port) or collateral (txhash:outidx)
+   * @param {"pubkey" | "socketAddress" | "collateral"} type
    * @returns {Promise<boolean>} If the target exists in the state
    */
   async includes(filter, type) {

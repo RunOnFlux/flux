@@ -130,6 +130,82 @@ async function getDOSList(req, res) {
 }
 
 /**
+ * To list the delegate keys of a fluxnode collateral.
+ * @param {object} req Request, naming the collateral by txid and index.
+ * @param {object} res Response.
+ * @returns {object} Message.
+ */
+async function listFluxNodeDelegates(req, res) {
+  const txid = req.params.txid || req.query.txid;
+  const index = req.params.index ?? req.query.index;
+
+  if (!txid || index === undefined || index === '') {
+    response = messageHelper.createErrorMessage('The collateral\'s txid and index are required');
+  } else {
+    response = await daemonServiceUtils.executeCall('listfluxnodedelegates', [txid, String(index)]);
+  }
+
+  return res ? res.json(response) : response;
+}
+
+/**
+ * The collateral and output a request names, the output as a number, or null when either is
+ * missing or not one.
+ * @param {object} req Request, naming the collateral by txid and index.
+ * @returns {{txid: string, index: number}|null} The outpoint.
+ */
+function requestedOutpoint(req) {
+  const txid = req.params.txid || req.query.txid;
+  const index = req.params.index ?? req.query.index;
+  if (!txid || index === undefined || !/^(0|[1-9][0-9]{0,9})$/.test(String(index))) return null;
+  const n = Number(index);
+  return n <= 0xffffffff ? { txid, index: n } : null;
+}
+
+/**
+ * To get the identity key in force for a fluxnode collateral, at the chain's tip or at a height.
+ * @param {object} req Request, naming the collateral by txid and index, and optionally a height.
+ * @param {object} res Response.
+ * @returns {object} Message.
+ */
+async function getIdentityKey(req, res) {
+  const outpoint = requestedOutpoint(req);
+  const height = req.params.height ?? req.query.height;
+
+  if (!outpoint) {
+    response = messageHelper.createErrorMessage('The collateral\'s txid and index are required');
+  } else if (height !== undefined && height !== '' && !/^[0-9]+$/.test(String(height))) {
+    response = messageHelper.createErrorMessage('The height is a block height');
+  } else {
+    const params = [outpoint.txid, outpoint.index];
+    if (height !== undefined && height !== '') params.push(Number(height));
+    response = await daemonServiceUtils.executeCall('getidentitykey', params);
+  }
+
+  return res ? res.json(response) : response;
+}
+
+/**
+ * To get a fluxnode collateral's identity state: its keys in force, a pending pair, the changes
+ * left, and its collateral key where the chain has it. The only call that shows the pending pair
+ * of a collateral never on the list.
+ * @param {object} req Request, naming the collateral by txid and index.
+ * @param {object} res Response.
+ * @returns {object} Message.
+ */
+async function getIdentityState(req, res) {
+  const outpoint = requestedOutpoint(req);
+
+  if (!outpoint) {
+    response = messageHelper.createErrorMessage('The collateral\'s txid and index are required');
+  } else {
+    response = await daemonServiceUtils.executeCall('getidentitystate', [outpoint.txid, outpoint.index]);
+  }
+
+  return res ? res.json(response) : response;
+}
+
+/**
  * To get start list.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -278,6 +354,9 @@ module.exports = {
   getFluxNodeStatus,
   getFluxNodeStatusApi,
   listFluxNodeConf,
+  listFluxNodeDelegates,
+  getIdentityKey,
+  getIdentityState,
   listFluxNodes,
   startDeterministicFluxNode,
   startFluxNode,

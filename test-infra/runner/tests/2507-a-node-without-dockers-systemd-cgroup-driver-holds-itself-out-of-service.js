@@ -25,7 +25,11 @@ describe('2507 a node without Docker\'s systemd cgroup driver holds itself out o
   dumpLogsOnFailure(() => env);
 
   before(async function hook() {
-    env = await createTestEnv({ hookCtx: this, nodes: 2, tickerAutostart: false });
+    // The fleet is never peered, so no node could sync its app state: both are synced
+    // from the start, or each would be out of service at boot's deadline.
+    env = await createTestEnv({
+      hookCtx: this, nodes: 2, tickerAutostart: false, syncedNodes: [0, 1],
+    });
     await Promise.all(env.clients.map((client) => waitForBootSettled(client, 240000)));
     const node = env.clients[OFF_DRIVER];
     // The driver set in the node's own daemon.json, merged over what the entrypoint wrote.

@@ -115,6 +115,8 @@ describe('a node whose router refuses it is out of service until it stops', func
     });
     node = env.clients[NODE];
     nodeIp = subnet.nodeIp(NODE + 1);
+    // Peered first, as a node always is: a node rejoins its peers when it restarts.
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     // the first boot writes userconfig.js (its identity); a node with an api port
     // in it verifies UPnP when it starts
     await Promise.all(UPNP_NODES.map(async (i) => {

@@ -110,6 +110,18 @@ async function peerComponentState(peerSocketAddr, {
     return PeerComponent.NOT_RUNNING;
   }
   if (asked.verdict === IdentityVerdict.UNREACHABLE) return silent();
+  // A 503 is an answer: the peer is up, and cannot say yet what it holds.
+  if (asked.status === 503) {
+    fluxEventBus.count('masterSlave:decision', identifier, 'peerNotReady');
+    log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is up and cannot say yet what it holds for app:${appName} - cannot be ruled out, will not start`);
+    return PeerComponent.UNKNOWN;
+  }
+  // A 403 is a peer out of service: its boot removed every app it held.
+  if (asked.status === 403) {
+    fluxEventBus.count('masterSlave:decision', identifier, 'peerOutOfService');
+    log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is out of service and holds nothing of app:${appName}`);
+    return PeerComponent.NOT_RUNNING;
+  }
   // A reply that does not prove it came from this peer, from a peer that can
   // prove who it is, came from somewhere else.
   if (!asked.mayReadUnsigned) {

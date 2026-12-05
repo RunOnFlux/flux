@@ -20,7 +20,6 @@ const appInstaller = require('./appLifecycle/appInstaller');
 const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
-const unregisteredEnterpriseCleanup = require('./appLifecycle/unregisteredEnterpriseCleanup');
 const localRemovalQueue = require('./appLifecycle/localRemovalQueue');
 const appController = require('./appManagement/appController');
 const monitoringOrchestrator = require('./appMonitoring/monitoringOrchestrator');
@@ -47,10 +46,12 @@ const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
 const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
+const bootDeadline = require('./utils/bootDeadline');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
 const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
@@ -58,6 +59,7 @@ const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSend
 const appQueryService = require('./appQuery/appQueryService');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const runtimeKey = require('./daemonService/runtimeKey');
 const paymentPositions = require('./migrations/paymentPositions');
 const placements = require('./migrations/placements');
 const appMessageHashes = require('./migrations/appMessageHashes');
@@ -252,6 +254,7 @@ async function prepareDatabaseSchema() {
     // an app's holders by their signed announcements, and each holder's own events
     { key: { 'data.apps.name': 1 }, name: 'announcements by the apps they name', partialFilterExpression: { type: 'apprunning' } },
     { key: { 'envelope.pubKey': 1, type: 1 }, name: 'events by signing key' },
+    { key: { 'envelope.from': 1, type: 1 }, name: 'events by signing collateral' },
     // the events of a type at given addresses
     { key: { type: 1, ip: 1, expireAt: 1 }, name: 'events of a type at addresses, by expiry' },
     // the reports and removals of one app, by its name lowercased
@@ -463,6 +466,15 @@ async function startFluxFunctions() {
     nodeStatusMonitor.initialize(appQueryService.installedApps, appUninstaller.removeAppLocally);
     // App startup manager owns all boot-time container lifecycle decisions:
     // Locations expired → remove all. Otherwise wait for daemon/DB, then reconcile.
+    // What boot needs by its deadline, beside fluxd naming this node's collateral.
+    // The router's ports only where FluxOS maps them itself (no flux-upnpd).
+    const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
+    bootDeadline.start([
+      { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
+      { name: 'the app database ready', isMet: () => globalState.dbReady === true, whenMet: () => globalState.waitForDbReady() },
+      ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
+      { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
+    ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
       log.error(`App startup manager error: ${error.message}`);
     });
@@ -477,6 +489,10 @@ async function startFluxFunctions() {
     // is making cannot report a fault - see syncthingService's health stamps.
     syncthingService.startSyncthingSentinel();
     log.info('Syncthing service started');
+
+    // Before the first read of fluxd's chain info, which says whether it
+    // certifies: the certificate is taken from that read.
+    runtimeKey.start();
 
     // Wait for fluxd, and for what it reports about itself — manageAppsOnBoot
     // (above) is fire-and-forget and gates on waitForDaemonReady() internally
@@ -749,12 +765,12 @@ async function startFluxFunctions() {
       // Best effort during boot — the reconciler starts monitoring per app as it settles.
       monitoringOrchestrator.startMonitoringOfApps(null).catch((error) => log.error(error));
     }, bootDelay(1 * 60 * 1000));
-    // Resolve this node's enterprise identity once, up front. The key comes off disk and
-    // policy arrives on an event, so this settles at boot rather than on a timer; the
+    // Resolve this node's enterprise identity once fluxd's status has said where its key
+    // is. Policy arrives on an event, so this settles at boot rather than on a timer; the
     // interval is the fallback for a config that cannot be read at all. Once cached, hot
     // paths (spawn loop) read it synchronously via getCachedEnterpriseIdentity() with no
     // network call and no throws.
-    enterpriseNetwork.scheduleIdentityResolution();
+    daemonNodeKey.onKnown(() => enterpriseNetwork.scheduleIdentityResolution());
 
     // Services that read from zelappsinformation wait for the orchestrator
     // to finish rebuilding it rather than guessing a setTimeout delay.
@@ -768,9 +784,7 @@ async function startFluxFunctions() {
       // keeping clear of the rebuild that just finished. Detached; placement
       // degrades to /16 arithmetic without a table.
       ipLocationSync.startSync().catch((err) => log.error(`ipLocationSync start error: ${err.message}`));
-      // One after the other: each removes with force, which takes and releases the removal hold.
-      unregisteredEnterpriseCleanup.removeUnregisteredEnterpriseApps()
-        .then(() => advancedWorkflows.checkAndRemoveEnterpriseAppsOnNonArcane());
+      advancedWorkflows.checkAndRemoveEnterpriseAppsOnNonArcane();
       // Detached. The sweep uninstalls apps, so it waits for policy this node has confirmed
       // is the network's, and everything below here starts whether or not that ever arrives.
       enterpriseNetwork.startOwnershipSweeps();

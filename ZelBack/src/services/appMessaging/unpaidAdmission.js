@@ -3,7 +3,9 @@
 const config = require('config');
 const dbHelper = require('../dbHelper');
 const fluxCommunicationUtils = require('../fluxCommunicationUtils');
-const fluxNetworkHelper = require('../fluxNetworkHelper');
+const networkStateService = require('../networkStateService');
+const { nodeSigner } = require('../utils/nodeSigner');
+const runtimeCertificate = require('../utils/runtimeCertificate');
 const { clientTagFor, tagHeightIsCurrent } = require('../utils/clientTag');
 const unpaidAllowances = require('../utils/unpaidAllowances');
 const { globalAppsTempMessages, appsHashesCollection } = require('../utils/appConstants');
@@ -18,7 +20,7 @@ const pendingStoreChanges = require('./pendingStoreChanges');
 // sends the stored one. The signature covers the message as admittedMessage builds
 // it, so any node rebuilds those bytes from the message it holds and re-checks
 // them; whichever route a message takes, its tag is the one its admitting operator
-// signed, and the operator is known by that signature.
+// signed, and its operator is known by who signed it (operatorOf).
 //
 // An unpaid message without a tag is refused: every release the network allows
 // tags the messages it admits.
@@ -66,20 +68,56 @@ function admittedMessage({
 
 /**
  * The parts of a frame that carry its signer's signature, or null when they are
- * not the shape a node sends.
+ * not the shape a node sends: in version 1 the node key's public half, in
+ * version 2 the node's collateral and its runtime key's certificate.
  * @param {object} frame
- * @returns {{version: number, timestamp: number, pubKey: string, signature: string}|null}
+ * @returns {{version: 1, timestamp: number, pubKey: string, signature: string}
+ *   |{version: 2, timestamp: number, from: string, cert: string, signature: string}|null}
  */
 function originOf(frame) {
   const {
-    version, timestamp, pubKey, signature,
+    version, timestamp, pubKey, from, cert, signature,
   } = frame ?? {};
-  if (version !== 1 || !Number.isFinite(timestamp)) return null;
-  if (typeof pubKey !== 'string' || !pubKey || pubKey.length > ORIGIN_KEY_MAX) return null;
+  if (!Number.isFinite(timestamp)) return null;
   if (typeof signature !== 'string' || !signature || signature.length > ORIGIN_SIGNATURE_MAX) return null;
-  return {
-    version, timestamp, pubKey, signature,
-  };
+  if (version === 1) {
+    if (typeof pubKey !== 'string' || !pubKey || pubKey.length > ORIGIN_KEY_MAX) return null;
+    return {
+      version, timestamp, pubKey, signature,
+    };
+  }
+  if (version === 2) {
+    if (!runtimeCertificate.parseCollateral(from) || !runtimeCertificate.parse(cert)) return null;
+    return {
+      version, timestamp, from, cert, signature,
+    };
+  }
+  return null;
+}
+
+/**
+ * The operator an admission counts against. In version 1 it is the node key, which
+ * an operator's nodes share; in version 2 it is the payment address the node list
+ * shows for the collateral, which an operator's nodes share.
+ * @param {{version?: number, pubKey?: string, from?: string}} signer
+ * @returns {Promise<string|null>} Null where the list shows no node for the collateral.
+ */
+async function operatorOf(signer) {
+  if (signer.version !== 2) return signer.pubKey;
+  const node = await networkStateService.getFluxnodeByCollateral(signer.from);
+  const address = node?.payment_address;
+  return typeof address === 'string' && address ? address : null;
+}
+
+/**
+ * The origin and operator of a message, or why it is refused.
+ * @param {object} origin
+ * @returns {Promise<{refused?: string, origin?: object, originKey?: string}>}
+ */
+async function withOperator(origin) {
+  const originKey = await operatorOf(origin);
+  if (!originKey) return { refused: 'the node list shows no node for its admitting collateral' };
+  return { origin, originKey };
 }
 
 /**
@@ -100,7 +138,7 @@ async function resolveOrigin(message, frame) {
     if (JSON.stringify(frame.data) !== JSON.stringify(admittedMessage(frame.data))) {
       return { refused: 'it is not in the form its admitting node signs' };
     }
-    return { origin, originKey: origin.pubKey };
+    return withOperator(origin);
   }
 
   const origin = originOf(message.origin);
@@ -110,7 +148,7 @@ async function resolveOrigin(message, frame) {
     throw new Error(`The origin of ${message.hash} could not be verified: ${reason}`);
   }
   if (result !== fluxCommunicationUtils.VerifyResult.OK) return { refused: `its origin does not verify (${result})` };
-  return { origin, originKey: origin.pubKey };
+  return withOperator(origin);
 }
 
 // The tagged messages this node has let past both allowances and not yet
@@ -444,7 +482,9 @@ async function admitUnpaid(message, { frame, daemonHeight, reads = null }) {
 async function tagSubmission(client, daemonHeight) {
   const tag = await clientTagFor(client, daemonHeight);
   const granted = unpaidAllowances.submitterCap(client);
-  const originKey = await fluxNetworkHelper.getFluxNodePublicKey();
+  const signer = await nodeSigner();
+  const originKey = signer ? await operatorOf(signer.sender) : null;
+  if (!originKey) throw new Error('This node cannot sign an app message now');
   const over = await overAllowance({ clientTag: tag.clientTag, originKey, clientTagCap: granted ?? undefined });
   if (over) throw new Error(`The network will not take this app message: ${over}. Pending messages expire after an hour.`);
   return granted === null ? tag : { ...tag, clientTagCap: granted };
