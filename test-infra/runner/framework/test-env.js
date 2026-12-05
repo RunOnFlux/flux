@@ -245,6 +245,12 @@ const runLabels = () => (RUN_LABEL ? { 'flux-e2e-run': RUN_LABEL } : {});
 // the default keeps single-branch use exactly as it was.
 const IMAGE_TAG = process.env.FLUX_E2E_TAG || 'latest';
 
+// Whether a node's FluxOS is the build under test: the image it booted, or the one it
+// was last upgraded to. A node on a release answers none of what this build added.
+function markBuild(client, node) {
+  Object.defineProperty(client, 'runsBuildUnderTest', { get: () => node.imageTag === IMAGE_TAG, enumerable: true });
+}
+
 const image = (name) => `${name}:${IMAGE_TAG}`;
 
 const NODE_IMAGE = 'flux-e2e-fluxos-01';
@@ -2197,6 +2203,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     }
     const client = nodeClient(n.num);
     client.container = n.container;
+    markBuild(client, n);
     clients.push(client);
   }
 
@@ -2307,6 +2314,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       fluxNodes[index].container = container;
       const client = nodeClient(fluxNodes[index].num);
       client.container = container;
+      markBuild(client, fluxNodes[index]);
       await client.connectEventStream();
       clients[index] = client;
       env.syncedDataKeeper?.watch(client);

@@ -290,9 +290,11 @@ export async function waitForPeerThreshold(node, timeout = 120000, opts) {
 // A node that looks for no peers cannot sync its app state, so unless fluxd
 // itself is what boot lacks, it settles its boot only at boot's deadline, out of
 // service for its app database. A wait that ends there refuses, naming why: the
-// fleet is peered (bootAndPeer) before a boot is waited on.
+// fleet is peered (bootAndPeer) before a boot is waited on. Asked only of a node
+// on the build under test: a release has neither the deadline nor the states read.
 export async function waitForBootSettled(node, timeout = 120000, opts) {
   const settled = await node.waitForEvent('boot:settled', () => true, timeout, opts);
+  if (node.runsBuildUnderTest === false) return settled;
   const [dos, discovery] = await Promise.all([node.getTestState('dos'), node.getTestState('discovery')]);
   const reason = dos?.dosMessage ?? '';
   if (discovery?.running !== true && reason.startsWith('boot did not meet ')
