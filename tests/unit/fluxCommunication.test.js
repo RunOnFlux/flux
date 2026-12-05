@@ -4416,6 +4416,21 @@ describe('fluxCommunication tests', () => {
       expect(first.badMessageTimestamps).to.have.length(1);
     });
 
+    it('asks the next announcer at once when a copy is misdated, and counts nothing against its sender', async () => {
+      const payload = data();
+      const hash = objectHash(payload);
+      const first = peerOf('1.1.1.1');
+      await announce(hash, first);
+      await announce(hash, peerOf('2.2.2.2'));
+      verify.resolves(fluxCommunicationUtils.VerifyResult.MISDATED);
+
+      await peerManager.messageDispatcher(envelope(payload), first);
+      await settled();
+
+      expect(request.getCalls().map((c) => c.args[0])).to.deep.equal(['1.1.1.1:16127', '2.2.2.2:16127']);
+      expect(first.badMessageTimestamps).to.have.length(0);
+    });
+
     it('asks the sender of a copy that arrived while a forged one was being verified, and handles what it sends', async () => {
       const payload = data();
       let fail;
