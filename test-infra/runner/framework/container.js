@@ -382,13 +382,19 @@ export async function setNodeApiPort(container, apiPort, { upnp = true } = {}) {
   if (r.exitCode !== 0) throw new Error(`setNodeApiPort: could not set apiport ${apiPort} and upnp ${upnp}: ${r.output}`);
 }
 
-export async function getContainerImageDigest(container, appName, componentName) {
+// Every registry digest the image of an app container is known by. One image id
+// can carry several (the same image pulled under two manifests), in pull order,
+// so a check for "is it running the pushed image" asks whether the pushed
+// digest is among them rather than whether it is the first.
+export async function getContainerImageDigests(container, appName, componentName) {
   const containerName = `flux${componentName}_${appName}`;
   const { stdout } = await execInContainer(container,
-    `docker image inspect $(docker inspect --format '{{.Image}}' ${containerName}) --format '{{index .RepoDigests 0}}'`,
+    `docker image inspect $(docker inspect --format '{{.Image}}' ${containerName}) --format '{{range .RepoDigests}}{{println .}}{{end}}'`,
   );
-  const match = stdout.trim().match(/@(sha256:[a-f0-9]+)$/);
-  return match ? match[1] : null;
+  return stdout.split('\n')
+    .map((line) => line.trim().match(/@(sha256:[a-f0-9]+)$/))
+    .filter(Boolean)
+    .map((match) => match[1]);
 }
 
 // A graceful system shutdown of one node's FluxOS, as systemd performs it: the
