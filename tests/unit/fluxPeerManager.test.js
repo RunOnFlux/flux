@@ -105,7 +105,6 @@ describe('FluxPeerSocket tests', () => {
       const ws = createMockWs();
       const peer = new FluxPeerSocket(ws, '10.0.0.1', '16127', manager);
       expect(peer.closeCodes.invalidMsg).to.equal(CLOSE_CODES.INVALID_MSG_INBOUND);
-      expect(peer.closeCodes.blocked).to.equal(CLOSE_CODES.BLOCKED_INBOUND);
       expect(peer.closeCodes.badOrigin).to.equal(CLOSE_CODES.BAD_ORIGIN_INBOUND);
       expect(peer.closeCodes.blockedOrigin).to.equal(CLOSE_CODES.BLOCKED_ORIGIN_INBOUND);
     });
@@ -115,7 +114,6 @@ describe('FluxPeerSocket tests', () => {
       const peer = new FluxPeerSocket(ws, '10.0.0.1', '16127', manager);
       peer.source = PEER_SOURCE.RANDOM;
       expect(peer.closeCodes.invalidMsg).to.equal(CLOSE_CODES.INVALID_MSG_OUTBOUND);
-      expect(peer.closeCodes.blocked).to.equal(CLOSE_CODES.BLOCKED_OUTBOUND);
       expect(peer.closeCodes.badOrigin).to.equal(CLOSE_CODES.BAD_ORIGIN_OUTBOUND);
       expect(peer.closeCodes.blockedOrigin).to.equal(CLOSE_CODES.BLOCKED_ORIGIN_OUTBOUND);
     });
@@ -2999,8 +2997,6 @@ describe('FluxPeerManager tests', () => {
     });
 
     it('should return false for policy violations', () => {
-      expect(FluxPeerManager.shouldReconnect(CLOSE_CODES.BLOCKED_INBOUND)).to.equal(false);
-      expect(FluxPeerManager.shouldReconnect(CLOSE_CODES.BLOCKED_OUTBOUND)).to.equal(false);
       expect(FluxPeerManager.shouldReconnect(CLOSE_CODES.BAD_ORIGIN_INBOUND)).to.equal(false);
     });
 

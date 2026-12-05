@@ -1258,6 +1258,32 @@ control.post('/node-list/remove/:ip', (req, res) => {
   res.json({ ip, removed: deterministicNodeList.length < before, nodeCount: deterministicNodeList.length });
 });
 
+control.post('/node-list/add', (req, res) => {
+  const node = req.body ?? {};
+  if (!node.ip || !node.pubkey || !node.txhash) return res.status(400).json({ error: 'a node needs an ip, a pubkey and a txhash' });
+  const ip = node.ip.split(':')[0];
+  if (deterministicNodeList.some((n) => n.ip.split(':')[0] === ip)) return res.status(409).json({ error: `${ip} is already listed` });
+  deterministicNodeList.push(node);
+  return res.json({ ip, nodeCount: deterministicNodeList.length });
+});
+
+// Another node of the same operator listed at this address in place of the one
+// there: its signing key and tier, a collateral of its own, active since the time
+// given (epoch seconds). One step, so no node list read finds the address empty.
+control.post('/node-list/replace/:ip', (req, res) => {
+  const ip = req.params.ip;
+  const index = deterministicNodeList.findIndex((n) => n.ip.split(':')[0] === ip);
+  if (index < 0) return res.status(404).json({ error: `${ip} is not listed` });
+  const { txhash, activesince } = req.body ?? {};
+  if (!/^[0-9a-f]{64}$/.test(txhash ?? '') || !Number.isInteger(activesince)) {
+    return res.status(400).json({ error: 'a node needs a txhash and an activesince in epoch seconds' });
+  }
+  deterministicNodeList[index] = {
+    ...deterministicNodeList[index], txhash, outidx: '0', collateral: `COutPoint(${txhash}, 0)`, activesince,
+  };
+  return res.json(deterministicNodeList[index]);
+});
+
 control.post('/node-list/restore/:ip', (req, res) => {
   const ip = req.params.ip;
   const original = originalNodeList.find((n) => n.ip.split(':')[0] === ip);

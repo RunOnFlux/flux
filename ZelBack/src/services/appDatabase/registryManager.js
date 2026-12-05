@@ -35,8 +35,9 @@ const {
 const { Privilege, authOf } = require('../utils/privileges');
 const { appNameRegex } = require('../utils/appIdentity');
 const localRemovalQueue = require('../appLifecycle/localRemovalQueue');
+const { collateralOutpoint } = require('../utils/nodePinning');
 const {
-  extractIp, ipsMatch, normalizeSocketAddress,
+  DEFAULT_API_PORT, extractIp, extractPort, ipsMatch, normalizeSocketAddress,
 } = require('../utils/socketAddressUtils');
 const bodyLimit = require('../utils/bodyLimit');
 const { callerAddress } = require('../utils/apiSocket');
@@ -424,11 +425,42 @@ async function movesForView(addresses) {
 }
 
 /**
- * The holders of an app by their own signed word: each signing key whose newest
+ * When a listed node became active, epoch ms; 0 when the list does not say.
+ * @param {{activesince?: string|number}} node A node list entry.
+ * @returns {number}
+ */
+function activeSinceMs(node) {
+  const seconds = Number(node.activesince);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+/**
+ * Every way an address can be stored: with its port, and without it when the
+ * port is the default.
+ * @param {string[]} addresses Socket addresses.
+ * @returns {string[]}
+ */
+function storedAddressForms(addresses) {
+  return [...new Set(addresses.flatMap((address) => {
+    const full = normalizeSocketAddress(address);
+    if (!full) return [];
+    return extractPort(full) === DEFAULT_API_PORT ? [full, extractIp(full)] : [full];
+  }))];
+}
+
+/**
+ * The holders of an app by their own signed word: each node whose newest
  * standing announcement names the app, and which has signed no removal of the
  * app and no SIGTERM since. A record stands while its expireAt is after
  * `atMs`, so nodes judging one instant count the same records whether or not
  * their own expiry sweep has run.
+ *
+ * A node is its collateral. An announcement speaks for the node at the address
+ * it was made from, or where that node's recorded moves made since lead, and
+ * counts only when the node list shows a node there under the key that signed
+ * it, and only when it was made after that node became active: one made before
+ * was made by another node of that key that held the address. One key signs for
+ * every node its operator runs, so it never stands for one node.
  *
  * Unsigned evictions are not read. They trim the location table, each node on
  * its own probe and any peer it syncs from, so the table can count an app's
@@ -436,14 +468,17 @@ async function movesForView(addresses) {
  * holder that signed it, or by time.
  * @param {string} appName Global app name.
  * @param {number} atMs The instant judged at, epoch ms.
- * @returns {Promise<Array<{key: string, ip: string, expireAt: Date}>>} One per
- *   signing key, its newest announcement's address and expiry.
+ * @param {function(string): Promise<object|null>} nodeAt The node the node list
+ *   shows at a socket address, or null.
+ * @returns {Promise<Array<{collateral: string, key: string, ip: string, expireAt: Date}>>}
+ *   One per node: its collateral as txhash:outidx, its signing key, the address
+ *   it holds and its newest announcement's expiry.
  */
-async function signedHoldersOf(appName, atMs) {
+async function signedHoldersOf(appName, atMs, nodeAt) {
   const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
   const standing = { $gt: new Date(atMs) };
   const projection = {
-    _id: 0, ip: 1, type: 1, dedupKey: 1, broadcastedAt: 1, expireAt: 1, 'data.apps.name': 1, 'data.appName': 1, 'envelope.pubKey': 1,
+    _id: 0, ip: 1, broadcastedAt: 1, expireAt: 1, 'data.apps.name': 1, 'envelope.pubKey': 1,
   };
   const naming = await dbHelper.findInDatabase(database, globalAppStateEvents, {
     type: 'apprunning',
@@ -451,17 +486,23 @@ async function signedHoldersOf(appName, atMs) {
     expireAt: standing,
     'data.apps.name': appName,
   }, { projection });
-  const keys = [...new Set(naming.map((event) => event.envelope?.pubKey).filter(Boolean))];
-  if (!keys.length) return [];
+  if (!naming.length) return [];
 
-  // A key's newest announcement decides: one made since, from any address,
-  // that no longer names the app means it no longer holds it.
+  // An announcement made since, at any address on the node's moves, that no
+  // longer names the app means it no longer holds it.
+  const moves = await addressMovesFrom(naming.map((event) => event.ip));
+  const addresses = new Set(naming.map((event) => event.ip));
+  moves.forEach((move, from) => {
+    addresses.add(from);
+    addresses.add(move.to);
+  });
+  const atAddresses = { ip: { $in: storedAddressForms([...addresses]) } };
   const [announcements, ends] = await Promise.all([
     dbHelper.findInDatabase(database, globalAppStateEvents, {
       type: 'apprunning',
-      expireAt: standing,
-      'envelope.pubKey': { $in: keys },
       dedupKey: 'v2',
+      expireAt: standing,
+      ...atAddresses,
     }, { projection }),
     dbHelper.findInDatabase(database, globalAppStateEvents, {
       $or: [
@@ -471,26 +512,40 @@ async function signedHoldersOf(appName, atMs) {
         { type: 'sigterm' },
       ],
       expireAt: standing,
-      'envelope.pubKey': { $in: keys },
-    }, { projection }),
+      ...atAddresses,
+    }, { projection: { _id: 0, ip: 1, broadcastedAt: 1 } }),
   ]);
+  const madeAt = (event) => new Date(event.broadcastedAt).getTime();
+  const heldAddress = (event) => followAddressMoves(event.ip, moves, madeAt(event));
+
   const newest = new Map();
   announcements.forEach((event) => {
-    const key = event.envelope.pubKey;
-    const held = newest.get(key);
-    if (!held || event.broadcastedAt > held.broadcastedAt) newest.set(key, event);
+    const address = heldAddress(event);
+    const held = newest.get(address);
+    if (!held || madeAt(event) > madeAt(held)) newest.set(address, event);
   });
   const endedAt = new Map();
   ends.forEach((event) => {
-    const key = event.envelope.pubKey;
-    if (!endedAt.has(key) || event.broadcastedAt > endedAt.get(key)) endedAt.set(key, event.broadcastedAt);
+    const address = heldAddress(event);
+    endedAt.set(address, Math.max(endedAt.get(address) ?? 0, madeAt(event)));
   });
 
+  const standingHolders = [...newest].filter(([address, event]) => (
+    (event.data?.apps ?? []).some((app) => app?.name === appName)
+    && !((endedAt.get(address) ?? 0) > madeAt(event))
+  ));
+  const listed = await Promise.all(standingHolders.map(([address]) => nodeAt(address)));
   const holders = [];
-  newest.forEach((event, key) => {
-    if (!(event.data?.apps ?? []).some((app) => app?.name === appName)) return;
-    if (endedAt.has(key) && endedAt.get(key) > event.broadcastedAt) return;
-    holders.push({ key, ip: event.ip, expireAt: event.expireAt });
+  standingHolders.forEach(([address, event], index) => {
+    const node = listed[index];
+    if (!node || !event.envelope?.pubKey || node.pubkey !== event.envelope.pubKey) return;
+    if (madeAt(event) < activeSinceMs(node)) return;
+    holders.push({
+      collateral: collateralOutpoint({ txhash: node.txhash, txindex: Number(node.outidx) }),
+      key: node.pubkey,
+      ip: address,
+      expireAt: event.expireAt,
+    });
   });
   return holders;
 }

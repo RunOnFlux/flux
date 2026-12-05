@@ -401,14 +401,14 @@ function turnOf(timeMs) {
 
 /**
  * Whether this node has owned a whole turn strictly between two turns.
- * @param {string[]} holderKeys Signing keys of the app's holders.
- * @param {string} ownKey This node's signing key.
+ * @param {Array<{collateral: string, key: string}>} holders The app's holders.
+ * @param {{collateral: string, key: string}} own This node's collateral and signing key.
  * @param {number} sinceTurn
  * @param {number} atTurn
  * @returns {boolean}
  */
-function ownedTurnSince(holderKeys, ownKey, sinceTurn, atTurn) {
-  return handbackTurns.ownedTurnSince(holderKeys, ownKey, sinceTurn, atTurn);
+function ownedTurnSince(holders, own, sinceTurn, atTurn) {
+  return handbackTurns.ownedTurnSince(holders, own, sinceTurn, atTurn);
 }
 
 /**
@@ -451,9 +451,9 @@ function isEvacuating() {
  *
  * This is the pacing half of the decision and says nothing about safety; the
  * give-up-an-app pass asks appEvacuationSafety separately, and both must agree.
- * @param {Array<{key: string, expireAt: Date}>} holders The app's holders by
+ * @param {Array<{collateral: string, key: string, expireAt: Date}>} holders The app's holders by
  *   their signed announcements (registryManager.signedHoldersOf).
- * @param {string} ownKey This node's signing key.
+ * @param {{collateral: string, key: string}} own This node's collateral and signing key.
  * @param {number} minInstances How many instances this app is meant to have.
  *   Passed in rather than derived here, so the pacing half of the decision and
  *   the SURPLUS half are ranked by one number instead of two. It is the LOCAL
@@ -471,13 +471,13 @@ function isEvacuating() {
  *   is deliberately the name appEvacuationSafety already uses for the same
  *   fact, because it IS the same fact asked one layer earlier.
  */
-function mayEvacuateApp(holders, ownKey, minInstances, pass, now = monotonicMs()) {
+function mayEvacuateApp(holders, own, minInstances, pass, now = monotonicMs()) {
   if (!evacuating) return { ok: false, code: 'NOT_EVACUATING', reason: 'node is not evacuating' };
   if (lastEvacuationAt !== null && now - lastEvacuationAt < EVACUATION_INTERVAL_MS) {
     const wait = Math.round((EVACUATION_INTERVAL_MS - (now - lastEvacuationAt)) / 60000);
     return { ok: false, code: 'DEPARTURE_INTERVAL', reason: `next departure in ${wait}m` };
   }
-  return handbackTurns.mayHandBack(holders, ownKey, minInstances, pass, TURN_MS);
+  return handbackTurns.mayHandBack(holders, own, minInstances, pass, TURN_MS);
 }
 
 /**
@@ -785,7 +785,7 @@ module.exports = {
   isResidential,
   isDosActive,
   turnOf,
-  turnOwner: handbackTurns.turnOwner,
+  ownsTurn: handbackTurns.ownsTurn,
   ownedTurnSince,
   listInstalledApps,
   isEvacuating,

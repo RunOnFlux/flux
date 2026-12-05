@@ -33,6 +33,7 @@ const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../../ZelBac
 const appInstaller = require('../../ZelBack/src/services/appLifecycle/appInstaller');
 const hwRequirements = require('../../ZelBack/src/services/appRequirements/hwRequirements');
 const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
+const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const appRebuild = require('../../ZelBack/src/services/appLifecycle/appRebuild');
 const appNetworkLinker = require('../../ZelBack/src/services/appLifecycle/appNetworkLinker');
@@ -8576,9 +8577,15 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
   const LOCAL = '1.2.3.4:16127';
   const OWN_KEY = 'key-own';
-  const HOLDERS = [OWN_KEY, 'key-b', 'key-c'].map((key) => ({ key, ip: `${key}:16127`, expireAt: new Date(4e12) }));
+  // each holder signs with a key of its own; a holder is its collateral
+  const holding = (key) => ({
+    collateral: `tx-${key}:0`, key, ip: `${key}:16127`, expireAt: new Date(4e12),
+  });
+  const HOLDERS = [OWN_KEY, 'key-b', 'key-c'].map(holding);
+  const OWN = { collateral: `tx-${OWN_KEY}:0`, key: OWN_KEY };
+  const holderOf = (key) => HOLDERS.find((holder) => holder.key === key);
   // What a give-up pass judges an evacuation turn on, for a direct call.
-  const TURN = { holders: HOLDERS, ownKey: OWN_KEY, pass: { timeMs: 1700000000000, previousTimeMs: 1700000000000 - 1320000 } };
+  const TURN = { holders: HOLDERS, own: OWN, pass: { timeMs: 1700000000000, previousTimeMs: 1700000000000 - 1320000 } };
 
   function locations(...ips) {
     return ips.map((ip, index) => ({ ip, runningSince: new Date(1700000000000 + index) }));
@@ -8602,6 +8609,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     sinon.stub(residentialNodeDosService, 'noteEvacuated');
     sinon.stub(registryManager, 'signedHoldersOf').resolves(HOLDERS);
     sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves(OWN_KEY);
+    sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves({ txhash: `tx-${OWN_KEY}`, txindex: 0 });
     // The chain still below the next pass, so a decided removal goes ahead.
     sinon.stub(daemonServiceUtils, 'executeCall')
       .withArgs('getBlockCount').resolves({ status: 'success', data: GIVE_UP_PASS.height + 1 });
@@ -9476,14 +9484,14 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       sinon.assert.calledWith(residentialNodeDosService.noteEvacuated, 'appone');
     });
 
-    it('judges the evacuation turn on the signed holders, its own key and the due blocks\' times', async () => {
+    it('judges the evacuation turn on the signed holders, its own collateral and key, and the due blocks\' times', async () => {
       residentialNodeDosService.isEvacuating.returns(true);
       registryManager.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));
 
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-      sinon.assert.calledWith(registryManager.signedHoldersOf, 'appone', GIVE_UP_PASS.time * 1000);
-      sinon.assert.calledWith(residentialNodeDosService.mayEvacuateApp, HOLDERS, OWN_KEY, 3, {
+      sinon.assert.calledWith(registryManager.signedHoldersOf, 'appone', GIVE_UP_PASS.time * 1000, networkStateService.getFluxnodeBySocketAddress);
+      sinon.assert.calledWith(residentialNodeDosService.mayEvacuateApp, HOLDERS, OWN, 3, {
         timeMs: GIVE_UP_PASS.time * 1000, previousTimeMs: GIVE_UP_PASS.previousTime * 1000,
       });
     });
@@ -9613,9 +9621,8 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
     const stoodDownTurn = () => residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
     const nextOwnedTurn = () => {
-      const keys = HOLDERS.map((holder) => holder.key);
       let turn = stoodDownTurn() + 1;
-      while (residentialNodeDosService.turnOwner(keys, turn) !== OWN_KEY) turn += 1;
+      while (!residentialNodeDosService.ownsTurn(HOLDERS, OWN, turn)) turn += 1;
       return turn;
     };
     const releases = (logWarn) => logWarn.getCalls()
@@ -9762,14 +9769,13 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
   }
 
   describe('leaving an app whose registered specification no longer fits this node', () => {
-    const KEYS = HOLDERS.map((holder) => holder.key);
     const PASS_S = 1320;
     const SHORTFALL = 'Insufficient RAM on Flux Node to spawn an application';
     let shortfall;
 
     const turnOwnedBy = (key) => {
       let turn = residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
-      while (handbackTurns.turnOwner(KEYS, turn) !== key) turn += 1;
+      while (!handbackTurns.ownsTurn(HOLDERS, holderOf(key), turn)) turn += 1;
       return turn;
     };
     const passInto = (turn, offsetS) => {
@@ -9843,7 +9849,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
 
     it('names OUTGROWN, and leaves a spare copy to the surplus trim', async () => {
-      const holders = [...HOLDERS, { key: 'key-d', ip: 'key-d:16127', expireAt: new Date(4e12) }];
+      const holders = [...HOLDERS, holding('key-d')];
 
       const decision = await advancedWorkflows.reasonToGiveUpApp(
         { name: 'appone', instances: 3 },
@@ -9860,14 +9866,13 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
   // An update asking for a kind of node this one is not leaves the same way.
   describe('leaving an app whose registered specification asks for another kind of node', () => {
-    const KEYS = HOLDERS.map((holder) => holder.key);
     const PASS_S = 1320;
     const UNSUITED = 'it requires a static IP address and this node is behind NAT';
     let unsuited;
 
     const turnOwnedBy = (key) => {
       let turn = residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
-      while (handbackTurns.turnOwner(KEYS, turn) !== key) turn += 1;
+      while (!handbackTurns.ownsTurn(HOLDERS, holderOf(key), turn)) turn += 1;
       return turn;
     };
     const passInto = (turn, offsetS) => {
@@ -9933,7 +9938,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
 
     it('names UNSUITED, and leaves a spare copy to the surplus trim', async () => {
-      const holders = [...HOLDERS, { key: 'key-d', ip: 'key-d:16127', expireAt: new Date(4e12) }];
+      const holders = [...HOLDERS, holding('key-d')];
 
       const decision = await advancedWorkflows.reasonToGiveUpApp(
         { name: 'appone', instances: 3 },
@@ -9952,14 +9957,13 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     const TABLE_FAIL = {
       verdict: hwRequirements.GeoVerdict.FAIL, source: hwRequirements.GeoSource.TABLE, reason: 'not matching',
     };
-    const KEYS = HOLDERS.map((holder) => holder.key);
     const PASS_S = 1320;
     let geolocationVerdict;
 
     // The first turn at or after GIVE_UP_PASS's that `key` owns.
     const turnOwnedBy = (key) => {
       let turn = residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
-      while (handbackTurns.turnOwner(KEYS, turn) !== key) turn += 1;
+      while (!handbackTurns.ownsTurn(HOLDERS, holderOf(key), turn)) turn += 1;
       return turn;
     };
     // A pass due `offsetS` into a turn, the pass before it one pass earlier.
@@ -10052,7 +10056,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
 
     it('leaves a spare copy to the surplus trim', async () => {
-      const holders = [...HOLDERS, { key: 'key-d', ip: 'key-d:16127', expireAt: new Date(4e12) }];
+      const holders = [...HOLDERS, holding('key-d')];
 
       const decision = await advancedWorkflows.reasonToGiveUpApp(
         { name: 'appone', instances: 3 },
@@ -10131,7 +10135,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
         await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(stoodDown, 2 * PASS_S));
         geolocationVerdict.rejects(new Error('database busy'));
         let owned = stoodDown + 1;
-        while (handbackTurns.turnOwner(KEYS, owned) !== OWN_KEY) owned += 1;
+        while (!handbackTurns.ownsTurn(HOLDERS, OWN, owned)) owned += 1;
 
         await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(owned + 1, 2 * PASS_S));
 

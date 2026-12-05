@@ -37,7 +37,7 @@ import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { PASS_PERIOD_BLOCKS, PASS_MS, RESIDENTIAL_PACING } from '../framework/residential-fleet.js';
-import { keysOf, nextOwnedTurn, turnOwner } from '../framework/handback-turns.js';
+import { turnHoldersOf, nextOwnedTurn, ownsTurn } from '../framework/handback-turns.js';
 import { allowFromNow } from '../framework/time-budget.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -76,13 +76,13 @@ const TURN_MS = RESIDENTIAL_PACING.handbackTurnMs;
  * @returns {number} Milliseconds.
  */
 function handBackWaitMs(node, holders, rivalHolders = []) {
-  const [own] = keysOf([node]);
-  const turns = { holders: keysOf(holders), owners: [own], turnMs: TURN_MS };
+  const [own] = turnHoldersOf([node]);
+  const turns = { holders: turnHoldersOf(holders), owners: [own], turnMs: TURN_MS };
   const first = nextOwnedTurn({ ...turns, fromMs: Date.now() });
   // A pass removes one app, so a turn this node also owns of an app it holds and is
   // leaving goes to whichever is installed first.
   let turn = first.turn + 1;
-  while (turnOwner(turns.holders, turn) !== own || (rivalHolders.length && turnOwner(keysOf(rivalHolders), turn) === own)) turn += 1;
+  while (!ownsTurn(turns.holders, own, turn) || (rivalHolders.length && ownsTurn(turnHoldersOf(rivalHolders), own, turn))) turn += 1;
   return Math.max(0, (turn + 1) * TURN_MS - Date.now()) + (2 * PASS_MS);
 }
 

@@ -33,7 +33,7 @@ const {
 } = require('./utils/messageRoutes');
 
 const {
-  announcementSeen, announcementStore, announcementPeers, wsPeerCache,
+  announcementSeen, announcementStore, announcementPeers,
 } = cacheManager;
 // The hashes of app messages being handled from copies that cannot settle them (see
 // dispatchFluxMessage), each only while its copy is handled.
@@ -234,13 +234,14 @@ async function batchVerifyBroadcasts(broadcasts, label) {
   if (unreadable > 0) throw new Error(`${label} - ${unreadable} broadcasts could not be verified, the database did not answer`);
   const verified = broadcasts.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
   const signatureFailures = verdicts.filter(({ result }) => result === VerifyResult.BAD_SIGNATURE).length;
-  const nodeCheckFailures = broadcasts.length - verified.length - signatureFailures;
+  const misdated = verdicts.filter(({ result }) => result === VerifyResult.MISDATED).length;
+  const nodeCheckFailures = broadcasts.length - verified.length - signatureFailures - misdated;
 
   if (nodeCheckFailures > 0) {
     log.warn(`${label} - ${nodeCheckFailures} broadcasts failed node lookup`);
   }
 
-  log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts (${nodeCheckFailures} node lookup failures, ${signatureFailures} signature failures)`);
+  log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts (${nodeCheckFailures} node lookup failures, ${misdated} misdated, ${signatureFailures} signature failures)`);
   const taken = verified.filter((broadcast) => wellFormed(broadcast.data));
   if (taken.length < verified.length) log.warn(`${label} - ${verified.length - taken.length} verified broadcasts are not well formed`);
   return taken;
@@ -1115,23 +1116,18 @@ function noteFetchMiss(peerSocket) {
 }
 
 /**
- * Whether a link handshake frame may be handled: its peer is not blocked, it is
- * signed by a listed node, and it is inside the broadcast window.
+ * Whether a link handshake frame may be handled: it is signed by a listed node,
+ * and it is inside the broadcast window.
  * @param {object} msgObj
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peerSocket
  * @returns {Promise<boolean>}
  */
 async function verifyHandshakeFrame(msgObj, peerSocket) {
-  if (wsPeerCache.has(msgObj.pubKey)) {
-    log.info(`Closing ${peerSocket.direction} connection, peer is on blockedList`);
-    peerSocket.close(peerSocket.closeCodes.blocked, 'blocked list');
-    return false;
-  }
   const now = Date.now();
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
-  if (verifyResult !== VerifyResult.UNREADABLE && verifyResult !== VerifyResult.NODE_NOT_FOUND) noteBadMessage(peerSocket, verifyResult);
+  if (![VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND].includes(verifyResult)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
 
@@ -1265,19 +1261,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     else unsettledInHand.delete(messageHash);
   };
 
-  // check blocked list
-  if (wsPeerCache.has(pubKey)) {
-    try {
-      log.info(`Closing ${peerSocket.direction} connection, peer is on blockedList`);
-      peerSocket.close(codes.blocked, 'blocked list');
-    } catch (e) {
-      log.error(e);
-    }
-    // Nothing here judged the message; the peer is what was refused.
-    releaseSlot();
-    if (claimedSlot) announcementFetch.rejected(messageHash);
-    return;
-  }
   const currentTimeStamp = Date.now();
   const { VerifyResult } = fluxCommunicationUtils;
   if (claimedSlot) announcementFetch.verifyingCopy(messageHash);
@@ -1342,6 +1325,11 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     // The relay peer is not at fault. Drop the message, don't punish the relay.
     log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator pubkey ${pubKey} not found in node list`);
     fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, pubKey, relay: peerSocket.key });
+  } else if (verifyResult === VerifyResult.MISDATED) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    // Its node dated it, and signed the date: the relay passed it on as sent.
+    log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${pubKey}`);
   } else {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);

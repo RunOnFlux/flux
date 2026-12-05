@@ -78,7 +78,7 @@ describe('NetworkHealthMonitor', () => {
     });
 
     it('should return false for policy codes', () => {
-      expect(isUnexpectedDisconnect(CLOSE_CODES.BLOCKED_INBOUND)).to.be.false;
+      expect(isUnexpectedDisconnect(CLOSE_CODES.BAD_ORIGIN_INBOUND)).to.be.false;
       expect(isUnexpectedDisconnect(CLOSE_CODES.BAD_ORIGIN_OUTBOUND)).to.be.false;
       expect(isUnexpectedDisconnect(CLOSE_CODES.DUPLICATE_PEER)).to.be.false;
     });
@@ -154,7 +154,7 @@ describe('NetworkHealthMonitor', () => {
 
     it('should ignore policy close codes', () => {
       const oldConnect = Date.now() - 60000; // 60s ago
-      monitor.recordDisconnect(oldConnect, CLOSE_CODES.BLOCKED_INBOUND);
+      monitor.recordDisconnect(oldConnect, CLOSE_CODES.BAD_ORIGIN_INBOUND);
       expect(monitor.velocityCount).to.equal(0);
     });
 

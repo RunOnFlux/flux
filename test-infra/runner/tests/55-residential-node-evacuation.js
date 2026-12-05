@@ -18,7 +18,7 @@ import {
   bootResidentialFleet, seedApp, whenGone, returnToService, elapseSettleWindow, runningComponents,
   departureWaitMs, fleetNodes, RESIDENTIAL_PACING, PASS_MS, retireSeededApps, expectHoldsOnly,
 } from '../framework/residential-fleet.js';
-import { keysOf, turnOwner, untilOwnedTurnEndsMs } from '../framework/handback-turns.js';
+import { turnHoldersOf, ownsTurn, untilOwnedTurnEndsMs } from '../framework/handback-turns.js';
 import { allowFromNow } from '../framework/time-budget.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -648,7 +648,7 @@ describe('Residential node evacuation: standing down as the elected primary', fu
     expect(verdict.data.code).to.equal('STAND_DOWN_REQUIRED');
     // In a turn it owns, on that turn's second pass.
     const turn = turnBefore(verdict.id);
-    expect(turn?.data?.owner, JSON.stringify(turn?.data)).to.equal(keysOf([TARGET])[0]);
+    expect(turn?.data?.owner, JSON.stringify(turn?.data)).to.equal(turnHoldersOf([TARGET])[0].collateral);
     expect(turn.data.previousTurn, 'stood down on the first pass of its turn').to.equal(turn.data.turn);
     stoodDownTurn = turn.data.turn;
     stoodDownPass = turn.id;
@@ -707,8 +707,8 @@ describe('Residential node evacuation: standing down as the elected primary', fu
     // The pass it stood down on may be the last of its turn, so the budget runs to
     // the end of the next turn it owns; a later pass of the same turn comes sooner.
     const budgetMs = untilOwnedTurnEndsMs({
-      holders: keysOf(fleetNodes(env)),
-      owners: keysOf([TARGET]),
+      holders: turnHoldersOf(fleetNodes(env)),
+      owners: turnHoldersOf([TARGET]),
       turnMs: RESIDENTIAL_PACING.handbackTurnMs,
       fromMs: (stoodDownTurn + 1) * RESIDENTIAL_PACING.handbackTurnMs,
     }) + (2 * PASS_MS);
@@ -718,7 +718,7 @@ describe('Residential node evacuation: standing down as the elected primary', fu
     const removed = removal();
 
     const turn = turnBefore(removed.id);
-    expect(turn?.data?.owner, JSON.stringify(turn?.data)).to.equal(keysOf([TARGET])[0]);
+    expect(turn?.data?.owner, JSON.stringify(turn?.data)).to.equal(turnHoldersOf([TARGET])[0].collateral);
     expect(turn.id, 'removed on the pass it stood down on').to.be.above(stoodDownPass);
     expect(turn.data.previousTurn, 'removed on the first pass of its turn').to.equal(turn.data.turn);
 
@@ -915,8 +915,8 @@ describe('Residential node evacuation: a stand-down that cannot finish', functio
       && e.data?.identifier === 'releaseapp_releaseapp');
 
     const budgetMs = untilOwnedTurnEndsMs({
-      holders: keysOf(fleetNodes(env)),
-      owners: keysOf([TARGET]),
+      holders: turnHoldersOf(fleetNodes(env)),
+      owners: turnHoldersOf([TARGET]),
       turnMs: RESIDENTIAL_PACING.handbackTurnMs,
       fromMs: (stoodDownTurn + 1) * RESIDENTIAL_PACING.handbackTurnMs,
     }) + RESIDENTIAL_PACING.handbackTurnMs + (2 * PASS_MS);
@@ -929,7 +929,7 @@ describe('Residential node evacuation: a stand-down that cannot finish', functio
     const at = client.getEventBuffer()
       .filter((e) => e.event === 'giveUp:turn' && e.data?.appName === 'releaseapp' && e.id < released().id).pop().data.turn;
     const owned = Array.from({ length: at - stoodDownTurn - 1 }, (_, i) => stoodDownTurn + 1 + i)
-      .filter((turn) => turnOwner(keysOf(fleetNodes(env)), turn) === keysOf([TARGET])[0]);
+      .filter((turn) => ownsTurn(turnHoldersOf(fleetNodes(env)), turnHoldersOf([TARGET])[0], turn));
     expect(owned, 'released before it owned a whole turn').to.not.be.empty;
     const installed = await client.get('/apps/installedapps');
     expect(installed.data.map((a) => a.name)).to.include('releaseapp');

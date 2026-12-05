@@ -840,6 +840,30 @@ describe('fluxCommunication tests', () => {
       ).to.equal(false);
     });
 
+    // Its node signed the date; a relay on a release that does not check it passes it on as sent.
+    it('drops a misdated message without counting it against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+      const data = {
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: Date.now() + 600000,
+      };
+      verify.resolves(fluxCommunicationUtils.VerifyResult.MISDATED);
+
+      await peerManager.messageDispatcher(envelope(data), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps, 'the relay was charged').to.have.length(0);
+      expect(cacheManager.announcementSeen.has(objectHash(data)), 'the misdated message holds its fingerprint').to.equal(false);
+    });
+
+    it('counts a malformed message against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+      verify.resolves(fluxCommunicationUtils.VerifyResult.MALFORMED);
+
+      await peerManager.messageDispatcher(envelope({ type: 'fluxapprunning', version: 2, ip: '1.2.3.5:16127' }), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps).to.have.length(1);
+      peerSocket.badMessageTimestamps.length = 0;
+    });
+
     it('holds a message its database could not verify and dispatches it again, once, later', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout'], shouldAdvanceTime: true });
       const data = {
@@ -2362,12 +2386,10 @@ describe('fluxCommunication tests', () => {
     let logSpy;
     let lruRateLimitStub;
     let daemonServiceMiscRpcsStub;
-    let ensureObjectSpy;
 
     beforeEach(() => {
       logSpy = sinon.spy(log, 'info');
       lruRateLimitStub = sinon.stub(rateLimit, 'lruRateLimit').returns(true);
-      ensureObjectSpy = sinon.spy(serviceHelper, 'ensureObject');
       peerManager.reset();
       daemonServiceMiscRpcsStub = sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced');
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').returns('44.192.51.11:16127');
@@ -2510,53 +2532,6 @@ describe('fluxCommunication tests', () => {
       await waitFor(() => peerManager.outboundCount === 1);
 
       sinon.assert.notCalled(checkObjectSpy);
-    });
-
-    it('should close the connection if peer is added to blockedList', async () => {
-      const message = JSON.stringify({
-        timestamp: Date.now(),
-        pubKey: '1234asd',
-        signature: 'blabla',
-        version: 1,
-        data: {
-          type: 'fluxapprunning',
-        },
-      });
-      const waitForWsConnected = (wss) => new Promise((resolve, reject) => {
-        wss.on('connection', (ws) => {
-          ws.send(message);
-          resolve();
-        });
-        // eslint-disable-next-line no-param-reassign
-        wss.onerror = (err) => {
-          reject(err);
-        };
-      });
-      const ip = '127.0.0.2';
-      wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
-      daemonServiceMiscRpcsStub.returns({
-        data:
-        {
-          synced: false,
-          height: 0,
-        },
-      });
-      lruRateLimitStub.returns(true);
-      const hasCacheStub = sinon.stub(FluxTTLCache.prototype, 'has');
-      hasCacheStub.withArgs('1234asd').returns(true);
-      const websocketCloseSpy = sinon.spy(WebSocket.prototype, 'close');
-
-      await fluxCommunication.initiateAndHandleConnection(ip);
-
-      await waitForWsConnected(wsserver);
-      // Wait for the full close cycle: close() → onclose → remove()
-      await waitFor(() => logSpy.calledWith('Connection 127.0.0.2:16127 removed from peerManager (outbound, code: 4006)'));
-
-      sinon.assert.calledWithExactly(ensureObjectSpy, message);
-      sinon.assert.calledWithExactly(websocketCloseSpy, 4006, 'blocked list');
-      sinon.assert.calledWith(logSpy, 'Closing outbound connection, peer is on blockedList');
-      sinon.assert.calledWith(logSpy, 'Outgoing connection to 127.0.0.2:16127 closed with code 4006');
-      sinon.assert.calledWith(logSpy, 'Connection 127.0.0.2:16127 removed from peerManager (outbound, code: 4006)');
     });
 
     const appRequestCommands = ['fluxapprequest'];
@@ -3740,6 +3715,20 @@ describe('fluxCommunication tests', () => {
         });
       });
 
+      it('counts misdated broadcasts on their own, not as node lookup failures', async () => {
+        const { VerifyResult } = fluxCommunicationUtils;
+        fluxCommunicationUtils.verifyBroadcasts.callsFake(async () => [
+          { result: VerifyResult.MISDATED }, { result: VerifyResult.NODE_NOT_FOUND }, { result: VerifyResult.OK },
+        ]);
+        const info = sinon.stub(log, 'info');
+        const warn = sinon.stub(log, 'warn');
+
+        await respond('handleAppInstallingSyncResponse', 'fluxappinstallingsync', [broadcast(), broadcast(), broadcast()], true);
+
+        sinon.assert.calledWith(info, 'handleAppInstallingSyncResponse - Verified 1/3 broadcasts (1 node lookup failures, 1 misdated, 0 signature failures)');
+        sinon.assert.calledWith(warn, 'handleAppInstallingSyncResponse - 1 broadcasts failed node lookup');
+      });
+
       it('ends the appinstalling request when its store throws', async () => {
         messageStore.storeBatchAppInstallingMessages.rejects(new Error('operation exceeded time limit'));
 
@@ -4370,7 +4359,7 @@ describe('fluxCommunication tests', () => {
       ip,
       port: '16127',
       direction: 'outgoing',
-      closeCodes: { badOrigin: 4001, blocked: 4002 },
+      closeCodes: { badOrigin: 4001 },
       badMessageTimestamps: [],
       fetchRecord: {
         startedAt: Date.now(), misses: 0, served: 0,
@@ -4441,6 +4430,21 @@ describe('fluxCommunication tests', () => {
       expect(first.badMessageTimestamps).to.have.length(1);
     });
 
+    it('asks the next announcer at once when a copy is misdated, and counts nothing against its sender', async () => {
+      const payload = data();
+      const hash = objectHash(payload);
+      const first = peerOf('1.1.1.1');
+      await announce(hash, first);
+      await announce(hash, peerOf('2.2.2.2'));
+      verify.resolves(fluxCommunicationUtils.VerifyResult.MISDATED);
+
+      await peerManager.messageDispatcher(envelope(payload), first);
+      await settled();
+
+      expect(request.getCalls().map((c) => c.args[0])).to.deep.equal(['1.1.1.1:16127', '2.2.2.2:16127']);
+      expect(first.badMessageTimestamps).to.have.length(0);
+    });
+
     it('asks the sender of a copy that arrived while a forged one was being verified, and handles what it sends', async () => {
       const payload = data();
       let fail;
@@ -4468,25 +4472,6 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledTwice(verify);
       sinon.assert.calledOnce(stored);
       expect(cacheManager.announcementSeen.has(objectHash(payload))).to.equal(true);
-    });
-
-    it('lets go of a message whose signer is blocked while its verification waits', async () => {
-      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'], shouldAdvanceTime: true });
-      const payload = data();
-      const sender = peerOf('1.1.1.1');
-      const holder = peerOf('2.2.2.2');
-      verify.onFirstCall().resolves(fluxCommunicationUtils.VerifyResult.UNREADABLE);
-
-      await peerManager.messageDispatcher(envelope(payload), sender);
-      await peerManager.messageDispatcher(envelope(payload), holder);
-      cacheManager.wsPeerCache.set('0400', true);
-      await clock.tickAsync(30 * 1000);
-      await settled();
-      cacheManager.wsPeerCache.delete('0400');
-
-      sinon.assert.calledOnce(sender.close);
-      sinon.assert.calledOnce(verify);
-      sinon.assert.calledOnceWithExactly(request, holder.key, objectHash(payload));
     });
 
     it('keeps the path a message arrived with, for the operator to read, and refuses anyone else', async () => {
@@ -4576,7 +4561,7 @@ describe('fluxCommunication tests', () => {
     const peerOf = () => ({
       key: '1.1.1.1:16127',
       direction: 'outgoing',
-      closeCodes: { badOrigin: 4001, blocked: 4002 },
+      closeCodes: { badOrigin: 4001 },
       badMessageTimestamps: [],
       close: sinon.stub(),
     });
@@ -4615,15 +4600,6 @@ describe('fluxCommunication tests', () => {
       const peer = peerOf();
       expect(await peerManager.handshakeFrameVerifier(frame, peer)).to.equal(false);
       expect(peer.badMessageTimestamps).to.have.length(0);
-    });
-
-    it('closes a blocked key without verifying', async () => {
-      cacheManager.wsPeerCache.set('0400', true);
-      const peer = peerOf();
-      expect(await peerManager.handshakeFrameVerifier(frame, peer)).to.equal(false);
-      sinon.assert.calledOnce(peer.close);
-      sinon.assert.notCalled(verify);
-      cacheManager.wsPeerCache.delete('0400');
     });
   });
 });

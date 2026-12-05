@@ -786,5 +786,97 @@ describe('fluxCommunicationUtils tests', () => {
 
       expect(isValid).to.equal(VerifyResult.MALFORMED);
     });
+
+    [
+      ['a number', (ms) => ms],
+      ['a date string', (ms) => new Date(ms).toISOString()],
+    ].forEach(([form, dated]) => {
+      it(`should refuse, as misdated, a signed message whose broadcastedAt, ${form}, is past the clock skew ahead of now, its timestamp now`, async () => {
+        const nodeIp = '192.168.1.100:16127';
+        const data = {
+          type: 'fluxnodesigterm',
+          ip: nodeIp,
+          broadcastedAt: dated(Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS + 60000),
+          version: 1,
+        };
+        const timestamp = Date.now();
+        const version = 1;
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+        networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+        const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+          version, pubKey, timestamp, data, signature,
+        });
+
+        expect(isValid).to.equal(VerifyResult.MISDATED);
+      });
+    });
+
+    [
+      ['past the largest date', 8.64e15 + 1],
+      ['a string that names no date', 'soon'],
+    ].forEach(([form, broadcastedAt]) => {
+      it(`should refuse, as misdated, a signed message whose broadcastedAt is ${form}`, async () => {
+        const nodeIp = '192.168.1.100:16127';
+        const data = {
+          type: 'fluxnodesigterm',
+          ip: nodeIp,
+          broadcastedAt,
+          version: 1,
+        };
+        const timestamp = Date.now();
+        const version = 1;
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+        networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+        const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+          version, pubKey, timestamp, data, signature,
+        });
+
+        expect(isValid).to.equal(VerifyResult.MISDATED);
+      });
+    });
+
+    // Misdated is the signer's refusal, kept from the relay; a date checked before the signature
+    // would let a relay forge one free of charge.
+    it('should refuse a misdated message whose signature fails as a bad signature', async () => {
+      const nodeIp = '192.168.1.100:16127';
+      const data = {
+        type: 'fluxnodesigterm',
+        ip: nodeIp,
+        broadcastedAt: Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS + 60000,
+        version: 1,
+      };
+      const timestamp = Date.now();
+      const version = 1;
+      const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(`${version}${JSON.stringify({ ...data, ip: '10.0.0.1:16127' })}${timestamp}`, privKey);
+      networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+      const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+        version, pubKey, timestamp, data, signature,
+      });
+
+      expect(isValid).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+
+    it('should take a message whose broadcastedAt is within the clock skew ahead of now', async () => {
+      const nodeIp = '192.168.1.100:16127';
+      const data = {
+        type: 'fluxnodesigterm',
+        ip: nodeIp,
+        broadcastedAt: Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS - 60000,
+        version: 1,
+      };
+      const timestamp = Date.now();
+      const version = 1;
+      const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+      networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+      const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+        version, pubKey, timestamp, data, signature,
+      });
+
+      expect(isValid).to.equal(VerifyResult.OK);
+    });
   });
 });

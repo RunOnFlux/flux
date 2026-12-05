@@ -106,6 +106,8 @@ const VerifyResult = Object.freeze({
   BAD_SIGNATURE: 'badSignature',
   PUBKEY_MISMATCH: 'pubkeyMismatch',
   UNREADABLE: 'unreadable',
+  // Signed by its node, with a broadcastedAt that is no date or is dated ahead.
+  MISDATED: 'misdated',
 });
 
 /**
@@ -273,6 +275,15 @@ async function checkBeforeSignature(broadcast, now) {
   if (now < timestamp - BROADCAST_CLOCK_SKEW_MS) {
     return { refused: { result: VerifyResult.MALFORMED, reason: 'VerifyBroadcast: Message from future, rejecting' } };
   }
+  // broadcastedAt orders a node's announcements, removals and shutdowns against each other, so it
+  // is held to the same bound: one dated ahead, or past any date, would outrank what the node says
+  // after it. It is refused once the signature shows the node set it (MISDATED).
+  let misdated = null;
+  if (payload.broadcastedAt !== undefined) {
+    const broadcastedAt = new Date(payload.broadcastedAt).getTime();
+    if (!Number.isFinite(broadcastedAt)) misdated = 'VerifyBroadcast: broadcastedAt is not a date, rejecting';
+    else if (now < broadcastedAt - BROADCAST_CLOCK_SKEW_MS) misdated = 'VerifyBroadcast: broadcastedAt from future, rejecting';
+  }
 
   const { target, error } = await broadcastTarget(payload, pubKey);
   if (target === null) return { refused: { result: VerifyResult.NODE_NOT_FOUND, reason: error } };
@@ -291,7 +302,7 @@ async function checkBeforeSignature(broadcast, now) {
 
   return {
     item: {
-      messageToVerify: version + message + timestamp, pubKey, signature, proveAt,
+      messageToVerify: version + message + timestamp, pubKey, signature, proveAt, misdated,
     },
   };
 }
@@ -309,10 +320,11 @@ function verifySignaturesInline(items) {
  * signature, then anything that reads the database. A broadcast whose signature
  * fails never costs a database read.
  *
- * NODE_NOT_FOUND and UNREADABLE are the refusals that do not count against the
- * peer that relayed the broadcast: the list is cached, and can lag the chain,
- * and UNREADABLE is this node's database not answering, which says nothing of
- * the broadcast.
+ * NODE_NOT_FOUND, UNREADABLE and MISDATED are the refusals that do not count
+ * against the peer that relayed the broadcast: the list is cached, and can lag
+ * the chain; UNREADABLE is this node's database not answering, which says nothing
+ * of the broadcast; and a signed broadcastedAt is the signer's, which a relay
+ * that does not check it passes on as sent.
  * @param {FluxNetworkMessage[]} broadcasts
  * @param {object} [options]
  * @param {function(object[]): (boolean[]|Promise<boolean[]>)} [options.verifySignatures]
@@ -336,8 +348,11 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
 
   // The moves are judged together, so their waits for the explorer share one
   // RECORD_WAIT_MS however many a batch carries.
-  await Promise.all(unsigned.map(async ({ index, pubKey, proveAt }, i) => {
+  await Promise.all(unsigned.map(async ({
+    index, pubKey, proveAt, misdated,
+  }, i) => {
     if (!signed[i]) verdicts[index] = { result: VerifyResult.BAD_SIGNATURE };
+    else if (misdated) verdicts[index] = { result: VerifyResult.MISDATED, reason: misdated };
     else verdicts[index] = proveAt ? await chainMoveVerdict(proveAt.oldIP, proveAt.newIP, pubKey) : { result: VerifyResult.OK };
   }));
   return verdicts;
