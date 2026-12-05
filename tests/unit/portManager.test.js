@@ -6,9 +6,12 @@ const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const portManager = require('../../ZelBack/src/services/appNetwork/portManager');
 const upnpService = require('../../ZelBack/src/services/upnpService');
 const portReconciler = require('../../ZelBack/src/services/portReconciler');
+const upnpd = require('../../ZelBack/src/services/upnpd');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+const log = require('../../ZelBack/src/lib/log');
+const { BOOT_STEP_RETRY_MS } = require('../../ZelBack/src/services/utils/untilSucceeds');
 const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/localRemovalQueue');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const { EventEmitter } = require('node:events');
@@ -792,6 +795,22 @@ describe('portManager tests', () => {
       sinon.stub(portReconciler, 'want').resolves(MAPPED);
     });
 
+    it('reads the installed apps again until it can, and wants their ports then', async () => {
+      const read = portManager.installedAppsWithPorts;
+      const reads = sinon.stub(portManager, 'installedAppsWithPorts').callsFake(() => read());
+      reads.onFirstCall().rejects(new Error('the database did not answer'));
+      sinon.stub(serviceHelper, 'delay').resolves();
+
+      await portManager.declareInstalledAppsPorts();
+
+      sinon.assert.calledTwice(portManager.installedAppsWithPorts);
+      sinon.assert.calledOnceWithExactly(serviceHelper.delay, BOOT_STEP_RETRY_MS);
+      expect(portReconciler.declare.getCalls().map((call) => call.args).sort()).to.deep.equal([
+        [30001, 'Flux_App_App1'],
+        [30002, 'Flux_App_App2'],
+      ]);
+    });
+
     it('wants every installed app\'s ports, described as the app\'s, before it resolves', async () => {
       await portManager.declareInstalledAppsPorts();
 
@@ -817,16 +836,325 @@ describe('portManager tests', () => {
       expect(portReconciler.keep.getCalls().map((call) => call.args[0]).sort()).to.deep.equal([30001, 30002]);
     });
 
-    it('wants nothing on a node that does not map through UPnP', async () => {
+    it('records every installed app\'s ports and maps none on a node that does not map through UPnP', async () => {
       upnpService.isUPNP.returns(false);
 
       await portManager.declareInstalledAppsPorts();
+      await new Promise((resolve) => { setImmediate(resolve); });
 
-      sinon.assert.notCalled(portReconciler.declare);
+      expect(portReconciler.declare.getCalls().map((call) => call.args).sort()).to.deep.equal([
+        [30001, 'Flux_App_App1'],
+        [30002, 'Flux_App_App2'],
+      ]);
       sinon.assert.notCalled(portReconciler.keep);
       sinon.assert.notCalled(portReconciler.want);
     });
+
+    it('gives flux-upnpd the set while UPnP is off, for flux-upnpd to map once it comes on', async () => {
+      upnpService.isUPNP.returns(false);
+      sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+      sinon.stub(upnpd, 'openDesired').resolves();
+
+      await portManager.declareInstalledAppsPorts();
+
+      sinon.assert.calledTwice(portReconciler.declare);
+      sinon.assert.calledOnce(upnpd.openDesired);
+    });
+
+    it('gives flux-upnpd the set once every port is wanted, and maps nothing itself', async () => {
+      sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+      sinon.stub(upnpd, 'openDesired').resolves();
+
+      await portManager.declareInstalledAppsPorts();
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      sinon.assert.calledTwice(portReconciler.declare);
+      sinon.assert.calledOnce(upnpd.openDesired);
+      expect(upnpd.openDesired.firstCall.calledAfter(portReconciler.declare.secondCall)).to.equal(true);
+      sinon.assert.notCalled(portReconciler.keep);
+    });
+
+    it('gives flux-upnpd no set while the installed apps cannot be read, and gives it once they can', async () => {
+      sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+      sinon.stub(upnpd, 'openDesired').resolves();
+      const find = dbHelper.findInDatabase;
+      const reads = sinon.stub(dbHelper, 'findInDatabase').rejects(new Error('database gone'));
+      let retry;
+      sinon.stub(serviceHelper, 'delay').callsFake(() => new Promise((resolve) => { retry = resolve; }));
+
+      const declaring = portManager.declareInstalledAppsPorts();
+      await new Promise((resolve) => { setImmediate(resolve); });
+      sinon.assert.notCalled(upnpd.openDesired);
+
+      reads.callsFake(find);
+      retry();
+      await declaring;
+      sinon.assert.calledOnce(upnpd.openDesired);
+    });
   });
+
+  describe('declareInstalledAppsPorts with an application whose specification does not read', () => {
+    let readable;
+    let retry;
+
+    beforeEach(() => {
+      readable = { App1: true, App2: false };
+      sinon.stub(appQueryService, 'decryptEnterpriseApps').callsFake(async (specs) => ({
+        readable: specs.filter((spec) => readable[spec.name]),
+        unreadable: specs.filter((spec) => !readable[spec.name]),
+      }));
+      sinon.stub(portManager, 'installedAppsWithPorts').callsFake(async () => {
+        const { readable: opened, unreadable } = await appQueryService.decryptEnterpriseApps(installedSpecs());
+        return { apps: opened.map((app) => ({ name: app.name, ports: app.ports })), unreadable };
+      });
+      sinon.stub(upnpService, 'isUPNP').returns(false);
+      sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+      sinon.stub(upnpd, 'openDesired').resolves();
+      sinon.stub(portReconciler, 'declare').resolves();
+      sinon.stub(serviceHelper, 'delay').callsFake(() => new Promise((resolve) => { retry = resolve; }));
+    });
+
+    let installed;
+    const installedSpecs = () => installed;
+    const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+    it('declares the readable applications\' ports and finishes, without waiting on the other', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+
+      await portManager.declareInstalledAppsPorts();
+
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1']]);
+      sinon.assert.calledOnce(upnpd.openDesired);
+      sinon.assert.calledOnceWithExactly(serviceHelper.delay, portManager.UNREADABLE_RETRY_MS);
+    });
+
+    it('declares the other\'s ports once its specification reads', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+      await portManager.declareInstalledAppsPorts();
+
+      retry();
+      await settle();
+      expect(portReconciler.declare.getCalls().map((call) => call.args), 'still unreadable').to.deep.equal([[30001, 'Flux_App_App1']]);
+
+      readable.App2 = true;
+      retry();
+      await settle();
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1'], [30002, 'Flux_App_App2']]);
+      sinon.assert.calledTwice(serviceHelper.delay);
+    });
+
+    it('logs a read that fails and reads again at the next retry', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+      await portManager.declareInstalledAppsPorts();
+      const logError = sinon.stub(log, 'error');
+
+      portManager.installedAppsWithPorts.onCall(1).rejects(new Error('database unreachable'));
+      retry();
+      await settle();
+      sinon.assert.calledWithExactly(logError, 'declareOnceReadable - database unreachable');
+
+      readable.App2 = true;
+      retry();
+      await settle();
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1'], [30002, 'Flux_App_App2']]);
+    });
+
+    it('lets go of an application removed before its specification reads', async () => {
+      installed = [{ name: 'App1', ports: [30001] }, { name: 'App2', ports: [30002] }];
+      await portManager.declareInstalledAppsPorts();
+
+      installed = [{ name: 'App1', ports: [30001] }];
+      readable.App2 = true;
+      retry();
+      await settle();
+
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1']]);
+      sinon.assert.calledOnce(serviceHelper.delay);
+    });
+  });
+
+  describe('removeAppsWithFailingPorts tests', () => {
+    let clock;
+    let stop;
+    let states;
+    let declared;
+    let openDesired;
+    let upnpOn;
+    const minute = 60 * 1000;
+    const nowMs = () => Number(process.hrtime.bigint() / 1000000n);
+    const failing = (port, protocol, forMs, failure = 'refused') => ({
+      port, protocol, state: 'failing', failure, holder: null, reason: 'NoPortMapsAvailable', sinceMs: nowMs() - forMs,
+    });
+    // flux-upnpd reports a mapping's new state, as upnpd.js keeps and announces it.
+    const report = (entry) => {
+      states = [...states.filter(({ port, protocol }) => port !== entry.port || protocol !== entry.protocol), entry];
+      upnpd.events.emit('mappingState', entry);
+    };
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+      states = [];
+      upnpOn = true;
+      sinon.stub(upnpd, 'mappingStates').callsFake(() => states);
+      sinon.stub(upnpd, 'upnpOn').callsFake(() => upnpOn);
+      sinon.stub(localRemovalQueue, 'queueRemovals');
+      declared = [];
+      sinon.stub(portReconciler, 'desiredAppPorts').callsFake(() => declared);
+      sinon.stub(upnpd, 'whenDesiredOpen').returns(new Promise((resolve) => {
+        openDesired = () => {
+          declared = [
+            { port: 31000, description: 'Flux_App_example1' },
+            { port: 31001, description: 'Flux_App_example2' },
+          ];
+          resolve();
+        };
+      }));
+    });
+
+    // Boot declares the installed apps' ports, and the follower takes them up.
+    const declare = async () => {
+      openDesired();
+      await new Promise(setImmediate);
+    };
+    const follow = async () => {
+      stop = portManager.removeAppsWithFailingPorts();
+      await declare();
+    };
+
+    afterEach(() => {
+      stop?.();
+      stop = null;
+      clock.restore();
+    });
+
+    it('removes an app once one of its ports has been failing for the removal window', async () => {
+      states = [failing(31000, 'udp', 20 * minute)];
+      await follow();
+
+      clock.tick(10 * minute - 1000);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+      clock.tick(1000);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+    });
+
+    it('times a port flux-upnpd reports failing from the report', async () => {
+      await follow();
+      report(failing(31001, 'tcp', 0));
+
+      clock.tick(config.upnp.failingAppRemovalMs - 1);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+      clock.tick(1);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example2']);
+    });
+
+    it('keeps an app whose port maps again before the window ends', async () => {
+      states = [failing(31000, 'tcp', 20 * minute)];
+      await follow();
+
+      clock.tick(5 * minute);
+      report({
+        port: 31000, protocol: 'tcp', state: 'mapped', failure: null, holder: null, reason: null, sinceMs: nowMs(),
+      });
+      clock.tick(config.upnp.failingAppRemovalMs);
+
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+    });
+
+    it('times every port again from a new stream\'s state', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+      clock.tick(5 * minute);
+
+      states = [failing(31000, 'tcp', 0)];
+      upnpd.events.emit('states');
+      clock.tick(config.upnp.failingAppRemovalMs - 1);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+      clock.tick(1);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+    });
+
+    it('removes nothing for a failing port no installed app holds', async () => {
+      states = [failing(32000, 'tcp', 0)];
+      await follow();
+
+      clock.tick(config.upnp.failingAppRemovalMs);
+
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+    });
+
+    ['held', 'lapsed'].forEach((failure) => {
+      it(`times a port failing ${failure}, which says the port is not working`, async () => {
+        await follow();
+        report(failing(31000, 'tcp', 0, failure));
+
+        clock.tick(config.upnp.failingAppRemovalMs);
+        sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+      });
+    });
+
+    // Not known not to work: the router did not answer a write over a mapping that may still be
+    // there, the node is leaving its address, or flux-upnpd stopped.
+    ['unanswered', 'leaving', 'stopped'].forEach((failure) => {
+      it(`starts no timer for a port failing ${failure}`, async () => {
+        states = [failing(31000, 'tcp', 20 * minute, failure)];
+        await follow();
+        report(failing(31001, 'tcp', 0, failure));
+
+        clock.tick(config.upnp.failingAppRemovalMs);
+        sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+      });
+    });
+
+    it('ends every timer when UPnP goes off, and times them again when it comes back on', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+      clock.tick(5 * minute);
+
+      upnpOn = false;
+      upnpd.events.emit('upnp', false);
+      clock.tick(config.upnp.failingAppRemovalMs);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+
+      upnpOn = true;
+      upnpd.events.emit('upnp', true);
+      clock.tick(0);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+    });
+
+    it('ends every timer when the stream ends', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+
+      states = [];
+      upnpd.events.emit('ended');
+      clock.tick(config.upnp.failingAppRemovalMs);
+
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+    });
+
+    it('removes nothing where the port\'s state no longer says it is not working when its timer ends', async () => {
+      states = [failing(31000, 'tcp', 0)];
+      await follow();
+
+      states = [failing(31000, 'tcp', 0, 'leaving')];
+      clock.tick(config.upnp.failingAppRemovalMs);
+
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+    });
+
+    it('times a port already failing past the window only once boot has declared the apps\' ports', async () => {
+      states = [failing(31000, 'tcp', 20 * minute)];
+      stop = portManager.removeAppsWithFailingPorts();
+
+      clock.tick(config.upnp.failingAppRemovalMs);
+      sinon.assert.notCalled(localRemovalQueue.queueRemovals);
+
+      await declare();
+      clock.tick(0);
+      sinon.assert.calledOnceWithExactly(localRemovalQueue.queueRemovals, ['example1']);
+    });
+  });
+
 
   describe('refreshPortsInSlot tests', () => {
     let shuttingDown;

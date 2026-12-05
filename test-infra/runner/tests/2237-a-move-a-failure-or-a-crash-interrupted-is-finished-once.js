@@ -49,7 +49,7 @@ describe('a move a failure or a crash interrupted is finished once', function ()
   const holding = [];
   const client = (i) => env.clients[i];
   const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:${API_PORT}`);
-  const nodeList = async () => (await client(BYSTANDER).get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`)).data || [];
+  const nodeList = () => client(BYSTANDER).getNodeList();
   const keyOf = async (i) => (await nodeList()).find((node) => socketOf(node.ip) === socketOf(client(i).ip)).pubkey;
   const listedAt = async (pubkey) => {
     const own = (await nodeList()).find((node) => node.pubkey === pubkey);

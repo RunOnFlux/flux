@@ -28,6 +28,7 @@ const { invalidMessages } = require('../invalidMessages');
 const { readMessageLog } = require('./permanentMessageLog');
 const { MessageStage } = require('./messageStage');
 const { forEachLimited } = require('../utils/forEachLimited');
+const { registryOperation, registryWritten } = require('../utils/registryCache');
 const { Privilege, authOf } = require('../utils/privileges');
 
 const appsHashesCollection = config.database.daemon.collections.appsHashes;
@@ -444,257 +445,260 @@ function withOwnChainRecord(message, record) {
  * @param {LatestDecryptedSpecs} [decryptedSpecs] the run's decrypted specs, read and added to
  */
 async function processMessages(messages, records, onProgress, decryptedSpecs = new LatestDecryptedSpecs()) {
-  const db = dbHelper.databaseConnection();
-  const appsGlobalDb = db.db(config.database.appsglobal.database);
-  const daemonDb = db.db(config.database.daemon.database);
-  let processed = 0;
-  let skipped = 0;
-  let failed = 0;
+  return registryOperation(async () => {
+    const db = dbHelper.databaseConnection();
+    const appsGlobalDb = db.db(config.database.appsglobal.database);
+    const daemonDb = db.db(config.database.daemon.database);
+    let processed = 0;
+    let skipped = 0;
+    let failed = 0;
 
-  const placed = messages
-    .filter((message) => records.has(message.hash))
-    .map((message) => withOwnChainRecord(message, records.get(message.hash)));
-  // (height, timestamp): the order findPrevSpec searches, and the one a same-block pair confirmed in
-  placed.sort((a, b) => (a.height - b.height) || ((a.timestamp || 0) - (b.timestamp || 0)));
-  const filtered = placed.filter((app) => app.valueSat !== null);
+    const placed = messages
+      .filter((message) => records.has(message.hash))
+      .map((message) => withOwnChainRecord(message, records.get(message.hash)));
+    // (height, timestamp): the order findPrevSpec searches, and the one a same-block pair confirmed in
+    placed.sort((a, b) => (a.height - b.height) || ((a.timestamp || 0) - (b.timestamp || 0)));
+    const filtered = placed.filter((app) => app.valueSat !== null);
 
-  const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
-  const daemonHeight = syncStatus.data.height || 0;
+    const syncStatus = daemonServiceMiscRpcs.isDaemonSynced();
+    const daemonHeight = syncStatus.data.height || 0;
 
-  const prevOwnerMap = new Map();
-  const CHUNK_SIZE = 2000;
-  for (let offset = 0; offset < filtered.length; offset += CHUNK_SIZE) {
-    const chunk = filtered.slice(offset, offset + CHUNK_SIZE);
+    const prevOwnerMap = new Map();
+    const CHUNK_SIZE = 2000;
+    for (let offset = 0; offset < filtered.length; offset += CHUNK_SIZE) {
+      const chunk = filtered.slice(offset, offset + CHUNK_SIZE);
 
-    // 1. Batch existence check
-    const chunkHashes = chunk.map((m) => m.hash);
-    const existingDocs = await dbHelper.findInDatabase(
-      appsGlobalDb, globalAppsMessages, { hash: { $in: chunkHashes } }, { projection: { _id: 0, hash: 1 } },
-    );
-    const existingSet = new Set(existingDocs.map((d) => d.hash));
+      // 1. Batch existence check
+      const chunkHashes = chunk.map((m) => m.hash);
+      const existingDocs = await dbHelper.findInDatabase(
+        appsGlobalDb, globalAppsMessages, { hash: { $in: chunkHashes } }, { projection: { _id: 0, hash: 1 } },
+      );
+      const existingSet = new Set(existingDocs.map((d) => d.hash));
 
-    // 2. Batch mark existing hashes as message:true, the stored message following this node's
-    // payment record
-    if (existingSet.size > 0) {
-      await messageVerifier.alignStoredMessagesWithPayments([...existingSet].map((hash) => ({ hash, ...records.get(hash) })));
-      const hashOps = [...existingSet].map((hash) => ({
-        updateOne: { filter: { hash }, update: { $set: { message: true, messageNotFound: false } } },
-      }));
-      await daemonDb.collection(appsHashesCollection).bulkWrite(hashOps, { ordered: false })
-        .catch((err) => log.error(`processMessages hashMark: ${err.message}`));
-      skipped += existingSet.size;
-    }
-
-    const newMessages = chunk.filter((m) => !existingSet.has(m.hash));
-    if (newMessages.length === 0) {
-      log.info(`syncMissingHashes - ${processed} processed, ${skipped} skipped, ${failed} failed of ${filtered.length}`);
-      if (onProgress) onProgress({ processed, skipped, total: filtered.length });
-      continue;
-    }
-
-    // 3. Pre-load previous app specs from DB for update messages in this chunk
-    const updateNames = new Set();
-    for (const msg of newMessages) {
-      if (msg.type === 'fluxappupdate' || msg.type === 'zelappupdate') {
-        const specs = msg.appSpecifications;
-        if (specs) updateNames.add(specs.name);
+      // 2. Batch mark existing hashes as message:true, the stored message following this node's
+      // payment record
+      if (existingSet.size > 0) {
+        await messageVerifier.alignStoredMessagesWithPayments([...existingSet].map((hash) => ({ hash, ...records.get(hash) })));
+        const hashOps = [...existingSet].map((hash) => ({
+          updateOne: { filter: { hash }, update: { $set: { message: true, messageNotFound: false } } },
+        }));
+        await daemonDb.collection(appsHashesCollection).bulkWrite(hashOps, { ordered: false })
+          .catch((err) => log.error(`processMessages hashMark: ${err.message}`));
+        skipped += existingSet.size;
       }
-    }
-    const prevSpecsMap = new Map();
-    if (updateNames.size > 0) {
-      const prevDocs = await appsGlobalDb.collection(globalAppsMessages)
-        .find({ 'appSpecifications.name': { $in: [...updateNames] } })
-        .project({ _id: 0 })
-        // a same-block tie in the order getPreviousAppSpecifications and appMessageChain use
-        .sort({ height: 1, timestamp: 1 })
-        .toArray();
-      for (const doc of prevDocs) {
-        const name = doc.appSpecifications?.name;
-        if (!name) continue;
-        if (!prevSpecsMap.has(name)) prevSpecsMap.set(name, []);
-        prevSpecsMap.get(name).push(doc);
+
+      const newMessages = chunk.filter((m) => !existingSet.has(m.hash));
+      if (newMessages.length === 0) {
+        log.info(`syncMissingHashes - ${processed} processed, ${skipped} skipped, ${failed} failed of ${filtered.length}`);
+        if (onProgress) onProgress({ processed, skipped, total: filtered.length });
+        continue;
       }
-    }
 
-    // Who holds a name is decided by the chain (appMessageChain): an update is verified against
-    // the message before it among those that count, from this node's payment records.
-    const paymentFacts = await dbHelper.appPaymentFacts(
-      daemonDb,
-      [...[...prevSpecsMap.values()].flat(), ...newMessages].map((message) => message.hash),
-    );
-    const countedBefore = (list) => messagesThatCount(
-      list.filter((message) => !paymentFacts.notOnChain.has(message.hash)),
-      paymentFacts.positions,
-    );
-
-    // 4. Verify each app's messages in height order, VERIFY_CONCURRENCY apps at once. A message is
-    // checked only against its own app's earlier messages, and none is stored until all are checked.
-    const verified = new Map();
-    const messagesByApp = new Map();
-    for (const appMessage of newMessages) {
-      const appName = serviceHelper.ensureString(appMessage.appSpecifications?.name);
-      if (!messagesByApp.has(appName)) messagesByApp.set(appName, []);
-      messagesByApp.get(appName).push(appMessage);
-    }
-
-    // eslint-disable-next-line no-inner-declarations
-    async function verifyAppMessages(appMessages) {
-      for (const appMessage of appMessages) {
-        try {
-          const specifications = appMessage.appSpecifications;
-          if (!specifications) continue;
-
-          const appSpecFormatted = specificationFormatter(specifications);
-          let appSpecDecrypted = null;
-          const messageVersion = serviceHelper.ensureNumber(appMessage.version);
-          const messageTimestamp = serviceHelper.ensureNumber(appMessage.timestamp);
-          const height = serviceHelper.ensureNumber(appMessage.height);
-          const valueSat = serviceHelper.ensureNumber(appMessage.valueSat);
-          const isRegistration = appMessage.type === 'fluxappregister' || appMessage.type === 'zelappregister';
-
-          await messageVerifier.verifyAppHash(appMessage);
-
-          verifyEnterpriseCarriesNoPlainSpec(specifications);
-
-          if (appSpecFormatted.version >= 8 && appSpecFormatted.enterprise) {
-            try {
-              verifyAppNameAndOwner(appSpecFormatted.name, appSpecFormatted.owner);
-              const decrypted = await checkAndDecryptAppSpecs(
-                appSpecFormatted,
-                { daemonHeight: height, owner: appSpecFormatted.owner },
-              );
-              const formattedDecrypted = specificationFormatter(decrypted);
-              await appValidator.verifyAppSpecifications(formattedDecrypted, height);
-              appSpecDecrypted = formattedDecrypted;
-            } catch (err) {
-              log.warn(`processMessages enterprise decrypt skipped for ${appSpecFormatted.name}: ${err.message}`);
-            }
-          } else {
-            await appValidator.verifyAppSpecifications(appSpecFormatted, height);
-          }
-
-          const permMsg = {
-            type: appMessage.type,
-            version: messageVersion,
-            appSpecifications: appSpecFormatted,
-            hash: appMessage.hash,
-            timestamp: messageTimestamp,
-            signature: appMessage.signature,
-            txid: serviceHelper.ensureString(appMessage.txid),
-            height,
-            valueSat,
-          };
-
-          if (isRegistration) {
-            await messageVerifier.verifyAppMessageSignature(
-              appMessage.type, messageVersion, appSpecFormatted, messageTimestamp, appMessage.signature,
-            );
-          } else {
-            const prevSpecsList = prevSpecsMap.get(appSpecFormatted.name);
-            const prevMsg = prevSpecsList ? findPrevSpec(countedBefore(prevSpecsList), height, messageTimestamp) : null;
-            if (!prevMsg) {
-              failed += 1;
-              continue;
-            }
-            const prevSpecs = prevMsg.appSpecifications;
-            let prevSpecsForVerification = prevSpecs;
-            if (prevSpecs.version >= 8 && prevSpecs.enterprise) {
-              try {
-                verifyAppNameAndOwner(prevSpecs.name, prevSpecs.owner);
-                prevSpecsForVerification = decryptedSpecs.get(appSpecFormatted.name, prevMsg.hash)
-                  ?? specificationFormatter(await checkAndDecryptAppSpecs(
-                    prevSpecs, { daemonHeight: prevMsg.height, owner: prevSpecs.owner },
-                  ));
-              } catch (err) {
-                log.warn(`processMessages prevSpec decrypt skipped for ${appSpecFormatted.name}: ${err.message}`);
-              }
-            }
-            try {
-              await messageVerifier.verifyAppMessageUpdateSignature(
-                appMessage.type, messageVersion, appSpecFormatted, messageTimestamp,
-                appMessage.signature, prevSpecsForVerification.owner, daemonHeight, prevSpecsForVerification,
-              );
-            } catch (sigError) {
-              // Before height 2000000, owner-change races were accepted by the
-              // network (re-verification not deployed until v8.10.0, well after
-              // the last known race at h=1880981).
-              if (height >= 2000000) throw sigError;
-              const oldOwner = prevOwnerMap.get(appSpecFormatted.name);
-              if (oldOwner && oldOwner !== prevSpecsForVerification.owner) {
-                await messageVerifier.verifyAppMessageUpdateSignature(
-                  appMessage.type, messageVersion, appSpecFormatted, messageTimestamp,
-                  appMessage.signature, oldOwner, daemonHeight, prevSpecsForVerification,
-                );
-              } else {
-                throw sigError;
-              }
-            }
-            const currentOwner = prevSpecs.owner;
-            if (currentOwner && appSpecFormatted.owner !== currentOwner) {
-              prevOwnerMap.set(appSpecFormatted.name, currentOwner);
-            }
-          }
-
-          // Verified — add to batch and update map for subsequent messages
-          verified.set(appMessage.hash, permMsg);
-          if (appSpecDecrypted) decryptedSpecs.set(appSpecFormatted.name, appMessage.hash, appSpecDecrypted);
-          if (!prevSpecsMap.has(appSpecFormatted.name)) prevSpecsMap.set(appSpecFormatted.name, []);
-          // kept sorted, as findPrevSpec searches it: a gap filled late lands mid-list, not at its end
-          const prevList = prevSpecsMap.get(appSpecFormatted.name);
-          const at = prevList.indexOf(findPrevSpec(prevList, height, messageTimestamp)) + 1;
-          prevList.splice(at, 0, permMsg);
-
-        } catch (error) {
-          failed += 1;
-          if (failed <= 10) log.warn(`processMessages verify failed: ${appMessage.hash} - ${error.message}`);
+      // 3. Pre-load previous app specs from DB for update messages in this chunk
+      const updateNames = new Set();
+      for (const msg of newMessages) {
+        if (msg.type === 'fluxappupdate' || msg.type === 'zelappupdate') {
+          const specs = msg.appSpecifications;
+          if (specs) updateNames.add(specs.name);
         }
       }
-    }
-    await forEachLimited([...messagesByApp.values()], VERIFY_CONCURRENCY, verifyAppMessages);
-
-    const permInserts = newMessages.filter((m) => verified.has(m.hash)).map((m) => verified.get(m.hash));
-    let hashMarkOps = permInserts.map((permMsg) => ({
-      updateOne: { filter: { hash: permMsg.hash }, update: { $set: { message: true, messageNotFound: false } } },
-    }));
-
-    // 5. Batch insert permanent messages (ordered so insertedCount is deterministic on failure)
-    let inserted = 0;
-    if (permInserts.length > 0) {
-      inserted = permInserts.length;
-      await appsGlobalDb.collection(globalAppsMessages).insertMany(permInserts, { ordered: true })
-        .catch((err) => {
-          inserted = err.result?.insertedCount ?? 0;
-          hashMarkOps = hashMarkOps.slice(0, inserted);
-          log.error(`processMessages insertMany: ${inserted}/${permInserts.length} inserted — ${err.message}`);
-        });
-      processed += inserted;
-    }
-
-    // The registry rows of the apps whose messages were stored, before their hashes are
-    // marked. A registry not built yet is built in full from every stored message before
-    // the node is ready (dbReady), so only a built one is kept current here. Rows not
-    // written leave the hashes unmarked, and the next retry finds the messages stored and
-    // writes the rows (alignStoredMessagesWithPayments).
-    if (inserted > 0 && globalState.dbReady) {
-      const apps = [...new Set(permInserts.slice(0, inserted).map((message) => message.appSpecifications.name))];
-      try {
-        await messageVerifier.storeGoverningAppSpecifications(apps);
-      } catch (err) {
-        log.error(`processMessages registry rows: ${err.message}`);
-        hashMarkOps = [];
+      const prevSpecsMap = new Map();
+      if (updateNames.size > 0) {
+        const prevDocs = await appsGlobalDb.collection(globalAppsMessages)
+          .find({ 'appSpecifications.name': { $in: [...updateNames] } })
+          .project({ _id: 0 })
+          // a same-block tie in the order getPreviousAppSpecifications and appMessageChain use
+          .sort({ height: 1, timestamp: 1 })
+          .toArray();
+        for (const doc of prevDocs) {
+          const name = doc.appSpecifications?.name;
+          if (!name) continue;
+          if (!prevSpecsMap.has(name)) prevSpecsMap.set(name, []);
+          prevSpecsMap.get(name).push(doc);
+        }
       }
-    }
 
-    // 6. Batch mark hashes
-    if (hashMarkOps.length > 0) {
-      await daemonDb.collection(appsHashesCollection).bulkWrite(hashMarkOps, { ordered: false })
-        .catch((err) => log.error(`processMessages hashMark: ${err.message}`));
-    }
+      // Who holds a name is decided by the chain (appMessageChain): an update is verified against
+      // the message before it among those that count, from this node's payment records.
+      const paymentFacts = await dbHelper.appPaymentFacts(
+        daemonDb,
+        [...[...prevSpecsMap.values()].flat(), ...newMessages].map((message) => message.hash),
+      );
+      const countedBefore = (list) => messagesThatCount(
+        list.filter((message) => !paymentFacts.notOnChain.has(message.hash)),
+        paymentFacts.positions,
+      );
 
-    log.info(`syncMissingHashes - ${processed} processed, ${skipped} skipped, ${failed} failed of ${filtered.length}`);
-    if (onProgress) onProgress({ processed, skipped, total: filtered.length });
-  }
-  return { processed, skipped, total: filtered.length };
+      // 4. Verify each app's messages in height order, VERIFY_CONCURRENCY apps at once. A message is
+      // checked only against its own app's earlier messages, and none is stored until all are checked.
+      const verified = new Map();
+      const messagesByApp = new Map();
+      for (const appMessage of newMessages) {
+        const appName = serviceHelper.ensureString(appMessage.appSpecifications?.name);
+        if (!messagesByApp.has(appName)) messagesByApp.set(appName, []);
+        messagesByApp.get(appName).push(appMessage);
+      }
+
+      // eslint-disable-next-line no-inner-declarations
+      async function verifyAppMessages(appMessages) {
+        for (const appMessage of appMessages) {
+          try {
+            const specifications = appMessage.appSpecifications;
+            if (!specifications) continue;
+
+            const appSpecFormatted = specificationFormatter(specifications);
+            let appSpecDecrypted = null;
+            const messageVersion = serviceHelper.ensureNumber(appMessage.version);
+            const messageTimestamp = serviceHelper.ensureNumber(appMessage.timestamp);
+            const height = serviceHelper.ensureNumber(appMessage.height);
+            const valueSat = serviceHelper.ensureNumber(appMessage.valueSat);
+            const isRegistration = appMessage.type === 'fluxappregister' || appMessage.type === 'zelappregister';
+
+            await messageVerifier.verifyAppHash(appMessage);
+
+            verifyEnterpriseCarriesNoPlainSpec(specifications);
+
+            if (appSpecFormatted.version >= 8 && appSpecFormatted.enterprise) {
+              try {
+                verifyAppNameAndOwner(appSpecFormatted.name, appSpecFormatted.owner);
+                const decrypted = await checkAndDecryptAppSpecs(
+                  appSpecFormatted,
+                  { daemonHeight: height, owner: appSpecFormatted.owner },
+                );
+                const formattedDecrypted = specificationFormatter(decrypted);
+                await appValidator.verifyAppSpecifications(formattedDecrypted, height);
+                appSpecDecrypted = formattedDecrypted;
+              } catch (err) {
+                log.warn(`processMessages enterprise decrypt skipped for ${appSpecFormatted.name}: ${err.message}`);
+              }
+            } else {
+              await appValidator.verifyAppSpecifications(appSpecFormatted, height);
+            }
+
+            const permMsg = {
+              type: appMessage.type,
+              version: messageVersion,
+              appSpecifications: appSpecFormatted,
+              hash: appMessage.hash,
+              timestamp: messageTimestamp,
+              signature: appMessage.signature,
+              txid: serviceHelper.ensureString(appMessage.txid),
+              height,
+              valueSat,
+            };
+
+            if (isRegistration) {
+              await messageVerifier.verifyAppMessageSignature(
+                appMessage.type, messageVersion, appSpecFormatted, messageTimestamp, appMessage.signature,
+              );
+            } else {
+              const prevSpecsList = prevSpecsMap.get(appSpecFormatted.name);
+              const prevMsg = prevSpecsList ? findPrevSpec(countedBefore(prevSpecsList), height, messageTimestamp) : null;
+              if (!prevMsg) {
+                failed += 1;
+                continue;
+              }
+              const prevSpecs = prevMsg.appSpecifications;
+              let prevSpecsForVerification = prevSpecs;
+              if (prevSpecs.version >= 8 && prevSpecs.enterprise) {
+                try {
+                  verifyAppNameAndOwner(prevSpecs.name, prevSpecs.owner);
+                  prevSpecsForVerification = decryptedSpecs.get(appSpecFormatted.name, prevMsg.hash)
+                    ?? specificationFormatter(await checkAndDecryptAppSpecs(
+                      prevSpecs, { daemonHeight: prevMsg.height, owner: prevSpecs.owner },
+                    ));
+                } catch (err) {
+                  log.warn(`processMessages prevSpec decrypt skipped for ${appSpecFormatted.name}: ${err.message}`);
+                }
+              }
+              try {
+                await messageVerifier.verifyAppMessageUpdateSignature(
+                  appMessage.type, messageVersion, appSpecFormatted, messageTimestamp,
+                  appMessage.signature, prevSpecsForVerification.owner, daemonHeight, prevSpecsForVerification,
+                );
+              } catch (sigError) {
+                // Before height 2000000, owner-change races were accepted by the
+                // network (re-verification not deployed until v8.10.0, well after
+                // the last known race at h=1880981).
+                if (height >= 2000000) throw sigError;
+                const oldOwner = prevOwnerMap.get(appSpecFormatted.name);
+                if (oldOwner && oldOwner !== prevSpecsForVerification.owner) {
+                  await messageVerifier.verifyAppMessageUpdateSignature(
+                    appMessage.type, messageVersion, appSpecFormatted, messageTimestamp,
+                    appMessage.signature, oldOwner, daemonHeight, prevSpecsForVerification,
+                  );
+                } else {
+                  throw sigError;
+                }
+              }
+              const currentOwner = prevSpecs.owner;
+              if (currentOwner && appSpecFormatted.owner !== currentOwner) {
+                prevOwnerMap.set(appSpecFormatted.name, currentOwner);
+              }
+            }
+
+            // Verified — add to batch and update map for subsequent messages
+            verified.set(appMessage.hash, permMsg);
+            if (appSpecDecrypted) decryptedSpecs.set(appSpecFormatted.name, appMessage.hash, appSpecDecrypted);
+            if (!prevSpecsMap.has(appSpecFormatted.name)) prevSpecsMap.set(appSpecFormatted.name, []);
+            // kept sorted, as findPrevSpec searches it: a gap filled late lands mid-list, not at its end
+            const prevList = prevSpecsMap.get(appSpecFormatted.name);
+            const at = prevList.indexOf(findPrevSpec(prevList, height, messageTimestamp)) + 1;
+            prevList.splice(at, 0, permMsg);
+
+          } catch (error) {
+            failed += 1;
+            if (failed <= 10) log.warn(`processMessages verify failed: ${appMessage.hash} - ${error.message}`);
+          }
+        }
+      }
+      await forEachLimited([...messagesByApp.values()], VERIFY_CONCURRENCY, verifyAppMessages);
+
+      const permInserts = newMessages.filter((m) => verified.has(m.hash)).map((m) => verified.get(m.hash));
+      let hashMarkOps = permInserts.map((permMsg) => ({
+        updateOne: { filter: { hash: permMsg.hash }, update: { $set: { message: true, messageNotFound: false } } },
+      }));
+
+      // 5. Batch insert permanent messages (ordered so insertedCount is deterministic on failure)
+      let inserted = 0;
+      if (permInserts.length > 0) {
+        inserted = permInserts.length;
+        await appsGlobalDb.collection(globalAppsMessages).insertMany(permInserts, { ordered: true })
+          .catch((err) => {
+            inserted = err.result?.insertedCount ?? 0;
+            hashMarkOps = hashMarkOps.slice(0, inserted);
+            log.error(`processMessages insertMany: ${inserted}/${permInserts.length} inserted — ${err.message}`);
+          });
+        if (inserted > 0) registryWritten();
+        processed += inserted;
+      }
+
+      // The registry rows of the apps whose messages were stored, before their hashes are
+      // marked. A registry not built yet is built in full from every stored message before
+      // the node is ready (dbReady), so only a built one is kept current here. Rows not
+      // written leave the hashes unmarked, and the next retry finds the messages stored and
+      // writes the rows (alignStoredMessagesWithPayments).
+      if (inserted > 0 && globalState.dbReady) {
+        const apps = [...new Set(permInserts.slice(0, inserted).map((message) => message.appSpecifications.name))];
+        try {
+          await messageVerifier.storeGoverningAppSpecifications(apps);
+        } catch (err) {
+          log.error(`processMessages registry rows: ${err.message}`);
+          hashMarkOps = [];
+        }
+      }
+
+      // 6. Batch mark hashes
+      if (hashMarkOps.length > 0) {
+        await daemonDb.collection(appsHashesCollection).bulkWrite(hashMarkOps, { ordered: false })
+          .catch((err) => log.error(`processMessages hashMark: ${err.message}`));
+      }
+
+      log.info(`syncMissingHashes - ${processed} processed, ${skipped} skipped, ${failed} failed of ${filtered.length}`);
+      if (onProgress) onProgress({ processed, skipped, total: filtered.length });
+    }
+    return { processed, skipped, total: filtered.length };
+  });
 }
 
 /**

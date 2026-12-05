@@ -73,7 +73,7 @@ describe('an image pull that stalls fails, and a node out of service stops one',
   }
 
   async function leftNothing(appName) {
-    const res = await subject().get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await subject().installedApps();
     expect(res?.data?.map((app) => app.name), 'the app\'s record').to.not.include(appName);
     const left = (await listAppContainers(subject().container, { all: true })).filter((c) => c.name.includes(appName));
     expect(left, 'containers of the app').to.deep.equal([]);

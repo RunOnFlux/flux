@@ -6,6 +6,7 @@ const globalState = require('../utils/globalState');
 const messageStore = require('./messageStore');
 const unpaidAdmission = require('./unpaidAdmission');
 const { temporaryMessageExpiry } = require('./temporaryMessageRecord');
+const pendingStoreChanges = require('./pendingStoreChanges');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { envelopeOf } = require('../utils/fluxBroadcastHelper');
@@ -82,12 +83,13 @@ async function paidOf(hashes) {
  * @param {boolean} authenticated
  * @param {object} [frame] The broadcast it arrived in, when it arrived alone.
  * @param {number} daemonHeight
+ * @param {object} reads unpaidAdmission.storeReads, for the arrivals held together.
  * @returns {Promise<{refused: string}|{fields: object, release?: function(): void}>}
  */
-async function admitOnArrival(message, authenticated, frame, daemonHeight) {
+async function admitOnArrival(message, authenticated, frame, daemonHeight, reads) {
   const admission = isArcane && !authenticated && message.clientTag !== undefined
     ? { refused: ROUTE_REFUSAL }
-    : await unpaidAdmission.admitUnpaid(message, { frame, daemonHeight });
+    : await unpaidAdmission.admitUnpaid(message, { frame, daemonHeight, reads });
   fluxEventBus.publish('appmessage:admission', {
     hash: message.hash,
     taken: !admission.refused,
@@ -143,6 +145,10 @@ async function hold(arrivals) {
   if (!valid.length) return 0;
   const paid = await paidOf([...new Set(valid.map(({ message }) => message.hash))]);
   const daemonHeight = daemonServiceMiscRpcs.isDaemonSynced().data.height;
+  const reads = unpaidAdmission.storeReads();
+  await reads.prepare('clientTag', [...new Set(valid
+    .filter(({ message }) => !paid.has(message.hash) && typeof message.clientTag === 'string')
+    .map(({ message }) => message.clientTag))]);
   const operations = [];
   const places = [];
   try {
@@ -154,7 +160,7 @@ async function hold(arrivals) {
         // eslint-disable-next-line no-continue
         if (temporaryMessageExpiry(Number(message.timestamp)) <= now) continue;
         // eslint-disable-next-line no-await-in-loop
-        const admitted = await admitOnArrival(message, authenticated, signed?.message, daemonHeight);
+        const admitted = await admitOnArrival(message, authenticated, signed?.message, daemonHeight, reads);
         // eslint-disable-next-line no-continue
         if (admitted.refused) continue;
         if (admitted.release) places.push(admitted.release);
@@ -228,6 +234,7 @@ async function check(row) {
     settle(error);
   }
   await rows().deleteOne({ _id: row._id }); // eslint-disable-line no-underscore-dangle
+  pendingStoreChanges.changed();
   return true;
 }
 

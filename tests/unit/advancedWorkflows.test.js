@@ -7467,6 +7467,33 @@ describe('advancedWorkflows tests', () => {
       );
     });
 
+    // Every install waits until the node knows whether it maps its ports through UPnP; a redeploy
+    // that removed first would leave the component or the app down for that long.
+    it('hard redeploy of a component leaves it running, and says so, while the node does not know whether it maps through UPnP', async () => {
+      // eslint-disable-next-line global-require
+      const upnpd = require('../../ZelBack/src/services/upnpd');
+      sinon.stub(upnpd, 'upnpKnown').returns(false);
+      const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
+      const res = { write: sinon.stub(), flush: sinon.stub() };
+
+      await advancedWorkflows.hardRedeployComponent('myapp', 'web', res);
+
+      sinon.assert.notCalled(hardUninstallComponent);
+      sinon.assert.notCalled(appInstaller.registerAppLocally);
+      sinon.assert.calledWithMatch(res.write, 'web_myapp was not redeployed: the node is not ready to install yet');
+    });
+
+    it('hard redeploy of an app the rebuild defers says the app is left as it is', async () => {
+      // eslint-disable-next-line global-require
+      const appRebuild = require('../../ZelBack/src/services/appLifecycle/appRebuild');
+      sinon.stub(appRebuild, 'rebuildApp').resolves(InstallOutcome.DEFERRED);
+      const res = { write: sinon.stub(), flush: sinon.stub() };
+
+      await advancedWorkflows.hardRedeploy(composedSpec, res);
+
+      sinon.assert.calledWithMatch(res.write, 'myapp was not redeployed: the node is not ready to install yet, and the app is left as it is');
+    });
+
     it('soft redeploy tears down the component by its docker id, under the bare app name', async () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       const removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
@@ -7955,6 +7982,33 @@ describe('advancedWorkflows tests', () => {
       sinon.assert.calledOnceWithExactly(removeAppLocally, 'myapp', null, true, false, true, { parent: sinon.match({ key: 'myapp', type: 'redeploy' }) });
       sinon.assert.notCalled(dbHelper.updateOneInDatabase);
       sinon.assert.notCalled(requestComplianceSweep);
+    });
+
+    it('leaves an app whose update rebuilds a component running, for a later pass, while the node does not know whether it maps through UPnP', async () => {
+      // eslint-disable-next-line global-require
+      const upnpd = require('../../ZelBack/src/services/upnpd');
+      sinon.stub(upnpd, 'upnpKnown').returns(false);
+      const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
+      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+      dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 6 }] });
+
+      await advancedWorkflows.reinstallOldApplications();
+
+      sinon.assert.notCalled(hardUninstallComponent);
+      sinon.assert.notCalled(softUninstallComponent);
+      sinon.assert.notCalled(dbHelper.updateOneInDatabase);
+    });
+
+    it('updates an app whose components keep their disks while the node does not know whether it maps through UPnP', async () => {
+      // eslint-disable-next-line global-require
+      const upnpd = require('../../ZelBack/src/services/upnpd');
+      sinon.stub(upnpd, 'upnpKnown').returns(false);
+      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+      sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
+
+      await advancedWorkflows.reinstallOldApplications();
+
+      sinon.assert.calledOnce(softUninstallComponent);
     });
 
     it('leaves an app another operation holds for a later pass, which brings it up to date once it is free', async () => {

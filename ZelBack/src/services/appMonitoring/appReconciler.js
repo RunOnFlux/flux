@@ -351,6 +351,9 @@ async function dockerActual(identifier) {
       oomKilled: !!(info.State && info.State.OOMKilled),
       finishedAt,
       startedAt,
+      // docker's health-check verdict ('starting', 'healthy', 'unhealthy'); null when
+      // the image declares no health check
+      health: info.State?.Health?.Status ?? null,
       // classified from THIS inspect so the running-branch network check needs no
       // second docker call (and no TOCTOU between two inspects).
       attachment: dockerService.classifyContainerNetworkAttachment(info),
@@ -508,15 +511,16 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
  * is held when nothing has decided anything.
  *
  * @param {string} rawIdentifier
+ * @param {object} [actual] The component's dockerActual, when the caller has just read it.
  * @returns {Promise<{desired: boolean|null, reason: string, force: boolean}>}
  */
-async function desiredRunState(rawIdentifier) {
+async function desiredRunState(rawIdentifier, actual) {
   const identifier = canonical(rawIdentifier);
   const spec = await getLocalComponentSpec(identifier);
   if (!spec) return { desired: false, reason: 'notInstalled', force: false };
   if (spec.invalidSpec) return { desired: false, reason: 'invalidSpec', force: false };
-  const actual = await dockerActual(identifier);
-  return effectiveDesiredRunning(identifier, spec, actual.exitCode);
+  const { exitCode } = actual ?? await dockerActual(identifier);
+  return effectiveDesiredRunning(identifier, spec, exitCode);
 }
 
 /**

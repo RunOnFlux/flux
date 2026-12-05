@@ -35,6 +35,7 @@ const { appsInstallingBroadcasts } = config.database.appsglobal.collections;
 const { specificationFormatter } = require('../utils/appSpecHelpers');
 const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../utils/appSyncEvents');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/addressMoveEvents');
+const { registryWritten } = require('../utils/registryCache');
 
 const {
   GOSSIP_VALIDITY_MS,
@@ -198,11 +199,9 @@ async function storeAppTemporaryMessage(message, options = {}) {
       // Admitted as it arrived (tempMessageHold): its place is held again for the check.
       admission = { fields: options.admitted, ...await unpaidAdmission.placeOf(message.hash, options.admitted) };
     } else if (!result) {
-      // Only an Arcane node can put a tagged unpaid message into the network, and
-      // only over an authenticated link does one reach an Arcane node. One without
-      // a tag is from a release that does not tag, from any peer: the version
-      // floor decides it (unpaidAdmission).
-      admission = isArcane && !options.authenticated && message.clientTag !== undefined
+      // Only an Arcane node can put an unpaid message into the network, and only
+      // over an authenticated link does one reach an Arcane node.
+      admission = isArcane && !options.authenticated
         ? { refused: 'it did not arrive over an authenticated Arcane link' }
         : await unpaidAdmission.admitUnpaid(message, { frame: options.frame, daemonHeight });
       fluxEventBus.publish('appmessage:admission', {
@@ -358,6 +357,7 @@ async function storeAppPermanentMessage(message) {
     log.error(error);
     throw error;
   });
+  registryWritten();
   return true;
 }
 

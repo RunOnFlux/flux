@@ -25,6 +25,7 @@ const localRemovalQueue = require('./appLifecycle/localRemovalQueue');
 const appController = require('./appManagement/appController');
 const monitoringOrchestrator = require('./appMonitoring/monitoringOrchestrator');
 const portManager = require('./appNetwork/portManager');
+const upnpd = require('./upnpd');
 const publicPorts = require('./utils/publicPorts');
 const { socketPath } = require('./utils/apiSocket');
 const appInspector = require('./appManagement/appInspector');
@@ -304,24 +305,21 @@ async function prepareDatabaseSchema() {
  * it calls; the integration harness covers the sequence.
  */
 /**
- * On a UPnP node with a router address: its firewall rules for UPnP are written again every
- * hour, against an operator removing them on a legacy node, and from a minute after the start
- * other nodes are asked every 8 minutes to call its UPnP ports. A node that does not map
- * through UPnP runs neither.
- * @returns {boolean} whether the upkeep was started
+ * While the node maps through UPnP and has a router address, each read when the step is due:
+ * its firewall rules for UPnP are written again every hour, against an operator removing them on
+ * a legacy node, and from a minute after the start other nodes are asked every 8 minutes to call
+ * its UPnP ports.
  */
 function startRouterAddressUpkeep() {
-  if (!upnpService.isUPNP() || !userconfig.initial.routerIP) return false;
-  setInterval(() => {
-    upnpService.adjustFirewallForUPNP();
-  }, (60 * 60 * 1000) + 1000);
+  const whileUpnp = (step) => () => {
+    if (upnpService.isUPNP() && userconfig.initial.routerIP) step();
+  };
+  setInterval(whileUpnp(() => upnpService.adjustFirewallForUPNP()), (60 * 60 * 1000) + 1000);
+  const askPeers = whileUpnp(() => portManager.callOtherNodeToKeepUpnpPortsOpen());
   setTimeout(() => {
-    portManager.callOtherNodeToKeepUpnpPortsOpen();
-    setInterval(() => {
-      portManager.callOtherNodeToKeepUpnpPortsOpen();
-    }, 8 * 60 * 1000);
+    askPeers();
+    setInterval(askPeers, 8 * 60 * 1000);
   }, 1 * 60 * 1000);
-  return true;
 }
 
 async function startFluxFunctions() {
@@ -787,12 +785,18 @@ async function startFluxFunctions() {
       // read the local app table, so it waits on the same db the sweep beside it waits
       // on.
       imageManager.startComplianceSweeps(appQueryService.installedApps, appUninstaller.removeAppLocally);
-      // Detached: from the boot gate settling, once per cycle in this node's
-      // own refresh slot. Nothing waits on it.
-      portManager.refreshPortsInSlot();
-      // Detached: one pass per start, once the boot gate has settled and in
-      // this node's own slot. Nothing waits on it.
-      portManager.removeStaleUpnpMappings();
+      if (upnpd.connection()) {
+        // flux-upnpd keeps the mappings and removes stale ones, and configd
+        // the static ports' firewall: FluxOS removes an app whose ports fail.
+        portManager.removeAppsWithFailingPorts();
+      } else {
+        // Detached: from the boot gate settling, once per cycle in this node's
+        // own refresh slot. Nothing waits on it.
+        portManager.refreshPortsInSlot();
+        // Detached: one pass per start, once the boot gate has settled and in
+        // this node's own slot. Nothing waits on it.
+        portManager.removeStaleUpnpMappings();
+      }
     };
     startDbDependentServices();
     log.info('Starting setting Node Geolocation');

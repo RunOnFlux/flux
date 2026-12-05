@@ -1,6 +1,8 @@
 const { expect } = require('chai');
 const { specHash } = require('./fixtures/specHash');
 const sinon = require('sinon');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 const proxyquire = require('proxyquire').noCallThru();
 const fluxService = require('../../ZelBack/src/services/fluxService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -320,7 +322,7 @@ describe('messageStore tests', () => {
           else process.env.FLUXOS_PATH = before;
         });
 
-        it('refuses a tagged unpaid message that did not arrive over an authenticated link, and says why', async () => {
+        it('refuses an unpaid message that did not arrive over an authenticated link, and says why', async () => {
           dbHelperStub.findOneInDatabase.resolves(null);
           const onRefusal = sinon.stub();
 
@@ -333,13 +335,13 @@ describe('messageStore tests', () => {
           expect(event()).to.include({ hash: specHash('hash123'), taken: false, reason: 'it did not arrive over an authenticated Arcane link' });
         });
 
-        it('leaves an untagged unpaid message from any link to the allowances, which the version floor decides', async () => {
+        it('refuses an untagged unpaid message that did not arrive over an authenticated link', async () => {
           dbHelperStub.findOneInDatabase.resolves(null);
 
           const result = await messageStore.storeAppTemporaryMessage(pending);
 
-          expect(result).to.equal(true);
-          sinon.assert.calledOnce(unpaidAdmissionStub.admitUnpaid);
+          expect(result).to.equal(false);
+          sinon.assert.notCalled(unpaidAdmissionStub.admitUnpaid);
         });
 
         it('admits an unpaid message that arrived over an authenticated link', async () => {
@@ -773,10 +775,13 @@ describe('messageStore tests', () => {
       dbHelperStub.databaseConnection.returns(mockDb);
       dbHelperStub.insertOneToDatabase.resolves({ acknowledged: true });
 
+      const clear = sinon.stub(apicache, 'clear');
+
       const result = await messageStore.storeAppPermanentMessage(message);
 
       expect(result).to.be.true;
       expect(dbHelperStub.insertOneToDatabase.calledOnce).to.be.true;
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
     });
   });
 

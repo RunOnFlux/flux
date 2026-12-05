@@ -327,6 +327,10 @@ async function main() {
   }, 5_000);
 }
 
+// The node list as this node holds it now, each entry as the daemon lists it - harness-only,
+// see fluxEventBus.js.
+fluxEventBus.snapshot('networkState', () => ({ nodes: stateManager ? stateManager.state() : null }));
+
 if (require.main === module) {
   main();
 }

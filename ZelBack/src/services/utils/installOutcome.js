@@ -39,8 +39,9 @@ const InstallOutcome = Object.freeze({
   // The install got part way and cleaned up after itself, so the app is no longer on
   // this node. The only outcome that justifies a caller acting on the loss.
   FAILED: 'failed',
-  // The node's database did not answer, so the attempt stopped where it was and
-  // tore nothing down. Carries no claim about the app: a later attempt decides.
+  // Something the attempt needs did not answer yet - the node's database, or
+  // flux-upnpd's first state - so the attempt stopped where it was and tore nothing
+  // down. Carries no claim about the app: a later attempt decides.
   DEFERRED: 'deferred',
 });
 

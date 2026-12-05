@@ -203,6 +203,21 @@ describe('appReconciler tests', () => {
       expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: false, reason: 'operatorStopped' });
     });
 
+    it('decides from the container state its caller has just read, without inspecting it again', async () => {
+      const verdict = await appReconciler.desiredRunState('www_App', { reachable: true, exists: true, running: true, exitCode: null });
+
+      expect(verdict).to.deep.include({ desired: true, reason: 'running' });
+      sinon.assert.notCalled(stubs.dockerService.dockerContainerInspect);
+    });
+
+    it("reports docker's health-check verdict, and null for an image without one", async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', Health: { Status: 'starting' } } });
+      expect((await appReconciler.dockerActual('www_App')).health).to.equal('starting');
+
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running' } });
+      expect((await appReconciler.dockerActual('www_App')).health).to.equal(null);
+    });
+
     // The sampler runs on its own interval against a container id. Left on after
     // a stop it inspects a stopped container once a minute, forever, and the only
     // thing that used to stop it was the handler that no longer stops containers.

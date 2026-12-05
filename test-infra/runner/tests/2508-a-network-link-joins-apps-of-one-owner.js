@@ -75,7 +75,7 @@ describe('a network link joins apps of one owner', function () {
   const isMember = async (name) => (await members()).includes(appId(name));
   // The holder's installed record, past the route's 30-second cache.
   const installedRecord = async (name) => {
-    const res = await holder.get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await holder.installedApps();
     return (res.data ?? []).find((app) => app.name === name) ?? null;
   };
 

@@ -2,12 +2,12 @@
 
 const config = require('config');
 const dbHelper = require('../dbHelper');
-const serviceHelper = require('../serviceHelper');
 const fluxCommunicationUtils = require('../fluxCommunicationUtils');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { clientTagFor, tagHeightIsCurrent } = require('../utils/clientTag');
 const unpaidAllowances = require('../utils/unpaidAllowances');
 const { globalAppsTempMessages, appsHashesCollection } = require('../utils/appConstants');
+const pendingStoreChanges = require('./pendingStoreChanges');
 
 // Whether a node takes an unpaid app message, by how many it already holds from
 // the same client and from the same admitting operator.
@@ -20,13 +20,8 @@ const { globalAppsTempMessages, appsHashesCollection } = require('../utils/appCo
 // them; whichever route a message takes, its tag is the one its admitting operator
 // signed, and the operator is known by that signature.
 //
-// A message without a tag was admitted or rebuilt by a release that does not
-// make them. Until the network's version floor reaches the first release that
-// tags (fluxapps.untaggedRefusedFrom) it is taken from any peer without a count,
-// and carries no origin: a rebuilt reply is signed by whoever answered, not by
-// whoever admitted. An allowance shared by those releases' messages is one an
-// attacker submitting through them could use up for every other client of them.
-// From that floor every node runs a release that tags, and one is refused.
+// An unpaid message without a tag is refused: every release the network allows
+// tags the messages it admits.
 //
 // A node that is not ArcaneOS counts a message against its operator only. An
 // unpaid message reaches an ArcaneOS node only from ArcaneOS nodes, so there its
@@ -67,15 +62,6 @@ function admittedMessage({
     // only where a submitter range granted one
     ...(clientTagCap !== undefined && { clientTagCap }),
   };
-}
-
-/**
- * Whether an unpaid message without a client tag is refused: once the network's
- * version floor is a release that tags every unpaid message it admits.
- * @returns {boolean}
- */
-function untaggedRefused() {
-  return serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, config.fluxapps.untaggedRefusedFrom);
 }
 
 /**
@@ -154,31 +140,64 @@ function inTurn(task) {
 }
 
 /**
- * The hashes of the unpaid messages that match a query, stored in the temporary
- * store or held for checking (tempMessageHold) under the admission they were
- * taken with. A message both held and stored is one hash.
- * @param {{clientTag?: string, originKey?: string}} query
- * @returns {Promise<string[]>}
+ * The hashes of `hashes` the chain has paid for.
+ * @param {string[]} hashes
+ * @returns {Promise<Set<string>>}
  */
-async function storedUnpaid(query) {
-  const db = dbHelper.databaseConnection();
-  const appsGlobal = db.db(config.database.appsglobal.database);
-  const heldQuery = Object.fromEntries(Object.entries(query).map(([field, value]) => [`admission.${field}`, value]));
-  const [stored, held] = await Promise.all([
-    dbHelper.findInDatabase(appsGlobal, globalAppsTempMessages, query, { projection: { _id: 0, hash: 1 } }),
-    dbHelper.findInDatabase(appsGlobal, config.database.appsglobal.collections.appsHeldMessages, heldQuery, { projection: { _id: 0, 'message.hash': 1 } }),
-  ]);
-  const hashes = [...new Set([...stored.map((doc) => doc.hash), ...held.map((doc) => doc.message?.hash)])]
-    .filter((hash) => typeof hash === 'string');
-  if (hashes.length === 0) return [];
+async function paidOf(hashes) {
+  if (hashes.length === 0) return new Set();
   const paid = await dbHelper.findInDatabase(
-    db.db(config.database.daemon.database),
+    dbHelper.databaseConnection().db(config.database.daemon.database),
     appsHashesCollection,
     { hash: { $in: hashes } },
     { projection: { _id: 0, hash: 1 } },
   );
-  const paidHashes = new Set(paid.map((doc) => doc.hash));
-  return hashes.filter((hash) => !paidHashes.has(hash));
+  return new Set(paid.map((doc) => doc.hash));
+}
+
+/**
+ * The unpaid messages of each of many values of one field, in one read: stored in
+ * the temporary store, or held for checking (tempMessageHold) under the admission
+ * they were taken with. A message both held and stored is one hash, kept until the
+ * later of its two expiries.
+ * @param {'clientTag'|'originKey'} field
+ * @param {string[]} values
+ * @returns {Promise<Map<string, Map<string, number>>>} Each value's hashes, each
+ *   with when it expires (ms since the epoch; Infinity when it carries none).
+ */
+async function storedUnpaidOf(field, values) {
+  const appsGlobal = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  const [stored, held] = await Promise.all([
+    dbHelper.findInDatabase(appsGlobal, globalAppsTempMessages, { [field]: { $in: values } }, { projection: { _id: 0, hash: 1, expireAt: 1, [field]: 1 } }),
+    dbHelper.findInDatabase(
+      appsGlobal,
+      config.database.appsglobal.collections.appsHeldMessages,
+      { [`admission.${field}`]: { $in: values } },
+      { projection: { _id: 0, 'message.hash': 1, expireAt: 1, [`admission.${field}`]: 1 } },
+    ),
+  ]);
+  const byValue = new Map(values.map((value) => [value, new Map()]));
+  const add = (value, hash, expireAt) => {
+    const hashes = byValue.get(value);
+    if (!hashes || typeof hash !== 'string') return;
+    const expires = expireAt instanceof Date ? expireAt.getTime() : Infinity;
+    hashes.set(hash, Math.max(hashes.get(hash) ?? -Infinity, expires));
+  };
+  stored.forEach((doc) => add(doc[field], doc.hash, doc.expireAt));
+  held.forEach((doc) => add(doc.admission?.[field], doc.message?.hash, doc.expireAt));
+  const paid = await paidOf([...new Set([...byValue.values()].flatMap((hashes) => [...hashes.keys()]))]);
+  byValue.forEach((hashes) => paid.forEach((hash) => hashes.delete(hash)));
+  return byValue;
+}
+
+/**
+ * storedUnpaidOf for one query.
+ * @param {{clientTag: string}|{originKey: string}} query
+ * @returns {Promise<Map<string, number>>}
+ */
+async function storedUnpaid(query) {
+  const [[field, value]] = Object.entries(query);
+  return (await storedUnpaidOf(field, [value])).get(value);
 }
 
 /**
@@ -196,16 +215,65 @@ function pendingCount(stored, field, value) {
 }
 
 /**
- * The stored unpaid messages of a client and of an operator.
+ * The stored unpaid messages of a client and of an operator that have not expired.
  * @param {{clientTag?: string, originKey?: string}} sender
+ * @param {object|null} reads storeReads, for a run of admissions.
  * @returns {Promise<{byTag: string[], byKey: string[]}>}
  */
-async function storedFor({ clientTag, originKey }) {
-  const [byTag, byKey] = await Promise.all([
-    clientTag ? storedUnpaid({ clientTag }) : [],
-    originKey ? storedUnpaid({ originKey }) : [],
+async function storedFor({ clientTag, originKey }, reads = null) {
+  const read = (query) => (reads ? reads.storedUnpaid(query) : storedUnpaid(query));
+  const [tagged, keyed] = await Promise.all([
+    clientTag ? read({ clientTag }) : new Map(),
+    originKey ? read({ originKey }) : new Map(),
   ]);
-  return { byTag, byKey };
+  const now = Date.now();
+  const live = (hashes) => [...hashes].filter(([, expires]) => expires > now).map(([hash]) => hash);
+  return { byTag: live(tagged), byKey: live(keyed) };
+}
+
+/**
+ * Reads of the store for a run of admissions, such as one sync batch: each
+ * client's and each operator's stored messages are read once, and again whenever
+ * pendingStoreChanges counts a change since the read. Each message admitted in
+ * the run holds a place until the run's write, so it is counted from inFlight.
+ * @returns {{prepare: function(string, string[]): Promise<void>,
+ *   storedUnpaid: function(object): Promise<Map<string, number>>}} storedUnpaid is
+ *   called in turn.
+ */
+function storeReads() {
+  const reads = new Map();
+  // The values of each field the run will ask for, read together whenever any is read.
+  const prepared = new Map();
+  const readPrepared = async (field) => {
+    const asOf = pendingStoreChanges.count();
+    (await storedUnpaidOf(field, [...prepared.get(field)])).forEach((hashes, value) => {
+      reads.set(JSON.stringify({ [field]: value }), { asOf, hashes });
+    });
+  };
+  return {
+    // Reads every value of `field` the run will ask for, in one read.
+    prepare(field, values) {
+      return inTurn(async () => {
+        if (values.length === 0) return;
+        prepared.set(field, new Set(values));
+        await readPrepared(field);
+      });
+    },
+    async storedUnpaid(query) {
+      const key = JSON.stringify(query);
+      const kept = reads.get(key);
+      if (kept && kept.asOf === pendingStoreChanges.count()) return kept.hashes;
+      const [[field, value]] = Object.entries(query);
+      if (prepared.get(field)?.has(value)) {
+        await readPrepared(field);
+        return reads.get(key).hashes;
+      }
+      const asOf = pendingStoreChanges.count();
+      const hashes = await storedUnpaid(query);
+      reads.set(key, { asOf, hashes });
+      return hashes;
+    },
+  };
 }
 
 /**
@@ -245,11 +313,12 @@ async function overAllowance(sender) {
  * hash is written once.
  * @param {string} hash
  * @param {{clientTag: string, originKey: string}} sender
+ * @param {object|null} reads storeReads, for a run of admissions.
  * @returns {Promise<{refused: string}|{release: function(): void}>}
  */
-function reserve(hash, sender) {
+function reserve(hash, sender, reads) {
   return inTurn(async () => {
-    const stored = await storedFor(sender);
+    const stored = await storedFor(sender, reads);
     // A hash already counted, stored, held or in flight, takes no further place.
     const counted = inFlight.has(hash) || stored.byTag.includes(hash) || stored.byKey.includes(hash);
     if (!counted) {
@@ -281,7 +350,10 @@ function placeIn(hash, sender) {
       released = true;
       inTurn(() => {
         entry.holders -= 1;
-        if (entry.holders === 0) inFlight.delete(hash);
+        if (entry.holders === 0) {
+          inFlight.delete(hash);
+          pendingStoreChanges.changed();
+        }
       });
     };
   };
@@ -301,7 +373,7 @@ function countedAgainst({ clientTag, originKey, clientTagCap }) {
 /**
  * The place of a message admitted earlier (admitUnpaid), held again from now as
  * a reservation holds one, without asking the allowance: it was counted when it
- * was admitted. An untagged message holds no place.
+ * was admitted.
  * @param {string} hash
  * @param {object} fields The admission's fields, as admitUnpaid gave them.
  * @returns {Promise<{release?: function(): void, keep?: function(): function(): void}>}
@@ -317,21 +389,22 @@ function placeOf(hash, fields) {
  * @param {object} options
  * @param {object} [options.frame] The frame it arrived in, when it arrived alone.
  * @param {number} options.daemonHeight
+ * @param {object} [options.reads] storeReads, when the message is one of a run.
  * @returns {Promise<{refused: string}|{fields: object, release?: function(): void,
  *   keep?: function(): function(): void}>} A tagged message that is taken holds its
  *   place in both allowances until the caller calls `release`, once the message is
  *   written, refused or let go. `keep` takes a further hold on the same place for
  *   whatever keeps the message beyond that, and returns that hold's release.
  */
-async function admitUnpaid(message, { frame, daemonHeight }) {
+async function admitUnpaid(message, { frame, daemonHeight, reads = null }) {
   const {
     clientTag, clientTagHeight, clientTagCap, arcaneSender,
   } = message;
-  if (clientTag === undefined) return untaggedRefused() ? { refused: 'it carries no client tag' } : { fields: {} };
+  if (clientTag === undefined) return { refused: 'it carries no client tag' };
 
   if (typeof clientTag !== 'string' || !TAG_PATTERN.test(clientTag)) return { refused: 'its client tag is malformed' };
   if (!tagHeightIsCurrent(clientTagHeight, daemonHeight)) return { refused: `its client tag height ${clientTagHeight} is not current` };
-  if (typeof arcaneSender !== 'boolean') return { refused: 'its arcaneSender is not a boolean' };
+  if (arcaneSender !== undefined && typeof arcaneSender !== 'boolean') return { refused: 'its arcaneSender is not a boolean' };
   if (clientTagCap !== undefined) {
     if (!Number.isInteger(clientTagCap) || clientTagCap <= 0) return { refused: 'its client cap is malformed' };
     const { largestClientCap } = unpaidAllowances.allowances();
@@ -341,7 +414,7 @@ async function admitUnpaid(message, { frame, daemonHeight }) {
   const resolved = await resolveOrigin(message, frame);
   if (resolved.refused) return { refused: resolved.refused };
 
-  const place = await reserve(message.hash, countedAgainst({ clientTag, originKey: resolved.originKey, clientTagCap }));
+  const place = await reserve(message.hash, countedAgainst({ clientTag, originKey: resolved.originKey, clientTagCap }), reads);
   if (place.refused) return { refused: place.refused };
 
   return {
@@ -380,7 +453,7 @@ async function tagSubmission(client, daemonHeight) {
 module.exports = {
   admitUnpaid,
   placeOf,
-  untaggedRefused,
+  storeReads,
   admittedMessage,
   overAllowance,
   tagSubmission,

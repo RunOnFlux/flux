@@ -20,6 +20,7 @@ describe('appSpawner tests', () => {
   let attemptStub;
   let daemonSyncStub;
   let placementFeasibilityStub;
+  let upnpdStub;
 
   // /16 fault-domain arithmetic, mirroring placementFeasibility's no-table fallback
   function testFaultDomain(address) {
@@ -73,6 +74,7 @@ describe('appSpawner tests', () => {
 
 
   function buildModule(opts = {}) {
+    upnpdStub = opts.upnpd ?? { upnpKnown: sinon.stub().returns(true), whenUpnpKnown: sinon.stub().resolves() };
     configStub = createConfigStub(opts.configOverrides);
     globalStateStub = createGlobalStateStub();
     if (opts.globalStateOverrides) {
@@ -141,6 +143,7 @@ describe('appSpawner tests', () => {
 
     appSpawner = proxyquire('../../ZelBack/src/services/appLifecycle/appSpawner', {
       config: configStub,
+      '../upnpd': upnpdStub,
       '../utils/spawnerControl': spawnerControlStub,
       '../dbHelper': {
         databaseConnection: sinon.stub().returns({ db: sinon.stub().returns({}) }),
@@ -386,6 +389,29 @@ describe('appSpawner tests', () => {
       globalStateStub.policyReady = true;
 
       await appSpawner.trySpawningGlobalApplication().catch(() => {});
+
+      expect(aggregateStub.called).to.equal(true);
+    });
+  });
+
+  // The port test and the install map through the router only on a node that maps through
+  // UPnP, which flux-upnpd says as it starts.
+  describe('UPnP gate', () => {
+    it('waits for flux-upnpd to say whether the node maps through UPnP, then installs', async () => {
+      let known;
+      buildModule({
+        upnpd: {
+          upnpKnown: sinon.stub().returns(false),
+          whenUpnpKnown: sinon.stub().returns(new Promise((resolve) => { known = resolve; })),
+        },
+      });
+      globalStateStub.policyReady = true;
+
+      const spawning = appSpawner.trySpawningGlobalApplication().catch(() => {});
+      await new Promise(setImmediate);
+      expect(aggregateStub.called, 'nothing before flux-upnpd has spoken').to.equal(false);
+      known();
+      await spawning;
 
       expect(aggregateStub.called).to.equal(true);
     });

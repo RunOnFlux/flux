@@ -11,7 +11,7 @@ describe('nodeDosState tests', () => {
   function loadModule() {
     publishStub = sinon.stub();
     return proxyquire('../../ZelBack/src/services/nodeDosState', {
-      './utils/fluxEventBus': { publish: publishStub },
+      './utils/fluxEventBus': { publish: publishStub, snapshot: () => {} },
       '../lib/log': { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() },
     });
   }
@@ -41,6 +41,19 @@ describe('nodeDosState tests', () => {
     it('sets the score and its message as one write', () => {
       nodeDosState.setDos(100, 'collision');
       sinon.assert.calledOnceWithExactly(publishStub, 'dos:changed', { dosState: 100, dosMessage: 'collision' });
+    });
+  });
+
+  describe('a reader of every write', () => {
+    it('is called after each write, and no more once it stops', () => {
+      const listener = sinon.stub();
+      const stop = nodeDosState.onDosChanged(listener);
+      nodeDosState.setDosMessage('a reason');
+      nodeDosState.addUnreachablePoints(2);
+      sinon.assert.calledTwice(listener);
+      stop();
+      nodeDosState.setDos(0, null);
+      sinon.assert.calledTwice(listener);
     });
   });
 

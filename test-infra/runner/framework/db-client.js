@@ -228,6 +228,21 @@ export function dbClient(nodeNum) {
       return globalDb.collection('appsinstallinglocations').countDocuments({});
     },
 
+    // Where this node holds an install in progress, straight from its store: the
+    // route that answers it is cached.
+    async installingLocations() {
+      const globalDb = await db('appsGlobal');
+      return globalDb.collection('appsinstallinglocations').find({}, { projection: { _id: 0 } }).toArray();
+    },
+
+    // This node's tampering rows for an app, newest first, as /apps/tamperingevents
+    // answers them, straight from its store: the route is cached.
+    async tamperingEvents(appName) {
+      const localDb = await db('local');
+      return localDb.collection('apptamperingevents').find({ appName }, { projection: { _id: 0 } })
+        .sort({ lastSeen: -1, detectedAt: -1 }).toArray();
+    },
+
     async installingErrorCount() {
       const globalDb = await db('appsGlobal');
       return globalDb.collection('appsInstallingErrorsLocations').countDocuments({});
@@ -236,6 +251,13 @@ export function dbClient(nodeNum) {
     async localAppCount() {
       const localDb = await db('appsLocal');
       return localDb.collection('zelappsinformation').countDocuments({});
+    },
+
+    // The apps this node holds, as /apps/installedapps lists them, from its own
+    // table: the route is cached, and this is not.
+    async localApps() {
+      const localDb = await db('appsLocal');
+      return localDb.collection('zelappsinformation').find({}, { projection: { _id: 0 } }).toArray();
     },
 
     // The names of the apps this node holds, from its own table: the route that
@@ -302,6 +324,14 @@ export function dbClient(nodeNum) {
     async appStateEvents(query = {}) {
       const globalDb = await db('appsGlobal');
       return globalDb.collection('appstateevents').find(query).toArray();
+    },
+
+    // The removals of an app this node has stored, from any node, whichever
+    // message form carried them.
+    async removalsOf(appName) {
+      const globalDb = await db('appsGlobal');
+      return globalDb.collection('appstateevents')
+        .find({ type: 'appremoved', removedNames: appName.toLowerCase() }).toArray();
     },
 
     // This node's stored state events for one node, optionally of one type.
@@ -454,6 +484,13 @@ export function dbClient(nodeNum) {
     async appSpecRows(name) {
       const globalDb = await db('appsGlobal');
       return globalDb.collection('zelappsinformation').find({ name }, { projection: { _id: 0 } }).toArray();
+    },
+
+    // Whether this node holds the permanent message, straight from its store: the
+    // route that answers it is cached.
+    async holdsPermanentMessage(hash) {
+      const globalDb = await db('appsGlobal');
+      return (await globalDb.collection('zelappsmessages').countDocuments({ hash })) > 0;
     },
 
     async deletePermanentMessage(hash) {

@@ -1,6 +1,7 @@
 // Guards that answer a request before it reaches a handler.
 
 const apicache = require('apicache');
+const cacheGroups = require('./cacheGroups');
 
 const messageHelper = require('../messageHelper');
 const dbHelper = require('../dbHelper');
@@ -8,6 +9,7 @@ const globalState = require('./globalState');
 const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
+const upnpd = require('../upnpd');
 
 // What a caller turned away during boot is told to wait. The boot chain is
 // bounded by its own daemon and sync timeouts rather than by this number, so it
@@ -30,6 +32,10 @@ const DAEMON_RETRY_AFTER_SECONDS = 5;
 // costly read as it allows is told to wait: about one full transfer of the
 // permanent message log.
 const BUSY_RETRY_AFTER_SECONDS = 10;
+
+// What a caller turned away because flux-upnpd has not yet said whether the node
+// maps through UPnP is told to wait: flux-upnpd says it as it starts.
+const UPNP_RETRY_AFTER_SECONDS = 15;
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
 const RPC_IN_WARMUP = -28;
@@ -128,6 +134,23 @@ function requirePolicyReady(req, res, next) {
 }
 
 /**
+ * Refuse an install before this node knows whether it maps through UPnP.
+ *
+ * Where flux-upnpd maps the node's ports, it says so as it starts; until then
+ * an install could neither map its port test nor its ports, and taking the node
+ * for one that maps nothing fails the one and skips the other. The internal
+ * installs wait for the same answer (upnpd.whenUpnpKnown).
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), or a 503 carrying a Retry-After
+ */
+function requireUpnpKnown(req, res, next) {
+  if (upnpd.upnpKnown()) return next();
+  return serviceUnavailable(res, 'Node does not yet know whether it maps its ports through UPnP', UPNP_RETRY_AFTER_SECONDS);
+}
+
+/**
  * Refuse a read of the global application registry while this node's registry
  * is not current.
  *
@@ -201,43 +224,66 @@ function answerDaemonUnavailable(res, error) {
 }
 
 /**
- * Refuse a query string on an endpoint that reads none.
+ * Answers 400 to a request whose query string names a parameter the endpoint does
+ * not read, names one twice, or gives one no value.
  *
- * The cache keys on the full request URL, so anything a caller puts in the query
- * string becomes part of the key whether or not the handler reads it. On an
- * endpoint that reads none, that turns the cache from a bound on the work into a
- * way of multiplying it: every novel parameter is a guaranteed miss that
- * recomputes the answer and retains another copy of it for the cache window.
+ * What passes is a request the cache files under one key (requestAsRead) and the
+ * handler reads as it is written: a parameter it does not read would be a key of its
+ * own for an answer that ignores it, and an empty value one whose meaning each
+ * handler would decide for itself.
  *
- * This runs BEFORE the cache middleware, so a refused request never reaches the
- * store.
+ * A query that is not percent-encoded UTF-8 is refused too: it has no one reading,
+ * and the cache's key and the handler's req.query would each read it their own way.
  *
- * Decided on the RAW url, not on req.query, because the raw url is what the
- * cache keys on and parsing does not preserve it: express resolves '?=1' to an
- * empty query object, so a guard reading req.query waves it through while the
- * cache still files it under a key of its own. Anything that can vary the key
- * has to be answered here, whether or not it survives parsing.
- *
- * A trailing '?' with nothing after it carries no parameter and is allowed.
- *
- * Rejecting rather than ignoring is the point. A caller sending parameters an
- * endpoint does not accept has made a mistake, and quietly serving them an
- * answer hides it - while still costing a cache entry apiece.
+ * Decided on the RAW url, not on req.query, because parsing does not preserve it:
+ * express resolves '?=1' to an empty query object. A trailing '?' with nothing after
+ * it carries no parameter and is allowed.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {string[]} accepted The query parameters the endpoint reads.
+ * @returns {boolean} Whether the request was refused.
+ */
+function refusedQuery(req, res, accepted) {
+  const url = req.originalUrl ?? req.url ?? '';
+  const queryStart = url.indexOf('?');
+  if (queryStart === -1 || queryStart === url.length - 1) return false;
+  const parts = url.slice(queryStart + 1).split('&');
+  const refuse = (message) => {
+    res.status(400).json(messageHelper.createErrorMessage(message, 'BadRequest', 400));
+    return true;
+  };
+  const decodes = (part) => {
+    try {
+      decodeURIComponent(part.replace(/\+/g, ' '));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!parts.every(decodes)) return refuse('The query string is not percent-encoded UTF-8');
+  // one [name, value] per '&'-separated part, an empty part naming '': URLSearchParams drops those
+  const given = parts.map((part) => new URLSearchParams(part).entries().next().value ?? ['', '']);
+  const named = given.map(([name]) => name);
+  if (!named.every((name, at) => accepted.includes(name) && named.indexOf(name) === at)) {
+    return refuse(accepted.length
+      ? `This endpoint takes only the query parameters ${accepted.join(', ')}, each once`
+      : 'This endpoint takes no query parameters');
+  }
+  const empty = given.find(([, value]) => value === '');
+  if (empty) return refuse(`The query parameter ${empty[0]} is given no value`);
+  return false;
+}
+
+/**
+ * Refuse a query string on an endpoint that reads none (refusedQuery).
  * @param {object} req Request
  * @param {object} res Response
  * @param {Function} next Next handler
  * @returns {*} next(), or a 400
  */
 function rejectQueryParameters(req, res, next) {
-  const url = req.originalUrl ?? req.url ?? '';
-  const queryStart = url.indexOf('?');
-  if (queryStart === -1 || queryStart === url.length - 1) return next();
-  const errMessage = messageHelper.createErrorMessage(
-    'This endpoint takes no query parameters',
-    'BadRequest',
-    400,
-  );
-  return res.status(400).json(errMessage);
+  if (refusedQuery(req, res, [])) return undefined;
+  return next();
 }
 
 /**
@@ -331,6 +377,25 @@ function answeredWithoutFailure(_req, res) {
 }
 
 /**
+ * The request as the route reads it, whatever way it was spelt: the route's own path with the
+ * values given for its parameters, then the query parameters it reads that were given, by name.
+ * Express matches a path in any case and with or without a trailing slash, so each of those
+ * spellings is one request.
+ * @param {object} req Request, matched to its route
+ * @param {string[]} query the query parameters the endpoint reads
+ * @returns {string}
+ */
+function requestAsRead(req, query) {
+  const routePath = req.route.path.replace(/\/:([A-Za-z]+)\??/g, (segment, name) => (
+    req.params[name] === undefined ? '' : `/${encodeURIComponent(req.params[name])}`));
+  const url = req.originalUrl ?? req.url ?? '';
+  const given = new URLSearchParams(url.includes('?') ? url.slice(url.indexOf('?') + 1) : '');
+  const read = query.filter((name) => given.has(name)).sort()
+    .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(given.get(name))}`);
+  return `${req.baseUrl}${routePath}${read.length ? `?${read.join('&')}` : ''}`;
+}
+
+/**
  * apicache's middleware, refusing to remember an answer that reported a failure.
  *
  * The status rule above cannot see these. A handler in this tree reports an
@@ -348,21 +413,39 @@ function answeredWithoutFailure(_req, res) {
  * the status rule and deliberate: a cached route may answer a payload this node
  * did not build - the syncthing routes proxy syncthing's own - and those carry
  * no status field at all, so an allowlist would stop caching them.
+ *
+ * A caller cannot skip the cache: apicache serves any request carrying
+ * x-apicache-bypass or x-apicache-force-fetch from the handler, so both are
+ * removed before it looks, and a query string naming a parameter the endpoint
+ * does not read is refused (refusedQuery).
  * @param {string} duration apicache duration, e.g. '30 seconds'
+ * @param {object} [options]
+ * @param {string[]} [options.query] the query parameters the endpoint reads; none when omitted
+ * @param {string} [options.group] the group the answers are kept in (cacheGroups): each is
+ *   filed under the group's version when its request started, so one read before a change to
+ *   what the group is drawn from is never served after it
  * @returns {Function} express middleware
  */
-function cache(duration) {
-  const remember = apicache.middleware(duration, answeredWithoutFailure);
+function cache(duration, { query = [], group } = {}) {
+  const remember = apicache.middleware(duration, answeredWithoutFailure, group
+    ? { appendKey: () => `${group}@${cacheGroups.version(group)}` }
+    : undefined);
 
   // Named for what the route table shows: routeWiring.test.js finds the store in
   // a chain by this name when it checks that a guard runs ahead of it.
   return function cache(req, res, next) {
+    if (refusedQuery(req, res, query)) return undefined;
+    delete req.headers['x-apicache-bypass'];
+    delete req.headers['x-apicache-force-fetch'];
+    if (group) req.apicacheGroup = group;
     const { json } = res;
     res.json = function recordThenAnswer(payload) {
       res.locals.payloadStatus = (payload && typeof payload === 'object') ? payload.status : undefined;
       return json.call(this, payload);
     };
-    return remember(req, res, next);
+    // apicache keys an answer on originalUrl: it is given the request with the URL as the route
+    // reads it, so every spelling of one request shares one answer.
+    return remember(Object.create(req, { originalUrl: { value: requestAsRead(req, query) } }), res, next);
   };
 }
 
@@ -378,4 +461,5 @@ module.exports = {
   requireDatabase,
   requirePolicyReady,
   requireRegistryReady,
+  requireUpnpKnown,
 };

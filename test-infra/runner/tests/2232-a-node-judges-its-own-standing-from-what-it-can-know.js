@@ -175,7 +175,7 @@ describe('a node judges its own standing from what it can know', function () {
       });
 
       expect((await dosOf(node)).dosState, 'its DOS state').to.be.below(10);
-      const communication = await node.get(`/flux/checkcommunication?_=${Date.now()}`);
+      const communication = await node.get(`/flux/checkcommunication`);
       expect(communication.status, 'the node is short of peers').to.equal('error');
     });
   });
@@ -238,7 +238,7 @@ describe('a node judges its own standing from what it can know', function () {
     it('holds itself out of service on the node list refresh that lists its collateral at a second address that answers', async function () {
       this.timeout(240000);
       const node = client(COLLIDES);
-      const list = (await client(1).get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`)).data;
+      const list = await client(1).getNodeList();
       const own = list.find((entry) => String(entry.ip).split(':')[0] === ipOf(COLLIDES));
       const second = { ...own, ip: `${ipOf(STUB_PEER)}:16127` };
 

@@ -966,7 +966,8 @@ async function restartRunning(appname) {
  * Each component of an app on this node: whether its container runs, whether
  * the reconciler means it to, and its reason when it does not - an operator stop,
  * an unfinished restore, a backup or restore holding it, the election, its
- * restart policy. The app's owner and the Flux team, who start and stop it.
+ * restart policy; whether its container exists, when its current or last run
+ * began, and Docker's health-check verdict. The app's owner and the Flux team, who start and stop it.
  * @param {object} req Request with `appname` in params or query.
  * @param {object} res Response.
  * @returns {Promise<object>}
@@ -987,7 +988,8 @@ async function componentStates(req, res) {
     }
     const { ids } = await operatorTargetIds(appname);
     const states = await Promise.all(ids.map(async (id) => {
-      const [actual, verdict] = await Promise.all([appReconciler.dockerActual(id), appReconciler.desiredRunState(id)]);
+      const actual = await appReconciler.dockerActual(id);
+      const verdict = await appReconciler.desiredRunState(id, actual);
       return {
         component: id,
         // null when docker could not tell
@@ -995,6 +997,12 @@ async function componentStates(req, res) {
         // null while a component the election decides has no decision yet
         desired: verdict.desired,
         reason: verdict.reason ?? null,
+        // null when docker could not tell
+        exists: actual.reachable === false ? null : actual.exists === true,
+        // ms since the epoch; null when docker could not tell or it never started
+        startedAt: actual.startedAt ?? null,
+        // 'starting', 'healthy' or 'unhealthy'; null without a health check
+        health: actual.health ?? null,
       };
     }));
     return res.json(messageHelper.createDataMessage(states));

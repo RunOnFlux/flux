@@ -20,7 +20,8 @@ const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/local
 const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyncEvents');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
-const unpaidAdmission = require('../../ZelBack/src/services/appMessaging/unpaidAdmission');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 
 chai.use(chaiAsPromised);
 
@@ -1403,6 +1404,18 @@ describe('registryManager tests', () => {
       });
     });
 
+    it('empties the cached registry answers once for a pass that expires several apps, and not for one that expires none', async () => {
+      await database.collection(appsInformation).insertMany([spec('DeadApp', 'd', 3000000, 100), spec('GoneApp', 'g', 3000000, 100), spec('LiveApp', 'l', 3000000, 88000)]);
+      const clear = sinon.stub(apicache, 'clear');
+
+      await registryManager.expireGlobalApplications();
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
+
+      clear.resetHistory();
+      await registryManager.expireGlobalApplications();
+      sinon.assert.notCalled(clear);
+    });
+
     it('should expire an app at its expiration height, installed or only global', async () => {
       // term ends at the tip
       await database.collection(appsInformation).insertMany([spec('EndsNowApp', 'n', 3007900, 100), spec('LiveApp', 'l', 3007900, 101)]);
@@ -2446,9 +2459,8 @@ describe('registryManager registerAppGlobalyApi tests', () => {
     });
   });
 
-  it('should refuse at the door, before any check, below the quorum of authenticated links once the version floor is a release that tags', async () => {
+  it('should refuse at the door, before any check, below the quorum of authenticated links', async () => {
     peerManager.authenticatedIpCount.returns(2);
-    sinon.stub(unpaidAdmission, 'untaggedRefused').returns(true);
     const response = await register({ ...spec, name: 'register_test' });
     expect(response.status).to.equal('error');
     expect(response.data.name).to.equal('AdmissionUnavailable');

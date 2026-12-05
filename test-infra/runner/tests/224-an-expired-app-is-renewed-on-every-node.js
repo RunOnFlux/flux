@@ -93,7 +93,7 @@ describe('an expired app is renewed by an update, on every node alike', function
     await waitForAppRemoved(env.clients[holder], name, 600000, { afterId: mark });
     const observer = dbClient(OBSERVER + 1);
     await waitFor(async () => {
-      const removed = await observer.appStateEvents({ type: 'appremoved', 'data.appName': name });
+      const removed = await observer.removalsOf(name);
       const rows = await observer.getAppLocations(name);
       return removed.some((e) => ipOf(e.ip) === holderIp(holder))
         && !rows.some((r) => ipOf(r.ip) === holderIp(holder));

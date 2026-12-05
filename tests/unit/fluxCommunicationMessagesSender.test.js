@@ -795,6 +795,26 @@ describe('fluxCommunicationMessagesSender tests', () => {
       sinon.assert.calledOnceWithExactly(checkAppMessageExistenceStub, callMessage.data.hash);
     });
 
+    it('should send a permanent message, which keeps no arcaneSender, without one', async () => {
+      const callMessage = {
+        timestamp: Date.now(),
+        pubKey: '1234asd',
+        signature: 'blabla',
+        version: 1,
+        data: { type: 'fluxapprequest', hash: 'test1', version: 1 },
+      };
+      const permanent = { ...message };
+      delete permanent.arcaneSender;
+      sinon.stub(messageVerifier, 'checkAppMessageExistence').returns(permanent);
+      sinon.stub(FluxTTLCache.prototype, 'has').returns(false);
+      const myMessageCacheSetStub = sinon.stub(FluxTTLCache.prototype, 'set').returns(undefined);
+
+      await fluxCommunicationMessagesSender.respondWithAppMessage(callMessage, generateWebsocket());
+
+      const [, sent] = myMessageCacheSetStub.firstCall.args;
+      expect(JSON.parse(JSON.stringify(sent))).to.deep.equal(permanent);
+    });
+
     it('should respond with app message that exists in temp storage but is not located in cache or perm storage', async () => {
       const callMessage = {
         timestamp: Date.now(),

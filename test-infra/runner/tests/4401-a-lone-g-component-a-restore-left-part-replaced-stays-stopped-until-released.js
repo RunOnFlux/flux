@@ -153,9 +153,13 @@ describe('a lone g: component a restore left part replaced stays stopped until a
 
   it('answers the reason to its owner and the Flux team, and refuses anyone else', async function () {
     this.timeout(120000);
-    const expected = [{ component: identifier, running: false, desired: false, reason: 'restoreUnfinished' }];
     const owner = await componentStates(client(), appName, await ownerAuth());
     expect(owner.status, `owner: ${JSON.stringify(owner)}`).to.equal('success');
+    const startedAt = owner.data?.[0]?.startedAt;
+    expect(startedAt, 'when its last run began').to.be.a('number');
+    const expected = [{
+      component: identifier, running: false, desired: false, reason: 'restoreUnfinished', exists: true, startedAt, health: null,
+    }];
     expect(owner.data, 'to the owner').to.deep.equal(expected);
     const team = await componentStates(client(), appName, (await authenticate(client().url, fluxTeamKey())).zelidauth);
     expect(team.status, `Flux team: ${JSON.stringify(team)}`).to.equal('success');

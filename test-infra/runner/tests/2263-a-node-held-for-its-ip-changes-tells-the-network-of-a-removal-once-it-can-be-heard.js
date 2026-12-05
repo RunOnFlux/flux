@@ -5,7 +5,9 @@ import {
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { moveNodeAddress } from '../framework/container.js';
-import { clearNodeAddress, setNodeAddress } from '../framework/daemon-control.js';
+import {
+  clearNodeAddress, setNodeAddress, startTicker, stopTicker,
+} from '../framework/daemon-control.js';
 import {
   assertNoEvent, waitFor, waitForAppRemoved,
 } from '../framework/wait.js';
@@ -22,10 +24,11 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // A node held out of service for its IP changes removes its apps at once, and
 // leaves an app being installed to its install. The chain still lists it at the
 // address it left, so its peers accept no message from it: the removal starts
-// with the node unable to be heard. While the install runs, the block ticker
-// bootAndPeer starts mines the node's confirmation at its new address, so the
-// chain lists it where it is and it reconnects to its peers. The removal that
-// waited for the install is then told, and a peer hears it.
+// with the node unable to be heard. No block is mined from the first move until
+// the node is held, so no confirmation can list it at an address between. Then
+// the ticker mines its confirmation at its new address, so the chain lists it
+// where it is and it reconnects to its peers. Once the peer lists it there too,
+// the removal that waited for the install is told, and the peer hears it.
 //
 // Node 1 is the subject; three nodes give it the two peers it fetches the
 // network policy from, which it needs to install. Node 0 is the peer that hears
@@ -111,6 +114,7 @@ describe('a node held for its IP changes tells the network of a removal once it 
     this.timeout(2 * DETECTION_MS + 120000);
     const base = subject().ip.replace(/\.\d+$/, '');
     const start = subject().getLastEventId();
+    await stopTicker();
     await move(`${base}.240`);
     const lost = await subject().waitForEvent('messageCapability:changed', (d) => d.capable === false, 60000, { afterId: start });
     movedAt = subject().getLastEventId();
@@ -119,7 +123,7 @@ describe('a node held for its IP changes tells the network of a removal once it 
     // the fixture: held while the chain still lists the node where it was
     await assertNoEvent(subject(), 'messageCapability:changed', (d) => d.capable === true, 1, { afterId: lost.id });
     await assertNoEvent(subject(), 'app:removed', (d) => d.name === installing, LEFT_TO_INSTALL_MS, { afterId: movedAt });
-    const res = await subject().get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await subject().installedApps();
     expect(res?.data?.map((app) => app.name), 'the record of the app being installed').to.include(installing);
   });
 
@@ -128,8 +132,13 @@ describe('a node held for its IP changes tells the network of a removal once it 
     const mark = subject().getLastEventId();
     const peerMark = peer().getLastEventId();
 
+    await startTicker();
     await subject().waitForEvent('messageCapability:changed', (d) => d.capable === true, 120000, { afterId: movedAt });
     await subject().waitForEvent('peers:added', (d) => d.ip === peer().ip, 120000, { afterId: movedAt });
+    // The peer judges the removal by its own node list, refreshed only on a block. No block was
+    // mined since peerMark until the one carrying the node's confirmation, so the peer's first
+    // refresh after it lists the node where it is.
+    await peer().waitForEvent('networkstate:updated', () => true, 120000, { afterId: peerMark });
     expect(await held(), 'the node is still held, so the removal still stands').to.equal(true);
 
     await subject().releaseCheckpoint(BEFORE_CONTAINERS, installing);

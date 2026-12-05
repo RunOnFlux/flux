@@ -33,7 +33,6 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const appSlice = require('./appSlice');
 const { Privilege, authOf } = require('../utils/privileges');
 const { RemovalOutcome } = require('../utils/removalOutcome');
-const appRemovedMessage = require('../utils/appRemovedMessage');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
 
 /**
@@ -134,32 +133,19 @@ async function sendRemoval(message) {
 }
 
 /**
- * Sends this node's fluxappremoved for these apps, from `ip`: one message naming
- * them all once the network reads that (appRemovedMessage), one each until then.
- * A node holds at most maxAppsPerNode apps, so one message names them all.
+ * Sends this node's fluxappremoved for these apps, from `ip`, as one message
+ * naming them all. A node holds at most maxAppsPerNode apps, so one message names
+ * them all.
  * @param {string[]} appNames
  * @param {string} ip This node's socket address now.
  * @returns {Promise<string[]>} The apps whose removal was not sent.
  */
 async function sendRemovals(appNames, ip) {
-  if (appRemovedMessage.namesSeveralApps()) {
-    log.info(`Broadcasting appremoved message for ${appNames.join(', ')} to the network`);
-    const sent = await sendRemoval({
-      type: 'fluxappremoved', version: 2, apps: appNames, ip, broadcastedAt: Date.now(),
-    });
-    return sent ? [] : [...appNames];
-  }
-  const unsent = [];
-  // eslint-disable-next-line no-restricted-syntax
-  for (const appName of appNames) {
-    log.info(`Broadcasting appremoved message for ${appName} to the network`);
-    // eslint-disable-next-line no-await-in-loop
-    const sent = await sendRemoval({
-      type: 'fluxappremoved', version: 1, appName, ip, broadcastedAt: Date.now(),
-    });
-    if (!sent) unsent.push(appName);
-  }
-  return unsent;
+  log.info(`Broadcasting appremoved message for ${appNames.join(', ')} to the network`);
+  const sent = await sendRemoval({
+    type: 'fluxappremoved', version: 2, apps: appNames, ip, broadcastedAt: Date.now(),
+  });
+  return sent ? [] : [...appNames];
 }
 
 /**
@@ -292,7 +278,7 @@ async function announceAsked() {
  * Tells the network this node no longer holds the app (fluxappremoved), and drops it
  * from the running apps cache. For an app whose removal from this node is complete or
  * committed. Removals asked to be announced while others are being sent are told
- * together in one message once the network reads that (appRemovedMessage).
+ * together in one message.
  * @param {string} appName
  * @returns {Promise<void>} Settles once the message naming the app is sent or kept.
  */
@@ -872,21 +858,14 @@ async function cleanupPorts(appSpecifications, appName, res, entityName) {
   const appPorts = appSpecifications.ports ?? (appSpecifications.port ? [appSpecifications.port] : []);
   await fluxNetworkHelper.deleteAppPortRules(appPorts.map((port) => serviceHelper.ensureNumber(port)));
 
-  if (appSpecifications.ports) {
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of appSpecifications.ports) {
-        // eslint-disable-next-line no-await-in-loop
-        await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
-      }
-    }
-  } else if (appSpecifications.port) {
-    // v1 compatibility
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      await portReconciler.release(serviceHelper.ensureNumber(appSpecifications.port), `Flux_App_${appName}`);
-    }
+  // The ports stop being the node's apps' whether or not it maps through UPnP; only a UPnP node unmaps them.
+  const isUPNP = upnpService.isUPNP();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const port of appPorts) {
+    // eslint-disable-next-line no-await-in-loop
+    if (isUPNP) await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
+    // eslint-disable-next-line no-await-in-loop
+    else await portReconciler.forget(serviceHelper.ensureNumber(port));
   }
 
   const portStatus2 = {

@@ -297,7 +297,7 @@ class NetworkHealthMonitor {
       try {
         const ws = new WebSocket(`ws://${target}/ws/flux`, {
           handshakeTimeout: PROBE_CONNECT_TIMEOUT_MS,
-          maxPayload: config.fluxapps.wsMaxPayloadBytes,
+          maxPayload: config.fluxapps.peerFrameMaxBytes,
         });
         const timer = setTimeout(() => {
           try { ws.close(); } catch (_) { /* noop */ }

@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const { tagHeightIsCurrent } = require('../../ZelBack/src/services/utils/clientTag');
 const realAllowances = require('../../ZelBack/src/services/utils/unpaidAllowances');
+const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 
 const TIP = 3081700;
 const TAG_HEIGHT = 3081600;
@@ -26,7 +27,6 @@ describe('unpaidAdmission tests', () => {
   let allowed;
   let submitterCap;
   let unpaidAdmission;
-  let floor = '8.22.0';
 
   // An app message in the order its admitting node signs it.
   const message = (fields = {}) => ({
@@ -56,8 +56,13 @@ describe('unpaidAdmission tests', () => {
       databaseConnection: sinon.stub().returns({ db: (name) => name }),
       findInDatabase: sinon.stub().callsFake(async (database, collection, query) => {
         if (collection === 'hashes') return query.hash.$in.filter((hash) => paid.has(hash)).map((hash) => ({ hash }));
-        if (collection === 'heldrows') return heldForChecking.get(JSON.stringify(query)) ?? [];
-        return held.get(JSON.stringify(query)) ?? [];
+        const rows = collection === 'heldrows' ? heldForChecking : held;
+        const [[field, value]] = Object.entries(query);
+        if (!value?.$in) return rows.get(JSON.stringify(query)) ?? [];
+        // a read of many values: each row carries the value it matched
+        return value.$in.flatMap((one) => (rows.get(JSON.stringify({ [field]: one })) ?? []).map((doc) => (field.startsWith('admission.')
+          ? { ...doc, admission: { [field.slice('admission.'.length)]: one } }
+          : { ...doc, [field]: one })));
       }),
     };
     verifyBroadcasts = sinon.stub().resolves([{ result: VerifyResult.OK }]);
@@ -68,8 +73,6 @@ describe('unpaidAdmission tests', () => {
     unpaidAdmission = proxyquire('../../ZelBack/src/services/appMessaging/unpaidAdmission', {
       config: {
         database: { appsglobal: { database: 'appsglobal', collections: { appsHeldMessages: 'heldrows' } }, daemon: { database: 'daemon' } },
-        minimumFluxOSAllowedVersion: floor,
-        fluxapps: { untaggedRefusedFrom: '8.24.0' },
       },
       '../utils/unpaidAllowances': { allowances: () => allowed, submitterCap },
       '../dbHelper': dbHelper,
@@ -245,10 +248,13 @@ describe('unpaidAdmission tests', () => {
       expect(admission).to.deep.equal({ refused: 'its arcaneSender is not a boolean' });
     });
 
-    it('takes a live untagged frame whatever else it carries, storing no origin', async () => {
-      const data = message({ padding: 'x'.repeat(64) });
+    it('takes a tagged message that carries no arcaneSender', async () => {
+      const data = tagged();
+      delete data.arcaneSender;
 
-      expect(await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP })).to.deep.equal({ fields: {} });
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
+
+      expect(admission.refused).to.equal(undefined);
     });
 
     it('refuses a malformed tag and a tag height that is not current', async () => {
@@ -259,6 +265,129 @@ describe('unpaidAdmission tests', () => {
         .to.deep.equal({ refused: 'its client tag is malformed' });
       expect(await unpaidAdmission.admitUnpaid(stale, { frame: frameOf(stale), daemonHeight: TIP }))
         .to.deep.equal({ refused: `its client tag height ${TAG_HEIGHT - 240} is not current` });
+    });
+  });
+
+  describe('admitUnpaid: a run of admissions', () => {
+    const operatorReads = () => dbHelper.findInDatabase.getCalls()
+      .filter(({ args: [, collection, query] }) => collection === 'temp' && query.originKey?.$in?.includes(ENTRY_KEY)).length;
+    const admitInRun = (i, reads) => {
+      const data = tagged({ hash: `run${i}`, clientTag: String(i + 1).repeat(64) });
+      return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
+    };
+
+    it('reads an operator\'s stored messages once for the run', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, undefined, undefined]);
+      expect(operatorReads()).to.equal(1);
+    });
+
+    it('holds the run to the allowance by what it admitted', async () => {
+      holding({ originKey: ENTRY_KEY }, 3);
+      const reads = unpaidAdmission.storeReads();
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([
+        undefined, undefined, 'its admitting operator already has 5 unpaid app messages pending',
+      ]);
+    });
+
+    it('reads the store again once a place has left', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      const first = await admitInRun(0, reads);
+      first.release();
+      await admitInRun(1, reads);
+
+      expect(operatorReads()).to.equal(2);
+    });
+
+    it('reads every client of a run in one read', async () => {
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)]);
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, undefined, undefined]);
+      const clientReads = dbHelper.findInDatabase.getCalls()
+        .filter(({ args: [, collection, query] }) => collection === 'temp' && 'clientTag' in query);
+      expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)] } }]);
+    });
+
+    it('reads every client of a run again in one read once a place has left', async () => {
+      const tags = ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)];
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', tags);
+
+      const first = await admitInRun(0, reads);
+      first.release();
+      await admitInRun(1, reads);
+      await admitInRun(2, reads);
+
+      const clientReads = dbHelper.findInDatabase.getCalls()
+        .filter(({ args: [, collection, query] }) => collection === 'temp' && 'clientTag' in query);
+      expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: tags } }, { clientTag: { $in: tags } }]);
+    });
+
+    it('holds each client of a run to its allowance by the run\'s read', async () => {
+      holding({ clientTag: '1'.repeat(64) }, 2);
+      keptForChecking({ clientTag: '1'.repeat(64) }, ['k0']);
+      paid.add('held1');
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', ['1'.repeat(64), '2'.repeat(64)]);
+
+      const sameClient = (hash) => {
+        const data = tagged({ hash, clientTag: '1'.repeat(64) });
+        return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
+      };
+
+      const admissions = [await sameClient('run0'), await sameClient('run1')];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, 'its client already has 3 unpaid app messages pending']);
+    });
+
+    it('reads the store again once a payment or a removal is counted as a change', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      await admitInRun(0, reads);
+      pendingStoreChanges.changed();
+      await admitInRun(1, reads);
+
+      expect(operatorReads()).to.equal(2);
+    });
+
+    it('stops counting a stored message as it expires, part way through a run', async () => {
+      const clock = sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+      held.set(JSON.stringify({ originKey: ENTRY_KEY }), [0, 1, 2, 3].map((i) => ({ hash: `stored${i}`, expireAt: new Date(Date.now() + 60_000) }))
+        .concat([{ hash: 'stored4', expireAt: new Date(Date.now() + 1_000) }]));
+      const reads = unpaidAdmission.storeReads();
+
+      const atCap = await admitInRun(0, reads);
+      clock.tick(1_001);
+      const afterExpiry = await admitInRun(1, reads);
+
+      expect(atCap).to.deep.equal({ refused: 'its admitting operator already has 5 unpaid app messages pending' });
+      expect(afterExpiry.refused).to.equal(undefined);
+      expect(operatorReads(), 'the expiry needed a read').to.equal(1);
+    });
+
+    it('does not count a stored message that has expired', async () => {
+      held.set(JSON.stringify({ originKey: ENTRY_KEY }), [0, 1, 2, 3, 4].map((i) => ({ hash: `stored${i}`, expireAt: new Date(Date.now() - (i === 0 ? 1 : -60_000)) })));
+
+      const admission = await admitInRun(0);
+
+      expect(admission.refused).to.equal(undefined);
+    });
+
+    it('reads the store for each message outside a run', async () => {
+      await admitInRun(0);
+      await admitInRun(1);
+
+      expect(operatorReads()).to.equal(2);
     });
   });
 
@@ -419,57 +548,13 @@ describe('unpaidAdmission tests', () => {
   });
 
   describe('admitUnpaid: a message without a tag', () => {
-    it('takes it without counting anything, and stores nothing beside it', async () => {
-      // its frame may be an old node's rebuilt reply, which names whoever answered
-      const data = message();
-
-      const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data, RELAY_KEY), daemonHeight: TIP });
-
-      expect(admission).to.deep.equal({ fields: {} });
-      sinon.assert.notCalled(dbHelper.findInDatabase);
-    });
-
-    it('takes it from an operator that has used its allowance for tagged messages', async () => {
-      holding({ originKey: ENTRY_KEY }, 5);
+    it('refuses it, and reads nothing', async () => {
       const data = message();
 
       const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
 
-      expect(admission).to.deep.equal({ fields: {} });
-    });
-
-    describe('while the version floor is the last release that does not tag', () => {
-      before(() => { floor = '8.23.1'; });
-      after(() => { floor = '8.22.0'; });
-
-      it('takes it', async () => {
-        const data = message();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission).to.deep.equal({ fields: {} });
-      });
-    });
-
-    describe('once the version floor is the first release that tags', () => {
-      before(() => { floor = '8.24.0'; });
-      after(() => { floor = '8.22.0'; });
-
-      it('refuses it', async () => {
-        const data = message();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission).to.deep.equal({ refused: 'it carries no client tag' });
-      });
-
-      it('still takes a tagged message', async () => {
-        const data = tagged();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission.fields.clientTag).to.equal(TAG);
-      });
+      expect(admission).to.deep.equal({ refused: 'it carries no client tag' });
+      sinon.assert.notCalled(dbHelper.findInDatabase);
     });
   });
 

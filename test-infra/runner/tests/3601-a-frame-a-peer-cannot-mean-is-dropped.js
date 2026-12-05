@@ -11,6 +11,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
@@ -51,8 +52,7 @@ describe('a frame a peer cannot mean is dropped', function () {
   const pidsNow = () => Promise.all(REAL.map((i) => fluxosPid(env.clients[i].container)));
   // The time of the stub's claim on the app as the subject holds it, or null.
   const claimHeld = async () => {
-    const res = await subject.get(`/apps/installinglocations?_=${Date.now()}`);
-    const claim = (res?.data ?? []).find((entry) => entry.name === appName && String(entry.ip).split(':')[0] === stubIp);
+    const claim = (await dbClient(subject.num).installingLocations()).find((entry) => entry.name === appName && String(entry.ip).split(':')[0] === stubIp);
     return claim ? new Date(claim.broadcastedAt).getTime() : null;
   };
   // A closed connection is dialled again: the stub keeps asking every real node to dial it.

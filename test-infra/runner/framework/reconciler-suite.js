@@ -102,7 +102,7 @@ export async function retireApp(env, app, { timeout = 120000 } = {}) {
   } finally {
     await startTicker();
   }
-  await waitFor(async () => (await Promise.all(env.clients.map((client) => client.get(`/apps/installedapps?_=${Date.now()}`))))
+  await waitFor(async () => (await Promise.all(env.clients.map((client) => client.installedApps())))
     .every((res) => !res.data.map((a) => a.name).includes(name)), {
     timeout, interval: 2000, label: `every node uninstalls ${name}`,
   });

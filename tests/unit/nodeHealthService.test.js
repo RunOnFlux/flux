@@ -12,6 +12,9 @@ const dockerService = require('../../ZelBack/src/services/dockerService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const nodeHealthService = require('../../ZelBack/src/services/nodeHealthService');
+// The real nodeDosState, which nodeHealthService listens to.
+const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
+const apicache = require('apicache');
 
 const { expect } = chai;
 
@@ -756,6 +759,19 @@ describe('nodeHealthService tests', () => {
 
         expect(reported).to.eql({ up: 'ok', pending: 'unmeasured', down: 'degraded' });
       });
+    });
+  });
+
+  describe('the answers /flux/health caches', () => {
+    afterEach(() => {
+      sinon.restore();
+      nodeDosState.setDos(0, null);
+    });
+
+    it('are emptied by every change of the DOS state, which decides fitness', () => {
+      const clear = sinon.stub(apicache, 'clear');
+      nodeDosState.setDosMessage('Flux is not available for outside communication');
+      sinon.assert.calledWithExactly(clear, nodeHealthService.HEALTH_CACHE_GROUP);
     });
   });
 });

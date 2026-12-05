@@ -6,6 +6,7 @@ const { expect } = chai;
 const sinon = require('sinon');
 const config = require('config');
 const proxyquire = require('proxyquire');
+const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
@@ -30,6 +31,7 @@ describe('tempMessageHold', () => {
   });
   let store;
   let admit;
+  let storeReads;
   let hold;
   let rows;
   let relay;
@@ -39,7 +41,7 @@ describe('tempMessageHold', () => {
   const loadHold = () => {
     const loadedHold = proxyquire('../../ZelBack/src/services/appMessaging/tempMessageHold', {
       './messageStore': { storeAppTemporaryMessage: (...args) => store(...args) },
-      './unpaidAdmission': { admitUnpaid: (...args) => admit(...args) },
+      './unpaidAdmission': { admitUnpaid: (...args) => admit(...args), storeReads: () => storeReads() },
     });
     loaded.push(loadedHold);
     return loadedHold;
@@ -60,6 +62,7 @@ describe('tempMessageHold', () => {
     store = sinon.stub().resolves(true);
     // an unpaid message is taken, untagged, unless a case says
     admit = sinon.stub().resolves({ fields: {} });
+    storeReads = sinon.stub().callsFake(() => ({ prepare: sinon.stub().resolves() }));
     relay = sinon.stub();
     await hold.start(relay);
   });
@@ -82,6 +85,14 @@ describe('tempMessageHold', () => {
     globalState.dbReady = true;
     await until(async () => await rows.countDocuments({}) === 0);
     expect(store.args.map(([m]) => m.hash).sort()).to.deep.equal(['a', 'b']);
+  });
+
+  it('counts each row it removes as a change to what an allowance counts', async () => {
+    await hold.hold([{ message: message('a') }, { message: message('b') }]);
+    const before = pendingStoreChanges.count();
+    globalState.dbReady = true;
+    await until(async () => await rows.countDocuments({}) === 0);
+    expect(pendingStoreChanges.count() - before).to.equal(2);
   });
 
   it('keeps one row for every copy, so six peers sending one batch cost one check', async () => {
@@ -333,6 +344,28 @@ describe('tempMessageHold', () => {
 
       sinon.assert.notCalled(admit);
       expect(await rows.countDocuments({})).to.equal(0);
+    });
+
+    it('admits a batch with one set of store reads, and the next batch with its own', async () => {
+      admit.resolves({ fields });
+
+      await hold.hold([{ message: fresh('a'), authenticated: true }, { message: fresh('b'), authenticated: true }]);
+      await hold.hold([{ message: fresh('c'), authenticated: true }]);
+
+      const reads = admit.getCalls().map((call) => call.args[1].reads);
+      expect(reads).to.have.lengthOf(3);
+      expect(reads[0], 'one batch read the store twice').to.equal(reads[1]);
+      expect(reads[2], 'two batches shared their reads').to.not.equal(reads[0]);
+    });
+
+    it('reads the clients of a batch\'s unpaid messages in one read, before admitting any', async () => {
+      admit.resolves({ fields });
+
+      await hold.hold(['a', 'b', 'c'].map((h, i) => ({ message: fresh(h, { clientTag: (i ? 'u' : 't').repeat(64) }), authenticated: true })));
+
+      const { prepare } = storeReads.firstCall.returnValue;
+      sinon.assert.calledOnceWithExactly(prepare, 'clientTag', ['t'.repeat(64), 'u'.repeat(64)]);
+      sinon.assert.callOrder(prepare, admit);
     });
 
     it('admits each of a batch after the ones before it, so a batch is held to the allowance', async () => {

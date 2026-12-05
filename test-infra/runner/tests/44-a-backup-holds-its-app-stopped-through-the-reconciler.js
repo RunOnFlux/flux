@@ -185,9 +185,13 @@ describe('a backup holds its app stopped through the reconciler', function () {
 
     const backupDone = client.appendBackupTask(pair, ['web'], owner.zelidauth);
     await waitFor(async () => !(await up(web)), { timeout: 120000, interval: 1000, label: 'the backup took the running component down' });
-    const routed = (await client.get(`/apps/listrunningapps?_=${Date.now()}`)).data.map((c) => c.Names[0]);
+    // The route is cached: an answer from before the operator's stop may still be served.
+    let routed = [];
+    await waitFor(async () => {
+      routed = (await client.get('/apps/listrunningapps')).data.map((c) => c.Names[0]);
+      return !routed.includes(`/flux${side}`);
+    }, { timeout: 60000, interval: 2000, label: 'the route no longer lists the operator-stopped component' });
     expect(routed, 'FDM is told the component the backup took down still runs').to.include(`/flux${web}`);
-    expect(routed, 'FDM is told an operator-stopped component runs').to.not.include(`/flux${side}`);
 
     const body = await backupDone;
     expect(body).to.not.match(/Unauthorized|Refused/i);

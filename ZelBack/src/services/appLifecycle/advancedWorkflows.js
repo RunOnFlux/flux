@@ -25,8 +25,7 @@ const appRebuild = require('./appRebuild');
 const generalService = require('../generalService');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const hwRequirements = require('../appRequirements/hwRequirements');
-// eslint-disable-next-line no-unused-vars
-const upnpService = require('../upnpService');
+const upnpd = require('../upnpd');
 const {
   localAppsInformation,
   globalAppsInformation,
@@ -1498,9 +1497,9 @@ async function hardRedeployApp(appSpecs, res, op) {
     log.warn(`REMOVAL REASON: Hard redeploy initiated - ${appSpecs.name} being removed as part of hard redeploy process (hardRedeploy)`);
     const outcome = await appRebuild.rebuildApp(appSpecs, res, { parent: op });
     if (outcome !== InstallOutcome.INSTALLED) {
-      const notReinstalled = messageHelper.createErrorMessage(
-        `Application ${appSpecs.name} was not reinstalled (${outcome})`,
-      );
+      const notReinstalled = messageHelper.createErrorMessage(outcome === InstallOutcome.DEFERRED
+        ? `Application ${appSpecs.name} was not redeployed: the node is not ready to install yet, and the app is left as it is. Try again shortly.`
+        : `Application ${appSpecs.name} was not reinstalled (${outcome})`);
       log.warn(notReinstalled);
       if (res) {
         res.write(serviceHelper.ensureString(notReinstalled));
@@ -1688,6 +1687,20 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
   const appUninstaller = require('./appUninstaller');
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
+
+  // Removed and installed again, and every install waits until the node knows whether it maps its
+  // ports through UPnP: until then the component is left running.
+  if (!upnpd.upnpKnown()) {
+    const notReady = messageHelper.createErrorMessage(
+      `Component ${componentName}_${appName} was not redeployed: the node is not ready to install yet, and the component is left as it is. Try again shortly.`,
+    );
+    log.warn(notReady);
+    if (res) {
+      res.write(serviceHelper.ensureString(notReady));
+      if (res.flush) res.flush();
+    }
+    return;
+  }
 
   try {
     log.info(`Starting hard redeploy of component ${componentName} from app ${appName}`);
@@ -4357,7 +4370,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // A version 3 app has no components and a version 4 one has, so nothing of the
     // old one carries over: the app is rebuilt from nothing.
     const outcome = await appRebuild.rebuildApp(appSpecifications, null, { parent: op });
-    log.warn(`Application ${appSpecifications.name} upgraded to v${appSpecifications.version}: ${outcome}`);
+    log.warn(`Application ${appSpecifications.name} upgrade to v${appSpecifications.version}: ${outcome}`);
   } else if (appSpecifications.version <= 3) {
     if (appSpecifications.tiered) {
       const hddTier = `hdd${tier}`;
@@ -4452,6 +4465,18 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         hdd: component[`hdd${tier}`] || component.hdd,
       });
     });
+
+    // A component whose disk changes is removed and installed again, and every install waits until
+    // the node knows whether it maps its ports through UPnP: until then the app runs as it is, and
+    // a later pass updates it.
+    const rebuildsComponent = appSpecifications.compose.some((component) => {
+      const installed = installedApp.compose.find((c) => c.name === component.name);
+      return installed && component.hdd !== installed.hdd;
+    });
+    if (rebuildsComponent && !upnpd.upnpKnown()) {
+      log.warn(`Application ${appSpecifications.name} is not updated yet: the node does not yet know whether it maps its ports through UPnP. It keeps running as it is.`);
+      return;
+    }
 
     // Checked before anything is torn down: an update this node cannot take
     // leaves the app running as it is.

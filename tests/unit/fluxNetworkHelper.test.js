@@ -278,27 +278,65 @@ describe('fluxNetworkHelper tests', () => {
   });
 
 
-  describe('firewallChanges tests', () => {
-    it('opens every port of the first ports the proxy serves', () => {
-      expect(fluxNetworkHelper.firewallChanges({ apiPort: 16147, alsoServing: [] }, null)).to.deep.equal({
-        open: [16146, 16147, 16148, 16149], close: [],
+  describe('followPublicPorts tests', () => {
+    beforeEach(() => {
+      sinon.stub(ufw, 'isFirewallActive').resolves(true);
+      sinon.stub(ufw, 'runUfw').resolves({ ok: true });
+      sinon.stub(ufw, 'runUfwCommands').resolves({ failed: [], locked: false });
+      sinon.stub(peerManager, 'dropOutboundConnections');
+    });
+
+    it('leaves the firewall of the ports the proxy serves to configd', async () => {
+      await fluxNetworkHelper.followPublicPorts({ apiPort: 16157 }, { apiPort: 16147 });
+      await fluxNetworkHelper.followPublicPorts({ apiPort: 16147 }, null);
+
+      sinon.assert.notCalled(ufw.runUfw);
+      sinon.assert.notCalled(ufw.runUfwCommands);
+    });
+
+    describe('what the availability check concluded at the port the node left', () => {
+      afterEach(() => {
+        nodeDosState.setDos(0, null);
+        nodeDosState.clearUnreachablePoints();
+      });
+
+      it('ends when the API port moves: it judged a port the node no longer serves', async () => {
+        nodeDosState.addUnreachablePoints(12);
+        nodeDosState.setDosMessage('Flux is not available for outside communication');
+
+        await fluxNetworkHelper.followPublicPorts({ apiPort: 16177 }, { apiPort: 16127 });
+
+        expect(nodeDosState.getRawDosMessage()).to.equal(null);
+        expect(nodeDosState.effectiveDosState()).to.equal(0);
+      });
+
+      it('stands while the port stays', async () => {
+        nodeDosState.addUnreachablePoints(12);
+        nodeDosState.setDosMessage('Flux is not available for outside communication');
+
+        await fluxNetworkHelper.followPublicPorts({ apiPort: 16127 }, { apiPort: 16127 });
+
+        expect(nodeDosState.getRawDosMessage()).to.equal('Flux is not available for outside communication');
+        expect(nodeDosState.effectiveDosState()).to.equal(12);
+      });
+
+      it('leaves a DOS of another cause standing', async () => {
+        const collision = 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.';
+        nodeDosState.setDos(100, collision);
+
+        await fluxNetworkHelper.followPublicPorts({ apiPort: 16177 }, { apiPort: 16127 });
+
+        expect(nodeDosState.getRawDosMessage()).to.equal(collision);
+        expect(nodeDosState.getDosStateValue()).to.equal(100);
       });
     });
 
-    it('keeps the old ports open through a move', () => {
-      const changes = fluxNetworkHelper.firewallChanges(
-        { apiPort: 16157, alsoServing: [16147] },
-        { apiPort: 16147, alsoServing: [] },
-      );
-      expect(changes).to.deep.equal({ open: [16156, 16157, 16158, 16159], close: [] });
-    });
+    it('drops the peers this node dialled when the API port moves, and only then', async () => {
+      await fluxNetworkHelper.followPublicPorts({ apiPort: 16147 }, { apiPort: 16147 });
+      sinon.assert.notCalled(peerManager.dropOutboundConnections);
 
-    it('closes the old ports when the move ends', () => {
-      const changes = fluxNetworkHelper.firewallChanges(
-        { apiPort: 16157, alsoServing: [] },
-        { apiPort: 16157, alsoServing: [16147] },
-      );
-      expect(changes).to.deep.equal({ open: [], close: [16146, 16147, 16148, 16149] });
+      await fluxNetworkHelper.followPublicPorts({ apiPort: 16157 }, { apiPort: 16147 });
+      sinon.assert.calledOnce(peerManager.dropOutboundConnections);
     });
   });
 

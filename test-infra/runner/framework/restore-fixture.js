@@ -109,7 +109,7 @@ export function restoreRecord(index, identifier) {
  * The node's /apps/componentstates answer for an app, as the holder of `zelidauth`.
  */
 export function componentStates(client, appName, zelidauth) {
-  return client.getAuthed(`/apps/componentstates/${appName}?_=${Date.now()}`, zelidauth);
+  return client.getAuthed(`/apps/componentstates/${appName}`, zelidauth);
 }
 
 /**

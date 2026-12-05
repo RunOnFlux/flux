@@ -44,7 +44,7 @@ describe('an update the node cannot take leaves the app as it is', function () {
   let containerBefore;
 
   async function localSpec(client) {
-    const res = await client.get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await client.installedApps();
     if (res.status !== 'success') return null;
     return (res.data ?? []).find((a) => a.name === appName) ?? null;
   }

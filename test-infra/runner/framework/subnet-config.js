@@ -91,7 +91,9 @@ export function getSubnetConfig(base = resolveBase()) {
     registry: `${base}.5`,
     externalStub: `${base}.6`,
     fdm: `${base}.7`,
-    // nodes occupy .10+ (gateway .1, services .2-.7); node number is 1-based
+    // routersim, the router flux-upnpd nodes map through (createTestEnv upnpdNodes)
+    router: `${base}.8`,
+    // nodes occupy .10+ (gateway .1, services .2-.8); node number is 1-based
     nodeIp: (num) => `${first}.${second + (ipGroups.get(num) ?? 0)}.0.${num + 9}`,
   };
 }

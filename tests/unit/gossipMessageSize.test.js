@@ -200,6 +200,5 @@ describe('gossip message size tests', () => {
     const prefixes = 16 + 86;
 
     expect(syncAnswerBatchBytes + syncAnswerBatchSize + JSON.stringify(envelope).length + prefixes).to.be.at.most(peerFrameMaxBytes);
-    expect(config.fluxapps.wsMaxPayloadBytes).to.be.above(peerFrameMaxBytes);
   });
 });

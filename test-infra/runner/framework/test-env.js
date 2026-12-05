@@ -204,6 +204,26 @@ const SYNCTHING_IP = subnet.syncthing;
 const REGISTRY_IP = subnet.registry;
 const EXTERNAL_STUB_IP = subnet.externalStub;
 const FDM_IP = subnet.fdm;
+const ROUTER_IP = subnet.router;
+// The flux-upnpd build the harness runs (test-infra/flux-upnpd/build.sh), and the router model
+// routersim plays for it.
+const UPNPD_DIST = join(__dirname, '..', '..', 'flux-upnpd', 'dist');
+const UPNPD_PIN = join(__dirname, '..', '..', 'flux-upnpd', 'pin');
+const ROUTER_MODEL = 'openwrt-openwrt-router-x';
+const ROUTER_CONTROL_PORT = 5555;
+
+/**
+ * The flux-upnpd build, refused unless it is there and built from the pin.
+ */
+function assertUpnpdBuilt() {
+  const build = 'run: bash test-infra/flux-upnpd/build.sh';
+  const missing = ['flux-upnpd', 'routersim', 'flux-upnpd.service', 'flux-upnpd.socket', 'flux-upnpd.conf', 'profiles.json', 'captures']
+    .filter((f) => !existsSync(join(UPNPD_DIST, f)));
+  if (missing.length) throw new Error(`upnpdNodes: test-infra/flux-upnpd/dist lacks ${missing.join(', ')}; ${build}`);
+  const pin = readFileSync(UPNPD_PIN, 'utf-8').trim();
+  const built = existsSync(join(UPNPD_DIST, '.built-ref')) ? readFileSync(join(UPNPD_DIST, '.built-ref'), 'utf-8').trim() : '';
+  if (built !== pin) throw new Error(`upnpdNodes: dist built from ${built || 'nothing'}, pin is ${pin}; ${build}`);
+}
 // Default only. A suite that needs to stand before a fork passes its own:
 // createTestEnv({ initialHeight }). See chain-start.cjs for why the default is
 // where it is.
@@ -966,8 +986,9 @@ function keyNumber(sharedKeys, num) {
 // express answering /flux/version alone does not prove. /flux/health reports its
 // database check whether or not the node is fit to serve, so a node meant to be
 // out of service is ready too; whether a node is fit is the suite's to assert,
-// and one that is not fails the first authentication with its reason. Each poll
-// asks afresh: the route is cached for 30s.
+// and one that is not fails the first authentication with its reason. A node not
+// yet ready answers with a failure, which the route's cache never keeps, so each
+// poll of it asks afresh.
 function nodeReadyWaitStrategy(nodeIp) {
   const validate = async (res) => {
     if (!res.ok) return false;
@@ -976,7 +997,7 @@ function nodeReadyWaitStrategy(nodeIp) {
     const checks = health?.status === 'success' ? health.data : health?.data?.checks;
     return checks?.db === 'ok';
   };
-  return new HttpPollWaitStrategy(() => `http://${nodeIp}:16127/flux/health?ready=${Date.now()}`, { validate });
+  return new HttpPollWaitStrategy(`http://${nodeIp}:16127/flux/health`, { validate });
 }
 
 // What can be wrong with a node's own syncthing, for createTestEnv's syncthingFaults.
@@ -1111,6 +1132,11 @@ export async function createTestEnv({
   // Nodes created with FluxOS not started, by node index: the container boots and
   // FluxOS starts at env.releaseNode(index).
   fluxosHeldNodes = [],
+  // Nodes whose ports flux-upnpd maps, by node index: each runs the real flux-upnpd
+  // (test-infra/flux-upnpd, the pin's build) under its own systemd units, its default
+  // route through routersim, which the fleet then runs at subnet.router as their router
+  // (controlled through framework/upnpd-control.js); FluxOS is given its socket.
+  upnpdNodes = [],
   // Firewalled nodes boot with ufw active as their install leaves it - the legacy
   // installer's rules on a legacy node, the ISO's on an Arcane one - and FluxOS
   // adds its own on top. true for every node, or a list of node indices. Off
@@ -1174,6 +1200,10 @@ export async function createTestEnv({
     const index = Number(key);
     if (!legacyNodes.includes(index)) throw new Error(`createTestEnv: pm2 node ${index} is not a legacy node`);
     if (unprivilegedNodes.includes(index)) throw new Error(`createTestEnv: pm2 node ${index} cannot also be unprivileged`);
+  }
+  for (const index of upnpdNodes) {
+    if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: upnpdNodes names node ${index}, which is not a node of the fleet`);
+    if (legacyNodes.includes(index)) throw new Error(`createTestEnv: upnpdNodes names node ${index}, a legacy node`);
   }
   for (const index of fluxosHeldNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes - deferredNodes) throw new Error(`createTestEnv: fluxosHeldNodes names node ${index}, which is not a node started at creation`);
@@ -1405,7 +1435,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1443,7 +1473,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = []) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = []) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1622,6 +1652,23 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   started.push(fdmStub);
   containers.fdmStub = fdmStub;
   watchInfra(env, 'fdmStub', fdmStub);
+
+  // The router of the nodes flux-upnpd maps through: routersim playing one surveyed model, and
+  // forwarding their other traffic on, since flux-upnpd takes the node's default gateway for
+  // its router.
+  if (upnpdNodes.length) {
+    assertUpnpdBuilt();
+    const router = await new StaticIpContainer(nodeImageRef(IMAGE_TAG))
+      .withStaticIp(networkName, ROUTER_IP)
+      .withPrivilegedMode()
+      .withBindMounts([{ source: UPNPD_DIST, target: '/opt/upnpd-dist', mode: 'ro' }])
+      .withEntrypoint(['/bin/sh', '-c', `sysctl -qw net.ipv4.ip_forward=1 && exec /opt/upnpd-dist/routersim --captures /opt/upnpd-dist/captures --profiles /opt/upnpd-dist/profiles.json --slug ${ROUTER_MODEL} --lan ${ROUTER_IP} --control-port ${ROUTER_CONTROL_PORT}`])
+      .withWaitStrategy(new HttpPollWaitStrategy(`http://${ROUTER_IP}:${ROUTER_CONTROL_PORT}/table`))
+      .start();
+    started.push(router);
+    containers.router = router;
+    watchInfra(env, 'router', router);
+  }
 
   if (!dataCenter) {
     for (let i = 1; i <= nodes; i++) {
@@ -1839,6 +1886,15 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     }
     if (!isLegacy) nodeEnv.FLUXOS_PATH = '/flux';
     if (fluxosHeldNodes.includes(i)) nodeEnv.FLUX_FLUXOS_HELD = '1';
+    if (upnpdNodes.includes(i)) {
+      const { txhash, outidx } = deterministicList[i];
+      nodeEnv.FLUXUPNPD_CONNECTION = 'unix:///run/flux-upnpd/api.sock';
+      // behind its router, as a node that maps through UPnP is: flux-upnpd takes the
+      // default gateway for the router
+      nodeEnv.FLUX_E2E_DEFAULT_ROUTE = ROUTER_IP;
+      nodeEnv.FLUX_UPNPD_IDENTITY = `${txhash}:${outidx}`;
+      bindMounts.push({ source: UPNPD_DIST, target: '/opt/upnpd-dist', mode: 'ro' });
+    }
     if (pausedSyncthingNodes.includes(i)) nodeEnv.FLUX_SYNCTHING_PAUSED = '1';
     if (freezableDockerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_DOCKER_ROOT = 'true';
     if (freezableContainerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_CONTAINER_ROOT = 'true';

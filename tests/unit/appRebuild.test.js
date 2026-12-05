@@ -9,6 +9,7 @@ describe('appRebuild tests', () => {
   let installer;
   let appRebuild;
   let bus;
+  let upnpd;
   const spec = { name: 'myapp', version: 8 };
 
   beforeEach(() => {
@@ -21,10 +22,12 @@ describe('appRebuild tests', () => {
       registerAppLocally: sinon.stub().resolves(InstallOutcome.INSTALLED),
     };
     bus = { publish: sinon.stub() };
+    upnpd = { upnpKnown: sinon.stub().returns(true) };
     appRebuild = proxyquire('../../ZelBack/src/services/appLifecycle/appRebuild', {
       '../utils/fluxEventBus': bus,
       './appUninstaller': uninstaller,
       './appInstaller': installer,
+      '../upnpd': upnpd,
       '../../lib/log': { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
     });
   });
@@ -66,6 +69,18 @@ describe('appRebuild tests', () => {
     installer.checkAppRequirements.rejects(new Error('Insufficient RAM'));
 
     expect(await appRebuild.rebuildApp(spec)).to.equal(InstallOutcome.DECLINED);
+
+    sinon.assert.notCalled(uninstaller.removeAppLocally);
+    sinon.assert.notCalled(installer.registerAppLocally);
+    sinon.assert.notCalled(uninstaller.announceRemoval);
+  });
+
+  // Every install waits until the node knows whether it maps its ports through UPnP; a rebuild
+  // that removed the app first would leave it removed for that long.
+  it('leaves the app as it was, DEFERRED, while the node does not know whether it maps through UPnP', async () => {
+    upnpd.upnpKnown.returns(false);
+
+    expect(await appRebuild.rebuildApp(spec)).to.equal(InstallOutcome.DEFERRED);
 
     sinon.assert.notCalled(uninstaller.removeAppLocally);
     sinon.assert.notCalled(installer.registerAppLocally);
