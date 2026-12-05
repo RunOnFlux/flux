@@ -126,6 +126,7 @@ describe('imageUpdateService tests', () => {
     mockConfigDigests = null;
     mockConfigError = null;
     configDigestCalls.length = 0;
+    imageUpdateService.resetSameImageDigests();
   });
 
   afterEach(() => {
@@ -542,7 +543,7 @@ describe('imageUpdateService tests', () => {
       expect(result.rateLimited).to.equal(false);
     });
 
-    it('stops the cycle when reading the image configs is rate limited', async () => {
+    it('redeploys as before when reading the image configs is rate limited', async () => {
       const appSpec = {
         name: 'LimitedApp',
         version: 8,
@@ -557,8 +558,35 @@ describe('imageUpdateService tests', () => {
 
       const result = await imageUpdateService.checkAppForUpdates(appSpec);
 
-      expect(result.needsUpdate).to.equal(false);
-      expect(result.rateLimited).to.equal(true);
+      expect(result.needsUpdate).to.equal(true);
+      expect(result.rateLimited).to.equal(false);
+      sinon.assert.calledWith(logStub.warn, sinon.match(/Rate limited while reading the image configs/));
+    });
+
+    it('forgets what it learned for an app that is no longer installed', async () => {
+      const appSpec = {
+        name: 'GoneApp',
+        version: 8,
+        compose: [{ name: 'game', repotag: 'runonflux/game:latest', repoauth: null }],
+      };
+      dockerServiceStub.dockerContainerInspect.resolves({ Image: 'sha256:runningImage' });
+      dockerServiceStub.dockerListImages.resolves([
+        { Id: 'sha256:runningImage', RepoDigests: ['runonflux/game@sha256:aaaa'] },
+      ]);
+      mockDigestToReturn = 'sha256:bbbb';
+      mockConfigDigests = ['sha256:runningImage'];
+
+      await imageUpdateService.checkAppForUpdates(appSpec);
+      expect(configDigestCalls).to.have.lengthOf(1);
+
+      // A cycle in which GoneApp is not installed prunes it...
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [] });
+      appQueryServiceStub.decryptEnterpriseApps.resolves({ readable: [], unreadable: [] });
+      await imageUpdateService.checkForImageUpdates();
+
+      // ...so a later check reads the configs again.
+      await imageUpdateService.checkAppForUpdates(appSpec);
+      expect(configDigestCalls).to.have.lengthOf(2);
     });
 
     it('should check all components for v4+ compose app', async () => {
