@@ -14,6 +14,11 @@
  * frame instead would cut those messages into fragments and call each one a log
  * line.
  *
+ * A line is assembled per STREAM. Docker copies stdout and stderr separately, so
+ * a stderr line can arrive between the frames of a long stdout line; joined into
+ * one text, its newline would end the stdout line part-way and splice the stderr
+ * line into it. Each stream id in the header has its own line, cut and stamp.
+ *
  * Every app container is created with Tty false (appDockerCreate), so every
  * write is framed with an 8-byte header carrying the stream id and length. A
  * Tty container writes raw and would need a different reader; none of ours do.
@@ -33,7 +38,7 @@ const MAX_LINE_LENGTH = 1024 * 1024;
 
 class LogFrameDecoder {
   /**
-   * @param {{maxLineLength?: number, timestamped?: boolean}} options
+   * @param {{maxLineLength?: number, timestamped?: boolean, joinMidStream?: boolean}} options
    *   `maxLineLength` truncates a line longer than it and discards the rest of
    *   that line. Unbounded by default: a read that returns one payload is
    *   already bounded by the payload, and it is the FOLLOW stream - which lives
@@ -43,79 +48,96 @@ class LogFrameDecoder {
    *   makes every frame body begin with one. Declared rather than detected: what
    *   a body holds is the caller's request to docker, not something to infer
    *   from the bytes.
+   *
+   *   `joinMidStream` says the read attached to a stream already in progress
+   *   (see #newLine).
    */
   constructor(options = {}) {
     /** Bytes that are not yet a complete frame */
     this.bytes = Buffer.alloc(0);
-    /** Text that is not yet a complete line */
-    this.partial = '';
     /** Characters discarded from lines that have ENDED, since last taken */
     this.truncated = 0;
     this.maxLineLength = options.maxLineLength ?? Infinity;
     this.timestamped = options.timestamped ?? false;
-    // The tail of a line already handed over truncated. Everything up to its
-    // newline is counted and dropped, so one absurd line costs the cap once
-    // rather than arriving as a run of invented lines.
-    this.discarding = false;
-    // WHETHER THE FIRST LINE MAY BE A FRAGMENT, because this decoder attached to
-    // a stream already in progress.
-    //
-    // A follow stream opens with docker's `tail`, which counts ENTRIES - its own
-    // 16KB frames - not lines. A container writing short lines gives one line per
-    // entry, so the stream does begin at a line boundary; one writing lines longer
-    // than a frame does not, and the first thing to arrive is the end of a line
-    // this decoder never saw the start of.
-    //
-    // It cannot tell which it got, and does not need to: what it must not do is
-    // say how much was CUT from that line. It never saw how much there was, so the
-    // figure would be true of what arrived and false of the line - and a reader
-    // takes it for the line. So the line is handed over either way, and only the
-    // claim about it is withheld, until the first newline proves the next line was
-    // seen from the start.
-    //
-    // Dropping the fragment instead would cost every ordinary container a real
-    // line of backfill, which is the common case paying for the rare one.
-    this.joining = options.joinMidStream ?? false;
+    this.joinMidStream = options.joinMidStream ?? false;
+    /** The line being assembled on each stream, by the stream id in the header */
+    this.lines = new Map();
   }
 
-  // What has been cut from the line still arriving. Held rather than reported,
-  // because how much was cut from a line is not known until the line ends: a
-  // reader told what had been discarded so far would be told again on every
-  // batch until the newline came, dozens of times over, for one cut line.
-  #discarded = 0;
+  /**
+   * A stream's line state, made the first time a frame names the stream.
+   *
+   * @param {number} streamId
+   * @returns {object}
+   */
+  #lineOf(streamId) {
+    let line = this.lines.get(streamId);
+    if (!line) {
+      line = this.#newLine();
+      this.lines.set(streamId, line);
+    }
+    return line;
+  }
 
-  // The stamp docker put on the frame that began the line being assembled.
-  //
-  // A message longer than 16KB is split into 16KB chunks and EVERY chunk is
-  // given the message's stamp - measured on a live daemon: three chunks of
-  // `len=16415`, which is 16384 and a 31-character stamp, all three carrying the
-  // stamp of the first. Joined as they arrive, a line over 16KB comes back with
-  // docker's timestamps spliced through its body every 16KB, which is a line the
-  // container never wrote and a reader cannot tell from one it did.
-  #lineStamp = null;
+  #newLine() {
+    return {
+      // Text that is not yet a complete line.
+      partial: '',
+      // Whether the last frame on this stream ended mid-line, which is what makes
+      // the next one a continuation rather than the start of another.
+      open: false,
+      // The tail of a line already handed over truncated. Everything up to its
+      // newline is counted and dropped, so one absurd line costs the cap once
+      // rather than arriving as a run of invented lines.
+      discarding: false,
+      // What has been cut from the line still arriving. Held rather than
+      // reported, because how much was cut from a line is not known until the
+      // line ends: a reader told what had been discarded so far would be told
+      // again on every batch until the newline came, for one cut line.
+      discarded: 0,
+      // The stamp docker put on the frame that began the line. A message longer
+      // than 16KB is split into 16KB chunks and EVERY chunk is given the
+      // message's stamp - measured on a live daemon: three chunks of
+      // `len=16415`, which is 16384 and a 31-character stamp, all three carrying
+      // the stamp of the first. Joined as they arrive, a line over 16KB would
+      // come back with docker's timestamps spliced through its body.
+      stamp: null,
+      // WHETHER THE FIRST LINE MAY BE A FRAGMENT, because this decoder attached
+      // to a stream already in progress.
+      //
+      // A follow stream opens with docker's `tail`, which counts ENTRIES - its
+      // own 16KB frames - not lines. A container writing short lines gives one
+      // line per entry, so the stream does begin at a line boundary; one writing
+      // lines longer than a frame does not, and the first thing to arrive is the
+      // end of a line this decoder never saw the start of.
+      //
+      // It cannot tell which it got, and does not need to: what it must not do
+      // is say how much was CUT from that line. It never saw how much there was,
+      // so the figure would be true of what arrived and false of the line. So
+      // the line is handed over either way, and only the claim about it is
+      // withheld, until the first newline proves the next line was seen from the
+      // start. Dropping the fragment instead would cost every ordinary container
+      // a real line of backfill.
+      joining: this.joinMidStream,
+    };
+  }
 
   /**
    * The line is over, so what was cut from it is now the whole of what was cut.
+   * A line this decoder joined part-way through cannot be spoken for, so what
+   * was cut from it is dropped rather than reported.
    *
+   * @param {object} line
    * @returns {void}
    */
-  #settle() {
-    // A LINE THIS DECODER JOINED PART-WAY THROUGH CANNOT BE SPOKEN FOR. It never
-    // saw how long the line was, so "this much was cut from it" would be a figure
-    // true of what arrived and false of the line - and a reader takes it for the
-    // line. Dropped rather than reported.
-    if (this.joining) {
-      // And THIS is the newline that ends it. Cleared here rather than beside any
-      // one caller because a line can end in either place - the loop that hands
-      // lines over, or the branch draining the tail of one past the cap - and a
-      // flag cleared in only one of them stays set through the other, silencing
-      // every line after it.
-      this.joining = false;
-      this.#discarded = 0;
+  #settle(line) {
+    if (line.joining) {
+      line.joining = false;
+      line.discarded = 0;
       return;
     }
-    this.truncated += this.#discarded;
-    this.#discarded = 0;
+    this.truncated += line.discarded;
+    line.discarded = 0;
   }
 
   /**
@@ -133,7 +155,7 @@ class LogFrameDecoder {
   }
 
   /**
-   * The complete lines this chunk finished, in docker's order.
+   * The complete lines this chunk finished, in the order their newlines arrived.
    *
    * @param {Buffer} chunk
    * @returns {string[]}
@@ -141,77 +163,67 @@ class LogFrameDecoder {
   push(chunk) {
     this.bytes = this.bytes.length ? Buffer.concat([this.bytes, chunk]) : chunk;
 
+    const finished = [];
     let offset = 0;
-    let text = '';
-    // Whether what has been read so far ends mid-line, which is what makes the
-    // NEXT frame a continuation of one rather than the start of another. Taken
-    // from the state this push begins in: a held partial, or a line whose tail
-    // is being discarded.
-    //
-    // NOT a stream joined part-way through, although that also begins mid-line.
-    // This decides one thing - whether the stamp at the front of the frame is a
-    // repeat to strip or the one to remember - and a joined stream has nothing
-    // remembered to strip against. Read as a continuation, the first frame's
-    // stamp is kept and so is every later one on the same line, which is the
-    // splicing #lineStamp exists to stop. Docker gives every chunk the message's
-    // stamp, so the frame this stream joins on carries one like any other.
-    let continuing = this.partial !== '' || this.discarding;
     while (offset + 8 <= this.bytes.length) {
       const length = this.bytes.readUInt32BE(offset + 4);
       // The body has not all arrived: leave the header with it, so the next
       // chunk resumes at a frame boundary rather than mid-body.
       if (offset + 8 + length > this.bytes.length) break;
+      const line = this.#lineOf(this.bytes[offset]);
       let body = this.bytes.toString('utf8', offset + 8, offset + 8 + length);
-      if (this.timestamped) body = this.#ownStamp(body, continuing);
-      text += body;
-      continuing = !body.endsWith('\n');
+      if (this.timestamped) body = this.#ownStamp(line, body);
+      line.open = !body.endsWith('\n');
+      this.#take(line, body, finished);
       offset += 8 + length;
     }
     this.bytes = offset ? this.bytes.subarray(offset) : this.bytes;
 
-    if (!text) return [];
+    return finished.filter((text) => text.trim());
+  }
 
-    if (this.discarding) {
-      const ends = text.indexOf('\n');
+  /**
+   * One frame's text, added to its stream's line; every line it finishes is
+   * appended to `finished`.
+   *
+   * @param {object} line
+   * @param {string} text
+   * @param {string[]} finished
+   * @returns {void}
+   */
+  #take(line, text, finished) {
+    let rest = text;
+    if (line.discarding) {
+      const ends = rest.indexOf('\n');
       if (ends === -1) {
-        this.#discarded += text.length;
-        return [];
+        line.discarded += rest.length;
+        return;
       }
-      this.#discarded += ends;
-      this.discarding = false;
-      this.#settle();
-      text = text.slice(ends + 1);
-      if (!text) return [];
+      line.discarded += ends;
+      line.discarding = false;
+      this.#settle(line);
+      rest = rest.slice(ends + 1);
+      if (!rest) return;
     }
 
-    const lines = (this.partial + text).split('\n');
+    const parts = (line.partial + rest).split('\n');
     // The last element is whatever followed the final newline - empty when the
     // text ended on one, and the start of the next line when it did not.
-    this.partial = lines.pop();
-
-    // Every line handed over is cut, not only the tail below: a line whose
-    // newline arrived inside this chunk never passed through `partial`, so
-    // bounding the tail alone would leave what a viewer is sent at the mercy of
-    // where the stream happened to chunk.
-    const cut = [];
-    for (let i = 0; i < lines.length; i += 1) {
-      cut.push(this.#cut(lines[i]));
-      // Its newline has arrived, so nothing more can be cut from this one - and
-      // if this was the line the decoder joined, that newline ends the join.
-      this.#settle();
+    line.partial = parts.pop();
+    for (let i = 0; i < parts.length; i += 1) {
+      finished.push(this.#cut(line, parts[i]));
+      this.#settle(line);
     }
 
     // The tail has no newline yet and may never get one, so it is handed over
     // now and the REST of that line dropped - rather than held for a newline
     // that is not coming, or split into a run of lines the container never
-    // wrote. It goes last because it is the tail of this chunk.
-    if (this.partial.length > this.maxLineLength) {
-      cut.push(this.#cut(this.partial));
-      this.partial = '';
-      this.discarding = true;
+    // wrote.
+    if (line.partial.length > this.maxLineLength) {
+      finished.push(this.#cut(line, line.partial));
+      line.partial = '';
+      line.discarding = true;
     }
-
-    return cut.filter((line) => line.trim());
   }
 
   /**
@@ -224,18 +236,22 @@ class LogFrameDecoder {
    * line's, and if docker ever stops repeating the stamp the comparison fails
    * and the body is passed through exactly as it arrived.
    *
+   * The first frame of a stream joined part-way through is read as a line's
+   * start: there is no stamp remembered to strip against, and the one it carries
+   * is the message's own.
+   *
+   * @param {object} line
    * @param {string} body
-   * @param {boolean} continuing whether this frame continues the line before it
    * @returns {string}
    */
-  #ownStamp(body, continuing) {
-    if (!continuing) {
+  #ownStamp(line, body) {
+    if (!line.open) {
       const ends = body.indexOf(' ');
-      this.#lineStamp = ends === -1 ? null : body.slice(0, ends);
+      line.stamp = ends === -1 ? null : body.slice(0, ends);
       return body;
     }
-    if (this.#lineStamp && body.startsWith(`${this.#lineStamp} `)) {
-      return body.slice(this.#lineStamp.length + 1);
+    if (line.stamp && body.startsWith(`${line.stamp} `)) {
+      return body.slice(line.stamp.length + 1);
     }
     return body;
   }
@@ -243,29 +259,32 @@ class LogFrameDecoder {
   /**
    * A line no longer than this decoder holds, and what it cost counted.
    *
-   * @param {string} line
+   * @param {object} line
+   * @param {string} text
    * @returns {string}
    */
-  #cut(line) {
-    if (line.length <= this.maxLineLength) return line;
-    this.#discarded += line.length - this.maxLineLength;
-    return line.slice(0, this.maxLineLength);
+  #cut(line, text) {
+    if (text.length <= this.maxLineLength) return text;
+    line.discarded += text.length - this.maxLineLength;
+    return text.slice(0, this.maxLineLength);
   }
 
   /**
-   * The line held back because no newline ever followed it, released because the
-   * stream ended and none ever will.
+   * The lines held back because no newline ever followed them, released because
+   * the stream ended and none ever will.
    *
    * @returns {string[]}
    */
   flush() {
-    const held = this.partial;
-    this.partial = '';
-    this.discarding = false;
-    // The stream ended mid-discard, so the newline that would have settled what
-    // was cut is not coming.
-    this.#settle();
-    return held.trim() ? [held] : [];
+    const held = [];
+    this.lines.forEach((line) => {
+      if (line.partial.trim()) held.push(line.partial);
+      Object.assign(line, { partial: '', open: false, discarding: false });
+      // The stream ended mid-discard, so the newline that would have settled
+      // what was cut is not coming.
+      this.#settle(line);
+    });
+    return held;
   }
 }
 
