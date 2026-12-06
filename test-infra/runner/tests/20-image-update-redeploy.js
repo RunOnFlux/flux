@@ -10,7 +10,7 @@ import { startTicker, advanceBlock, advanceBlocks } from '../framework/daemon-co
 import {
   waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
   waitForAppInstalled, waitForAppSpecStored,
-  waitForImageUpdateRedeploy, waitForImageUpdateRedeployComplete,
+  waitForImageUpdateRedeployed,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -110,7 +110,7 @@ describe('Non-enterprise image update redeploy', function () {
 
     const newDigest = await pushUpdatedImage(appName, 'v1');
 
-    await waitForImageUpdateRedeployComplete(
+    await waitForImageUpdateRedeployed(
       env.clients[installedNodeIndex], appName, 120000,
     );
 
@@ -207,7 +207,7 @@ describe('Enterprise image update redeploy', function () {
 
     const newDigest = await pushUpdatedImage(appName, 'v1');
 
-    await waitForImageUpdateRedeployComplete(
+    await waitForImageUpdateRedeployed(
       env.clients[installedNodeIndex], appName, 120000,
     );
 

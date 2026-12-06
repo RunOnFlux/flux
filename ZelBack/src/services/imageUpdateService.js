@@ -277,25 +277,27 @@ async function checkAppForUpdates(appSpec) {
 /**
  * Redeploys an app onto the images its tags name now. The images are pulled with
  * the app running; the app is taken down only when one is not the image its
- * container runs.
+ * container runs. Publishes what happened, once it has: imageUpdate:imageUnchanged,
+ * imageUpdate:redeployed, imageUpdate:redeployNotStarted (the app is as it was)
+ * or imageUpdate:redeployFailed (the reconciler converges the app from its row).
  * @param {object} appSpec Application specification
  * @returns {Promise<boolean>} True when the app was taken down to be redeployed
  */
 async function triggerAppUpdate(appSpec) {
   try {
-    log.info(`Triggering soft redeploy for ${appSpec.name}`);
-    fluxEventBus.publish('imageUpdate:redeployTriggered', { appName: appSpec.name });
+    log.info(`Updating ${appSpec.name} onto the images its tags name`);
 
-    // an app another operation holds is left for the next check
     const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec);
+    // an app another operation holds is left for the next check
     if (!outcome) return false;
     const { SoftRedeployOutcome } = advancedWorkflows;
-    if (outcome === SoftRedeployOutcome.UNCHANGED) {
-      fluxEventBus.publish('imageUpdate:imageUnchanged', { appName: appSpec.name });
-      return false;
-    }
-
-    fluxEventBus.publish('imageUpdate:redeployComplete', { appName: appSpec.name, outcome });
+    const event = {
+      [SoftRedeployOutcome.UNCHANGED]: 'imageUpdate:imageUnchanged',
+      [SoftRedeployOutcome.REDEPLOYED]: 'imageUpdate:redeployed',
+      [SoftRedeployOutcome.NOT_STARTED]: 'imageUpdate:redeployNotStarted',
+      [SoftRedeployOutcome.FAILED]: 'imageUpdate:redeployFailed',
+    }[outcome];
+    fluxEventBus.publish(event, { appName: appSpec.name });
 
     return outcome === SoftRedeployOutcome.REDEPLOYED || outcome === SoftRedeployOutcome.FAILED;
   } catch (error) {

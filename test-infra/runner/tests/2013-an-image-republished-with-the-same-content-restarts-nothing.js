@@ -25,14 +25,13 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { getAppContainerId, containerStartedAt, containerRunsImage } from '../framework/container.js';
-import { waitFor, waitForImageUpdateChecked, assertNoEvent } from '../framework/wait.js';
+import { waitForImageUpdateChecked } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const MATCH_COUNTER = 'imageUpdate:imageMatch';
-// what ends a redeploy the check asked for: nothing taken down, or a redeploy
-const REDEPLOY_ENDS = ['imageUpdate:imageUnchanged', 'imageUpdate:redeployComplete'];
+const UPDATE_OUTCOMES = ['imageUpdate:imageUnchanged', 'imageUpdate:redeployed', 'imageUpdate:redeployNotStarted', 'imageUpdate:redeployFailed'];
 
 describe('an image republished with the same content restarts nothing', function () {
   let env;
@@ -46,6 +45,7 @@ describe('an image republished with the same content restarts nothing', function
   let startedAt;
 
   const matches = (decision) => subject().getDecisionCount(MATCH_COUNTER, containerName, decision);
+  const published = (event, afterId) => subject().getEventBuffer().some((e) => e.id > afterId && e.event === event && e.data?.appName === appName);
 
   before(async function () {
     this.timeout(600000);
@@ -96,14 +96,14 @@ describe('an image republished with the same content restarts nothing', function
     const mark = subject().getLastEventId();
     await republishImage(appName, 'v1');
 
-    await subject().waitForEvent('imageUpdate:redeployTriggered', (d) => d.appName === appName, 120000, { afterId: mark });
-    await waitFor(() => subject().getEventBuffer().some((e) => e.id > mark && REDEPLOY_ENDS.includes(e.event) && e.data?.appName === appName), {
-      timeout: 180000, interval: 1000, label: 'the redeploy the check asked for to end',
-    });
+    // the second whole check began after the republish
+    await waitForImageUpdateChecked(subject(), 180000, { afterId: mark });
+    const first = subject().getLastEventId();
+    await waitForImageUpdateChecked(subject(), 180000, { afterId: first });
 
     expect(await getAppContainerId(subject().container, appName), 'the container was replaced').to.equal(containerId);
     expect(await containerStartedAt(subject().container, containerName), 'the container was restarted').to.equal(startedAt);
-    expect(subject().getEventBuffer().some((e) => e.id > mark && e.event === 'imageUpdate:imageUnchanged' && e.data?.appName === appName), 'the check did not find the image unchanged').to.equal(true);
+    expect(published('imageUpdate:imageUnchanged', mark), 'the check did not find the image unchanged').to.equal(true);
   });
 
   it('finds the image current at later checks without pulling it again', async function () {
@@ -119,8 +119,8 @@ describe('an image republished with the same content restarts nothing', function
     const second = subject().getLastEventId();
     await waitForImageUpdateChecked(subject(), 60000, { afterId: second });
 
-    await assertNoEvent(subject(), 'imageUpdate:redeployTriggered', (d) => d.appName === appName, 1000, { afterId: mark });
     expect(await getAppContainerId(subject().container, appName), 'the container was replaced').to.equal(running);
+    expect(UPDATE_OUTCOMES.filter((event) => published(event, mark)), 'a later check updated the app').to.deep.equal([]);
     expect(await matches('same'), 'the checks did not reach the app').to.be.at.least(sameBefore + 1);
     expect(await matches('absent'), 'a check found the republished digest missing from the node').to.equal(absentBefore);
     expect(await matches('different'), 'a check found the republished digest to be another image').to.equal(differentBefore);
