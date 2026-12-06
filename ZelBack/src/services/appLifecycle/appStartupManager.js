@@ -373,11 +373,6 @@ async function reconcileAppsOnBoot() {
       + `Apps failed: ${results.appsFailed.length}`,
     );
 
-    // Re-apply app-to-app network links (networkWith token in the description).
-    // Idempotent and best-effort — defensive in case docker did not restore a
-    // secondary network membership across the reboot.
-    await appNetworkLinker.reconcileAllAppNetworkLinks();
-
     return results;
   } catch (error) {
     if (error instanceof BootAppsReconcileTimeout) throw error;
@@ -422,6 +417,7 @@ const OUT_OF_SERVICE = Symbol('outOfService');
  * then ends on the hold the deadline puts on the node. A node an owner holds out
  * of service, at any point of this, is left to the removal the hold starts
  * (nodeStatusMonitor.initialize): boot removes nothing for it and starts nothing.
+ * Boot's deadline is met once boot decides, before the decision is carried out.
  * Boot settles however it ends.
  * @param {object} bootContext AppSyncOrchestrator.readBootContext
  * @returns {Promise<'outOfService'|'locationsExpired'|'notConfirmed'|'nodeDos'|'reconciled'|'appsUndecided'>}
@@ -448,13 +444,17 @@ async function manageAppsOnBoot(bootContext) {
   };
   // What boot decided for the apps, published as it settles; null when it ended in an error.
   let decision = null;
+  const decide = (outcome) => {
+    decision = outcome;
+    globalState.bootAppsDecided = true;
+    return outcome;
+  };
   try {
     await tidyPlacementsOnBoot();
     // ahead of every container start, so no slice in use can be empty here
     await appSlice.stopEmptySlices();
     if (isOutOfService()) {
-      decision = leaveToItsRemoval();
-      return decision;
+      return decide(leaveToItsRemoval());
     }
     if (bootContext.firstBoot) {
       log.info('appStartupManager - First boot (no heartbeat history), waiting for sync');
@@ -466,7 +466,7 @@ async function manageAppsOnBoot(bootContext) {
 
       if (locationsExpired) {
         log.info(`appStartupManager - Locations expired (downtime ${Math.round(bootContext.downtimeMs / 1000)}s, cleanShutdown=${bootContext.cleanShutdown}), removing all apps`);
-        decision = 'locationsExpired';
+        decide('locationsExpired');
         await removeAllApps('Locations expired');
         return decision;
       }
@@ -476,24 +476,22 @@ async function manageAppsOnBoot(bootContext) {
     // when it is met or when boot's deadline holds the node out of service
     // (utils/bootDeadline).
     if (await unlessTakenOut(globalState.waitForDaemonReady()) === OUT_OF_SERVICE) {
-      decision = leaveToItsRemoval();
-      return decision;
+      return decide(leaveToItsRemoval());
     }
 
     if (await unlessTakenOut(nodeConfirmationService.waitForConfirmationStatus()) === OUT_OF_SERVICE) {
-      decision = leaveToItsRemoval();
-      return decision;
+      return decide(leaveToItsRemoval());
     }
     if (!nodeConfirmationService.isConfirmed()) {
       log.info('appStartupManager - Node not confirmed, removing all apps');
-      decision = 'notConfirmed';
+      decide('notConfirmed');
       await removeAllApps('Node not confirmed');
       return decision;
     }
 
     if (nodeDosState.isNodeDos()) {
       log.error('appStartupManager - Node is in DOS state, removing all apps');
-      decision = 'nodeDos';
+      decide('nodeDos');
       await removeAllApps('Node DOS');
       return decision;
     }
@@ -504,8 +502,7 @@ async function manageAppsOnBoot(bootContext) {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const upnpNode = !upnpd.connection() && upnpService.isUPNP();
     if (await unlessTakenOut(Promise.all([globalState.waitForDbReady(), upnpNode ? upnpService.whenUPNPReady() : null])) === OUT_OF_SERVICE) {
-      decision = leaveToItsRemoval();
-      return decision;
+      return decide(leaveToItsRemoval());
     }
 
     log.info('appStartupManager - Daemon, DB, and node confirmed, reconciling apps');
@@ -517,13 +514,18 @@ async function manageAppsOnBoot(bootContext) {
     if (!upnpd.connection()) await portManager.declareInstalledAppsPorts();
     try {
       await reconcileAppsOnBoot();
-      decision = 'reconciled';
     } catch (error) {
       if (!(error instanceof BootAppsReconcileTimeout)) throw error;
       log.error(`appStartupManager - ${error.message}, removing all apps`);
-      decision = 'appsUndecided';
+      decide('appsUndecided');
       await removeAllApps('Apps not decided at boot');
+      return decision;
     }
+    decide('reconciled');
+    // Re-apply app-to-app network links (networkWith token in the description),
+    // in case docker did not restore a secondary network membership across the
+    // reboot. The apps boot keeps start once boot settles, after this.
+    await appNetworkLinker.reconcileAllAppNetworkLinks();
   } finally {
     stopWatching();
     globalState.bootAppsDecided = true;

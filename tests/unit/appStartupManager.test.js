@@ -26,6 +26,7 @@ describe('appStartupManager tests', () => {
   let appSliceStub;
   let nodeStatusMonitor;
   let confirmationStub;
+  let appNetworkLinkerStub;
   // The owners holding the node out of service, and who listens for a new one.
   let stickyHolds;
   let holdListeners;
@@ -138,6 +139,7 @@ describe('appStartupManager tests', () => {
     // boot shares with the monitor.
     nodeStatusMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {});
 
+    appNetworkLinkerStub = { reconcileAllAppNetworkLinks: sinon.stub().resolves() };
     appStartupManager = proxyquire('../../ZelBack/src/services/appLifecycle/appStartupManager', {
       '../../lib/log': logStub,
       '../dbHelper': dbHelperStub,
@@ -153,7 +155,7 @@ describe('appStartupManager tests', () => {
       '../appMonitoring/appReconciler': appReconcilerStub,
       './appUninstaller': appUninstallerStub,
       './appSlice': appSliceStub,
-      './appNetworkLinker': { reconcileAllAppNetworkLinks: sinon.stub().resolves() },
+      './appNetworkLinker': appNetworkLinkerStub,
       '../appMonitoring/nodeStatusMonitor': nodeStatusMonitor,
       '../appManagement/appPlacements': appPlacementsStub,
       '../utils/globalState': globalStateStub,
@@ -796,6 +798,41 @@ describe('appStartupManager tests', () => {
         }
       });
 
+    });
+
+    describe('boot\'s deadline', () => {
+      const KEEP = { machineRebooted: false, downtimeMs: 1000, cleanShutdown: true };
+      const EXPIRED = { machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false };
+
+      it('is met once boot keeps its apps, while it re-links their networks', async () => {
+        dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
+        registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+        fluxNetworkHelperStub.getLocalSocketAddress.resolves('10.0.0.1:16127');
+        const futureExpiry = new Date(Date.now() + (300 * 1000));
+        dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [{ expireAt: futureExpiry }] : [{ name: 'AppA' }]));
+        const linking = new Promise((resolve) => {
+          appNetworkLinkerStub.reconcileAllAppNetworkLinks.callsFake(() => { resolve(); return new Promise(() => {}); });
+        });
+
+        appStartupManager.manageAppsOnBoot(KEEP);
+        await linking;
+
+        sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
+        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on the network links').to.equal(true);
+        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
+      });
+
+      it('is met once boot decides to remove every app, while it removes them', async () => {
+        const removing = new Promise((resolve) => {
+          appQueryServiceStub.installedApps.callsFake(() => { resolve(); return new Promise(() => {}); });
+        });
+
+        appStartupManager.manageAppsOnBoot(EXPIRED);
+        await removing;
+
+        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on the removals').to.equal(true);
+        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
+      });
     });
 
     describe('the ports flux-upnpd is given', () => {
