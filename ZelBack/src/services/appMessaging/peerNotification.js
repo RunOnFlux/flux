@@ -12,6 +12,7 @@ const globalState = require('../utils/globalState');
 const appQueryService = require('../appQuery/appQueryService');
 const appReconciler = require('../appMonitoring/appReconciler');
 const appUninstaller = require('../appLifecycle/appUninstaller');
+const bootKeptApps = require('../appLifecycle/bootKeptApps');
 
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
@@ -182,12 +183,10 @@ async function checkAndNotifyPeersOfRunningApps() {
       return;
     }
 
-    // The snapshot waits for the reconciler's first pass over the apps held at
-    // boot: a pass that cannot recreate a container uninstalls the app, and a
-    // claim made before it would have to be taken back by a broadcast that is
-    // best-effort. Resolves immediately in steady state; capped reconciler-side,
-    // so a wedged reconcile cannot block the node's network presence.
-    await appReconciler.waitForBootDrainSettled();
+    // The snapshot waits for boot to decide the installed apps, and no longer: an
+    // app boot keeps is named before it starts, inside the window its location
+    // record has left, and an app boot removes is held as departing by then.
+    await globalState.waitForBootAppsDecided();
     // Every app installed at start has a record before the first snapshot reads them.
     await appPlacements.waitForBackfill();
 
@@ -325,7 +324,10 @@ async function checkAndNotifyPeersOfRunningApps() {
       const signed = await fluxCommunicationMessagesSender.signBroadcast(appRunningMessage);
       await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPRUNNING, { signedBroadcast: signed?.message ?? null });
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPS_BEFORE_ANNOUNCEMENT_SENT);
-      if (signed) await fluxCommunicationMessagesSender.sendToAll(signed.serialised);
+      if (signed) {
+        await fluxCommunicationMessagesSender.sendToAll(signed.serialised);
+        bootKeptApps.announced(apps.map((app) => app.name));
+      }
       fluxEventBus.publish('app:running', { apps, ip: appRunningMessage.ip, unannounced: refused.map((application) => application?.name ?? null) });
       log.info(`App Running Message broadcasted: ${apps.length} apps`);
       moveUnannounced = false;

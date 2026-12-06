@@ -1,0 +1,95 @@
+const { expect } = require('chai');
+const sinon = require('sinon');
+const { resetGlobalState } = require('./fixtures/globalState');
+const proxyquire = require('proxyquire').noCallThru();
+
+describe('bootKeptApps tests', () => {
+  let bootKeptApps;
+  let globalState;
+  let appUninstallerStub;
+  let clock;
+  const lapsesIn = (ms) => Date.now() + ms;
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    globalState = resetGlobalState();
+    appUninstallerStub = {
+      removeAppLocally: sinon.stub().resolves('removed'),
+      finishRemoval: sinon.stub(),
+    };
+    bootKeptApps = proxyquire('../../ZelBack/src/services/appLifecycle/bootKeptApps', {
+      './appUninstaller': appUninstallerStub,
+      '../../lib/log': { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
+      '../utils/globalState': globalState,
+    });
+  });
+
+  afterEach(() => {
+    clock.restore();
+    sinon.restore();
+  });
+
+  it('removes an app whose record lapses before an announcement names it, telling the network nothing', async () => {
+    bootKeptApps.keep('AppA', lapsesIn(60000));
+
+    await clock.tickAsync(59999);
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    await clock.tickAsync(1);
+
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+    expect(globalState.departingApps.has('AppA'), 'still held once removed').to.equal(false);
+  });
+
+  it('holds the app as departing from the moment its record lapses, while its removal cannot finish', async () => {
+    let removed;
+    appUninstallerStub.removeAppLocally.returns(new Promise((done) => { removed = done; }));
+    bootKeptApps.keep('AppA', lapsesIn(60000));
+
+    await clock.tickAsync(60000);
+
+    expect(globalState.departingApps.has('AppA')).to.equal(true);
+    removed('removed');
+    await clock.tickAsync(0);
+    expect(globalState.departingApps.has('AppA')).to.equal(false);
+  });
+
+  it('removes nothing once an announcement that names the app has gone out', async () => {
+    bootKeptApps.keep('AppA', lapsesIn(60000));
+
+    bootKeptApps.announced(['AppA']);
+    await clock.tickAsync(120000);
+
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    expect(globalState.departingApps.has('AppA')).to.equal(false);
+  });
+
+  it('still removes an app an announcement did not name', async () => {
+    bootKeptApps.keep('AppA', lapsesIn(60000));
+    bootKeptApps.keep('AppB', lapsesIn(60000));
+
+    bootKeptApps.announced(['AppB']);
+    await clock.tickAsync(60000);
+
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+  });
+
+  it('keeps an app kept again until its later lapse alone', async () => {
+    bootKeptApps.keep('AppA', lapsesIn(60000));
+    bootKeptApps.keep('AppA', lapsesIn(90000));
+
+    await clock.tickAsync(60000);
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    await clock.tickAsync(30000);
+
+    sinon.assert.calledOnce(appUninstallerStub.removeAppLocally);
+  });
+
+  it('hands a removal that does not finish on to be run until it does', async () => {
+    appUninstallerStub.removeAppLocally.resolves('stillInstalled');
+    bootKeptApps.keep('AppA', lapsesIn(60000));
+
+    await clock.tickAsync(60000);
+
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, false);
+  });
+});

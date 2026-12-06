@@ -472,6 +472,7 @@ async function startFluxFunctions() {
     bootDeadline.start([
       { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
       { name: 'the app database ready', isMet: () => globalState.dbReady === true, whenMet: () => globalState.waitForDbReady() },
+      { name: 'this node\'s address', isMet: () => fluxNetworkHelper.getKnownLocalSocketAddress() !== null, whenMet: () => fluxNetworkHelper.waitForLocalSocketAddress() },
       ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
       { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
     ]);

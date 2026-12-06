@@ -1199,27 +1199,25 @@ function parseContainerName(containerName) {
 }
 
 /**
- * Whether this node holds an unexpired location record for an app.
+ * When this node's location record for an app lapses: the latest expiry among its
+ * records at this address.
  * @param {string} appName
  * @param {string} localSocketAddr
- * @returns {Promise<boolean|null>} null when the records cannot be read: an unread record is
- *   neither a valid nor an expired one.
+ * @returns {Promise<number|null>} Epoch ms; 0 when no record of it here is unexpired;
+ *   null when the records cannot be read, which is neither a valid nor an expired one.
  */
-async function appHasValidLocationOnNode(appName, localSocketAddr) {
+async function appLocationLapsesAt(appName, localSocketAddr) {
   try {
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.appsglobal.database);
     const query = { name: appName, ip: localSocketAddr };
     const projection = { _id: 0, expireAt: 1 };
     const records = await dbHelper.findInDatabase(database, globalAppsLocations, query, projection);
-    if (!records || records.length === 0) {
-      return false;
-    }
     const now = Date.now();
-    return records.some((record) => {
-      if (!record.expireAt) return false;
-      return new Date(record.expireAt).getTime() > now;
-    });
+    return (records || []).reduce((latest, record) => {
+      const at = record.expireAt ? new Date(record.expireAt).getTime() : 0;
+      return at > now && at > latest ? at : latest;
+    }, 0);
   } catch (error) {
     log.error(`Error checking app location for ${appName}: ${error.message}`);
     return null;
@@ -1227,7 +1225,7 @@ async function appHasValidLocationOnNode(appName, localSocketAddr) {
 }
 
 module.exports = {
-  appHasValidLocationOnNode,
+  appLocationLapsesAt,
   appPricePerMonth,
   appUsesGSyncthingMode,
   findCommonArchitectures,
