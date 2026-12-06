@@ -7222,6 +7222,8 @@ describe('advancedWorkflows tests', () => {
 
       sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
       sinon.stub(serviceHelper, 'delay').resolves();
+      // the images are on the node before anything comes down
+      sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
       sinon.stub(generalService, 'nodeTier').resolves('cumulus');
       row = v3Spec;
       sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async () => row);
