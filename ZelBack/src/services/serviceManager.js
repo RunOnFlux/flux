@@ -495,10 +495,8 @@ async function startFluxFunctions() {
     // certifies: the certificate is taken from that read.
     runtimeKey.start();
 
-    // Wait for fluxd, and for what it reports about itself — manageAppsOnBoot
-    // (above) is fire-and-forget and gates on waitForDaemonReady() internally
-    // with a 5-min timeout. It must be running before daemonReady is set so its
-    // timeout/removal logic can trigger.
+    // Wait for fluxd, and for what it reports about itself. manageAppsOnBoot
+    // (above) is not awaited: it waits for fluxd itself, within boot's deadline.
     await daemonServiceUtils.waitForFluxd();
     // awaited so isDaemonSynced cache is populated before hash sync reads it
     await daemonServiceMiscRpcs.daemonBlockchainInfoService();
