@@ -2199,3 +2199,48 @@ describe('syncthingService tests', () => {
     });
   });
 });
+
+describe('syncthing\'s listen address written into its config', () => {
+  const config = [
+    '<configuration version="51">',
+    '    <folder id="default" label="Default Folder" path="/root/Sync" type="sendreceive">',
+    '        <filesystemType>basic</filesystemType>',
+    '    </folder>',
+    '    <gui enabled="true" tls="false">',
+    '        <address>127.0.0.1:8384</address>',
+    '        <apikey>0123456789</apikey>',
+    '    </gui>',
+    '    <options>',
+    '        <listenAddress>default</listenAddress>',
+    '        <listenAddress>quic://:22000</listenAddress>',
+    '        <globalAnnounceEnabled>true</globalAnnounceEnabled>',
+    '        <maxSendKbps>0</maxSendKbps>',
+    '        <urAccepted>-1</urAccepted>',
+    '    </options>',
+    '</configuration>',
+    '',
+  ].join('\n');
+
+  it('replaces every listen address with the one given', () => {
+    const written = syncthingService.withListenAddress(config, 'tcp://:16129');
+
+    expect(written.match(/<listenAddress>[^<]*<\/listenAddress>/g)).to.deep.equal(['<listenAddress>tcp://:16129</listenAddress>']);
+  });
+
+  it('keeps the rest of the config as it was', () => {
+    const written = syncthingService.withListenAddress(config, 'tcp://:16129');
+    const withoutAddresses = (xml) => xml.replace(/\s*<listenAddress>[^<]*<\/listenAddress>/g, '');
+
+    expect(withoutAddresses(written)).to.equal(withoutAddresses(config));
+  });
+
+  it('leaves a config that already holds only that address as it was', () => {
+    const once = syncthingService.withListenAddress(config, 'tcp://:16129');
+
+    expect(syncthingService.withListenAddress(once, 'tcp://:16129')).to.equal(once);
+  });
+
+  it('refuses a config with no options', () => {
+    expect(() => syncthingService.withListenAddress('<configuration version="51"></configuration>', 'tcp://:16129')).to.throw(/no options/);
+  });
+});
