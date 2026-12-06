@@ -29,14 +29,14 @@ describe('bootKeptApps tests', () => {
     sinon.restore();
   });
 
-  it('removes an app whose record lapses before an announcement names it, telling the network nothing', async () => {
+  it('removes an app whose record lapses before an announcement names it, and announces the removal', async () => {
     bootKeptApps.keep('AppA', lapsesIn(60000));
 
     await clock.tickAsync(59999);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
     await clock.tickAsync(1);
 
-    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, true);
     expect(globalState.departingApps.has('AppA'), 'still held once removed').to.equal(false);
   });
 
@@ -70,7 +70,7 @@ describe('bootKeptApps tests', () => {
     bootKeptApps.announced(['AppB']);
     await clock.tickAsync(60000);
 
-    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, true);
   });
 
   it('keeps an app kept again until its later lapse alone', async () => {
@@ -90,6 +90,6 @@ describe('bootKeptApps tests', () => {
 
     await clock.tickAsync(60000);
 
-    sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, false);
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, true);
   });
 });

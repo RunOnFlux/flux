@@ -1060,7 +1060,11 @@ function setLocalSocketAddress(value) {
     lastKnownSocketAddress = localSocketAddress;
     localSocketAddressEvents.emit('change', localSocketAddress);
   }
-  if (localSocketAddress && !wasKnown) localSocketAddressEvents.emit('known', localSocketAddress);
+  if (localSocketAddress && !wasKnown) {
+    localSocketAddressEvents.emit('known', localSocketAddress);
+    fluxEventBus.publish('ownAddress:known', { address: localSocketAddress });
+  }
+  if (!localSocketAddress && wasKnown) fluxEventBus.publish('ownAddress:lost', {});
 }
 
 /**

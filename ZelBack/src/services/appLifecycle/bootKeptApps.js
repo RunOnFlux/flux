@@ -1,8 +1,9 @@
 // The apps boot kept, each until its location record on this node lapses. The
 // network stops counting an app here when that record lapses, so an app this node
 // has not announced by then is held as departing - never started, never announced -
-// and removed. An announcement that names an app renews its record and ends its
-// wait.
+// and removed. The removal is announced: an announcement whose list was taken before
+// the lapse goes out ahead of it and renews the record. An announcement that names
+// an app renews its record and ends its wait.
 
 const log = require('../../lib/log');
 const globalState = require('../utils/globalState');
@@ -33,7 +34,8 @@ async function lapse(appName) {
   log.warn(`bootKeptApps - ${appName}: its location record lapsed before this node announced it, removing it`);
   fluxEventBus.publish('boot:keptAppLapsed', { name: appName });
   try {
-    await removeAppBootMayNotStart(appName);
+    const outcome = await appUninstaller.removeAppLocally(appName, null, true, true, true);
+    if (outcome !== RemovalOutcome.REMOVED && outcome !== RemovalOutcome.NOT_INSTALLED) appUninstaller.finishRemoval(appName, true, true);
   } catch (error) {
     log.error(`bootKeptApps - ${appName} was not removed: ${error.message}`);
   } finally {

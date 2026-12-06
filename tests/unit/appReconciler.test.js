@@ -1769,6 +1769,18 @@ describe('appReconciler tests', () => {
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
     });
 
+    it('does not start a component whose app a removal took over while the pass ran', async () => {
+      sinon.stub(fluxEventBus, 'checkpoint').callsFake(async (name) => {
+        if (name === fluxEventBus.Checkpoint.RECONCILER_BEFORE_START) stubs.globalState.departingApps.enter('App');
+      });
+      try {
+        await appReconciler.enqueue('www_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+      } finally {
+        stubs.globalState.departingApps.leave('App');
+      }
+    });
+
     it('holds enqueues until boot settles, then drains them on start()', async () => {
       let openGate;
       stubs.globalState.bootContainerStateSettled = false;

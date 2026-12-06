@@ -245,6 +245,11 @@ async function checkAndNotifyPeersOfRunningApps() {
       (application) => !globalState.departingApps.has(application.name)
         && !globalState.unconfirmedApps.has(application.name),
     );
+    fluxEventBus.publish('app:snapshot', {
+      named: applicationsToBroadcast.map((application) => application.name),
+      departing: appsInstalled.filter((application) => globalState.departingApps.has(application.name)).map((application) => application.name),
+      unconfirmed: appsInstalled.filter((application) => globalState.unconfirmedApps.has(application.name)).map((application) => application.name),
+    });
     // An installed app whose entry is not well formed (broadcastShape) is left out
     // and logged: every node refuses a message naming one, which would cost this
     // node every other app it holds.

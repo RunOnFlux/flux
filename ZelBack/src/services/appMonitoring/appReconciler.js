@@ -1308,6 +1308,12 @@ async function reconcile(rawIdentifier) {
     log.info(`appReconciler - ${identifier}: a controller opinion was written during this pass, not starting it`);
     return;
   }
+  // Nor if another subsystem took the app over during them: a removal begun since
+  // this pass checked owns it now.
+  if (isManagedElsewhere(identifier)) {
+    log.info(`appReconciler - ${identifier}: taken over during this pass, not starting it`);
+    return;
+  }
   // The attempt is recorded once it is made, whatever it came to: a pass that
   // does not start the component walks no ladder.
   let startError = null;
