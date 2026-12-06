@@ -562,67 +562,6 @@ class ImageVerifier {
   }
 
   /**
-   * The config digests of the images a reference (tag or digest) resolves to:
-   * one for an image manifest, one per platform image for an index or manifest
-   * list. Attestation entries (platform unknown/unknown, or a
-   * vnd.docker.reference.type annotation) are not images and are left out.
-   *
-   * A config digest is the id docker gives an image it pulled, so this is how a
-   * node tells that a tag now pointing at a new manifest still names the image
-   * it already has - the same image republished under a fresh index.
-   * @param {string} reference A tag or a sha256 digest in this repository
-   * @param {{architecture?: string}} [options] Only the platform images of this
-   *   architecture (e.g. 'amd64'), when given - an index can list many, and each
-   *   one is a request
-   * @returns {Promise<string[]|null>} Config digests (sha256:xxx), or null on error
-   */
-  async fetchImageConfigDigests(reference, { architecture = null } = {}) {
-    if (this.error) return null;
-
-    const top = await this.#fetchManifest(reference);
-    if (this.error || !top) return null;
-
-    const configOf = (manifest) => (manifest && manifest.config && typeof manifest.config.digest === 'string'
-      ? manifest.config.digest : null);
-
-    // OCI only says SHOULD for mediaType in the body: without it, the shape tells.
-    let kind = top.mediaType;
-    if (!kind && Array.isArray(top.manifests)) kind = 'application/vnd.oci.image.index.v1+json';
-    if (!kind && top.config) kind = 'application/vnd.oci.image.manifest.v1+json';
-
-    switch (kind) {
-      case 'application/vnd.oci.image.manifest.v1+json':
-      case 'application/vnd.docker.distribution.manifest.v2+json': {
-        const digest = configOf(top);
-        return digest ? [digest] : null;
-      }
-      case 'application/vnd.oci.image.index.v1+json':
-      case 'application/vnd.docker.distribution.manifest.list.v2+json': {
-        const images = (top.manifests || []).filter((m) => m
-          && typeof m.digest === 'string'
-          && !(m.annotations && m.annotations['vnd.docker.reference.type'])
-          && !(m.platform && m.platform.architecture === 'unknown' && m.platform.os === 'unknown')
-          && (!architecture || (m.platform && m.platform.architecture === architecture)));
-        const digests = [];
-        // eslint-disable-next-line no-restricted-syntax
-        for (const image of images) {
-          // Same pacing as verifyImage: some registries limit anonymous reads to 1/s.
-          // eslint-disable-next-line no-await-in-loop
-          if (digests.length) await new Promise((r) => { setTimeout(r, 1_000); });
-          // eslint-disable-next-line no-await-in-loop
-          const manifest = await this.#fetchManifest(image.digest);
-          if (this.error) return null;
-          const digest = configOf(manifest);
-          if (digest && !digests.includes(digest)) digests.push(digest);
-        }
-        return digests.length ? digests : null;
-      }
-      default:
-        return null;
-    }
-  }
-
-  /**
    * Performs a HEAD request to get the manifest digest without downloading the full manifest.
    * @returns {Promise<string|null>} Docker-Content-Digest header value (sha256:xxx) or null on error
    */
