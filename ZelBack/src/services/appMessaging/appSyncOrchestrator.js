@@ -1261,11 +1261,12 @@ class AppSyncOrchestrator {
     }
   }
 
-  async #startAppRunningBroadcast() {
+  // Each announcement waits for boot to decide the installed apps itself
+  // (peerNotification), and no longer.
+  #startAppRunningBroadcast() {
     if (this.#broadcastStarted) return;
     this.#broadcastStarted = true;
     log.info('AppSyncOrchestrator - App running broadcast started');
-    await globalState.waitForBootContainerStateSettled();
     peerNotification.startBroadcasting();
   }
 

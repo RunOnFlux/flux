@@ -293,6 +293,15 @@ describe('AppSyncOrchestrator', () => {
       expect(startBroadcastingStub.calledOnce).to.be.true;
     });
 
+    it('starts announcing while boot has not settled: each announcement waits for boot\'s decision itself', async () => {
+      globalStateStub.waitForBootContainerStateSettled.returns(new Promise(() => {}));
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      expect(startBroadcastingStub.calledOnce).to.be.true;
+    });
+
     it('should start sync from the latched level when the threshold edge fired before start', async () => {
       // peerThresholdReached is edge-triggered and latched in FluxPeerManager:
       // if peers connected before start() subscribed, the edge never re-fires.
