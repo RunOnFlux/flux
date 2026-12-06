@@ -268,6 +268,7 @@ export function nodeClient(nodeNum) {
         'imageUpdate:checked',
         'imageUpdate:redeployTriggered',
         'imageUpdate:redeployComplete',
+        'imageUpdate:imageUnchanged',
         // The port test's own findings. Not deferrals - the spawner publishes
         // those - but the evidence behind them: which port, and which peers read
         // it. Nothing existing carries that.

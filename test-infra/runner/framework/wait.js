@@ -357,8 +357,14 @@ export async function waitForImageUpdateRedeploy(node, appName, timeout = 120000
   return node.waitForEvent('imageUpdate:redeployTriggered', (d) => d.appName === appName, timeout, opts);
 }
 
-export async function waitForImageUpdateRedeployComplete(node, appName, timeout = 120000) {
-  return node.waitForEvent('imageUpdate:redeployComplete', (d) => d.appName === appName, timeout);
+export async function waitForImageUpdateRedeployComplete(node, appName, timeout = 120000, opts) {
+  return node.waitForEvent('imageUpdate:redeployComplete', (d) => d.appName === appName, timeout, opts);
+}
+
+// The image update pulled what an app's tags name and found every container
+// already running it, so nothing was taken down.
+export async function waitForImageUpdateUnchanged(node, appName, timeout = 120000, opts) {
+  return node.waitForEvent('imageUpdate:imageUnchanged', (d) => d.appName === appName, timeout, opts);
 }
 
 /**

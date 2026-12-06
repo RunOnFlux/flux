@@ -415,13 +415,24 @@ ln -sf /dev/null /etc/systemd/system/containerd.service
 ln -sf /dev/null /etc/systemd/system/docker.service
 ln -sf /dev/null /etc/systemd/system/docker.socket
 
-# The data-root, in the file the dockerd unit reads its configuration from.
+# The data-root and the image store, in the file the dockerd unit reads its
+# configuration from. A fresh data root takes the containerd store unless the
+# node is declared on the classic one, which nodes installed before Docker 29 run.
 mkdir -p /etc/docker
-cat > /etc/docker/daemon.json <<EOF
+if [ "$FLUX_E2E_DOCKER_STORE" = "classic" ]; then
+  cat > /etc/docker/daemon.json <<EOF
+{
+  "data-root": "/mnt/appdata/docker",
+  "features": { "containerd-snapshotter": false }
+}
+EOF
+else
+  cat > /etc/docker/daemon.json <<EOF
 {
   "data-root": "/mnt/appdata/docker"
 }
 EOF
+fi
 
 # The handoff marker. Everything above runs as PID 1's shell, whose output IS the
 # container's stdout; after it, the units' lines reach that stdout only through the

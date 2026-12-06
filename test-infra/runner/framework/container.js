@@ -382,19 +382,21 @@ export async function setNodeApiPort(container, apiPort, { upnp = true } = {}) {
   if (r.exitCode !== 0) throw new Error(`setNodeApiPort: could not set apiport ${apiPort} and upnp ${upnp}: ${r.output}`);
 }
 
-// Every registry digest the image of an app container is known by. One image id
-// can carry several (the same image pulled under two manifests), in pull order,
-// so a check for "is it running the pushed image" asks whether the pushed
-// digest is among them rather than whether it is the first.
-export async function getContainerImageDigests(container, appName, componentName) {
-  const containerName = `flux${componentName}_${appName}`;
-  const { stdout } = await execInContainer(container,
-    `docker image inspect $(docker inspect --format '{{.Image}}' ${containerName}) --format '{{range .RepoDigests}}{{println .}}{{end}}'`,
+// Whether an app container runs the image a reference names, as the node's docker
+// sees it: the classic image store gives the container the image's config digest,
+// the containerd store the platform manifest it was created from, and an image
+// pulled by that manifest's digest has the manifest as its id.
+export async function containerRunsImage(container, appName, componentName, reference) {
+  const containerName = appContainerName(appName, componentName);
+  const ran = await execInContainer(container,
+    `docker inspect --format '{{.Image}} {{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.Digest}}{{end}}' ${containerName}`,
   );
-  return stdout.split('\n')
-    .map((line) => line.trim().match(/@(sha256:[a-f0-9]+)$/))
-    .filter(Boolean)
-    .map((match) => match[1]);
+  if (ran.exitCode !== 0) throw new Error(`containerRunsImage: ${containerName}: ${ran.output}`);
+  const [imageId, platformManifest] = ran.stdout.trim().split(/\s+/);
+  const named = await execInContainer(container, `docker image inspect --format '{{.Id}}' ${reference}`);
+  if (named.exitCode !== 0) return false;
+  const referenceId = named.stdout.trim();
+  return referenceId === imageId || (platformManifest !== undefined && referenceId === platformManifest);
 }
 
 // A graceful system shutdown of one node's FluxOS, as systemd performs it: the
