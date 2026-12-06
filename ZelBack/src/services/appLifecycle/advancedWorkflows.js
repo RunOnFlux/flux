@@ -23,6 +23,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/addressMoveEvents');
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
+const imageReaper = require('./imageReaper');
 const generalService = require('../generalService');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const hwRequirements = require('../appRequirements/hwRequirements');
@@ -1326,7 +1327,9 @@ async function reserveForRedeploy(appSpecs) {
 /**
  * Sends a redeploy of the app to its manager: it runs now when the app is free,
  * or once the operation holding the app ends; a removal stops it at its next
- * step. A refused or stopped redeploy is told to the caller and ends here.
+ * step. A refused or stopped redeploy is told to the caller and ends here. Once
+ * it no longer holds the app, the images its containers ran when it began go to
+ * the image reaper, which removes those nothing wants.
  * @param {string} appName
  * @param {object} res - Response object, told while the redeploy waits
  * @param {function(object): Promise<*>} redeploy - The redeploy, given its operation
@@ -1344,8 +1347,13 @@ async function redeployingApp(appName, res, redeploy, { parent = null, wait = tr
       if (res.flush) res.flush();
     }
   };
+  let replaced = [];
+  async function replacing(op) {
+    replaced = await imageIdsOf(appName);
+    return redeploy(op);
+  }
   try {
-    await operationRegistry.submit(appName, 'redeploy', redeploy, {
+    await operationRegistry.submit(appName, 'redeploy', replacing, {
       parent,
       wait,
       owner: 'redeploy',
@@ -1365,7 +1373,26 @@ async function redeployingApp(appName, res, redeploy, { parent = null, wait = tr
       return false;
     }
     throw error;
+  } finally {
+    // a step of another operation leaves this to the operation it is a step of
+    if (!parent && replaced.length) {
+      await imageReaper.reclaimImages(replaced, { report: (message) => log.info(`imageReaper - ${message}`) })
+        .catch((error) => log.error(`imageReaper - ${error.message}`));
+    }
   }
+}
+
+/**
+ * The ids of the images the app's containers run.
+ * @param {string} appName
+ * @returns {Promise<string[]>}
+ */
+async function imageIdsOf(appName) {
+  const containers = await dockerService.getAppContainerObjects(appName).catch((error) => {
+    log.warn(`${appName}: its containers could not be listed, so the images a redeploy replaces are left to the image reaper's pass: ${error.message}`);
+    return [];
+  });
+  return [...new Set(containers.map((container) => container.ImageID).filter(Boolean))];
 }
 
 /**

@@ -38,10 +38,6 @@ const serviceHelperStub = {
   delay: sinon.stub().resolves(),
 };
 
-const imageReaperStub = {
-  pruneUnusedImages: sinon.stub().resolves(),
-};
-
 const logStub = {
   info: sinon.stub(),
   warn: sinon.stub(),
@@ -76,7 +72,6 @@ const imageUpdateService = proxyquire('../../ZelBack/src/services/imageUpdateSer
   './dockerService': dockerServiceStub,
   './appQuery/appQueryService': appQueryServiceStub,
   './appLifecycle/advancedWorkflows': advancedWorkflowsStub,
-  './appLifecycle/imageReaper': imageReaperStub,
   './utils/registryCredentialHelper': registryCredentialHelperStub,
   './utils/imageVerifier': { ImageVerifier: MockImageVerifier },
   './serviceHelper': serviceHelperStub,
@@ -91,7 +86,6 @@ describe('imageUpdateService tests', () => {
     advancedWorkflowsStub.softRedeployOntoTaggedImages.reset();
     registryCredentialHelperStub.getCredentials.reset();
     serviceHelperStub.delay.reset();
-    imageReaperStub.pruneUnusedImages.resetHistory();
     Object.values(logStub).forEach((stub) => stub.reset());
 
     mockVerifierParseError = false;
@@ -408,7 +402,7 @@ describe('imageUpdateService tests', () => {
       mockDigestToReturn = `sha256:${'e'.repeat(64)}`;
     });
 
-    it('redeploys only the apps whose tag names another image, and prunes after', async () => {
+    it('redeploys only the apps whose tag names another image', async () => {
       appQueryServiceStub.installedApps.resolves({
         status: 'success',
         data: [
@@ -424,17 +418,6 @@ describe('imageUpdateService tests', () => {
 
       sinon.assert.calledOnce(advancedWorkflowsStub.softRedeployOntoTaggedImages);
       expect(advancedWorkflowsStub.softRedeployOntoTaggedImages.firstCall.args[0].name).to.equal('App2');
-      sinon.assert.calledOnce(imageReaperStub.pruneUnusedImages);
-    });
-
-    it('prunes nothing when no app was redeployed', async () => {
-      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'App1', version: 3, repotag: 'nginx:latest' }] });
-      dockerServiceStub.containerImageMatch.resolves(ImageMatch.ABSENT);
-      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.UNCHANGED);
-
-      await imageUpdateService.checkForImageUpdates();
-
-      sinon.assert.notCalled(imageReaperStub.pruneUnusedImages);
     });
 
     it('should handle installedApps error gracefully', async () => {

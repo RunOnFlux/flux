@@ -10580,3 +10580,87 @@ describe('a soft redeploy has every image on the node before it takes the app do
     });
   });
 });
+
+describe('a redeploy hands the images it replaced to the image reaper', () => {
+  let appUninstaller;
+  let appInstaller;
+  let fluxNetworkHelper;
+  let generalService;
+  let globalState;
+  let serviceHelper;
+  let imageReaper;
+  let res;
+  const spec = () => ({ version: 4, name: 'plainapp', nodes: [] });
+
+  beforeEach(() => {
+    /* eslint-disable global-require */
+    appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
+    appInstaller = require('../../ZelBack/src/services/appLifecycle/appInstaller');
+    fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
+    generalService = require('../../ZelBack/src/services/generalService');
+    globalState = require('../../ZelBack/src/services/utils/globalState');
+    serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+    imageReaper = require('../../ZelBack/src/services/appLifecycle/imageReaper');
+    /* eslint-enable global-require */
+    resetGlobalState();
+    globalState.policyReady = true;
+    sinon.stub(serviceHelper, 'delay').resolves();
+    sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+    sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+    sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('192.168.1.5:16127');
+    sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves({ txhash: 'aa'.repeat(32), txindex: 0 });
+    sinon.stub(dockerServiceModule, 'getAppContainerObjects').resolves([
+      { Names: ['/fluxfrontend_plainapp'], ImageID: 'sha256:old1' },
+      { Names: ['/fluxbackend_plainapp'], ImageID: 'sha256:old2' },
+      { Names: ['/fluxworker_plainapp'], ImageID: 'sha256:old1' },
+    ]);
+    sinon.stub(imageReaper, 'reclaimImages').resolves({ removed: 0, kept: 0, deferred: 0 });
+    res = { write: sinon.stub(), flush: sinon.stub() };
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    resetGlobalState();
+  });
+
+  it('hands over the images its containers ran when it began, once it no longer holds the app', async () => {
+    let redeployHeld;
+    imageReaper.reclaimImages.callsFake(async () => {
+      redeployHeld = operationRegistry.anyHeldOfType('redeploy');
+      return { removed: 0, kept: 0, deferred: 0 };
+    });
+
+    await advancedWorkflows.hardRedeploy(spec(), res);
+
+    sinon.assert.calledOnce(imageReaper.reclaimImages);
+    expect(imageReaper.reclaimImages.firstCall.args[0]).to.deep.equal(['sha256:old1', 'sha256:old2']);
+    expect(redeployHeld, 'the images were handed over while the redeploy held the app').to.equal(false);
+    sinon.assert.callOrder(dockerServiceModule.getAppContainerObjects, appUninstaller.removeAppLocally);
+  });
+
+  it('hands over nothing when it is refused', async () => {
+    const token = operationRegistry.acquire('plainapp', 'backup', 'test');
+
+    const ran = await advancedWorkflows.hardRedeploy(spec(), res, { wait: false });
+    operationRegistry.release('plainapp', token);
+
+    expect(ran).to.equal(false);
+    sinon.assert.notCalled(imageReaper.reclaimImages);
+  });
+
+  it('leaves the images to the operation it is a step of', async () => {
+    await operationRegistry.submit('plainapp', 'redeploy', (op) => advancedWorkflows.hardRedeploy(spec(), res, { parent: op }), { owner: 'test' });
+
+    sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+    sinon.assert.notCalled(imageReaper.reclaimImages);
+  });
+
+  it('hands over nothing when the app\'s containers cannot be listed', async () => {
+    dockerServiceModule.getAppContainerObjects.rejects(new Error('connect ENOENT /var/run/docker.sock'));
+
+    await advancedWorkflows.hardRedeploy(spec(), res);
+
+    sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+    sinon.assert.notCalled(imageReaper.reclaimImages);
+  });
+});
