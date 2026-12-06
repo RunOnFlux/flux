@@ -365,6 +365,44 @@ async function dockerContainerInspect(idOrName, options = {}) {
 }
 
 /**
+ * How a container's image compares with the local image a reference names.
+ */
+const ImageMatch = Object.freeze({
+  SAME: 'same',
+  DIFFERENT: 'different',
+  // no local image answers to the reference
+  ABSENT: 'absent',
+});
+
+/**
+ * Whether a container runs the image a reference names, read from docker alone.
+ *
+ * On the classic image store an image is its config digest, and the container's
+ * image id is that digest, so one image pulled under several registry digests is
+ * one image. On the containerd store an image is the manifest it was pulled by,
+ * so the same image under a new index is another image; the container records the
+ * platform manifest it was created from, and every image holding that platform
+ * image lists it among its manifests.
+ * @param {string} containerName
+ * @param {string} reference `repo:tag` or `repo@sha256:...`
+ * @returns {Promise<string>} One of ImageMatch.
+ */
+async function containerImageMatch(containerName, reference) {
+  const container = await dockerContainerInspect(containerName);
+  let image;
+  try {
+    image = await docker.getImage(reference).inspect({ manifests: true });
+  } catch (error) {
+    if (error.statusCode === 404) return ImageMatch.ABSENT;
+    throw error;
+  }
+  const platformManifest = container.ImageManifestDescriptor?.digest;
+  if (!platformManifest) return image.Id === container.Image ? ImageMatch.SAME : ImageMatch.DIFFERENT;
+  const manifests = (image.Manifests ?? []).map((manifest) => manifest.ID);
+  return image.Id === platformManifest || manifests.includes(platformManifest) ? ImageMatch.SAME : ImageMatch.DIFFERENT;
+}
+
+/**
  * Returns a sample of container’s resource usage statistics.
  *
  * @param {string} idOrName
@@ -2533,6 +2571,8 @@ module.exports = {
   dockerContainerChanges,
   dockerContainerExec,
   dockerContainerInspect,
+  ImageMatch,
+  containerImageMatch,
   dockerContainerLogs,
   dockerContainerLogsPolling,
   dockerContainerStats,
