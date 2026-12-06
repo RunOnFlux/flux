@@ -838,9 +838,11 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
  *   it, for a caller whose next reconcile pass starts it.
  * @param {AbortSignal} [options.signal] - The operation's: the install stops at its
  *   next step, and its pull at once, when it aborts
+ * @param {boolean} [options.imagePulled] - The caller has verified and pulled the
+ *   image already.
  * @returns {Promise<boolean>} Whether it started the container.
  */
-async function installApplicationSoft(appSpecifications, appName, isComponent, res, fullAppSpecs, { start = true, signal = null } = {}) {
+async function installApplicationSoft(appSpecifications, appName, isComponent, res, fullAppSpecs, { start = true, signal = null, imagePulled = false } = {}) {
   // Verify the apps this app must be networked with (networkWith token) are
   // installed locally and owned by the same owner, so no caller creates a
   // container without its network links satisfied.
@@ -849,9 +851,8 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   // Setup firewall and UPnP ports (fail fast before downloading images)
   await setupApplicationPorts(appSpecifications, appName, isComponent, res);
 
-  // Verify and pull Docker image
   operationRegistry.throwIfPreempted(signal);
-  await verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal });
+  if (!imagePulled) await verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal });
   operationRegistry.throwIfPreempted(signal);
 
   const createApp = {
@@ -1294,6 +1295,7 @@ module.exports = {
   ensureAppDockerNetwork,
   installApplicationHard,
   installApplicationSoft,
+  verifyAndPullImage,
   installAppLocally,
   checkAppRequirements,
   testAppInstall,

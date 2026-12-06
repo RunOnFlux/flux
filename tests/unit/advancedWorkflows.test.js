@@ -10416,3 +10416,165 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
     });
   });
 });
+
+describe('a soft redeploy has every image on the node before it takes the app down', () => {
+  /* eslint-disable global-require */
+  const generalService = require('../../ZelBack/src/services/generalService');
+  const fluxosTrial = require('../../ZelBack/src/services/utils/fluxosTrial');
+  /* eslint-enable global-require */
+
+  const component = (name) => ({
+    name,
+    description: `${name} component`,
+    repotag: `runonflux/${name}:latest`,
+    ports: [],
+    domains: [],
+    environmentParameters: [],
+    commands: [],
+    containerPorts: [],
+    containerData: '/data',
+    cpu: 0.1,
+    ram: 100,
+    hdd: 1,
+    tiered: false,
+  });
+  const appSpec = () => ({
+    version: 4,
+    name: 'imageapp',
+    description: 'an app on images a registry moves',
+    owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
+    compose: [component('web'), component('api')],
+    instances: 3,
+    nodes: [],
+  });
+
+  let res;
+
+  beforeEach(() => {
+    resetGlobalState();
+    // eslint-disable-next-line global-require
+    require('../../ZelBack/src/services/utils/globalState').policyReady = true;
+    sinon.stub(serviceHelper, 'delay').resolves();
+    sinon.stub(hwRequirements, 'admitApp').resolves();
+    sinon.stub(fluxosTrial, 'settled').resolves();
+    sinon.stub(generalService, 'nodeTier').resolves('cumulus');
+    sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+    sinon.stub(dbHelper, 'findOneInDatabase').resolves(appSpec());
+    sinon.stub(dbHelper, 'replaceOneInDatabase').resolves();
+    sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+    sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
+    sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
+    sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
+    sinon.stub(appInstaller, 'ensureAppDockerNetwork').resolves();
+    sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
+    sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+    res = { write: sinon.stub(), flush: sinon.stub() };
+  });
+
+  afterEach(() => {
+    sinon.restore();
+    resetGlobalState();
+  });
+
+  it('pulls every component\'s image before the first container comes down', async () => {
+    await advancedWorkflows.softRedeploy(appSpec(), res);
+
+    const pulled = appInstaller.verifyAndPullImage.getCalls().map((call) => call.args[0].repotag);
+    expect(pulled).to.deep.equal(['runonflux/web:latest', 'runonflux/api:latest']);
+    sinon.assert.callOrder(appInstaller.verifyAndPullImage, appUninstaller.softUninstallComponent);
+    expect(appInstaller.verifyAndPullImage.lastCall.calledBefore(appUninstaller.softUninstallComponent.firstCall)).to.equal(true);
+  });
+
+  it('creates the containers from the images it pulled, pulling none again', async () => {
+    await advancedWorkflows.softRedeploy(appSpec(), res);
+
+    sinon.assert.calledTwice(appInstaller.installApplicationSoft);
+    appInstaller.installApplicationSoft.getCalls().forEach((call) => {
+      expect(call.args[5]).to.include({ imagePulled: true });
+    });
+  });
+
+  it('leaves the app as it was when an image cannot be had', async () => {
+    appInstaller.verifyAndPullImage.onSecondCall().rejects(new Error('Architecture amd64 not supported by runonflux/api:latest'));
+
+    await advancedWorkflows.softRedeploy(appSpec(), res);
+
+    sinon.assert.notCalled(appUninstaller.softUninstallComponent);
+    sinon.assert.notCalled(appInstaller.installApplicationSoft);
+    expect(res.write.lastCall.args[0]).to.match(/before the app was taken down/);
+  });
+
+  it('a plain soft redeploy replaces the containers without comparing images', async () => {
+    const compare = sinon.stub(dockerServiceModule, 'containerImageMatch').resolves(dockerServiceModule.ImageMatch.SAME);
+
+    await advancedWorkflows.softRedeploy(appSpec(), res);
+
+    sinon.assert.notCalled(compare);
+    sinon.assert.calledTwice(appUninstaller.softUninstallComponent);
+  });
+
+  describe('onto the images the tags name', () => {
+    it('leaves the app running when every container runs the image its tag names', async () => {
+      sinon.stub(dockerServiceModule, 'containerImageMatch').resolves(dockerServiceModule.ImageMatch.SAME);
+
+      const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+      expect(outcome).to.equal(advancedWorkflows.SoftRedeployOutcome.UNCHANGED);
+      sinon.assert.calledTwice(appInstaller.verifyAndPullImage);
+      sinon.assert.notCalled(appUninstaller.softUninstallComponent);
+    });
+
+    it('compares each container with its own component\'s tag', async () => {
+      const compare = sinon.stub(dockerServiceModule, 'containerImageMatch').resolves(dockerServiceModule.ImageMatch.SAME);
+
+      await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+      expect(compare.getCalls().map((call) => call.args)).to.deep.equal([
+        ['fluxweb_imageapp', 'runonflux/web:latest'],
+        ['fluxapi_imageapp', 'runonflux/api:latest'],
+      ]);
+    });
+
+    it('redeploys when one container runs another image', async () => {
+      const compare = sinon.stub(dockerServiceModule, 'containerImageMatch');
+      compare.withArgs('fluxweb_imageapp').resolves(dockerServiceModule.ImageMatch.SAME);
+      compare.withArgs('fluxapi_imageapp').resolves(dockerServiceModule.ImageMatch.DIFFERENT);
+
+      const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+      expect(outcome).to.equal(advancedWorkflows.SoftRedeployOutcome.REDEPLOYED);
+      sinon.assert.calledTwice(appUninstaller.softUninstallComponent);
+    });
+
+    it('redeploys when a container cannot be compared', async () => {
+      sinon.stub(dockerServiceModule, 'containerImageMatch').rejects(new Error('Container fluxweb_imageapp not found'));
+
+      const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+      expect(outcome).to.equal(advancedWorkflows.SoftRedeployOutcome.REDEPLOYED);
+    });
+
+    it('takes nothing down when an image cannot be had', async () => {
+      appInstaller.verifyAndPullImage.rejects(new Error('pull access denied'));
+      const compare = sinon.stub(dockerServiceModule, 'containerImageMatch');
+
+      const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+      expect(outcome).to.equal(advancedWorkflows.SoftRedeployOutcome.NOT_STARTED);
+      sinon.assert.notCalled(compare);
+      sinon.assert.notCalled(appUninstaller.softUninstallComponent);
+    });
+
+    it('is refused while another operation holds the app', async () => {
+      let release;
+      const held = operationRegistry.submit('imageapp', 'backup', () => new Promise((resolve) => { release = resolve; }));
+
+      const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+      expect(outcome).to.equal(null);
+      sinon.assert.notCalled(appInstaller.verifyAndPullImage);
+      release();
+      await held;
+    });
+  });
+});

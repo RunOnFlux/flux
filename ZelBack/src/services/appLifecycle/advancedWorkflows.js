@@ -1057,9 +1057,12 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
  * @param {number} tier The node's tier, which picks each component's resources.
  * @param {object} [res] A response stream the caller holds.
  * @param {AbortSignal} [signal] The holding operation's signal.
+ * @param {object} [options]
+ * @param {boolean} [options.imagesPulled] Every image is verified and on the node
+ *   already, so none is pulled again.
  * @returns {Promise<boolean>} Whether it started every container it created.
  */
-async function createContainersSoft(specificationsToInstall, appName, isComponent, appSpecifications, tier, res, signal) {
+async function createContainersSoft(specificationsToInstall, appName, isComponent, appSpecifications, tier, res, signal, { imagesPulled = false } = {}) {
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
   if (specificationsToInstall.version >= 4) { // version is undefined for component
@@ -1073,11 +1076,11 @@ async function createContainersSoft(specificationsToInstall, appName, isComponen
       appComponentSpecs.ram = appComponentSpecs[ramTier] || appComponentSpecs.ram;
       appComponentSpecs.hdd = appComponentSpecs[hddTier] || appComponentSpecs.hdd;
       // eslint-disable-next-line no-await-in-loop
-      started.push(await appInstaller.installApplicationSoft(appComponentSpecs, appName, true, res, appSpecifications, { signal }));
+      started.push(await appInstaller.installApplicationSoft(appComponentSpecs, appName, true, res, appSpecifications, { signal, imagePulled: imagesPulled }));
     }
     return started.every(Boolean);
   }
-  return appInstaller.installApplicationSoft(specificationsToInstall, appName, isComponent, res, appSpecifications, { signal });
+  return appInstaller.installApplicationSoft(specificationsToInstall, appName, isComponent, res, appSpecifications, { signal, imagePulled: imagesPulled });
 }
 
 /**
@@ -1366,17 +1369,111 @@ async function redeployingApp(appName, res, redeploy, { parent = null, wait = tr
 }
 
 /**
+ * What a soft redeploy did.
+ */
+const SoftRedeployOutcome = Object.freeze({
+  REDEPLOYED: 'redeployed',
+  // every component already runs the image its tag names; nothing was taken down
+  UNCHANGED: 'unchanged',
+  // the app is as it was: not this node's to rebuild now, or a step before the
+  // teardown failed
+  NOT_STARTED: 'notStarted',
+  // a step after the teardown failed; the reconciler converges the app from its row
+  FAILED: 'failed',
+});
+
+/**
+ * The app's containers as the installer takes them: one per compose entry, or the
+ * app itself below version 4.
+ * @param {object} appSpecs
+ * @returns {Array<{specs: object, isComponent: boolean, containerName: string}>}
+ */
+function containersOf(appSpecs) {
+  if (appSpecs.version >= 4) {
+    return appSpecs.compose.map((component) => ({
+      specs: component,
+      isComponent: true,
+      containerName: dockerService.getAppIdentifier(`${component.name}_${appSpecs.name}`),
+    }));
+  }
+  return [{ specs: appSpecs, isComponent: false, containerName: dockerService.getAppIdentifier(appSpecs.name) }];
+}
+
+/**
+ * Verifies and pulls every image the app's specification names.
+ * @param {object} appSpecs
+ * @param {object} [res]
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<void>}
+ */
+async function pullAppImages(appSpecs, res, signal) {
+  // eslint-disable-next-line global-require
+  const appInstaller = require('./appInstaller');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const { specs, isComponent } of containersOf(appSpecs)) {
+    operationRegistry.throwIfPreempted(signal);
+    // eslint-disable-next-line no-await-in-loop
+    await appInstaller.verifyAndPullImage(specs, appSpecs.name, isComponent, res, appSpecs, { signal });
+  }
+}
+
+/**
+ * Whether every container of the app runs the image its tag names on this node.
+ * A container that cannot be compared is not running it.
+ * @param {object} appSpecs
+ * @returns {Promise<boolean>}
+ */
+async function runsTaggedImages(appSpecs) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const { specs, containerName } of containersOf(appSpecs)) {
+    // eslint-disable-next-line no-await-in-loop
+    const match = await dockerService.containerImageMatch(containerName, specs.repotag).catch((error) => {
+      log.warn(`${containerName} could not be compared with ${specs.repotag}: ${error.message}`);
+      return null;
+    });
+    if (match !== dockerService.ImageMatch.SAME) return false;
+  }
+  return true;
+}
+
+/**
  * Soft redeploy: the app's containers replaced in place, at appSpecs, on the
  * volumes they have. The app stays installed throughout: its row describes it at
  * every step, and holds appSpecs once the old containers are down.
  * @param {object} appSpecs - App specifications
  * @param {object} res - Response object
+ * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
  */
 async function softRedeploy(appSpecs, res, { parent = null, wait = true } = {}) {
   return redeployingApp(appSpecs.name, res, (op) => softRedeployApp(appSpecs, res, op), { parent, wait });
 }
 
-async function softRedeployApp(appSpecs, res, op) {
+/**
+ * A soft redeploy onto the images the app's tags name now: the app is taken down
+ * only when one of them is not the image its container runs. Refused while
+ * another operation holds the app.
+ * @param {object} appSpecs The app's installed specification, decrypted.
+ * @returns {Promise<string|null>} One of SoftRedeployOutcome, or null when refused or stopped.
+ */
+async function softRedeployOntoTaggedImages(appSpecs) {
+  let outcome = null;
+  async function redeploy(op) {
+    outcome = await softRedeployApp(appSpecs, null, op, { onlyIfImagesChanged: true });
+  }
+  if (!await redeployingApp(appSpecs.name, null, redeploy, { wait: false })) return null;
+  return outcome;
+}
+
+/**
+ * @param {object} appSpecs
+ * @param {object} [res]
+ * @param {object} op The redeploy operation holding the app.
+ * @param {object} [options]
+ * @param {boolean} [options.onlyIfImagesChanged] Leave the app running when every
+ *   container already runs the image its tag names once the images are pulled.
+ * @returns {Promise<string>} One of SoftRedeployOutcome.
+ */
+async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false } = {}) {
   const tell = (message) => {
     if (res) {
       res.write(serviceHelper.ensureString(message));
@@ -1388,7 +1485,7 @@ async function softRedeployApp(appSpecs, res, op) {
   // left is the reconciler's to converge from that row.
   let tornDown = false;
   try {
-    if (!await mayTearDownToRebuild(appSpecs, res, op)) return;
+    if (!await mayTearDownToRebuild(appSpecs, res, op)) return SoftRedeployOutcome.NOT_STARTED;
     await reserveForRedeploy(appSpecs);
 
     // Check if component structure changed for version 8+ apps.
@@ -1416,7 +1513,7 @@ async function softRedeployApp(appSpecs, res, op) {
           // Call hardRedeploy instead
           // eslint-disable-next-line no-use-before-define
           await hardRedeploy(appSpecs, res, { parent: op });
-          return;
+          return SoftRedeployOutcome.REDEPLOYED;
         }
       }
     }
@@ -1435,6 +1532,14 @@ async function softRedeployApp(appSpecs, res, op) {
     await appInstaller.checkAppRequirements(appSpecs, false, false, false, { replacing: appSpecs.name });
     await appNetworkLinker.checkAppNetworkRequirements(appSpecs);
 
+    // Every image is on the node before the app comes down: one that cannot be
+    // had leaves the app as it was, and the app is down only to be swapped.
+    await pullAppImages(appSpecs, res, op.signal);
+    if (onlyIfImagesChanged && await runsTaggedImages(appSpecs)) {
+      log.info(`${appSpecs.name} already runs the images its tags name; nothing redeployed`);
+      return SoftRedeployOutcome.UNCHANGED;
+    }
+
     // The app is replaced in place: its containers come down and go up again
     // around one write of its row, which never stops describing it.
     tornDown = true;
@@ -1452,11 +1557,12 @@ async function softRedeployApp(appSpecs, res, op) {
     // keeps its state
     folderStates.installed(appSpecs);
     await appInstaller.ensureAppDockerNetwork(appSpecs.name, res);
-    await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal);
+    await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal, { imagesPulled: true });
     await appNetworkLinker.reconnectLinkedApps(appSpecs.name);
 
     log.info('Application softly redeployed');
     fluxEventBus.publish('app:softRedeployed', { name: appSpecs.name, outcome: InstallOutcome.INSTALLED });
+    return SoftRedeployOutcome.REDEPLOYED;
   } catch (error) {
     log.info('Error on softRedeploy');
     log.error(error);
@@ -1467,7 +1573,7 @@ async function softRedeployApp(appSpecs, res, op) {
       );
       log.warn(notStarted);
       tell(notStarted);
-      return;
+      return SoftRedeployOutcome.NOT_STARTED;
     }
     // Never removed for it: the row describes the app, and the reconciler
     // recreates from it what the redeploy did not, or removes the app by its own
@@ -1480,8 +1586,10 @@ async function softRedeployApp(appSpecs, res, op) {
     fluxEventBus.publish('app:softRedeployed', { name: appSpecs.name, outcome: InstallOutcome.FAILED });
     const componentIds = await appReconciler.componentIdsOf([appSpecs]).catch(() => []);
     componentIds.forEach((identifier) => appReconciler.enqueue(identifier));
+    return SoftRedeployOutcome.FAILED;
   }
 }
+
 /**
  * Hard redeploy - removes and reinstalls app locally (hard)
  * @param {object} appSpecs - App specifications
@@ -5739,6 +5847,8 @@ module.exports = {
   hardRedeploy,
   mayTearDownToRebuild,
   softRedeploy,
+  softRedeployOntoTaggedImages,
+  SoftRedeployOutcome,
   softRedeployComponent,
   hardRedeployComponent,
   redeployAPI,
