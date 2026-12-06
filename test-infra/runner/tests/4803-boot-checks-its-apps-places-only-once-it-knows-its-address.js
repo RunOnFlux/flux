@@ -27,7 +27,8 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
   crashFluxos, listAppContainers, patchConfigAtNextStart, releaseFluxos, restoreStartConfig, stopAppContainer,
 } from '../framework/container.js';
-import { waitFor, assertNoEvent } from '../framework/wait.js';
+import { waitFor } from '../framework/wait.js';
+import { sleepUnlessInfraDead } from '../framework/infra-death.js';
 import { dbClient } from '../framework/db-client.js';
 import { setBenchmarkUnresolved } from '../framework/daemon-control.js';
 import { socketAddr } from '../framework/state-events.js';
@@ -112,6 +113,7 @@ describe('boot checks its apps\' places only once it knows its address', functio
     let lost;
     let upWhileUndecided;
     let installedWhileUndecided;
+    let settledWithoutAddress;
     let settled;
 
     before(async function () {
@@ -128,11 +130,12 @@ describe('boot checks its apps\' places only once it knows its address', functio
       lost = await holder.waitForEvent('ownAddress:lost', () => true, 180000, { afterId: lostFrom }).catch(() => null);
       const releasedFrom = holder.getLastEventId();
       await holder.releaseCheckpoint(BEFORE_WAIT);
-      await assertNoEvent(holder, 'boot:settled', () => true, UNDECIDED_WINDOW_MS, { afterId: releasedFrom });
+      await sleepUnlessInfraDead(UNDECIDED_WINDOW_MS);
+      settledWithoutAddress = holder.getEventBuffer().find((e) => e.id > releasedFrom && e.event === 'boot:settled')?.data ?? null;
       upWhileUndecided = await isUp();
       installedWhileUndecided = await holderDb.localAppNames();
       await setBenchmarkUnresolved(holderAddress, false);
-      settled = await holder.waitForEvent('boot:settled', () => true, 180000, { afterId: releasedFrom });
+      settled = (await holder.waitForEvent('boot:settled', () => true, 180000, { afterId: releasedFrom }).catch(() => null))?.data ?? null;
       await restoreStartConfig(holder.container);
     });
 
@@ -141,13 +144,14 @@ describe('boot checks its apps\' places only once it knows its address', functio
     });
 
     it('decides nothing while it has no address: the app neither started nor removed', function () {
+      expect(settledWithoutAddress, 'boot decided its apps without an address').to.equal(null);
       expect(upWhileUndecided, 'boot started the app without checking its place').to.equal(false);
       expect(installedWhileUndecided, 'boot removed the app without checking its place').to.include(appName);
     });
 
     it('decides once the address is back, and keeps the app', async function () {
       this.timeout(240000);
-      expect(settled.data.decision).to.equal('reconciled');
+      expect(settled?.decision).to.equal('reconciled');
       await waitFor(isUp, { timeout: 200000, interval: 3000, label: 'the kept app runs' });
     });
   });
@@ -163,12 +167,12 @@ describe('boot checks its apps\' places only once it knows its address', functio
       await setBenchmarkUnresolved(holderAddress, true);
       const anchor = holder.getLastEventId();
       await releaseFluxos(holder.container, { readyTimeoutMs: 180000 });
-      settled = await holder.waitForEvent('boot:settled', () => true, SHORT_DEADLINE_MS + 120000, { afterId: anchor });
+      settled = (await holder.waitForEvent('boot:settled', () => true, SHORT_DEADLINE_MS + 120000, { afterId: anchor }).catch(() => null))?.data ?? null;
       ({ data: dos } = await holder.getDOSState());
     });
 
     it('is held out of service by its boot deadline, naming its address', function () {
-      expect(settled.data.decision).to.equal('outOfService');
+      expect(settled?.decision, 'boot did not end out of service by its deadline').to.equal('outOfService');
       expect(dos.dosMessage).to.match(/^boot did not meet .*this node's address/);
     });
 
