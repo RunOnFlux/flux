@@ -1130,8 +1130,7 @@ function noteFetchMiss(peerSocket) {
 /**
  * Whether a refused broadcast counts against the peer that sent it. Not where the
  * refusal says nothing of that peer: this node's database not answering
- * (UNREADABLE), a date its signer set (MISDATED), version 2 before it is in force,
- * a signer the list does not show
+ * (UNREADABLE), version 2 before it is in force, a signer the list does not show
  * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a version 2
  * signature that does not verify while this node's fluxd is behind the chain. A
  * version 2 certificate names no node key - it is recovered from the signature -
@@ -1144,7 +1143,7 @@ function noteFetchMiss(peerSocket) {
  */
 function chargeable(verifyResult, version) {
   const { VerifyResult } = fluxCommunicationUtils;
-  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MISDATED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
+  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
   if (verifyResult === VerifyResult.BAD_SIGNATURE && version === 2) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
   return true;
 }
