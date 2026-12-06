@@ -3,6 +3,7 @@ const fs = require('fs').promises;
 const tar = require('tar');
 const Docker = require('dockerode');
 const path = require('path');
+const { promisify } = require('util');
 const serviceHelper = require('./serviceHelper');
 const nodeSigner = require('./utils/nodeSigner');
 const pgpService = require('./pgpService');
@@ -375,6 +376,22 @@ const ImageMatch = Object.freeze({
 });
 
 /**
+ * Inspects an image with the platform manifests it holds. dockerode's image
+ * inspect sends no query, so this asks docker's modem for the route itself.
+ * @param {string} reference
+ * @returns {Promise<object>} docker's image inspect, with `Manifests` on the containerd store
+ */
+async function inspectImageWithManifests(reference) {
+  const dial = promisify(docker.modem.dial.bind(docker.modem));
+  return dial({
+    path: `/images/${reference}/json?`,
+    method: 'GET',
+    options: { manifests: true },
+    statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
+  });
+}
+
+/**
  * Whether a container runs the image a reference names, read from docker alone.
  *
  * On the classic image store an image is its config digest, and the container's
@@ -391,7 +408,7 @@ async function containerImageMatch(containerName, reference) {
   const container = await dockerContainerInspect(containerName);
   let image;
   try {
-    image = await docker.getImage(reference).inspect({ manifests: true });
+    image = await inspectImageWithManifests(reference);
   } catch (error) {
     if (error.statusCode === 404) return ImageMatch.ABSENT;
     throw error;

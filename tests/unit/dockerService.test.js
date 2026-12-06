@@ -381,10 +381,16 @@ describe('dockerService tests', () => {
     };
     const manifestEntry = (id) => ({ ID: id, Kind: 'image', Available: true });
 
+    // every docker client shares the modem's prototype: the request docker receives
+    const modem = Object.getPrototypeOf(new Dockerode().modem);
+
     function stubDocker(container, image) {
       sinon.stub(Dockerode.prototype, 'listContainers').resolves([websiteContainer]);
       sinon.stub(Dockerode.Container.prototype, 'inspect').resolves(container);
-      return sinon.stub(Dockerode.Image.prototype, 'inspect').callsFake(() => (image instanceof Error ? Promise.reject(image) : Promise.resolve(image)));
+      return sinon.stub(modem, 'dial').callsFake((opts, callback) => {
+        if (image instanceof Error) callback(image);
+        else callback(null, image);
+      });
     }
 
     afterEach(() => {
@@ -392,12 +398,25 @@ describe('dockerService tests', () => {
     });
 
     it('asks docker for the image the reference names, with its manifests', async () => {
-      const inspect = stubDocker(classicContainer, { Id: CONFIG, Manifests: [] });
+      const dial = stubDocker(classicContainer, { Id: CONFIG, Manifests: [] });
 
       await dockerService.containerImageMatch('website', `nginx@${INDEX}`);
 
-      expect(inspect.thisValues[0].name).to.equal(`nginx@${INDEX}`);
-      expect(inspect.firstCall.args[0]).to.deep.equal({ manifests: true });
+      const [request] = dial.firstCall.args;
+      expect(request).to.include({ path: `/images/nginx@${INDEX}/json?`, method: 'GET' });
+      expect(request.options).to.deep.equal({ manifests: true });
+    });
+
+    it('the request carries the manifests query to docker', async () => {
+      const dial = stubDocker(classicContainer, { Id: CONFIG, Manifests: [] });
+
+      await dockerService.containerImageMatch('website', `nginx@${INDEX}`);
+
+      // docker-modem adds a request's options as its query only to a path that has one
+      const [request] = dial.firstCall.args;
+      const built = new Dockerode().modem.buildQuerystring(request.options);
+      expect(request.path.endsWith('?'), 'a path without "?" drops the query').to.equal(true);
+      expect(built).to.equal('manifests=true');
     });
 
     it('classic store: the same image id is the same image, under whichever digest it was found', async () => {
