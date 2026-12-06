@@ -111,7 +111,6 @@ describe('an image republished with the same content restarts nothing', function
   it('finds the image current at later checks without pulling it again', async function () {
     this.timeout(180000);
     const mark = subject().getLastEventId();
-    const running = await getAppContainerId(subject().container, appName);
     const sameBefore = await matches('same');
     const absentBefore = await matches('absent');
     const differentBefore = await matches('different');
@@ -121,7 +120,7 @@ describe('an image republished with the same content restarts nothing', function
     const second = subject().getLastEventId();
     await waitForImageUpdateChecked(subject(), 60000, { afterId: second });
 
-    expect(await getAppContainerId(subject().container, appName), 'the container was replaced').to.equal(running);
+    expect(await getAppContainerId(subject().container, appName), 'the container was replaced').to.equal(containerId);
     expect(UPDATE_OUTCOMES.filter((event) => published(event, mark)), 'a later check updated the app').to.deep.equal([]);
     expect(await matches('same'), 'the checks did not reach the app').to.be.at.least(sameBefore + 1);
     expect(await matches('absent'), 'a check found the republished digest missing from the node').to.equal(absentBefore);
