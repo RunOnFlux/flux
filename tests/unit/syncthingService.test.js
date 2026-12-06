@@ -1266,6 +1266,9 @@ describe('syncthingService tests', () => {
       // the numeric id tables the sentinel writes
       sinon.stub(fs, 'mkdir').resolves();
       sinon.stub(fs, 'writeFile').resolves();
+      // syncthing's config, which the launch writes the listen address into
+      sinon.stub(fs, 'access').resolves();
+      sinon.stub(fs, 'rm').resolves();
       syncthingService.setNumericIdTablesChecked(false);
 
       fakeMeta = sinon.stub().resolves({
@@ -1564,6 +1567,53 @@ describe('syncthingService tests', () => {
         chownedPaths(runCmdStub),
         'the user has to own ~/.config to create the syncthing dir inside it',
       ).to.include('/home/testuser/.config');
+    });
+
+    it('writes the listen address into syncthing\'s config before it spawns syncthing', async () => {
+      const clock = sinon.useFakeTimers();
+      fakeMeta.rejects(Error('Fake Meta Error'));
+      runCmdStub.callsFake(async (cmd) => {
+        if (cmd === 'pgrep') return { stdout: '' };
+        if (cmd === 'syncthing') return { stdout: 'syncthing installed' };
+        if (cmd === 'findmnt') return { stdout: '{"filesystems":[{"target":"/","propagation":"shared"}]}' };
+        if (cmd === 'cat') return { stdout: syncthingFixtures.configFile };
+        return { error: null };
+      });
+
+      const promise = syncthingService.runSyncthingSentinel();
+      await clock.tickAsync(5000);
+      await promise;
+
+      const staged = fs.writeFile.getCalls().find((call) => String(call.args[0]).includes('syncthing-config-'));
+      expect(staged, 'no config was staged').to.not.equal(undefined);
+      expect(staged.args[1].match(/<listenAddress>[^<]*<\/listenAddress>/g)).to.deep.equal(['<listenAddress>tcp://:16129</listenAddress>']);
+      const copy = runCmdStub.getCalls().find((call) => call.args[0] === 'cp' && call.args[1].params[1] === '/home/testuser/.config/syncthing/config.xml');
+      expect(copy, 'the config was not written').to.not.equal(undefined);
+      expect(copy.calledBefore(spawnStub.firstCall), 'the config was written after syncthing was spawned').to.equal(true);
+    });
+
+    it('generates syncthing\'s config first when it has none', async () => {
+      const clock = sinon.useFakeTimers();
+      fs.access.rejects(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      fakeMeta.rejects(Error('Fake Meta Error'));
+      runCmdStub.callsFake(async (cmd, options) => {
+        if (cmd === 'pgrep') return { stdout: '' };
+        if (cmd === 'syncthing' && options?.params?.[0] === 'generate') return { error: null };
+        if (cmd === 'syncthing') return { stdout: 'syncthing installed' };
+        if (cmd === 'findmnt') return { stdout: '{"filesystems":[{"target":"/","propagation":"shared"}]}' };
+        if (cmd === 'cat') return { stdout: syncthingFixtures.configFile };
+        return { error: null };
+      });
+
+      const promise = syncthingService.runSyncthingSentinel();
+      await clock.tickAsync(5000);
+      await promise;
+
+      const generate = runCmdStub.getCalls().find((call) => call.args[0] === 'syncthing' && call.args[1]?.params?.[0] === 'generate');
+      expect(generate, 'the config was not generated').to.not.equal(undefined);
+      expect(generate.args[1].params).to.deep.equal(['generate', '--home', '/home/testuser/.config/syncthing']);
+      const read = runCmdStub.getCalls().find((call) => call.args[0] === 'cat');
+      expect(generate.calledBefore(read), 'the config was read before it was generated').to.equal(true);
     });
 
     // SYNCTHING_PATH relocates syncthing's home, and every step of the repair
