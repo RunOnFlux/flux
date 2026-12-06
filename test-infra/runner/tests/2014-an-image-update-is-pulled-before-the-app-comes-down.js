@@ -22,12 +22,13 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { getAppContainerId, isAppContainerRunning, containerRunsImage } from '../framework/container.js';
-import { waitForImageUpdateChecked } from '../framework/wait.js';
+import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const BEFORE_PULL = 'install:beforePull';
+const UPDATE_OUTCOMES = ['imageUpdate:imageUnchanged', 'imageUpdate:redeployed', 'imageUpdate:redeployNotStarted', 'imageUpdate:redeployFailed'];
 
 describe('an image update is pulled before the app comes down', function () {
   let env;
@@ -39,6 +40,7 @@ describe('an image update is pulled before the app comes down', function () {
   let updated;
 
   const published = (event, afterId) => subject().getEventBuffer().some((e) => e.id > afterId && e.event === event && e.data?.appName === appName);
+  const outcome = (afterId) => UPDATE_OUTCOMES.some((event) => published(event, afterId));
 
   before(async function () {
     this.timeout(600000);
@@ -95,8 +97,7 @@ describe('an image update is pulled before the app comes down', function () {
     const mark = subject().getLastEventId();
     await subject().releaseCheckpoint(BEFORE_PULL);
 
-    // the check held at the checkpoint
-    await waitForImageUpdateChecked(subject(), 240000, { afterId: mark });
+    await waitFor(async () => outcome(mark), { timeout: 240000, interval: 1000, label: 'the held check to finish its redeploy' });
 
     expect(await containerRunsImage(subject().container, appName, appName, `${repository}@${updated}`), 'the app does not run the update').to.equal(true);
     expect(await isAppContainerRunning(subject().container, appName), 'the app is not running').to.equal(true);
@@ -109,10 +110,11 @@ describe('an image update is pulled before the app comes down', function () {
     const mark = subject().getLastEventId();
     await pushImage(appName, 'v1', 'another architecture', { architecture: 's390x' });
 
-    // the second whole check began after the push
-    await waitForImageUpdateChecked(subject(), 240000, { afterId: mark });
-    const first = subject().getLastEventId();
-    await waitForImageUpdateChecked(subject(), 240000, { afterId: first });
+    // a check skips an app another check is redeploying, so the wait is for the
+    // check that acted on it: an outcome, or the container taken down
+    await waitFor(async () => outcome(mark) || await getAppContainerId(subject().container, appName) !== before, {
+      timeout: 240000, interval: 1000, label: 'a check to act on the update the node refuses',
+    });
 
     expect(await getAppContainerId(subject().container, appName), 'the container was taken down for an image the node refused').to.equal(before);
     expect(await isAppContainerRunning(subject().container, appName), 'the app is not running').to.equal(true);

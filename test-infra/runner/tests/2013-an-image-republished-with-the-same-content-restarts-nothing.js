@@ -25,7 +25,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { getAppContainerId, containerStartedAt, containerRunsImage } from '../framework/container.js';
-import { waitForImageUpdateChecked } from '../framework/wait.js';
+import { waitFor, waitForImageUpdateChecked } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -96,10 +96,12 @@ describe('an image republished with the same content restarts nothing', function
     const mark = subject().getLastEventId();
     await republishImage(appName, 'v1');
 
-    // the second whole check began after the republish
-    await waitForImageUpdateChecked(subject(), 180000, { afterId: mark });
-    const first = subject().getLastEventId();
-    await waitForImageUpdateChecked(subject(), 180000, { afterId: first });
+    // a check skips an app another check is redeploying, so the wait is for the
+    // check that acted on it: an outcome, or the container replaced
+    await waitFor(async () => UPDATE_OUTCOMES.some((event) => published(event, mark))
+      || await getAppContainerId(subject().container, appName) !== containerId, {
+      timeout: 180000, interval: 1000, label: 'a check to act on the republished image',
+    });
 
     expect(await getAppContainerId(subject().container, appName), 'the container was replaced').to.equal(containerId);
     expect(await containerStartedAt(subject().container, containerName), 'the container was restarted').to.equal(startedAt);
