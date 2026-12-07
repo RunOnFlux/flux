@@ -4,7 +4,8 @@
  * an addressed route refuses one that names nobody, or names null. A node whose
  * fluxd refuses to certify (its key store will not sign) holds no certificate,
  * signs in version 1 as the release before does, and every node takes what it
- * announces. A node fluxd no longer confirms is still the node it was, and takes
+ * announces; once its fluxd certifies, it takes a certificate at fluxd's next
+ * report, unrestarted. A node fluxd no longer confirms is still the node it was, and takes
  * a request for it; a node whose fluxd has not yet named its collateral answers a
  * signed route 503 until boot's deadline, and 403 after it, out of service with a
  * DOS naming the condition, until fluxd names it.
@@ -28,7 +29,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { version2Request } from '../framework/runtime-key.js';
 import {
-  setNodeStatus, clearNodeStatus, enableRpcFailure, disableRpcFailure,
+  setNodeStatus, clearNodeStatus, enableRpcFailure, disableRpcFailure, setCertifyRefused,
 } from '../framework/daemon-control.js';
 import { restartFluxos } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
@@ -144,6 +145,17 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     )));
     expect(await counter(UNCERTIFIED, 'signer:version', '1'), 'it signed in version 1').to.be.above(before.v1);
     expect(await counter(UNCERTIFIED, 'signer:version', '2'), 'it signed in version 2').to.equal(before.v2);
+  });
+
+  it('a node whose fluxd starts certifying takes a certificate at fluxd\'s next report, unrestarted', async function () {
+    this.timeout(120000);
+    const mark = env.clients[UNCERTIFIED].getLastEventId();
+    expect(await env.clients[UNCERTIFIED].getTestState('runtimeKey'), 'fixture: the node holds no certificate').to.include({ certified: false });
+    await setCertifyRefused(subnet.nodeIp(UNCERTIFIED + 1), false);
+    await env.clients[UNCERTIFIED].waitForEvent('runtimeKey:certified', () => true, 60000, { afterId: mark });
+    expect(await env.clients[UNCERTIFIED].getTestState('runtimeKey')).to.include({ certified: true });
+    const restarted = env.clients[UNCERTIFIED].getEventBuffer().some((e) => e.id > mark && e.event === 'boot:settled');
+    expect(restarted, 'FluxOS restarted').to.equal(false);
   });
 
   it('a node fluxd no longer confirms still takes a request for it', async function () {
