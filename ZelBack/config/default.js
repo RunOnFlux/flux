@@ -218,6 +218,10 @@ module.exports = {
   // the sender's collateral and fluxd's certificate in place of a public key).
   // Once minimumFluxOSAllowedVersion is at least this, a node whose fluxd
   // certifies its runtime key signs in that form (services/utils/nodeSigner.js).
+  // Raise a network's floor to this release before fluxd's node identity
+  // activates on it: each node reads the floor from its own release, so raising
+  // it while the identity is active splits the network between nodes that sign
+  // only version 2 and nodes that drop it.
   runtimeKeySignsFrom: '8.26.0',
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
