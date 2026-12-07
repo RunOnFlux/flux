@@ -143,7 +143,7 @@ describe('the first announcement after boot goes out once boot decides', functio
   // Runs last: it removes the app.
   describe('an app boot removes with every other', function () {
     let anchors;
-    let settledEarly;
+    let removedEarly;
     let snapshot;
 
     before(async function () {
@@ -151,13 +151,13 @@ describe('the first announcement after boot goes out once boot decides', functio
       anchors = await restartStopped({ testCheckpointsHeldAtStart: [TEARDOWN] }, { downMs: RECORDS_EXPIRE_MS });
       await holder.waitForEvent('checkpoint:held', (d) => d.name === TEARDOWN, 300000, { afterId: anchors[HOLDER] });
       snapshot = (await holder.waitForEvent('app:snapshot', () => true, 120000, { afterId: anchors[HOLDER] }).catch(() => null))?.data ?? null;
-      settledEarly = holder.getEventBuffer().some((e) => e.id > anchors[HOLDER] && e.event === 'boot:settled');
+      removedEarly = holder.getEventBuffer().some((e) => e.id > anchors[HOLDER] && e.event === 'app:removed' && e.data?.name === appName);
       await holder.releaseCheckpoint(TEARDOWN);
     });
 
     it('takes the announcement\'s snapshot while the removal is still held', function () {
       expect(snapshot, 'no announcement cycle reached its snapshot while the removal was held').to.not.equal(null);
-      expect(settledEarly, 'boot settled before its removals finished').to.equal(false);
+      expect(removedEarly, 'the app was removed before the snapshot was taken').to.equal(false);
     });
 
     it('leaves the app out of it, held as departing', function () {
@@ -169,6 +169,7 @@ describe('the first announcement after boot goes out once boot decides', functio
       this.timeout(180000);
       const { data } = await holder.waitForEvent('boot:settled', () => true, 150000, { afterId: anchors[HOLDER] });
       expect(data.decision).to.equal('locationsExpired');
+      await holder.waitForEvent('app:removed', (d) => d.name === appName, 150000, { afterId: anchors[HOLDER] });
       expect(await holderDb.localAppNames()).to.not.include(appName);
     });
   });
