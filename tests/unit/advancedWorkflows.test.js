@@ -31,6 +31,7 @@ const { PeerComponent } = require('../../ZelBack/src/services/appMonitoring/peer
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../../ZelBack/src/services/utils/addressMoveEvents');
 const appInstaller = require('../../ZelBack/src/services/appLifecycle/appInstaller');
+const generalService = require('../../ZelBack/src/services/generalService');
 const hwRequirements = require('../../ZelBack/src/services/appRequirements/hwRequirements');
 const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
@@ -5047,6 +5048,8 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(dbHelper, 'databaseConnection').returns({
         db: () => ({}),
       });
+      // the node's tier comes from fluxd, which a unit test never reaches
+      sinon.stub(generalService, 'nodeTier').resolves('cumulus');
     });
 
     afterEach(() => {
