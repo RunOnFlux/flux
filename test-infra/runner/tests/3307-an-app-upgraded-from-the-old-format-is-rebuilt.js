@@ -129,18 +129,20 @@ describe('an app upgraded from the old format is rebuilt', function () {
     const node = env.clients[FAILS];
     const since = () => node.getEventBuffer().filter((e) => e.id > anchors[FAILS]);
     const failedRebuild = () => since().find((e) => e.event === 'app:rebuilt' && e.data.name === failing && e.data.outcome !== 'installed');
-    const passEndAfter = (event) => since().find((e) => e.event === 'reinstall:passEnded' && e.id > event.id);
-    await driveUntil(node, async () => Boolean(failedRebuild() && passEndAfter(failedRebuild())), {
+    const redeployed = () => since().find((e) => e.event === 'app:componentRedeployed' && e.data.name === other);
+    // Passes overlap: one due while an app's update runs refuses that app and ends at
+    // once. The pass that ran both updates began before both and ended after both.
+    const passOf = (first, last) => since().find((ended) => ended.event === 'reinstall:passEnded' && ended.id > last.id
+      && since().some((began) => began.event === 'blockWork:ran' && began.data.job === 'reinstallOldApplications'
+        && began.data.height === ended.data.height && began.id < first.id));
+    await driveUntil(node, async () => Boolean(failedRebuild() && passOf(failedRebuild(), failedRebuild())), {
       blocks: PASS_BLOCKS, label: 'a reinstall pass rebuilds the app, fails, and ends',
     });
     const rebuilt = failedRebuild();
-    const ended = passEndAfter(rebuilt);
-    // the pass the failed rebuild was part of began at the last update pass due before it
-    const began = since().filter((e) => e.event === 'blockWork:ran' && e.data.job === 'reinstallOldApplications' && e.id < rebuilt.id).at(-1);
-    expect(began, 'fixture: no update pass was due before the rebuild').to.not.equal(undefined);
-    const redeployed = since().find((e) => e.event === 'app:componentRedeployed' && e.data.name === other
-      && e.id > began.id && e.id < ended.id);
-    expect(redeployed, 'the pass did not update the other app beside the one it could not rebuild').to.not.equal(undefined);
+    const updated = redeployed();
+    expect(updated, 'the other app was not updated').to.not.equal(undefined);
+    const [first, last] = rebuilt.id < updated.id ? [rebuilt, updated] : [updated, rebuilt];
+    expect(passOf(first, last), 'the pass did not update the other app beside the one it could not rebuild').to.not.equal(undefined);
   });
 
   it('tells the network it no longer holds the app it could not rebuild', async function () {
