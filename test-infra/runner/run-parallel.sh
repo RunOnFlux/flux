@@ -263,7 +263,16 @@ live_ids(){                      # $1 kind  $2 live labels
 }
 
 sweep_harness_leftovers(){
-  local labels all unknown
+  local labels all unnamed containers volumes unknown
+
+  # Listed before the live runs are read. A run claims its base, naming its label,
+  # before it creates anything, so every object listed here belongs to a run the
+  # read below finds live, or to one that has ended.
+  containers="$(ids_by_label ps label=flux-e2e-run)"
+  all="$(ids_by_label network label=flux-e2e-run)"
+  unnamed="$(docker network ls --format '{{.ID}} {{.Name}}' 2>/dev/null | grep ' flux-test-' | awk '{print $1}' \
+    | grep -vxF -f <(printf '%s\n' "$all"))"
+  volumes="$(ids_by_label volume label=flux-e2e-run)"
 
   unknown="$(unidentified_live_runs)"
   if [ -n "$unknown" ]; then
@@ -281,7 +290,7 @@ sweep_harness_leftovers(){
   # after a gate: 34 dangling volumes, 8.9GB in local volumes with 2.2GB
   # reclaimable. testcontainers' own teardown already passes removeVolumes, so this
   # is only about the containers a sweep takes rather than a suite.
-  not_owned "$(ids_by_label ps label=flux-e2e-run)" "$(live_ids ps "$labels")" \
+  not_owned "$containers" "$(live_ids ps "$labels")" \
     | xargs -r docker rm -fv >/dev/null 2>&1
 
   # Networks are taken by label, and by name as well: runLabels() is empty without
@@ -289,16 +298,13 @@ sweep_harness_leftovers(){
   # carrying no label for any filter to find. An unlabelled network belonging to a
   # LIVE fleet survives anyway - a network with attached endpoints refuses removal,
   # and those containers are unlabelled too, so this sweep never detaches them.
-  all="$(ids_by_label network label=flux-e2e-run)"
   { not_owned "$all" "$(live_ids network "$labels")"
-    docker network ls --format '{{.ID}} {{.Name}}' 2>/dev/null | grep ' flux-test-' | awk '{print $1}' \
-      | grep -vxF -f <(printf '%s\n' "$all")
+    [ -n "$unnamed" ] && printf '%s\n' "$unnamed"
   } | sort -u | xargs -r docker network rm >/dev/null 2>&1
 
-  not_owned "$(ids_by_label volume label=flux-e2e-run)" "$(live_ids volume "$labels")" \
+  not_owned "$volumes" "$(live_ids volume "$labels")" \
     | xargs -r docker volume rm >/dev/null 2>&1
 }
-
 sweep_harness_leftovers
 
 # ---- capture sidecars (best-effort; ended with the driver) ----
