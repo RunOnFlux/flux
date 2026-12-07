@@ -796,7 +796,7 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   operationRegistry.throwIfPreempted(signal);
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
-  await appsRuntimeState.clearRemovedByFluxOs(isComponent ? `${appSpecifications.name}_${appName}` : appName);
+  await appsRuntimeState.recordContainerCreated(isComponent ? `${appSpecifications.name}_${appName}` : appName);
 
   // Attach this component to the private network of every app it is linked with
   // so it can reach their components by docker DNS name.
@@ -894,7 +894,7 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   await volumeService.ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs);
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
-  await appsRuntimeState.clearRemovedByFluxOs(identifier);
+  await appsRuntimeState.recordContainerCreated(identifier);
 
   // Attach this component to the private network of every app it is linked with
   // so it can reach their components by docker DNS name.

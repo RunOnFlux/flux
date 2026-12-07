@@ -90,7 +90,7 @@ describe('appReconciler tests', () => {
         clearNetworkHeal: sinon.stub().resolves(),
         // durable "FluxOS took this container down" record
         isRemovedByFluxOs: sinon.stub().resolves(false),
-        clearRemovedByFluxOs: sinon.stub().resolves(),
+        recordContainerCreated: sinon.stub().resolves(),
       },
       appQueryService: {
         decryptEnterpriseApps: sinon.stub().callsFake(async (arr) => ({ readable: arr, unreadable: [], inPlace: arr })),
@@ -848,7 +848,7 @@ describe('appReconciler tests', () => {
       // finds nothing -> getDockerContainerByIdOrName throws `Container <name>
       // not found`. The handling below is message-agnostic (it probes the
       // container list), but the fixture should still be what production emits.
-      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ hasSuccessfullyStarted: true });
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ containerCreated: true });
       stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
       stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
       await appReconciler.reconcile('www_App');
@@ -857,7 +857,7 @@ describe('appReconciler tests', () => {
       expect(stubs.dockerService.appDockerStart.called).to.be.false;
     });
 
-    it('creates a component that has never run here without calling it tampering', async () => {
+    it('creates a component that has had no container here without calling it tampering', async () => {
       stubs.appsRuntimeState.getState.withArgs('www_App').resolves({});
       stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
       stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
@@ -907,17 +907,17 @@ describe('appReconciler tests', () => {
     it('leaves a container docker is still removing, and its removal record, for a later pass', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'removing', ExitCode: 0 } });
       await appReconciler.reconcile('www_App');
-      sinon.assert.notCalled(stubs.appsRuntimeState.clearRemovedByFluxOs);
+      sinon.assert.notCalled(stubs.appsRuntimeState.recordContainerCreated);
       sinon.assert.notCalled(stubs.appsRuntimeState.clearNetworkHeal);
       sinon.assert.notCalled(stubs.dockerService.appDockerStart);
       const deferred = stubs.log.info.getCalls().some((c) => /docker is removing www_App/.test(c.args[0]));
       expect(deferred, 'the pass was not deferred').to.equal(true);
     });
 
-    it('clears the removal record once the container exists', async () => {
+    it('records the container once it exists', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
       await appReconciler.reconcile('www_App');
-      sinon.assert.calledWith(stubs.appsRuntimeState.clearRemovedByFluxOs, 'www_App');
+      sinon.assert.calledWith(stubs.appsRuntimeState.recordContainerCreated, 'www_App');
     });
 
     it('does not remove the app when the recreate fails on a database read, and retries', async () => {
@@ -2216,7 +2216,7 @@ describe('appReconciler tests', () => {
 
     it('a container that vanished on its own (no heal flag) still takes the vanished path', async () => {
       stubs.appsRuntimeState.isNetworkHealRemoval.resolves(false);
-      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ hasSuccessfullyStarted: true });
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ containerCreated: true });
       stubs.dockerService.dockerContainerInspect.rejects(new Error('no such container'));
       stubs.dockerService.dockerListContainers.resolves([]);
 

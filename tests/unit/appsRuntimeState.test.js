@@ -1030,10 +1030,11 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.isRemovedByFluxOs('nope_App')).to.be.false;
     });
 
-    it('clears the record', async () => {
+    it('records a container once it exists, and ends the removal record', async () => {
       await appsRuntimeState.setRemovedByFluxOs('www_App', true);
-      await appsRuntimeState.clearRemovedByFluxOs('www_App');
+      await appsRuntimeState.recordContainerCreated('www_App');
       expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.false;
+      expect((await appsRuntimeState.getState('www_App')).containerCreated).to.be.true;
     });
 
     it('a read failure rejects rather than answering "not FluxOS"', async () => {
@@ -1054,7 +1055,7 @@ describe('appsRuntimeState tests', () => {
       expect(thrown, 'an unread record answered false').to.be.an('error');
     });
 
-    it('a clear that fails is logged, not thrown', async () => {
+    it('a record that fails is logged, not thrown', async () => {
       const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
         '../../lib/log': logStub,
         '../dbHelper': {
@@ -1066,9 +1067,9 @@ describe('appsRuntimeState tests', () => {
         '../dockerService': { getBaseAppName: (id) => id },
       });
 
-      await failing.clearRemovedByFluxOs('www_App');
+      await failing.recordContainerCreated('www_App');
 
-      sinon.assert.calledWithMatch(logStub.error, /removal record of www_App was not cleared/);
+      sinon.assert.calledWithMatch(logStub.error, /that the container of www_App exists was not recorded/);
     });
 
     it('survives a process restart', async () => {

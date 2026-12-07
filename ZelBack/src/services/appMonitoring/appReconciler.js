@@ -554,19 +554,20 @@ async function recreateMissing(identifier, op) {
   const mainAppName = identifier.split('_')[1] || identifier;
 
   // `container_vanished` is the heaviest tampering signal this node emits and it
-  // asserts one thing: a container that ran here went away and FluxOS did not take
-  // it. FluxOS records each container it takes down before it sends the removal
-  // (appsRuntimeState.setRemovedByFluxOs), and an absence FluxOS caused is
-  // evidence of nothing; nor is the absence of a component that has never run
-  // here, such as one an update added and could not install. Either way the
-  // container is created below - only the accusation is withheld. The record is
-  // cleared by the create, not by being read here: a recreate that fails leaves
-  // the absence FluxOS's.
+  // asserts one thing: a container that existed here went away and FluxOS did not
+  // take it. FluxOS records each container once it exists
+  // (appsRuntimeState.recordContainerCreated) and each it takes down before it
+  // sends the removal (appsRuntimeState.setRemovedByFluxOs). An absence FluxOS
+  // caused is evidence of nothing, nor is that of a component with no container
+  // here yet, such as one an update added and could not install. Either way the
+  // container is created below - only the accusation is withheld. The removal
+  // record is cleared by the create, not by being read here: a recreate that
+  // fails leaves the absence FluxOS's.
   let removedByFluxOs;
-  let ranHere;
+  let createdHere;
   try {
     removedByFluxOs = await appsRuntimeState.isRemovedByFluxOs(identifier);
-    ranHere = (await appsRuntimeState.getState(identifier))?.hasSuccessfullyStarted === true;
+    createdHere = (await appsRuntimeState.getState(identifier))?.containerCreated === true;
   } catch (err) {
     log.warn(`appReconciler - cannot read whether FluxOS removed the missing ${identifier} (${err.message}); deferring rather than treating it as vanished`);
     scheduleRetry(identifier, MANAGED_RETRY_MS);
@@ -574,8 +575,8 @@ async function recreateMissing(identifier, op) {
   }
   if (removedByFluxOs) {
     log.info(`appReconciler - ${identifier} is missing because FluxOS removed it; recreating without recording a tampering event`);
-  } else if (!ranHere) {
-    log.info(`appReconciler - ${identifier} has never run here; creating it without recording a tampering event`);
+  } else if (!createdHere) {
+    log.info(`appReconciler - ${identifier} has had no container here; creating it without recording a tampering event`);
   } else {
     await appTamperingDetectionService.recordEvent(mainAppName, 'container_vanished', `Container ${identifier} missing, not found in Docker`);
   }
@@ -1151,8 +1152,8 @@ async function reconcile(rawIdentifier) {
   if (actual.exists && !dockerService.isContainerDetachedFromNetwork(actual.attachment)) {
     await clearNetworkHealState(identifier);
   }
-  // The container exists, so no absence of it is left to account for.
-  if (actual.exists) await appsRuntimeState.clearRemovedByFluxOs(identifier);
+  // The container exists: its absence from now on is one to account for.
+  if (actual.exists) await appsRuntimeState.recordContainerCreated(identifier);
 
   // what this pass decides from: a start is carried out only while no opinion has
   // been written since (writeIfUnchanged's rule)

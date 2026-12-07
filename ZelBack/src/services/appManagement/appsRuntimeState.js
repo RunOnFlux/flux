@@ -659,20 +659,21 @@ async function isRemovedByFluxOs(rawIdentifier) {
 }
 
 /**
- * Clears the record that FluxOS took the container down, once it exists again.
- * Reads first, so a create of a container no removal preceded costs a lookup,
- * not a write. A clear that fails leaves the record set while the container
- * exists, where nothing reads it, and the next create clears it.
+ * Records that the component's container exists on this node: from now on its
+ * absence is one to account for, and a removal FluxOS recorded is over. Reads
+ * first, so a container already recorded costs a lookup, not a write. A record
+ * that fails is written by the next create, or the next pass that finds the
+ * container.
  *
  * @param {string} identifier
  */
-async function clearRemovedByFluxOs(identifier) {
+async function recordContainerCreated(identifier) {
   try {
     const state = await getState(identifier);
-    if (state?.removedByFluxOs !== true) return;
-    await setFields(identifier, { removedByFluxOs: false });
+    if (state?.containerCreated === true && state?.removedByFluxOs !== true) return;
+    await setFields(identifier, { containerCreated: true, removedByFluxOs: false });
   } catch (err) {
-    log.error(`appsRuntimeState - the removal record of ${identifier} was not cleared: ${err.message}`);
+    log.error(`appsRuntimeState - that the container of ${identifier} exists was not recorded: ${err.message}`);
   }
 }
 
@@ -938,7 +939,7 @@ module.exports = {
   clearNetworkHeal,
   setRemovedByFluxOs,
   isRemovedByFluxOs,
-  clearRemovedByFluxOs,
+  recordContainerCreated,
   recordExit,
   setSuccessfullyStarted,
   clearRestartLadder,
