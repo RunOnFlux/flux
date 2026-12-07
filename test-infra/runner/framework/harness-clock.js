@@ -30,7 +30,7 @@
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { advanceBlock } from './daemon-control.js';
+import { advanceBlock, getState } from './daemon-control.js';
 
 // Where each image installs the library (test-infra Dockerfiles).
 const LIBFAKETIME = '/usr/local/lib/libfaketime.so.1';
@@ -133,18 +133,26 @@ export async function setNodeClockSkew(index, seconds) {
 /**
  * Move the suite's clock forward: every shifted process reads the new time
  * within two re-read periods, and with `mine` one block is made so the chain's
- * tip carries it.
+ * tip carries it. Each of `nodes` has processed that block when this resolves,
+ * so it has heard from its daemon on the new time: until then a node whose
+ * clock jumped reads its last call to the daemon as long past, and its daemon
+ * as not synced.
  *
  * @param {number} seconds - a positive whole number; the clock never goes back
- * @param {{mine?: boolean}} [options]
+ * @param {{mine?: boolean, nodes?: Array<object>}} [options] `nodes`: node
+ *   clients to wait for, with `mine`
  * @returns {Promise<number>} the suite's time after the advance, ms
  */
-export async function advanceHarnessClock(seconds, { mine = true } = {}) {
+export async function advanceHarnessClock(seconds, { mine = true, nodes = [] } = {}) {
   if (dir === null) throw new Error('advanceHarnessClock: this suite has no harness clock - createTestEnv({ harnessClock: true })');
   if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new Error(`advanceHarnessClock: ${seconds} is not a positive whole number of seconds`);
   offsetSeconds += seconds;
   writeOffset();
   await settle();
-  if (mine) await advanceBlock();
+  if (mine) {
+    await advanceBlock();
+    const { currentHeight } = await getState();
+    await Promise.all(nodes.map((node) => node.waitForEvent('block:processed', (d) => d.height >= currentHeight, 120000)));
+  }
   return harnessNow();
 }
