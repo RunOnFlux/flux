@@ -24,7 +24,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { execInContainer, getAppContainerId } from '../framework/container.js';
 import { waitFor, waitForComponentRedeployed } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
-import { failWrites } from '../framework/mongo-control.js';
+import { failCommands } from '../framework/mongo-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -96,7 +96,6 @@ describe('an app upgraded from the old format is rebuilt', function () {
     const legacyFailing = await buildSeedableLegacyApp({ env, name: failing });
     const legacyUpgrading = await buildSeedableLegacyApp({ env, name: upgrading });
     const otherApp = await buildSeedableApp({ env, name: other, instances: 1, compose: [component(other, `${other} first`)] });
-    // in this order: the reinstall pass reaches the app it cannot rebuild first
     await installOnNodes(env, legacyFailing, [FAILS]);
     await installOnNodes(env, otherApp, [FAILS]);
     await installOnNodes(env, legacyUpgrading, [UPGRADES]);
@@ -114,7 +113,9 @@ describe('an app upgraded from the old format is rebuilt', function () {
     await deliverApp(env, otherUpdate, [FAILS]);
     await deliverApp(env, upgraded, [UPGRADES]);
     await stopTicker();
-    release = await failWrites(FAILS + 1, 'localzelapps', 'zelappsinformation', { times: 1 });
+    // An insert alone: the rebuild writes its app's row anew, the other app's update
+    // replaces its row, and the pass runs the two side by side.
+    release = await failCommands(FAILS + 1, 'localzelapps', 'zelappsinformation', { commands: ['insert'], times: 1 });
     step('the reinstall pass is due');
   });
 
