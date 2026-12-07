@@ -10551,9 +10551,20 @@ describe('a soft redeploy has every image on the node before it takes the app do
       sinon.assert.calledTwice(appUninstaller.softUninstallComponent);
     });
 
+    // Below dockerService, at the docker client: what docker answers, and
+    // dockerService's own reading of it.
+    const dockerModem = Object.getPrototypeOf(new Dockerode().modem);
+    const listed = (name) => ({ Id: `${name}-id`, Names: [`/${name}`], ImageID: 'sha256:running' });
+    function dockerHolds(...names) {
+      sinon.stub(Dockerode.prototype, 'listContainers').callsFake(async ({ filters } = {}) => {
+        const wanted = filters ? JSON.parse(filters).name ?? [] : names;
+        return names.filter((name) => wanted.includes(name)).map(listed);
+      });
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves({ Image: 'sha256:running' });
+    }
+
     it('redeploys when docker has no container for a component', async () => {
-      sinon.stub(dockerServiceModule, 'containerImageMatch')
-        .rejects(Object.assign(new Error('(HTTP code 404) no such container'), { statusCode: 404 }));
+      dockerHolds();
 
       const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
 
@@ -10562,11 +10573,13 @@ describe('a soft redeploy has every image on the node before it takes the app do
 
     // eslint-disable-next-line no-restricted-syntax
     for (const [why, error] of [
-      ['docker does not answer in time', Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })],
-      ['docker answers with an error', Object.assign(new Error('(HTTP code 500) server error'), { statusCode: 500 })],
+      // docker-modem passes on the request's abort when its deadline ends it
+      ['docker does not answer the image read in time', Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' })],
+      ['docker answers the image read with an error', Object.assign(new Error('(HTTP code 500) server error - '), { statusCode: 500 })],
     ]) {
-      it(`takes nothing down when ${why} for a comparison`, async () => {
-        sinon.stub(dockerServiceModule, 'containerImageMatch').rejects(error);
+      it(`takes nothing down when ${why}`, async () => {
+        dockerHolds('fluxweb_imageapp', 'fluxapi_imageapp');
+        sinon.stub(dockerModem, 'dial').callsFake((options, callback) => callback(error));
 
         const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
 
