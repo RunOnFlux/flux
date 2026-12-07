@@ -1,17 +1,20 @@
 /*
  * Boot's deadline is met once boot decides its apps, before the decision is carried
  * out. An app with no valid location record for this node is decided for removal
- * and removed once boot has decided them all, so a removal that outlasts the
- * deadline neither holds boot's decision nor takes the node out of service, and the
- * app boot kept beside it is kept.
+ * and removed in the background once boot has decided them all, held as departing
+ * until its removal ends. So a removal that outlasts boot's deadline and its own
+ * neither holds boot's decision, nor the start of the app boot kept beside it, nor
+ * takes the node out of service, and no announcement names the app while it is
+ * being removed.
  *
  * The holder's FluxOS is killed and held, both apps' containers are stopped, and its
  * own records are set: the leaving app's lapsed, the kept app's an hour on. FluxOS
  * comes back with every removal held before its teardown, a removal that does not
- * return; the hold is released only once boot's deadline has passed.
+ * return; the hold is released only once boot's deadline and the removal deadline
+ * have passed and the node has announced since.
  *
  * The held removal is the canary: the node reaches it, and it is still held while
- * the deadline passes.
+ * both deadlines pass.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -33,6 +36,8 @@ const HOLDER = 1;
 const BOOT_DEADLINE_MS = 180000;
 // Past the deadline by more than a deadline check takes.
 const PAST_DEADLINE_MS = BOOT_DEADLINE_MS + 30000;
+// Each boot removal is waited on for this long before boot moves on.
+const REMOVAL_DEADLINE_MS = 30000;
 const LASTS_MS = 60 * 60 * 1000;
 const LAPSED_MS = -60 * 1000;
 const TEARDOWN = 'removal:beforeTeardown';
@@ -76,7 +81,7 @@ describe('a removal boot decides does not hold boot past its deadline', function
       hookCtx: this,
       nodes: NODES,
       tickerAutostart: false,
-      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS } },
+      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, fluxapps: { appRemovalDeadlineMs: REMOVAL_DEADLINE_MS } },
     });
     await bootAndPeer(env);
     holder = env.clients[HOLDER];
@@ -132,6 +137,25 @@ describe('a removal boot decides does not hold boot past its deadline', function
     ).catch(() => null);
     expect(announced, 'boot did not decide its apps while the removal was held').to.not.equal(null);
     expect(announced.data.apps.map((app) => app.name), 'announced the app boot removes').to.not.include(leavingApp);
+  });
+
+  it('starts the app it kept before it moves past the held removal', async function () {
+    this.timeout(REMOVAL_DEADLINE_MS + 180000);
+    const pastDeadline = await holder.waitForEvent('boot:removalPastDeadline', (d) => d.name === leavingApp, REMOVAL_DEADLINE_MS + 120000, { afterId: anchor });
+    await waitFor(() => isUp(keptApp), { timeout: 120000, interval: 3000, label: 'the kept app runs while the removal is held' });
+    const started = holder.getEventBuffer().find((e) => e.id > anchor && e.event === 'reconciler:actuated'
+      && e.data?.identifier === `${keptApp}_${keptApp}` && e.data?.action === 'started');
+    expect(started, 'the reconciler did not start the kept app').to.not.equal(undefined);
+    expect(started.id, 'the kept app waited on the removal').to.be.below(pastDeadline.id);
+  });
+
+  it('names the leaving app in no announcement while its removal runs past the removal deadline', async function () {
+    this.timeout(180000);
+    const pastDeadline = holder.getEventBuffer().find((e) => e.id > anchor && e.event === 'boot:removalPastDeadline' && e.data?.name === leavingApp);
+    await holder.waitForEvent('app:running', (d) => (d.apps ?? []).some((app) => app.name === keptApp), 120000, { afterId: pastDeadline.id });
+    const named = holder.getEventBuffer().filter((e) => e.id > anchor && e.event === 'app:running'
+      && (e.data?.apps ?? []).some((app) => app.name === leavingApp));
+    expect(named.length, 'an announcement named the app being removed').to.equal(0);
   });
 
   it('is not held out of service once its deadline passes with the removal still held', async function () {

@@ -202,6 +202,7 @@ export function nodeClient(nodeNum) {
         'boot:appConfirmed',
         // an app boot kept whose location record lapsed before this node announced it
         'boot:keptAppLapsed',
+        'boot:removalPastDeadline',
         // this node's address, learned and lost
         'ownAddress:known',
         'ownAddress:lost',
