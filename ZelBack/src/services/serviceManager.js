@@ -471,7 +471,13 @@ async function startFluxFunctions() {
     const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
     bootDeadline.start([
       { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
-      { name: 'the app database ready', isMet: () => globalState.dbReady === true, whenMet: () => globalState.waitForDbReady() },
+      // Only a node fluxd confirms serves apps, and only one confirmed gets the peers the
+      // app database is built from.
+      {
+        name: 'the app database ready',
+        isMet: () => globalState.dbReady === true,
+        whenMet: () => Promise.race([globalState.waitForDbReady(), nodeConfirmationService.whenNotConfirmed()]),
+      },
       { name: 'this node\'s address', isMet: () => fluxNetworkHelper.getKnownLocalSocketAddress() !== null, whenMet: () => fluxNetworkHelper.waitForLocalSocketAddress() },
       ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
       { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
