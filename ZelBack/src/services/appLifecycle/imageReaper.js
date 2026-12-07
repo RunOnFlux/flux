@@ -1,8 +1,10 @@
 // When a docker image may leave this node: when nothing wants it.
 //
 // An image is its id. It is wanted while
-//   - a container runs it or was created from it, running or stopped (the
-//     container's ImageID),
+//   - a container runs it or was created from it, running or stopped: its id is
+//     the container's ImageID, or it holds the platform manifest the container
+//     was created from (ImageManifestDescriptor). On the containerd store an
+//     image pulled under a new index is another image holding the same one,
 //   - it is FluxOS's own file-operation image (fluxapps.volumeOperations: its
 //     reference and pinned ids), which runs only while a file operation does, or
 //   - anything may be between pulling an image and creating its container: an
@@ -61,10 +63,12 @@ function somethingBuilding() {
   return holders > 0 || operationRegistry.anyHeldOfType('install', 'redeploy', 'rebuild');
 }
 
-// the ids of the images containers run or were created from
+// the image ids and platform manifests containers run or were created from
 async function imagesInUse() {
   const containers = await dockerService.dockerListContainers(true);
-  return new Set((containers || []).map((container) => container.ImageID).filter(Boolean));
+  return new Set((containers || [])
+    .flatMap((container) => [container.ImageID, container.ImageManifestDescriptor?.digest])
+    .filter(Boolean));
 }
 
 /**
@@ -80,10 +84,15 @@ const Reaped = Object.freeze({
   DEFERRED: 'deferred',
 });
 
-// an image docker lists, as its id and the references to remove it by
+// an image docker lists, as its id, the manifests it holds and the references to
+// remove it by
 function describe(image) {
   const tags = (image.RepoTags || []).filter((tag) => tag && tag !== '<none>:<none>');
-  return { id: image.Id, references: tags.length ? tags : [image.Id] };
+  return {
+    id: image.Id,
+    manifests: (image.Manifests || []).map((manifest) => manifest.ID).filter(Boolean),
+    references: tags.length ? tags : [image.Id],
+  };
 }
 
 function published(cause, images) {
@@ -100,8 +109,8 @@ function published(cause, images) {
 /**
  * Removes the given images that nothing wants.
  * @param {string} cause Why they are offered, as images:reaped reports it.
- * @param {Array<{id: string, references: string[]}>} images Each image as its id
- *   and the references to remove it by.
+ * @param {Array<{id: string, manifests: string[], references: string[]}>} images Each
+ *   image as its id, the manifests it holds and the references to remove it by.
  * @param {object} [options]
  * @param {function(string): void} [options.report] Told what happens to each image.
  * @returns {Promise<{removed: number, kept: number, deferred: number, images: Array<{id: string, outcome: string}>}>}
@@ -122,7 +131,7 @@ async function reclaim(cause, images, { report = () => {} } = {}) {
     let outcome = Reaped.REMOVED;
     if (own.ids.has(image.id) || image.references.some((reference) => own.references.has(reference))) {
       outcome = Reaped.OWN;
-    } else if (inUse.has(image.id)) {
+    } else if (inUse.has(image.id) || image.manifests.some((manifest) => inUse.has(manifest))) {
       outcome = Reaped.IN_USE;
       report(`Image ${image.references[0]} is used by a container; left`);
     } else {
@@ -169,7 +178,7 @@ async function reclaimImages(ids, { cause, report } = {}) {
   if (!offered.size) return { removed: 0, kept: 0, deferred: 0, images: [] };
   let listed;
   try {
-    listed = await dockerService.dockerListImages();
+    listed = await dockerService.dockerListImages({ manifests: true });
   } catch (error) {
     log.warn(`imageReaper - nothing removed: the images could not be listed (${error.message})`);
     return published(cause, [...offered].map((id) => ({ id, outcome: Reaped.DEFERRED })));
@@ -185,7 +194,7 @@ async function reclaimImages(ids, { cause, report } = {}) {
 async function pruneUnusedImages() {
   let listed;
   try {
-    listed = await dockerService.dockerListImages();
+    listed = await dockerService.dockerListImages({ manifests: true });
   } catch (error) {
     log.warn(`imageReaper - nothing removed: the images could not be listed (${error.message})`);
     return { removed: 0, kept: 0, deferred: 0, images: [] };

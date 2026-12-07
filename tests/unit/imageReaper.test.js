@@ -74,6 +74,26 @@ describe('imageReaper tests', () => {
       ]);
     });
 
+    it('keeps an image holding the platform manifest a container was created from, and removes one holding another', async () => {
+      images = [
+        // the tag pulled again under a new index: another image, the same platform image
+        { Id: 'sha256:index-new', RepoTags: ['org/app:1'], Manifests: [{ ID: 'sha256:platform' }, { ID: 'sha256:attestation' }] },
+        { Id: 'sha256:index-old', RepoTags: [], Manifests: [{ ID: 'sha256:platform' }] },
+        { Id: 'sha256:index-other', RepoTags: ['org/other:1'], Manifests: [{ ID: 'sha256:other-platform' }] },
+      ];
+      containers = [{ Image: 'sha256:index-old', ImageID: 'sha256:index-old', ImageManifestDescriptor: { digest: 'sha256:platform' } }];
+
+      const outcome = await imageReaper.pruneUnusedImages();
+
+      sinon.assert.calledWith(dockerService.dockerListImages, { manifests: true });
+      expect(removed).to.deep.equal(['org/other:1']);
+      expect(outcome.images).to.deep.equal([
+        { id: 'sha256:index-new', outcome: imageReaper.Reaped.IN_USE },
+        { id: 'sha256:index-old', outcome: imageReaper.Reaped.IN_USE },
+        { id: 'sha256:index-other', outcome: imageReaper.Reaped.REMOVED },
+      ]);
+    });
+
     it('keeps FluxOS\'s own file-operation image by its reference and by its pinned id, and reclaims an older one', async () => {
       images = [
         { Id: 'sha256:tagged', RepoTags: [OWN] },
@@ -159,6 +179,17 @@ describe('imageReaper tests', () => {
       expect(removed).to.deep.equal(['org/app:1', 'org/app:latest']);
       expect(outcome.images).to.deep.equal([{ id: 'sha256:app', outcome: imageReaper.Reaped.REMOVED }]);
       sinon.assert.calledWith(report, 'Image org/app:1 removed');
+    });
+
+    it('keeps an app\'s image that holds the platform manifest another container was created from', async () => {
+      images = [{ Id: 'sha256:index-new', RepoTags: ['org/app:1'], Manifests: [{ ID: 'sha256:platform' }] }];
+      containers = [{ Image: 'sha256:index-old', ImageID: 'sha256:index-old', ImageManifestDescriptor: { digest: 'sha256:platform' } }];
+
+      const outcome = await imageReaper.reclaimImages(['sha256:index-new'], { cause: 'redeploy' });
+
+      sinon.assert.calledWith(dockerService.dockerListImages, { manifests: true });
+      sinon.assert.notCalled(dockerService.appDockerImageRemove);
+      expect(outcome.images).to.deep.equal([{ id: 'sha256:index-new', outcome: imageReaper.Reaped.IN_USE }]);
     });
 
     it('removes an untagged image by its id', async () => {

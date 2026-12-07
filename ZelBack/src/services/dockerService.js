@@ -266,11 +266,15 @@ async function dockerListContainers(all, limit, size, filter) {
 /**
  * Returns a list of images on the server.
  *
+ * @param {object} [options]
+ * @param {boolean} [options.manifests] Also list the manifests each image holds
+ *   (`Manifests`, on the containerd image store).
  * @returns {array} images list
  */
-async function dockerListImages() {
-  const containers = await docker.listImages({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-  return containers;
+async function dockerListImages({ manifests = false } = {}) {
+  const options = { abortSignal: deadline(PROBE_TIMEOUT_MS) };
+  if (manifests) options.manifests = true;
+  return docker.listImages(options);
 }
 
 /**
