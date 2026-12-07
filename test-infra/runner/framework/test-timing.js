@@ -1,7 +1,8 @@
-// Every test's start and duration, written into the suite's output as a TAP
-// comment, which TAP readers skip:
-//   # test-time <ms>ms <passed|failed|pending> <ISO start> <full title>
-// Hooks and fleet boots between tests fall in the gaps between starts.
+// Every test's start, end and duration, written into the suite's output as a
+// TAP comment, which TAP readers skip; the line v9 writes:
+//   # timing start=<ISO> end=<ISO> <ms>ms <passed|failed|pending> <full title>
+// Hooks and fleet boots between tests fall in the gaps between one test's end
+// and the next one's start.
 
 let startedAt = 0;
 
@@ -12,8 +13,8 @@ export const mochaHooks = {
   afterEach() {
     const { currentTest } = this;
     if (!currentTest) return;
-    const ms = Date.now() - startedAt;
+    const endedAt = Date.now();
     const state = currentTest.state ?? (currentTest.pending ? 'pending' : 'unknown');
-    console.log(`# test-time ${ms}ms ${state} ${new Date(startedAt).toISOString()} ${currentTest.fullTitle()}`);
+    console.log(`# timing start=${new Date(startedAt).toISOString()} end=${new Date(endedAt).toISOString()} ${endedAt - startedAt}ms ${state} ${currentTest.fullTitle()}`);
   },
 };
