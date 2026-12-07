@@ -437,6 +437,35 @@ describe('fluxCommunicationUtils tests', () => {
       expect(isValid).to.equal(VerifyResult.MALFORMED);
     });
 
+    // Version 1 names its signer by a node key, in either form the node list holds;
+    // anything else, a version 2 signer's `{from}` among them, is not one.
+    describe('a version 1 signer that is not a node key', () => {
+      const compressed = `02${'ab'.repeat(32)}`;
+      const running = {
+        type: 'fluxapprunning', version: 1, name: 'testapp', hash: 'ab'.repeat(32), ip: '1.2.3.4:16127', broadcastedAt: Date.now(), runningSince: Date.now(),
+      };
+      const sent = async (signerKey) => {
+        const timeStamp = Date.now();
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(`1${JSON.stringify(running)}${timeStamp}`, privKey);
+        return fluxCommunicationUtils.verifyFluxBroadcast({
+          version: 1, pubKey: signerKey, timestamp: timeStamp, data: running, signature,
+        }, fluxList);
+      };
+
+      it('is refused as malformed: a collateral shaped as a version 2 signer, a wrong prefix or a wrong length', async () => {
+        const collateral = `${'cd'.repeat(32)}:0`;
+        for (const signerKey of [{ from: collateral }, [pubKey], `05${'ab'.repeat(64)}`, `${compressed}00`, `03${'ab'.repeat(31)}`, `04${'zz'.repeat(64)}`]) {
+          // eslint-disable-next-line no-await-in-loop
+          expect(await sent(signerKey), JSON.stringify(signerKey)).to.equal(VerifyResult.MALFORMED);
+        }
+      });
+
+      it('is a node key in either form: compressed and uncompressed pass the shape', async () => {
+        expect(await sent(compressed)).to.not.equal(VerifyResult.MALFORMED);
+        expect(await sent(pubKey)).to.not.equal(VerifyResult.MALFORMED);
+      });
+    });
+
     it('should return false if version is not 1', async () => {
       const timeStamp = Date.now();
       const version = 2;

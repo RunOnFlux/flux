@@ -388,6 +388,10 @@ async function checkVersion2BeforeSignature(broadcast, message) {
   };
 }
 
+// A node key as the node list holds it: hex, compressed (02/03 and 32 bytes) or
+// uncompressed (04 and 64 bytes). Both are listed on mainnet.
+const NODE_PUBLIC_KEY = /^(0[23][0-9a-fA-F]{64}|04[0-9a-fA-F]{128})$/;
+
 /**
  * The checks of one broadcast that need no signature: its shape, then the node
  * list. A refusal, or what its signature is checked over.
@@ -401,7 +405,7 @@ async function checkBeforeSignature(broadcast, now) {
   } = broadcast;
 
   if ((version !== 1 && version !== 2) || !payload || !timestamp || !signature) return { refused: { result: VerifyResult.MALFORMED } };
-  if (version === 1 && !pubKey) return { refused: { result: VerifyResult.MALFORMED } };
+  if (version === 1 && !(typeof pubKey === 'string' && NODE_PUBLIC_KEY.test(pubKey))) return { refused: { result: VerifyResult.MALFORMED } };
   const message = serviceHelper.ensureString(payload);
   if (!message || !payload.type) return { refused: { result: VerifyResult.MALFORMED } };
   // message was broadcasted in the future. Allow 120 sec clock sync
