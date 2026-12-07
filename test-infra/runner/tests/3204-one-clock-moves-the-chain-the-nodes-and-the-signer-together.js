@@ -57,7 +57,7 @@ describe('3204: one clock moves the chain, the nodes and the signer together', f
     // eslint-disable-next-line no-restricted-syntax
     for (const index of [0, 1, 2]) expectNear(await nodeNow(index), harnessNow(), `node ${index} before the move`);
 
-    await advanceHarnessClock(AN_HOUR_S);
+    await advanceHarnessClock(AN_HOUR_S, { nodes: env.clients });
 
     expect(harnessNow() - Date.now(), 'the suite\'s clock').to.be.at.least(AN_HOUR_S * 1000);
     // eslint-disable-next-line no-restricted-syntax
@@ -67,10 +67,13 @@ describe('3204: one clock moves the chain, the nodes and the signer together', f
   it('stamps the block the move makes with the suite\'s time', async function () {
     this.timeout(120000);
     const { currentHeight } = await getState();
-    const block = await waitFor(async () => {
+    let block;
+    await waitFor(async () => {
       const answer = await env.clients[1].get(`/daemon/getblock/${currentHeight}/1`);
-      return answer?.status === 'success' ? answer.data : null;
+      block = answer?.status === 'success' ? answer.data : null;
+      return block !== null;
     }, { timeout: 60000, interval: 2000, label: `node 1 reads block ${currentHeight}` });
+    expect(block.time, `node 1's answer for block ${currentHeight}: ${JSON.stringify(block)}`).to.be.a('number');
     expectNear(block.time * 1000, harnessNow(), `block ${currentHeight}`);
   });
 
