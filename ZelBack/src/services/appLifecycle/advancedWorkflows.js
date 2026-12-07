@@ -4636,6 +4636,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       const appsDatabase = dbopen.db(config.database.appslocal.database);
       const appsQuery = { name: appSpecifications.name };
       log.warn(`Compositions of application ${appSpecifications.name} uninstalled. Continuing with installation...`);
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.UPDATE_AFTER_TEARDOWN, appSpecifications.name);
 
       // The app's row becomes the new specification in one write, before any
       // container is created: until it lands the row still holds the old one,

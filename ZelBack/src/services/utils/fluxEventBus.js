@@ -124,6 +124,9 @@ const Checkpoint = Object.freeze({
   // A soft redeploy has taken its app's containers, or its component's, down and
   // has not yet created them again. Keyed by the app's name.
   REDEPLOY_AFTER_TEARDOWN: 'redeploy:afterTeardown',
+  // An in-place update has taken down the components it drops or replaces and
+  // has not yet written the app's new row. Keyed by the app's name.
+  UPDATE_AFTER_TEARDOWN: 'update:afterTeardown',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',
