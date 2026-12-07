@@ -4,7 +4,7 @@ const tar = require('tar');
 const Docker = require('dockerode');
 const path = require('path');
 const serviceHelper = require('./serviceHelper');
-const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
+const nodeSigner = require('./utils/nodeSigner');
 const pgpService = require('./pgpService');
 const deviceHelper = require('./deviceHelper');
 const generalService = require('./generalService');
@@ -851,21 +851,21 @@ async function obtainPayloadFromStorage(url, appName) {
   }
 
   try {
-    // do a signed request in headers
-    // we want to be able to fetch even from unsecure storages that may not have all the auths
-    // and so this is only basic auth where timestamp is important
-    // server should verify valid signature based on publicKey that server can get from
-    // deterministic node list of ip address that did this request
-    const version = 1;
-    const timestamp = Date.now();
-    const message = version + url + timestamp;
-    const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(message);
+    // Signed as this node, over the signing version, the link and the time. Flux
+    // Storage takes it from the node the node list shows at the request's source
+    // IP: in version 1 signed by that node's key; in version 2 by the runtime key
+    // fluxd certified for the collateral named (`flux-from`, `flux-cert`).
+    const signer = await nodeSigner.nodeSigner();
+    if (!signer) throw new Error('This node cannot sign the request as itself');
+    const message = signer.version + url + Date.now();
+    const signature = await signer.sign(message);
     if (!signature) throw new Error('This node cannot sign the request as itself');
     const axiosConfig = {
       headers: {
         'flux-message': message,
         'flux-signature': signature,
         'flux-app': appName,
+        ...(signer.version === 2 ? { 'flux-from': signer.from, 'flux-cert': signer.cert } : {}),
       },
       timeout: 20000,
       // The host is the whole of the check, so a redirect off it would put the

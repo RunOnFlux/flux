@@ -13,7 +13,7 @@ const fs = require('fs');
 const { PassThrough } = require('stream');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
-const fluxCommunicationMessagesSender = require('../../ZelBack/src/services/fluxCommunicationMessagesSender');
+const nodeSigner = require('../../ZelBack/src/services/utils/nodeSigner');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const log = require('../../ZelBack/src/lib/log');
@@ -2064,6 +2064,12 @@ describe('dockerService tests', () => {
       instances: 3,
     };
 
+    // This node as nodeSigner gives it: signing as itself in version 1, and in version 2.
+    const versionOneSigner = { version: 1, pubKey: '03aa', sign: async () => 'signature-1' };
+    const versionTwoSigner = {
+      version: 2, from: `${'ab'.repeat(32)}:0`, cert: 'certificate', sign: async () => 'signature-2',
+    };
+
     // eslint-disable-next-line no-unused-vars
     const baseExpectedConfig = {
       Image: 'runonflux/website',
@@ -2091,7 +2097,7 @@ describe('dockerService tests', () => {
     // sign refuses here rather than sending a header with null where the
     // signature goes and reading the storage's refusal back as a bad URL.
     it('refuses to fetch parameters from Flux Storage when this node cannot sign the request', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves(null);
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(null);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['A=1'] });
       const nodeApp = {
         ...baseNodeApp,
@@ -2113,7 +2119,7 @@ describe('dockerService tests', () => {
     // the specification was signed by its owner. Anyone who can register an app
     // writes this field.
     it('refuses to fetch parameters from anywhere but Flux storage', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves('signature');
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(versionOneSigner);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['A=1'] });
       const nodeApp = {
         ...baseNodeApp,
@@ -2167,7 +2173,7 @@ describe('dockerService tests', () => {
     // truncates the URL, and the node then asks for something nothing
     // validated.
     it('requests the whole link the marker carries', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves('signature');
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(versionOneSigner);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['A=1'] });
       const link = 'https://storage.runonflux.io/v1/env/123?x=F_S_ENV=y';
       const nodeApp = {
@@ -2184,11 +2190,42 @@ describe('dockerService tests', () => {
       expect(fetch.firstCall.args[0]).to.equal(link);
     });
 
+    // Flux Storage takes a request from the node the list shows at its source IP: in
+    // version 1 by its key alone, in version 2 by the collateral and certificate it
+    // names, with the message saying which.
+    for (const [form, signer, extra] of [
+      ['version 1, naming no collateral', () => versionOneSigner, {}],
+      ['version 2, naming its collateral and certificate', () => versionTwoSigner, { 'flux-from': `${'ab'.repeat(32)}:0`, 'flux-cert': 'certificate' }],
+    ]) {
+      it(`signs the request to Flux Storage in ${form}`, async () => {
+        const used = signer();
+        sinon.stub(nodeSigner, 'nodeSigner').resolves(used);
+        const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['A=1'] });
+        const link = 'https://storage.runonflux.io/v1/env/123';
+        const nodeApp = {
+          ...baseNodeApp,
+          enviromentParameters: [`F_S_ENV=${link}`],
+          containerPorts: [],
+          ports: [],
+          version: 3,
+        };
+
+        await dockerService.appDockerCreate(nodeApp, appName, true);
+
+        const { headers } = fetch.firstCall.args[1];
+        expect(headers['flux-message']).to.match(new RegExp(`^${used.version}${link.replace(/[.?/]/g, '\\$&')}\\d{13}$`));
+        expect(headers['flux-signature']).to.equal(`signature-${used.version}`);
+        expect(headers['flux-app']).to.equal(appName);
+        expect(headers['flux-from']).to.equal(extra['flux-from']);
+        expect(headers['flux-cert']).to.equal(extra['flux-cert']);
+      });
+    }
+
     // The command marker is fetched by the same rules as the environment one,
     // and pinned separately: one reading them differently is how the two
     // drifted apart.
     it('requests the whole link the command marker carries', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves('signature');
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(versionOneSigner);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['--chain'] });
       const link = 'https://storage.runonflux.io/v1/cmd/123?x=F_S_CMD=y';
       const nodeApp = {
@@ -2207,7 +2244,7 @@ describe('dockerService tests', () => {
     });
 
     it('refuses a command link that does not address Flux storage', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves('signature');
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(versionOneSigner);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['--chain'] });
       const nodeApp = {
         ...baseNodeApp,
@@ -2228,7 +2265,7 @@ describe('dockerService tests', () => {
     // An address is more than a host: another port on the same machine is
     // another service, and the node signs whatever it sends there.
     it('refuses a link naming another port on the storage host', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves('signature');
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(versionOneSigner);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['A=1'] });
       const nodeApp = {
         ...baseNodeApp,
@@ -2248,7 +2285,7 @@ describe('dockerService tests', () => {
     // The host is the whole of the check, so a storage answering 302 would
     // otherwise choose the node's next request for it.
     it('does not follow a redirect away from Flux storage', async () => {
-      sinon.stub(fluxCommunicationMessagesSender, 'getFluxMessageSignature').resolves('signature');
+      sinon.stub(nodeSigner, 'nodeSigner').resolves(versionOneSigner);
       const fetch = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: ['A=1'] });
       const nodeApp = {
         ...baseNodeApp,
