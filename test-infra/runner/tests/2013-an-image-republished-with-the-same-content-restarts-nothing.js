@@ -9,7 +9,8 @@
  * it has never pulled; it pulls it with the app running, finds the container
  * already runs that image, and takes nothing down. From then the digest is one
  * docker knows for the running image, so every later check ends at the registry's
- * HEAD.
+ * HEAD. The node removes the images nothing wants at every block (imageReapPeriod
+ * 1), and keeps the one the tag names: the container runs it.
  *
  * Run on both image stores (E2E_DOCKER_STORE=classic and the default containerd):
  * on the classic store the image then carries two registry digests, on the
@@ -24,7 +25,9 @@ import { pushImage, republishImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { getAppContainerId, containerStartedAt, containerRunsImage } from '../framework/container.js';
+import {
+  getAppContainerId, containerStartedAt, containerRunsImage, execInContainer,
+} from '../framework/container.js';
 import { waitFor, waitForImageUpdateChecked } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -49,7 +52,7 @@ describe('an image republished with the same content restarts nothing', function
 
   before(async function () {
     this.timeout(600000);
-    env = await createTestEnv({ hookCtx: this, nodes: 3 });
+    env = await createTestEnv({ hookCtx: this, nodes: 3, configOverrides: { fluxapps: { imageReapPeriod: 1 } } });
     await bootAndPeer(env);
     const pushed = await pushImage(appName, 'v1');
 
@@ -106,6 +109,16 @@ describe('an image republished with the same content restarts nothing', function
     expect(await getAppContainerId(subject().container, appName), 'the container was replaced').to.equal(containerId);
     expect(await containerStartedAt(subject().container, containerName), 'the container was restarted').to.equal(startedAt);
     expect(published('imageUpdate:imageUnchanged', mark), 'the check did not find the image unchanged').to.equal(true);
+  });
+
+  it('keeps the image the tag names through a pass that removes the images nothing wants', async function () {
+    this.timeout(180000);
+    const mark = subject().getLastEventId();
+    const pass = await subject().waitForEvent('images:reaped', (d) => d.cause === 'pass', 120000, { afterId: mark });
+    const tagged = await execInContainer(subject().container, `docker image inspect --format '{{.Id}}' ${repository}:v1`);
+    expect(tagged.exitCode, 'a pass removed the image the tag names').to.equal(0);
+    const offered = pass.data.images.find((image) => image.id === tagged.stdout.trim());
+    expect(offered?.outcome, 'the pass did not keep the image the tag names as one the container runs').to.equal('inUse');
   });
 
   it('finds the image current at later checks without pulling it again', async function () {
