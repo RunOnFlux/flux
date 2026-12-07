@@ -90,13 +90,14 @@ async function readPublished(file = FLUXD_FILE) {
 }
 
 /**
- * Where fluxd keeps its debug log and its chain (blocks, chainstate,
- * determ_zelnodes) on its network, whether or not it is running, and who fluxd
- * is: the owner of the file. Only fluxd's own files are served from it, so the
- * file must be fluxd's alone: not a link, not root's, written by no one else.
+ * Where fluxd keeps its debug log and its chain on its network, whether or not it
+ * is running, its data directory's layout, and who fluxd is: the owner of the
+ * file. Only fluxd's own files are served from it, so the file must be fluxd's
+ * alone: not a link, not root's, written by no one else.
  * @param {string} file
- * @returns {Promise<{debuglog: string, chain: string, owner: number}|null>} Null
- *   when fluxd publishes none, which means the unsorted layout.
+ * @returns {Promise<{debuglog: string, chain: string, layout: string, owner: number}|null>}
+ *   Null when fluxd publishes none, which means the unsorted layout. On the sorted
+ *   layout `chain` holds the chain and nothing else.
  */
 async function readFluxdDirs(file = FLUXD_DIRS_FILE) {
   let handle;
@@ -128,10 +129,12 @@ async function readFluxdDirs(file = FLUXD_DIRS_FILE) {
   } catch (error) {
     throw new Error(`${file} is not JSON: ${error.message}`);
   }
-  const { debuglog, chain } = dirs ?? {};
+  const { debuglog, chain, layout } = dirs ?? {};
   const usable = [debuglog, chain].every((value) => typeof value === 'string' && path.isAbsolute(value));
   if (!usable) throw new Error(`${file} names no usable dirs: ${JSON.stringify(dirs)}`);
-  return { debuglog, chain, owner: stats.uid };
+  return {
+    debuglog, chain, layout: typeof layout === 'string' ? layout : 'unsorted', owner: stats.uid,
+  };
 }
 
 /**
