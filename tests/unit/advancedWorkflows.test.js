@@ -10145,6 +10145,8 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
     sinon.stub(appUninstaller, 'removeAppLocally').resolves();
     sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('192.168.1.5:16127');
     sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves({ txhash: 'aa'.repeat(32), txindex: 0 });
+    // docker holds no containers
+    sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
     res = { write: sinon.stub(), flush: sinon.stub() };
   });
 
@@ -10349,6 +10351,8 @@ describe('a hard redeploy keeps the app\'s hash and height', () => {
     require('../../ZelBack/src/services/utils/globalState').policyReady = true;
     stubInstalledRow('plainapp', { hash: 'installedhash', height: 2950000 });
     sinon.stub(serviceHelper, 'delay').resolves();
+    // docker holds no containers
+    sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
     // eslint-disable-next-line global-require
     const rebuildApp = sinon.stub(require('../../ZelBack/src/services/appLifecycle/appRebuild'), 'rebuildApp').resolves(InstallOutcome.INSTALLED);
 
@@ -10410,6 +10414,8 @@ describe('a soft redeploy has every image on the node before it takes the app do
     sinon.stub(appInstaller, 'ensureAppDockerNetwork').resolves();
     sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
     sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+    // docker holds no containers unless a test says it does
+    sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
     res = { write: sinon.stub(), flush: sinon.stub() };
   });
 
@@ -10493,7 +10499,7 @@ describe('a soft redeploy has every image on the node before it takes the app do
     const dockerModem = Object.getPrototypeOf(new Dockerode().modem);
     const listed = (name) => ({ Id: `${name}-id`, Names: [`/${name}`], ImageID: 'sha256:running' });
     function dockerHolds(...names) {
-      sinon.stub(Dockerode.prototype, 'listContainers').callsFake(async ({ filters } = {}) => {
+      Dockerode.prototype.listContainers.callsFake(async ({ filters } = {}) => {
         const wanted = filters ? JSON.parse(filters).name ?? [] : names;
         return names.filter((name) => wanted.includes(name)).map(listed);
       });
