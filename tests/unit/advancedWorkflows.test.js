@@ -10551,13 +10551,29 @@ describe('a soft redeploy has every image on the node before it takes the app do
       sinon.assert.calledTwice(appUninstaller.softUninstallComponent);
     });
 
-    it('redeploys when a container cannot be compared', async () => {
-      sinon.stub(dockerServiceModule, 'containerImageMatch').rejects(new Error('Container fluxweb_imageapp not found'));
+    it('redeploys when docker has no container for a component', async () => {
+      sinon.stub(dockerServiceModule, 'containerImageMatch')
+        .rejects(Object.assign(new Error('(HTTP code 404) no such container'), { statusCode: 404 }));
 
       const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
 
       expect(outcome).to.equal(advancedWorkflows.SoftRedeployOutcome.REDEPLOYED);
     });
+
+    // eslint-disable-next-line no-restricted-syntax
+    for (const [why, error] of [
+      ['docker does not answer in time', Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })],
+      ['docker answers with an error', Object.assign(new Error('(HTTP code 500) server error'), { statusCode: 500 })],
+    ]) {
+      it(`takes nothing down when ${why} for a comparison`, async () => {
+        sinon.stub(dockerServiceModule, 'containerImageMatch').rejects(error);
+
+        const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec());
+
+        expect(outcome).to.equal(advancedWorkflows.SoftRedeployOutcome.NOT_STARTED);
+        sinon.assert.notCalled(appUninstaller.softUninstallComponent);
+      });
+    }
 
     it('takes nothing down when an image cannot be had', async () => {
       appInstaller.verifyAndPullImage.rejects(new Error('pull access denied'));

@@ -2568,6 +2568,17 @@ describe('dockerService tests', () => {
       expect(ms).to.equal(PROBE);
     });
 
+    it('ends an image inspect with its manifests at the read deadline', async () => {
+      stubContainerListing();
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves({ Image: 'sha256:running' });
+
+      const { requestLine, settled, ms } = await expireAndSettle(dockerService.containerImageMatch('website', 'org/web:1'));
+
+      expect(requestLine).to.match(/^GET \/images\/org\/web:1\/json\?manifests=true /);
+      expect(settled).to.be.an('error');
+      expect(ms).to.equal(PROBE);
+    });
+
     it('gives a restart a stop at docker\'s own wait and a start', async () => {
       stubContainerListing();
       sinon.stub(Dockerode.Container.prototype, 'inspect').resolves({ State: { Running: true }, Mounts: [] });

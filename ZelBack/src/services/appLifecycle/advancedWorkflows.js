@@ -1446,18 +1446,24 @@ async function pullAppImages(appSpecs, res, signal) {
 
 /**
  * Whether every container of the app runs the image its tag names on this node.
- * A container that cannot be compared is not running it.
+ * A container docker does not have is not running it. Rejects when docker does
+ * not say, so nothing is taken down on a comparison that was never made.
  * @param {object} appSpecs
  * @returns {Promise<boolean>}
  */
 async function runsTaggedImages(appSpecs) {
   // eslint-disable-next-line no-restricted-syntax
   for (const { specs, containerName } of containersOf(appSpecs)) {
-    // eslint-disable-next-line no-await-in-loop
-    const match = await dockerService.containerImageMatch(containerName, specs.repotag).catch((error) => {
-      log.warn(`${containerName} could not be compared with ${specs.repotag}: ${error.message}`);
-      return null;
-    });
+    let match;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      match = await dockerService.containerImageMatch(containerName, specs.repotag);
+    } catch (error) {
+      if (!dockerService.isContainerNotFound(error)) {
+        throw new Error(`${containerName} could not be compared with ${specs.repotag}: ${error.message}`);
+      }
+      match = null;
+    }
     if (match !== dockerService.ImageMatch.SAME) return false;
   }
   return true;

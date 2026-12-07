@@ -387,6 +387,7 @@ async function inspectImageWithManifests(reference) {
     path: `/images/${reference}/json?`,
     method: 'GET',
     options: { manifests: true },
+    abortSignal: deadline(PROBE_TIMEOUT_MS),
     statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
   });
 }
