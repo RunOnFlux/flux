@@ -40,8 +40,9 @@ describe('an uninstall removes the image its app ran', function () {
   const appA = `e2eunina${stamp}`;
   const appB = `e2euninb${stamp}`;
   const subject = () => env.clients[SUBJECT];
-  let first;
   let moved;
+  // the image the first app runs, by id
+  let ran;
 
   const inNode = (command) => execInContainer(subject().container, command);
   const imageIdOf = async (appName) => (await inNode(`docker inspect --format '{{.Image}}' flux${appName}_${appName}`)).stdout.trim();
@@ -73,15 +74,20 @@ describe('an uninstall removes the image its app ran', function () {
     this.timeout(900000);
     env = await createTestEnv({ hookCtx: this, nodes: 3 });
     await bootAndPeer(env);
-    first = await pushImage(imageName, 'v1');
+    const first = await pushImage(imageName, 'v1');
     await installOnNodes(env, await app(appA), [SUBJECT]);
+    // read while the tag names it: once the tag moves, docker on the containerd
+    // store no longer finds the image by its registry digest
+    expect(await runs(appA, first), 'fixture: the first app does not run the image it was installed from').to.equal(true);
+    ran = await imageIdOf(appA);
+
     moved = await pushUpdatedImage(imageName, 'v1');
     await installOnNodes(env, await app(appB), [SUBJECT]);
     await stopTicker();
 
-    expect(await runs(appA, first), 'fixture: the first app does not run the image it was installed from').to.equal(true);
+    expect(await imageIdOf(appA), 'fixture: the first app no longer runs the image it was installed from').to.equal(ran);
     expect(await runs(appB, moved), 'fixture: the second app does not run the image the tag names now').to.equal(true);
-    expect(await imageIdOf(appA), 'fixture: the apps run one image').to.not.equal(await imageIdOf(appB));
+    expect(await imageIdOf(appB), 'fixture: the apps run one image').to.not.equal(ran);
   });
 
   afterTeardown(async function () {
@@ -90,7 +96,6 @@ describe('an uninstall removes the image its app ran', function () {
 
   it('removes the image the app ran and keeps the one its tag names now, which another app runs', async function () {
     this.timeout(600000);
-    const ran = await imageIdOf(appA);
     const named = await imageIdOf(appB);
     const teamAuth = (await authenticate(subject().url, fluxTeamKey())).zelidauth;
 
