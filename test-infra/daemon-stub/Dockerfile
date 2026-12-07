@@ -5,7 +5,7 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --production
 
-COPY index.js ./
+COPY index.js chain-id.json ./
 
 EXPOSE 16124 16125 16224 18232
 

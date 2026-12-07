@@ -5,6 +5,7 @@ const networkStateService = require('./networkStateService');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
 const certificateMemory = require('./utils/certificateMemory');
 const certifiedSignature = require('./utils/certifiedSignature');
+const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('./utils/fluxEventBus');
 const runtimeCertificate = require('./utils/runtimeCertificate');
 const versionTwo = require('./utils/versionTwo');
@@ -176,16 +177,18 @@ function nodeKeysOf(node) {
 
 /**
  * The certificate this node remembers for a collateral, where it is this one
- * and was signed by a node key the list shows for the collateral now.
+ * and was signed by a node key the list shows for the collateral now, on the
+ * chain fluxd is on now.
  * @param {string} cert
  * @param {string} from
  * @param {string[]} nodeKeys From nodeKeysOf.
+ * @param {string|null} chainId
  * @returns {{runtimeKey: string, notAfter: number, nodeKey: string}|null}
  */
-function recallCertificate(cert, from, nodeKeys) {
+function recallCertificate(cert, from, nodeKeys, chainId) {
   // eslint-disable-next-line no-restricted-syntax
   for (const nodeKey of nodeKeys) {
-    const remembered = certificateMemory.recall(cert, from, nodeKey);
+    const remembered = certificateMemory.recall(cert, from, nodeKey, chainId);
     if (remembered) return { ...remembered, nodeKey };
   }
   return null;
@@ -371,11 +374,12 @@ async function checkVersion2BeforeSignature(broadcast, message) {
 
   const messageToVerify = version + from + message + timestamp;
   const nodeKeys = nodeKeysOf(node);
-  const remembered = recallCertificate(cert, from, nodeKeys);
+  const chainId = daemonServiceMiscRpcs.getChainId();
+  const remembered = recallCertificate(cert, from, nodeKeys, chainId);
   const item = remembered
     ? { messageToVerify, pubKey: remembered.runtimeKey, signature }
     : {
-      messageToVerify, signature, from, cert, nodeKeys,
+      messageToVerify, signature, from, cert, nodeKeys, chainId,
     };
   return {
     item: {
@@ -461,7 +465,7 @@ function certificateCovers(item, signed) {
     ({ notAfter } = signed);
     certificateMemory.sizeFor(networkStateService.nodeCount());
     certificateMemory.remember({
-      cert: item.cert, from: item.from, nodeKey: signed.nodeKey, runtimeKey: signed.runtimeKey, notAfter,
+      cert: item.cert, from: item.from, nodeKey: signed.nodeKey, runtimeKey: signed.runtimeKey, notAfter, chainId: item.chainId,
     });
   }
   return item.timestamp <= notAfter * 1000;
@@ -548,16 +552,19 @@ async function certifiedSigner({ from, cert, signature }, text, time = Date.now(
   if (!node || !listedAs(node)) return null;
 
   const nodeKeys = nodeKeysOf(node);
-  let certified = recallCertificate(cert, from, nodeKeys);
+  const chainId = daemonServiceMiscRpcs.getChainId();
+  let certified = recallCertificate(cert, from, nodeKeys, chainId);
   if (certified) {
     if (verificationHelper.verifyMessage(text, certified.runtimeKey, signature) !== true) return null;
   } else {
     certified = certifiedSignature.check({
-      messageToVerify: text, signature, from, cert, nodeKeys,
+      messageToVerify: text, signature, from, cert, nodeKeys, chainId,
     });
     if (!certified) return null;
     certificateMemory.sizeFor(networkStateService.nodeCount());
-    certificateMemory.remember({ cert, from, ...certified });
+    certificateMemory.remember({
+      cert, from, chainId, ...certified,
+    });
   }
   return time <= certified.notAfter * 1000 ? node : null;
 }

@@ -34,18 +34,19 @@ function runtimeKeyOf(text, signature) {
 
 /**
  * Whether `signature` over `messageToVerify` is by a runtime key that `cert`
- * certifies for the collateral `from`, signed by one of `nodeKeys`.
- * @param {{messageToVerify: string, signature: string, from: string, cert: string, nodeKeys: string[]}} item
+ * certifies for the collateral `from` on the chain `chainId`, signed by one of
+ * `nodeKeys`.
+ * @param {{messageToVerify: string, signature: string, from: string, cert: string, nodeKeys: string[], chainId: string|null}} item
  * @returns {{runtimeKey: string, notAfter: number, nodeKey: string}|false} The key
  *   that signed, the certificate's last second, Unix time, and the node key that
  *   signed the certificate.
  */
 function check({
-  messageToVerify, signature, from, cert, nodeKeys,
+  messageToVerify, signature, from, cert, nodeKeys, chainId,
 }) {
   const runtimeKey = runtimeKeyOf(messageToVerify, signature);
   if (!runtimeKey) return false;
-  const certified = runtimeCertificate.signer(cert, from, runtimeKey);
+  const certified = runtimeCertificate.signer(cert, from, runtimeKey, chainId);
   if (!certified || !nodeKeys.includes(certified.nodeKey)) return false;
   return { runtimeKey, notAfter: certified.notAfter, nodeKey: certified.nodeKey };
 }

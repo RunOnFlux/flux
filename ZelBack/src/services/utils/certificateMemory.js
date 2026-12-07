@@ -52,11 +52,12 @@ function forgetExpired(now) {
  * collateral unless that one lasts longer under the same node key. A collateral
  * with none kept is not given a slot while the memory is full of certificates
  * still in their life.
- * @param {{cert: string, from: string, nodeKey: string, runtimeKey: string, notAfter: number}} certificate
+ * @param {{cert: string, from: string, nodeKey: string, runtimeKey: string, notAfter: number, chainId: string}} certificate
+ *   `chainId` is the chain it was checked on.
  * @param {number} [now]
  */
 function remember({
-  cert, from, nodeKey, runtimeKey, notAfter,
+  cert, from, nodeKey, runtimeKey, notAfter, chainId,
 }, now = Date.now()) {
   if (Math.floor(now / 1000) > notAfter + KEPT_AFTER_EXPIRY_S) return;
   const kept = byCollateral.get(from);
@@ -68,22 +69,23 @@ function remember({
     if (byCollateral.size >= capacity) return;
   }
   byCollateral.set(from, {
-    cert, nodeKey, runtimeKey, notAfter,
+    cert, nodeKey, runtimeKey, notAfter, chainId,
   });
   byRuntimeKey.set(runtimeKey, from);
 }
 
 /**
  * The certificate remembered for a collateral, where it is this one and was
- * checked against this node key.
+ * checked against this node key on this chain.
  * @param {string} cert
  * @param {string} from
  * @param {string} nodeKey The node key the list shows for the collateral now.
+ * @param {string|null} chainId The chain fluxd is on now.
  * @returns {{runtimeKey: string, notAfter: number}|null}
  */
-function recall(cert, from, nodeKey) {
+function recall(cert, from, nodeKey, chainId) {
   const entry = byCollateral.get(from);
-  if (!entry || entry.cert !== cert || entry.nodeKey !== nodeKey) return null;
+  if (!entry || entry.cert !== cert || entry.nodeKey !== nodeKey || entry.chainId !== chainId) return null;
   return { runtimeKey: entry.runtimeKey, notAfter: entry.notAfter };
 }
 

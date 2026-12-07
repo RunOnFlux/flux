@@ -132,6 +132,9 @@ try {
 // Real fluxd answers certifyruntimekey on fluxos.sock alone; here it is answered
 // over the RPC port, the one a harness node reaches fluxd on.
 const RUNTIME_KEY_LABEL = Buffer.from('FLUXRTK1', 'ascii');
+// The chain every identity signature names, as an identity-release fluxd reports it
+// (getblockchaininfo `chain_id`). The harness's own certificates use the same file.
+const { chainId: CHAIN_ID } = require('./chain-id.json');
 // fluxd's certificate life.
 const CERTIFICATE_LIFE_S = 7 * 24 * 60 * 60;
 // Each key fixture's private key, by its public key.
@@ -168,7 +171,7 @@ function sha256(buffer) {
 
 /**
  * fluxd's certificate for a runtime key: the expiry (uint32 little-endian), then the
- * node key's compact signature over SHA256d(FLUXRTK1 || SHA256(txid reversed ||
+ * node key's compact signature over SHA256d(FLUXRTK1 || chain || SHA256(txid reversed ||
  * index uint32LE || runtime key || expiry)).
  * @param {{txhash: string, outidx: string|number}} node
  * @param {string} runtimeKey Compressed, hex.
@@ -184,7 +187,7 @@ function runtimeCertificate(node, runtimeKey, privateKey, notAfter) {
   const covered = sha256(Buffer.concat([
     Buffer.from(node.txhash, 'hex').reverse(), index, Buffer.from(runtimeKey, 'hex'), expiry,
   ]));
-  const digest = sha256(sha256(Buffer.concat([RUNTIME_KEY_LABEL, covered])));
+  const digest = sha256(sha256(Buffer.concat([RUNTIME_KEY_LABEL, Buffer.from(CHAIN_ID, 'hex'), covered])));
   const { signature, recid } = secp256k1.ecdsaSign(digest, privateKey);
   return Buffer.concat([expiry, Buffer.from([31 + recid]), Buffer.from(signature)]).toString('base64');
 }
@@ -446,6 +449,7 @@ const rpcHandlers = {
     difficulty: 1000,
     verificationprogress: 1,
     chainwork: '0000000000000000000000000000000000000000000000000000000000000001',
+    ...(certifyingNodes.has(sourceIp.replace('::ffff:', '')) ? { chain_id: CHAIN_ID } : {}),
     upgrades: certifyingNodes.has(sourceIp.replace('::ffff:', ''))
       ? {
         [IDENTITY_BRANCH_ID]: {

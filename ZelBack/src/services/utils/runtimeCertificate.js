@@ -7,10 +7,11 @@ const secp256k1 = require('secp256k1');
  *
  * 69 bytes, carried as base64: the expiry (Unix seconds, uint32 little-endian),
  * then the node key's 65-byte compact signature over
- * SHA256d("FLUXRTK1" || SHA256(txid || index || runtime key || expiry)),
- * the collateral's txid in the byte order a transaction carries it (the reverse
- * of its hex) and its index as uint32 little-endian. fluxd makes it
- * (`certifyruntimekey`); every node checks it.
+ * SHA256d("FLUXRTK1" || chain || SHA256(txid || index || runtime key || expiry)),
+ * the chain the 32 bytes fluxd names it by (`chain_id`), the collateral's txid in
+ * the byte order a transaction carries it (the reverse of its hex) and its index
+ * as uint32 little-endian. fluxd makes it (`certifyruntimekey`); every node checks
+ * it, against the chain its own fluxd is on.
  */
 
 const LABEL = Buffer.from('FLUXRTK1', 'ascii');
@@ -18,6 +19,7 @@ const CERTIFICATE_BYTES = 69;
 const CERTIFICATE_CHARS = 92;
 const COLLATERAL = /^([0-9a-f]{64}):(0|[1-9][0-9]{0,9})$/;
 const COMPRESSED_KEY = /^0[23][0-9a-f]{64}$/;
+const CHAIN_ID = /^[0-9a-f]{64}$/;
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest();
@@ -56,18 +58,22 @@ function parse(certificate) {
 }
 
 /**
- * The node key that signed a certificate for this collateral and runtime key.
+ * The node key that signed a certificate for this collateral and runtime key on
+ * this chain.
  * @param {string} certificate Base64.
  * @param {string} collateral `<txid>:<index>`.
  * @param {string} runtimeKey The runtime key, 33 bytes compressed, lowercase hex.
+ * @param {string|null} chainId The chain, as fluxd gives it (daemonServiceMiscRpcs.getChainId).
  * @returns {{nodeKey: string, notAfter: number}|null} The signer as the node
  *   list spells a key (hex, compressed or not as the signature says), and the
- *   expiry. Null when any part is malformed or no key signed it.
+ *   expiry. Null when any part is malformed, the chain is not known, or no key
+ *   signed it.
  */
-function signer(certificate, collateral, runtimeKey) {
+function signer(certificate, collateral, runtimeKey, chainId) {
   const parsed = parse(certificate);
   const outpoint = parseCollateral(collateral);
   if (!parsed || !outpoint || typeof runtimeKey !== 'string' || !COMPRESSED_KEY.test(runtimeKey)) return null;
+  if (typeof chainId !== 'string' || !CHAIN_ID.test(chainId)) return null;
 
   const flag = parsed.header - 27;
   if (flag < 0 || flag > 7) return null;
@@ -80,7 +86,7 @@ function signer(certificate, collateral, runtimeKey) {
     Buffer.from(runtimeKey, 'hex'),
     parsed.expiry,
   ]));
-  const digest = sha256(sha256(Buffer.concat([LABEL, covered])));
+  const digest = sha256(sha256(Buffer.concat([LABEL, Buffer.from(chainId, 'hex'), covered])));
 
   try {
     const recovered = secp256k1.ecdsaRecover(parsed.signature, flag & 3, digest, (flag & 4) !== 0);

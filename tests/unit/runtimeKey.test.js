@@ -14,6 +14,7 @@ const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey'
 const runtimeCertificate = require('../../ZelBack/src/services/utils/runtimeCertificate');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
 const { pubKeyToAddr } = require('../../ZelBack/src/services/utils/fluxCryptoUtils');
+const { CHAIN_ID } = require('./runtimeKeyTestDouble');
 
 describe('runtimeKey', () => {
   const COLLATERAL = `${'c1'.repeat(32)}:0`;
@@ -33,7 +34,7 @@ describe('runtimeKey', () => {
     const n = Buffer.alloc(4);
     n.writeUInt32LE(Number(index));
     const covered = sha256(Buffer.concat([Buffer.from(txid, 'hex').reverse(), n, Buffer.from(runtimePublicKey, 'hex'), expiry]));
-    const { signature, recid } = secp256k1.ecdsaSign(sha256(sha256(Buffer.concat([Buffer.from('FLUXRTK1'), covered]))), secret);
+    const { signature, recid } = secp256k1.ecdsaSign(sha256(sha256(Buffer.concat([Buffer.from('FLUXRTK1'), Buffer.from(CHAIN_ID, 'hex'), covered]))), secret);
     return Buffer.concat([expiry, Buffer.from([27 + recid + 4]), Buffer.from(signature)]).toString('base64');
   };
   let clock;
@@ -44,6 +45,7 @@ describe('runtimeKey', () => {
 
   beforeEach(() => {
     runtimeKey.stop();
+    sinon.stub(daemonServiceMiscRpcs, 'getChainId').returns(CHAIN_ID);
     envRunDir = process.env.RUNTIME_DIRECTORY;
     runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxos-run-'));
     process.env.RUNTIME_DIRECTORY = runDir;
@@ -162,7 +164,7 @@ describe('runtimeKey', () => {
       const signer = runtimeKey.signer(NOW);
       expect(signer.from).to.equal(COLLATERAL);
       const { publicKey } = runtimeKey.runtimeKey();
-      expect(runtimeCertificate.signer(signer.cert, signer.from, publicKey).nodeKey).to.equal(publicOf(nodeKeyA));
+      expect(runtimeCertificate.signer(signer.cert, signer.from, publicKey, CHAIN_ID).nodeKey).to.equal(publicOf(nodeKeyA));
       // The message's signature is the runtime key's, in the form a node signs in.
       expect(bitcoinMessage.verify('a message', pubKeyToAddr(publicKey, '00'), signer.sign('a message'))).to.equal(true);
     });
@@ -228,7 +230,7 @@ describe('runtimeKey', () => {
     const reportHeight = async (height = fluxd.height) => { heard.height(height); await settle(); };
     const listUpdated = async () => { heard.listUpdated(); await settle(); };
     const tick = async (ms) => { await timers.tickAsync(ms); await settle(); };
-    const signedBy = (cert) => runtimeCertificate.signer(cert, COLLATERAL, runtimeKey.runtimeKey().publicKey).nodeKey;
+    const signedBy = (cert) => runtimeCertificate.signer(cert, COLLATERAL, runtimeKey.runtimeKey().publicKey, CHAIN_ID).nodeKey;
 
     beforeEach(() => {
       timers = sinon.useFakeTimers({ now: NOW, toFake: ['setTimeout', 'clearTimeout', 'Date'] });

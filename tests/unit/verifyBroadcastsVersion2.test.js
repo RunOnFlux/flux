@@ -7,7 +7,8 @@ const certificateMemory = require('../../ZelBack/src/services/utils/certificateM
 const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const versionTwo = require('../../ZelBack/src/services/utils/versionTwo');
-const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
+const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 
 const { VerifyResult } = fluxCommunicationUtils;
 
@@ -42,6 +43,7 @@ describe('verifyBroadcasts, version 2', () => {
   const verdict = async (message) => (await fluxCommunicationUtils.verifyBroadcasts([message]))[0].result;
 
   beforeEach(() => {
+    sinon.stub(daemonServiceMiscRpcs, 'getChainId').returns(CHAIN_ID);
     sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
     certificateMemory.clear();
     listed = [node, other];

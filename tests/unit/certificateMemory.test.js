@@ -24,6 +24,14 @@ describe('certificateMemory', () => {
     expect(certificateMemory.collateralOf('runtime-key-1')).to.equal('collateral-1');
   });
 
+  it('recalls a certificate only on the chain it was checked on', () => {
+    certificateMemory.remember(entry(1, { chainId: 'chain-a' }), NOW);
+
+    expect(certificateMemory.recall('cert-1', 'collateral-1', 'node-key-1', 'chain-a')).to.deep.equal({ runtimeKey: 'runtime-key-1', notAfter: NOW_S + 600 });
+    expect(certificateMemory.recall('cert-1', 'collateral-1', 'node-key-1', 'chain-b')).to.equal(null);
+    expect(certificateMemory.recall('cert-1', 'collateral-1', 'node-key-1', null)).to.equal(null);
+  });
+
   it('recalls nothing for another collateral, another certificate, or once the list shows another node key', () => {
     certificateMemory.remember(entry(1), NOW);
 

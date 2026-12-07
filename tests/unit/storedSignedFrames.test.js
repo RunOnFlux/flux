@@ -13,6 +13,8 @@ const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunica
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
 const versionTwo = require('../../ZelBack/src/services/utils/versionTwo');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const { CHAIN_ID } = require('./runtimeKeyTestDouble');
 const { specHash } = require('./fixtures/specHash');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
@@ -41,7 +43,7 @@ function certificateUntil(notAfter) {
   const index = Buffer.alloc(4);
   index.writeUInt32LE(3);
   const covered = sha256(Buffer.concat([Buffer.from(TXHASH, 'hex').reverse(), index, Buffer.from(publicKeyOf(RUNTIME_SECRET), 'hex'), expiry]));
-  const digest = sha256(sha256(Buffer.concat([Buffer.from('FLUXRTK1', 'ascii'), covered])));
+  const digest = sha256(sha256(Buffer.concat([Buffer.from('FLUXRTK1', 'ascii'), Buffer.from(CHAIN_ID, 'hex'), covered])));
   const { signature, recid } = secp256k1.ecdsaSign(digest, NODE_SECRET);
   return Buffer.concat([expiry, Buffer.from([27 + recid + 4]), Buffer.from(signature)]).toString('base64');
 }
@@ -68,6 +70,7 @@ describe('stored version 2 broadcasts', () => {
   beforeEach(async () => {
     now = Date.now();
     cert = certificateUntil(Math.floor(now / 1000) + 24 * 3600);
+    sinon.stub(daemonServiceMiscRpcs, 'getChainId').returns(CHAIN_ID);
     await dbHelper.initiateDB();
     database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
     await Promise.all([events, installing, installErrors].map((name) => database.collection(name).deleteMany({})));

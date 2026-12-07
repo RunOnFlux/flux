@@ -15,6 +15,10 @@ const recoveredListeners = new Set();
 // null where fluxd reports none, as every fluxd before the identity release.
 let identityUpgrade = null;
 const IDENTITY_UPGRADE = 'Identity';
+// The chain fluxd is on, as it last reported it (`chain_id`): 32 bytes, hex, in
+// the byte order its identity signatures carry. Null where fluxd reports none.
+let chainId = null;
+const CHAIN_ID = /^[0-9a-f]{64}$/;
 
 /**
  * Whether fluxd keeps the insight explorer's indexes. False only before fluxd
@@ -70,6 +74,7 @@ async function fluxDaemonBlockchainInfo() {
     identityUpgrade = Number.isSafeInteger(upgrade?.activationheight)
       ? { activationHeight: upgrade.activationheight, active: upgrade.status === 'active' }
       : null;
+    chainId = CHAIN_ID.test(daemonBlockChainInfo.data.chain_id) ? daemonBlockChainInfo.data.chain_id : null;
     if (daemonBlockChainInfo.data.headers >= currentDaemonHeader) {
       currentDaemonHeader = daemonBlockChainInfo.data.headers;
     }
@@ -145,6 +150,17 @@ function getIdentityUpgrade() {
   return identityUpgrade;
 }
 
+/**
+ * The chain fluxd is on, as it last reported it in getblockchaininfo's
+ * `chain_id`. Every identity signature fluxd makes names it, so a certificate is
+ * checked against it (utils/runtimeCertificate).
+ * @returns {string|null} 32 bytes, hex, in the byte order signed. Null where
+ *   fluxd reports none.
+ */
+function getChainId() {
+  return chainId;
+}
+
 function setCurrentDaemonHeight(newValue) {
   currentDaemonHeight = newValue;
 }
@@ -196,6 +212,7 @@ module.exports = {
   onDaemonHeight,
   onDaemonRecovered,
   getIdentityUpgrade,
+  getChainId,
 
   // exports for testing purposes
   fluxDaemonBlockchainInfo,

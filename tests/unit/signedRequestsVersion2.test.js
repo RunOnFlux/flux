@@ -10,7 +10,8 @@ const nodeSignerModule = require('../../ZelBack/src/services/utils/nodeSigner');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
-const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
+const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const { version1Signer } = require('./nodeSignerTestDouble');
 
 // What two nodes sign for each other, where the signer's key is a runtime key.
@@ -33,6 +34,7 @@ describe('requests and answers between two nodes, version 2', () => {
   });
 
   beforeEach(() => {
+    sinon.stub(daemonServiceMiscRpcs, 'getChainId').returns(CHAIN_ID);
     sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
     certificateMemory.clear();
     peerIdentityService.clearVerdicts();

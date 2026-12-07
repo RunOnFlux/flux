@@ -6,7 +6,7 @@ const { expect } = chai;
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const verifyPool = require('../../ZelBack/src/services/utils/verifyPool');
-const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
+const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
 
 const TEST_PUBKEY = '0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab';
 const TEST_PRIVKEY = '5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh';
@@ -133,7 +133,7 @@ describe('verifyPool tests', () => {
   it('answers a runtime key\'s signature with the key and its certificate\'s expiry, beside a key\'s own', async () => {
     const node = nodeWithRuntimeKey(1);
     const certified = {
-      messageToVerify: 'a message', signature: node.sign('a message'), from: node.collateral, cert: node.certificate(1_800_600_000), nodeKeys: [node.nodeKey],
+      messageToVerify: 'a message', signature: node.sign('a message'), from: node.collateral, cert: node.certificate(1_800_600_000), nodeKeys: [node.nodeKey], chainId: CHAIN_ID,
     };
 
     const results = await verifyPool.verify([

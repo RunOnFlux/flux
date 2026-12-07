@@ -240,7 +240,7 @@ function stats() {
 /**
  * Verify a batch of signatures off the main thread.
  * @param {Array<{messageToVerify: string, pubKey: string, signature: string}
- *   |{messageToVerify: string, signature: string, from: string, cert: string, nodeKeys: string[]}>} items
+ *   |{messageToVerify: string, signature: string, from: string, cert: string, nodeKeys: string[], chainId: string|null}>} items
  *   Items to verify: a signature against a key, or a runtime key's signature with its certificate.
  * @returns {Promise<Array<boolean|{runtimeKey: string, notAfter: number, nodeKey: string}>>} One result per item, in the
  *   order given; for an item with a certificate, what utils/certifiedSignature.js `check` answers.

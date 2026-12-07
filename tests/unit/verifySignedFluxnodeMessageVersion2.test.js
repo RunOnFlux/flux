@@ -6,7 +6,8 @@ const networkStateService = require('../../ZelBack/src/services/networkStateServ
 const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
 const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
-const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
+const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 
 // A request or an answer between two nodes, signed by a runtime key.
 describe('verifySignedFluxnodeMessage, version 2', () => {
@@ -25,6 +26,7 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
   };
 
   beforeEach(() => {
+    sinon.stub(daemonServiceMiscRpcs, 'getChainId').returns(CHAIN_ID);
     sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
     certificateMemory.clear();
     listed = [node, other];

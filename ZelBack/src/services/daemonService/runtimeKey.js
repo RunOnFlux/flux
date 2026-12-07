@@ -155,7 +155,8 @@ async function certify(now = Date.now()) {
     collateral, certificate: cert, node_pubkey: nodeKey, not_after: notAfter,
     pending_certificate: pendingCert, pending_node_pubkey: pendingNodeKey, pending_since: pendingSince,
   } = answer.data || {};
-  const signed = runtimeCertificate.signer(cert, collateral, publicKey);
+  const chainId = daemonServiceMiscRpcs.getChainId();
+  const signed = runtimeCertificate.signer(cert, collateral, publicKey, chainId);
   if (!signed || signed.nodeKey !== nodeKey || signed.notAfter !== notAfter) {
     log.error('runtimeKey - fluxd\'s certificate is not the node key\'s for this key and time');
     return false;
@@ -168,7 +169,7 @@ async function certify(now = Date.now()) {
 
   pending = null;
   if (pendingCert !== undefined) {
-    const signedPending = runtimeCertificate.signer(pendingCert, collateral, publicKey);
+    const signedPending = runtimeCertificate.signer(pendingCert, collateral, publicKey, chainId);
     if (signedPending && signedPending.nodeKey === pendingNodeKey && signedPending.notAfter === notAfter && Number.isSafeInteger(pendingSince)) {
       pending = { cert: pendingCert, nodeKey: pendingNodeKey, since: pendingSince };
     } else {

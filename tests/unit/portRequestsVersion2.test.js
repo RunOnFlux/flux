@@ -17,7 +17,8 @@ const verificationHelper = require('../../ZelBack/src/services/verificationHelpe
 const { default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
 const { senderTo, signedRequestTo } = require('../../ZelBack/src/services/utils/nodeSigner');
-const { nodeWithRuntimeKey } = require('./runtimeKeyTestDouble');
+const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
+const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 // The ask one node at an address puts to the others there, and its answer,
@@ -49,6 +50,7 @@ describe('the sibling ports ask, version 2', () => {
   };
 
   beforeEach(() => {
+    sinon.stub(daemonServiceMiscRpcs, 'getChainId').returns(CHAIN_ID);
     sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
     certificateMemory.clear();
     listed = [us, siblingA, siblingB];

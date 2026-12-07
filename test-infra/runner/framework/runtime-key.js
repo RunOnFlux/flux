@@ -1,11 +1,14 @@
 // Runtime keys and their certificates, as fluxd makes them and FluxOS checks them
 // (ZelBack/src/services/utils/runtimeCertificate.js): for suites that need a
 // certificate or a version 2 message no node made.
+import { readFileSync } from 'node:fs';
 import { signAsync, getPublicKey, utils } from '@noble/secp256k1';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { signBtcMessage } from '../auth.js';
 
 const LABEL = Buffer.from('FLUXRTK1', 'ascii');
+// The chain the daemon stub reports and signs on.
+const { chainId: CHAIN_ID } = JSON.parse(readFileSync(new URL('../../daemon-stub/chain-id.json', import.meta.url), 'utf-8'));
 
 /**
  * A fresh key: its private half and compressed public half, hex.
@@ -17,7 +20,7 @@ export function freshKey() {
 }
 
 /**
- * fluxd's certificate for `runtimeKey`: `nodePrivkey` signs that the key speaks for
+ * fluxd's certificate for `runtimeKey`, on the daemon stub's chain: `nodePrivkey` signs that the key speaks for
  * `collateral` until `notAfter`.
  * @param {{collateral: string, runtimeKey: string, nodePrivkey: string, notAfter: number}} what
  * @returns {Promise<string>} Base64, 69 bytes.
@@ -33,7 +36,7 @@ export async function certificate({
   const covered = sha256(Buffer.concat([
     Buffer.from(txid, 'hex').reverse(), indexBytes, Buffer.from(runtimeKey, 'hex'), expiry,
   ]));
-  const digest = sha256(sha256(Buffer.concat([LABEL, Buffer.from(covered)])));
+  const digest = sha256(sha256(Buffer.concat([LABEL, Buffer.from(CHAIN_ID, 'hex'), Buffer.from(covered)])));
   const signature = await signAsync(digest, nodePrivkey);
   return Buffer.concat([
     expiry, Buffer.from([31 + signature.recovery]), Buffer.from(signature.toCompactRawBytes()),

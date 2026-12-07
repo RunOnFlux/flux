@@ -343,6 +343,39 @@ describe('daemonServiceMiscRpcs tests', () => {
     });
   });
 
+  describe('getChainId', () => {
+    const REGTEST = 'cee0d18d04f3af9e09d942226104b6e0901d8cf1d2695f71b5c28da860879901';
+
+    beforeEach(() => {
+      sinon.stub(log, 'info');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+      daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
+    });
+
+    const polled = async (chainId) => {
+      sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { blocks: 100, headers: 100, chain_id: chainId } });
+      await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
+      return daemonServiceMiscRpcs.getChainId();
+    };
+
+    it('is the chain fluxd last reported', async () => {
+      expect(await polled(REGTEST)).to.equal(REGTEST);
+    });
+
+    it('is null where fluxd reports none, or one that is not 32 bytes of lowercase hex', async () => {
+      expect(await polled(undefined)).to.equal(null);
+      sinon.restore();
+      sinon.stub(log, 'info');
+      expect(await polled(REGTEST.toUpperCase())).to.equal(null);
+      sinon.restore();
+      sinon.stub(log, 'info');
+      expect(await polled(REGTEST.slice(2))).to.equal(null);
+    });
+  });
+
   describe('daemonBlockchainInfoService', () => {
     const interval = config.fluxapps.daemonInfoIntervalMs ?? 30000;
     const answered = { status: 'success', data: { blocks: 100, headers: 100 } };
