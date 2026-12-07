@@ -3456,6 +3456,74 @@ describe('fluxService tests', () => {
       }
     });
 
+    // The chain streamChain hands to chainTar for fluxd's published directories in
+    // `layout`, after taking `change` to the published chain directory.
+    async function streamedFolders(layout, published, change) {
+      delete process.env.FLUXOS_API_SOCKET;
+      sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
+      const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
+      await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
+      await change(layout.realChain);
+      readFluxdDirs.resolves(published);
+      daemonServiceUtils.buildFluxdClient.rejects(
+        Object.assign(new Error('no RPC port'), { code: daemonServiceUtils.FLUXD_RPC_PORT_UNPUBLISHED }),
+      );
+      sinon.stub(serviceHelper, 'dirInfo').resolves({ count: 0, size: 0 });
+      fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+      fsPromisesStubs.readdir = sinon.stub().callsFake((p) => fs.readdir(p));
+      const chainTar = sinon.stub(fluxdFiles, 'chainTar').throws(new Error('stop here'));
+      const res = generateResponse();
+      await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, res);
+      return { folders: chainTar.called ? chainTar.firstCall.args[1] : null, res };
+    }
+
+    it('on the sorted layout the stream is every directory of the chain directory, determ_zelnodes or not', async () => {
+      const layout = await fluxdLayout();
+      try {
+        const { folders } = await streamedFolders(layout, { ...layout.published, layout: 'sorted' }, (chain) => fs.rm(path.join(chain, 'determ_zelnodes'), { recursive: true }));
+        expect(folders).to.eql(['chainstate', 'blocks']);
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('on the unsorted layout the stream is the chain by name, determ_zelnodes when it is there', async () => {
+      const layout = await fluxdLayout();
+      try {
+        const { folders } = await streamedFolders(layout, { ...layout.published, layout: 'unsorted' }, (chain) => Promise.all([
+          fs.writeFile(path.join(chain, 'wallet.dat'), 'keys'),
+          fs.mkdir(path.join(chain, 'database')),
+        ]));
+        expect(folders).to.eql(['determ_zelnodes', 'chainstate', 'blocks']);
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('on the unsorted layout a chain without determ_zelnodes is its chainstate and blocks', async () => {
+      const layout = await fluxdLayout();
+      try {
+        const { folders } = await streamedFolders(layout, { ...layout.published, layout: 'unsorted' }, (chain) => Promise.all([
+          fs.rm(path.join(chain, 'determ_zelnodes'), { recursive: true }),
+          fs.mkdir(path.join(chain, 'database')),
+        ]));
+        expect(folders).to.eql(['chainstate', 'blocks']);
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('on the unsorted layout a chain without its blocks is no chain', async () => {
+      const layout = await fluxdLayout();
+      try {
+        const { folders, res } = await streamedFolders(layout, { ...layout.published, layout: 'unsorted' }, (chain) => fs.rm(path.join(chain, 'blocks'), { recursive: true }));
+        expect(folders).to.equal(null);
+        expect(res.statusMessage).to.equal('Unable to find chain');
+      } finally {
+        await layout.remove();
+      }
+    });
+
     it('a stream with no preparation reads the chain where fluxd publishes it', async () => {
       const layout = await fluxdLayout();
       try {
