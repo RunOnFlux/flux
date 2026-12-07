@@ -1,15 +1,21 @@
 // weight: heavy
 /*
- * An update to an enterprise app whose installed specification the node cannot
- * decrypt leaves the app as it is, and is applied once the node can decrypt it.
+ * An update to an enterprise app the node cannot decrypt leaves that app as it is,
+ * and the update pass goes on to the other apps.
  *
  * Node 1 runs a one-component enterprise app. An update changing the component is
- * delivered while the node can decrypt, as a node judges an update when it arrives.
- * FluxOS is then restarted with the benchmark refusing the decryption key, so the
- * update pass finds the installed row unreadable: an enterprise row holds its
- * components only in the encrypted blob. The pass declines the update
- * (app:updateDeclined) and takes nothing down. Once the key is given again the
- * next pass applies the update.
+ * delivered, and fluxbench is made to refuse the key of the INSTALLED
+ * specification alone (daemon-control refuseDecryption): the registered one still
+ * decrypts. FluxOS is restarted so nothing it decrypted before is held. An
+ * enterprise row holds its components only in its encrypted blob, so the update
+ * pass cannot read what is installed; it declines the update
+ * (app:updateDeclined) and takes nothing down. With the key given again, the next
+ * pass applies the update.
+ *
+ * Then a second enterprise app and a plain app, installed after it, each get an
+ * update, and fluxbench refuses the key of the second enterprise app's NEW
+ * specification. That app's update is declined, and the plain app's is applied in
+ * the same pass.
  *
  * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85),
  * so each drive is budgeted at three passes. The image update check never runs.
@@ -23,10 +29,10 @@ import { buildEnterpriseBlob } from '../framework/enterprise-helper.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
-import { crashFluxos, getAppContainerId, releaseFluxos } from '../framework/container.js';
+import { getAppContainerId, restartFluxos } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import {
-  clearRpcFailures, driveUntil, failRpc, stopTicker,
+  clearDecryptionRefusals, driveUntil, refuseDecryption, stopTicker,
 } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -36,16 +42,18 @@ const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
 // three update passes at the longest period (suite 85)
 const UPDATE_PASS_BLOCKS = 108;
-const DECRYPT = 'decryptrsamessage';
 
 describe('2021: an update to an app the node cannot decrypt leaves the app as it is', function () {
   let env;
   dumpLogsOnFailure(() => env);
-  const appName = `e2eencup${Date.now()}`;
+  const stamp = Date.now();
   const subject = () => env.clients[SUBJECT];
   const nodeIp = () => getSubnetConfig().nodeIp(SUBJECT + 1);
-  const rowHash = async () => (await dbClient(SUBJECT + 1).localApp(appName))?.hash ?? null;
-  const web = (description) => ({
+  const rowHash = async (name) => (await dbClient(SUBJECT + 1).localApp(name))?.hash ?? null;
+  const containerOf = (name) => getAppContainerId(subject().container, name, 'web');
+  const declinedAfter = (mark, name, hash, reason) => subject().getEventBuffer().some((e) => e.id > mark
+    && e.event === 'app:updateDeclined' && e.data.name === name && e.data.hash === hash && reason.test(e.data.reason));
+  const web = (appName, description) => ({
     name: 'web',
     description,
     repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
@@ -60,7 +68,20 @@ describe('2021: an update to an app the node cannot decrypt leaves the app as it
     hdd: 1,
     repoauth: '',
   });
+  const enterpriseApp = (name) => buildSeedableApp({
+    env, name, instances: 1, compose: [], enterprise: buildEnterpriseBlob([web(name, 'first')]),
+  });
+  const enterpriseUpdate = (app) => buildSeedableUpdate(app, (spec) => {
+    spec.enterprise = buildEnterpriseBlob([web(app.spec.name, 'second')]);
+  });
+  async function install(app) {
+    await installOnNodes(env, app, [SUBJECT]);
+    await waitFor(async () => Boolean(await containerOf(app.spec.name)), {
+      timeout: 180000, interval: 2000, label: `${app.spec.name} runs`,
+    });
+  }
 
+  const appName = `e2eencup${stamp}`;
   let app;
   let updated;
   let container;
@@ -74,49 +95,63 @@ describe('2021: an update to an app the node cannot decrypt leaves the app as it
     });
     await bootAndPeer(env);
     await pushImage(appName, 'v1');
-    app = await buildSeedableApp({
-      env, name: appName, instances: 1, compose: [], enterprise: buildEnterpriseBlob([web('first')]),
-    });
-    await installOnNodes(env, app, [SUBJECT]);
-    await waitFor(async () => {
-      container = await getAppContainerId(subject().container, appName, 'web');
-      return Boolean(container);
-    }, { timeout: 180000, interval: 2000, label: 'web runs before the update' });
+    app = await enterpriseApp(appName);
+    await install(app);
+    container = await containerOf(appName);
     await stopTicker();
 
-    updated = await buildSeedableUpdate(app, (spec) => {
-      spec.enterprise = buildEnterpriseBlob([web('second')]);
-    });
+    updated = await enterpriseUpdate(app);
     await deliverApp(env, updated, [SUBJECT]);
-
-    await crashFluxos(subject().container, { hold: true });
-    await failRpc(nodeIp(), DECRYPT, { times: 1000000 });
-    await releaseFluxos(subject().container);
+    await refuseDecryption({ appName, blob: app.spec.enterprise, ip: nodeIp() });
+    await restartFluxos(subject().container);
   });
 
   afterTeardown(async function () {
-    await clearRpcFailures(nodeIp()).catch(() => {});
+    await clearDecryptionRefusals().catch(() => {});
     await env?.teardown();
   });
 
   it('declines the update and takes nothing down while it cannot decrypt the installed app', async function () {
     this.timeout(900000);
     const mark = subject().getLastEventId();
-    const declined = () => subject().getEventBuffer().some((e) => e.id > mark && e.event === 'app:updateDeclined'
-      && e.data.name === appName && e.data.hash === updated.hash && /could not be decrypted/.test(e.data.reason));
-    await driveUntil(subject(), async () => declined(), {
+    await driveUntil(subject(), async () => declinedAfter(mark, appName, updated.hash, /installed specification could not be decrypted/), {
       blocks: UPDATE_PASS_BLOCKS, label: 'the update pass declines the update it cannot read the installed app for',
     });
-
-    expect(await getAppContainerId(subject().container, appName, 'web'), 'the update replaced web').to.equal(container);
-    expect(await rowHash(), 'the node took the update it declined').to.equal(app.hash);
+    expect(await containerOf(appName), 'the update replaced web').to.equal(container);
+    expect(await rowHash(appName), 'the node took the update it declined').to.equal(app.hash);
   });
 
   it('applies the update once it can decrypt again', async function () {
     this.timeout(900000);
-    await clearRpcFailures(nodeIp());
-    await driveUntil(subject(), async () => (await rowHash()) === updated.hash, {
+    await clearDecryptionRefusals();
+    await driveUntil(subject(), async () => (await rowHash(appName)) === updated.hash, {
       blocks: UPDATE_PASS_BLOCKS, label: 'the update pass applies the update',
     });
+  });
+
+  it('updates another app in the pass that declines one whose new specification it cannot decrypt', async function () {
+    this.timeout(900000);
+    const sealed = `e2eencnew${stamp}`;
+    const plain = `e2eplain${stamp}`;
+    await Promise.all([pushImage(sealed, 'v1'), pushImage(plain, 'v1')]);
+    const sealedApp = await enterpriseApp(sealed);
+    await install(sealedApp);
+    const plainApp = await buildSeedableApp({
+      env, name: plain, instances: 1, compose: [web(plain, 'first')],
+    });
+    await install(plainApp);
+
+    const sealedUpdate = await enterpriseUpdate(sealedApp);
+    const plainUpdate = await buildSeedableUpdate(plainApp, (spec) => { spec.compose[0].description = 'second'; });
+    await deliverApp(env, sealedUpdate, [SUBJECT]);
+    await deliverApp(env, plainUpdate, [SUBJECT]);
+    await refuseDecryption({ appName: sealed, blob: sealedUpdate.spec.enterprise, ip: nodeIp() });
+
+    const mark = subject().getLastEventId();
+    await driveUntil(subject(), async () => (await rowHash(plain)) === plainUpdate.hash
+      && declinedAfter(mark, sealed, sealedUpdate.hash, /registered specification could not be decrypted/), {
+      blocks: UPDATE_PASS_BLOCKS, label: 'the pass updates the plain app and declines the sealed one',
+    });
+    expect(await rowHash(sealed), 'the node took the update it declined').to.equal(sealedApp.hash);
   });
 });
