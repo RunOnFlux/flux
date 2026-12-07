@@ -10,10 +10,16 @@
  *
  * A feed is named by an id of its own. A position in it stays good until the feed
  * has gone FEED_IDLE_MS without being read or followed: that is the retention the
- * node keeps, whatever a reader's own pace. One whose container stopped is read to
- * its end, and replaced once the container runs again. One closed (its retention
- * passed, the stream failed, FluxOS restarted) is gone. A position in either names
- * nothing in the feed that replaces it, and its reader is told (`skipped`).
+ * node keeps, whatever a reader's own pace.
+ *
+ * A container's log runs on across its restarts, as docker keeps it. A feed whose
+ * container stopped is read to its end, and replaced once the container runs again
+ * by a feed of the new run alone (docker's `since` the container's start), which
+ * goes on from it: a reader at any place in the stopped run's feed is handed the
+ * rest of it and then the new run's lines, none twice and none missed. A position
+ * in a feed that is gone otherwise (its retention passed, the stream failed, FluxOS
+ * restarted, or it was replaced twice since) names nothing, and its reader is told
+ * (`skipped`).
  */
 const crypto = require('node:crypto');
 const LogFrameDecoder = require('./logFrameDecoder');
@@ -97,13 +103,37 @@ function keep(feed, lines, truncated) {
 }
 
 /**
+ * Docker's `since` for a container's start: Unix seconds and nanoseconds.
+ * @param {string} startedAt RFC3339Nano, as docker's State.StartedAt.
+ * @returns {string}
+ */
+function sinceOf(startedAt) {
+  const [, seconds, fraction = ''] = /^(.*T\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(startedAt);
+  return `${Date.parse(`${seconds}Z`) / 1000}.${fraction.padEnd(9, '0')}`;
+}
+
+/**
+ * Whether the container runs now.
+ * @param {object} container A dockerode container.
+ * @returns {Promise<{running: boolean, startedAt: string|null}>}
+ */
+function runState(container) {
+  return container.inspect().then(
+    (info) => ({ running: info?.State?.Running === true, startedAt: info?.State?.StartedAt ?? null }),
+    () => ({ running: false, startedAt: null }),
+  );
+}
+
+/**
  * Follow a container's log. Filed before anything is awaited, so readers arriving
- * together share one stream.
+ * together share one stream. A feed that goes on from a stopped run's (`previous`)
+ * holds the run that started since: docker's lines from the container's start.
  * @param {string} containerId
  * @param {object} container A dockerode container.
+ * @param {object|null} [previous] The stopped run's feed.
  * @returns {object} the feed
  */
-function openFeed(containerId, container) {
+function openFeed(containerId, container, previous = null) {
   const feed = {
     id: crypto.randomBytes(8).toString('hex'),
     stream: null,
@@ -120,6 +150,7 @@ function openFeed(containerId, container) {
     ended: false,
     idle: null,
     opened: null,
+    previous,
   };
   feeds.set(containerId, feed);
   const decoder = new LogFrameDecoder({
@@ -128,9 +159,12 @@ function openFeed(containerId, container) {
     // `tail` opens the stream at an entry, which may be part-way through a line.
     joinMidStream: true,
   });
-  feed.opened = container.logs({
-    follow: true, stdout: true, stderr: true, timestamps: true, tail: OPEN_ENTRIES,
-  }).then((stream) => {
+  const window = previous
+    ? runState(container).then(({ startedAt }) => ({ since: sinceOf(startedAt) }))
+    : Promise.resolve({ tail: OPEN_ENTRIES });
+  feed.opened = window.then((from) => container.logs({
+    follow: true, stdout: true, stderr: true, timestamps: true, ...from,
+  })).then((stream) => {
     if (feed.closed) {
       stream.destroy();
       return;
@@ -172,19 +206,20 @@ function openFeed(containerId, container) {
  */
 async function read(containerId, container, { position, lineCount, maxLines }) {
   let feed = feeds.get(containerId);
+  let opening = !feed;
   // A reader with nothing left to read of a stopped container's feed is answered
   // from it until the container runs again, and then from a feed of the new run.
   if (feed?.ended && !(position?.feed === feed.id && position.seq + 1 < feed.next)) {
-    const running = await container.inspect().then((info) => info?.State?.Running === true, () => false);
+    const { running } = await runState(container);
     if (running && feeds.get(containerId) === feed) {
-      closeFeed(containerId, feed);
-      feed = null;
+      feed = replace(containerId, container, feed);
+      opening = true;
     } else {
       feed = feeds.get(containerId);
+      opening = !feed;
     }
   }
-  const opening = !feed;
-  if (opening) feed = openFeed(containerId, container);
+  if (!feed) feed = openFeed(containerId, container);
   feed.readAt = Date.now();
   closeWhenIdle(containerId, feed);
   await feed.opened;
@@ -196,6 +231,18 @@ async function read(containerId, container, { position, lineCount, maxLines }) {
         resolve();
       });
     });
+  }
+
+  // A position in the stopped run's feed this one goes on from: the rest of that
+  // run, then this one's lines.
+  const { previous } = feed;
+  if (previous && position?.feed === previous.id && position.seq + 1 >= previous.first && feed.first === 1) {
+    let lines = previous.lines.slice(Math.max(0, position.seq + 1 - previous.first)).concat(feed.lines);
+    const skipped = lines.length > maxLines;
+    if (skipped) lines = lines.slice(-maxLines);
+    return {
+      lines, position: { feed: feed.id, seq: feed.next - 1 }, skipped, truncated: false,
+    };
   }
 
   const ours = position && position.feed === feed.id;
@@ -226,10 +273,24 @@ async function read(containerId, container, { position, lineCount, maxLines }) {
 }
 
 /**
+ * The feed of a stopped container's new run, going on from its last feed.
+ * @param {string} containerId
+ * @param {object} container A dockerode container.
+ * @param {object} stopped The stopped run's feed.
+ * @returns {object} the new feed
+ */
+function replace(containerId, container, stopped) {
+  stopped.previous = null;
+  closeFeed(containerId, stopped);
+  return openFeed(containerId, container, stopped);
+}
+
+/**
  * Follow a container's feed: `onLines(lines, seq, truncated)` with each batch of
  * lines as they end, the number of the last of them and the characters cut from
  * them; `onEnd()` once the container has stopped; `onError(error)` if the stream
- * fails. A feed whose container has stopped is replaced. A feed with a follower is
+ * fails. A stopped container's feed is followed until the container runs again,
+ * and then a feed of its new run. A feed with a follower is
  * not closed for being idle.
  *
  * `unfollow` is handed back at once, so a follower can let go while the feed is
@@ -243,14 +304,37 @@ async function read(containerId, container, { position, lineCount, maxLines }) {
  *   last of them, after which `onLines` carries on.
  */
 function follow(containerId, container, follower) {
-  let feed = feeds.get(containerId);
-  if (feed?.ended) {
-    closeFeed(containerId, feed);
-    feed = null;
-  }
-  if (!feed) feed = openFeed(containerId, container);
-  clearTimeout(feed.idle);
-  const following = feed;
+  const feed = feeds.get(containerId);
+  if (!feed?.ended) return attach(containerId, feed ?? openFeed(containerId, container), follower);
+  // The container stopped: followed from a feed of its new run once it runs again,
+  // and from the stopped run's feed, which says it has ended, until then.
+  let attached = null;
+  let gone = false;
+  const ready = runState(container).then(({ running }) => {
+    if (gone) throw new Error('No longer following');
+    let current = feeds.get(containerId);
+    if (current === feed && running) current = replace(containerId, container, feed);
+    attached = attach(containerId, current ?? openFeed(containerId, container), follower);
+    return attached.ready;
+  });
+  return {
+    ready,
+    unfollow: () => {
+      gone = true;
+      attached?.unfollow();
+    },
+  };
+}
+
+/**
+ * A follower of this feed, counted from now.
+ * @param {string} containerId
+ * @param {object} following The feed.
+ * @param {object} follower
+ * @returns {{ready: Promise<object>, unfollow: function(): void}}
+ */
+function attach(containerId, following, follower) {
+  clearTimeout(following.idle);
   // Counted at once, so the feed is not closed for being idle while it opens.
   const opening = {};
   following.followers.add(opening);

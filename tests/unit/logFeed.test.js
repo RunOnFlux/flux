@@ -34,7 +34,7 @@ describe('logFeed', () => {
         streams.push(stream);
         return stream;
       }),
-      inspect: sinon.stub().callsFake(async () => ({ State: { Running: container.running } })),
+      inspect: sinon.stub().callsFake(async () => ({ State: { Running: container.running, StartedAt: '2027-01-15T08:00:01.5Z' } })),
     };
   });
 
@@ -111,7 +111,7 @@ describe('logFeed', () => {
     expect(elsewhere.lines.map(textOf)).to.deep.equal(['a']);
   });
 
-  it('reads a stopped container\'s feed to its end, then nothing until it runs again, then a feed of the new run', async () => {
+  it('reads a stopped container\'s feed to its end, then nothing until it runs again, then goes on into its new run, none skipped', async () => {
     const first = await firstRead([line(1, 'a')]);
     streams[0].write(Buffer.concat([line(1, 'b'), frame(2, `${STAMP} last words`)]));
     await turn();
@@ -130,9 +130,47 @@ describe('logFeed', () => {
     streams[1].write(line(1, 'again'));
     await turn();
     const next = await reading;
-    expect(next.skipped).to.equal(true);
+    expect(container.logs.secondCall.args[0], 'the new run alone, from the container\'s start').to.deep.equal({
+      follow: true, stdout: true, stderr: true, timestamps: true, since: '1800000001.500000000',
+    });
+    expect(next.skipped).to.equal(false);
     expect(next.position.feed).to.not.equal(rest.position.feed);
     expect(next.lines.map(textOf)).to.deep.equal(['again']);
+  });
+
+  it('hands a reader still inside the stopped run the rest of it and then the new run, once another reader moved on', async () => {
+    const first = await firstRead([line(1, 'a')]);
+    streams[0].write(line(1, 'b'));
+    await turn();
+    streams[0].end();
+    await turn();
+    const caughtUp = await logFeed.read('c1', container, { position: first.position, lineCount: 100, maxLines: 5000 });
+    // Another reader, caught up, finds the container running again and moves the feed on.
+    const moving = logFeed.read('c1', container, { position: caughtUp.position, lineCount: 100, maxLines: 5000 });
+    await turn();
+    streams[1].write(line(1, 'new'));
+    await turn();
+    await moving;
+    const behind = await logFeed.read('c1', container, { position: first.position, lineCount: 100, maxLines: 5000 });
+    expect(behind.lines.map(textOf)).to.deep.equal(['b', 'new']);
+    expect(behind.skipped).to.equal(false);
+  });
+
+  it('follows a restarted container\'s new run, and a still stopped container\'s ended feed', async () => {
+    const got = [];
+    await firstRead([line(1, 'a')]);
+    streams[0].end();
+    await turn();
+    container.running = false;
+    const stopped = await logFeed.follow('c1', container, { last: 10, onLines: () => {}, onEnd: () => got.push('end') }).ready;
+    expect(stopped.ended).to.equal(true);
+    expect(container.logs.calledOnce, 'no stream opens for a stopped container').to.equal(true);
+    container.running = true;
+    const { ready, unfollow } = logFeed.follow('c1', container, { last: 10, onLines: () => {} });
+    const running = await ready;
+    expect(running.ended).to.equal(false);
+    expect(container.logs.secondCall.args[0]).to.include({ since: '1800000001.500000000' });
+    unfollow();
   });
 
   it('hands a reader the rest of a stopped run before the run that replaced it', async () => {

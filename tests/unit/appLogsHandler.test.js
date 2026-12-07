@@ -75,7 +75,11 @@ describe('appLogsHandler tests', () => {
     emitted = [];
     logStream = new EventEmitter();
     logStream.destroy = sinon.stub();
-    container = { id: 'abc123', logs: sinon.stub().resolves(logStream) };
+    container = {
+      id: 'abc123',
+      logs: sinon.stub().resolves(logStream),
+      inspect: sinon.stub().resolves({ State: { Running: true, StartedAt: '2027-01-15T08:00:01Z' } }),
+    };
     verifyPrivilege = sinon.stub().resolves(true);
     getDockerContainerByIdOrName = sinon.stub().resolves(container);
     appLogsHandler = proxyquire('../../ZelBack/src/lib/socketIoHandlers/appLogsHandler', {

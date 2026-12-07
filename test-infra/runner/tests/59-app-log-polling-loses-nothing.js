@@ -333,16 +333,17 @@ describe('a log poll answers at once and loses nothing between polls', function 
       .to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
   });
 
-  it('moves a reader to the end once, and says so, when its container restarts under it, then goes on line by line', async function () {
+  it('goes on across its container restarting under it: the rest of the stopped run, then the new run, none twice and none missed', async function () {
     this.timeout(180000);
     let { cursor } = await poll(undefined, openIdentifier);
     const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
     expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
     const numbered = [];
     let skips = 0;
-    const sinceRestart = () => numbered.slice(numbered.lastIndexOf(1));
+    // The new run numbers its lines from 1 again.
+    const newRun = () => numbered.slice(numbered.indexOf(1));
     const deadline = Date.now() + 90000;
-    while ((skips === 0 || sinceRestart().length < 30) && Date.now() < deadline) {
+    while ((numbered.indexOf(1) === -1 || newRun().length < 30) && Date.now() < deadline) {
       // eslint-disable-next-line no-await-in-loop
       await new Promise((resolve) => { setTimeout(resolve, 250); });
       // eslint-disable-next-line no-await-in-loop
@@ -354,8 +355,12 @@ describe('a log poll answers at once and loses nothing between polls', function 
       });
       ({ cursor } = body);
     }
-    expect(skips, 'the reader was not told it was moved to the new run, or was told more than once').to.equal(1);
-    expect(sinceRestart().slice(0, 30), `the numbered lines of the new run: ${numbered.join(',')}`).to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
+    const stoppedRun = numbered.slice(0, numbered.indexOf(1));
+    expect(skips, `the reader was moved rather than taken on: ${numbered.join(',')}`).to.equal(0);
+    stoppedRun.forEach((n, i) => {
+      if (i) expect(n, `the stopped run's lines out of step: ${numbered.join(',')}`).to.equal(stoppedRun[i - 1] + 1);
+    });
+    expect(newRun().slice(0, 30), `the new run's lines: ${numbered.join(',')}`).to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
   });
 
   // These must hold on a node WITHOUT this change as well as one with it, because
