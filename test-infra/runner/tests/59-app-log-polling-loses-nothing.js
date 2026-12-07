@@ -32,6 +32,12 @@
  * The lines are numbered by the container itself, which is what makes that
  * checkable: a gap and a repeat are both visible in the sequence, and identical
  * lines would hide both.
+ *
+ * A second component writes a long line slowly - longer than docker's 16KB
+ * entry, in pieces 100ms apart - with numbered lines landing inside it on the
+ * other stream, so polls arrive while it is still being written and while lines
+ * of the other stream sit inside it. Each long line is handed over once and
+ * whole, and every numbered line once.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -54,6 +60,10 @@ describe('a log poll answers at once and loses nothing between polls', function 
   const appName = `e2elogpoll${Date.now()}`;
   const component = `${appName}a`;
   const identifier = `${component}_${appName}`;
+  const spreadComponent = `${appName}b`;
+  const spreadIdentifier = `${spreadComponent}_${appName}`;
+  // Longer than docker's 16KB entry, so docker writes it as several entries.
+  const BLOB_BYTES = 40003;
   let holder;
   let auth;
 
@@ -66,9 +76,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
     return match ? Number(match[1]) : null;
   };
 
-  async function poll(cursor) {
+  async function poll(cursor, of = identifier) {
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
-    const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100${query}`, auth.zelidauth);
+    const body = await holder.getAuthed(`/apps/applogpolling/${of}/100${query}`, auth.zelidauth);
     expect(body.status, `applogpolling refused: ${JSON.stringify(body).slice(0, 300)}`).to.equal('success');
     return body;
   }
@@ -104,6 +114,20 @@ describe('a log poll answers at once and loses nothing between polls', function 
         ram: 100,
         hdd: 1,
         repoauth: '',
+      }, {
+        name: spreadComponent,
+        description: 'writes long log lines slowly, numbered lines landing inside them',
+        repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
+        ports: [],
+        domains: [''],
+        environmentParameters: ['LOG_EVERY_MS=100', `LOG_BLOB_BYTES=${BLOB_BYTES}`, 'LOG_BLOB_AFTER=5', 'LOG_BLOB_SPREAD_MS=100'],
+        commands: [],
+        containerPorts: [81],
+        containerData: '/tmp',
+        cpu: 0.1,
+        ram: 100,
+        hdd: 1,
+        repoauth: '',
       }],
     });
 
@@ -111,9 +135,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
     await waitFor(
       async () => {
         const containers = await listAppContainers(holder.container, { all: true });
-        return containers.find((c) => c.name === `flux${identifier}`)?.status?.startsWith('Up');
+        return [identifier, spreadIdentifier].every((id) => containers.find((c) => c.name === `flux${id}`)?.status?.startsWith('Up'));
       },
-      { timeout: 120000, interval: 2000, label: 'the log-writing component is running' },
+      { timeout: 120000, interval: 2000, label: 'both log-writing components are running' },
     );
 
     auth = await authenticate(holder.url, appOwnerKey());
@@ -224,6 +248,45 @@ describe('a log poll answers at once and loses nothing between polls', function 
         ordered[i],
         `a gap between ${ordered[i - 1]} and ${ordered[i]}`,
       ).to.equal(ordered[i - 1] + 1);
+    }
+  });
+
+  it('hands a long line written around the polls over once and whole, and every line inside it once', async function () {
+    this.timeout(120000);
+    const blobOf = (line) => {
+      const match = /blob (\d+) (B+)$/.exec(line);
+      return match ? { n: Number(match[1]), bytes: match[0].length } : null;
+    };
+    let { cursor } = await poll(undefined, spreadIdentifier);
+    const numbered = [];
+    const blobs = [];
+    for (let i = 0; i < 48; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      // eslint-disable-next-line no-await-in-loop
+      const body = await poll(cursor, spreadIdentifier);
+      expect(body.rolledOver, 'docker discarded a line this reader had not read').to.be.false;
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        const blob = blobOf(line);
+        expect(n !== null || blob !== null, `a line neither numbered nor a whole long line: ${line.slice(0, 120)}`).to.equal(true);
+        if (n !== null) numbered.push(n);
+        if (blob) {
+          expect(blob.bytes, `long line ${blob.n} handed over in part`).to.equal(BLOB_BYTES);
+          blobs.push(blob.n);
+        }
+      });
+      ({ cursor } = body);
+    }
+
+    expect(blobs.length, 'fixture: long lines were written while the reader polled').to.be.at.least(3);
+    expect(new Set(blobs).size, `a long line was delivered twice: ${blobs.join(',')}`).to.equal(blobs.length);
+    const steps = blobs.slice(1).map((n, i) => n - blobs[i]);
+    expect(new Set(steps).size, `a long line went missing between: ${blobs.join(',')}`).to.equal(1);
+    expect(new Set(numbered).size, 'a numbered line was delivered twice').to.equal(numbered.length);
+    const ordered = [...numbered].sort((a, b) => a - b);
+    for (let i = 1; i < ordered.length; i += 1) {
+      expect(ordered[i], `a gap between ${ordered[i - 1]} and ${ordered[i]}`).to.equal(ordered[i - 1] + 1);
     }
   });
 
