@@ -115,13 +115,21 @@ describe('fluxdCredentials tests', () => {
       debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
     };
 
-    it('reads the debug log and the chain directory fluxd published, and fluxd as the file\'s owner', async () => {
+    it('reads the debug log, the chain directory and the layout fluxd published, and fluxd as the file\'s owner', async () => {
       await write(JSON.stringify(sorted));
       expect(await fluxdCredentials.readFluxdDirs(file())).to.eql({
         debuglog: '/dat/var/lib/fluxd/log/labnet/debug.log',
         chain: '/dat/var/lib/fluxd/chain/labnet',
+        layout: 'sorted',
         owner: (await fs.stat(file())).uid,
       });
+    });
+
+    it('takes a file that names no layout for the unsorted one', async () => {
+      const unnamed = { ...sorted };
+      delete unnamed.layout;
+      await write(JSON.stringify(unnamed));
+      expect((await fluxdCredentials.readFluxdDirs(file())).layout).to.equal('unsorted');
     });
 
     it('refuses a link in place of the file', async () => {
