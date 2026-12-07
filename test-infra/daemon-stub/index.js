@@ -78,6 +78,8 @@ const nodeStatusOverrides = new Map();
 // does; namesCollateral answers getfluxnodestatus with LOADING_CHAIN and the
 // node's collateral, as a fluxd that reports its status while loading does.
 const rpcFailures = new Map();
+// Decryptions fluxbench refuses: { appName, key (one spec's wrapped key) or null, ip or null }.
+const decryptRefusals = [];
 // ip -> Map(method -> Set(resolve)). A held method does not answer until the suite
 // releases it. Failing an RPC ends the operation waiting on it; holding one keeps
 // that operation open, which is how a suite decides when it is in flight.
@@ -789,10 +791,26 @@ const benchHandlers = {
     rpcport: BENCHD_PORT,
   }),
 
-  decryptrsamessage: () => JSON.stringify({
-    status: 'ok',
-    message: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
-  }),
+  // The known AES key, unless the request matches a refusal (/decrypt-refuse):
+  // then the answer fluxbench gives for a key it cannot unwrap.
+  decryptrsamessage: (params, sourceIp) => {
+    let request = {};
+    try {
+      request = JSON.parse(params[0]);
+    } catch {
+      // not a request a refusal can name
+    }
+    const node = nodeBySourceIp(sourceIp);
+    const ip = node ? node.ip.split(':')[0] : null;
+    const refused = decryptRefusals.some((refusal) => refusal.appName === request.appName
+      && (refusal.key === null || refusal.key === request.message)
+      && (refusal.ip === null || refusal.ip === ip));
+    if (refused) return JSON.stringify({ status: 'error', message: 'Unable to decrypt the key' });
+    return JSON.stringify({
+      status: 'ok',
+      message: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+    });
+  },
 
   // As fluxbench answers on an Arcane node: the same ciphertext for the same
   // identity and message on every node, and none on a node marked not secure.
@@ -1521,6 +1539,19 @@ control.delete('/rpc-hold/all', (req, res) => {
   res.json({ held: false, released });
 });
 
+// Refuse unwrapping an app's key: every spec of it, or the one whose wrapped key
+// is `key`, on every node or on `ip`.
+control.post('/decrypt-refuse', (req, res) => {
+  const { appName, key = null, ip = null } = req.body;
+  if (!appName) return res.status(400).json({ error: 'appName is required' });
+  decryptRefusals.push({ appName, key, ip });
+  return res.json({ refusals: decryptRefusals.length });
+});
+control.delete('/decrypt-refuse', (req, res) => {
+  decryptRefusals.length = 0;
+  res.json({ refusals: 0 });
+});
+
 // Fail `method` for one node `times` times, then answer it as usual.
 control.post('/rpc-fail-method/:ip', (req, res) => {
   const { method, times = 1 } = req.body;
@@ -1780,6 +1811,7 @@ control.post('/reset', (req, res) => {
   rpcFailures.clear();
   rpcMethodFailures.clear();
   releasedFluxdNodes.clear();
+  decryptRefusals.length = 0;
   // Answered, not dropped: a call left waiting on a hold outlives the reset and
   // hangs whatever made it.
   for (const ip of [...rpcHolds.keys()]) releaseHolds(ip);
