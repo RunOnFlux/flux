@@ -679,6 +679,8 @@ describe('appStartupManager tests', () => {
   });
 
   describe('manageAppsOnBoot', () => {
+    // lets the removals boot started in the background run as far as they can
+    const removalsRun = () => new Promise((resolve) => { setImmediate(resolve); });
     describe('on a node that maps through UPnP', () => {
       const KEEP = { machineRebooted: false, downtimeMs: 1000, cleanShutdown: true };
 
@@ -755,21 +757,21 @@ describe('appStartupManager tests', () => {
         expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
       });
 
-      it('is met once boot decides to remove every app, while it removes them', async () => {
+      it('is met, and boot settles, once boot decides to remove every app, each held until its removal ends', async () => {
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
         let removed;
         const removing = new Promise((resolve) => {
           appUninstallerStub.removeAppLocally.callsFake(() => { resolve(); return new Promise((done) => { removed = done; }); });
         });
 
-        const boot = appStartupManager.manageAppsOnBoot(EXPIRED);
+        expect(await appStartupManager.manageAppsOnBoot(EXPIRED)).to.equal('locationsExpired');
         await removing;
 
-        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on the removals').to.equal(true);
-        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
+        expect(globalStateStub.bootContainerStateSettled, 'boot waited on the removals').to.equal(true);
+        expect(globalStateStub.departingApps.has('app1'), 'not held while it is removed').to.equal(true);
         removed('removed');
-        await boot;
-        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+        await removalsRun();
+        expect(globalStateStub.departingApps.has('app1')).to.equal(false);
       });
 
       [
@@ -784,6 +786,7 @@ describe('appStartupManager tests', () => {
           globalStateStub.waitForBootAppsDecided().then(() => { departingWhenDecided = globalStateStub.departingApps.has('app1'); });
 
           await appStartupManager.manageAppsOnBoot(context);
+          await removalsRun();
 
           expect(departingWhenDecided, 'the decision was known before the app was held').to.equal(true);
           sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
@@ -798,24 +801,42 @@ describe('appStartupManager tests', () => {
           dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [] : [{ name: 'AppA' }]));
         };
 
-        it('is met once boot decides to remove it, while it removes it, telling the network nothing', async () => {
+        it('is removed once boot has settled, held as departing until its removal ends, telling the network nothing', async () => {
           arrangeLapsed();
           let removed;
           const removing = new Promise((resolve) => {
             appUninstallerStub.removeAppLocally.callsFake(() => { resolve(); return new Promise((done) => { removed = done; }); });
           });
 
-          const boot = appStartupManager.manageAppsOnBoot(KEEP);
+          expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
           await removing;
 
-          expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on the removal').to.equal(true);
+          expect(globalStateStub.bootContainerStateSettled, 'boot waited on the removal').to.equal(true);
           expect(globalStateStub.departingApps.has('AppA'), 'not held as departing while it is removed').to.equal(true);
-          expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
           removed('removed');
-          expect(await boot).to.equal('reconciled');
+          await removalsRun();
           sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
           expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
           expect(appReconcilerStub.enqueue.called, 'an app with no valid location was started').to.equal(false);
+        });
+
+        it('stays held as departing while its removal runs past the removal deadline, until the removal ends', async () => {
+          const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          try {
+            arrangeLapsed();
+            let removed;
+            appUninstallerStub.removeAppLocally.callsFake(() => new Promise((done) => { removed = done; }));
+
+            await appStartupManager.manageAppsOnBoot(KEEP);
+            await clock.tickAsync(config.fluxapps.appRemovalDeadlineMs + 1);
+
+            expect(globalStateStub.departingApps.has('AppA'), 'released while its removal still runs').to.equal(true);
+            removed('removed');
+            await clock.tickAsync(0);
+            expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
+          } finally {
+            clock.restore();
+          }
         });
 
         it('is handed to be finished, never started, when its removal does not finish', async () => {
@@ -823,6 +844,7 @@ describe('appStartupManager tests', () => {
           appUninstallerStub.removeAppLocally.resolves('failed');
 
           expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
+          await removalsRun();
 
           sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, false);
           expect(appReconcilerStub.enqueue.called, 'an app boot could not remove was started').to.equal(false);
@@ -842,6 +864,7 @@ describe('appStartupManager tests', () => {
             appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'AppA' }, { name: 'AppB' }] });
 
             expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('appsUndecided');
+            await removalsRun();
 
             sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'AppA');
             expect(globalStateStub.departingApps.has('AppA'), 'still held as departing once removed').to.equal(false);
@@ -911,14 +934,21 @@ describe('appStartupManager tests', () => {
         expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
       });
 
-      it('are the installed apps\' once boot has removed them all', async () => {
+      it('are declared once boot decides to remove them all, with every app held as departing', async () => {
         upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+        let removed;
+        appUninstallerStub.removeAppLocally.returns(new Promise((done) => { removed = done; }));
+        let departingWhenDeclared = null;
+        portManagerStub.declareInstalledAppsPorts.callsFake(async () => { departingWhenDeclared = globalStateStub.departingApps.has('app1'); });
 
         await appStartupManager.manageAppsOnBoot(EXPIRED);
+        await removalsRun();
 
         sinon.assert.calledOnce(portManagerStub.declareInstalledAppsPorts);
-        expect(portManagerStub.declareInstalledAppsPorts.firstCall.calledAfter(appUninstallerStub.removeAppLocally.lastCall)).to.equal(true);
+        expect(departingWhenDeclared, 'declared with an app being removed not held').to.equal(true);
+        removed('removed');
+        await removalsRun();
       });
 
       it('are the installed apps\' when boot leaves them to an out-of-service hold', async () => {
@@ -1062,6 +1092,7 @@ describe('appStartupManager tests', () => {
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('notConfirmed');
+      await removalsRun();
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
       sinon.assert.notCalled(globalStateStub.waitForDbReady);
@@ -1072,26 +1103,27 @@ describe('appStartupManager tests', () => {
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('nodeDos');
+      await removalsRun();
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
       sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Node DOS - removing app1/);
       sinon.assert.notCalled(globalStateStub.waitForDbReady);
     });
 
-    it('moves past an app whose removal does not return within the deadline, and boot still settles', async () => {
+    it('settles at once, and moves past an app whose removal does not return within the deadline, the app held while it runs', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'stuck' }, { name: 'next' }] });
         appUninstallerStub.removeAppLocally.withArgs('stuck').returns(new Promise(() => {}));
 
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false });
+        await appStartupManager.manageAppsOnBoot({ machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false });
+        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
         await clock.tickAsync(config.fluxapps.appRemovalDeadlineMs - 1);
         sinon.assert.neverCalledWith(appUninstallerStub.removeAppLocally, 'next');
         await clock.tickAsync(1);
-        await boot;
 
         sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'next');
-        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+        expect(globalStateStub.departingApps.has('stuck'), 'released while its removal still runs').to.equal(true);
       } finally {
         clock.restore();
       }
@@ -1120,6 +1152,7 @@ describe('appStartupManager tests', () => {
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       await appStartupManager.manageAppsOnBoot({ machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false });
+      await removalsRun();
 
       sinon.assert.calledOnce(appSliceStub.stopEmptySlices);
       sinon.assert.callOrder(appSliceStub.stopEmptySlices, appUninstallerStub.removeAppLocally);
@@ -1172,6 +1205,7 @@ describe('appStartupManager tests', () => {
       });
 
       await appStartupManager.manageAppsOnBoot(bootContext);
+      await removalsRun();
 
       expect(appUninstallerStub.removeAppLocally.calledTwice).to.be.true;
       expect(appUninstallerStub.removeAppLocally.firstCall.args[0]).to.equal('app1');
@@ -1188,6 +1222,7 @@ describe('appStartupManager tests', () => {
       });
 
       expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('locationsExpired');
+      await removalsRun();
 
       expect(appUninstallerStub.removeAppLocally.calledOnce).to.be.true;
     });

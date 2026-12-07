@@ -613,7 +613,7 @@ async function declareOnceReadable(names) {
       // eslint-disable-next-line no-await-in-loop
       const { apps, unreadable } = await module.exports.installedAppsWithPorts();
       // eslint-disable-next-line no-await-in-loop
-      const declared = await declareAppPorts(apps.filter((app) => pending.has(app.name)));
+      const declared = await declareAppPorts(apps.filter((app) => pending.has(app.name) && !globalState.departingApps.has(app.name)));
       if (declared.length && !upnpd.connection() && upnpService.isUPNP()) mapDeclaredPorts(declared);
       const stillUnreadable = new Set(unreadable.map((spec) => spec.name));
       pending = new Set([...pending].filter((name) => stillUnreadable.has(name)));
@@ -630,7 +630,8 @@ async function declareInstalledAppsPorts() {
     // specification does not read (an enterprise one, before fluxbenchd can decrypt
     // it) holds no boot: its ports are declared once it reads.
     const { apps, unreadable } = await untilSucceeds('Reading the installed apps\' ports', () => module.exports.installedAppsWithPorts());
-    const declared = await declareAppPorts(apps);
+    // an app being removed releases its own ports
+    const declared = await declareAppPorts(apps.filter((app) => !globalState.departingApps.has(app.name)));
     if (throughUpnpd) await upnpd.openDesired();
     else if (upnpService.isUPNP()) mapDeclaredPorts(declared);
     if (unreadable.length) {

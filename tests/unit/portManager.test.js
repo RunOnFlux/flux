@@ -821,6 +821,17 @@ describe('portManager tests', () => {
       sinon.assert.notCalled(portReconciler.want);
     });
 
+    it('wants no port of an app being removed, which releases its own', async () => {
+      globalState.departingApps.enter('App2');
+      try {
+        await portManager.declareInstalledAppsPorts();
+      } finally {
+        globalState.departingApps.leave('App2');
+      }
+
+      expect(portReconciler.declare.getCalls().map((call) => call.args)).to.deep.equal([[30001, 'Flux_App_App1']]);
+    });
+
     it('maps the ports it wanted after it resolves, each while still wanted, without waiting on them', async () => {
       let answer;
       portReconciler.keep.returns(new Promise((resolve) => { answer = resolve; }));

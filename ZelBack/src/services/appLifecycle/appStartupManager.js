@@ -378,25 +378,61 @@ async function holdAllDeparting() {
 }
 
 /**
- * Removes each app boot held as departing, and ends its hold.
+ * A removal that ends the departing hold boot put on its app when the removal
+ * itself ends, however long after the removal deadline that is.
+ * @param {Function} remove Removes one app, called as removeAppLocally is.
+ * @returns {Function} Called as removeAppLocally is.
+ */
+function releasedWhenRemoved(remove) {
+  return async function removeAndRelease(name, ...args) {
+    try {
+      return await remove(name, ...args);
+    } finally {
+      globalState.departingApps.leave(name);
+    }
+  };
+}
+
+/**
+ * Removes each app boot held as departing, one after another. Each removal is
+ * waited on for at most the removal deadline, so one that never returns holds up
+ * no app after it, and its app stays held until the removal ends.
  * @param {string[]} names
  * @param {string} reason
  * @param {Function} [remove] Removes one app, called as removeAppLocally is.
  * @returns {Promise<void>}
  */
 async function removeDeparting(names, reason, remove = appUninstaller.removeAppLocally) {
+  const removeAndRelease = releasedWhenRemoved(remove);
   for (const name of names) {
     log.warn(`REMOVAL REASON: ${reason} - removing ${name}`);
     try {
-      // One removal that never returns must not hold boot, or every app after it.
       // eslint-disable-next-line no-await-in-loop
-      const outcome = await nodeStatusMonitor.removeWithinDeadline(remove, name);
-      if (outcome === TIMED_OUT) log.error(`appStartupManager - ${name} was not removed within ${config.fluxapps.appRemovalDeadlineMs / 1000}s, moving on`);
-      else if (outcome === nodeStatusMonitor.STILL_REMOVING) log.warn(`appStartupManager - ${name} is still being removed, moving on`);
-    } finally {
-      globalState.departingApps.leave(name);
+      const outcome = await nodeStatusMonitor.removeWithinDeadline(removeAndRelease, name);
+      if (outcome === TIMED_OUT) {
+        log.error(`appStartupManager - ${name} was not removed within ${config.fluxapps.appRemovalDeadlineMs / 1000}s, moving on; it stays held until its removal ends`);
+        fluxEventBus.publish('boot:removalPastDeadline', { name });
+      } else if (outcome === nodeStatusMonitor.STILL_REMOVING) {
+        // the removal already running holds the app itself
+        globalState.departingApps.leave(name);
+        log.warn(`appStartupManager - ${name} is still being removed, moving on`);
+      }
+    } catch (error) {
+      log.error(`appStartupManager - ${name} was not removed: ${error.message}`);
     }
   }
+}
+
+/**
+ * Carries out boot's decision to remove these apps, held as departing, without
+ * boot waiting for it.
+ * @param {string[]} names
+ * @param {string} reason
+ * @param {Function} [remove] Removes one app, called as removeAppLocally is.
+ * @returns {void}
+ */
+function removeInBackground(names, reason, remove) {
+  removeDeparting(names, reason, remove).catch((error) => log.error(`appStartupManager - removals at boot: ${error.message}`));
 }
 
 /**
@@ -422,7 +458,8 @@ const OUT_OF_SERVICE = Symbol('outOfService');
  * of service, at any point of this, is left to the removal the hold starts
  * (nodeStatusMonitor.initialize): boot removes nothing for it and starts nothing.
  * Boot's deadline is met once boot decides, before the decision is carried out.
- * Boot settles however it ends.
+ * The apps it removes are removed in the background, each held as departing
+ * until its removal ends. Boot settles however it ends.
  * @param {object} bootContext AppSyncOrchestrator.readBootContext
  * @returns {Promise<'outOfService'|'locationsExpired'|'notConfirmed'|'nodeDos'|'reconciled'|'appsUndecided'>}
  *   What boot decided for the apps, as boot:settled publishes it.
@@ -458,7 +495,7 @@ async function manageAppsOnBoot(bootContext) {
   const removeAll = async (outcome, reason) => {
     const leaving = await holdAllDeparting();
     decide(outcome);
-    await removeDeparting(leaving, reason);
+    removeInBackground(leaving, reason);
     return decision;
   };
   try {
@@ -539,7 +576,7 @@ async function manageAppsOnBoot(bootContext) {
     }
     decide('reconciled');
     // The network has dropped this node's record of each, so the removal tells it nothing.
-    await removeDeparting(leaving, 'No valid location record for this node at boot', bootKeptApps.removeAppBootMayNotStart);
+    removeInBackground(leaving, 'No valid location record for this node at boot', bootKeptApps.removeAppBootMayNotStart);
     // Re-apply app-to-app network links (networkWith token in the description),
     // in case docker did not restore a secondary network membership across the
     // reboot. The apps boot keeps start once boot settles, after this.
