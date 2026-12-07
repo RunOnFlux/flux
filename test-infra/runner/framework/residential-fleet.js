@@ -16,6 +16,7 @@ import {
   waitForPeerThreshold, waitFor,
 } from './wait.js';
 import { retireApp, waitForLocationTable } from './reconciler-suite.js';
+import { listAppContainers } from './container.js';
 import {
   derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PON_SPEED_MULTIPLIER, PRODUCTION_LOCATION_EXPIRIES,
 } from './coupled-knobs.js';
@@ -249,7 +250,7 @@ export async function expectHoldsOnly(env, node, appName) {
  */
 export async function whenGone(env, nodeIndex, appName, timeout) {
   await waitFor(async () => {
-    const installed = await env.clients[nodeIndex - 1].get('/apps/installedapps');
+    const installed = await env.clients[nodeIndex - 1].installedApps();
     return !installed.data.map((a) => a.name).includes(appName);
   }, { timeout, label: `node ${nodeIndex} hands ${appName} back` });
   return Date.now();
@@ -275,19 +276,14 @@ export async function elapseSettleWindow(nodeIndex) {
 }
 
 /**
- * The component names a node is running, read through a path that THROWS on an
- * unreadable answer rather than returning an empty list.
- *
- * The client returns the PARSED BODY, so the list is at res.data. An "X is
- * absent" assertion over a list that comes back empty whenever the read fails
- * cannot fail at all - which is exactly how the stand-down assertion passed
- * while the node was still writing.
+ * The names of the containers running on a node, read from its docker now.
+ * Throws when docker cannot be read, so an "X is absent" assertion cannot pass
+ * on an empty answer.
  */
 export async function runningComponents(env, nodeIndex) {
-  const res = await env.clients[nodeIndex - 1].get('/apps/listrunningapps');
-  const list = res?.status === 'success' ? res.data : null;
-  if (!Array.isArray(list)) throw new Error(`listrunningapps unreadable: ${JSON.stringify(res)?.slice(0, 200)}`);
-  return list.flatMap((a) => a.Names || []).map((n) => n.replace(/^\//, ''));
+  return (await listAppContainers(env.clients[nodeIndex - 1].container))
+    .filter((container) => container.status?.startsWith('Up'))
+    .map((container) => container.name);
 }
 
 // Node 1 is the node under test: on a residential connection from the moment

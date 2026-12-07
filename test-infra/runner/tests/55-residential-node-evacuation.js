@@ -149,32 +149,33 @@ describe('Residential node evacuation', function () {
 
   it('stops taking new apps the moment attestation is withdrawn, deleting nothing', async function () {
     this.timeout(300000);
+    const client = env.clients[TARGET - 1];
+    const anchor = client.getLastEventId();
     await setSystemSecure(subnet.nodeIp(TARGET), false);
-    await waitForSpawnerBlocked(env.clients[TARGET - 1], 'placement_hold', 120000);
+    await client.waitForEvent('placementHold:set', (d) => d.owner === 'residentialDos', 60000, { afterId: anchor });
+    // The node says so: the staging an operator reads in /flux/info.
+    await client.waitForEvent('residential:staging', (d) => d.staging === 'HOLD', 60000, { afterId: anchor });
 
-    const info = await env.clients[TARGET - 1].get('/flux/info');
-    expect(info.data.flux.dos.dosState).to.be.below(100);
-    expect(info.data.flux.dosStaging).to.equal('HOLD');
-    const installed = await env.clients[TARGET - 1].get('/apps/installedapps');
+    expect(client.getEventBuffer().filter((e) => e.id > anchor && e.event === 'dos:changed' && e.data.dosState >= 100),
+      'the hold put the node into DOS').to.be.empty;
+    const installed = await client.installedApps();
     expect(installed.data.map((a) => a.name)).to.include('residentapp');
   });
 
   it('hands the app back once the settling window has passed', async function () {
     this.timeout(600000);
     expect(await dbClient(TARGET).residentialMarker(), 'the settling window should be running').to.not.be.null;
+    const client = env.clients[TARGET - 1];
+    const served = client.getLastEventId();
     await elapseSettleWindow(TARGET);
 
     // The stage moves when the window is served, before any app has moved.
-    await waitFor(async () => {
-      const staged = await env.clients[TARGET - 1].get('/flux/info');
-      return staged?.data?.flux?.dosStaging === 'EVACUATE';
-    }, { timeout: 120000, interval: 2000, label: 'the node reports it is evacuating' });
-    const stillHeld = await env.clients[TARGET - 1].get('/apps/installedapps');
+    await client.waitForEvent('residential:staging', (d) => d.staging === 'EVACUATE', 60000, { afterId: served });
+    const stillHeld = await client.installedApps();
     expect(stillHeld.data.map((a) => a.name), 'the stage moved only after the app had gone').to.include('residentapp');
 
     // The app goes, and only then does DOS land: both read from one event
     // stream, whose ids are ordered.
-    const client = env.clients[TARGET - 1];
     const anchor = client.getLastEventId();
     const removed = () => client.getEventBuffer()
       .find((e) => e.id > anchor && e.event === 'app:removed' && e.data?.name === 'residentapp');
@@ -202,19 +203,19 @@ describe('Residential node evacuation', function () {
 
   it('goes into DOS only once it holds nothing', async function () {
     this.timeout(300000);
-    await waitFor(async () => (await env.clients[TARGET - 1].get('/apps/installedapps')).data.length === 0,
+    const client = env.clients[TARGET - 1];
+    await waitFor(async () => (await client.installedApps()).data.length === 0,
       { timeout: 240000, label: 'node 1 empties' });
-    await waitFor(async () => (await env.clients[TARGET - 1].get('/flux/info')).data.flux.dos.dosState >= 100,
-      { timeout: 120000, label: 'node 1 enters DOS after emptying' });
-    const info = await env.clients[TARGET - 1].get('/flux/info');
-    expect(info.data.flux.dos.dosMessage).to.contain('Residential node not running ArcaneOS');
+    const dos = await client.waitForEvent('dos:changed', (d) => d.dosState >= 100, 120000);
+    expect(dos.data.dosMessage).to.contain('Residential node not running ArcaneOS');
   });
 
   it('releases the node the moment it becomes attested', async function () {
     this.timeout(300000);
+    const client = env.clients[TARGET - 1];
+    const anchor = client.getLastEventId();
     await setSystemSecure(subnet.nodeIp(TARGET), true);
-    await waitFor(async () => (await env.clients[TARGET - 1].get('/flux/info')).data.flux.dos.dosState < 100,
-      { timeout: 120000, label: 'node 1 leaves DOS once attested' });
+    await client.waitForEvent('dos:changed', (d) => d.dosState < 100, 60000, { afterId: anchor });
     // The settling window goes with the verdict: a node that loses attestation
     // again serves a whole window.
     await waitFor(async () => (await dbClient(TARGET).residentialMarker()) === null,
@@ -256,7 +257,7 @@ describe('Residential node evacuation', function () {
       .filter((e) => e.id < verdict.id);
     expect(considered, 'no pass wanted worldapp before the gate refused it').to.not.be.empty;
     expect(verdict.data.detail).to.contain('fluxworldapp_worldapp');
-    const installed = await client.get('/apps/installedapps');
+    const installed = await client.installedApps();
     expect(installed.data.map((a) => a.name)).to.include('worldapp');
   });
 

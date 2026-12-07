@@ -159,7 +159,7 @@ describe('2107: residential evacuation, standing down as the elected primary', f
       await startTicker();
 
       expect(unknownRefusal().data.detail).to.contain('cannot say who is primary');
-      const installed = await client.get('/apps/installedapps');
+      const installed = await client.installedApps();
       expect(installed.data.map((a) => a.name)).to.include('lockedapp');
     } finally {
       await endFdmOutage();

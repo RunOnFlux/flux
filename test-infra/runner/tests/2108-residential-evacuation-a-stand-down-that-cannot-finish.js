@@ -91,7 +91,7 @@ describe('2108: residential evacuation, a stand-down that cannot finish', functi
     const owned = Array.from({ length: turnOf(released().id) - stoodDownTurn - 1 }, (_, i) => stoodDownTurn + 1 + i)
       .filter((turn) => ownsTurn(turnHoldersOf(fleetNodes(env)), turnHoldersOf([TARGET])[0], turn));
     expect(owned, 'released before it owned a whole turn').to.not.be.empty;
-    const installed = await client.get('/apps/installedapps');
+    const installed = await client.installedApps();
     expect(installed.data.map((a) => a.name)).to.include('releaseapp');
   });
 
