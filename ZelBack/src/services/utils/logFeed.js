@@ -8,10 +8,12 @@
  * numbered here as they end, and a reader's position is a number in that sequence:
  * the next read hands over every line after it, exactly.
  *
- * A feed is named by an id of its own. One whose container stopped is read to its
- * end, and replaced once the container runs again. One closed (the stream failed,
- * nobody read it for FEED_IDLE_MS, FluxOS restarted) is gone. A position in either
- * names nothing in the feed that replaces it.
+ * A feed is named by an id of its own. A position in it stays good until the feed
+ * has gone FEED_IDLE_MS without being read or followed: that is the retention the
+ * node keeps, whatever a reader's own pace. One whose container stopped is read to
+ * its end, and replaced once the container runs again. One closed (its retention
+ * passed, the stream failed, FluxOS restarted) is gone. A position in either names
+ * nothing in the feed that replaces it, and its reader is told (`skipped`).
  */
 const crypto = require('node:crypto');
 const LogFrameDecoder = require('./logFrameDecoder');
@@ -24,8 +26,8 @@ const OPEN_ENTRIES = 5000;
 const KEPT_LINES = 5000;
 const KEPT_CHARACTERS = 8 * 1024 * 1024;
 
-/** A feed nobody has read for this long is closed. */
-const FEED_IDLE_MS = 60 * 1000;
+/** How long a feed outlives its last use: a read, or a follower letting it go. */
+const FEED_IDLE_MS = 5 * 60 * 1000;
 
 /** How long a read of a feed just opened waits for docker's first lines. */
 const FIRST_LINES_WAIT_MS = 1000;
@@ -41,7 +43,40 @@ function closeFeed(containerId, feed) {
   if (feeds.get(containerId) === feed) feeds.delete(containerId);
 }
 
-function keep(feed, lines) {
+/**
+ * A feed nobody follows is closed FEED_IDLE_MS after its last use.
+ * @param {string} containerId
+ * @param {object} feed
+ */
+function closeWhenIdle(containerId, feed) {
+  clearTimeout(feed.idle);
+  if (feed.closed || feed.followers.size) return;
+  const left = (feed.readAt ?? -Infinity) + FEED_IDLE_MS - Date.now();
+  if (left <= 0) {
+    closeFeed(containerId, feed);
+    return;
+  }
+  feed.idle = setTimeout(() => closeWhenIdle(containerId, feed), left);
+  feed.idle.unref?.();
+}
+
+/**
+ * Tells each follower, without one follower's failure reaching the stream or another.
+ * @param {object} feed
+ * @param {string} event
+ * @param {...*} args
+ */
+function tell(feed, event, ...args) {
+  feed.followers.forEach((follower) => {
+    try {
+      follower[event]?.(...args);
+    } catch (error) {
+      log.error(`logFeed: a follower's ${event}: ${error.message}`);
+    }
+  });
+}
+
+function keep(feed, lines, truncated) {
   for (let i = 0; i < lines.length; i += 1) {
     feed.lines.push(lines[i]);
     feed.characters += lines[i].length;
@@ -58,6 +93,7 @@ function keep(feed, lines) {
   }
   feed.arrived.forEach((resolve) => resolve());
   feed.arrived.clear();
+  if (lines.length || truncated) tell(feed, 'onLines', lines, feed.next - 1, truncated);
 }
 
 /**
@@ -77,6 +113,9 @@ function openFeed(containerId, container) {
     first: 1,
     next: 1,
     arrived: new Set(),
+    followers: new Set(),
+    // When a reader last read it or a follower let it go, in ms.
+    readAt: null,
     closed: false,
     ended: false,
     idle: null,
@@ -99,19 +138,21 @@ function openFeed(containerId, container) {
     feed.stream = stream;
     stream.on('data', (chunk) => {
       try {
-        keep(feed, decoder.push(chunk));
+        keep(feed, decoder.push(chunk), decoder.takeTruncated());
       } catch (error) {
         log.error(`logFeed: ${containerId}: ${error.message}`);
       }
     });
     stream.on('end', () => {
-      keep(feed, decoder.flush());
+      keep(feed, decoder.flush(), decoder.takeTruncated());
       feed.ended = true;
       stream.destroy();
+      tell(feed, 'onEnd');
     });
     stream.on('error', (error) => {
       log.error(`logFeed: ${containerId}: ${error.message}`);
       closeFeed(containerId, feed);
+      tell(feed, 'onError', error);
     });
   }, (error) => {
     closeFeed(containerId, feed);
@@ -144,9 +185,8 @@ async function read(containerId, container, { position, lineCount, maxLines }) {
   }
   const opening = !feed;
   if (opening) feed = openFeed(containerId, container);
-  clearTimeout(feed.idle);
-  feed.idle = setTimeout(() => closeFeed(containerId, feed), FEED_IDLE_MS);
-  feed.idle.unref?.();
+  feed.readAt = Date.now();
+  closeWhenIdle(containerId, feed);
   await feed.opened;
   if (opening && feed.next === 1 && !feed.ended) {
     await new Promise((resolve) => {
@@ -185,8 +225,65 @@ async function read(containerId, container, { position, lineCount, maxLines }) {
   };
 }
 
+/**
+ * Follow a container's feed: `onLines(lines, seq, truncated)` with each batch of
+ * lines as they end, the number of the last of them and the characters cut from
+ * them; `onEnd()` once the container has stopped; `onError(error)` if the stream
+ * fails. A feed whose container has stopped is replaced. A feed with a follower is
+ * not closed for being idle.
+ *
+ * `unfollow` is handed back at once, so a follower can let go while the feed is
+ * still opening.
+ *
+ * @param {string} containerId
+ * @param {object} container A dockerode container.
+ * @param {{last: number, onLines: Function, onEnd: Function, onError: Function}} follower
+ * @returns {{ready: Promise<{feed: string, lines: string[], seq: number, ended: boolean}>, unfollow: function(): void}}
+ *   `ready` once the feed is open: its last `last` lines and the number of the
+ *   last of them, after which `onLines` carries on.
+ */
+function follow(containerId, container, follower) {
+  let feed = feeds.get(containerId);
+  if (feed?.ended) {
+    closeFeed(containerId, feed);
+    feed = null;
+  }
+  if (!feed) feed = openFeed(containerId, container);
+  clearTimeout(feed.idle);
+  const following = feed;
+  // Counted at once, so the feed is not closed for being idle while it opens.
+  const opening = {};
+  following.followers.add(opening);
+  let gone = false;
+  const unfollow = () => {
+    gone = true;
+    const held = following.followers.delete(follower);
+    following.followers.delete(opening);
+    if (held) following.readAt = Date.now();
+    closeWhenIdle(containerId, following);
+  };
+  const ready = following.opened.then(() => {
+    if (gone) throw new Error('No longer following');
+    // The lines kept so far and the follower's place among the followers are
+    // taken together, so no line is in both and none in neither.
+    following.followers.delete(opening);
+    following.followers.add(follower);
+    return {
+      feed: following.id,
+      lines: follower.last > 0 ? following.lines.slice(-follower.last) : [],
+      seq: following.next - 1,
+      ended: following.ended || following.closed,
+    };
+  }, (error) => {
+    unfollow();
+    throw error;
+  });
+  return { ready, unfollow };
+}
+
 module.exports = {
   read,
+  follow,
   feeds,
   OPEN_ENTRIES,
   KEPT_LINES,

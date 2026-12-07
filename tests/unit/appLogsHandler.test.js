@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const { EventEmitter } = require('events');
 const proxyquire = require('proxyquire');
 const LogFrameDecoder = require('../../ZelBack/src/services/utils/logFrameDecoder');
+const logFeed = require('../../ZelBack/src/services/utils/logFeed');
 
 const { expect } = chai;
 
@@ -86,6 +87,8 @@ describe('appLogsHandler tests', () => {
   afterEach(() => {
     appLogsHandler.feeds.forEach((feed) => clearInterval(feed.timer));
     appLogsHandler.feeds.clear();
+    logFeed.feeds.forEach((feed) => clearTimeout(feed.idle));
+    logFeed.feeds.clear();
     sinon.restore();
   });
 
@@ -159,6 +162,30 @@ describe('appLogsHandler tests', () => {
     });
   });
 
+  describe('the position each batch names', () => {
+    it('is the feed\'s number of its last line, from which a poll goes on exactly', async () => {
+      const logCursor = require('../../ZelBack/src/services/utils/logCursor');
+      const clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      try {
+        const socket = makeSocket('s1', makeNamespace());
+        appLogsHandler(socket);
+        await subscribe(socket);
+        logStream.emit('data', Buffer.concat([frame('one\n'), frame('two\n', 2)]));
+        clock.tick(appLogsHandler.BATCH_MS);
+        const batch = emitted.find((e) => e.event === 'logs').payload;
+        expect(batch.lines).to.deep.equal(['one', 'two']);
+        const position = logCursor.decode(batch.cursor);
+        expect(position).to.include({ seq: 2 });
+        logStream.emit('data', frame('three\n'));
+        const polled = await logFeed.read(container.id, container, { position, lineCount: 100, maxLines: 5000 });
+        expect(polled.lines).to.deep.equal(['three']);
+        expect(polled.skipped).to.equal(false);
+      } finally {
+        clock.restore();
+      }
+    });
+  });
+
   describe('the stream is shared', () => {
     it('opens one docker stream however many viewers subscribe', async () => {
       const nsp = makeNamespace();
@@ -181,25 +208,32 @@ describe('appLogsHandler tests', () => {
 
       const opts = container.logs.firstCall.args[0];
       expect(opts.follow, 'a poll is not what this is').to.be.true;
-      expect(opts.tail, 'follow without a tail reads the whole file to establish').to.equal(appLogsHandler.BACKFILL_ENTRIES);
+      expect(opts.tail, 'follow without a tail reads the whole file to establish').to.equal(logFeed.OPEN_ENTRIES);
       expect(opts.timestamps).to.be.true;
     });
 
-    it('keeps the stream while any viewer remains and closes it when the last leaves', async () => {
-      const nsp = makeNamespace();
-      const a = makeSocket('s1', nsp);
-      const b = makeSocket('s2', nsp);
-      appLogsHandler(a); appLogsHandler(b);
-      await subscribe(a);
-      await subscribe(b);
+    it('keeps the stream while any viewer remains, and for the retention once the last leaves', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const nsp = makeNamespace();
+        const a = makeSocket('s1', nsp);
+        const b = makeSocket('s2', nsp);
+        appLogsHandler(a); appLogsHandler(b);
+        await subscribe(a);
+        await subscribe(b);
 
-      await a.fire('disconnect');
-      expect(logStream.destroy.called, 'one viewer leaving is not the last').to.be.false;
-      expect(appLogsHandler.feeds.has('abc123')).to.be.true;
+        await a.fire('disconnect');
+        expect(logStream.destroy.called, 'one viewer leaving is not the last').to.be.false;
+        expect(appLogsHandler.feeds.has('abc123')).to.be.true;
 
-      await b.fire('disconnect');
-      expect(logStream.destroy.called, 'nothing is reading what the daemon is sending').to.be.true;
-      expect(appLogsHandler.feeds.has('abc123')).to.be.false;
+        await b.fire('disconnect');
+        expect(appLogsHandler.feeds.has('abc123')).to.be.false;
+        expect(logStream.destroy.called, 'a reader going on by polling from the stream\'s position finds it').to.be.false;
+        clock.tick(logFeed.FEED_IDLE_MS);
+        expect(logStream.destroy.called, 'nothing is reading what the daemon is sending').to.be.true;
+      } finally {
+        clock.restore();
+      }
     });
 
     it('releases the feed when a viewer unsubscribes without disconnecting', async () => {
@@ -509,10 +543,10 @@ describe('appLogsHandler tests', () => {
         appLogsHandler.feeds.size,
         'a feed the disconnect cannot name keeps a departed subscriber and nothing can close it',
       ).to.equal(0);
-      expect(
-        streams.filter((stream) => !stream.destroyed),
-        'a docker follow stream, its interval and its decoding running for nobody',
-      ).to.be.empty;
+      logFeed.feeds.forEach((feed) => {
+        expect(feed.followers.size, 'a docker follow stream held for nobody past its retention').to.equal(0);
+        expect(feed.idle, 'nothing closes it once its retention passes').to.not.equal(null);
+      });
     });
 
     it('opens one stream for one container asked for twice in the same tick', async () => {
@@ -624,8 +658,11 @@ describe('appLogsHandler tests', () => {
 
       await a.fire('disconnect');
       await b.fire('disconnect');
-
-      expect(streams.filter((stream) => !stream.destroyed), 'a stream nothing holds cannot ever be closed').to.be.empty;
+      logFeed.feeds.forEach((feed) => {
+        expect(feed.followers.size, 'a stream nothing holds cannot ever be closed').to.equal(0);
+        expect(feed.idle, 'nothing closes it once its retention passes').to.not.equal(null);
+      });
+      expect(streams, 'a second stream was opened').to.have.lengthOf(1);
     });
 
     it('hands a viewer that arrives afterwards each line once', async () => {
@@ -643,12 +680,11 @@ describe('appLogsHandler tests', () => {
       await a.fire('disconnect');
       await b.fire('disconnect');
 
+      // Within the retention, so it joins the stream the two left.
       const late = makeSocket('s3', nsp);
       appLogsHandler(late);
-      const alone = late.fire('subscribe', 'zelidauth', 'fluxcomp_myapp');
-      await until(() => resolvers.length > 0);
-      answerDaemon();
-      await alone;
+      await late.fire('subscribe', 'zelidauth', 'fluxcomp_myapp');
+      expect(container.logs.callCount, 'a second stream was opened').to.equal(1);
 
       // The daemon sends the line down every stream it still has open.
       streams.forEach((stream) => stream.emit('data', frame('one-line\n')));
@@ -946,11 +982,13 @@ describe('appLogsHandler tests', () => {
         return stream;
       });
 
+      // The container stops, which ends the stream, and the next viewer opens one
+      // on its next run.
       const nsp = makeNamespace();
       const first = makeSocket('s1', nsp);
       appLogsHandler(first);
       await subscribe(first);
-      await first.fire('disconnect');
+      streams[0].emit('end');
 
       const second = makeSocket('s2', nsp);
       appLogsHandler(second);

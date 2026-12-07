@@ -157,8 +157,74 @@ describe('logFeed', () => {
     expect(behind.lines).to.have.lengthOf(feed.lines.length);
   });
 
-  it('closes a feed nobody has read for a minute', async () => {
-    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  describe('following', () => {
+    const follower = (got) => ({
+      last: 2, onLines: (lines, seq) => got.push({ lines: lines.map(textOf), seq }), onEnd: () => got.push('end'),
+    });
+
+    it('opens with the last lines and their number, then each batch as it ends, and the end', async () => {
+      const got = [];
+      await firstRead([line(1, 'a'), line(1, 'b'), line(2, 'c')]);
+      const opened = await logFeed.follow('c1', container, follower(got)).ready;
+      streams[0].write(line(1, 'd'));
+      await turn();
+      streams[0].end();
+      await turn();
+      expect(opened.lines.map(textOf)).to.deep.equal(['b', 'c']);
+      expect(opened.seq).to.equal(3);
+      expect(got).to.deep.equal([{ lines: ['d'], seq: 4 }, 'end']);
+    });
+
+    it('hands a poll every line after the number a follower was given, once', async () => {
+      const got = [];
+      await firstRead([line(1, 'a'), line(2, 'b')]);
+      const opened = await logFeed.follow('c1', container, follower(got)).ready;
+      expect(opened.seq).to.equal(2);
+      streams[0].write(Buffer.concat([line(1, 'c'), line(2, 'd')]));
+      await turn();
+      const polled = await logFeed.read('c1', container, { position: { feed: opened.feed, seq: got[0].seq - 1 }, lineCount: 100, maxLines: 5000 });
+      expect(polled.lines.map(textOf)).to.deep.equal(['d']);
+      expect(polled.skipped).to.equal(false);
+    });
+
+    it('lets a follower go while the feed is opening, so the next opens a fresh one', async () => {
+      const { ready, unfollow } = logFeed.follow('c1', container, follower([]));
+      unfollow();
+      await turn();
+      let refused = null;
+      await ready.catch((error) => { refused = error; });
+      expect(refused, 'the follower that let go was not handed the feed').to.not.equal(null);
+      expect(logFeed.feeds.has('c1')).to.equal(false);
+      const next = logFeed.follow('c1', container, follower([]));
+      await turn();
+      expect(container.logs.calledTwice, 'a fresh stream for the next follower').to.equal(true);
+      next.unfollow();
+    });
+
+    it('keeps a feed for the retention once its last follower goes, then closes it', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const { ready, unfollow } = logFeed.follow('c1', container, follower([]));
+        await turn();
+        await ready;
+        // A poll reads it while it is followed, and its retention passes.
+        await logFeed.read('c1', container, { position: null, lineCount: 100, maxLines: 5000 });
+        clock.tick(10 * logFeed.FEED_IDLE_MS);
+        expect(logFeed.feeds.has('c1'), 'closed while it was followed').to.equal(true);
+        unfollow();
+        clock.tick(logFeed.FEED_IDLE_MS - 1);
+        expect(logFeed.feeds.has('c1'), 'a poll going on from the follower\'s position finds it').to.equal(true);
+        clock.tick(1);
+        expect(logFeed.feeds.has('c1')).to.equal(false);
+        expect(streams[0].destroyed).to.equal(true);
+      } finally {
+        clock.restore();
+      }
+    });
+  });
+
+  it('closes a feed nobody has read for its retention', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
       const reading = logFeed.read('c1', container, { position: null, lineCount: 100, maxLines: 5000 });
       await turn();

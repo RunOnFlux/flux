@@ -1,7 +1,8 @@
 const verificationHelper = require('../../services/verificationHelper');
 const { Privilege } = require('../../services/utils/privileges');
 const dockerService = require('../../services/dockerService');
-const LogFrameDecoder = require('../../services/utils/logFrameDecoder');
+const logFeed = require('../../services/utils/logFeed');
+const logCursor = require('../../services/utils/logCursor');
 
 const log = require('../log');
 
@@ -28,33 +29,17 @@ const BATCH_MS = 250;
 const MAX_QUEUED_LINES = 20000;
 
 /**
- * How much history a subscriber is sent before the live lines, so a viewer opens
- * with context instead of an empty pane until the container next writes.
- *
- * ENTRIES, WHICH ARE NOT LINES. This is docker's `tail`, and docker counts its
- * own 16KB frames: a container writing lines shorter than a frame gives a viewer
- * about this many lines, while one writing 1.3MB lines gives it two and a half.
- * The unit is docker's and cannot be changed by asking differently - the only way
- * to a fixed number of LINES is to over-fetch and count newlines, which costs the
- * read this bound exists to avoid (a `tail` establishes at 2 CPU ticks against 15
- * without one, measured on a live node). So the name says entries and the depth
- * varies with what the container writes, rather than a name that promises lines
- * and a number that does not deliver them.
+ * How much history the first subscriber is sent before the live lines, so a
+ * viewer opens with context instead of an empty pane until the container next
+ * writes: the last lines of the container's feed (utils/logFeed).
  */
-const BACKFILL_ENTRIES = 200;
+const BACKFILL_LINES = 200;
 
 /**
- * Decoded lines kept per feed, so a viewer joining a stream that is ALREADY
- * running opens with the same kind of context docker's `tail` gave the first one.
- *
- * Genuinely lines, unlike the entries above, because by this point the decoder
- * has done its work and what is held are lines the container wrote. The two were
- * one constant, which read as the same bound stated once and was two different
- * quantities that happened to share a number: a viewer arriving second got 200
- * lines where the first got 200 frames, and on a container writing long lines
- * those are not remotely the same amount of history.
+ * Lines kept per record, so a viewer joining a stream that is ALREADY running
+ * opens with the same context the first one got.
  */
-const REPLAY_LINES = 200;
+const REPLAY_LINES = BACKFILL_LINES;
 
 /**
  * How many containers one connection may follow.
@@ -140,7 +125,10 @@ function flush(io, containerId) {
   if (feed.queued.length) {
     const lines = feed.queued;
     feed.queued = [];
-    io.to(roomFor(containerId)).emit('logs', { container: containerId, lines });
+    // The position the batch brings a viewer to, the same a poll hands over, so a
+    // pane carried by the stream goes on by polling from exactly where it stopped.
+    const cursor = logCursor.encode({ feed: feed.feedId, seq: feed.queuedSeq });
+    io.to(roomFor(containerId)).emit('logs', { container: containerId, lines, cursor });
   }
 
   // A line too long to hold was handed over cut, and this is what was cut from
@@ -180,79 +168,36 @@ function flush(io, containerId) {
  */
 function claimFeed(containerId) {
   const feed = {
-    stream: null, queued: [], dropped: 0, truncated: 0, timer: null, subscribers: new Set(), recent: [], closed: false,
+    stream: null,
+    queued: [],
+    dropped: 0,
+    truncated: 0,
+    timer: null,
+    subscribers: new Set(),
+    recent: [],
+    closed: false,
+    // The container's feed, and the number in it of the last line queued and of the
+    // last line kept in `recent`: what each batch names as its position.
+    feedId: null,
+    queuedSeq: 0,
+    recentSeq: 0,
   };
   feeds.set(containerId, feed);
   return feed;
 }
 
 /**
- * Open the docker follow stream for a container, once.
+ * Follow the container's feed, once.
  *
  * @param {object} io The namespace to emit on
  * @param {object} container The dockerode container
  * @param {string} containerId
  * @param {object} feed The record `claimFeed` filed for this container
- * @returns {Promise<void>} resolves once the stream is attached
+ * @returns {Promise<void>} resolves once the feed is followed
  */
 async function openFeed(io, container, containerId, feed) {
-  // Bounded, unlike the polling read's decoder: that one is handed a single
-  // payload and is bounded by it, while this lives for as long as a viewer
-  // watches, and a container that never writes a newline would otherwise decide
-  // how much of the node's memory that costs - and then send all of it.
-  const decoder = new LogFrameDecoder({
-    maxLineLength: LogFrameDecoder.MAX_LINE_LENGTH,
-    timestamped: true,
-    // The `tail` below opens this stream at an ENTRY boundary, which is a line
-    // boundary only for a container whose lines fit in one of docker's 16KB
-    // frames. One writing longer lines is joined part-way through one, and how
-    // much was cut from a line nobody saw the start of is not a thing this node
-    // can report - so the first line is handed over without a claim about it.
-    joinMidStream: true,
-  });
-
-  let stream;
-  try {
-    stream = await container.logs({
-      follow: true,
-      stdout: true,
-      stderr: true,
-      timestamps: true,
-      // Bounded, like every other read this codebase makes of a log. `follow`
-      // with a `tail` opens at the end of the file and costs nothing to
-      // establish - measured on a live node at 2 CPU ticks against a 1 tick
-      // idle baseline, where the same read without a `tail` costs 15.
-      tail: BACKFILL_ENTRIES,
-    });
-  } catch (error) {
-    // Through closeFeed, the only thing that removes a feed from the map, so
-    // "not filed" and "marked closed" always agree - the invariant every holder
-    // of a subscription reads. It empties the room too: a viewer left in a room
-    // whose feed has gone is handed the lines of whatever feed opens for that id
-    // next, into a pane that has already fallen back to the poll.
-    //
-    // Guarded by identity, because a failing open can be the stale one - the
-    // feed it claimed already closed and the container reopened by another
-    // viewer. Emptying that room would leave a live feed's viewers subscribed to
-    // a stream that can no longer reach them.
-    if (feeds.get(containerId) === feed) {
-      io.to(roomFor(containerId)).emit('error', 'Log stream error.', containerId);
-      closeFeed(io, containerId);
-    }
-    throw error;
-  }
-
-  // The last viewer left while the daemon was answering, so closeFeed has
-  // already run and found no stream to destroy. This is the only pass that can.
-  if (feed.closed) {
-    stream.destroy();
-    return;
-  }
-  feed.stream = stream;
-
-  // Called by the stream, not by socket.io, so the guard that answers a failing
-  // socket listener does not reach these. A throw here is a rejection nobody
-  // handles, which is a process exit.
+  // Called by the feed, not by socket.io, so the guard that answers a failing
+  // socket listener does not reach these.
   const guard = (label, fn) => (...args) => {
     try {
       return fn(...args);
@@ -262,69 +207,89 @@ async function openFeed(io, container, containerId, feed) {
     }
   };
 
-  // This stream outlives the feed it was opened for: closeFeed destroys it, and
-  // the events that follow a destroy still arrive here - by which time a later
-  // viewer's feed can be filed under the same container id. So the handlers below
-  // act on the record this stream belongs to and stand down once it is closed,
-  // which "no longer filed" always agrees with. Reaching for the id instead hands
-  // a dead subscription's lines to the live one that replaced it, and lets a dead
-  // stream's error close a subscription it never had.
-  const enqueue = (lines) => {
+  // The feed outlives this record: closeFeed lets it go, and a later viewer's record
+  // can be filed under the same container id. So these act on the record they
+  // belong to and stand down once it is closed.
+  const enqueue = (lines, seq) => {
     if (!lines.length || feed.closed) return;
 
-    // Appended rather than spread, which is the rule dockerContainerLogsPolling
-    // states and keeps. One chunk finishes as many lines as it has newlines and
-    // not as many as it has frames - the decoder splits frame bodies - so a
-    // 64KB read of the shortest non-empty lines measures 32,768 against the
-    // 125,263 arguments V8 accepts. That margin belongs to the socket's read
-    // size rather than to anything here, and crossing it is not a crash: the
-    // RangeError lands in the data handler's guard, and every line of the chunk
-    // is lost before one of them reaches a viewer.
+    // Appended rather than spread: one batch can carry tens of thousands of lines,
+    // and push(...lines) at that width is an argument list long enough to overflow
+    // the stack.
     //
-    // `recent` is kept so a viewer that joins a stream already running opens
-    // with the same context the first one got from docker's `tail`, rather than
-    // an empty pane until the container next writes.
+    // `recent` is kept so a viewer that joins a stream already running opens with
+    // the same context the first one got.
     for (let i = 0; i < lines.length; i += 1) feed.recent.push(lines[i]);
     if (feed.recent.length > REPLAY_LINES) feed.recent = feed.recent.slice(-REPLAY_LINES);
+    feed.recentSeq = seq;
+    feed.queuedSeq = seq;
 
     const space = MAX_QUEUED_LINES - feed.queued.length;
     if (lines.length > space) {
       feed.dropped += lines.length - space;
-      // From the offset rather than through a slice: the tail is all that is
-      // kept, and building it as an array of its own to hand over is an
-      // allocation of the same width for nothing.
       for (let i = lines.length - space; i < lines.length; i += 1) feed.queued.push(lines[i]);
       return;
     }
     for (let i = 0; i < lines.length; i += 1) feed.queued.push(lines[i]);
   };
 
-  stream.on('data', guard('stream data', (chunk) => {
-    enqueue(decoder.push(chunk));
-    feed.truncated += decoder.takeTruncated();
-  }));
-
-  stream.on('error', guard('stream error', (error) => {
+  // The container stopped. Told before the record goes, so a viewer shows a stopped
+  // container rather than a pane that quietly stops updating - and the connection
+  // is free to follow it again when it is started.
+  const ended = guard('feed end', () => {
     if (feed.closed) return;
-    log.error(`appLogsHandler: stream error for ${containerId}: ${error.message}`);
-    io.to(roomFor(containerId)).emit('error', 'Log stream error.', containerId);
-    closeFeed(io, containerId);
-  }));
-
-  // The container stopped, so docker closed the stream. Told before the feed
-  // goes, so a viewer shows a stopped container rather than a pane that quietly
-  // stops updating - and the connection is free to follow it again when it is
-  // started, because the entry holding it names a feed that is now closed.
-  stream.on('end', guard('stream end', () => {
-    if (feed.closed) return;
-    enqueue(decoder.flush());
-    feed.truncated += decoder.takeTruncated();
     flush(io, containerId);
     io.to(roomFor(containerId)).emit('ended', { container: containerId });
     closeFeed(io, containerId);
-  }));
+  });
 
+  const following = logFeed.follow(containerId, container, {
+    last: BACKFILL_LINES,
+    onLines: guard('feed lines', (lines, seq, truncated) => {
+      enqueue(lines, seq);
+      if (!feed.closed) feed.truncated += truncated;
+    }),
+    onEnd: ended,
+    onError: guard('feed error', (error) => {
+      if (feed.closed) return;
+      log.error(`appLogsHandler: stream error for ${containerId}: ${error.message}`);
+      io.to(roomFor(containerId)).emit('error', 'Log stream error.', containerId);
+      closeFeed(io, containerId);
+    }),
+  });
+  // Held at once, so closeFeed lets the feed go even while it is still opening.
+  feed.stream = {
+    destroyed: false,
+    destroy() {
+      this.destroyed = true;
+      following.unfollow();
+    },
+  };
+
+  let source;
+  try {
+    source = await following.ready;
+  } catch (error) {
+    // Let go while it was opening: nothing to report.
+    if (feed.closed) return;
+    // Through closeFeed, the only thing that removes a record from the map, and only
+    // while this record is still the container's: a failing open can be the stale
+    // one, its record already closed and the container reopened by another viewer.
+    if (feeds.get(containerId) === feed) {
+      io.to(roomFor(containerId)).emit('error', 'Log stream error.', containerId);
+      closeFeed(io, containerId);
+    }
+    throw error;
+  }
+
+  // The last viewer left while the feed was opening, and closeFeed let it go.
+  if (feed.closed) return;
+  feed.feedId = source.feed;
+  feed.queuedSeq = source.seq;
+  feed.recentSeq = source.seq;
+  enqueue(source.lines, source.seq);
   feed.timer = setInterval(() => flush(io, containerId), BATCH_MS);
+  if (source.ended) ended();
 }
 
 /**
@@ -575,7 +540,10 @@ async function appLogsHandler(socket) {
           // consistent snapshot rather than a race narrowed.
           const alsoComing = Math.min(existing.queued.length, existing.recent.length);
           const backfill = existing.recent.slice(0, existing.recent.length - alsoComing);
-          if (backfill.length) socket.emit('logs', { container: containerId, lines: backfill });
+          if (backfill.length) {
+            const cursor = logCursor.encode({ feed: existing.feedId, seq: existing.recentSeq - alsoComing });
+            socket.emit('logs', { container: containerId, lines: backfill, cursor });
+          }
         }
       }
 
@@ -614,6 +582,6 @@ module.exports = appLogsHandler;
 module.exports.feeds = feeds;
 module.exports.BATCH_MS = BATCH_MS;
 module.exports.MAX_QUEUED_LINES = MAX_QUEUED_LINES;
-module.exports.BACKFILL_ENTRIES = BACKFILL_ENTRIES;
+module.exports.BACKFILL_LINES = BACKFILL_LINES;
 module.exports.REPLAY_LINES = REPLAY_LINES;
 module.exports.MAX_FOLLOWED = MAX_FOLLOWED;

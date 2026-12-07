@@ -47,9 +47,9 @@ const CONNECT_TIMEOUT_MS = 20000;
 // the node's module layout instead of on its behaviour.
 const NODE_MAX_LINE_LENGTH = 1024 * 1024;
 
-// The entries a viewer's stream opens with: `BACKFILL_ENTRIES` in
-// appLogsHandler.js, written out for the same reason.
-const NODE_BACKFILL_ENTRIES = 200;
+// The entries of docker's log a container's feed opens on: `OPEN_ENTRIES` in
+// utils/logFeed.js, written out for the same reason.
+const NODE_FEED_OPEN_ENTRIES = 5000;
 
 // Comfortably past it, and not a round multiple of anything docker frames with,
 // so a count that came from the framing rather than from the line would not
@@ -102,12 +102,15 @@ describe('an app log stream loses nothing and is shared between viewers', functi
       errors: [],
       ended: false,
       subscribed: null,
+      // The position the last batch brought the viewer to.
+      cursor: null,
       close() { socket.close(); },
     };
 
     socket.on('logs', (payload) => {
       viewer.frames += 1;
       viewer.lines.push(...payload.lines);
+      if (typeof payload.cursor === 'string') viewer.cursor = payload.cursor;
     });
     socket.on('skipped', (payload) => viewer.skipped.push(payload));
     socket.on('truncated', (payload) => viewer.truncated.push(payload));
@@ -368,7 +371,7 @@ describe('an app log stream loses nothing and is shared between viewers', functi
       await viewer.ready;
       const entries = await execInContainer(holder.container, `docker logs --since $(docker inspect -f '{{.State.StartedAt}}' flux${openIdentifier}) flux${openIdentifier} 2>&1 | wc -l`);
       expect(Number(entries.stdout.trim()), 'fixture: the unended line is older than the entries the stream opened on')
-        .to.be.below(NODE_BACKFILL_ENTRIES);
+        .to.be.below(NODE_FEED_OPEN_ENTRIES);
       // Numbered from 1 again since the restart, after whatever the stream opened on.
       const sinceRestart = () => {
         const numbers = viewer.lines.map(lineNumber).filter((n) => n !== null);
@@ -381,6 +384,40 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     } finally {
       viewer.close();
     }
+  });
+
+  it('hands a pane over from the stream to the poll at the position the stream named, every line once', async function () {
+    this.timeout(120000);
+    const viewer = watch(identifier);
+    let streamed;
+    let cursor;
+    try {
+      await viewer.ready;
+      await waitFor(() => viewer.lines.map(lineNumber).filter((n) => n !== null).length >= 20 && viewer.cursor, {
+        timeout: 60000, interval: 500, label: 'twenty numbered lines and a position from the stream',
+      });
+      viewer.close();
+      // Taken together: the lines the batches carried and the position the last named.
+      streamed = viewer.lines.map(lineNumber).filter((n) => n !== null);
+      ({ cursor } = viewer);
+    } finally {
+      viewer.close();
+    }
+    const polled = [];
+    await waitFor(async () => {
+      const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100?cursor=${encodeURIComponent(cursor)}`, auth.zelidauth);
+      expect(body.status, `applogpolling refused: ${JSON.stringify(body).slice(0, 300)}`).to.equal('success');
+      expect(body.skipped, 'the poll did not take the stream\'s position').to.equal(false);
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        if (n !== null) polled.push(n);
+      });
+      ({ cursor } = body);
+      return polled.length >= 20;
+    }, { timeout: 60000, interval: 500, label: 'twenty numbered lines polled from the stream\'s position' });
+    const last = streamed[streamed.length - 1];
+    expect(polled.slice(0, 20), `the poll did not go on from the stream's last line ${last}`)
+      .to.deep.equal(Array.from({ length: 20 }, (_v, i) => last + 1 + i));
   });
 
   it('batches, so a chatty container does not cost a message per line', async function () {
