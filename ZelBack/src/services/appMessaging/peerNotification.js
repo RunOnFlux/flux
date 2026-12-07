@@ -191,6 +191,7 @@ async function checkAndNotifyPeersOfRunningApps() {
     await appPlacements.waitForBackfill();
 
     await fluxNetworkHelper.waitForLocalSocketAddress();
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPS_BEFORE_ANNOUNCEMENT_CYCLE);
 
     // A cycle is in flight from the snapshot to the broadcast, and a removal waits
     // for it so the two go out in the order they happened. The waits above are

@@ -39,6 +39,9 @@ const RING_BUFFER_SIZE = 1024;
 const Checkpoint = Object.freeze({
   // A node is becoming the primary of a g: component: committed, not yet running.
   MASTERSLAVE_BEFORE_START: 'masterSlave:beforeStart',
+  // A node's announcement cycle has waited for boot's decision, the placements
+  // and its address, and has not yet taken the cycle lock a removal waits on.
+  APPS_BEFORE_ANNOUNCEMENT_CYCLE: 'apps:beforeAnnouncementCycle',
   // A node has recorded its running announcement where the state sync serves it
   // from, and has not yet sent it.
   APPS_BEFORE_ANNOUNCEMENT_SENT: 'apps:beforeAnnouncementSent',
