@@ -26,6 +26,7 @@ const {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireDatabaseFirst,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
@@ -907,6 +908,40 @@ describe('routeGuards', () => {
       const res = await get();
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);
+    });
+  });
+
+  describe('requireDatabaseFirst', () => {
+    let server;
+    let connection;
+
+    beforeEach(() => {
+      connection = null;
+      sinon.stub(dbHelper, 'databaseConnection').callsFake(() => connection);
+      const app = express();
+      app.use(requireDatabaseFirst);
+      app.get('/flux/version', (req, res) => res.json({ status: 'success' }));
+      app.get('/id/loginphrase', (req, res) => res.json({ status: 'success' }));
+      server = app.listen(0);
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      await closeServer(server);
+    });
+
+    it('answers every route but those that read no database 503, with a Retry-After, until FluxOS has connected', async () => {
+      const login = await request(server).get('/id/loginphrase');
+      expect(login.status).to.equal(503);
+      expect(login.headers['retry-after']).to.match(/^\d+$/);
+      expect((await request(server).get('/flux/version')).status).to.equal(200);
+      connection = { db: () => ({}) };
+      expect((await request(server).get('/id/loginphrase')).status).to.equal(200);
+    });
+
+    it('stands ahead of every route the API serves', () => {
+      const { FluxServer } = require('../../ZelBack/src/lib/fluxServer');
+      expect(FluxServer.defaultMiddlewares).to.include(requireDatabaseFirst);
     });
   });
 

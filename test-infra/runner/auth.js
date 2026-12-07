@@ -1,6 +1,7 @@
 import { signAsync, getPublicKey, Signature } from '@noble/secp256k1';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { ripemd160 } from '@noble/hashes/ripemd160.js';
+import { waitFor } from './framework/wait.js';
 
 function hash256(data) {
   return sha256(sha256(data));
@@ -63,8 +64,14 @@ function privkeyToZelid(privkeyHex) {
 export async function authenticate(nodeUrl, keypair) {
   const { privkey, zelid } = keypair;
 
-  const phraseRes = await fetch(`${nodeUrl}/id/loginphrase`);
-  const phraseData = await phraseRes.json();
+  // A node that cannot answer yet - it has not connected its database - says so
+  // with a 503 and a Retry-After, and is asked again.
+  let phraseData;
+  await waitFor(async () => {
+    const phraseRes = await fetch(`${nodeUrl}/id/loginphrase`);
+    phraseData = await phraseRes.json();
+    return phraseRes.status !== 503 || !phraseRes.headers.get('retry-after');
+  }, { timeout: 60000, interval: 1000, label: `${nodeUrl} answers a login` });
 
   if (phraseData.status !== 'success') {
     throw new Error(`Failed to get login phrase: ${JSON.stringify(phraseData)}`);

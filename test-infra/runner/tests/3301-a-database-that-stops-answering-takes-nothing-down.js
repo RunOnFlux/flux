@@ -231,4 +231,33 @@ describe('a database that stops answering takes nothing down', function () {
       expect(env.nodeLogCount(idx, AFTER_SCHEMA) - counts.after, 'the start phase ran').to.equal(1);
     });
   });
+
+  // FluxOS serves its API before it has connected to its database. A login asked
+  // for then is answered 503 with a Retry-After, and given once it has connected.
+  describe('a node that starts before it reaches its database', function () {
+    const idx = 1;
+    const refuseMongo = (action) => `iptables ${action} OUTPUT -p tcp -d ${subnet.mongo} --dport 27017 -j REJECT --reject-with tcp-reset`;
+
+    it('answers a login 503 with a Retry-After until it reaches its database, and logs it in once it does', async function () {
+      this.timeout(240000);
+      const client = env.clients[idx];
+      await crashFluxos(client.container, { hold: true });
+      const refused = await execInContainer(client.container, refuseMongo('-I'));
+      expect(refused.exitCode, `could not refuse the node's database: ${refused.output}`).to.equal(0);
+      let login;
+      try {
+        await releaseFluxos(client.container);
+        const early = await fetch(`${client.url}/id/loginphrase`);
+        expect(early.status, `canary: the node answered before it reached its database: ${await early.clone().text()}`).to.equal(503);
+        expect(early.headers.get('retry-after'), 'a 503 that says when to come back').to.match(/^\d+$/);
+        const version = await fetch(`${client.url}/flux/version`);
+        expect(version.status, 'a route that reads no database answers meanwhile').to.equal(200);
+        login = authenticate(client.url, appOwnerKey());
+      } finally {
+        await execInContainer(client.container, refuseMongo('-D'));
+      }
+      const { zelidauth } = await login;
+      expect(zelidauth, 'logged in once the node connected').to.be.a('string');
+    });
+  });
 });

@@ -109,6 +109,22 @@ function requireDatabase(req, res, next) {
   return serviceUnavailable(res, 'Node has not yet connected to its database', BOOT_RETRY_AFTER_SECONDS);
 }
 
+/** The routes that read no database, answered while FluxOS connects to it. */
+const DATABASE_FREE_ROUTES = new Set(['/flux/version']);
+
+/**
+ * requireDatabase ahead of every route but those that read no database, so no
+ * request reads through a client that does not exist yet.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), or a 503 carrying a Retry-After
+ */
+function requireDatabaseFirst(req, res, next) {
+  if (DATABASE_FREE_ROUTES.has(req.path)) return next();
+  return requireDatabase(req, res, next);
+}
+
 /**
  * Refuse a call that would pull an image before this node has obtained the
  * network's policy.
@@ -510,6 +526,7 @@ module.exports = {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireDatabaseFirst,
   requireOwnIdentity,
   requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,

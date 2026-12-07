@@ -9,6 +9,7 @@ const fs = require('node:fs/promises');
 const routes = require('../routes');
 const serviceHelper = require('../services/serviceHelper');
 const apiSocket = require('../services/utils/apiSocket');
+const { requireDatabaseFirst } = require('../services/utils/routeGuards');
 const { analyticsMiddleware, startFlushTimer } = require('../services/analyticsService');
 const { MESSAGE_LOG_CONTENT_TYPE } = require('../services/appMessaging/permanentMessageLog');
 
@@ -47,6 +48,7 @@ class FluxServer {
     express.json(),
     cors(),
     analyticsMiddleware,
+    requireDatabaseFirst,
   ];
 
   static defaultRouteBuilder = routes;
