@@ -3243,13 +3243,14 @@ describe('fluxCommunication tests', () => {
   describe('a synced state event is applied by its own broadcast time', () => {
     const PEER_SOCKET = { key: '10.0.0.9:16127', connectionId: 7 };
     const SENDER = '203.0.113.7:16127';
-    const envelope = { version: 1, timestamp: 1, pubKey: 'PUB', signature: 'SIG' };
+    const PUB = `04${'ab'.repeat(64)}`;
+    const envelope = { version: 1, timestamp: 1, pubKey: PUB, signature: 'SIG' };
     let expireStub;
     let removeStub;
 
     beforeEach(() => {
       sinon.stub(peerManager, 'isSyncResponseWanted').returns(true);
-      sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').resolves({ pubkey: 'PUB' });
+      sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').resolves({ pubkey: PUB });
       sinon.stub(verifyPool, 'verify').callsFake(async (items) => items.map(() => true));
       sinon.stub(messageStore, 'storeAppStateEvent').resolves();
       sinon.stub(messageStore, 'storeIPChangedMessage').resolves(true);
@@ -3392,7 +3393,7 @@ describe('fluxCommunication tests', () => {
 
     it('drops a synced move away from an address listed under another key, though the signer is listed at the new one', async () => {
       const NEW = '198.51.100.40:16127';
-      networkStateService.getFluxnodeBySocketAddress.callsFake(async (address) => (address === NEW ? { pubkey: 'PUB' } : { pubkey: 'OTHER' }));
+      networkStateService.getFluxnodeBySocketAddress.callsFake(async (address) => (address === NEW ? { pubkey: PUB } : { pubkey: 'OTHER' }));
       const data = {
         type: 'fluxipchanged', version: 1, oldIP: SENDER, newIP: NEW, broadcastedAt: Date.now() - 60000,
       };

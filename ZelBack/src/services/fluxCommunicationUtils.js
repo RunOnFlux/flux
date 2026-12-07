@@ -389,7 +389,7 @@ async function checkVersion2BeforeSignature(broadcast, message) {
 }
 
 // A node key as the node list holds it: hex, compressed (02/03 and 32 bytes) or
-// uncompressed (04 and 64 bytes). Both are listed on mainnet.
+// uncompressed (04 and 64 bytes), both of which a node list holds.
 const NODE_PUBLIC_KEY = /^(0[23][0-9a-fA-F]{64}|04[0-9a-fA-F]{128})$/;
 
 /**
