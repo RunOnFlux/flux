@@ -848,12 +848,22 @@ describe('appReconciler tests', () => {
       // finds nothing -> getDockerContainerByIdOrName throws `Container <name>
       // not found`. The handling below is message-agnostic (it probes the
       // container list), but the fixture should still be what production emits.
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ hasSuccessfullyStarted: true });
       stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
       stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
       await appReconciler.reconcile('www_App');
       expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'container_vanished')).to.be.true;
       expect(stubs.containerHealthMonitor.recreateMissingContainers.calledOnceWith('www_App')).to.be.true;
       expect(stubs.dockerService.appDockerStart.called).to.be.false;
+    });
+
+    it('creates a component that has never run here without calling it tampering', async () => {
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({});
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+      await appReconciler.reconcile('www_App');
+      expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'container_vanished')).to.be.false;
+      expect(stubs.containerHealthMonitor.recreateMissingContainers.calledOnceWith('www_App')).to.be.true;
     });
 
     // A recreate spans an image pull, during which the desired state can change: the
@@ -2206,6 +2216,7 @@ describe('appReconciler tests', () => {
 
     it('a container that vanished on its own (no heal flag) still takes the vanished path', async () => {
       stubs.appsRuntimeState.isNetworkHealRemoval.resolves(false);
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ hasSuccessfullyStarted: true });
       stubs.dockerService.dockerContainerInspect.rejects(new Error('no such container'));
       stubs.dockerService.dockerListContainers.resolves([]);
 

@@ -554,15 +554,19 @@ async function recreateMissing(identifier, op) {
   const mainAppName = identifier.split('_')[1] || identifier;
 
   // `container_vanished` is the heaviest tampering signal this node emits and it
-  // asserts one thing: a container went away and FluxOS did not take it. FluxOS
-  // records each container it takes down before it sends the removal
+  // asserts one thing: a container that ran here went away and FluxOS did not take
+  // it. FluxOS records each container it takes down before it sends the removal
   // (appsRuntimeState.setRemovedByFluxOs), and an absence FluxOS caused is
-  // evidence of nothing. Either way the container is recreated below - only the
-  // accusation is withheld. The record is cleared by the create, not by being
-  // read here: a recreate that fails leaves the absence FluxOS's.
+  // evidence of nothing; nor is the absence of a component that has never run
+  // here, such as one an update added and could not install. Either way the
+  // container is created below - only the accusation is withheld. The record is
+  // cleared by the create, not by being read here: a recreate that fails leaves
+  // the absence FluxOS's.
   let removedByFluxOs;
+  let ranHere;
   try {
     removedByFluxOs = await appsRuntimeState.isRemovedByFluxOs(identifier);
+    ranHere = (await appsRuntimeState.getState(identifier))?.hasSuccessfullyStarted === true;
   } catch (err) {
     log.warn(`appReconciler - cannot read whether FluxOS removed the missing ${identifier} (${err.message}); deferring rather than treating it as vanished`);
     scheduleRetry(identifier, MANAGED_RETRY_MS);
@@ -570,6 +574,8 @@ async function recreateMissing(identifier, op) {
   }
   if (removedByFluxOs) {
     log.info(`appReconciler - ${identifier} is missing because FluxOS removed it; recreating without recording a tampering event`);
+  } else if (!ranHere) {
+    log.info(`appReconciler - ${identifier} has never run here; creating it without recording a tampering event`);
   } else {
     await appTamperingDetectionService.recordEvent(mainAppName, 'container_vanished', `Container ${identifier} missing, not found in Docker`);
   }
