@@ -168,13 +168,14 @@ describe('an update that adds or drops a component keeps the components it keeps
     await deliverApp(env, newer, [SUBJECT]);
     const ownerAuth = (await authenticate(subject().url, appOwnerKey())).zelidauth;
 
+    // the redeploy's answer ends when the redeploy has
     const mark = subject().getLastEventId();
     await subject().redeployApp(appName, ownerAuth, { force: false });
-    const redeployed = await subject().waitForEvent('app:softRedeployed', (d) => d.name === appName, 300000, { afterId: mark });
-    expect(redeployed.data.outcome, 'canary: the redeploy did not run').to.equal('installed');
-    expect(await containerOf('web'), 'canary: the redeploy did not replace web').to.not.equal(web);
     expect(await containerOf('cache'), 'the redeploy installed a component only the newer specification has').to.equal(null);
     expect(await installedHash(), 'the redeploy moved the app to the newer specification').to.equal(installed.hash);
+    const redeployed = await subject().waitForEvent('app:softRedeployed', (d) => d.name === appName, 60000, { afterId: mark });
+    expect(redeployed.data.outcome, 'canary: the redeploy did not run').to.equal('installed');
+    expect(await containerOf('web'), 'canary: the redeploy did not replace web').to.not.equal(web);
 
     await driveUntil(subject(), async () => Boolean(await containerOf('cache')), {
       blocks: PASS_BLOCKS, label: 'the update pass applies the newer specification',
