@@ -7908,6 +7908,22 @@ describe('advancedWorkflows tests', () => {
         expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
       });
 
+      it('leaves an app whose installed row could not be decrypted as it is, and says so', async () => {
+        const installed = v8([web], 'oldhash');
+        update(installed, v8([web, db], 'newhash'));
+        sinon.stub(appQueryService, 'decryptEnterpriseApps').resolves({ readable: [], unreadable: [installed], inPlace: [installed] });
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(appInstaller.verifyImage);
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.notCalled(registerAppLocally);
+        sinon.assert.notCalled(softUninstallComponent);
+        sinon.assert.notCalled(removeComponent);
+        sinon.assert.notCalled(removeAppLocally);
+        sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', reason: 'its installed specification could not be decrypted' });
+      });
+
       it('leaves the app as it is for a later pass when the registry does not answer for an image, and records nothing', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         appInstaller.verifyImage.rejects(new Error('Too many requests'));

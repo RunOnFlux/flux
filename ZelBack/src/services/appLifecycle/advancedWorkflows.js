@@ -4774,12 +4774,28 @@ async function reinstallOldApplications({ height = null } = {}) {
       log.info('reinstallOldApplications - network policy not obtained, leaving obsolete apps alone');
       return;
     }
-    // first get installed apps
-    const installedAppsRes = await getInstalledAppsFromDb({ decryptApps: true });
+    const installedAppsRes = await getInstalledAppsFromDb();
     if (installedAppsRes.status !== 'success') {
       throw new Error('Failed to get installed Apps');
     }
-    const appsInstalled = installedAppsRes.data;
+    // An update acts on the installed components, so only an app whose row could
+    // be read is updated. An enterprise row that did not decrypt names none, and
+    // is left as it is for a later pass.
+    // eslint-disable-next-line global-require
+    const appQueryService = require('../appQuery/appQueryService');
+    const { readable: appsInstalled, unreadable } = await appQueryService.decryptEnterpriseApps(installedAppsRes.data, { formatSpecs: false });
+    // eslint-disable-next-line no-restricted-syntax
+    for (const unreadApp of unreadable) {
+      // eslint-disable-next-line no-await-in-loop
+      const listed = await getStrictApplicationSpecifications(unreadApp.name);
+      if (listed && listed.hash !== unreadApp.hash) {
+        const reason = 'its installed specification could not be decrypted';
+        log.warn(`Application ${unreadApp.name} was not updated: ${reason}. It keeps running as it is.`);
+        fluxEventBus.publish('app:updateDeclined', {
+          name: unreadApp.name, hash: listed.hash, reason, unrunnable: false,
+        });
+      }
+    }
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled) {
       // An app whose removal is pending is not rebuilt: that removal would take
