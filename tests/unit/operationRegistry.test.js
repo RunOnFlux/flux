@@ -72,6 +72,50 @@ describe('operationRegistry tests', () => {
       .to.throw(operationRegistry.OperationPreemptedError, 'app1: stopped for its removal');
     expect(operationRegistry.preempt('free', 'removal')).to.equal(false);
   });
+  describe('what an operation waits for once it holds its app', () => {
+    let replaced;
+    beforeEach(() => { replaced = operationRegistry.setBeforeRun(null); });
+    afterEach(() => { operationRegistry.setBeforeRun(replaced); });
+
+    it('runs the operation once the wait has ended, holding the app throughout', async () => {
+      let endWait;
+      const waits = [];
+      operationRegistry.setBeforeRun((key, type) => {
+        waits.push([key, type]);
+        return new Promise((resolve) => { endWait = resolve; });
+      });
+      let ran = false;
+
+      const running = operationRegistry.submit('app1', 'redeploy', async () => { ran = true; return 'done'; });
+      await new Promise(setImmediate);
+      expect(waits).to.deep.equal([['app1', 'redeploy']]);
+      expect(ran, 'ran before the wait ended').to.equal(false);
+      expect(operationRegistry.get('app1')?.type, 'the app is not held while it waits').to.equal('redeploy');
+
+      endWait();
+      expect(await running).to.equal('done');
+      expect(operationRegistry.isHeld('app1')).to.equal(false);
+    });
+
+    it('settles the operation with the wait\'s rejection and releases the app', async () => {
+      operationRegistry.setBeforeRun(async () => { throw new Error('wait failed'); });
+      let ran = false;
+
+      const error = await operationRegistry.submit('app1', 'redeploy', async () => { ran = true; }).catch((e) => e);
+
+      expect(error.message).to.equal('wait failed');
+      expect(ran).to.equal(false);
+      expect(operationRegistry.isHeld('app1')).to.equal(false);
+    });
+
+    it('waits for nothing when nothing is set, and gives back the wait it replaces', async () => {
+      const wait = async () => {};
+      expect(operationRegistry.setBeforeRun(wait)).to.equal(null);
+      expect(operationRegistry.setBeforeRun(null)).to.equal(wait);
+      expect(await operationRegistry.submit('app1', 'backup', async () => 'ran')).to.equal('ran');
+    });
+  });
+
   describe('submit', () => {
     const { submit, OperationRefusedError, OperationPreemptedError } = operationRegistry;
 

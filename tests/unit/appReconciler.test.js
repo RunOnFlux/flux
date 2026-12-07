@@ -2739,6 +2739,79 @@ describe('appReconciler tests', () => {
   // A desire to run is never written behind the operator's stop lock: written
   // after the stop cleared the desire, it would start the component the moment
   // the lock lifted by any route, with no election pass.
+  // A restart still under way starts the container a redeploy is taking down, and
+  // the redeploy's removal is refused for a running container.
+  describe('an operation that takes an app\'s components down waits for the passes acting on them', () => {
+    function blockDockerInspect() {
+      let release;
+      stubs.dockerService.dockerContainerInspect = sinon.stub().returns(new Promise((resolve) => {
+        release = () => resolve({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      }));
+      return () => release();
+    }
+    const settles = (promise) => {
+      const state = { settled: false };
+      promise.then(() => { state.settled = true; }, () => { state.settled = true; });
+      return state;
+    };
+
+    it('holds an install, a redeploy and a removal until a pass on the app\'s component ends', async () => {
+      const releaseInspect = blockDockerInspect();
+      appReconciler.enqueue('www_App');
+      await new Promise(setImmediate);
+
+      const waits = ['install', 'redeploy', 'remove'].map((type) => settles(appReconciler.passesActingOn('App', type)));
+      await new Promise(setImmediate);
+      expect(waits.map((w) => w.settled), 'ran while a pass acts on the component').to.deep.equal([false, false, false]);
+
+      releaseInspect();
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      expect(waits.map((w) => w.settled)).to.deep.equal([true, true, true]);
+    });
+
+    it('does not hold an operation that leaves the components up, a rebuild, or another app\'s operation', async () => {
+      blockDockerInspect();
+      appReconciler.enqueue('www_App');
+      await new Promise(setImmediate);
+
+      await appReconciler.passesActingOn('App', 'backup');
+      await appReconciler.passesActingOn('App', 'control');
+      await appReconciler.passesActingOn('App', 'rebuild');
+      await appReconciler.passesActingOn('Other', 'redeploy');
+    });
+
+    it('holds a redeploy that takes the app while a pass is in flight, once the reconciler runs', async () => {
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
+      const releaseInspect = blockDockerInspect();
+      appReconciler.enqueue('www_App');
+      await new Promise(setImmediate);
+
+      let ran = false;
+      const redeploy = operationRegistry.submit('App', 'redeploy', async () => { ran = true; });
+      await new Promise(setImmediate);
+      expect(operationRegistry.get('App')?.type, 'canary: the redeploy did not take the app').to.equal('redeploy');
+      expect(ran, 'the redeploy ran while a pass acts on the component').to.equal(false);
+
+      releaseInspect();
+      await redeploy;
+      expect(ran).to.equal(true);
+    });
+
+    it('lets operations run without waiting once the reconciler is stopped', async () => {
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
+      appReconciler.stop();
+      blockDockerInspect();
+      appReconciler.enqueue('www_App');
+
+      let ran = false;
+      await operationRegistry.submit('App', 'redeploy', async () => { ran = true; });
+      expect(ran).to.equal(true);
+    });
+  });
+
   describe('setRunningUnlessOperatorStopped', () => {
     it('commits an unlocked component to running', async () => {
       expect(await appReconciler.setRunningUnlessOperatorStopped('www_App', 'test')).to.equal(appReconciler.RunRequest.WRITTEN);

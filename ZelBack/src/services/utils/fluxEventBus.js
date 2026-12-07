@@ -57,6 +57,9 @@ const Checkpoint = Object.freeze({
   // checked that no controller opinion was written since it read the verdict.
   // Keyed by the component identifier.
   RECONCILER_BEFORE_START: 'reconciler:beforeStart',
+  // A reconcile pass is about to restart a component its restart was requested
+  // for. Keyed by the component identifier.
+  RECONCILER_BEFORE_RESTART: 'reconciler:beforeRestart',
   // A reconcile pass has found a component's container missing and has not yet
   // recreated it. Keyed by the component identifier.
   RECONCILER_BEFORE_RECREATE: 'reconciler:beforeRecreate',

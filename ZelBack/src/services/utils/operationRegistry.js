@@ -61,6 +61,8 @@ const queues = new Map();
 const removals = new Map();
 // told the key of every lease released
 const releasedListeners = [];
+// awaited once an operation has taken its app, before the operation runs
+let beforeRun = null;
 let nextToken = 0;
 
 /**
@@ -106,6 +108,18 @@ function release(key, token) {
  */
 function onReleased(listener) {
   releasedListeners.push(listener);
+}
+
+/**
+ * Sets what each operation waits for once it has taken its app and before it
+ * runs. What it rejects with is the operation's outcome.
+ * @param {function(string, string): Promise<void>|null} wait Given the app and the operation's type.
+ * @returns {function(string, string): Promise<void>|null} The wait it replaces.
+ */
+function setBeforeRun(wait) {
+  const replaced = beforeRun;
+  beforeRun = wait;
+  return replaced;
 }
 
 /**
@@ -198,7 +212,8 @@ function throwIfPreempted(signal) {
 
 /**
  * Runs `entry` holding the app: takes the app now, calls the entry's newest `fn`
- * once the take is done, and settles the entry with what it returns.
+ * once the take is done and what it waits for before running has ended, and
+ * settles the entry with what it returns.
  * @param {string} key
  * @param {object} entry
  */
@@ -210,6 +225,7 @@ function start(key, entry) {
   (async () => {
     try {
       await null;
+      if (beforeRun) await beforeRun(key, entry.type);
       entry.resolve(await entry.fn(op));
     } catch (error) {
       entry.reject(error);
@@ -349,6 +365,7 @@ module.exports = {
   acquire,
   release,
   onReleased,
+  setBeforeRun,
   get,
   isHeld,
   isRemoving,

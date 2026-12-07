@@ -410,6 +410,31 @@ async function rebuildHolding(identifier, rebuild) {
   }
 }
 
+// An install, redeploy or removal takes down every component of its app, so once
+// it holds the app it waits for the passes already acting on them: a restart
+// still under way starts the container it is taking down. A pass that starts
+// after the app is held defers to the operation (heldByConstruction). A rebuild
+// is a pass's own, and acts on that pass's component only.
+const WAITS_FOR_PASSES = new Set(['install', 'remove', 'redeploy']);
+
+/**
+ * What an operation that has taken an app waits for before it runs, while the
+ * reconciler runs: the passes in flight on the app's components, for an
+ * operation that takes them down.
+ * @param {string} mainAppName
+ * @param {string} type The operation's type.
+ * @returns {Promise<void>}
+ */
+async function passesActingOn(mainAppName, type) {
+  if (!WAITS_FOR_PASSES.has(type)) return;
+  const passes = [...inFlight.entries()]
+    .filter(([identifier]) => (identifier.split('_')[1] || identifier) === mainAppName)
+    .map(([, pass]) => pass.catch(() => {}));
+  if (!passes.length) return;
+  fluxEventBus.publish('app:operationWaiting', { appName: mainAppName, operation: type, for: 'reconciler' });
+  await Promise.all(passes);
+}
+
 operationRegistry.onReleased((mainAppName) => {
   const identifiers = awaitingRelease.get(mainAppName);
   if (!identifiers) return;
@@ -1181,6 +1206,7 @@ async function reconcile(rawIdentifier) {
       const actuatedGeneration = (restartState && restartState.actuatedRestartGeneration) || 0;
       if (desiredGeneration > actuatedGeneration) {
         log.info(`appReconciler - ${identifier} restart requested (generation ${desiredGeneration}); restarting`);
+        await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RESTART, identifier);
         try {
           await dockerService.appDockerRestart(identifier);
         } catch (err) {
@@ -1927,6 +1953,7 @@ async function start() {
   if (started) return;
   started = true;
   stopped = false;
+  operationRegistry.setBeforeRun(passesActingOn);
   await globalState.waitForBootContainerStateSettled();
   // drain everything enqueued during boot now that daemon/DB are ready
   const pending = [...bootPending];
@@ -1941,6 +1968,7 @@ async function start() {
 function stop() {
   started = false;
   stopped = true;
+  operationRegistry.setBeforeRun(null);
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();
@@ -1952,6 +1980,7 @@ function stop() {
 module.exports = {
   RunRequest,
   enqueue,
+  passesActingOn,
   applyIntent,
   enqueueAll,
   requestRestartOf,
