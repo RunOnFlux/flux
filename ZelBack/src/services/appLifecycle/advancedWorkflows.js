@@ -1531,6 +1531,7 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
     const appRedeployResponse = messageHelper.createSuccessMessage('Application softly removed. Awaiting installation...');
     log.info(appRedeployResponse);
     tell(appRedeployResponse);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appSpecs.name);
 
     await appInstaller.ensureAppDockerNetwork(appSpecs.name, res);
     await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal, { imagesPulled: true });
@@ -1684,6 +1685,7 @@ async function softRedeployOneComponent(appSpecifications, componentName, res, o
       // sampling a container that was gone.
       await appUninstaller.softUninstallComponent(appName, componentAppId, componentSpec, res, stopAppMonitoring);
       componentRemoved = true;
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} softly removed. Awaiting installation...`);
       log.info(appRedeployResponse);

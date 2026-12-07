@@ -121,6 +121,9 @@ const Checkpoint = Object.freeze({
   // An install has its app's image verified and has not started pulling it.
   // Keyed by the app name.
   INSTALL_BEFORE_PULL: 'install:beforePull',
+  // A soft redeploy has taken its app's containers, or its component's, down and
+  // has not yet created them again. Keyed by the app's name.
+  REDEPLOY_AFTER_TEARDOWN: 'redeploy:afterTeardown',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',
