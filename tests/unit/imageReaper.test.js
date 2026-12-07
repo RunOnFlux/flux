@@ -48,23 +48,30 @@ describe('imageReaper tests', () => {
       const outcome = await imageReaper.pruneUnusedImages();
 
       expect(removed).to.deep.equal(['org/a:1', 'org/a:latest', 'sha256:b']);
-      expect(outcome).to.deep.equal({ removed: 2, kept: 0, deferred: 0 });
+      expect(outcome).to.include({ removed: 2, kept: 0, deferred: 0 });
     });
 
-    it('keeps an image a container references, running or stopped, by its reference or by its id', async () => {
+    it('keeps an image a container runs or was created from, running or stopped, by the container\'s image id', async () => {
       images = [
-        { Id: 'sha256:byname', RepoTags: ['org/byname:1'] },
-        { Id: 'sha256:byid', RepoTags: ['org/byid:1'] },
+        { Id: 'sha256:running', RepoTags: ['org/running:1'] },
+        { Id: 'sha256:stopped', RepoTags: [] },
+        { Id: 'sha256:retagged', RepoTags: ['org/retagged:1'] },
       ];
       containers = [
-        { Image: 'org/byname:1', ImageID: 'sha256:other' },
-        { Image: 'sha256:byid', ImageID: 'sha256:byid', State: 'exited' },
+        { Image: 'org/running:1', ImageID: 'sha256:running' },
+        { Image: 'sha256:stopped', ImageID: 'sha256:stopped', State: 'exited' },
+        // created from a tag that now names another image
+        { Image: 'org/retagged:1', ImageID: 'sha256:older' },
       ];
 
       const outcome = await imageReaper.pruneUnusedImages();
 
-      expect(removed).to.deep.equal([]);
-      expect(outcome.kept).to.equal(2);
+      expect(removed).to.deep.equal(['org/retagged:1']);
+      expect(outcome.images).to.deep.equal([
+        { id: 'sha256:running', outcome: imageReaper.Reaped.IN_USE },
+        { id: 'sha256:stopped', outcome: imageReaper.Reaped.IN_USE },
+        { id: 'sha256:retagged', outcome: imageReaper.Reaped.REMOVED },
+      ]);
     });
 
     it('keeps FluxOS\'s own file-operation image by its reference and by its pinned id, and reclaims an older one', async () => {
@@ -89,7 +96,7 @@ describe('imageReaper tests', () => {
         operationRegistry.release('someapp', token);
         const after = await imageReaper.pruneUnusedImages();
 
-        expect(during).to.deep.equal({ removed: 0, kept: 0, deferred: 1 });
+        expect(during).to.include({ removed: 0, kept: 0, deferred: 1 });
         expect(after.removed).to.equal(1);
         expect(removed).to.deep.equal(['org/a:1']);
       });
@@ -137,35 +144,67 @@ describe('imageReaper tests', () => {
 
       const outcome = await imageReaper.pruneUnusedImages();
 
-      expect(outcome).to.deep.equal({ removed: 1, kept: 1, deferred: 0 });
+      expect(outcome).to.include({ removed: 1, kept: 1, deferred: 0 });
+      expect(outcome.images.map((image) => image.outcome)).to.deep.equal([imageReaper.Reaped.REMOVED, imageReaper.Reaped.REFUSED]);
     });
   });
 
-  describe('named images', () => {
-    it('removes an app\'s image when nothing uses it, and tells the caller', async () => {
+  describe('the images an app\'s containers ran', () => {
+    it('removes an app\'s image nothing uses by each of its tags, and tells the caller', async () => {
+      images = [{ Id: 'sha256:app', RepoTags: ['org/app:1', 'org/app:latest'] }];
       const report = sinon.stub();
 
-      await imageReaper.reclaimImages(['org/app:1', 'org/app:1'], { report });
+      const outcome = await imageReaper.reclaimImages(['sha256:app', 'sha256:app'], { cause: 'uninstall', report });
 
-      expect(removed).to.deep.equal(['org/app:1']);
+      expect(removed).to.deep.equal(['org/app:1', 'org/app:latest']);
+      expect(outcome.images).to.deep.equal([{ id: 'sha256:app', outcome: imageReaper.Reaped.REMOVED }]);
       sinon.assert.calledWith(report, 'Image org/app:1 removed');
     });
 
-    it('keeps an app\'s image another app\'s container uses', async () => {
+    it('removes an untagged image by its id', async () => {
+      images = [{ Id: 'sha256:old', RepoTags: [] }];
+
+      await imageReaper.reclaimImages(['sha256:old'], { cause: 'redeploy' });
+
+      expect(removed).to.deep.equal(['sha256:old']);
+    });
+
+    it('keeps an image a container runs without asking docker to remove it', async () => {
+      images = [{ Id: 'sha256:shared', RepoTags: ['org/shared:1'] }];
       containers = [{ Image: 'org/shared:1', ImageID: 'sha256:shared' }];
 
-      await imageReaper.reclaimImages(['org/shared:1']);
+      const outcome = await imageReaper.reclaimImages(['sha256:shared'], { cause: 'redeploy' });
+
+      sinon.assert.notCalled(dockerService.appDockerImageRemove);
+      expect(outcome.images).to.deep.equal([{ id: 'sha256:shared', outcome: imageReaper.Reaped.IN_USE }]);
+    });
+
+    it('offers nothing for an image no longer on the node, or one that could not be read', async () => {
+      images = [{ Id: 'sha256:other', RepoTags: ['org/other:1'] }];
+
+      const outcome = await imageReaper.reclaimImages(['sha256:gone', null], { cause: 'uninstall' });
 
       expect(removed).to.deep.equal([]);
+      expect(outcome.images).to.deep.equal([]);
     });
 
     it('leaves an app\'s image for a later pass while another app is being installed', async () => {
+      images = [{ Id: 'sha256:app', RepoTags: ['org/app:1'] }];
       operationRegistry.acquire('otherapp', 'install', 'test');
 
-      const outcome = await imageReaper.reclaimImages(['org/shared:1']);
+      const outcome = await imageReaper.reclaimImages(['sha256:app'], { cause: 'uninstall' });
 
       expect(removed).to.deep.equal([]);
-      expect(outcome.deferred).to.equal(1);
+      expect(outcome.images).to.deep.equal([{ id: 'sha256:app', outcome: imageReaper.Reaped.DEFERRED }]);
+    });
+
+    it('leaves the images for a later pass when the images cannot be listed', async () => {
+      dockerService.dockerListImages.rejects(new Error('docker did not answer'));
+
+      const outcome = await imageReaper.reclaimImages(['sha256:app'], { cause: 'uninstall' });
+
+      expect(removed).to.deep.equal([]);
+      expect(outcome.images).to.deep.equal([{ id: 'sha256:app', outcome: imageReaper.Reaped.DEFERRED }]);
     });
   });
 });

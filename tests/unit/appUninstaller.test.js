@@ -166,6 +166,7 @@ describe('appUninstaller tests', () => {
       appDockerForceRemove: sinon.stub().resolves(),
       appDockerKill: sinon.stub().resolves(),
       appDockerImageRemove: sinon.stub().resolves(),
+      dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
       getAppIdentifier: sinon.stub().returns('testapp'),
       isContainerNotFound,
     };
@@ -474,26 +475,88 @@ describe('appUninstaller tests', () => {
     });
   });
 
+  // The image an uninstall offers the reaper is the one its container ran, read
+  // before the container goes: the tag the spec names may since name another.
+  describe('the image an uninstall hands to the reaper', () => {
+    const component = { name: 'web', repotag: 'repo/web:v1' };
+    const app = { name: 'testapp', repotag: 'repo/app:v1' };
+    const handed = () => {
+      sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      const [ids, options] = imageReaperStub.reclaimImages.firstCall.args;
+      expect(options.cause).to.equal('uninstall');
+      return ids;
+    };
+
+    it('a soft uninstall of a component hands over the image its container ran, read before the removal', async () => {
+      await appUninstaller.softUninstallComponent('testapp', 'fluxweb_testapp', component, null);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+      sinon.assert.calledWith(dockerServiceStub.dockerContainerInspect, 'fluxweb_testapp');
+      sinon.assert.callOrder(dockerServiceStub.dockerContainerInspect, dockerServiceStub.appDockerRemove);
+    });
+
+    it('a soft uninstall of an app hands over the image its container ran', async () => {
+      await appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+    });
+
+    it('a hard uninstall of a component hands over the image its container ran, read before the removal', async () => {
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxweb_testapp', component, null, null, true);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+      sinon.assert.callOrder(dockerServiceStub.dockerContainerInspect, dockerServiceStub.appDockerForceRemove);
+    });
+
+    it('a hard uninstall of an app hands over the image its container ran', async () => {
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+    });
+
+    it('hands over no image when the container\'s image cannot be read, and still removes the container', async () => {
+      dockerServiceStub.dockerContainerInspect.rejects(new Error('docker did not answer'));
+
+      await appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      sinon.assert.calledOnce(dockerServiceStub.appDockerRemove);
+      expect(handed().filter(Boolean)).to.deep.equal([]);
+    });
+
+    it('offers no image when a hard uninstall could not remove the container', async () => {
+      dockerServiceStub.appDockerRemove.rejects(new Error('(HTTP code 500) server error'));
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      sinon.assert.notCalled(imageReaperStub.reclaimImages);
+    });
+  });
+
   // A redeploy stopped part way leaves its app with no container; the next soft
-  // uninstall finds none to remove and goes on to the image.
+  // uninstall finds none to remove and goes on. The image that container ran is
+  // not known, so it is left to the reaper's pass.
   describe('a soft uninstall of a container that is not there', () => {
     const goneError = () => Object.assign(new Error('(HTTP code 404) no such container'), { statusCode: 404 });
     const component = { name: 'web', repotag: 'repo/web:v1' };
 
-    it('takes a component with no container as removed and removes its image', async () => {
+    it('takes a component with no container as removed, with no image to hand over', async () => {
+      dockerServiceStub.dockerContainerInspect.rejects(goneError());
       dockerServiceStub.appDockerRemove.rejects(goneError());
 
       await appUninstaller.softUninstallComponent('testapp', 'fluxweb_testapp', component, null);
 
-      sinon.assert.calledOnceWithExactly(imageReaperStub.reclaimImages, ['repo/web:v1'], sinon.match.object);
+      sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      expect(imageReaperStub.reclaimImages.firstCall.args[0].filter(Boolean)).to.deep.equal([]);
     });
 
-    it('takes an app with no container as removed and removes its image', async () => {
+    it('takes an app with no container as removed, with no image to hand over', async () => {
+      dockerServiceStub.dockerContainerInspect.rejects(goneError());
       dockerServiceStub.appDockerRemove.rejects(goneError());
 
       await appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: 'repo/app:v1' }, null);
 
-      sinon.assert.calledOnceWithExactly(imageReaperStub.reclaimImages, ['repo/app:v1'], sinon.match.object);
+      sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      expect(imageReaperStub.reclaimImages.firstCall.args[0].filter(Boolean)).to.deep.equal([]);
     });
 
     const failure = (promise) => promise.then(() => null, (error) => error);
@@ -592,6 +655,8 @@ describe('appUninstaller tests', () => {
           removeDocumentFromDatabase: sinon.stub().resolves(),
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           appDockerImageRemove: sinon.stub().resolves(),
@@ -667,6 +732,8 @@ describe('appUninstaller tests', () => {
           removeDocumentFromDatabase: sinon.stub().resolves(),
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           appDockerImageRemove: sinon.stub().resolves(),
@@ -762,6 +829,8 @@ describe('appUninstaller tests', () => {
           findInDatabase: sinon.stub(),
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           getAppIdentifier: sinon.stub().returns('testapp'),
@@ -896,6 +965,8 @@ describe('appUninstaller tests', () => {
           ...dbOverrides,
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerKill: sinon.stub().resolves(),
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),

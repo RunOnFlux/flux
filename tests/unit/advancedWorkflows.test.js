@@ -10634,6 +10634,7 @@ describe('a redeploy hands the images it replaced to the image reaper', () => {
 
     sinon.assert.calledOnce(imageReaper.reclaimImages);
     expect(imageReaper.reclaimImages.firstCall.args[0]).to.deep.equal(['sha256:old1', 'sha256:old2']);
+    expect(imageReaper.reclaimImages.firstCall.args[1].cause).to.equal('redeploy');
     expect(redeployHeld, 'the images were handed over while the redeploy held the app').to.equal(false);
     sinon.assert.callOrder(dockerServiceModule.getAppContainerObjects, appUninstaller.removeAppLocally);
   });

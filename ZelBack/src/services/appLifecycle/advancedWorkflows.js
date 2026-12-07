@@ -1376,7 +1376,7 @@ async function redeployingApp(appName, res, redeploy, { parent = null, wait = tr
   } finally {
     // a step of another operation leaves this to the operation it is a step of
     if (!parent && replaced.length) {
-      await imageReaper.reclaimImages(replaced, { report: (message) => log.info(`imageReaper - ${message}`) })
+      await imageReaper.reclaimImages(replaced, { cause: 'redeploy', report: (message) => log.info(`imageReaper - ${message}`) })
         .catch((error) => log.error(`imageReaper - ${error.message}`));
     }
   }

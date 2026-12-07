@@ -608,8 +608,10 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   }
 
   let containerRemoved = false;
+  let removedImage = null;
   if (force) {
-    await removeContainer(appId, { force: true }).then(() => {
+    await removeContainer(appId, { force: true }).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Force remove failed for ${appId}: ${error.message}`);
@@ -620,7 +622,8 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
       }
     });
   } else {
-    await removeContainer(appId).then(() => {
+    await removeContainer(appId).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Container remove failed for ${appId}: ${error.message}`);
@@ -673,7 +676,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
       if (res.flush) res.flush();
     }
 
-    await imageReaper.reclaimImages([componentSpecifications.repotag], { report: reportTo(res) });
+    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
     log.info(`Flux App component ${componentName} image operations done`);
     if (res) {
@@ -752,8 +755,10 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   }
 
   let containerRemoved = false;
+  let removedImage = null;
   if (force) {
-    await removeContainer(appId, { force: true }).then(() => {
+    await removeContainer(appId, { force: true }).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Force remove failed for ${appId}: ${error.message}`);
@@ -764,7 +769,8 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
       }
     });
   } else {
-    await removeContainer(appId).then(() => {
+    await removeContainer(appId).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Container remove failed for ${appId}: ${error.message}`);
@@ -817,7 +823,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
       if (res.flush) res.flush();
     }
 
-    await imageReaper.reclaimImages([appSpecifications.repotag], { report: reportTo(res) });
+    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
     log.info(`Flux App ${appName} image operations done`);
     if (res) {
@@ -886,13 +892,32 @@ async function cleanupPorts(appSpecifications, appName, res, entityName) {
  * @param {string} appId
  * @param {object} [options]
  * @param {boolean} [options.force] Removes a running container.
- * @returns {Promise<void>}
+ * @returns {Promise<(string|null)>} The id of the image the container ran, or null when it could not be read.
  */
 async function removeContainer(appId, { force = false } = {}) {
   await appsRuntimeState.setRemovedByFluxOs(appId, true);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_BEFORE_REMOVE, appId);
+  const imageId = await imageIdOf(appId);
   if (force) await dockerService.appDockerForceRemove(appId);
   else await dockerService.appDockerRemove(appId);
+  return imageId;
+}
+
+/**
+ * The id of the image a container runs, or null when it cannot be read. With
+ * none, the image is left to the image reaper's pass.
+ * @param {string} appId
+ * @returns {Promise<(string|null)>}
+ */
+async function imageIdOf(appId) {
+  try {
+    return (await dockerService.dockerContainerInspect(appId)).Image || null;
+  } catch (error) {
+    if (!dockerService.isContainerNotFound(error)) {
+      log.warn(`${appId}: the image its container runs could not be read, so it is left to the image reaper's pass: ${error.message}`);
+    }
+    return null;
+  }
 }
 
 /**
@@ -900,14 +925,15 @@ async function removeContainer(appId, { force = false } = {}) {
  * already removed: a redeploy stopped part way leaves its app with no container,
  * and the next one must not fail on it.
  * @param {string} appId
- * @returns {Promise<void>}
+ * @returns {Promise<(string|null)>} The id of the image the container ran; null when there was none or it could not be read.
  */
 async function removeContainerUnlessGone(appId) {
   try {
-    await removeContainer(appId);
+    return await removeContainer(appId);
   } catch (error) {
     if (!dockerService.isContainerNotFound(error)) throw error;
     log.info(`Container ${appId} is not there; nothing to remove`);
+    return null;
   }
 }
 
@@ -959,7 +985,7 @@ async function softUninstallComponent(appName, appId, componentSpecifications, r
     if (res.flush) res.flush();
   }
 
-  await removeContainerUnlessGone(appId);
+  const removedImage = await removeContainerUnlessGone(appId);
 
   log.info(`Flux App component ${componentName} container removed`);
   if (res) {
@@ -974,7 +1000,7 @@ async function softUninstallComponent(appName, appId, componentSpecifications, r
     if (res.flush) res.flush();
   }
 
-  await imageReaper.reclaimImages([componentSpecifications.repotag], { report: reportTo(res) });
+  await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
   log.info(`Flux App component ${componentName} image operations done`);
   if (res) {
@@ -1038,7 +1064,7 @@ async function softUninstallApplication(appName, appId, appSpecifications, res, 
     if (res.flush) res.flush();
   }
 
-  await removeContainerUnlessGone(appId);
+  const removedImage = await removeContainerUnlessGone(appId);
 
   log.info(`Flux App ${appName} container removed`);
   if (res) {
@@ -1053,7 +1079,7 @@ async function softUninstallApplication(appName, appId, appSpecifications, res, 
     if (res.flush) res.flush();
   }
 
-  await imageReaper.reclaimImages([appSpecifications.repotag], { report: reportTo(res) });
+  await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
   log.info(`Flux App ${appName} image operations done`);
   if (res) {
