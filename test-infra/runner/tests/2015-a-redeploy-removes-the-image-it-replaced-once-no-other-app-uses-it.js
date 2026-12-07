@@ -2,11 +2,15 @@
 /*
  * A redeploy removes the image it replaced once no other app uses it, whichever
  * way it was asked for: an app's soft redeploy, its hard redeploy, and one
- * component's redeploy.
+ * component's redeploy. An image a container still runs is kept by the node's own
+ * check, without asking docker to remove it.
  *
- * Two apps on node 1 run one tag. The registry moves the tag, and the apps are
- * redeployed in turn: after the first, the image it replaced still runs the other
- * app and stays; after the second, nothing runs it and it is gone. The image
+ * Two apps on node 1 run one tag. First each kind of redeploy runs onto the image
+ * the app already runs: the image is offered and kept as in use. Then the registry
+ * moves the tag, and the apps are redeployed in turn: after the first, the image
+ * it replaced still runs the other app and stays; after the second, nothing runs
+ * it and it is gone. What the node decided for each image offered is its
+ * images:reaped; docker refusing a removal is reported there as refused. The image
  * update check never runs (its first check is a day away) and the block ticker is
  * stopped once both apps run, so no other image removal runs in the suite.
  *
@@ -56,6 +60,13 @@ describe('a redeploy removes the image it replaced once no other app uses it', f
     }
   };
   const runs = (appName, digest) => containerRunsImage(subject().container, appName, appName, `${repository}@${digest}`);
+  // what the node decided for the images a redeploy offered, once it has
+  const offeredByRedeploy = async (mark) => (await subject().waitForEvent('images:reaped', (d) => d.cause === 'redeploy', 300000, { afterId: mark })).data;
+  const outcomeOf = (reaped, imageId) => reaped.images.find((image) => image.id === imageId)?.outcome;
+  const refusedSince = (mark) => subject().getEventBuffer()
+    .filter((e) => e.id > mark && e.event === 'images:reaped')
+    .flatMap((e) => e.data.images)
+    .filter((image) => image.outcome === 'refused');
 
   const app = (name) => buildSeedableApp({
     env,
@@ -100,17 +111,40 @@ describe('a redeploy removes the image it replaced once no other app uses it', f
     await env?.teardown();
   });
 
+  it('a redeploy onto the image the app runs keeps it without asking docker to remove it', async function () {
+    this.timeout(900000);
+    const running = await imageIdOf(appA);
+    const ontoTheSameImage = async (force) => {
+      const kind = force ? 'hard' : 'soft';
+      const mark = subject().getLastEventId();
+      await subject().redeployApp(appA, await ownerAuth(), { force });
+      const offered = await offeredByRedeploy(mark);
+      expect(await imageIdOf(appA), `canary: the ${kind} redeploy moved the app to another image`).to.equal(running);
+      expect(outcomeOf(offered, running), `canary: the ${kind} redeploy did not offer the image the app runs`).to.not.equal(undefined);
+      expect(refusedSince(mark), `the ${kind} redeploy asked docker to remove an image a container runs`).to.deep.equal([]);
+      expect(outcomeOf(offered, running), `the ${kind} redeploy did not keep the image the app runs as in use`).to.equal('inUse');
+    };
+
+    await ontoTheSameImage(false);
+    await ontoTheSameImage(true);
+    expect(await held(running), 'the image the app runs left the node').to.equal(true);
+  });
+
   it('a soft redeploy keeps the image it replaced while another app runs it, and the second removes it', async function () {
     this.timeout(600000);
     const replaced = await imageIdOf(appA);
     const updated = await pushUpdatedImage(imageName, 'v1');
 
+    let mark = subject().getLastEventId();
     await subject().redeployApp(appA, await ownerAuth(), { force: false });
     expect(await runs(appA, updated), 'canary: the first app was not redeployed onto the update').to.equal(true);
+    expect(outcomeOf(await offeredByRedeploy(mark), replaced), 'the image another app runs was not kept as in use').to.equal('inUse');
     expect(await leaves(replaced), 'the image went while another app runs it').to.equal(false);
 
+    mark = subject().getLastEventId();
     await subject().redeployApp(appB, await ownerAuth(), { force: false });
     expect(await runs(appB, updated), 'canary: the second app was not redeployed onto the update').to.equal(true);
+    expect(outcomeOf(await offeredByRedeploy(mark), replaced), 'the image nothing runs was not removed').to.equal('removed');
     expect(await leaves(replaced), 'the image the redeploy replaced is still on the node').to.equal(true);
   });
 
