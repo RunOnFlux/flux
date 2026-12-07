@@ -135,6 +135,9 @@ const RUNTIME_KEY_LABEL = Buffer.from('FLUXRTK1', 'ascii');
 // The chain every identity signature names, as an identity-release fluxd reports it
 // (getblockchaininfo `chain_id`). The harness's own certificates use the same file.
 const { chainId: CHAIN_ID } = require('./chain-id.json');
+// By node IP: the chain its fluxd is on, where not CHAIN_ID - a fluxd on a fork.
+const nodeChains = new Map();
+const chainOf = (ip) => nodeChains.get(ip) ?? CHAIN_ID;
 // fluxd's certificate life.
 const CERTIFICATE_LIFE_S = 7 * 24 * 60 * 60;
 // Each key fixture's private key, by its public key.
@@ -177,9 +180,10 @@ function sha256(buffer) {
  * @param {string} runtimeKey Compressed, hex.
  * @param {Buffer} privateKey The node key.
  * @param {number} notAfter Unix seconds.
+ * @param {string} chainId The chain the node's fluxd is on.
  * @returns {string} Base64, 69 bytes.
  */
-function runtimeCertificate(node, runtimeKey, privateKey, notAfter) {
+function runtimeCertificate(node, runtimeKey, privateKey, notAfter, chainId) {
   const index = Buffer.alloc(4);
   index.writeUInt32LE(Number(node.outidx));
   const expiry = Buffer.alloc(4);
@@ -187,7 +191,7 @@ function runtimeCertificate(node, runtimeKey, privateKey, notAfter) {
   const covered = sha256(Buffer.concat([
     Buffer.from(node.txhash, 'hex').reverse(), index, Buffer.from(runtimeKey, 'hex'), expiry,
   ]));
-  const digest = sha256(sha256(Buffer.concat([RUNTIME_KEY_LABEL, Buffer.from(CHAIN_ID, 'hex'), covered])));
+  const digest = sha256(sha256(Buffer.concat([RUNTIME_KEY_LABEL, Buffer.from(chainId, 'hex'), covered])));
   const { signature, recid } = secp256k1.ecdsaSign(digest, privateKey);
   return Buffer.concat([expiry, Buffer.from([31 + recid]), Buffer.from(signature)]).toString('base64');
 }
@@ -428,13 +432,13 @@ const rpcHandlers = {
       collateral: `${node.txhash}:${Number(node.outidx)}`,
       node_pubkey: node.pubkey,
       not_after: notAfter,
-      certificate: runtimeCertificate(node, runtimeKey, privateKey, notAfter),
+      certificate: runtimeCertificate(node, runtimeKey, privateKey, notAfter, chainOf(ip)),
     };
     const pending = pendingNodeKeys.get(node.ip.split(':')[0]);
     if (pending) {
       answer.pending_node_pubkey = pending.pubkey;
       answer.pending_since = pending.since;
-      answer.pending_certificate = runtimeCertificate(node, runtimeKey, pending.privkey, notAfter);
+      answer.pending_certificate = runtimeCertificate(node, runtimeKey, pending.privkey, notAfter, chainOf(ip));
     }
     return answer;
   },
@@ -449,7 +453,7 @@ const rpcHandlers = {
     difficulty: 1000,
     verificationprogress: 1,
     chainwork: '0000000000000000000000000000000000000000000000000000000000000001',
-    ...(certifyingNodes.has(sourceIp.replace('::ffff:', '')) ? { chain_id: CHAIN_ID } : {}),
+    ...(certifyingNodes.has(sourceIp.replace('::ffff:', '')) ? { chain_id: chainOf(sourceIp.replace('::ffff:', '')) } : {}),
     upgrades: certifyingNodes.has(sourceIp.replace('::ffff:', ''))
       ? {
         [IDENTITY_BRANCH_ID]: {
@@ -1691,6 +1695,16 @@ control.post('/certificate-life/:ip', (req, res) => {
 });
 
 // The node's fluxd refuses to certify ({refused: true}) or certifies again ({refused: false}).
+// A node's fluxd on another chain, as one on a fork of this chain: {chainId}, 32
+// bytes hex. It reports that chain and certifies on it.
+control.post('/node-chain/:ip', (req, res) => {
+  const { ip } = req.params;
+  const chainId = req.body?.chainId;
+  if (typeof chainId !== 'string' || !/^[0-9a-f]{64}$/.test(chainId)) return res.status(400).json({ error: 'chainId must be 32 bytes of lowercase hex' });
+  nodeChains.set(ip, chainId);
+  return res.json({ ip, chainId });
+});
+
 control.post('/certify-refused/:ip', (req, res) => {
   const { ip } = req.params;
   if (req.body?.refused) certifyRefused.add(ip);

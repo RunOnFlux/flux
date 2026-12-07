@@ -24,6 +24,7 @@ import {
 } from './subnet-config.js';
 import { closeDb, dbClient } from './db-client.js';
 import { FLUXD_PUBLISHED_PORT, newFluxdLogin, setFluxdLogin } from './fluxd-control.js';
+import { controlFetch } from './control-fetch.js';
 import {
   clearInfraDeath, infraDeathError, reportInfraDeath, sleepUnlessInfraDead,
 } from './infra-death.js';
@@ -1018,9 +1019,11 @@ export const SYNCTHING_FAULT = Object.freeze({ PORT_TAKEN: 'portTaken', NOT_STAR
  * @returns {{peerlessOverrides: object, syncedOverrides: object}}
  */
 export function fleetSyncOverrides({
-  nodes, deferredNodes = 0, stubPeers = [], syncedNodes = null, configOverrides = null, nodeConfigOverrides = {},
+  nodes, deferredNodes = 0, stubPeers = [], apartNodes = [], syncedNodes = null, configOverrides = null, nodeConfigOverrides = {},
   collateralOf = {}, answeringSyncPeers = [], stubPeerings,
 }) {
+  // The slots that give a node no peer: stubs, deferred nodes and nodes apart.
+  const unpeered = stubPeers.length + deferredNodes + apartNodes.length;
   // A FLEET TOO SMALL TO PEER CANNOT USE THE PEER-GATED FALLBACK.
   //
   // The block fallback only advances while the peer count is above
@@ -1039,9 +1042,9 @@ export function fleetSyncOverrides({
   // towards not firing: a stub that does carry a connection is counted as one.
   // A suite that declares its own appSyncFallbackMinutes is testing this budget
   // and keeps what it asked for.
-  const reachablePeers = carriedPeers(nodes, stubPeers.length + deferredNodes);
+  const reachablePeers = carriedPeers(nodes, unpeered);
   // What the fleet runs when no suite sets them - see deriveReadinessThresholds.
-  const readiness = deriveReadinessThresholds(nodes, stubPeers.length + deferredNodes, sharedFluxapps);
+  const readiness = deriveReadinessThresholds(nodes, unpeered, sharedFluxapps);
   const peerlessOverrides = {};
   for (let index = 0; index < nodes; index += 1) {
     const declaredFallback = nodeConfigOverrides[index]?.fluxapps?.appSyncFallbackMinutes
@@ -1079,18 +1082,18 @@ export function fleetSyncOverrides({
   const firstDeferredIndex = nodes - deferredNodes;
   const unlisted = Object.keys(collateralOf).map((nodeNumber) => Number(nodeNumber) - 1);
   const booted = Array.from({ length: nodes }, (_unused, i) => i)
-    .filter((i) => i < firstDeferredIndex && !stubPeers.includes(i));
+    .filter((i) => i < firstDeferredIndex && !stubPeers.includes(i) && !apartNodes.includes(i));
   const syncedFromStart = booted.filter((i) => fallbackOf(i) === 0);
   const joining = booted.filter((i) => fallbackOf(i) === undefined && !unlisted.includes(i));
   let establishedNodes = syncedNodes;
   if (!establishedNodes) {
-    const arc = derivePeerThresholds(nodes, stubPeers.length + deferredNodes).minOutgoing;
+    const arc = derivePeerThresholds(nodes, unpeered).minOutgoing;
     const connections = ringConnections(
       Array.from({ length: nodes }, (_unused, i) => i).filter((i) => !unlisted.includes(i)),
       {
         arcOf: (i) => nodeConfigOverrides[i]?.fluxapps?.minOutgoing ?? configOverrides?.fluxapps?.minOutgoing ?? arc,
         dialers: booted,
-        stubs: stubPeers,
+        stubs: [...stubPeers, ...apartNodes],
         extra: [...stubPeerings].flatMap(([stubIdx, indices]) => indices.map((i) => [stubIdx, i])),
       },
     );
@@ -1148,6 +1151,10 @@ export async function createTestEnv({
   // not signs with its configured key. Each node's certificate is its listed node
   // key's (framework/daemon-control.js setPendingNodeKey, bringNodeKeyIntoForce).
   certifyingNodes = [],
+  // By node index: the chain that node's fluxd is on, where not the stub's - a
+  // fluxd on a fork. The node must be a certifying node, and is apart from the
+  // fleet (env.apartNodes).
+  nodeChains = {},
   // Certifying nodes whose fluxd refuses to certify, as one whose key store will not
   // sign does: of the identity release, so it reports the identity upgrade, and gives
   // no certificate. Such a node signs with its configured key.
@@ -1218,6 +1225,9 @@ export async function createTestEnv({
   }
   for (const index of certifyingNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: certifyingNodes names node ${index}, which is not a node of the fleet`);
+  }
+  for (const index of Object.keys(nodeChains).map(Number)) {
+    if (!certifyingNodes.includes(index)) throw new Error(`createTestEnv: nodeChains names node ${index}, which is not a certifying node`);
   }
   for (const index of certifyRefusedNodes) {
     if (!certifyingNodes.includes(index)) throw new Error(`createTestEnv: certifyRefusedNodes names node ${index}, which is not a certifying node`);
@@ -1366,10 +1376,16 @@ export async function createTestEnv({
       throw new Error(`createTestEnv: arcaneStubPeers index ${index} is not one of stubPeers [${stubPeers.join(', ')}]`);
     }
   }
+  // NODES APART: booted, confirmed and discovering, but never the fleet's peers - a
+  // node whose fluxd is on another chain, whose every signature the fleet refuses.
+  // Each holds a ring slot that gives no peer, as a stub or a deferred node does,
+  // and every derivation below counts it so.
+  const apartNodes = Object.keys(nodeChains).map(Number);
+  const unpeered = stubPeers.length + deferredNodes + apartNodes.length;
   // What the fleet runs when no suite sets them - see deriveReadinessThresholds.
-  const readiness = deriveReadinessThresholds(nodes, stubPeers.length + deferredNodes, sharedFluxapps);
+  const readiness = deriveReadinessThresholds(nodes, unpeered, sharedFluxapps);
   const { peerlessOverrides, syncedOverrides } = fleetSyncOverrides({
-    nodes, deferredNodes, stubPeers, syncedNodes, configOverrides, nodeConfigOverrides, collateralOf, answeringSyncPeers, stubPeerings,
+    nodes, deferredNodes, stubPeers, apartNodes, syncedNodes, configOverrides, nodeConfigOverrides, collateralOf, answeringSyncPeers, stubPeerings,
   });
 
   // WHETHER ANYTHING MAY WAIT FOR THIS FLEET TO HOLD POLICY, which is two questions of
@@ -1395,7 +1411,7 @@ export async function createTestEnv({
   // only the peers a node has among the nodes that start with it.
   const peersAtStart = nodes - deferredNodes <= 1
     ? 0
-    : Math.min(nodes - deferredNodes - 1, 2 * ringArc(dialerCount(nodes, stubPeers.length + deferredNodes)));
+    : Math.min(nodes - deferredNodes - apartNodes.length - 1, 2 * ringArc(dialerCount(nodes, unpeered)));
   const policyReachable = awaitPolicy && peersAtStart >= (
     configOverrides?.fluxapps?.appSyncPeerThreshold ?? readiness.appSyncPeerThreshold
   );
@@ -1441,6 +1457,7 @@ export async function createTestEnv({
   const env = makeEnvShell(networkName);
   env.rejoinOnRestart = rejoinOnRestart;
   env.arcaneStubPeers = arcaneStubPeers;
+  env.apartNodes = apartNodes;
   // Indices of the nodes and stubs on another's collateral: not listed at their
   // own address, so no link of theirs authenticates.
   env.unlistedNodes = Object.keys(collateralOf).map((nodeNumber) => Number(nodeNumber) - 1);
@@ -1456,7 +1473,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1494,12 +1511,15 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = []) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
+  const apartNodes = Object.keys(nodeChains).map(Number);
+  const unpeered = stubPeers.length + deferredNodes + apartNodes.length;
   const unlinkableNodeCount = new Set([
     ...legacyNodes,
+    ...apartNodes,
     ...Object.keys(collateralOf).map((nodeNumber) => Number(nodeNumber) - 1).filter((i) => !stubPeers.includes(i)),
     ...releaseImageNodes(nodeImageTags),
   ]).size;
@@ -1601,6 +1621,11 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       body: JSON.stringify({ ips: certifyingNodes.map((index) => subnet.nodeIp(index + 1)) }),
     });
   }
+  await Promise.all(Object.entries(nodeChains).map(([index, chainId]) => controlFetch(`http://${DAEMON_IP}:18232/node-chain/${subnet.nodeIp(Number(index) + 1)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chainId }),
+  })));
   await Promise.all(certifyRefusedNodes.map((index) => fetch(`http://${DAEMON_IP}:18232/certify-refused/${subnet.nodeIp(index + 1)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2041,12 +2066,12 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
         // step. 10/1, 11/1 and 12/2 stay at 4, 6/1 stays at 2, 3/1 stays at 1.
         // 6/2 or 7/1 is the first shape that changes, so this was a trap set for
         // the next suite written rather than a fault in any existing one.
-        ...derivePeerThresholds(nodes, stubPeers.length + deferredNodes),
+        ...derivePeerThresholds(nodes, unpeered),
         // The readiness thresholds keep production's share of the peers a node
         // carries, for the same reason - see peer-topology.js.
-        ...deriveReadinessThresholds(nodes, stubPeers.length + deferredNodes, sharedFluxapps),
+        ...deriveReadinessThresholds(nodes, unpeered, sharedFluxapps),
         // And the admission quorum, for the same reason - see peer-topology.js.
-        admissionQuorum: deriveAdmissionQuorum(nodes, stubPeers.length + deferredNodes, unlinkableNodeCount, Math.min(
+        admissionQuorum: deriveAdmissionQuorum(nodes, unpeered, unlinkableNodeCount, Math.min(
           ...[configOverrides, ...Object.values(nodeConfigOverrides)]
             .map((o) => o?.fluxapps?.minOutgoing).filter((n) => Number.isInteger(n)),
         )),
