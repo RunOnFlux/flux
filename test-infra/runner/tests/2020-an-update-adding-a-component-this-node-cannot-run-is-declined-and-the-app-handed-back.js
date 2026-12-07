@@ -1,127 +1,145 @@
 // weight: heavy
 /*
- * A component an update adds and the node cannot install is not called tampering:
- * it never had a container here, so nothing vanished. A component that has run here
- * and whose container goes is.
+ * An update adding a component whose image has no build for this node's
+ * architecture is declined before anything is torn down, and the node hands the
+ * app back.
  *
- * App on node 1 runs one component, web. An update adds a second, extra, whose tag
- * is moved to an s390x image after the update is delivered and before the update
- * pass runs: the node refuses it, the update ends with extra not installed, and the
- * reconciler tries to create it, fails, and keeps the app (web has run here). It
- * records no container_vanished. Then web's container is removed behind FluxOS's
- * back: the reconciler recreates it and records container_vanished.
+ * Three nodes hold one app. The owner's update adds a component, extra, whose tag
+ * is moved to an s390x image once the update is delivered (the nodes' admission
+ * checks an update's images as it arrives). Each node's update pass checks every
+ * image the update installs before it touches the app, finds extra has no build
+ * for amd64, and declines the update: the app keeps running at the specification
+ * it runs, and nothing is recorded as tampering. The give-up pass finds the
+ * registered specification is one the node cannot run and hands the app back as
+ * UNSUITED, by the turn rule a misplaced or outgrown app leaves by. Every give-up
+ * pass is held at its start until every holder has declined, so the declines are
+ * read on holders that still run the app.
  *
- * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85), so
- * the drive is budgeted at three passes. The image update check never runs (its
- * first check is a day away).
+ * A registry that does not answer leaves the app for a later pass and hands
+ * nothing back; this fleet cannot fail the registry for one image after an update
+ * is admitted, so that half is unit-tested.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { pushImage } from '../framework/registry-helper.js';
-import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.js';
+import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import { bootAndPeer, waitForInstanceCount, installedInstanceIndices } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
-import { execInContainer, getAppContainerId } from '../framework/container.js';
-import { waitFor } from '../framework/wait.js';
+import { getAppContainerId } from '../framework/container.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
+import {
+  PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING, departureWaitMs, seedApp,
+} from '../framework/residential-fleet.js';
+import { allowFromNow } from '../framework/time-budget.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SUBJECT = 1;
-const A_DAY_MS = 24 * 60 * 60 * 1000;
+const NODES = 3;
+const GIVEUP_BEFORE_PASS = 'giveUp:beforePass';
+const HOLDERS = [0, 1, 2];
 // three update passes at the longest period (suite 85)
-const PASS_BLOCKS = 108;
+const UPDATE_PASS_BLOCKS = 108;
 
-describe('a component an update adds and cannot install is not tampering', function () {
+describe('2020: an update adding a component this node cannot run is declined and the app handed back', function () {
   let env;
   dumpLogsOnFailure(() => env);
   const stamp = Date.now();
-  const appName = `e2eaddfail${stamp}`;
+  const appName = `e2eaddarch${stamp}`;
   const extraRepo = `${appName}x`;
-  const subject = () => env.clients[SUBJECT];
-  const node = () => subject().container;
-  const actuated = (mark, identifier, action) => subject().getEventBuffer()
-    .some((e) => e.id > mark && e.event === 'reconciler:actuated' && e.data.identifier === identifier && e.data.action === action);
-  const vanishedSince = async (since) => (await dbClient(SUBJECT + 1).tamperingEvents(appName))
-    .filter((e) => e.eventType === 'container_vanished' && Date.parse(e.lastSeen) >= since);
-
-  const component = (name, repotag) => ({
-    name,
-    description: `${name} component`,
-    repotag,
-    ports: [],
-    domains: [],
-    environmentParameters: [],
-    commands: [],
-    containerPorts: [],
-    containerData: '/data',
-    cpu: 0.1,
-    ram: 100,
-    hdd: 1,
-    repoauth: '',
-  });
-
   let app;
-  let web;
+  let updated;
+  let since;
+  let afterUpdate;
+  const containers = [];
+
+  const eventsOf = (index, name, predicate) => env.clients[index].getEventBuffer()
+    .filter((e) => e.id > afterUpdate[index] && e.event === name && predicate(e.data));
+  const declinedUnrunnable = (index) => eventsOf(index, 'app:updateDeclined', (d) => d.name === appName && d.hash === updated.hash && d.unrunnable === true).length > 0;
+  const gaveUpUnsuited = (index) => eventsOf(index, 'giveUp:considered', (d) => d.appName === appName && d.reason === 'UNSUITED' && d.giveUp === true).length > 0;
 
   before(async function () {
-    this.timeout(900000);
+    this.timeout(600000);
     env = await createTestEnv({
       hookCtx: this,
-      nodes: 3,
-      configOverrides: { fluxapps: { imageUpdateInitialDelayMinMs: A_DAY_MS, imageUpdateInitialDelayMaxMs: A_DAY_MS + 1 } },
+      nodes: NODES,
+      tickerAutostart: false,
+      configOverrides: {
+        fluxapps: {
+          // The give-up pass hangs off the last block of a burst; a cached height
+          // refreshed at 1:1 with the block can keep the pass from landing.
+          daemonInfoIntervalMs: 1000,
+          removeFluxAppsPeriod: PASS_PERIOD_BLOCKS,
+          handbackTurnMs: RESIDENTIAL_PACING.handbackTurnMs,
+        },
+      },
     });
     await bootAndPeer(env);
-    await pushImage(appName, 'v1');
+
+    app = await seedApp(env, appName, { instances: NODES });
+    await waitForInstanceCount(env, appName, NODES, { timeout: 300000 });
+    await Promise.all(HOLDERS.map(async (index) => {
+      containers[index] = await getAppContainerId(env.clients[index].container, appName, appName);
+    }));
+    expect(containers.every(Boolean), 'fixture: a holder runs no container').to.equal(true);
+
+    await Promise.all(HOLDERS.map((i) => env.clients[i].holdCheckpoint(GIVEUP_BEFORE_PASS)));
     await pushImage(extraRepo, 'v1');
-    app = await buildSeedableApp({
-      env, name: appName, instances: 1, compose: [component('web', `${REGISTRY_REPO_HOST}/${appName}:v1`)],
+    updated = await buildSeedableUpdate(app, (spec) => {
+      spec.compose.push({
+        ...spec.compose[0],
+        name: 'extra',
+        description: 'a component whose image has no build for this node',
+        repotag: `${REGISTRY_REPO_HOST}/${extraRepo}:v1`,
+        containerPorts: [],
+      });
     });
-    await installOnNodes(env, app, [SUBJECT]);
+    since = Date.now();
+    await deliverApp(env, updated, HOLDERS);
+    afterUpdate = env.clients.map((client) => client.getLastEventId());
+    await pushImage(extraRepo, 'v1', 'another architecture', { architecture: 's390x' });
     await stopTicker();
-    await waitFor(async () => {
-      web = await getAppContainerId(node(), appName, 'web');
-      return Boolean(web);
-    }, { timeout: 120000, interval: 2000, label: 'web runs before the update' });
   });
 
   afterTeardown(async function () {
+    await Promise.all((env?.clients ?? []).map((client) => client?.releaseCheckpoint(GIVEUP_BEFORE_PASS).catch(() => {})));
     await env?.teardown();
   });
 
-  it('tries to create a component the update added and could not install, and records no container_vanished', async function () {
-    this.timeout(1500000);
-    const since = Date.now();
-    const updated = await buildSeedableUpdate(app, (spec) => {
-      spec.compose.push(component('extra', `${REGISTRY_REPO_HOST}/${extraRepo}:v1`));
+  it('every holder declines the update before touching the app, and runs it as it was', async function () {
+    allowFromNow(this, 900000);
+    await driveUntil(HOLDERS.map((i) => env.clients[i]), async () => HOLDERS.every(declinedUnrunnable), {
+      blocks: UPDATE_PASS_BLOCKS, label: 'every holder declines the update as one it cannot run',
     });
-    const mark = subject().getLastEventId();
-    await deliverApp(env, updated, [SUBJECT]);
-    await pushImage(extraRepo, 'v1', 'another architecture', { architecture: 's390x' });
-
-    await driveUntil(subject(), async () => actuated(mark, `extra_${appName}`, 'recreateFailedKept'), {
-      blocks: PASS_BLOCKS, label: 'the reconciler tries to create extra and keeps the app',
-    });
-
-    expect((await dbClient(SUBJECT + 1).localApp(appName))?.hash, 'canary: the node is not at the update').to.equal(updated.hash);
-    expect(await getAppContainerId(node(), appName, 'extra'), 'canary: extra was installed').to.equal(null);
-    const vanished = await vanishedSince(since);
-    expect(vanished, `a component that never ran here was called vanished: ${JSON.stringify(vanished)}`).to.have.lengthOf(0);
+    // eslint-disable-next-line no-restricted-syntax
+    for (const index of HOLDERS) {
+      const node = env.clients[index].container;
+      // eslint-disable-next-line no-await-in-loop
+      expect(await getAppContainerId(node, appName, appName), `node ${index} replaced the component it runs`).to.equal(containers[index]);
+      // eslint-disable-next-line no-await-in-loop
+      expect(await getAppContainerId(node, appName, 'extra'), `node ${index} installed the component it cannot run`).to.equal(null);
+      // eslint-disable-next-line no-await-in-loop
+      expect((await dbClient(index + 1).localApp(appName))?.hash, `node ${index} took the specification it declined`).to.equal(app.hash);
+      // eslint-disable-next-line no-await-in-loop
+      const vanished = (await dbClient(index + 1).tamperingEvents(appName))
+        .filter((e) => e.eventType === 'container_vanished' && Date.parse(e.lastSeen) >= since);
+      expect(vanished, `node ${index} recorded the update as tampering`).to.have.lengthOf(0);
+    }
   });
 
-  it('records container_vanished when the container of a component that has run here goes', async function () {
-    this.timeout(300000);
-    const since = Date.now();
-    const mark = subject().getLastEventId();
-    const removed = await execInContainer(node(), `docker rm -f fluxweb_${appName}`);
-    expect(removed.exitCode, `fixture: web's container could not be removed: ${removed.output}`).to.equal(0);
-
-    await waitFor(async () => actuated(mark, `web_${appName}`, 'recreated'), {
-      timeout: 240000, interval: 2000, label: 'the reconciler recreates web',
+  it('a holder hands the app back as UNSUITED, in its turn', async function () {
+    const waitMs = departureWaitMs(HOLDERS.map((i) => i + 1), NODES);
+    allowFromNow(this, waitMs + 240000);
+    await Promise.all(HOLDERS.map((i) => env.clients[i].releaseCheckpoint(GIVEUP_BEFORE_PASS)));
+    let departed;
+    await driveUntil(HOLDERS.map((i) => env.clients[i]), async () => {
+      departed = HOLDERS.find(gaveUpUnsuited);
+      return departed !== undefined;
+    }, { timeoutMs: waitMs, label: `a holder gives ${appName} up as unsuited` });
+    await driveUntil(env.clients[HOLDERS.find((i) => i !== departed)], async () => !(await installedInstanceIndices(env, appName)).includes(departed), {
+      timeoutMs: 120000, label: `node ${departed} no longer holds ${appName}`,
     });
-    expect(await vanishedSince(since), 'web\'s container went and nothing was recorded').to.have.lengthOf.at.least(1);
   });
 });
