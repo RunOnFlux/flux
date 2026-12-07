@@ -7916,6 +7916,39 @@ describe('advancedWorkflows tests', () => {
         }]);
       });
 
+      // web mounts the data of the component at position 0
+      const first = { ...web, name: 'db', ports: ['31001'] };
+      const mounting = { ...web, containerData: '/data|0:/db' };
+      const touched = (stub) => stub.getCalls().map((call) => call.args[1]);
+
+      it('rebuilds a component that mounts the position a renamed component now takes', async () => {
+        update(v8([first, mounting], 'oldhash'), v8([{ ...first, name: 'pg' }, mounting], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(touched(softUninstallComponent), 'web still mounts the dropped component').to.deep.equal(['fluxweb_myapp']);
+        sinon.assert.calledOnceWithMatch(removeComponent, 'myapp', 'fluxdb_myapp');
+        sinon.assert.calledOnceWithMatch(registerAppLocally, sinon.match.any, sinon.match({ name: 'pg' }));
+        expect(updated()[0]).to.deep.include({ added: ['pg'], dropped: ['db'], replaced: ['web'] });
+      });
+
+      it('rebuilds a component that mounts one the update gives a new volume', async () => {
+        update(v8([first, mounting], 'oldhash'), v8([{ ...first, hdd: 10 }, mounting], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(touched(hardUninstallComponent)).to.deep.equal(['fluxdb_myapp']);
+        expect(touched(softUninstallComponent), 'web still mounts the replaced volume').to.deep.equal(['fluxweb_myapp']);
+      });
+
+      it('leaves a component that mounts one replaced on its own volume', async () => {
+        update(v8([first, mounting], 'oldhash'), v8([{ ...first, repotag: 'nginx:2.0' }, mounting], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(touched(softUninstallComponent)).to.deep.equal(['fluxdb_myapp']);
+      });
+
       it('leaves the app as it was when its new specification is not admitted', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         appInstaller.checkAppRequirements.rejects(new Error('Insufficient RAM'));

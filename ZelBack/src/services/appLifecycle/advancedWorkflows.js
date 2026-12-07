@@ -4522,6 +4522,27 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const dropped = installedApp.compose.filter((component) => !appSpecifications.compose.some((c) => c.name === component.name));
     const added = appSpecifications.compose.filter((component) => !installedComponentNamed(component.name));
 
+    // A mount naming another component by its position (0:, c:N, cf:N) is bound to
+    // the component at that position when the container is created. A component whose
+    // own specification is unchanged is built again when the update puts another
+    // component at a position it mounts, or gives the one there a new volume.
+    const newVolume = new Set(appSpecifications.compose
+      .filter((component) => !installedComponentNamed(component.name) || component.hdd !== installedComponentNamed(component.name).hdd)
+      .map((component) => component.name));
+    const mountsChanged = (component) => {
+      let mounts;
+      try {
+        mounts = mountParser.parseContainerData(component.containerData).allMounts;
+      } catch {
+        return false;
+      }
+      return mounts.some(({ componentIndex }) => Number.isInteger(componentIndex)
+        && (installedApp.compose[componentIndex]?.name !== appSpecifications.compose[componentIndex]?.name
+          || newVolume.has(appSpecifications.compose[componentIndex]?.name)));
+    };
+    const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
+      && !mountsChanged(appComponent);
+
     // A component that is added, or whose disk changes, is installed with a new volume, and
     // every install waits until the node knows whether it maps its ports through UPnP: until
     // then the app runs as it is, and a later pass updates it.
@@ -4558,7 +4579,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           // eslint-disable-next-line no-await-in-loop
           await appUninstaller.removeComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${installedComponent.name}_${appSpecifications.name} removed: the update drops it.`);
-        } else if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
+        } else if (unchanged(installedComponent, appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
           // eslint-disable-next-line no-continue
           continue;
@@ -4621,7 +4642,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
             allComponentsBack = false;
             break;
           }
-        } else if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
+        } else if (unchanged(installedComponent, appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
         } else if (appComponent.hdd === installedComponent.hdd) {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
