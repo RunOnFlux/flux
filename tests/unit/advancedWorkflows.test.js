@@ -471,255 +471,217 @@ describe('advancedWorkflows tests', () => {
     });
   });
 
-  describe('softRedeployComponent tests', () => {
-    let globalState;
-    let res;
-
-    beforeEach(() => {
-      // eslint-disable-next-line global-require
-      globalState = require('../../ZelBack/src/services/utils/globalState');
-      resetGlobalState();
-      // A node past its acquisition window, which is what every redeploy below is
-      // about. mayTearDownToRebuild declines while the gate is shut, and afterEach
-      // closes it again.
-      globalState.policyReady = true;
-
-      res = {
-        write: sinon.stub(),
-        flush: sinon.stub(),
-      };
-    });
-
-    // Reset on the way out as well as in. This is module state shared with every
-    // describe that follows, and a suite that only resets on the way in leaves
-    // whatever its last test set standing for the rest of the file.
-    afterEach(() => {
-      resetGlobalState();
-    });
-
-    it('answers the database error, not "not found", when the registry cannot be read', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      sinon.stub(dbHelper, 'findOneInDatabase').rejects(new MongoNetworkTimeoutError('timed out'));
-
-      const error = await advancedWorkflows.softRedeployComponent('myapp', 'frontend', res).catch((caught) => caught);
-
-      expect(error).to.be.instanceOf(MongoNetworkTimeoutError);
-      sinon.restore();
-    });
-
-    it('waits for a backup of the app to end before it runs, and releases the app after', async () => {
-      const token = operationRegistry.acquire('myapp', 'backup', 'test');
-      // the redeploy's first read fails, so the test sees when it ran
-      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      const read = sinon.stub(dbHelper, 'findOneInDatabase').rejects(new MongoNetworkTimeoutError('timed out'));
-      const redeploying = advancedWorkflows.softRedeployComponent('myapp', 'frontend', res).catch((caught) => caught);
-
-      await new Promise((resolve) => { setImmediate(resolve); });
-      expect(read.called, 'ran while the backup held the app').to.equal(false);
-      expect(res.write.firstCall.args[0]).to.include('Waiting for the backup of myapp to finish before redeploying');
-      operationRegistry.release('myapp', token);
-
-      expect(await redeploying).to.be.instanceOf(MongoNetworkTimeoutError);
-      expect(operationRegistry.isHeld('myapp')).to.equal(false);
-    });
-
-    it('redeploys a component whatever another app\'s install, removal or redeploy is doing', async () => {
-      operationRegistry.acquire('installingapp', 'install', 'test');
-      operationRegistry.acquire('removingapp', 'remove', 'test');
-      operationRegistry.acquire('redeployingapp', 'redeploy', 'test');
-      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      const read = sinon.stub(dbHelper, 'findOneInDatabase').rejects(new MongoNetworkTimeoutError('timed out'));
-
-      await advancedWorkflows.softRedeployComponent('myapp', 'frontend', res).catch(() => {});
-
-      expect(read.called, 'refused for another app\'s operation').to.equal(true);
-    });
-
-    it('refuses a redeploy whose caller does not wait while another operation holds the app', async () => {
-      const token = operationRegistry.acquire('myapp', 'backup', 'test');
-
-      const ran = await advancedWorkflows.softRedeploy('myapp', res, { wait: false });
-
-      expect(ran).to.equal(false);
-      expect(res.write.lastCall.args[0]).to.include('Refused: a backup of myapp is in progress');
-      operationRegistry.release('myapp', token);
-    });
-
-    it('should throw error if application not found', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({
-        db: () => ({}),
-      });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
-
-      try {
-        await advancedWorkflows.softRedeployComponent('myapp', 'frontend', res);
-        expect.fail('Should have thrown error');
-      } catch (error) {
-        expect(error.message).to.include('Application myapp not found');
-      }
-    });
-
-    it('should throw error if app is not composed', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({
-        db: () => ({}),
-      });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves({
-        name: 'myapp',
-        version: 3,
-        // No compose field
-      });
-
-      try {
-        await advancedWorkflows.softRedeployComponent('myapp', 'frontend', res);
-        expect.fail('Should have thrown error');
-      } catch (error) {
-        expect(error.message).to.include('is not a composed application');
-      }
-    });
-
-    it('should throw error if component not found in app', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({
-        db: () => ({}),
-      });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves({
-        name: 'myapp',
-        version: 4,
-        compose: [
-          { name: 'backend', repotag: 'myapp/backend:1.0' },
-        ],
-      });
-
-      try {
-        await advancedWorkflows.softRedeployComponent('myapp', 'frontend', res);
-        expect.fail('Should have thrown error');
-      } catch (error) {
-        expect(error.message).to.include('Component frontend not found');
-      }
-    });
-
-    // The app's own row still holds the specification being replaced while the
-    // component is reinstalled: counting it would ask the node for room for both.
-    it('checks the specification without counting the app it replaces', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves({
-        name: 'myapp',
-        version: 4,
-        compose: [{ name: 'frontend', repotag: 'myapp/frontend:1.0' }],
-      });
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-      sinon.stub(serviceHelper, 'delay').resolves();
-      const checkAppRequirements = sinon.stub(appInstaller, 'checkAppRequirements').rejects(new Error('stop here'));
-
-      const error = await advancedWorkflows.softRedeployComponent('myapp', 'frontend', res).catch((caught) => caught);
-
-      expect(error.message).to.equal('stop here');
-      sinon.assert.calledOnce(checkAppRequirements);
-      expect(checkAppRequirements.firstCall.args[4]).to.deep.equal({ replacing: 'myapp' });
-      sinon.assert.notCalled(softUninstallComponent);
-    });
+  // A component redeploy rebuilds the component as the app is installed, and has its
+  // image on the node before the component comes down.
+  const componentOf = (name, repotag = `myapp/${name}:1.0`) => ({
+    name,
+    description: `${name} component`,
+    repotag,
+    ports: [],
+    domains: [],
+    environmentParameters: [],
+    commands: [],
+    containerPorts: [],
+    containerData: '/data',
+    cpu: 0.1,
+    ram: 100,
+    hdd: 1,
+    tiered: false,
   });
-
-  describe('hardRedeployComponent tests', () => {
-    let globalState;
-    let res;
-
-    beforeEach(() => {
-      // eslint-disable-next-line global-require
-      globalState = require('../../ZelBack/src/services/utils/globalState');
-      resetGlobalState();
-      // A node past its acquisition window, which is what every redeploy below is
-      // about. mayTearDownToRebuild declines while the gate is shut, and afterEach
-      // closes it again.
-      globalState.policyReady = true;
-
-      res = {
-        write: sinon.stub(),
-        flush: sinon.stub(),
-      };
-    });
-
-    // Reset on the way out as well as in. This is module state shared with every
-    // describe that follows, and a suite that only resets on the way in leaves
-    // whatever its last test set standing for the rest of the file.
-    afterEach(() => {
-      resetGlobalState();
-    });
-
-    it('should throw error if application not found', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({
-        db: () => ({}),
-      });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
-
-      try {
-        await advancedWorkflows.hardRedeployComponent('myapp', 'frontend', res);
-        expect.fail('Should have thrown error');
-      } catch (error) {
-        expect(error.message).to.include('Application myapp not found');
-      }
-    });
-
-    it('should throw error if app is not composed', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({
-        db: () => ({}),
-      });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves({
-        name: 'myapp',
-        version: 3,
-        // No compose field
-      });
-
-      try {
-        await advancedWorkflows.hardRedeployComponent('myapp', 'frontend', res);
-        expect.fail('Should have thrown error');
-      } catch (error) {
-        expect(error.message).to.include('is not a composed application');
-      }
-    });
-
-    it('should throw error if component not found in app', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({
-        db: () => ({}),
-      });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves({
-        name: 'myapp',
-        version: 4,
-        compose: [
-          { name: 'backend', repotag: 'myapp/backend:1.0' },
-        ],
-      });
-
-      try {
-        await advancedWorkflows.hardRedeployComponent('myapp', 'frontend', res);
-        expect.fail('Should have thrown error');
-      } catch (error) {
-        expect(error.message).to.include('Component frontend not found');
-      }
-    });
-
-    // The app's own row still holds the specification being replaced while the
-    // component is reinstalled: counting it would ask the node for room for both.
-    it('checks the specification without counting the app it replaces', async () => {
-      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      sinon.stub(dbHelper, 'findOneInDatabase').resolves({
-        name: 'myapp',
-        version: 4,
-        compose: [{ name: 'frontend', repotag: 'myapp/frontend:1.0' }],
-      });
-      const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
-      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-      sinon.stub(serviceHelper, 'delay').resolves();
-      const checkAppRequirements = sinon.stub(appInstaller, 'checkAppRequirements').rejects(new Error('stop here'));
-
-      const error = await advancedWorkflows.hardRedeployComponent('myapp', 'frontend', res).catch((caught) => caught);
-
-      expect(error.message).to.equal('stop here');
-      sinon.assert.calledOnce(checkAppRequirements);
-      expect(checkAppRequirements.firstCall.args[4]).to.deep.equal({ replacing: 'myapp' });
-      sinon.assert.notCalled(hardUninstallComponent);
-    });
+  const composedRow = (compose) => ({
+    version: 4, name: 'myapp', description: 'my app', owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', instances: 3, compose,
   });
+  const v3Row = {
+    version: 3,
+    name: 'myapp',
+    description: 'my app',
+    owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
+    repotag: 'nginx:latest',
+    ports: ['31000'],
+    domains: [''],
+    enviromentParameters: [],
+    commands: [],
+    containerPorts: ['80'],
+    containerData: '/data',
+    cpu: 0.5,
+    ram: 500,
+    hdd: 5,
+    tiered: false,
+    instances: 3,
+  };
+  // The installed row from the local database, `listed` from the registry.
+  function stubRows(installed, listed = installed) {
+    sinon.stub(dbHelper, 'databaseConnection').returns({ db: (name) => ({ name }) });
+    sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async (database) => (database.name === config.database.appslocal.database ? installed : listed));
+  }
+
+  // eslint-disable-next-line no-restricted-syntax
+  for (const kind of ['soft', 'hard']) {
+    const redeploy = (res) => (kind === 'soft'
+      ? advancedWorkflows.softRedeployComponent('myapp', 'frontend', res)
+      : advancedWorkflows.hardRedeployComponent('myapp', 'frontend', res));
+    const teardownName = kind === 'soft' ? 'softUninstallComponent' : 'hardUninstallComponent';
+
+    describe(`${kind}RedeployComponent tests`, () => {
+      let globalState;
+      let res;
+
+      beforeEach(() => {
+        // eslint-disable-next-line global-require
+        globalState = require('../../ZelBack/src/services/utils/globalState');
+        resetGlobalState();
+        // A node past its acquisition window, which is what every redeploy below is
+        // about. mayTearDownToRebuild declines while the gate is shut, and afterEach
+        // closes it again.
+        globalState.policyReady = true;
+        res = { write: sinon.stub(), flush: sinon.stub() };
+      });
+
+      // Reset on the way out as well as in. This is module state shared with every
+      // describe that follows, and a suite that only resets on the way in leaves
+      // whatever its last test set standing for the rest of the file.
+      afterEach(() => {
+        resetGlobalState();
+        sinon.restore();
+      });
+
+      it('refuses a component of an app this node does not hold', async () => {
+        stubRows(null);
+
+        const error = await redeploy(res).catch((caught) => caught);
+
+        expect(error.message).to.equal('Flux App myapp is not installed on this node');
+      });
+
+      it('refuses a component of an app with no components', async () => {
+        stubRows(v3Row);
+
+        const error = await redeploy(res).catch((caught) => caught);
+
+        expect(error.message).to.include('is not a composed application');
+      });
+
+      it('refuses a component the app does not have', async () => {
+        stubRows(composedRow([componentOf('backend')]));
+
+        const error = await redeploy(res).catch((caught) => caught);
+
+        expect(error.message).to.include('Component frontend not found');
+      });
+
+      // The app's own row still holds the specification being replaced while the
+      // component is reinstalled: counting it would ask the node for room for both.
+      it('checks the specification without counting the app it replaces', async () => {
+        stubRows(composedRow([componentOf('frontend')]));
+        const teardown = sinon.stub(appUninstaller, teardownName).resolves();
+        sinon.stub(serviceHelper, 'delay').resolves();
+        const checkAppRequirements = sinon.stub(appInstaller, 'checkAppRequirements').rejects(new Error('stop here'));
+
+        const error = await redeploy(res).catch((caught) => caught);
+
+        expect(error.message).to.equal('stop here');
+        expect(checkAppRequirements.firstCall.args[4]).to.deep.equal({ replacing: 'myapp' });
+        sinon.assert.notCalled(teardown);
+      });
+
+      it('rebuilds the component as the app is installed, not as a newer specification lists it', async () => {
+        stubRows(composedRow([componentOf('frontend', 'myapp/frontend:1.0')]), composedRow([componentOf('frontend', 'myapp/frontend:2.0')]));
+        sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+        const pull = sinon.stub(appInstaller, 'verifyAndPullImage').rejects(new Error('stop here'));
+
+        await redeploy(res).catch(() => {});
+
+        sinon.assert.calledWithMatch(pull, { name: 'frontend', repotag: 'myapp/frontend:1.0' });
+      });
+
+      it('leaves the component running when its image cannot be had', async () => {
+        stubRows(composedRow([componentOf('frontend')]));
+        sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+        sinon.stub(appInstaller, 'verifyAndPullImage').rejects(new Error('pull access denied'));
+        const teardown = sinon.stub(appUninstaller, teardownName).resolves();
+        const enqueue = sinon.stub(appReconciler, 'enqueue');
+
+        const error = await redeploy(res).catch((caught) => caught);
+
+        expect(error.message).to.equal('pull access denied');
+        sinon.assert.notCalled(teardown);
+        sinon.assert.notCalled(enqueue);
+      });
+
+      it('has the image on the node before the component comes down, and does not pull it again', async () => {
+        stubRows(composedRow([componentOf('frontend')]));
+        sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+        const pull = sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
+        const teardown = sinon.stub(appUninstaller, teardownName).resolves();
+        sinon.stub(serviceHelper, 'delay').resolves();
+        // eslint-disable-next-line global-require
+        sinon.stub(require('../../ZelBack/src/services/upnpd'), 'upnpKnown').returns(true);
+        const install = kind === 'soft'
+          ? sinon.stub(appInstaller, 'installApplicationSoft').resolves(true)
+          : sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
+        if (kind === 'soft') {
+          // eslint-disable-next-line global-require
+          sinon.stub(require('../../ZelBack/src/services/generalService'), 'nodeTier').resolves('cumulus');
+        }
+
+        await redeploy(res);
+
+        sinon.assert.calledOnce(pull);
+        sinon.assert.callOrder(pull, teardown, install);
+        const options = kind === 'soft' ? install.firstCall.args[5] : install.firstCall.args[4];
+        expect(options.imagePulled, 'the reinstall pulls the image again').to.equal(true);
+      });
+
+      if (kind === 'soft') {
+        it('answers the database error, not "not installed", when the row cannot be read', async () => {
+          sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+          sinon.stub(dbHelper, 'findOneInDatabase').rejects(new MongoNetworkTimeoutError('timed out'));
+
+          const error = await redeploy(res).catch((caught) => caught);
+
+          expect(error).to.be.instanceOf(MongoNetworkTimeoutError);
+        });
+
+        it('waits for a backup of the app to end before it runs, and releases the app after', async () => {
+          const token = operationRegistry.acquire('myapp', 'backup', 'test');
+          // the redeploy's first read fails, so the test sees when it ran
+          sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+          const read = sinon.stub(dbHelper, 'findOneInDatabase').rejects(new MongoNetworkTimeoutError('timed out'));
+          const redeploying = redeploy(res).catch((caught) => caught);
+
+          await new Promise((resolve) => { setImmediate(resolve); });
+          expect(read.called, 'ran while the backup held the app').to.equal(false);
+          expect(res.write.firstCall.args[0]).to.include('Waiting for the backup of myapp to finish before redeploying');
+          operationRegistry.release('myapp', token);
+
+          expect(await redeploying).to.be.instanceOf(MongoNetworkTimeoutError);
+          expect(operationRegistry.isHeld('myapp')).to.equal(false);
+        });
+
+        it('redeploys a component whatever another app\'s install, removal or redeploy is doing', async () => {
+          operationRegistry.acquire('installingapp', 'install', 'test');
+          operationRegistry.acquire('removingapp', 'remove', 'test');
+          operationRegistry.acquire('redeployingapp', 'redeploy', 'test');
+          sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+          const read = sinon.stub(dbHelper, 'findOneInDatabase').rejects(new MongoNetworkTimeoutError('timed out'));
+
+          await redeploy(res).catch(() => {});
+
+          expect(read.called, 'refused for another app\'s operation').to.equal(true);
+        });
+
+        it('refuses a redeploy whose caller does not wait while another operation holds the app', async () => {
+          const token = operationRegistry.acquire('myapp', 'backup', 'test');
+
+          const ran = await advancedWorkflows.softRedeploy('myapp', res, { wait: false });
+
+          expect(ran).to.equal(false);
+          expect(res.write.lastCall.args[0]).to.include('Refused: a backup of myapp is in progress');
+          operationRegistry.release('myapp', token);
+        });
+      }
+    });
+  }
 
   describe('startMasterSlaveApps tests', () => {
     const intervalMs = config.fluxapps.masterSlaveIntervalMs;
@@ -7121,6 +7083,7 @@ describe('advancedWorkflows tests', () => {
       // did - sends every test in here down the not-reinstalled branch, and the
       // success path they are written for is never reached.
       sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
+      sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
     });
 
     afterEach(() => {
@@ -7139,7 +7102,7 @@ describe('advancedWorkflows tests', () => {
         sinon.match({ name: 'web' }),
         null,
         false,
-        { parent: sinon.match({ key: 'myapp', type: 'redeploy' }) },
+        { parent: sinon.match({ key: 'myapp', type: 'redeploy' }), imagePulled: true },
       );
     });
 
@@ -7227,7 +7190,9 @@ describe('advancedWorkflows tests', () => {
     const composedSpec = {
       version: 4,
       name: 'myapp',
+      description: 'my app',
       owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC',
+      instances: 3,
       compose: [{
         name: 'web',
         description: 'web component',
@@ -7241,6 +7206,7 @@ describe('advancedWorkflows tests', () => {
         cpu: 0.5,
         ram: 500,
         hdd: 5,
+        tiered: false,
       }],
     };
 
@@ -7323,6 +7289,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(generalService, 'nodeTier').resolves('cumulus');
       sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
       sinon.stub(appInstaller, 'installApplicationSoft').resolves();
+      sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
       sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       // endResponse defaults to true and the redeploy's own catch passes it, so
       // the teardown closes the response the endpoint opened. That is the

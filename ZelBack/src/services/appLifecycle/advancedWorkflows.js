@@ -1060,9 +1060,10 @@ async function handToReconciler(appSpecs, componentName = null) {
  * @param {object} res Response.
  * @param {object} [options]
  * @param {object} [options.parent] The operation this install is a step of.
+ * @param {boolean} [options.imagePulled] The caller has verified and pulled the image already.
  * @returns {Promise<string>} One of InstallOutcome.
  */
-async function softInstallComponent(appSpecs, componentSpecs, res, { parent = null } = {}) {
+async function softInstallComponent(appSpecs, componentSpecs, res, { parent = null, imagePulled = false } = {}) {
   await fluxosTrial.settled();
   const tell = (message) => {
     if (res) {
@@ -1104,7 +1105,7 @@ async function softInstallComponent(appSpecs, componentSpecs, res, { parent = nu
     component.cpu = component[`cpu${tier}`] || component.cpu;
     component.ram = component[`ram${tier}`] || component.ram;
     component.hdd = component[`hdd${tier}`] || component.hdd;
-    const started = await createContainersSoft(component, appSpecs.name, true, appSpecs, tier, res, parent?.signal);
+    const started = await createContainersSoft(component, appSpecs.name, true, appSpecs, tier, res, parent?.signal, { imagesPulled: imagePulled });
 
     // "launched" only when its container was started here; the line above says what starts it otherwise
     const successStatus = messageHelper.createSuccessMessage(started
@@ -1619,28 +1620,18 @@ async function hardRedeployApp(appSpecs, res, op) {
  * @param {object} res - Response object
  */
 async function softRedeployComponent(appName, componentName, res) {
-  return redeployingApp(appName, res, (op) => softRedeployOneComponent(appName, componentName, res, op));
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => softRedeployOneComponent(appSpecs, componentName, res, op));
 }
 
-async function softRedeployOneComponent(appName, componentName, res, op) {
+async function softRedeployOneComponent(appSpecifications, componentName, res, op) {
   // eslint-disable-next-line global-require
   const appUninstaller = require('./appUninstaller');
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
+  const appName = appSpecifications.name;
 
   try {
     log.info(`Starting soft redeploy of component ${componentName} from app ${appName}`);
-
-    // Get app specifications
-    let appSpecifications = await getStrictApplicationSpecifications(appName);
-    if (!appSpecifications) {
-      throw new Error(`Application ${appName} not found`);
-    }
-
-    // Decrypt enterprise apps before accessing compose
-    if (appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-    }
 
     // Asked of the whole app, and answered by handing back the whole app: a spec
     // pinned to other nodes does not belong here one component at a time.
@@ -1664,6 +1655,9 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
 
     // Checked before the component comes down: one this node cannot take keeps running.
     await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name });
+    // Its image is on the node before it comes down: one that cannot be had leaves
+    // it running, and it is down only to be swapped.
+    await appInstaller.verifyAndPullImage(componentSpec, appName, true, res, appSpecifications, { signal: op.signal });
 
     // Whether softUninstallComponent ran to completion. False means the removal
     // did not FINISH, which is not the same as "it never started" - and it is the
@@ -1702,7 +1696,7 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
 
       // Register component
       log.warn(`Continuing Soft Redeployment of component ${fullComponentName}...`);
-      const outcome = await softInstallComponent(appSpecifications, componentSpec, res, { parent: op });
+      const outcome = await softInstallComponent(appSpecifications, componentSpec, res, { parent: op, imagePulled: true });
       if (outcome !== InstallOutcome.INSTALLED) {
         // The component is down and the app's row describes it: the reconciler
         // recreates it, and nothing is removed.
@@ -1768,14 +1762,15 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
  * @param {object} res - Response object
  */
 async function hardRedeployComponent(appName, componentName, res) {
-  return redeployingApp(appName, res, (op) => hardRedeployOneComponent(appName, componentName, res, op));
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => hardRedeployOneComponent(appSpecs, componentName, res, op));
 }
 
-async function hardRedeployOneComponent(appName, componentName, res, op) {
+async function hardRedeployOneComponent(appSpecifications, componentName, res, op) {
   // eslint-disable-next-line global-require
   const appUninstaller = require('./appUninstaller');
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
+  const appName = appSpecifications.name;
 
   // Removed and installed again, and every install waits until the node knows whether it maps its
   // ports through UPnP: until then the component is left running.
@@ -1793,16 +1788,6 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
 
   try {
     log.info(`Starting hard redeploy of component ${componentName} from app ${appName}`);
-
-    // Get app specifications
-    let appSpecifications = await getStrictApplicationSpecifications(appName);
-    if (!appSpecifications) {
-      throw new Error(`Application ${appName} not found`);
-    }
-
-    if (appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-    }
 
     // Asked of the whole app, and answered by handing back the whole app: a spec
     // pinned to other nodes does not belong here one component at a time.
@@ -1826,6 +1811,9 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
     // Checked before the component and its data come down: one this node cannot
     // take keeps running on its data.
     await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name });
+    // Its image is on the node before it and its data come down: one that cannot be
+    // had leaves it running on its data.
+    await appInstaller.verifyAndPullImage(componentSpec, appName, true, res, appSpecifications, { signal: op.signal });
 
     // Same decision as the soft path: whether hardUninstallComponent finished is
     // the only thing the forced, network-broadcast uninstall below is decided on.
@@ -1850,7 +1838,7 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
 
       // Register component
       log.warn(`Continuing Hard Redeployment of component ${fullComponentName}...`);
-      const outcome = await appInstaller.registerAppLocally(appSpecifications, componentSpec, res, false, { parent: op });
+      const outcome = await appInstaller.registerAppLocally(appSpecifications, componentSpec, res, false, { parent: op, imagePulled: true });
       if (outcome !== InstallOutcome.INSTALLED) {
         // A component that did not come back is the reconciler's, from the app's
         // row.
