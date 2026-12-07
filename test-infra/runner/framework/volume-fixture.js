@@ -164,6 +164,27 @@ export async function isSymlink(container, path) {
   return r.exitCode === 0;
 }
 
+// A component's volume, by its folder id: flux<component>_<app>.
+export const folderVolumeRoot = folderRoot;
+export const folderVolumeImage = folderImage;
+
+/**
+ * Writes one file at the root of a component's volume, beside its appdata: the
+ * container does not see it, and it goes only with the volume.
+ * @param {object} container node container
+ * @param {string} folderId the component's identifier, flux<component>_<app>
+ * @param {string} relative path under the volume root
+ * @param {string} content
+ * @returns {Promise<string>} the file's path on the node
+ */
+export async function seedFolderFile(container, folderId, relative, content) {
+  const target = `${folderRoot(folderId)}/${relative}`;
+  await run(container, `printf '%s' ${sq(content)} > ${sq(target)}`, `seed ${target}`);
+  const written = await run(container, `cat ${sq(target)}`, `read ${target}`);
+  if (written !== content) throw new Error(`seedFolderFile: ${target} holds '${written}', not '${content}'`);
+  return target;
+}
+
 /**
  * Seed a tree on an app's volume, owned by an ordinary application user.
  *
