@@ -920,8 +920,9 @@ describe('routeGuards', () => {
       sinon.stub(dbHelper, 'databaseConnection').callsFake(() => connection);
       const app = express();
       app.use(requireDatabaseFirst);
-      app.get('/flux/version', (req, res) => res.json({ status: 'success' }));
-      app.get('/id/loginphrase', (req, res) => res.json({ status: 'success' }));
+      ['/flux/version', '/flux/eventstream', '/flux/teststate/orchestrator', '/id/loginphrase'].forEach((route) => {
+        app.get(route, (req, res) => res.json({ status: 'success' }));
+      });
       server = app.listen(0);
     });
 
@@ -935,6 +936,8 @@ describe('routeGuards', () => {
       expect(login.status).to.equal(503);
       expect(login.headers['retry-after']).to.match(/^\d+$/);
       expect((await request(server).get('/flux/version')).status).to.equal(200);
+      expect((await request(server).get('/flux/eventstream')).status, 'the event bus reads no database').to.equal(200);
+      expect((await request(server).get('/flux/teststate/orchestrator')).status).to.equal(200);
       connection = { db: () => ({}) };
       expect((await request(server).get('/id/loginphrase')).status).to.equal(200);
     });

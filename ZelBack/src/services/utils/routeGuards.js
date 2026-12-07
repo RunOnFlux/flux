@@ -109,8 +109,12 @@ function requireDatabase(req, res, next) {
   return serviceUnavailable(res, 'Node has not yet connected to its database', BOOT_RETRY_AFTER_SECONDS);
 }
 
-/** The routes that read no database, answered while FluxOS connects to it. */
-const DATABASE_FREE_ROUTES = new Set(['/flux/version']);
+/**
+ * The routes that read no database, answered while FluxOS connects to it: the
+ * version, and the event bus's routes (fluxEventBus), which 404 in production.
+ */
+const DATABASE_FREE_ROUTES = new Set(['/flux/version', '/flux/eventstream', '/flux/testcounters', '/flux/testcheckpoints']);
+const DATABASE_FREE_PREFIXES = ['/flux/teststate/'];
 
 /**
  * requireDatabase ahead of every route but those that read no database, so no
@@ -121,7 +125,7 @@ const DATABASE_FREE_ROUTES = new Set(['/flux/version']);
  * @returns {*} next(), or a 503 carrying a Retry-After
  */
 function requireDatabaseFirst(req, res, next) {
-  if (DATABASE_FREE_ROUTES.has(req.path)) return next();
+  if (DATABASE_FREE_ROUTES.has(req.path) || DATABASE_FREE_PREFIXES.some((prefix) => req.path.startsWith(prefix))) return next();
   return requireDatabase(req, res, next);
 }
 
