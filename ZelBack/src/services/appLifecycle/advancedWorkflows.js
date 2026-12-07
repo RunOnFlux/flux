@@ -4810,9 +4810,23 @@ async function reinstallOldApplications({ height = null } = {}) {
       // eslint-disable-next-line no-await-in-loop
       let appSpecifications = await getStrictApplicationSpecifications(installedApp.name);
 
-      if (appSpecifications && appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-        // eslint-disable-next-line no-await-in-loop
-        appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+      // One app's registered specification that cannot be decrypted leaves that
+      // app as it is; the pass goes on to the others.
+      if (appSpecifications && appSpecifications.hash !== installedApp.hash
+        && appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
+        const listedHash = appSpecifications.hash;
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+        } catch (error) {
+          const reason = `its registered specification could not be decrypted (${error.message})`;
+          log.warn(`Application ${installedApp.name} was not updated: ${reason}. It keeps running as it is.`);
+          fluxEventBus.publish('app:updateDeclined', {
+            name: installedApp.name, hash: listedHash, reason, unrunnable: false,
+          });
+          // eslint-disable-next-line no-continue
+          continue;
+        }
       }
 
       const randomNumber = Math.floor((Math.random() * config.fluxapps.redeploy.probability)); // 50%
