@@ -6,7 +6,8 @@
  *
  * On one node the rebuild completes, and the app runs at its new specification. On
  * another the database refuses the write of the new app's row, so the node no longer
- * holds the app and tells the network so; the pass goes on to the next app.
+ * holds the app and tells the network so; the same pass updates the node's other app,
+ * whose update runs beside the rebuild and is not held by it.
  *
  * The change arrives as in suite 85. The pass fires on
  * `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0`, every 16 to 36
@@ -122,7 +123,7 @@ describe('an app upgraded from the old format is rebuilt', function () {
     await env?.teardown();
   });
 
-  it('goes on to the next app in the same pass after one it could not rebuild', async function () {
+  it('updates another app in the same pass as one it could not rebuild', async function () {
     this.timeout(2400000);
     const node = env.clients[FAILS];
     const since = () => node.getEventBuffer().filter((e) => e.id > anchors[FAILS]);
@@ -133,9 +134,12 @@ describe('an app upgraded from the old format is rebuilt', function () {
     });
     const rebuilt = failedRebuild();
     const ended = passEndAfter(rebuilt);
+    // the pass the failed rebuild was part of began at the last update pass due before it
+    const began = since().filter((e) => e.event === 'blockWork:ran' && e.data.job === 'reinstallOldApplications' && e.id < rebuilt.id).at(-1);
+    expect(began, 'fixture: no update pass was due before the rebuild').to.not.equal(undefined);
     const redeployed = since().find((e) => e.event === 'app:componentRedeployed' && e.data.name === other
-      && e.id > rebuilt.id && e.id < ended.id);
-    expect(redeployed, 'the pass stopped at the app it could not rebuild').to.not.equal(undefined);
+      && e.id > began.id && e.id < ended.id);
+    expect(redeployed, 'the pass did not update the other app beside the one it could not rebuild').to.not.equal(undefined);
   });
 
   it('tells the network it no longer holds the app it could not rebuild', async function () {
