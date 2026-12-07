@@ -209,6 +209,10 @@ async function openFeed(io, container, containerId, feed) {
     // much was cut from a line nobody saw the start of is not a thing this node
     // can report - so the first line is handed over without a claim about it.
     joinMidStream: true,
+    // A viewer is handed each line as it ends: it keeps no position to resume
+    // from, and a line a container never ends must not hold back the other
+    // stream's lines behind it.
+    ordered: false,
   });
 
   let stream;

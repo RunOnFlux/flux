@@ -59,6 +59,11 @@ class LogFrameDecoder {
    *   (see #newLine).
    *
    *   `streams` keeps the stream of each line handed over (streams()).
+   *
+   *   `ordered` hands lines over in the order they started, so a line still
+   *   being written holds back every line that started after it (the default).
+   *   Without it each line is handed over as it ends, and nothing waits on a
+   *   line that never does.
    */
   constructor(options = {}) {
     /** Bytes that are not yet a complete frame */
@@ -76,6 +81,7 @@ class LogFrameDecoder {
     /** How many of docker's entries have been read */
     this.entries = 0;
     this.tracking = options.streams ?? false;
+    this.ordered = options.ordered ?? true;
     /** The stream of each non-blank line handed over */
     this.released = [];
   }
@@ -297,7 +303,7 @@ class LogFrameDecoder {
       line.partialLength = 0;
     }
     if (tail) {
-      this.#begin(line);
+      if (this.ordered) this.#begin(line);
       line.partial.push(tail);
       line.partialLength += tail.length;
     }
@@ -365,7 +371,7 @@ class LogFrameDecoder {
    */
   flush() {
     this.lines.forEach((line) => {
-      if (line.slot) this.#end(line, line.partial.join(''));
+      if (line.slot || line.partial.length) this.#end(line, line.partial.join(''));
       Object.assign(line, {
         partial: [], partialLength: 0, open: false, discarding: false,
       });

@@ -216,6 +216,27 @@ describe('logFrameDecoder', () => {
     expect(decoder.flush()).to.deep.equal(['err-start ']);
   });
 
+  describe('a line on one stream that does not end', () => {
+    // 20KB on stdout with no newline, then lines on stderr, as a progress bar
+    // drawn with carriage returns writes.
+    const open = frame('x'.repeat(20 * 1024), 1);
+    const errs = Buffer.concat(Array.from({ length: 10000 }, (_v, i) => frame(`e${i}\n`, 2)));
+
+    it('holds back every line that started after it, by default', () => {
+      const decoder = new LogFrameDecoder();
+      expect(decoder.push(Buffer.concat([open, errs]))).to.deep.equal([]);
+    });
+
+    it('holds back nothing unordered: each line is handed over as it ends, and the open line at the end', () => {
+      const decoder = new LogFrameDecoder({ ordered: false });
+      const released = decoder.push(Buffer.concat([open, errs]));
+      expect(released).to.have.lengthOf(10000);
+      expect(released[9999]).to.equal('e9999');
+      expect(decoder.order, 'nothing is queued behind the open line').to.have.lengthOf(0);
+      expect(decoder.flush()).to.deep.equal(['x'.repeat(20 * 1024)]);
+    });
+  });
+
   it('drops blank lines rather than reporting them as log lines', () => {
     const decoder = new LogFrameDecoder();
 

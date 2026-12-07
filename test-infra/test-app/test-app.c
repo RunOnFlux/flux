@@ -45,6 +45,11 @@
  *                 than written once, so a viewer that attaches at any point
  *                 meets one rather than having to be there at the start.
  *   LOG_BLOB_AFTER  how many numbered lines between blobs (default 50).
+ *   LOG_OPEN_BYTES  if > 0, this many bytes on stdout with no newline, written
+ *                 once at the start and never ended, and every numbered line on
+ *                 stderr: a stream holding a line that never ends, beside one
+ *                 that goes on, as a progress bar drawn with carriage returns
+ *                 leaves it.
  *   LOG_BLOB_SPREAD_MS  if > 0, the blob is written in 4KB pieces this far
  *                 apart, and the numbered lines go on meanwhile, on stderr: a
  *                 log with lines landing inside a long one, and a reader that
@@ -285,10 +290,19 @@ int main(void)
             for (size_t i = 0; i < sizeof(filler); i++)
                 filler[i] = 'B';
 
+            const char *open_s = getenv("LOG_OPEN_BYTES");
+            long open_left = open_s ? atol(open_s) : 0;
+            const int stdout_held = open_left > 0;
+            while (open_left > 0) {
+                long want = open_left > (long)sizeof(filler) ? (long)sizeof(filler) : open_left;
+                (void)!write(STDOUT_FILENO, filler, (size_t)want);
+                open_left -= want;
+            }
+
             for (unsigned long n = 1;; n++) {
                 int len = snprintf(line, sizeof(line), "log line %lu\n", n);
                 if (len > 0)
-                    (void)!write(n & 1 ? STDOUT_FILENO : STDERR_FILENO,
+                    (void)!write(n & 1 && !stdout_held ? STDOUT_FILENO : STDERR_FILENO,
                                  line, (size_t)len);
 
                 /* One line, written in pieces, with its newline only at the end:

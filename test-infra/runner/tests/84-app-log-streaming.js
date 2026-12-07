@@ -31,7 +31,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { listAppContainers, getAppContainerId } from '../framework/container.js';
+import { listAppContainers, getAppContainerId, execInContainer } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { authenticate } from '../auth.js';
@@ -46,6 +46,10 @@ const CONNECT_TIMEOUT_MS = 20000;
 // package and reaching into ZelBack for a number would make this suite depend on
 // the node's module layout instead of on its behaviour.
 const NODE_MAX_LINE_LENGTH = 1024 * 1024;
+
+// The entries a viewer's stream opens with: `BACKFILL_ENTRIES` in
+// appLogsHandler.js, written out for the same reason.
+const NODE_BACKFILL_ENTRIES = 200;
 
 // Comfortably past it, and not a round multiple of anything docker frames with,
 // so a count that came from the framing rather than from the line would not
@@ -68,6 +72,9 @@ describe('an app log stream loses nothing and is shared between viewers', functi
   // and a megabyte arriving every few seconds is not that.
   const blobComponent = `${appName}c`;
   const blobIdentifier = `${blobComponent}_${appName}`;
+  // A fourth, whose stdout holds a line it never ends while its stderr goes on.
+  const openComponent = `${appName}d`;
+  const openIdentifier = `${openComponent}_${appName}`;
   let holder;
   let auth;
 
@@ -139,7 +146,7 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     const app = await buildSeedableApp({
       env,
       name: appName,
-      compose: [component, secondComponent, blobComponent].map((name) => ({
+      compose: [component, secondComponent, blobComponent, openComponent].map((name) => ({
         name,
         description: 'writes numbered log lines on an interval',
         repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
@@ -148,9 +155,11 @@ describe('an app log stream loses nothing and is shared between viewers', functi
         // Only the third writes the unholdable line, and it writes it between
         // numbered ones so a reader that gave up on it can be shown not to have
         // given up on them.
-        environmentParameters: name === blobComponent
-          ? ['LOG_EVERY_MS=100', `LOG_BLOB_BYTES=${BLOB_BYTES}`, 'LOG_BLOB_AFTER=30']
-          : ['LOG_EVERY_MS=100'],
+        environmentParameters: {
+          [blobComponent]: ['LOG_EVERY_MS=100', `LOG_BLOB_BYTES=${BLOB_BYTES}`, 'LOG_BLOB_AFTER=30'],
+          // Past docker's 16KB entry, so docker has written part of the line.
+          [openComponent]: ['LOG_EVERY_MS=100', 'LOG_OPEN_BYTES=20000'],
+        }[name] ?? ['LOG_EVERY_MS=100'],
         commands: [],
         containerPorts: [80],
         containerData: '/tmp',
@@ -165,7 +174,7 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     await waitFor(
       async () => {
         const containers = await listAppContainers(holder.container, { all: true });
-        return [identifier, secondIdentifier, blobIdentifier].every(
+        return [identifier, secondIdentifier, blobIdentifier, openIdentifier].every(
           (name) => containers.find((c) => c.name === `flux${name}`)?.status?.startsWith('Up'),
         );
       },
@@ -345,6 +354,33 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     }
 
     viewer.close();
+  });
+
+  it('hands a viewer one stream\'s lines while the other holds a line it never ends', async function () {
+    this.timeout(120000);
+    // The container writes its unended line as it starts, so it is restarted and
+    // watched at once: the stream opens on the last entries of the log, and the
+    // line has to be among them.
+    const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
+    expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
+    const viewer = watch(openIdentifier);
+    try {
+      await viewer.ready;
+      const entries = await execInContainer(holder.container, `docker logs --since $(docker inspect -f '{{.State.StartedAt}}' flux${openIdentifier}) flux${openIdentifier} 2>&1 | wc -l`);
+      expect(Number(entries.stdout.trim()), 'fixture: the unended line is older than the entries the stream opened on')
+        .to.be.below(NODE_BACKFILL_ENTRIES);
+      // Numbered from 1 again since the restart, after whatever the stream opened on.
+      const sinceRestart = () => {
+        const numbers = viewer.lines.map(lineNumber).filter((n) => n !== null);
+        return numbers.slice(numbers.lastIndexOf(1));
+      };
+      await waitFor(() => sinceRestart().length >= 30, {
+        timeout: 60000, interval: 1000, label: 'thirty numbered stderr lines since the restart reach the viewer',
+      });
+      expect(sinceRestart().slice(0, 30)).to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
+    } finally {
+      viewer.close();
+    }
   });
 
   it('batches, so a chatty container does not cost a message per line', async function () {
