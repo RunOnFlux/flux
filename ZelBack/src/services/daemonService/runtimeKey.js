@@ -30,11 +30,12 @@ const log = require('../../lib/log');
  * the pending key's from then, so that every peer has the key a certificate is
  * signed by before it is sent one.
  *
- * A certificate is asked for only of a fluxd that reports the identity upgrade,
- * when it first reports it and when it answers after it did not; it is renewed on
- * its schedule (renewalDue), and asked for again when the node list shows this
- * node under another node key, in force or pending, or another collateral than
- * it certifies. Beside any other fluxd there is no certificate, and `signer`
+ * A certificate is asked for only of a fluxd that reports the identity upgrade:
+ * at each of fluxd's reports while this node holds none in its life, and when
+ * fluxd answers after it did not; it is renewed on its schedule (renewalDue), and
+ * asked for again when the node list shows this node under another node key, in
+ * force or pending, or another collateral than it certifies. One ask is in flight
+ * at a time. Beside any other fluxd there is no certificate, and `signer`
  * answers nothing: such a node signs with the node key of its configuration.
  */
 
@@ -67,8 +68,11 @@ let askedPending = null;
 let height = null;
 // The next renewal.
 let renewal = null;
-// Whether the fluxd answering now has been asked for a certificate.
-let asked = false;
+// The ask in flight, or null.
+let asking = null;
+// Why fluxd last gave no certificate that checks out, or null: each reason is
+// logged once, until fluxd gives one or another reason.
+let refusal = null;
 // What start() listens to, to stop listening.
 let listening = [];
 
@@ -125,6 +129,17 @@ function runtimeKey() {
 }
 
 /**
+ * Logs why fluxd gave no certificate, where it is not the reason last logged.
+ * @param {string} reason
+ * @returns {false}
+ */
+function refused(reason) {
+  if (reason !== refusal) log.error(`runtimeKey - ${reason}`);
+  refusal = reason;
+  return false;
+}
+
+/**
  * Asks fluxd for a certificate for the runtime key, and keeps it once it checks
  * out: signed by the node key fluxd names, for the expiry fluxd names. The
  * certificate fluxd gives under a pending node key is kept the same way.
@@ -144,11 +159,9 @@ async function certify(now = Date.now()) {
       if (!shut) return null;
       // A fluxd that certifies, on a socket this FluxOS cannot open: not a fluxd
       // that does not certify, and nothing here may be signed as if it were.
-      log.error(`runtimeKey - fluxd certifies on its socket in ${shut}, which FluxOS cannot open: this node has no certificate`);
-      return false;
+      return refused(`fluxd certifies on its socket in ${shut}, which FluxOS cannot open: this node has no certificate`);
     }
-    log.error(`runtimeKey - fluxd gave no certificate: ${answer.data?.message || 'no reason given'}`);
-    return false;
+    return refused(`fluxd gave no certificate: ${answer.data?.message || 'no reason given'}`);
   }
 
   const {
@@ -158,9 +171,10 @@ async function certify(now = Date.now()) {
   const chainId = daemonServiceMiscRpcs.getChainId();
   const signed = runtimeCertificate.signer(cert, collateral, publicKey, chainId);
   if (!signed || signed.nodeKey !== nodeKey || signed.notAfter !== notAfter) {
-    log.error('runtimeKey - fluxd\'s certificate is not the node key\'s for this key and time');
-    return false;
+    return refused('fluxd\'s certificate is not the node key\'s for this key and time');
   }
+  if (refusal) log.info('runtimeKey - fluxd certified this node\'s key');
+  refusal = null;
 
   if (certificate && certificate.nodeKey !== nodeKey) log.info('runtimeKey - the node key changed; the certificate is the new key\'s');
   certificate = {
@@ -207,10 +221,10 @@ function renewAt(at) {
  * Asks fluxd for a certificate, where fluxd reports the identity upgrade, and
  * sets the next renewal: on the certificate's schedule when one was given, and
  * halfway through what is left of the one in hand when none was.
- * @param {number} [now]
+ * @param {number} now
  * @returns {Promise<void>}
  */
-async function refresh(now = Date.now()) {
+async function ask(now) {
   if (!daemonServiceMiscRpcs.getIdentityUpgrade()) return;
   keepKey();
   const taken = await certify(now);
@@ -221,6 +235,24 @@ async function refresh(now = Date.now()) {
   }
   const left = certificate.notAfter * 1000 - Date.now();
   if (left / 2 >= LAST_RETRY_MS) renewAt(Date.now() + left / 2);
+}
+
+/**
+ * Asks fluxd for a certificate (ask), or joins the ask in flight.
+ * @param {number} [now]
+ * @returns {Promise<void>}
+ */
+function refresh(now = Date.now()) {
+  if (!asking) asking = ask(now).finally(() => { asking = null; });
+  return asking;
+}
+
+/**
+ * Whether this node holds a certificate in its life.
+ * @returns {boolean}
+ */
+function certificateInLife() {
+  return certificate !== null && Math.floor(Date.now() / 1000) <= certificate.notAfter;
 }
 
 /**
@@ -280,9 +312,10 @@ function signer(now = Date.now()) {
 }
 
 /**
- * Keeps a certificate from fluxd's reports until `stop`: taken when fluxd first
- * reports the identity upgrade, and when fluxd answers after it did not; renewed
- * on its schedule; taken again on a change the node list shows.
+ * Keeps a certificate from fluxd's reports until `stop`: taken at each of
+ * fluxd's reports while this node holds none in its life, and when fluxd answers
+ * after it did not; renewed on its schedule; taken again on a change the node
+ * list shows.
  */
 function start() {
   if (listening.length) return;
@@ -290,14 +323,11 @@ function start() {
   listening = [
     daemonServiceMiscRpcs.onDaemonHeight((reported) => {
       height = reported;
-      if (asked || !daemonServiceMiscRpcs.getIdentityUpgrade()) return;
-      asked = true;
-      refresh().catch(failed);
+      if (!certificateInLife()) refresh().catch(failed);
     }),
     daemonServiceMiscRpcs.onDaemonRecovered(() => {
       if (certificate && Date.now() < renewalDue()) return;
-      asked = Boolean(daemonServiceMiscRpcs.getIdentityUpgrade());
-      if (asked) refresh().catch(failed);
+      refresh().catch(failed);
     }),
     networkStateService.onUpdated(() => { followNodeList().catch(failed); }),
   ];
@@ -312,7 +342,8 @@ function stop() {
   listening = [];
   clearTimeout(renewal);
   renewal = null;
-  asked = false;
+  asking = null;
+  refusal = null;
   key = null;
   keyKept = false;
   certificate = null;

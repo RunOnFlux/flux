@@ -12,6 +12,7 @@ const networkStateService = require('../../ZelBack/src/services/networkStateServ
 const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
 const runtimeKey = require('../../ZelBack/src/services/daemonService/runtimeKey');
 const runtimeCertificate = require('../../ZelBack/src/services/utils/runtimeCertificate');
+const log = require('../../ZelBack/src/lib/log');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
 const { pubKeyToAddr } = require('../../ZelBack/src/services/utils/fluxCryptoUtils');
 const { CHAIN_ID } = require('./runtimeKeyTestDouble');
@@ -266,17 +267,60 @@ describe('runtimeKey', () => {
         expect(runtimeKey.signer()).to.not.equal(null);
       });
 
-      it('is asked again when fluxd answers after it did not, and not before', async () => {
+      it('is asked again at each of fluxd\'s reports while fluxd gives none, and not once one is taken', async () => {
         fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
         await reportHeight();
         await reportHeight();
-        expect(certifications()).to.equal(1);
+        expect(certifications()).to.equal(2);
+        expect(runtimeKey.signer()).to.equal(null);
 
+        fluxd.answer = null;
+        await reportHeight();
+        await reportHeight();
+        expect(certifications()).to.equal(3);
+        expect(runtimeKey.signer()).to.not.equal(null);
+      });
+
+      it('is asked again when fluxd answers after it did not', async () => {
+        fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
+        await reportHeight();
         fluxd.answer = null;
         heard.recovered();
         await settle();
         expect(certifications()).to.equal(2);
         expect(runtimeKey.signer()).to.not.equal(null);
+      });
+
+      it('is asked once at a time, whatever asks while it is in flight', async () => {
+        let answered;
+        fluxd.answer = () => new Promise((resolve) => { answered = resolve; });
+        await reportHeight();
+        await reportHeight();
+        heard.recovered();
+        await settle();
+        expect(certifications()).to.equal(1);
+        answered({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
+        await settle();
+      });
+
+      it('logs why fluxd gives none once, and again only for another reason or once one is taken', async () => {
+        const errors = sinon.stub(log, 'error');
+        const infos = sinon.stub(log, 'info');
+        fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store did not sign' } });
+        await reportHeight();
+        await reportHeight();
+        await reportHeight();
+        fluxd.answer = async () => ({ status: 'error', data: { code: -1, message: 'the key store is locked' } });
+        await reportHeight();
+        await reportHeight();
+        expect(errors.getCalls().map((call) => call.args[0])).to.deep.equal([
+          'runtimeKey - fluxd gave no certificate: the key store did not sign',
+          'runtimeKey - fluxd gave no certificate: the key store is locked',
+        ]);
+
+        fluxd.answer = null;
+        await reportHeight();
+        sinon.assert.calledWithExactly(infos, 'runtimeKey - fluxd certified this node\'s key');
       });
     });
 
