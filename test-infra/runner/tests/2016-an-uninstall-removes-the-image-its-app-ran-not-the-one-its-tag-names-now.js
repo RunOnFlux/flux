@@ -7,8 +7,9 @@
  * no longer names, and the one B runs, which it does. A is removed. The image A
  * ran is the one offered for removal, and it is gone; the image B runs stays, and
  * B still runs it. What the node decided for each image offered is its
- * images:reaped. The block ticker is stopped once both apps run, so no other image
- * removal runs in the suite.
+ * images:reaped. The image update check never runs (its first check is a day
+ * away), so nothing moves the first app onto the new image, and the block ticker
+ * is stopped once both apps run, so no other image removal runs in the suite.
  *
  * Run on both image stores (E2E_DOCKER_STORE=classic and the default containerd).
  */
@@ -28,6 +29,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
+const A_DAY_MS = 24 * 60 * 60 * 1000;
 // what the uninstall's own removal is given to finish once the app is removed
 const REMOVAL_MS = 30000;
 
@@ -72,7 +74,11 @@ describe('an uninstall removes the image its app ran', function () {
 
   before(async function () {
     this.timeout(900000);
-    env = await createTestEnv({ hookCtx: this, nodes: 3 });
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: 3,
+      configOverrides: { fluxapps: { imageUpdateInitialDelayMinMs: A_DAY_MS, imageUpdateInitialDelayMaxMs: A_DAY_MS + 1 } },
+    });
     await bootAndPeer(env);
     const first = await pushImage(imageName, 'v1');
     await installOnNodes(env, await app(appA), [SUBJECT]);
@@ -99,6 +105,7 @@ describe('an uninstall removes the image its app ran', function () {
     const named = await imageIdOf(appB);
     const teamAuth = (await authenticate(subject().url, fluxTeamKey())).zelidauth;
 
+    expect(await imageIdOf(appA), 'canary: the first app no longer runs the image it was installed from').to.equal(ran);
     const mark = subject().getLastEventId();
     await subject().removeAppLocally(appA, teamAuth);
     await waitForAppRemoved(subject(), appA, 180000, { afterId: mark });
