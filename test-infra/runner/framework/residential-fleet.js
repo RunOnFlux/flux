@@ -7,7 +7,9 @@ import { deliverToFleet } from './app-delivery.js';
 import { pushTestApp } from './registry-helper.js';
 import { buildSeedableApp } from './seed-helper.js';
 import { getSubnetConfig, REGISTRY_REPO_HOST } from './subnet-config.js';
-import { advanceBlock, startTicker, setSystemSecure } from './daemon-control.js';
+import {
+  advanceBlock, driveUntil, startTicker, stopTicker, setSystemSecure,
+} from './daemon-control.js';
 import {
   waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
@@ -15,9 +17,10 @@ import {
 } from './wait.js';
 import { retireApp, waitForLocationTable } from './reconciler-suite.js';
 import {
-  derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PRODUCTION_LOCATION_EXPIRIES,
+  derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PON_SPEED_MULTIPLIER, PRODUCTION_LOCATION_EXPIRIES,
 } from './coupled-knobs.js';
 import { turnHoldersOf, nextOwnedTurn, untilOwnedTurnEndsMs } from './handback-turns.js';
+import { advanceHarnessClock, harnessNow } from './harness-clock.js';
 
 export const subnet = getSubnetConfig();
 
@@ -81,6 +84,64 @@ export function departureWaitMs(nodes, nodeCount, env) {
     turnMs: handbackTurnMs,
     fromMs: first.startMs + handbackTurnMs,
   }) + (2 * PASS_MS);
+}
+
+/**
+ * Moves the suite's clock to the start of the next handback turn one of `nodes`
+ * owns, once a departure interval from now has passed, so the passes of that
+ * whole turn are still to come. The fleet runs on the harness clock
+ * (createTestEnv({ harnessClock: true })), and every fleet node holds the app.
+ * @param {object} env
+ * @param {number[]} nodes 1-based nodes that are leaving.
+ * @returns {Promise<{turn: number, owner: {collateral: string, key: string}, startMs: number}>}
+ */
+export async function toOwnedTurn(env, nodes) {
+  const { handbackTurnMs, residentialEvacuationIntervalMs } = RESIDENTIAL_PACING;
+  const holders = turnHoldersOf(fleetNodes(env), env);
+  const owners = turnHoldersOf(nodes, env);
+  let next = nextOwnedTurn({
+    holders, owners, turnMs: handbackTurnMs, fromMs: harnessNow() + residentialEvacuationIntervalMs,
+  });
+  if (next.startMs < harnessNow()) {
+    next = nextOwnedTurn({
+      holders, owners, turnMs: handbackTurnMs, fromMs: next.startMs + handbackTurnMs,
+    });
+  }
+  await advanceHarnessClock(Math.max(1, Math.ceil((next.startMs - harnessNow()) / 1000)), { nodes: env.clients });
+  return next;
+}
+
+/** Blocks to drive through one handback turn: the give-up passes it holds, and one more. */
+export const TURN_BLOCKS = (Math.ceil(RESIDENTIAL_PACING.handbackTurnMs / PASS_MS) + 1) * PASS_PERIOD_BLOCKS * PON_SPEED_MULTIPLIER;
+
+/**
+ * Drives the chain through the next `turns` handback turns one of `nodes` owns,
+ * moving the suite's clock to each, until `condition` holds. The ticker is
+ * stopped: the give-up pass runs on a block the node processed as the tip.
+ * @param {object} env
+ * @param {number[]} nodes 1-based nodes whose turns are driven.
+ * @param {Function} condition Async predicate.
+ * @param {object} [opts]
+ * @param {number} [opts.turns] Owned turns to drive before giving up.
+ * @param {string} [opts.label] What the caller waits for, for the error.
+ * @returns {Promise<void>}
+ */
+export async function driveOwnedTurns(env, nodes, condition, { turns = 1, label } = {}) {
+  await stopTicker();
+  const clients = nodes.map((node) => env.clients[node - 1]);
+  for (let turn = 1; ; turn += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    if (await condition()) return;
+    // eslint-disable-next-line no-await-in-loop
+    await toOwnedTurn(env, nodes);
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await driveUntil(clients, condition, { blocks: TURN_BLOCKS, label: `${label} (owned turn ${turn} of ${turns})` });
+      return;
+    } catch (error) {
+      if (turn >= turns) throw error;
+    }
+  }
 }
 
 export const RESIDENTIAL_GEO = {
@@ -268,11 +329,13 @@ export const SECOND_TARGET = 3;
  * @param {object} hookCtx The before() hook's context.
  * @param {object} [opts]
  * @param {number} [opts.nodes] Fleet size.
+ * @param {boolean} [opts.harnessClock] Run the fleet on the harness clock (toOwnedTurn).
  */
-export async function bootResidentialFleet(hookCtx, { nodes = 5 } = {}) {
+export async function bootResidentialFleet(hookCtx, { nodes = 5, harnessClock = false } = {}) {
   const geolocation = { [TARGET]: RESIDENTIAL_GEO, [TABLE_DECIDED]: NEUTRAL_GEO, [VETOING]: HOSTING_GEO };
   const env = await createTestEnv({
     hookCtx,
+    harnessClock,
     nodes,
     tickerAutostart: false,
     // Seeded through createTestEnv, not POSTed afterwards: a node looks its
