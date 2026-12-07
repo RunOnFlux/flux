@@ -7,12 +7,12 @@ describe('logCursor tests', () => {
   const STAMP = '2027-01-15T08:00:01.123456789Z';
 
   it('round-trips a position', () => {
-    const position = { last: 2, stamps: { 1: '2027-01-15T08:00:00Z', 2: STAMP } };
+    const position = { stream: 2, stamp: STAMP, from: '2027-01-15T08:00:00Z' };
     expect(logCursor.decode(logCursor.encode(position))).to.deep.equal(position);
   });
 
   it('is opaque, so the shape can change without every reader changing', () => {
-    expect(logCursor.encode({ last: 1, stamps: { 1: STAMP } }), 'a reader that parses this becomes a compatibility constraint').to.not.include('2027');
+    expect(logCursor.encode({ stream: 1, stamp: STAMP, from: STAMP }), 'a reader that parses this becomes a compatibility constraint').to.not.include('2027');
   });
 
   it('orders stamps to the nanosecond, however many digits docker wrote', () => {
@@ -33,14 +33,13 @@ describe('logCursor tests', () => {
     const token = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
     ['', null, undefined, 'not-base64!!', token({}),
       token({ v: 1, ms: 1, count: 0 }),
-      token({ v: 2, last: 3, stamps: { 3: STAMP } }),
-      token({ v: 2, last: 1, stamps: { 2: STAMP } }),
-      token({ v: 2, last: 1, stamps: { 1: STAMP, 3: STAMP } }),
-      token({ v: 2, last: 1, stamps: { 1: '2027-01-15 08:00:01Z' } }),
-      token({ v: 2, last: 1, stamps: { 1: '2027-01-15T08:00:01.1234567890Z' } }),
-      token({ v: 2, last: 1, stamps: { 1: '2027-13-45T08:00:01Z' } }),
-      token({ v: 2, last: 1, stamps: { 1: 1800000001 } }),
-      token({ v: 2, last: 1, stamps: null }),
+      token({ v: 2, stream: 3, stamp: STAMP, from: STAMP }),
+      token({ v: 2, stream: 1, stamp: '2027-01-15 08:00:01Z', from: STAMP }),
+      token({ v: 2, stream: 1, stamp: '2027-01-15T08:00:01.1234567890Z', from: STAMP }),
+      token({ v: 2, stream: 1, stamp: '2027-13-45T08:00:01Z', from: STAMP }),
+      token({ v: 2, stream: 1, stamp: 1800000001, from: STAMP }),
+      token({ v: 2, stream: 1, stamp: STAMP }),
+      token({ v: 2, stream: 1, stamp: STAMP, from: 'later' }),
     ].forEach((t) => {
       expect(logCursor.decode(t), `${t} should not decode`).to.equal(null);
     });

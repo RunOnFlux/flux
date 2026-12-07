@@ -1042,9 +1042,11 @@ describe('dockerService tests', () => {
           if (!position) from = tail === undefined ? 0 : Math.max(0, n - tail);
           const read = { position, lineCount: position || tail === undefined ? 'all' : tail, maxLines: 5000 };
           const window = dockerService.logReadWindow({ ...read, since: null });
-          const decoder = new LogFrameDecoder({ timestamped: true, streams: true });
+          const decoder = new LogFrameDecoder({ timestamped: true, streams: true, ordered: false });
           const decoded = decoder.push(dockerAnswer(written.slice(0, n), window));
-          const page = dockerService.logPage(decoded, decoder.streams(), { ...read, windowFull: window.tail !== undefined && decoder.entries >= window.tail });
+          const page = dockerService.logPage(decoded, decoder.streams(), {
+            ...read, windowFull: window.tail !== undefined && decoder.entries >= window.tail, openStamps: decoder.openStamps(),
+          });
           page.lines.forEach((line) => delivered.push(textOf(line)));
           ({ position } = page);
         }
@@ -1060,10 +1062,15 @@ describe('dockerService tests', () => {
         return { whole: lines.filter((line) => !cut.has(line)), cut: lines.filter((line) => cut.has(line)) };
       };
       const same = (a, b) => JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort());
-      // Every line that starts at `from` or later once and whole; the rest of a line
-      // that started before it at most once.
-      const handsOver = (delivered, { whole, cut }) => same(delivered.filter((line) => !cut.includes(line)), whole)
-        && cut.every((line) => delivered.filter((d) => d === line).length <= 1);
+      // Every line that starts at `from` or later once and whole; a line that started
+      // before it at most once, whole or as the rest of it.
+      const handsOver = (written, delivered, { whole, cut }) => {
+        const all = readFrom(written, 0).whole;
+        const forms = cut.map((rest) => [rest, all.find((line) => line !== rest && line.endsWith(rest))]);
+        const either = forms.flat();
+        return same(delivered.filter((line) => !either.includes(line)), whole)
+          && forms.every((pair) => delivered.filter((d) => pair.includes(d)).length <= 1);
+      };
 
       it('hands every line over once and whole, polled after every entry docker writes', () => {
         const wrong = cases.filter((written) => !same(pollFrom(written, 1).delivered, readFrom(written, 0).whole));
@@ -1073,7 +1080,7 @@ describe('dockerService tests', () => {
 
       it('hands every line over once after a first read of the last entries, which may begin inside a line', () => {
         const runs = cases.flatMap((written) => [3, 4].map((firstAt) => ({ written, ...pollFrom(written, firstAt, 2) })));
-        const wrong = runs.filter(({ written, delivered, from }) => !handsOver(delivered, readFrom(written, from)));
+        const wrong = runs.filter(({ written, delivered, from }) => !handsOver(written, delivered, readFrom(written, from)));
         expect(runs.filter(({ from }) => from > 0).length, 'a first read began inside the log').to.be.above(runs.length / 2);
         expect(wrong.length, `wrong in ${wrong.length} of ${runs.length} runs`).to.equal(0);
       });
@@ -1103,7 +1110,7 @@ describe('dockerService tests', () => {
       const written = [
         { stream: 1, ns: 2, text: 'AAAA-' }, err(1, 'BBBB'), { stream: 1, ns: 2, text: 'aaaa\n' }, out(3, 'CCCC'), err(4, 'DDDD'),
       ];
-      expect(await readAsWritten(written)).to.deep.equal(['AAAA-aaaa', 'BBBB', 'CCCC', 'DDDD']);
+      expect(await readAsWritten(written)).to.deep.equal(['BBBB', 'AAAA-aaaa', 'CCCC', 'DDDD']);
     });
 
     it('hands every line over once when the next read begins before the window, at a line stamped later', async () => {
@@ -1116,6 +1123,17 @@ describe('dockerService tests', () => {
       file = written;
       const second = await poll({ position: first.position });
       expect(second.lines.map(textOf)).to.deep.equal(['DDDD']);
+    });
+
+    it('hands the other stream\'s lines over while one stream\'s line is unfinished, and that line whole once it ends', async () => {
+      const written = [{ stream: 1, ns: 1, text: 'AAAA-' }, err(2, 'b1'), err(3, 'b2'), { stream: 1, ns: 1, text: 'aaaa\n' }, err(4, 'b3')];
+      file = written.slice(0, 3);
+      const first = await poll({ lineCount: 'all' });
+      expect(first.lines.map(textOf), 'held back behind the unfinished line').to.deep.equal(['b1', 'b2']);
+      expect(first.position.from, 'the next read starts at the unfinished line').to.equal(stampOf(1));
+      file = written;
+      const second = await poll({ position: first.position });
+      expect(second.lines.map(textOf)).to.deep.equal(['AAAA-aaaa', 'b3']);
     });
 
     it('hands over a line docker never finished once the container has stopped', async () => {
@@ -1131,16 +1149,16 @@ describe('dockerService tests', () => {
       expect([...first.lines, ...second.lines].map(textOf)).to.deep.equal(['a', 'b', 'c']);
     });
 
-    it('holds the stamp of the last line handed over on each stream, as docker writes it, and which was last', async () => {
+    it('names the last line handed over by its stream and docker\'s stamp, as docker writes it', async () => {
       file = [out(1500000000, 'a'), err(2000000000, 'b')];
       const result = await poll({ lineCount: 'all' });
-      expect(result.position).to.deep.equal({ last: 2, stamps: { 1: stampOf(1500000000), 2: stampOf(2000000000) } });
-      expect(result.position.stamps[2], 'docker drops a fraction of zeros').to.match(/:\d\dZ$/);
+      expect(result.position).to.deep.equal({ stream: 2, stamp: stampOf(2000000000), from: stampOf(2000000000) });
+      expect(result.position.stamp, 'docker drops a fraction of zeros').to.match(/:\d\dZ$/);
     });
 
     it('asks docker from the last line\'s stamp to the nanosecond, bounded by a page', async () => {
       file = [out(123456789, 'a')];
-      await poll({ position: { last: 1, stamps: { 1: stampOf(123456789) } }, maxLines: 50 });
+      await poll({ position: { stream: 1, stamp: stampOf(123456789), from: stampOf(123456789) }, maxLines: 50 });
       const asked = Dockerode.Container.prototype.logs.firstCall.args[0];
       expect(asked.since).to.equal(`${BASE_S}.123456789`);
       // The line the reader holds, a page after it, and one to say whether more came.
@@ -1157,24 +1175,24 @@ describe('dockerService tests', () => {
 
     it('resyncs a reader that is further behind than one read reaches, and says so', async () => {
       file = Array.from({ length: 10 }, (_v, i) => out(i + 1, `l${i}`));
-      const result = await poll({ position: { last: 1, stamps: { 1: stampOf(1) } }, maxLines: 3 });
+      const result = await poll({ position: { stream: 1, stamp: stampOf(1), from: stampOf(1) }, maxLines: 3 });
       expect(Dockerode.Container.prototype.logs.calledOnce, 'a positioned read is ONE read, never a second unbounded one').to.equal(true);
       expect(result.skipped, 'the gap is reported rather than left silent').to.equal(true);
       expect(result.rolledOver, 'the lines still exist - this node declined to read that far back').to.equal(false);
       expect(result.lines.map(textOf), 'the NEWEST of the window').to.deep.equal(['l7', 'l8', 'l9']);
-      expect(result.position).to.deep.equal({ last: 1, stamps: { 1: stampOf(10) } });
+      expect(result.position).to.deep.equal({ stream: 1, stamp: stampOf(10), from: stampOf(10) });
     });
 
     it('resyncs a reader more than a page behind inside one read, and says so', async () => {
       file = Array.from({ length: 5 }, (_v, i) => out(i + 1, `l${i}`));
-      const result = await poll({ position: { last: 1, stamps: { 1: stampOf(1) } }, maxLines: 3 });
+      const result = await poll({ position: { stream: 1, stamp: stampOf(1), from: stampOf(1) }, maxLines: 3 });
       expect(result.skipped).to.equal(true);
       expect(result.lines.map(textOf)).to.deep.equal(['l2', 'l3', 'l4']);
     });
 
     it('reports that the line the reader asked from no longer exists', async () => {
       file = [out(9, 'later'), out(10, 'later still')];
-      const result = await poll({ position: { last: 1, stamps: { 1: stampOf(1) } } });
+      const result = await poll({ position: { stream: 1, stamp: stampOf(1), from: stampOf(1) } });
       expect(result.rolledOver, 'a silent gap is the failure this exists to prevent').to.equal(true);
       expect(result.lines.map(textOf)).to.deep.equal(['later', 'later still']);
     });
@@ -1198,7 +1216,7 @@ describe('dockerService tests', () => {
     it('tells a line-limited reader the log holds more than it asked for, and a positioned one nothing of it', async () => {
       file = [out(1, 'a'), out(2, 'b'), out(3, 'c')];
       expect((await poll({ lineCount: 2 })).truncated, 'two asked for and two returned').to.equal(true);
-      expect((await poll({ position: { last: 1, stamps: { 1: stampOf(1) } }, lineCount: 2, maxLines: 2 })).truncated, 'a position is not a line limit').to.equal(false);
+      expect((await poll({ position: { stream: 1, stamp: stampOf(1), from: stampOf(1) }, lineCount: 2, maxLines: 2 })).truncated, 'a position is not a line limit').to.equal(false);
     });
 
     it('releases the event loop while it decodes rather than holding it for the whole read', async () => {

@@ -208,6 +208,15 @@ class LogFrameDecoder {
   }
 
   /**
+   * The stamp each line still being written began with, one per stream that has
+   * one. Read only from a decoder made with `timestamped`.
+   * @returns {string[]}
+   */
+  openStamps() {
+    return [...this.lines.values()].filter((line) => line.partial.length && line.stamp).map((line) => line.stamp);
+  }
+
+  /**
    * The line is over, so what was cut from it is now the whole of what was cut.
    * A line this decoder joined part-way through cannot be spoken for, so what
    * was cut from it is dropped rather than reported.

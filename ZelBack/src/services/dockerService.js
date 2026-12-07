@@ -597,7 +597,7 @@ const LOG_MAX_FILE_MB = 5;
 /**
  * The window of a container's log a read asks docker for: `since` (seconds) and
  * `tail` (entries), each only where the read has one.
- * @param {{position: {last: number, stamps: Object<number, string>}|null, since: number|null, lineCount: number|'all', maxLines: number}} read
+ * @param {{position: {stream: number, stamp: string, from: string}|null, since: number|null, lineCount: number|'all', maxLines: number}} read
  * @returns {{since?: number|string, tail?: number}}
  */
 function logReadWindow({
@@ -614,7 +614,7 @@ function logReadWindow({
     window.since = since / 1000;
     if (lineCount && lineCount !== 'all') window.tail = lineCount;
   } else if (position) {
-    window.since = logCursor.sinceOf(position.stamps[position.last]);
+    window.since = logCursor.sinceOf(position.from);
     // `since` on its own has no index to seek with: docker reads from the start
     // of the oldest file and decodes forward until it finds the first matching
     // line, so it re-reads the whole retained log on every poll and gets slower
@@ -624,8 +624,8 @@ function logReadWindow({
     // big the log is.
     //
     // `tail` bounds the window over the FILE and `since` is applied inside it, so
-    // the window holds the line the reader holds, a page after it, and one more to
-    // say whether more was written than a page.
+    // the window holds the last line the reader holds, a page after it, and one more
+    // to say whether more was written than a page.
     window.tail = maxLines + 2;
   } else if (lineCount && lineCount !== 'all') {
     window.tail = lineCount;
@@ -635,33 +635,32 @@ function logReadWindow({
 
 /**
  * The page a read hands over, from the lines decoded from docker's answer in the
- * order they started and the stream of each: what is new to the reader, the
+ * order they ended and the stream of each: what is new to the reader, the
  * position it has reached, and what the page says of itself.
  *
- * A line new to a positioned reader was written after the last line it was handed,
- * so it comes after that line in docker's answer, and it is stamped after the last
- * line it holds on its stream (utils/logCursor), where a piece of a line it holds
- * is not. The last line it was handed is in docker's answer unless the window
- * ended before it or docker rotated it away.
+ * A line new to a positioned reader ended after the last line it was handed, so it
+ * comes after that line in docker's answer (utils/logCursor); a line it holds, or
+ * a piece of one, ended at or before it. The last line it was handed is in
+ * docker's answer unless the window ended before it or docker rotated it away.
  *
  * @param {string[]} decoded
  * @param {number[]} streams The stream of each decoded line.
- * @param {{position: {last: number, stamps: Object<number, string>}|null, lineCount: number|'all', maxLines: number, windowFull: boolean}} read
+ * @param {{position: {stream: number, stamp: string, from: string}|null, lineCount: number|'all', maxLines: number, windowFull: boolean, openStamps: string[]}} read
  *   `windowFull`: docker answered with as many entries as the read's `tail`.
- * @returns {{lines: string[], position: {last: number, stamps: Object<number, string>}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}}
+ *   `openStamps`: the stamps of the lines still being written when it ended.
+ * @returns {{lines: string[], position: {stream: number, stamp: string, from: string}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}}
  */
 function logPage(decoded, streams, {
-  position, lineCount, maxLines, windowFull,
+  position, lineCount, maxLines, windowFull, openStamps = [],
 }) {
   const stampOf = (line) => line.slice(0, line.indexOf(' '));
   let fresh = decoded.map((_line, i) => i);
   let rolledOver = false;
   let skipped = false;
   if (position) {
-    const held = Object.fromEntries(Object.entries(position.stamps).map(([stream, stamp]) => [stream, logCursor.nsOf(stamp)]));
-    const at = decoded.findLastIndex((line, i) => streams[i] === position.last && stampOf(line) === position.stamps[position.last]);
+    const at = decoded.findLastIndex((line, i) => streams[i] === position.stream && stampOf(line) === position.stamp);
     const reached = at !== -1;
-    fresh = fresh.filter((i) => i > at && (held[streams[i]] === undefined || logCursor.nsOf(stampOf(decoded[i])) > held[streams[i]]));
+    fresh = fresh.filter((i) => i > at);
     if (!reached && windowFull) {
       // The line asked from is further back than one read reaches. The reader is
       // moved to the end of the log rather than walked to it: seeing past the
@@ -689,9 +688,13 @@ function logPage(decoded, streams, {
 
   let nextPosition = position;
   if (fresh.length) {
-    const stamps = { ...position?.stamps };
-    fresh.forEach((i) => { stamps[streams[i]] = stampOf(decoded[i]); });
-    nextPosition = { last: streams[fresh[fresh.length - 1]], stamps };
+    const last = fresh[fresh.length - 1];
+    nextPosition = { stream: streams[last], stamp: stampOf(decoded[last]) };
+  }
+  if (nextPosition) {
+    const from = [nextPosition.stamp, ...openStamps]
+      .reduce((earliest, stamp) => (logCursor.nsOf(stamp) < logCursor.nsOf(earliest) ? stamp : earliest));
+    nextPosition = { ...nextPosition, from };
   }
 
   return {
@@ -721,8 +724,8 @@ function logPage(decoded, streams, {
  * supplies, so a stamp older than the log would take that path on every poll.
  *
  * @param {string} idOrName
- * @param {{position: {last: number, stamps: Object<number, string>}|null, since: number|null, lineCount: number|'all', maxLines: number}} options
- * @returns {Promise<{lines: string[], position: {last: number, stamps: Object<number, string>}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}>}
+ * @param {{position: {stream: number, stamp: string, from: string}|null, since: number|null, lineCount: number|'all', maxLines: number}} options
+ * @returns {Promise<{lines: string[], position: {stream: number, stamp: string, from: string}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}>}
  */
 async function dockerContainerLogsPolling(idOrName, options = {}) {
   const {
@@ -760,7 +763,7 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
   // milliseconds answer no peer and no other request. This holds it for 0.4ms.
   // Peak RSS halves as well, because the joined 8MB string is never built. The
   // answer is identical line for line; only who else gets to run changes.
-  const decoder = new LogFrameDecoder({ timestamped: true, streams: true });
+  const decoder = new LogFrameDecoder({ timestamped: true, streams: true, ordered: false });
   const lines = [];
   for (let at = 0; at < payload.length; at += LOG_DECODE_CHUNK_BYTES) {
     const decoded = decoder.push(payload.subarray(at, Math.min(at + LOG_DECODE_CHUNK_BYTES, payload.length)));
@@ -772,9 +775,9 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
     await new Promise((resolve) => { setImmediate(resolve); });
   }
   // A line docker has not finished writing - one longer than its 16KB buffer, whose
-  // rest is still to come - is held back with every line that started after it, and
-  // the next poll hands it over whole. Once the container has stopped nothing more
-  // is coming, and what is held is handed over as it is.
+  // rest is still to come - is not handed over, and the next read starts early
+  // enough to read it whole (logPage's position). Once the container has stopped
+  // nothing more is coming, and it is handed over as it is.
   const running = await dockerContainer.inspect().then((info) => info?.State?.Running === true, () => true);
   if (!running) {
     const held = decoder.flush();
@@ -782,7 +785,11 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
   }
 
   return logPage(lines, decoder.streams(), {
-    position, lineCount, maxLines, windowFull: logOptions.tail !== undefined && decoder.entries >= logOptions.tail,
+    position,
+    lineCount,
+    maxLines,
+    windowFull: logOptions.tail !== undefined && decoder.entries >= logOptions.tail,
+    openStamps: running ? decoder.openStamps() : [],
   });
 }
 

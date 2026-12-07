@@ -45,7 +45,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { listAppContainers } from '../framework/container.js';
+import { listAppContainers, execInContainer } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { authenticate } from '../auth.js';
@@ -62,6 +62,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
   const identifier = `${component}_${appName}`;
   const spreadComponent = `${appName}b`;
   const spreadIdentifier = `${spreadComponent}_${appName}`;
+  // A third, whose stdout holds a line it never ends while its stderr goes on.
+  const openComponent = `${appName}c`;
+  const openIdentifier = `${openComponent}_${appName}`;
   // Longer than docker's 16KB entry, so docker writes it as several entries.
   const BLOB_BYTES = 40003;
   let holder;
@@ -76,9 +79,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
     return match ? Number(match[1]) : null;
   };
 
-  async function poll(cursor, of = identifier) {
+  async function poll(cursor, of = identifier, lines = '100') {
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
-    const body = await holder.getAuthed(`/apps/applogpolling/${of}/100${query}`, auth.zelidauth);
+    const body = await holder.getAuthed(`/apps/applogpolling/${of}/${lines}${query}`, auth.zelidauth);
     expect(body.status, `applogpolling refused: ${JSON.stringify(body).slice(0, 300)}`).to.equal('success');
     return body;
   }
@@ -128,6 +131,21 @@ describe('a log poll answers at once and loses nothing between polls', function 
         ram: 100,
         hdd: 1,
         repoauth: '',
+      }, {
+        name: openComponent,
+        description: 'holds a stdout line it never ends while its numbered lines go to stderr',
+        repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
+        ports: [],
+        domains: [''],
+        // Past docker's 16KB entry, so docker has written part of the line.
+        environmentParameters: ['LOG_EVERY_MS=100', 'LOG_OPEN_BYTES=20000'],
+        commands: [],
+        containerPorts: [82],
+        containerData: '/tmp',
+        cpu: 0.1,
+        ram: 100,
+        hdd: 1,
+        repoauth: '',
       }],
     });
 
@@ -135,9 +153,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
     await waitFor(
       async () => {
         const containers = await listAppContainers(holder.container, { all: true });
-        return [identifier, spreadIdentifier].every((id) => containers.find((c) => c.name === `flux${id}`)?.status?.startsWith('Up'));
+        return [identifier, spreadIdentifier, openIdentifier].every((id) => containers.find((c) => c.name === `flux${id}`)?.status?.startsWith('Up'));
       },
-      { timeout: 120000, interval: 2000, label: 'both log-writing components are running' },
+      { timeout: 120000, interval: 2000, label: 'every log-writing component is running' },
     );
 
     auth = await authenticate(holder.url, appOwnerKey());
@@ -288,6 +306,31 @@ describe('a log poll answers at once and loses nothing between polls', function 
     for (let i = 1; i < ordered.length; i += 1) {
       expect(ordered[i], `a gap between ${ordered[i - 1]} and ${ordered[i]}`).to.equal(ordered[i - 1] + 1);
     }
+  });
+
+  it('hands one stream\'s lines over while the other holds a line it never ends', async function () {
+    this.timeout(120000);
+    // Restarted so the unended line is in the log since the container last started,
+    // and read whole: a first read of every line holds it.
+    const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
+    expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
+    let { cursor, logs } = await poll(undefined, openIdentifier, 'all');
+    const numbered = logs.map(lineNumber).filter((n) => n !== null);
+    const sinceRestart = () => numbered.slice(numbered.lastIndexOf(1));
+    const deadline = Date.now() + 60000;
+    while (sinceRestart().length < 30 && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      // eslint-disable-next-line no-await-in-loop
+      const body = await poll(cursor, openIdentifier);
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        if (n !== null) numbered.push(n);
+      });
+      ({ cursor } = body);
+    }
+    expect(sinceRestart().slice(0, 30), 'the numbered lines since the restart, held back or out of order')
+      .to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
   });
 
   // These must hold on a node WITHOUT this change as well as one with it, because
