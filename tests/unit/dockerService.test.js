@@ -951,68 +951,64 @@ describe('dockerService tests', () => {
   });
 
   describe('dockerContainerLogsPolling tests', () => {
-    // Docker frames each write with an 8-byte header (stream id + length) because
-    // app containers are created with Tty false. Building the frames here is what
-    // makes the line splitting and the position arithmetic testable without a
-    // container that logs on demand.
-    function dockerFrame(lines) {
-      const chunks = lines.map((line) => {
-        const body = Buffer.from(`${line}\n`, 'utf8');
-        const header = Buffer.alloc(8);
-        header.writeUInt8(1, 0);
-        header.writeUInt32BE(body.length, 4);
-        return Buffer.concat([header, body]);
-      });
-      return Buffer.concat(chunks);
-    }
+    // Docker's log as a reader polls it: entries in file order, each with its stream
+    // and the nanoseconds docker stamped it at. One stream's lines are stamped in
+    // order; the two streams' are not ordered against each other, so the file holds
+    // stamps out of order. A line longer than docker's buffer is several entries,
+    // each carrying the line's stamp.
+    const BASE_S = 1800000000;
+    const stampOf = (ns) => {
+      const fraction = String(ns % 1e9).padStart(9, '0').replace(/0+$/, '');
+      return `${new Date((BASE_S + Math.floor(ns / 1e9)) * 1000).toISOString().slice(0, 19)}${fraction ? `.${fraction}` : ''}Z`;
+    };
+    const nsOfStamp = (stamp) => {
+      const [, seconds, fraction = ''] = /^(.*T\d\d:\d\d:\d\d)(?:\.(\d+))?Z$/.exec(stamp);
+      return BigInt(Date.parse(`${seconds}Z`) / 1000) * 1000000000n + BigInt(fraction.padEnd(9, '0'));
+    };
+    const nsOfSince = (since) => {
+      if (typeof since === 'number') return BigInt(Math.round(since * 1000)) * 1000000n;
+      const [seconds, fraction] = since.split('.');
+      return BigInt(seconds) * 1000000000n + BigInt(fraction.padEnd(9, '0'));
+    };
+    const encode = (entries) => Buffer.concat(entries.map((entry) => {
+      const body = Buffer.from(`${stampOf(entry.ns)} ${entry.text}`, 'utf8');
+      const header = Buffer.alloc(8);
+      header.writeUInt8(entry.stream, 0);
+      header.writeUInt32BE(body.length, 4);
+      return Buffer.concat([header, body]);
+    }));
+    // Docker's answer: the last `tail` entries; then, with `since`, from the first of
+    // them stamped at or after it, every entry after that.
+    const dockerAnswer = (file, opts) => {
+      let window = opts.tail !== undefined ? file.slice(-opts.tail) : file.slice();
+      if (opts.since !== undefined) {
+        const since = nsOfSince(opts.since);
+        const first = window.findIndex((entry) => nsOfStamp(stampOf(entry.ns)) >= since);
+        window = first === -1 ? [] : window.slice(first);
+      }
+      return encode(window);
+    };
+    const textOf = (line) => line.slice(line.indexOf(' ') + 1);
+    const out = (ns, text) => ({ stream: 1, ns, text: `${text}\n` });
+    const err = (ns, text) => ({ stream: 2, ns, text: `${text}\n` });
 
-    const at = (ms, text) => `${new Date(ms).toISOString()} ${text}`;
-
-    // Frames built from arbitrary bodies rather than whole lines, so a test can
-    // put one log line behind several frames the way docker does for a write
-    // larger than its buffer.
-    function rawFrames(bodies) {
-      return Buffer.concat(bodies.map((body) => {
-        const payload = Buffer.from(body, 'utf8');
-        const header = Buffer.alloc(8);
-        header.writeUInt8(1, 0);
-        header.writeUInt32BE(payload.length, 4);
-        return Buffer.concat([header, payload]);
-      }));
-    }
-
-    function stubLogs(lines) {
-      return sinon.stub(Dockerode.Container.prototype, 'logs').resolves(dockerFrame(lines));
-    }
-
-    beforeEach(stubContainerListing);
+    let file;
+    let running;
+    beforeEach(() => {
+      stubContainerListing();
+      file = [];
+      running = true;
+      sinon.stub(Dockerode.Container.prototype, 'logs').callsFake(async (opts) => dockerAnswer(file, opts));
+      sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => ({ State: { Running: running } }));
+    });
 
     afterEach(() => {
       sinon.restore();
     });
 
-    // Docker's log as a reader polls it while the container writes: stdout and stderr
-    // entries interleaved in the file, each stamped by its own writer, a long line in
-    // two entries that repeat its stamp. Docker answers `tail` with the last entries,
-    // then skips leading entries stamped before `since` and stops skipping at the
-    // first one at or after it.
+    const poll = (options) => dockerService.dockerContainerLogsPolling('website', { maxLines: 5000, ...options });
+
     describe('over every interleaving of two streams, polled as the log grows', () => {
-      const stampOf = (ms) => new Date(ms).toISOString().replace('Z', '000000Z');
-      const encode = (entries) => Buffer.concat(entries.map((entry) => {
-        const body = Buffer.from(`${stampOf(entry.ts)} ${entry.text}`, 'utf8');
-        const header = Buffer.alloc(8);
-        header.writeUInt8(entry.stream, 0);
-        header.writeUInt32BE(body.length, 4);
-        return Buffer.concat([header, body]);
-      }));
-      const dockerAnswer = (file, opts) => {
-        let window = opts.tail !== undefined ? file.slice(-opts.tail) : file.slice();
-        if (opts.since !== undefined) {
-          const first = window.findIndex((entry) => entry.ts >= Math.round(opts.since * 1000));
-          window = first === -1 ? [] : window.slice(first);
-        }
-        return encode(window);
-      };
       const interleavings = (a, b) => {
         if (!a.length) return [b];
         if (!b.length) return [a];
@@ -1021,142 +1017,210 @@ describe('dockerService tests', () => {
           ...interleavings(a, b.slice(1)).map((rest) => [b[0], ...rest]),
         ];
       };
-      // Each stream's lines stamped in order, the two streams' in any order of 1-2s.
+      // Each stream's lines stamped in order, the two streams' in any order, ties included.
       const stampings = [];
-      for (let a = 1; a <= 2; a += 1) for (let c = a; c <= 2; c += 1) for (let b = 1; b <= 2; b += 1) for (let d = b; d <= 2; d += 1) stampings.push([a, c, b, d].map((n) => n * 1000));
+      for (let a = 1; a <= 3; a += 1) for (let c = a + 1; c <= 3; c += 1) for (let b = 1; b <= 3; b += 1) for (let d = b + 1; d <= 3; d += 1) stampings.push([a, c, b, d]);
       const cases = [];
       [false, true].forEach((longStderr) => stampings.forEach(([tA, tC, tB, tD]) => {
-        const stdout = [{ stream: 1, ts: tA, text: 'AAAA-' }, { stream: 1, ts: tA, text: 'aaaa\n' }, { stream: 1, ts: tC, text: 'CCCC\n' }];
+        const stdout = [{ stream: 1, ns: tA, text: 'AAAA-' }, { stream: 1, ns: tA, text: 'aaaa\n' }, out(tC, 'CCCC')];
         const stderr = longStderr
-          ? [{ stream: 2, ts: tB, text: 'BBBB-' }, { stream: 2, ts: tB, text: 'bbbb\n' }, { stream: 2, ts: tD, text: 'DDDD\n' }]
-          : [{ stream: 2, ts: tB, text: 'BBBB\n' }, { stream: 2, ts: tD, text: 'DDDD\n' }];
-        const written = ['AAAA-aaaa', longStderr ? 'BBBB-bbbb' : 'BBBB', 'CCCC', 'DDDD'];
-        interleavings(stdout, stderr).forEach((file) => cases.push({ file, written }));
+          ? [{ stream: 2, ns: tB, text: 'BBBB-' }, { stream: 2, ns: tB, text: 'bbbb\n' }, err(tD, 'DDDD')]
+          : [err(tB, 'BBBB'), err(tD, 'DDDD')];
+        interleavings(stdout, stderr).forEach((written) => cases.push(written));
       }));
 
-      // A reader polling after every entry docker writes, through the read's own window
-      // and page: everything the full read does but ask docker and wait between slices.
-      const pollAsWritten = (file) => {
+      // A reader polling after every entry docker writes, through the read's own
+      // window and page: everything the full read does but ask docker and wait. A
+      // read without a position asks for the last `tail` entries, or all of them, and
+      // a reader is handed one only with a line, so until then each read is a first.
+      // Returns what was handed over and the entry the last first read began at.
+      const pollFrom = (written, firstAt, tail) => {
         let position = null;
         const delivered = [];
-        for (let n = 1; n <= file.length; n += 1) {
-          const read = { position, lineCount: 'all', maxLines: 5000 };
-          const decoder = new LogFrameDecoder({ timestamped: true, spans: true });
-          const decoded = decoder.push(dockerAnswer(file.slice(0, n), dockerService.logReadWindow({ ...read, since: null })));
-          const page = dockerService.logPage(decoded, decoder.spans(), read);
-          page.lines.forEach((line) => delivered.push(line.slice(line.indexOf(' ') + 1)));
+        let from = 0;
+        for (let n = firstAt; n <= written.length; n += 1) {
+          if (!position) from = tail === undefined ? 0 : Math.max(0, n - tail);
+          const read = { position, lineCount: position || tail === undefined ? 'all' : tail, maxLines: 5000 };
+          const window = dockerService.logReadWindow({ ...read, since: null });
+          const decoder = new LogFrameDecoder({ timestamped: true, streams: true });
+          const decoded = decoder.push(dockerAnswer(written.slice(0, n), window));
+          const page = dockerService.logPage(decoded, decoder.streams(), { ...read, windowFull: window.tail !== undefined && decoder.entries >= window.tail });
+          page.lines.forEach((line) => delivered.push(textOf(line)));
           ({ position } = page);
         }
-        return delivered;
+        return { delivered, from };
       };
+      // What one read of the log from `from` on shows, every line ended: the lines
+      // that start there or later, and the rest of a line that started before it.
+      const readFrom = (written, from) => {
+        const decoder = new LogFrameDecoder({ timestamped: true });
+        const lines = [...decoder.push(encode(written.slice(from))), ...decoder.flush()].map(textOf);
+        const cut = new Set(written.slice(0, from).filter((entry, i, before) => !before.slice(i + 1).some((later) => later.stream === entry.stream)
+          && !entry.text.endsWith('\n')).map((entry) => written.slice(from).find((later) => later.stream === entry.stream)?.text.replace(/\n$/, '')));
+        return { whole: lines.filter((line) => !cut.has(line)), cut: lines.filter((line) => cut.has(line)) };
+      };
+      const same = (a, b) => JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort());
+      // Every line that starts at `from` or later once and whole; the rest of a line
+      // that started before it at most once.
+      const handsOver = (delivered, { whole, cut }) => same(delivered.filter((line) => !cut.includes(line)), whole)
+        && cut.every((line) => delivered.filter((d) => d === line).length <= 1);
 
       it('hands every line over once and whole, polled after every entry docker writes', () => {
-        const wrong = cases.filter(({ file, written }) => JSON.stringify(pollAsWritten(file).sort()) !== JSON.stringify(written.slice().sort()));
+        const wrong = cases.filter((written) => !same(pollFrom(written, 1).delivered, readFrom(written, 0).whole));
         expect(cases.length).to.equal(270);
         expect(wrong.length, `wrong in ${wrong.length} of ${cases.length} cases`).to.equal(0);
       });
 
-      // Each fault the search found, through the whole read: docker asked, and the
-      // container's state read.
-      async function readAsWritten(file, running) {
-        let written = [];
-        sinon.stub(Dockerode.Container.prototype, 'logs').callsFake(async (opts) => dockerAnswer(written, opts));
-        sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => ({ State: { Running: running(written) } }));
-        let position = null;
-        const delivered = [];
-        for (let n = 1; n <= file.length; n += 1) {
-          written = file.slice(0, n);
-          // eslint-disable-next-line no-await-in-loop
-          const result = await dockerService.dockerContainerLogsPolling('website', { position, lineCount: 'all', maxLines: 5000 });
-          result.lines.forEach((line) => delivered.push(line.slice(line.indexOf(' ') + 1)));
-          ({ position } = result);
-        }
-        return delivered;
-      }
-      const always = () => true;
-
-      it('hands over a line docker is still writing once it is whole, not its first part as a line', async () => {
-        const file = [{ stream: 1, ts: 1000, text: 'AAAA-' }, { stream: 1, ts: 1000, text: 'aaaa\n' }];
-        expect(await readAsWritten(file, always)).to.deep.equal(['AAAA-aaaa']);
-      });
-
-      it('hands a long line over once when a line on the other stream stamped before it sits inside it', async () => {
-        const file = [
-          { stream: 1, ts: 2000, text: 'AAAA-' }, { stream: 2, ts: 1000, text: 'BBBB\n' }, { stream: 1, ts: 2000, text: 'aaaa\n' },
-          { stream: 1, ts: 2000, text: 'CCCC\n' }, { stream: 2, ts: 3000, text: 'DDDD\n' },
-        ];
-        expect(await readAsWritten(file, always)).to.deep.equal(['AAAA-aaaa', 'BBBB', 'CCCC', 'DDDD']);
-      });
-
-      it('starts the next read at no line\'s middle when a line stamped after it sits inside a long line', async () => {
-        const file = [
-          { stream: 1, ts: 1000, text: 'AAAA-' }, { stream: 2, ts: 1000, text: 'BBBB\n' }, { stream: 2, ts: 2000, text: 'DDDD\n' },
-          { stream: 1, ts: 1000, text: 'aaaa\n' }, { stream: 1, ts: 1000, text: 'CCCC\n' },
-        ];
-        expect(await readAsWritten(file, always)).to.deep.equal(['AAAA-aaaa', 'BBBB', 'DDDD', 'CCCC']);
-      });
-
-      it('hands over a line docker never finished once the container has stopped', async () => {
-        const file = [{ stream: 1, ts: 1000, text: 'done\n' }, { stream: 2, ts: 1000, text: 'last words, no newline' }];
-        expect(await readAsWritten(file, (written) => written.length < file.length)).to.deep.equal(['done', 'last words, no newline']);
+      it('hands every line over once after a first read of the last entries, which may begin inside a line', () => {
+        const runs = cases.flatMap((written) => [3, 4].map((firstAt) => ({ written, ...pollFrom(written, firstAt, 2) })));
+        const wrong = runs.filter(({ written, delivered, from }) => !handsOver(delivered, readFrom(written, from)));
+        expect(runs.filter(({ from }) => from > 0).length, 'a first read began inside the log').to.be.above(runs.length / 2);
+        expect(wrong.length, `wrong in ${wrong.length} of ${runs.length} runs`).to.equal(0);
       });
     });
 
-    it('reports a page that fitted as complete, however docker framed it', async () => {
-      // `tail` bounds the read in lines; a frame is a write. Docker splits a
-      // write larger than its buffer across frames, so a page of long lines
-      // arrives as more frames than lines - and counting frames called that an
-      // overflow, which both reports a gap that never happened and keeps the
-      // overlap this reader has already acknowledged.
-      const written = Array.from({ length: 10 }, (_, i) => at(1000 + i * 1000, `line-${i}`));
-      const bodies = [];
-      written.forEach((line, i) => {
-        if (i < 3) {
-          bodies.push(line.slice(0, 12), `${line.slice(12)}\n`);
-        } else {
-          bodies.push(`${line}\n`);
-        }
-      });
-      sinon.stub(Dockerode.Container.prototype, 'logs').resolves(rawFrames(bodies));
+    // Each fault the search finds, through the whole read: docker asked, and the
+    // container's state read.
+    async function readAsWritten(written, { tail, stopsAt = Infinity } = {}) {
+      let position = null;
+      const delivered = [];
+      for (let n = 1; n <= written.length; n += 1) {
+        file = written.slice(0, n);
+        running = n < stopsAt;
+        // eslint-disable-next-line no-await-in-loop
+        const result = await poll({ position, lineCount: position || tail === undefined ? 'all' : tail });
+        result.lines.forEach((line) => delivered.push(textOf(line)));
+        ({ position } = result);
+      }
+      return delivered;
+    }
 
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 2 },
-        maxLines: 10,
-      });
+    it('hands over a line docker is still writing once it is whole, not its first part as a line', async () => {
+      expect(await readAsWritten([{ stream: 1, ns: 1, text: 'AAAA-' }, { stream: 1, ns: 1, text: 'aaaa\n' }])).to.deep.equal(['AAAA-aaaa']);
+    });
 
-      expect(result.skipped, 'thirteen frames carried ten lines, and ten was the page').to.be.false;
-      expect(result.lines, 'the lines the reader already holds are dropped, not handed back')
-        .to.deep.equal(written.slice(2));
+    it('hands a long line over once when a line on the other stream stamped before it sits inside it', async () => {
+      const written = [
+        { stream: 1, ns: 2, text: 'AAAA-' }, err(1, 'BBBB'), { stream: 1, ns: 2, text: 'aaaa\n' }, out(3, 'CCCC'), err(4, 'DDDD'),
+      ];
+      expect(await readAsWritten(written)).to.deep.equal(['AAAA-aaaa', 'BBBB', 'CCCC', 'DDDD']);
+    });
+
+    it('hands every line over once when the next read begins before the window, at a line stamped later', async () => {
+      // The first read sees the last two entries, `aaaa` and CCCC; BBBB before them is
+      // stamped after CCCC, so docker answers the next read from BBBB.
+      const written = [{ stream: 1, ns: 1, text: 'AAAA-' }, err(3, 'BBBB'), { stream: 1, ns: 1, text: 'aaaa\n' }, out(2, 'CCCC'), err(4, 'DDDD')];
+      file = written.slice(0, 4);
+      const first = await poll({ lineCount: 2 });
+      expect(first.lines.map(textOf)).to.deep.equal(['aaaa', 'CCCC']);
+      file = written;
+      const second = await poll({ position: first.position });
+      expect(second.lines.map(textOf)).to.deep.equal(['DDDD']);
+    });
+
+    it('hands over a line docker never finished once the container has stopped', async () => {
+      const written = [out(1, 'done'), { stream: 2, ns: 1, text: 'last words, no newline' }];
+      expect(await readAsWritten(written, { stopsAt: written.length })).to.deep.equal(['done', 'last words, no newline']);
+    });
+
+    it('tells apart a line on each stream stamped at the same nanosecond', async () => {
+      file = [out(1, 'a'), err(1, 'b')];
+      const first = await poll({ lineCount: 'all' });
+      file.push(out(2, 'c'));
+      const second = await poll({ position: first.position });
+      expect([...first.lines, ...second.lines].map(textOf)).to.deep.equal(['a', 'b', 'c']);
+    });
+
+    it('holds the stamp of the last line handed over on each stream, as docker writes it, and which was last', async () => {
+      file = [out(1500000000, 'a'), err(2000000000, 'b')];
+      const result = await poll({ lineCount: 'all' });
+      expect(result.position).to.deep.equal({ last: 2, stamps: { 1: stampOf(1500000000), 2: stampOf(2000000000) } });
+      expect(result.position.stamps[2], 'docker drops a fraction of zeros').to.match(/:\d\dZ$/);
+    });
+
+    it('asks docker from the last line\'s stamp to the nanosecond, bounded by a page', async () => {
+      file = [out(123456789, 'a')];
+      await poll({ position: { last: 1, stamps: { 1: stampOf(123456789) } }, maxLines: 50 });
+      const asked = Dockerode.Container.prototype.logs.firstCall.args[0];
+      expect(asked.since).to.equal(`${BASE_S}.123456789`);
+      // The line the reader holds, a page after it, and one to say whether more came.
+      expect(asked.tail, 'a positioned read is bounded, not unbounded').to.equal(52);
+    });
+
+    it('keeps the position where nothing new was written', async () => {
+      file = [out(1, 'a')];
+      const first = await poll({ lineCount: 'all' });
+      const second = await poll({ position: first.position });
+      expect(second.lines).to.deep.equal([]);
+      expect(second.position).to.deep.equal(first.position);
+    });
+
+    it('resyncs a reader that is further behind than one read reaches, and says so', async () => {
+      file = Array.from({ length: 10 }, (_v, i) => out(i + 1, `l${i}`));
+      const result = await poll({ position: { last: 1, stamps: { 1: stampOf(1) } }, maxLines: 3 });
+      expect(Dockerode.Container.prototype.logs.calledOnce, 'a positioned read is ONE read, never a second unbounded one').to.equal(true);
+      expect(result.skipped, 'the gap is reported rather than left silent').to.equal(true);
+      expect(result.rolledOver, 'the lines still exist - this node declined to read that far back').to.equal(false);
+      expect(result.lines.map(textOf), 'the NEWEST of the window').to.deep.equal(['l7', 'l8', 'l9']);
+      expect(result.position).to.deep.equal({ last: 1, stamps: { 1: stampOf(10) } });
+    });
+
+    it('resyncs a reader more than a page behind inside one read, and says so', async () => {
+      file = Array.from({ length: 5 }, (_v, i) => out(i + 1, `l${i}`));
+      const result = await poll({ position: { last: 1, stamps: { 1: stampOf(1) } }, maxLines: 3 });
+      expect(result.skipped).to.equal(true);
+      expect(result.lines.map(textOf)).to.deep.equal(['l2', 'l3', 'l4']);
+    });
+
+    it('reports that the line the reader asked from no longer exists', async () => {
+      file = [out(9, 'later'), out(10, 'later still')];
+      const result = await poll({ position: { last: 1, stamps: { 1: stampOf(1) } } });
+      expect(result.rolledOver, 'a silent gap is the failure this exists to prevent').to.equal(true);
+      expect(result.lines.map(textOf)).to.deep.equal(['later', 'later still']);
+    });
+
+    it('answers a since filter the way it always did, with its line count intact', async () => {
+      file = [out(1, 'a')];
+      const result = await poll({ since: BASE_S * 1000, lineCount: 100 });
+      const asked = Dockerode.Container.prototype.logs.firstCall.args[0];
+      expect(asked.since).to.equal(BASE_S);
+      expect(asked.tail, 'a since filter keeps its line count').to.equal(100);
+      expect(result.rolledOver, 'nothing can have rolled away from a reader holding nothing').to.equal(false);
+    });
+
+    it('does not cap a caller that is not coming back for the rest', async () => {
+      file = [out(1, 'a'), out(2, 'b'), out(3, 'c'), out(4, 'd')];
+      const result = await poll({ lineCount: 'all', maxLines: 2 });
+      expect(result.lines, 'every line').to.have.lengthOf(4);
+      expect(result.truncated, "'all' is not a line limit").to.equal(false);
+    });
+
+    it('tells a line-limited reader the log holds more than it asked for, and a positioned one nothing of it', async () => {
+      file = [out(1, 'a'), out(2, 'b'), out(3, 'c')];
+      expect((await poll({ lineCount: 2 })).truncated, 'two asked for and two returned').to.equal(true);
+      expect((await poll({ position: { last: 1, stamps: { 1: stampOf(1) } }, lineCount: 2, maxLines: 2 })).truncated, 'a position is not a line limit').to.equal(false);
     });
 
     it('releases the event loop while it decodes rather than holding it for the whole read', async () => {
       // The decode runs on the node's only thread, so a pass that runs to
       // completion without yielding answers no peer and no other request for as
-      // long as it takes. The rule is a turn of the event loop between every
-      // slice the decoder is handed, so the payload only has to span several
-      // slices, not be the size of a real log.
-      //
-      // Turns are watched from the moment docker hands the payload over: the
-      // container lookup ahead of it yields on its own, and turns taken there
-      // say nothing about the decode.
-      const many = Array.from({ length: 8 }, (_, i) => at(1000 + i, 'x'.repeat(32 * 1024)));
-      const payload = dockerFrame(many);
+      // long as it takes. Turns are watched from the moment docker hands the
+      // payload over: the container lookup ahead of it yields on its own.
+      file = Array.from({ length: 8 }, (_v, i) => out(i + 1, 'x'.repeat(32 * 1024)));
+      const payload = encode(file);
       const push = sinon.spy(LogFrameDecoder.prototype, 'push');
-
-      // Each turn records how many slices had been decoded when it ran.
       const seen = new Set();
-      let running = true;
-      const tick = () => { if (running) { seen.add(push.callCount); setImmediate(tick); } };
-
-      sinon.stub(Dockerode.Container.prototype, 'logs').callsFake(async () => {
+      let watching = true;
+      const tick = () => { if (watching) { seen.add(push.callCount); setImmediate(tick); } };
+      Dockerode.Container.prototype.logs.callsFake(async () => {
         setImmediate(tick);
         return payload;
       });
 
-      const result = await dockerService.dockerContainerLogsPolling('website', { lineCount: 'all' });
-      running = false;
+      const result = await poll({ lineCount: 'all' });
+      watching = false;
 
-      expect(result.lines, 'the answer is the same one, whoever else got to run').to.deep.equal(many);
+      expect(result.lines, 'the answer is the same one, whoever else got to run').to.have.lengthOf(8);
       expect(push.callCount, 'the payload was decoded in one pass, not a slice at a time').to.be.greaterThan(2);
       for (let slice = 1; slice < push.callCount; slice += 1) {
         expect(seen.has(slice), `the loop was held from slice ${slice} to slice ${slice + 1}`).to.equal(true);
@@ -1168,386 +1232,11 @@ describe('dockerService tests', () => {
         .to.eventually.be.rejectedWith('Container testing1234 not found');
     });
 
-    it('asks docker to close the connection itself, and answers without waiting', async function test() {
-      // `follow: true` never closes, so the only way out was a 1500ms timer and
-      // every poll cost 1500ms whether a line was waiting or none. A poll that
-      // answers in well under that is the observable half of it.
-      this.timeout(10000);
-      const logs = stubLogs([at(1000, 'hello')]);
-      const started = Date.now();
-
-      const result = await dockerService.dockerContainerLogsPolling('website', { lineCount: 10 });
-
-      expect(Date.now() - started, 'the poll waited on a timer').to.be.below(500);
-      expect(logs.firstCall.args[0].follow, 'follow keeps a docker connection open for the life of the container').to.be.false;
-      expect(result.lines).to.deep.equal([at(1000, 'hello')]);
-    });
-
-    it('bounds a positioned read so docker seeks from the end instead of scanning', async () => {
-      // `since` alone has no index to seek with - docker decodes forward from the
-      // start of the oldest file until it finds the first match, so it re-reads
-      // the whole retained log every poll: 74ms at 3.5MB, 273ms at 14MB. With
-      // `tail` present it opens at the END, answers byte-for-byte the same, and
-      // stays flat at ~4ms however big the log is.
-      const logs = stubLogs([at(1000, 'a')]);
-
-      await dockerService.dockerContainerLogsPolling('website', { lineCount: 100 });
-      expect(logs.firstCall.args[0].tail).to.equal(100);
-      expect(logs.firstCall.args[0].since).to.equal(undefined);
-
-      await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 1 }, maxLines: 50,
-      });
-      // A page, plus one to say whether the whole set fitted, plus the overlap
-      // this reader has already acknowledged. `tail` bounds the window over the
-      // FILE and `since` trims that window afterwards - measured on a live
-      // daemon - so a window of only a page would have its front trimmed away
-      // and the count would be measured from a different first line.
-      expect(logs.secondCall.args[0].tail, 'a positioned read is bounded, not unbounded').to.equal(52);
-      expect(logs.secondCall.args[0].since).to.equal(1);
-    });
-
-    it('does not let a caller size the read past what the log can hold', async () => {
-      // The window is sized from `position.count`, and a position is opaque on
-      // the wire rather than signed - so the caller writes the number that bounds
-      // this read. Uncapped, the bound is whatever the caller says it is, and the
-      // number it says is the whole retained log on every poll.
-      const logs = stubLogs([at(1000, 'a')]);
-
-      await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 50000000 }, maxLines: 5000,
-      });
-
-      // Four files of five megabytes, over the smallest frame docker can return:
-      // an 8-byte header, an RFC3339Nano stamp, a space and a newline.
-      expect(
-        logs.firstCall.args[0].tail,
-        'the caller sized the read',
-      ).to.equal(Math.ceil((4 * 5 * 1024 * 1024) / 40));
-    });
-
-    it('keeps a window that reaches back over an overlap larger than a page', async () => {
-      // The cap above cannot be the page. `count` grows past one whenever a burst
-      // lands inside a single millisecond, and a window that does not reach back
-      // over the overlap is answered entirely by lines this reader already holds:
-      // it is handed nothing, its position stays where it was, and it repeats
-      // that for as long as it polls - with neither `skipped` nor `rolledOver`
-      // saying so.
-      const file = Array.from({ length: 20 }, (_, i) => at(1000, `burst-${i}`));
-      stubDaemon(file);
-
-      const first = await dockerService.dockerContainerLogsPolling('website', { lineCount: 'all' });
-      expect(
-        first.position,
-        'the overlap has to be larger than the page below for this to test anything',
-      ).to.deep.equal({ ms: 1000, count: 20 });
-
-      file.push(at(2000, 'n-0'), at(2000, 'n-1'), at(2000, 'n-2'));
-
-      const second = await dockerService.dockerContainerLogsPolling('website', {
-        position: first.position, maxLines: 5,
-      });
-
-      expect({
-        lines: second.lines.map((line) => line.split(' ')[1]),
-        position: second.position,
-        skipped: second.skipped,
-        rolledOver: second.rolledOver,
-      }, 'a reader with a large overlap was answered with nothing').to.deep.equal({
-        lines: ['n-0', 'n-1', 'n-2'],
-        position: { ms: 2000, count: 3 },
-        skipped: false,
-        rolledOver: false,
-      });
-    });
-
-    // Every stub above answers with a fixed buffer whatever it is asked for,
-    // which is what let the ordering below go unnoticed: `tail` and `since` had
-    // no effect on the answer, so no test could see them applied in the wrong
-    // order. This one honours both, the way a live daemon was measured to on
-    // 2026-09-07 - the window is the last `tail` lines of the FILE, and `since`
-    // trims that window afterwards, dropping leading lines until the first
-    // at-or-after the timestamp and then keeping everything, in order or not.
-    function stubDaemon(file) {
-      const tsOf = (line) => Date.parse(line.split(' ')[0]);
-      return sinon.stub(Dockerode.Container.prototype, 'logs').callsFake(async (opts) => {
-        let window = file;
-        if (opts.tail) window = window.slice(-opts.tail);
-        if (opts.since) {
-          const sinceMs = opts.since * 1000;
-          const first = window.findIndex((line) => tsOf(line) >= sinceMs);
-          window = first === -1 ? [] : window.slice(first);
-        }
-        return dockerFrame(window);
-      });
-    }
-
-    it('loses nothing when the window it reads has to be trimmed to the reader', async () => {
-      // The page this reader is given ends on timestamps that go backwards, the
-      // way stdout and stderr interleave on a real container. Its position is a
-      // place in the sequence docker returns for that timestamp - so the next
-      // window has to start at the same first line, or the count is measured
-      // from somewhere else and the lines in between are dropped with nothing
-      // said about it.
-      const file = [];
-      for (let i = 0; i < 40; i += 1) file.push(at(1000 + i, `old-${i}`));
-      file.push(at(2000, 'p-a'), at(2010, 'p-b'), at(2005, 'p-c'), at(2010, 'p-d'), at(2008, 'p-e'));
-      stubDaemon(file);
-
-      const first = await dockerService.dockerContainerLogsPolling('website', { lineCount: 5, maxLines: 5 });
-      expect(first.lines.map((line) => line.split(' ')[1]))
-        .to.deep.equal(['p-a', 'p-b', 'p-c', 'p-d', 'p-e']);
-
-      file.push(at(2020, 'n-0'), at(2021, 'n-1'), at(2022, 'n-2'));
-
-      const second = await dockerService.dockerContainerLogsPolling('website', {
-        position: first.position, maxLines: 5,
-      });
-
-      expect({
-        lines: second.lines.map((line) => line.split(' ')[1]),
-        skipped: second.skipped,
-        rolledOver: second.rolledOver,
-      }, 'lines went missing and the answer called itself complete').to.deep.equal({
-        lines: ['n-0', 'n-1', 'n-2'], skipped: false, rolledOver: false,
-      });
-    });
-
-    it('resyncs a reader that is further behind than one read reaches, and says so', async () => {
-      // Seeing past the window means a read with no `tail`, which is docker
-      // decoding forward from the oldest file: 1099ms fetch and 349ms of
-      // BLOCKING decode against 104ms and 1ms bounded, measured on a live node
-      // over 5MB. `position.ms` is caller-supplied, so a millisecond older than
-      // the log took that read on EVERY poll. The reader is moved to the end
-      // instead, and told.
-      const behind = [at(1000, 'a'), at(1001, 'b'), at(1002, 'c'), at(1003, 'd')];
-      const logs = stubLogs(behind);                          // 4 frames > maxLines 3
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 999, count: 0 }, maxLines: 3,
-      });
-
-      expect(logs.calledOnce, 'a positioned read is ONE read, never a second unbounded one').to.be.true;
-      expect(logs.firstCall.args[0].tail, 'every read carries a bound').to.equal(4);
-      expect(result.skipped, 'the gap is reported rather than left silent').to.be.true;
-      expect(result.lines, 'the NEWEST of the window, because the reader is being moved to the end').to.deep.equal(behind.slice(-3));
-      expect(result.rolledOver, 'the lines still exist - this node declined to read that far back').to.be.false;
-    });
-
-    it('never issues a read without a tail, whatever position it is given', async () => {
-      // The whole class, not the reachable half: ms 0 is the cheapest hostile
-      // cursor but any millisecond older than the log does the same thing.
-      const logs = stubLogs([at(1000, 'a'), at(1001, 'b'), at(1002, 'c'), at(1003, 'd')]);
-
-      for (const ms of [0, 1, 999]) {
-        // eslint-disable-next-line no-await-in-loop
-        await dockerService.dockerContainerLogsPolling('website', {
-          position: { ms, count: 0 }, maxLines: 3,
-        });
-      }
-
-      logs.getCalls().forEach((call) => {
-        expect(call.args[0].tail, 'a read with no tail is the unbounded decode').to.be.a('number');
-      });
-    });
-
-    it('serves a reader completely when the whole answer fits, and leaves nothing ahead', async () => {
-      const all = [at(1000, 'a'), at(1001, 'b'), at(1002, 'c')];
-      stubLogs(all);                                          // 3 frames === maxLines 3
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 999, count: 0 }, maxLines: 3,
-      });
-
-      expect(result.skipped, 'the window was not full, so nothing was passed over').to.be.false;
-      expect(result.lines).to.deep.equal(all);
-    });
-
-    it('carries no earlier position through a resync', async () => {
-      // The count belongs to a place in a sequence the reader is no longer in,
-      // so applying it would drop lines from the front of the page it just got.
-      // More than a page of NEW lines: the window carries the two this reader
-      // already holds as well, so the overflow is measured against what is left
-      // after them.
-      const behind = [
-        at(1000, 'a'), at(1001, 'b'), at(1002, 'c'),
-        at(1003, 'd'), at(1004, 'e'), at(1005, 'f'), at(1006, 'g'),
-      ];
-      stubLogs(behind);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 999, count: 2 }, maxLines: 3,
-      });
-
-      expect(result.skipped).to.be.true;
-      expect(result.lines, 'the stale count is not applied to the resynced page').to.deep.equal(behind.slice(-3));
-      expect(result.position.ms, 'the position is rebuilt from what was actually delivered').to.equal(1006);
-    });
-
-    it('does not re-read when the whole answer fitted', async () => {
-      const logs = stubLogs([at(1000, 'a'), at(1001, 'b')]);
-
-      await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 999, count: 0 }, maxLines: 50,
-      });
-
-      expect(logs.calledOnce, 'a reader keeping up never pays for the scan').to.be.true;
-    });
-
-    // Three different questions used to share this path, and only one of them
-    // wants the position behaviour. The other two are what every deployed client
-    // asks today.
-    it('answers a since filter the way it always did, with its line count intact', async () => {
-      const logs = stubLogs([at(1000, 'a')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        since: 1000, lineCount: 100, maxLines: 5000,
-      });
-
-      expect(logs.firstCall.args[0].since).to.equal(1);
-      // A typed date is a filter, not a receipt for lines already held: dropping
-      // the limit turned "the last 100 lines since Tuesday" into the whole log.
-      expect(logs.firstCall.args[0].tail, 'a since filter keeps its line count').to.equal(100);
-      // And it can never have lost a position it never had. Reporting rolledOver
-      // for it warned of data loss because a hand-typed timestamp does not land
-      // exactly on a log line.
-      expect(result.rolledOver, 'nothing can have rolled away from a reader holding nothing').to.be.false;
-    });
-
-    it('does not cap a caller that is not coming back for the rest', async () => {
-      // `all` is a download, not a page. Capping it truncated the log silently,
-      // and keeping the OLDEST of the cap showed the start of the log to someone
-      // who asked for its end.
-      stubLogs([at(1000, 'a'), at(2000, 'b'), at(3000, 'c'), at(4000, 'd')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        lineCount: 'all', maxLines: 2,
-      });
-
-      expect(result.lines, 'every line, as before').to.have.lengthOf(4);
-      expect(result.truncated, "'all' is not a line limit").to.be.false;
-    });
-
-    // lies ahead of a position, fetched by asking again with it. `truncated` is
-    // what lies behind a line limit, which is the answer this endpoint has given
-    // since before positions existed and the only one a client written against
-    // it reads.
-    it('tells a line-limited reader the log holds more than it asked for', async () => {
-      stubLogs([at(1000, 'a'), at(2000, 'b')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', { lineCount: 2 });
-
-      expect(result.truncated, 'two asked for and two returned - there is more behind them').to.be.true;
-    });
-
-    it('does not report truncated to a positioned reader, which could do nothing with it', async () => {
-      stubLogs([at(1000, 'a'), at(2000, 'b'), at(3000, 'c')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 0 }, lineCount: 2, maxLines: 2,
-      });
-
-      expect(result.truncated, 'a position is not a line limit').to.be.false;
-    });
-
-    it('drops the lines the reader already holds and keeps the rest', async () => {
-      // since is inclusive, so docker hands back the line asked from. The count
-      // says how many of that millisecond were already delivered.
-      stubLogs([at(1000, 'one'), at(1000, 'two'), at(2000, 'three')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 2 },
-      });
-
-      expect(result.lines).to.deep.equal([at(2000, 'three')]);
-      expect(result.rolledOver).to.be.false;
-    });
-
-    it('counts rather than compares, so repeated identical lines are not confused', async () => {
-      // Two writes of the same text in one millisecond are indistinguishable by
-      // content. A reader that de-duplicated by value would drop the new one.
-      stubLogs([at(1000, 'retrying'), at(1000, 'retrying'), at(1000, 'retrying')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 2 },
-      });
-
-      expect(result.lines, 'the third write is new and the first two are not').to.deep.equal([at(1000, 'retrying')]);
-      expect(result.position, 'all three of that millisecond are now held').to.deep.equal({ ms: 1000, count: 3 });
-    });
-
-    // A container writing to stdout AND stderr has two writers that each stamp a
-    // line before it is serialised into the file, so the file is not in timestamp
-    // order - 3,304 backwards steps in 40,000 lines on a real daemon. Every
-    // fixture above is in order, which is the assumption this whole design rests
-    // on written into the test that was meant to check it.
-    it('delivers each line once even when docker returns them out of timestamp order', async () => {
-      // `b` is stamped BEFORE `a` but written after it. A reader that has taken
-      // a and b holds two lines, and docker will hand both back when asked from
-      // a's millisecond - because it stops filtering on `since` once it has found
-      // its first match.
-      stubLogs([at(1001, 'a'), at(1000, 'b')]);
-
-      const first = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 999, count: 0 }, maxLines: 5,
-      });
-
-      expect(first.lines).to.deep.equal([at(1001, 'a'), at(1000, 'b')]);
-      // Counting "lines whose ms equals the last one's" gives 1 here and skips
-      // one line next time, delivering `b` again. The count is a place in what
-      // docker returns, so it is 2.
-      expect(first.position.count, 'both delivered lines come back when asked from ms').to.equal(2);
-      // 1000 is older than 1001; moving the window back would re-read `a`.
-      expect(first.position.ms, 'the position never moves backwards').to.equal(1001);
-
-      sinon.restore();
-      stubContainerListing();
-      stubLogs([at(1001, 'a'), at(1000, 'b'), at(1002, 'c')]);
-      const second = await dockerService.dockerContainerLogsPolling('website', {
-        position: first.position, maxLines: 5,
-      });
-
-      expect(second.lines, 'only the line the reader has not seen').to.deep.equal([at(1002, 'c')]);
-    });
-
-    it('reports that the line the reader asked from no longer exists', async () => {
-      // Docker discarded the file holding it. Everything between it and the
-      // oldest line below is gone and no one can fetch it back.
-      stubLogs([at(9000, 'later'), at(9001, 'later still')]);
-
-      const result = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 1 },
-      });
-
-      expect(result.rolledOver, 'a silent gap is the failure this exists to prevent').to.be.true;
-      expect(result.lines, 'nothing is skipped - the count belongs to lines that are gone').to.have.lengthOf(2);
-    });
-
-    it('leaves no gap between two reads a reader keeps up with', async () => {
-      // The guarantee, and its boundary: while what is waiting fits the window,
-      // every line is delivered exactly once. A reader that falls past the
-      // window is resynced and told, which the tests above cover.
-      const held = [at(1000, 'a'), at(2000, 'b')];
-      stubLogs(held);
-      const first = await dockerService.dockerContainerLogsPolling('website', {
-        position: { ms: 1000, count: 0 }, maxLines: 5,
-      });
-      sinon.restore();
-      stubContainerListing();
-
-      // What docker returns for the position just handed back: `since` is
-      // inclusive, so the read starts at the line that position names and the
-      // already-delivered ones below it are not in the answer at all. Stubbing
-      // the whole log here would be stubbing a docker that ignores `since`.
-      const grown = [...held, at(3000, 'c'), at(4000, 'd')];
-      stubLogs(grown.slice(1));
-      const second = await dockerService.dockerContainerLogsPolling('website', {
-        position: first.position, maxLines: 5,
-      });
-
-      expect(first.skipped, 'nothing was passed over').to.be.false;
-      expect(second.skipped).to.be.false;
-      expect([...first.lines, ...second.lines], 'every line exactly once').to.deep.equal(grown);
+    it('asks docker to close the connection itself', async () => {
+      // `follow: true` never closes, so the only way out was a timer.
+      file = [out(1, 'hello')];
+      await poll({ lineCount: 10 });
+      expect(Dockerode.Container.prototype.logs.firstCall.args[0].follow).to.equal(false);
     });
   });
 

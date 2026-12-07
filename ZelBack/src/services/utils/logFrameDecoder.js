@@ -58,8 +58,7 @@ class LogFrameDecoder {
    *   `joinMidStream` says the read attached to a stream already in progress
    *   (see #newLine).
    *
-   *   `spans` keeps, for a read of one payload, where each line starts and ends
-   *   among docker's entries and each entry's time (spans()).
+   *   `streams` keeps the stream of each line handed over (streams()).
    */
   constructor(options = {}) {
     /** Bytes that are not yet a complete frame */
@@ -74,12 +73,11 @@ class LogFrameDecoder {
     /** Every line started and not yet handed over, in the order it started, from `head`: {text}, null until it ends */
     this.order = [];
     this.head = 0;
-    /** Each entry's place, counted from 0 */
-    this.entry = 0;
-    this.tracking = options.spans ?? false;
-    /** Where each non-blank line handed over started and ended, and each entry's time in ms */
+    /** How many of docker's entries have been read */
+    this.entries = 0;
+    this.tracking = options.streams ?? false;
+    /** The stream of each non-blank line handed over */
     this.released = [];
-    this.entryMs = [];
   }
 
   /**
@@ -91,7 +89,7 @@ class LogFrameDecoder {
   #lineOf(streamId) {
     let line = this.lines.get(streamId);
     if (!line) {
-      line = this.#newLine();
+      line = { ...this.#newLine(), stream: streamId };
       this.lines.set(streamId, line);
     }
     return line;
@@ -153,7 +151,7 @@ class LogFrameDecoder {
    */
   #begin(line) {
     if (line.slot) return;
-    line.slot = { text: null, start: this.entry };
+    line.slot = { text: null, stream: line.stream };
     this.order.push(line.slot);
   }
 
@@ -166,7 +164,6 @@ class LogFrameDecoder {
   #end(line, text) {
     this.#begin(line);
     line.slot.text = text;
-    line.slot.end = this.entry;
     line.slot = null;
   }
 
@@ -178,11 +175,11 @@ class LogFrameDecoder {
   #release() {
     const released = [];
     while (this.head < this.order.length && this.order[this.head].text !== null) {
-      const { text, start, end } = this.order[this.head];
+      const { text, stream } = this.order[this.head];
       this.head += 1;
       if (text.trim()) {
         released.push(text);
-        if (this.tracking) this.released.push({ start, end });
+        if (this.tracking) this.released.push(stream);
       }
     }
     if (this.head === this.order.length) {
@@ -196,13 +193,12 @@ class LogFrameDecoder {
   }
 
   /**
-   * Where the lines handed over so far started and ended among the entries, in
-   * the order they were handed over; where each line held back starts; and each
-   * entry's time. Kept only for a decoder made with `spans`.
-   * @returns {{released: Array<{start: number, end: number}>, heldStarts: number[], entryMs: number[]}}
+   * The stream of each line handed over so far, in the order they were handed
+   * over. Kept only for a decoder made with `streams`.
+   * @returns {number[]}
    */
-  spans() {
-    return { released: this.released, heldStarts: this.order.slice(this.head).map((slot) => slot.start), entryMs: this.entryMs };
+  streams() {
+    return this.released;
   }
 
   /**
@@ -254,11 +250,10 @@ class LogFrameDecoder {
       if (offset + 8 + length > this.bytes.length) break;
       const line = this.#lineOf(this.bytes[offset]);
       let body = this.bytes.toString('utf8', offset + 8, offset + 8 + length);
-      if (this.tracking) this.entryMs.push(Math.floor(Date.parse(body.slice(0, body.indexOf(' ')))));
       if (this.timestamped) body = this.#ownStamp(line, body);
       line.open = !body.endsWith('\n');
       this.#take(line, body);
-      this.entry += 1;
+      this.entries += 1;
       offset += 8 + length;
     }
     this.bytes = offset ? this.bytes.subarray(offset) : this.bytes;
