@@ -619,7 +619,7 @@ async function processBlock(blockHeight) {
           }
         }
         if (blockWorkDue('reinstallOldApplications', blockHeight, updateFluxAppsPeriod * speedMultiplier)) {
-          advancedWorkflows.reinstallOldApplications();
+          advancedWorkflows.reinstallOldApplications({ height: blockHeight });
           updateFluxAppsPeriod = Math.floor(Math.random() * 6 + 4);
         }
       }

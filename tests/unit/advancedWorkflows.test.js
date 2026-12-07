@@ -8121,7 +8121,7 @@ describe('advancedWorkflows tests', () => {
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.calledWith(publish, 'reinstall:passEnded', {});
+        sinon.assert.calledWith(publish, 'reinstall:passEnded', { height: null });
       });
 
       it('lets the pass go on to the next app when its rebuild does not complete', async () => {

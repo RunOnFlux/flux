@@ -4737,9 +4737,11 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
  * on to the next app: one app's update never holds another's. An app another
  * operation holds is refused and left for a later pass, which finds it again while
  * it is still out of date.
+ * @param {object} [pass]
+ * @param {number} [pass.height] The block the pass is due on, as reinstall:passEnded reports it.
  * @returns {Promise<void>} Settles once every update this pass started has ended.
  */
-async function reinstallOldApplications() {
+async function reinstallOldApplications({ height = null } = {}) {
   // One pass through the apps at a time. It is started fire-and-forget from the
   // block scanner, so a pass still going through them would otherwise run again on
   // top of itself. Skipped rather than queued: the scanner runs this again on a
@@ -4827,7 +4829,7 @@ async function reinstallOldApplications() {
   }
 
   await Promise.all(updates);
-  fluxEventBus.publish('reinstall:passEnded', {});
+  fluxEventBus.publish('reinstall:passEnded', { height });
   // Asked once this pass's updates have ended, so the sweep judges what they left installed.
   //
   // One request for the whole set: a scoped request coalesces into a full pass once
