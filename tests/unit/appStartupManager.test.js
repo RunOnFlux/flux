@@ -407,14 +407,15 @@ describe('appStartupManager tests', () => {
         expect((await reconciling).appsUnconfirmed).to.deep.equal(['AppA']);
       });
 
-      it('is started, kept until its record lapses, and released, once its record reads valid', async () => {
+      it('is started, kept under its hold until its record lapses, and released, once its record reads valid', async () => {
         const expireAt = futureExpiry();
         dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt }]);
+        const held = sinon.spy(globalStateStub.unconfirmedApps, 'set');
 
         await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
-        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', expireAt.getTime());
+        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', held.firstCall.args[1], expireAt.getTime());
         expect(globalStateStub.unconfirmedApps.has('AppA'), 'a confirmed app is still held').to.equal(false);
         expect(appUninstallerStub.removeAppLocally.called).to.equal(false);
       });
@@ -849,7 +850,7 @@ describe('appStartupManager tests', () => {
         expect(await boot).to.equal('reconciled');
 
         sinon.assert.calledWithMatch(dbHelperStub.findInDatabase, sinon.match.any, sinon.match.any, { name: 'AppA', ip: '25.1.0.7:16127' });
-        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', lapsesAt.getTime());
+        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', sinon.match.symbol, lapsesAt.getTime());
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
       });
     });

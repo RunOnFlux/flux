@@ -838,7 +838,9 @@ describe('appUninstaller tests', () => {
       // is this suite's alone - evicting the entry instead would hand another
       // object to every module loaded after it, and globalState is a singleton
       // whose flags decide whether an operation may start at all.
-      const { departingApps, unconfirmedApps, announceCycle: realAnnounceCycle } = proxyquire('../../ZelBack/src/services/utils/globalState', {});
+      const {
+        departingApps, unconfirmedApps, keptApps, announceCycle: realAnnounceCycle,
+      } = proxyquire('../../ZelBack/src/services/utils/globalState', {});
       announceCycle = realAnnounceCycle;
       getLocalSocketAddressStub = sinon.stub().resolves(null);
       signStub = sinon.stub().callsFake(async (data) => signedOf(data));
@@ -852,6 +854,7 @@ describe('appUninstaller tests', () => {
       globalStateStub = {
         departingApps,
         unconfirmedApps,
+        keptApps,
         announceCycle,
         runningAppsCache: new Set(),
         receiveOnlySyncthingAppsCache: new Map(),
@@ -1348,8 +1351,8 @@ describe('appUninstaller tests', () => {
     });
 
     // Boot holds an app whose location record it could not read until a check
-    // decides it. An uninstall in the meantime leaves that check nothing to
-    // decide, and an install of the same name afterwards is another app.
+    // decides it, and an app it kept until its record lapses. An uninstall ends
+    // either hold, and an install of the same name afterwards is another app.
     describe('the boot hold', () => {
       it('ends when the app is uninstalled', async () => {
         const uninstaller = buildUninstaller(v2Spec);
@@ -1360,6 +1363,18 @@ describe('appUninstaller tests', () => {
         expect(
           globalStateStub.unconfirmedApps.has('testapp'),
           'still held after its uninstall, so boot\'s check would decide an install that came after it',
+        ).to.be.false;
+      });
+
+      it('ends the hold of an app boot kept when the app is uninstalled', async () => {
+        const uninstaller = buildUninstaller(v2Spec);
+        globalStateStub.keptApps.set('testapp', Symbol('testapp'));
+
+        await uninstaller.removeAppLocally('testapp', res, true, true, false);
+
+        expect(
+          globalStateStub.keptApps.has('testapp'),
+          'still kept after its uninstall, so its lapse would remove an install that came after it',
         ).to.be.false;
       });
 

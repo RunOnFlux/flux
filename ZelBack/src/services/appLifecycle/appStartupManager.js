@@ -106,10 +106,11 @@ async function openInstalledAppPorts() {
  * @param {string} appName
  * @param {string[]} componentsToStart
  * @param {number} lapsesAt When this node's location record of the app lapses, epoch ms.
+ * @param {symbol} hold The hold boot decided the app under.
  * @returns {void}
  */
-function startAtBoot(appName, componentsToStart, lapsesAt) {
-  bootKeptApps.keep(appName, lapsesAt);
+function startAtBoot(appName, componentsToStart, lapsesAt, hold) {
+  bootKeptApps.keep(appName, hold, lapsesAt);
   // the reconciler actuates once the boot gate opens (daemon/DB ready) and applies
   // desired-state + restart policy
   // eslint-disable-next-line no-restricted-syntax
@@ -181,7 +182,7 @@ async function confirmHeldApp(appName, componentsToStart, localSocketAddr, hold,
   if (valid) {
     log.info(`appStartupManager - App ${appName}: its location record is valid, starting it`);
     globalState.unconfirmedApps.delete(appName);
-    startAtBoot(appName, componentsToStart, lapsesAt);
+    startAtBoot(appName, componentsToStart, lapsesAt, hold);
     return;
   }
   log.warn(`appStartupManager - App ${appName}: no valid location record for this node (${localSocketAddr}), removing locally`);
@@ -338,7 +339,7 @@ async function reconcileAppsOnBoot(localSocketAddr) {
         log.info(`appStartupManager - App ${appName} has valid location, starting app`);
       }
 
-      startAtBoot(appName, componentsToStart, lapsesAt);
+      startAtBoot(appName, componentsToStart, lapsesAt, Symbol(appName));
 
       if (isPartial) {
         results.appsPartiallyStarted.push(appName);

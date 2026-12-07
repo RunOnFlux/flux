@@ -121,6 +121,12 @@ const departingApps = {
 // In-memory deliberately: a restart runs the boot check again.
 const unconfirmedApps = new Map();
 
+// Apps boot kept, each until its location record on this node lapses
+// (bootKeptApps). Keyed by app name; the value is the hold boot decided the app
+// under, so the lapse can tell its own hold from a later one under the same name.
+// An announcement that names the app, or the app's full uninstall, ends its hold.
+const keptApps = new Map();
+
 // Containers intentionally stopped by FluxOS — containerEventsConsumer skips die events for these
 const stoppingContainers = new Set();
 
@@ -285,6 +291,7 @@ module.exports = {
   get runningAppsCache() { return runningAppsCache; },
   get departingApps() { return departingApps; },
   get unconfirmedApps() { return unconfirmedApps; },
+  get keptApps() { return keptApps; },
   get announceCycle() { return announceCycle; },
   get stoppingContainers() { return stoppingContainers; },
   get operationStoppedContainers() { return operationStoppedContainers; },

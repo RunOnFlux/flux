@@ -30,7 +30,7 @@ describe('bootKeptApps tests', () => {
   });
 
   it('removes an app whose record lapses before an announcement names it, and announces the removal', async () => {
-    bootKeptApps.keep('AppA', lapsesIn(60000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
 
     await clock.tickAsync(59999);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
@@ -43,7 +43,7 @@ describe('bootKeptApps tests', () => {
   it('holds the app as departing from the moment its record lapses, while its removal cannot finish', async () => {
     let removed;
     appUninstallerStub.removeAppLocally.returns(new Promise((done) => { removed = done; }));
-    bootKeptApps.keep('AppA', lapsesIn(60000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
 
     await clock.tickAsync(60000);
 
@@ -54,18 +54,19 @@ describe('bootKeptApps tests', () => {
   });
 
   it('removes nothing once an announcement that names the app has gone out', async () => {
-    bootKeptApps.keep('AppA', lapsesIn(60000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
 
     bootKeptApps.announced(['AppA']);
     await clock.tickAsync(120000);
 
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
     expect(globalState.departingApps.has('AppA')).to.equal(false);
+    expect(globalState.keptApps.has('AppA'), 'still held once announced').to.equal(false);
   });
 
   it('still removes an app an announcement did not name', async () => {
-    bootKeptApps.keep('AppA', lapsesIn(60000));
-    bootKeptApps.keep('AppB', lapsesIn(60000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
+    bootKeptApps.keep('AppB', Symbol('AppB'), lapsesIn(60000));
 
     bootKeptApps.announced(['AppB']);
     await clock.tickAsync(60000);
@@ -73,9 +74,20 @@ describe('bootKeptApps tests', () => {
     sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, true);
   });
 
+  it('removes nothing once the app\'s hold has ended, though an install of the same name is held', async () => {
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
+
+    globalState.keptApps.delete('AppA');
+    globalState.keptApps.set('AppA', Symbol('AppA'));
+    await clock.tickAsync(120000);
+
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    expect(globalState.departingApps.has('AppA')).to.equal(false);
+  });
+
   it('keeps an app kept again until its later lapse alone', async () => {
-    bootKeptApps.keep('AppA', lapsesIn(60000));
-    bootKeptApps.keep('AppA', lapsesIn(90000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(90000));
 
     await clock.tickAsync(60000);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
@@ -86,7 +98,7 @@ describe('bootKeptApps tests', () => {
 
   it('hands a removal that does not finish on to be run until it does', async () => {
     appUninstallerStub.removeAppLocally.resolves('stillInstalled');
-    bootKeptApps.keep('AppA', lapsesIn(60000));
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
 
     await clock.tickAsync(60000);
 

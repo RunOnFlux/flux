@@ -1386,9 +1386,10 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
       } catch (error) {
         log.warn(`removeAppLocally - the placement record of ${appName} was not removed: ${error.message}`);
       }
-      // Nor is there an app left for boot's location check to decide: an install
-      // of the same name from here on is a new app.
+      // Nor is there an app left for boot to decide or keep: an install of the
+      // same name from here on is a new app.
       globalState.unconfirmedApps.delete(appName);
+      globalState.keptApps.delete(appName);
       const databaseStatus2 = {
         status: 'Database cleaned',
       };
