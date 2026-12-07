@@ -12,6 +12,7 @@ import { dbClient } from './db-client.js';
 import { signBtcMessage } from '../auth.js';
 import { getState, advanceBlocks } from './daemon-control.js';
 import { waitFor, waitForBlockProcessed } from './wait.js';
+import { harnessNow } from './harness-clock.js';
 
 // ZelBack/src/services/utils/clientTag.js: the salt is the block at the newest
 // multiple of TAG_EPOCH_BLOCKS at least TAG_DEPTH_BLOCKS below the tip.
@@ -97,7 +98,7 @@ export async function unpaidMessage(message, fields = {}) {
  */
 export async function signedFrame(data, key) {
   const version = 1;
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const signature = await signBtcMessage(`${version}${JSON.stringify(data)}${timestamp}`, key.privkey);
   return {
     version, timestamp, pubKey: key.pubkey, signature, data,

@@ -10,6 +10,7 @@ import { assertHermeticRepotags } from './app-helper.js';
 import { allocatePortFor, assignPorts } from './port-allocator.js';
 import { admittingSignature, currentTagHeight, freshClientTag } from './unpaid-messages.js';
 import chainStart from './chain-start.cjs';
+import { harnessNow } from './harness-clock.js';
 
 const { DEFAULT_INITIAL_HEIGHT } = chainStart;
 
@@ -131,7 +132,7 @@ export async function buildSeedableApp({
 
   const type = 'fluxappregister';
   const version = 1;
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
 
@@ -249,7 +250,7 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
 
   const type = 'fluxappupdate';
   const version = 1;
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
 
@@ -332,7 +333,7 @@ export async function buildSeedableLegacyApp({
 
   const type = 'fluxappregister';
   const messageVersion = 1;
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const payload = type + messageVersion + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
 

@@ -9,6 +9,7 @@ import { REGISTRY_REPO_HOST } from './subnet-config.js';
 import { assignPorts } from './port-allocator.js';
 import * as daemon from './daemon-control.js';
 import { waitFor } from './wait.js';
+import { harnessNow } from './harness-clock.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -106,7 +107,7 @@ export function buildAppSpec({
 
 // Signed by the owner's key: the app owner unless the spec names another.
 export async function signAppSpec(spec, type = 'fluxappregister', ownerKey = appOwnerKey()) {
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const version = 1;
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
