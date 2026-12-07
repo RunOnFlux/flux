@@ -13,7 +13,8 @@
  * Last, an update adding a third component is delivered and no block is driven,
  * so the node holds it and has not applied it, and the owner redeploys the app:
  * the redeploy rebuilds web at the installed specification and installs nothing
- * the newer one adds. The next update pass applies it.
+ * the newer one adds. The next update pass applies it. A hard redeploy then writes
+ * the app's row again, with the hash and height it had.
  *
  * DRIVEN BY BLOCKS: the update pass fires on
  * `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0`, every 16 to 36
@@ -181,5 +182,23 @@ describe('an update that adds or drops a component keeps the components it keeps
       blocks: PASS_BLOCKS, label: 'the update pass applies the newer specification',
     });
     expect(await installedHash(), 'the update pass did not move the app to the newer specification').to.equal(newer.hash);
+    app = newer;
+  });
+
+  it('keeps the app\'s hash and height through a hard redeploy', async function () {
+    this.timeout(600000);
+    const ownerAuth = (await authenticate(subject().url, appOwnerKey())).zelidauth;
+    const before = await containerOf('web');
+    const rowBefore = await dbClient(SUBJECT + 1).localApp(appName);
+    expect(rowBefore?.hash, 'fixture: the app\'s row is not at the update').to.equal(app.hash);
+    expect(rowBefore?.height, 'fixture: the app\'s row has no height').to.be.a('number');
+
+    // the redeploy's answer ends when the redeploy does
+    await subject().redeployApp(appName, ownerAuth, { force: true });
+
+    expect(await containerOf('web'), 'canary: the hard redeploy did not replace web').to.not.equal(before);
+    const row = await dbClient(SUBJECT + 1).localApp(appName);
+    expect(row?.hash, 'the hard redeploy left the app\'s row without its hash').to.equal(rowBefore.hash);
+    expect(row?.height, 'the hard redeploy left the app\'s row without its height').to.equal(rowBefore.height);
   });
 });
