@@ -81,8 +81,11 @@ class LogFrameDecoder {
 
   #newLine() {
     return {
-      // Text that is not yet a complete line.
-      partial: '',
+      // Text that is not yet a complete line, as the pieces it arrived in, and
+      // their length. Joined once, when the line ends: a line spanning many
+      // frames is read once, not again with every frame that adds to it.
+      partial: [],
+      partialLength: 0,
       // Whether the last frame on this stream ended mid-line, which is what makes
       // the next one a continuation rather than the start of another.
       open: false,
@@ -206,22 +209,32 @@ class LogFrameDecoder {
       if (!rest) return;
     }
 
-    const parts = (line.partial + rest).split('\n');
+    const parts = rest.split('\n');
     // The last element is whatever followed the final newline - empty when the
     // text ended on one, and the start of the next line when it did not.
-    line.partial = parts.pop();
+    const tail = parts.pop();
     for (let i = 0; i < parts.length; i += 1) {
-      finished.push(this.#cut(line, parts[i]));
+      const text = i === 0 && line.partial.length ? line.partial.join('') + parts[0] : parts[i];
+      finished.push(this.#cut(line, text));
       this.#settle(line);
+    }
+    if (parts.length) {
+      line.partial = [];
+      line.partialLength = 0;
+    }
+    if (tail) {
+      line.partial.push(tail);
+      line.partialLength += tail.length;
     }
 
     // The tail has no newline yet and may never get one, so it is handed over
     // now and the REST of that line dropped - rather than held for a newline
     // that is not coming, or split into a run of lines the container never
     // wrote.
-    if (line.partial.length > this.maxLineLength) {
-      finished.push(this.#cut(line, line.partial));
-      line.partial = '';
+    if (line.partialLength > this.maxLineLength) {
+      finished.push(this.#cut(line, line.partial.join('')));
+      line.partial = [];
+      line.partialLength = 0;
       line.discarding = true;
     }
   }
@@ -278,8 +291,11 @@ class LogFrameDecoder {
   flush() {
     const held = [];
     this.lines.forEach((line) => {
-      if (line.partial.trim()) held.push(line.partial);
-      Object.assign(line, { partial: '', open: false, discarding: false });
+      const text = line.partial.join('');
+      if (text.trim()) held.push(text);
+      Object.assign(line, {
+        partial: [], partialLength: 0, open: false, discarding: false,
+      });
       // The stream ended mid-discard, so the newline that would have settled
       // what was cut is not coming.
       this.#settle(line);
