@@ -19,6 +19,12 @@
  * one text, its newline would end the stdout line part-way and splice the stderr
  * line into it. Each stream id in the header has its own line, cut and stamp.
  *
+ * Lines are handed over in the order they STARTED, which is the order of
+ * docker's log: a line that finishes first waits for one on another stream that
+ * started before it. Two reads of the same stretch of log therefore hand back the
+ * same sequence, which is what the positioned poll's count relies on
+ * (dockerService.dockerContainerLogsPolling).
+ *
  * Every app container is created with Tty false (appDockerCreate), so every
  * write is framed with an 8-byte header carrying the stream id and length. A
  * Tty container writes raw and would need a different reader; none of ours do.
@@ -51,6 +57,9 @@ class LogFrameDecoder {
    *
    *   `joinMidStream` says the read attached to a stream already in progress
    *   (see #newLine).
+   *
+   *   `spans` keeps, for a read of one payload, where each line starts and ends
+   *   among docker's entries and each entry's time (spans()).
    */
   constructor(options = {}) {
     /** Bytes that are not yet a complete frame */
@@ -62,6 +71,15 @@ class LogFrameDecoder {
     this.joinMidStream = options.joinMidStream ?? false;
     /** The line being assembled on each stream, by the stream id in the header */
     this.lines = new Map();
+    /** Every line started and not yet handed over, in the order it started, from `head`: {text}, null until it ends */
+    this.order = [];
+    this.head = 0;
+    /** Each entry's place, counted from 0 */
+    this.entry = 0;
+    this.tracking = options.spans ?? false;
+    /** Where each non-blank line handed over started and ended, and each entry's time in ms */
+    this.released = [];
+    this.entryMs = [];
   }
 
   /**
@@ -122,7 +140,69 @@ class LogFrameDecoder {
       // start. Dropping the fragment instead would cost every ordinary container
       // a real line of backfill.
       joining: this.joinMidStream,
+      // This line's place in the order lines are handed over in, from its first
+      // character until it ends.
+      slot: null,
     };
+  }
+
+  /**
+   * Gives the line its place in the order, where it has none yet.
+   * @param {object} line
+   * @returns {void}
+   */
+  #begin(line) {
+    if (line.slot) return;
+    line.slot = { text: null, start: this.entry };
+    this.order.push(line.slot);
+  }
+
+  /**
+   * The line has ended as `text`.
+   * @param {object} line
+   * @param {string} text
+   * @returns {void}
+   */
+  #end(line, text) {
+    this.#begin(line);
+    line.slot.text = text;
+    line.slot.end = this.entry;
+    line.slot = null;
+  }
+
+  /**
+   * Every line ended that no line started before it waits on, in the order they
+   * started.
+   * @returns {string[]}
+   */
+  #release() {
+    const released = [];
+    while (this.head < this.order.length && this.order[this.head].text !== null) {
+      const { text, start, end } = this.order[this.head];
+      this.head += 1;
+      if (text.trim()) {
+        released.push(text);
+        if (this.tracking) this.released.push({ start, end });
+      }
+    }
+    if (this.head === this.order.length) {
+      this.order = [];
+      this.head = 0;
+    } else if (this.head > 1024 && this.head * 2 > this.order.length) {
+      this.order = this.order.slice(this.head);
+      this.head = 0;
+    }
+    return released;
+  }
+
+  /**
+   * Where the lines handed over so far started and ended among the entries, in
+   * the order they were handed over; where each line held back starts; and each
+   * entry's time. Kept only for a decoder made with `spans`.
+   * @returns {{released: Array<{start: number, end: number}>, heldStarts: number[], entryMs: number[]}}
+   */
+  spans() {
+    return { released: this.released, heldStarts: this.order.slice(this.head).map((slot) => slot.start), entryMs: this.entryMs };
   }
 
   /**
@@ -158,7 +238,7 @@ class LogFrameDecoder {
   }
 
   /**
-   * The complete lines this chunk finished, in the order their newlines arrived.
+   * The complete lines this chunk lets go, in the order they started.
    *
    * @param {Buffer} chunk
    * @returns {string[]}
@@ -166,7 +246,6 @@ class LogFrameDecoder {
   push(chunk) {
     this.bytes = this.bytes.length ? Buffer.concat([this.bytes, chunk]) : chunk;
 
-    const finished = [];
     let offset = 0;
     while (offset + 8 <= this.bytes.length) {
       const length = this.bytes.readUInt32BE(offset + 4);
@@ -175,26 +254,26 @@ class LogFrameDecoder {
       if (offset + 8 + length > this.bytes.length) break;
       const line = this.#lineOf(this.bytes[offset]);
       let body = this.bytes.toString('utf8', offset + 8, offset + 8 + length);
+      if (this.tracking) this.entryMs.push(Math.floor(Date.parse(body.slice(0, body.indexOf(' ')))));
       if (this.timestamped) body = this.#ownStamp(line, body);
       line.open = !body.endsWith('\n');
-      this.#take(line, body, finished);
+      this.#take(line, body);
+      this.entry += 1;
       offset += 8 + length;
     }
     this.bytes = offset ? this.bytes.subarray(offset) : this.bytes;
 
-    return finished.filter((text) => text.trim());
+    return this.#release();
   }
 
   /**
-   * One frame's text, added to its stream's line; every line it finishes is
-   * appended to `finished`.
+   * One frame's text, added to its stream's line; every line it finishes ends.
    *
    * @param {object} line
    * @param {string} text
-   * @param {string[]} finished
    * @returns {void}
    */
-  #take(line, text, finished) {
+  #take(line, text) {
     let rest = text;
     if (line.discarding) {
       const ends = rest.indexOf('\n');
@@ -215,7 +294,7 @@ class LogFrameDecoder {
     const tail = parts.pop();
     for (let i = 0; i < parts.length; i += 1) {
       const text = i === 0 && line.partial.length ? line.partial.join('') + parts[0] : parts[i];
-      finished.push(this.#cut(line, text));
+      this.#end(line, this.#cut(line, text));
       this.#settle(line);
     }
     if (parts.length) {
@@ -223,6 +302,7 @@ class LogFrameDecoder {
       line.partialLength = 0;
     }
     if (tail) {
+      this.#begin(line);
       line.partial.push(tail);
       line.partialLength += tail.length;
     }
@@ -232,7 +312,7 @@ class LogFrameDecoder {
     // that is not coming, or split into a run of lines the container never
     // wrote.
     if (line.partialLength > this.maxLineLength) {
-      finished.push(this.#cut(line, line.partial.join('')));
+      this.#end(line, this.#cut(line, line.partial.join('')));
       line.partial = [];
       line.partialLength = 0;
       line.discarding = true;
@@ -289,10 +369,8 @@ class LogFrameDecoder {
    * @returns {string[]}
    */
   flush() {
-    const held = [];
     this.lines.forEach((line) => {
-      const text = line.partial.join('');
-      if (text.trim()) held.push(text);
+      if (line.slot) this.#end(line, line.partial.join(''));
       Object.assign(line, {
         partial: [], partialLength: 0, open: false, discarding: false,
       });
@@ -300,7 +378,7 @@ class LogFrameDecoder {
       // what was cut is not coming.
       this.#settle(line);
     });
-    return held;
+    return this.#release();
   }
 }
 

@@ -200,9 +200,9 @@ describe('logFrameDecoder', () => {
 
     const lines = decoder.push(Buffer.concat(frames));
 
-    expect(lines, 'the stderr line was spliced into the stdout line').to.deep.equal([
-      `${ERR_STAMP} log line 30`,
+    expect(lines, 'the stderr line was spliced into the stdout line, or handed over before the line that started first').to.deep.equal([
       `${STAMP} ${'B'.repeat(1024 * 1024 - STAMP.length - 1)}`,
+      `${ERR_STAMP} log line 30`,
     ]);
     expect(decoder.takeTruncated(), 'what was cut is the whole line past the cap')
       .to.equal(STAMP.length + 1 + (79 * 16384 + 5667) - 1024 * 1024);

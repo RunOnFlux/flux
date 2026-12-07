@@ -991,6 +991,117 @@ describe('dockerService tests', () => {
       sinon.restore();
     });
 
+    // Docker's log as a reader polls it while the container writes: stdout and stderr
+    // entries interleaved in the file, each stamped by its own writer, a long line in
+    // two entries that repeat its stamp. Docker answers `tail` with the last entries,
+    // then skips leading entries stamped before `since` and stops skipping at the
+    // first one at or after it.
+    describe('over every interleaving of two streams, polled as the log grows', () => {
+      const stampOf = (ms) => new Date(ms).toISOString().replace('Z', '000000Z');
+      const encode = (entries) => Buffer.concat(entries.map((entry) => {
+        const body = Buffer.from(`${stampOf(entry.ts)} ${entry.text}`, 'utf8');
+        const header = Buffer.alloc(8);
+        header.writeUInt8(entry.stream, 0);
+        header.writeUInt32BE(body.length, 4);
+        return Buffer.concat([header, body]);
+      }));
+      const dockerAnswer = (file, opts) => {
+        let window = opts.tail !== undefined ? file.slice(-opts.tail) : file.slice();
+        if (opts.since !== undefined) {
+          const first = window.findIndex((entry) => entry.ts >= Math.round(opts.since * 1000));
+          window = first === -1 ? [] : window.slice(first);
+        }
+        return encode(window);
+      };
+      const interleavings = (a, b) => {
+        if (!a.length) return [b];
+        if (!b.length) return [a];
+        return [
+          ...interleavings(a.slice(1), b).map((rest) => [a[0], ...rest]),
+          ...interleavings(a, b.slice(1)).map((rest) => [b[0], ...rest]),
+        ];
+      };
+      // Each stream's lines stamped in order, the two streams' in any order of 1-2s.
+      const stampings = [];
+      for (let a = 1; a <= 2; a += 1) for (let c = a; c <= 2; c += 1) for (let b = 1; b <= 2; b += 1) for (let d = b; d <= 2; d += 1) stampings.push([a, c, b, d].map((n) => n * 1000));
+      const cases = [];
+      [false, true].forEach((longStderr) => stampings.forEach(([tA, tC, tB, tD]) => {
+        const stdout = [{ stream: 1, ts: tA, text: 'AAAA-' }, { stream: 1, ts: tA, text: 'aaaa\n' }, { stream: 1, ts: tC, text: 'CCCC\n' }];
+        const stderr = longStderr
+          ? [{ stream: 2, ts: tB, text: 'BBBB-' }, { stream: 2, ts: tB, text: 'bbbb\n' }, { stream: 2, ts: tD, text: 'DDDD\n' }]
+          : [{ stream: 2, ts: tB, text: 'BBBB\n' }, { stream: 2, ts: tD, text: 'DDDD\n' }];
+        const written = ['AAAA-aaaa', longStderr ? 'BBBB-bbbb' : 'BBBB', 'CCCC', 'DDDD'];
+        interleavings(stdout, stderr).forEach((file) => cases.push({ file, written }));
+      }));
+
+      // A reader polling after every entry docker writes, through the read's own window
+      // and page: everything the full read does but ask docker and wait between slices.
+      const pollAsWritten = (file) => {
+        let position = null;
+        const delivered = [];
+        for (let n = 1; n <= file.length; n += 1) {
+          const read = { position, lineCount: 'all', maxLines: 5000 };
+          const decoder = new LogFrameDecoder({ timestamped: true, spans: true });
+          const decoded = decoder.push(dockerAnswer(file.slice(0, n), dockerService.logReadWindow({ ...read, since: null })));
+          const page = dockerService.logPage(decoded, decoder.spans(), read);
+          page.lines.forEach((line) => delivered.push(line.slice(line.indexOf(' ') + 1)));
+          ({ position } = page);
+        }
+        return delivered;
+      };
+
+      it('hands every line over once and whole, polled after every entry docker writes', () => {
+        const wrong = cases.filter(({ file, written }) => JSON.stringify(pollAsWritten(file).sort()) !== JSON.stringify(written.slice().sort()));
+        expect(cases.length).to.equal(270);
+        expect(wrong.length, `wrong in ${wrong.length} of ${cases.length} cases`).to.equal(0);
+      });
+
+      // Each fault the search found, through the whole read: docker asked, and the
+      // container's state read.
+      async function readAsWritten(file, running) {
+        let written = [];
+        sinon.stub(Dockerode.Container.prototype, 'logs').callsFake(async (opts) => dockerAnswer(written, opts));
+        sinon.stub(Dockerode.Container.prototype, 'inspect').callsFake(async () => ({ State: { Running: running(written) } }));
+        let position = null;
+        const delivered = [];
+        for (let n = 1; n <= file.length; n += 1) {
+          written = file.slice(0, n);
+          // eslint-disable-next-line no-await-in-loop
+          const result = await dockerService.dockerContainerLogsPolling('website', { position, lineCount: 'all', maxLines: 5000 });
+          result.lines.forEach((line) => delivered.push(line.slice(line.indexOf(' ') + 1)));
+          ({ position } = result);
+        }
+        return delivered;
+      }
+      const always = () => true;
+
+      it('hands over a line docker is still writing once it is whole, not its first part as a line', async () => {
+        const file = [{ stream: 1, ts: 1000, text: 'AAAA-' }, { stream: 1, ts: 1000, text: 'aaaa\n' }];
+        expect(await readAsWritten(file, always)).to.deep.equal(['AAAA-aaaa']);
+      });
+
+      it('hands a long line over once when a line on the other stream stamped before it sits inside it', async () => {
+        const file = [
+          { stream: 1, ts: 2000, text: 'AAAA-' }, { stream: 2, ts: 1000, text: 'BBBB\n' }, { stream: 1, ts: 2000, text: 'aaaa\n' },
+          { stream: 1, ts: 2000, text: 'CCCC\n' }, { stream: 2, ts: 3000, text: 'DDDD\n' },
+        ];
+        expect(await readAsWritten(file, always)).to.deep.equal(['AAAA-aaaa', 'BBBB', 'CCCC', 'DDDD']);
+      });
+
+      it('starts the next read at no line\'s middle when a line stamped after it sits inside a long line', async () => {
+        const file = [
+          { stream: 1, ts: 1000, text: 'AAAA-' }, { stream: 2, ts: 1000, text: 'BBBB\n' }, { stream: 2, ts: 2000, text: 'DDDD\n' },
+          { stream: 1, ts: 1000, text: 'aaaa\n' }, { stream: 1, ts: 1000, text: 'CCCC\n' },
+        ];
+        expect(await readAsWritten(file, always)).to.deep.equal(['AAAA-aaaa', 'BBBB', 'DDDD', 'CCCC']);
+      });
+
+      it('hands over a line docker never finished once the container has stopped', async () => {
+        const file = [{ stream: 1, ts: 1000, text: 'done\n' }, { stream: 2, ts: 1000, text: 'last words, no newline' }];
+        expect(await readAsWritten(file, (written) => written.length < file.length)).to.deep.equal(['done', 'last words, no newline']);
+      });
+    });
+
     it('reports a page that fitted as complete, however docker framed it', async () => {
       // `tail` bounds the read in lines; a frame is a write. Docker splits a
       // write larger than its buffer across frames, so a page of long lines
