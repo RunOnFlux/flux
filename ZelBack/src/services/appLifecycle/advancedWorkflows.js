@@ -51,6 +51,7 @@ const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
+const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
@@ -3948,6 +3949,7 @@ async function checkAndRemoveApplicationInstance({
     for (const name of giveUpRefusals.keys()) {
       if (!heldNames.has(name)) giveUpRefusals.delete(name);
     }
+    unrunnableSpecifications.keepOnly(heldNames);
     const evacuating = residentialNodeDosService.isEvacuating();
     // The GLOBAL spec, the same authority the safety gate reads: an owner's
     // geolocation change this node has not yet reinstalled from must not move
@@ -3979,7 +3981,7 @@ async function checkAndRemoveApplicationInstance({
         log.warn(`Give-up-an-app pass: whether this node is the kind of node ${appName} asks for could not be read: ${error.message}`);
         return null;
       });
-      return { outgrown, unsuited };
+      return { outgrown, unsuited: unsuited ?? unrunnableSpecifications.reasonFor(appName, spec.hash) };
     };
     const readPlacement = async (appName) => {
       try {
@@ -4562,6 +4564,33 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     } catch (error) {
       log.warn(`Application ${appSpecifications.name} was not updated: ${error.message}. It keeps running as it is.`);
       fluxEventBus.publish('app:updateDeclined', { name: appSpecifications.name, hash: appSpecifications.hash, reason: error.message });
+      return;
+    }
+
+    // So is every image the update installs. One the registry does not answer for
+    // leaves the app as it is for a later pass; one with no build for this node's
+    // architecture marks the specification as one this node cannot run, and the
+    // give-up pass hands the app back.
+    try {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const component of appSpecifications.compose) {
+        const installedComponent = installedComponentNamed(component.name);
+        // eslint-disable-next-line no-continue
+        if (installedComponent && unchanged(installedComponent, component)) continue;
+        // eslint-disable-next-line no-await-in-loop
+        await appInstaller.verifyImage(component, appSpecifications.name, appSpecifications);
+      }
+    } catch (error) {
+      if (error instanceof appInstaller.ImageUnsupportedError) {
+        unrunnableSpecifications.record(appSpecifications.name, appSpecifications.hash, error.message);
+      }
+      log.warn(`Application ${appSpecifications.name} was not updated: ${error.message}. It keeps running as it is.`);
+      fluxEventBus.publish('app:updateDeclined', {
+        name: appSpecifications.name,
+        hash: appSpecifications.hash,
+        reason: error.message,
+        unrunnable: error instanceof appInstaller.ImageUnsupportedError,
+      });
       return;
     }
 

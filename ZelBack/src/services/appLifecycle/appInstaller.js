@@ -116,17 +116,26 @@ async function setupApplicationPorts(appSpecifications, appName, isComponent, re
 }
 
 /**
- * Verify and pull Docker image for application/component
+ * An image this node cannot run at any time: it has no build for the node's
+ * architecture. A registry that does not answer is not one.
+ */
+class ImageUnsupportedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ImageUnsupportedError';
+  }
+}
+
+/**
+ * Checks that an application's or component's image may run on this node and
+ * can be had, without pulling it.
  * @param {object} appSpecifications - App or component specifications
  * @param {string} appName - Application name
- * @param {boolean} isComponent - Whether this is a component
- * @param {object} res - Response object for streaming
  * @param {object} fullAppSpecs - Full app specifications
- * @param {object} [options]
- * @param {AbortSignal} [options.signal] - Ends the pull when aborted
- * @returns {Promise<void>}
+ * @returns {Promise<{provider: string, authToken: (string|null)}>} What a pull of the image needs.
+ * @throws {ImageUnsupportedError} When the image has no build for this node's architecture.
  */
-async function verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal = null } = {}) {
+async function verifyImage(appSpecifications, appName, fullAppSpecs) {
   // check image and its architecture
   const architecture = await systemArchitecture();
   if (!supportedArchitectures.includes(architecture)) {
@@ -152,8 +161,6 @@ async function verifyAndPullImage(appSpecifications, appName, isComponent, res, 
     { maxImageSize: config.fluxapps.maxImageSize, architecture, architectureSet: supportedArchitectures },
   );
 
-  const pullConfig = { repoTag: repotag };
-
   let authToken = null;
 
   if (repoauth) {
@@ -174,18 +181,37 @@ async function verifyAndPullImage(appSpecifications, appName, isComponent, res, 
 
     // dockerService still expects string format - convert only for that
     authToken = `${credentials.username}:${credentials.password}`;
-    pullConfig.authToken = authToken;
   }
 
   await imgVerifier.verifyImage();
+  if (imgVerifier.errorMeta?.errorType === 'unsupported_architecture') {
+    throw new ImageUnsupportedError(imgVerifier.errorDetail);
+  }
   imgVerifier.throwIfError();
 
   if (!imgVerifier.supported) {
-    throw new Error(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`);
+    throw new ImageUnsupportedError(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`);
   }
 
   // if dockerhub, this is now registry-1.docker.io instead of hub.docker.com
-  pullConfig.provider = imgVerifier.provider;
+  return { provider: imgVerifier.provider, authToken };
+}
+
+/**
+ * Verify and pull Docker image for application/component
+ * @param {object} appSpecifications - App or component specifications
+ * @param {string} appName - Application name
+ * @param {boolean} isComponent - Whether this is a component
+ * @param {object} res - Response object for streaming
+ * @param {object} fullAppSpecs - Full app specifications
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal] - Ends the pull when aborted
+ * @returns {Promise<void>}
+ */
+async function verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal = null } = {}) {
+  const { provider, authToken } = await verifyImage(appSpecifications, appName, fullAppSpecs);
+  const pullConfig = { repoTag: appSpecifications.repotag, provider };
+  if (authToken) pullConfig.authToken = authToken;
 
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.INSTALL_BEFORE_PULL, appName);
   if (signal) pullConfig.signal = signal;
@@ -1303,6 +1329,8 @@ module.exports = {
   ensureAppDockerNetwork,
   installApplicationHard,
   installApplicationSoft,
+  verifyImage,
+  ImageUnsupportedError,
   verifyAndPullImage,
   installAppLocally,
   checkAppRequirements,

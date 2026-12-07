@@ -271,6 +271,63 @@ describe('appInstaller tests', () => {
     sinon.restore();
   });
 
+  describe('verifyImage', () => {
+    const component = { name: 'web', repotag: 'org/web:1' };
+    const app = { name: 'testapp', version: 8, compose: [component] };
+    const verifier = (fields) => baseStubs['../utils/imageVerifier'].ImageVerifier.returns({
+      addCredentials: sinon.stub(),
+      verifyImage: sinon.stub().resolves(),
+      throwIfError: sinon.stub(),
+      supported: true,
+      provider: 'docker.io',
+      errorMeta: null,
+      errorDetail: '',
+      ...fields,
+    });
+
+    it('answers what a pull of the image needs, and pulls nothing', async () => {
+      verifier({});
+
+      const pulled = await appInstaller.verifyImage(component, 'testapp', app);
+
+      expect(pulled).to.deep.equal({ provider: 'docker.io', authToken: null });
+      sinon.assert.notCalled(baseStubs['../dockerService'].pullImage);
+    });
+
+    it('refuses an image with no build for this node\'s architecture as one this node cannot run', async () => {
+      verifier({ supported: false });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('Architecture amd64 not supported by org/web:1');
+    });
+
+    it('refuses an image whose index has no build for any architecture FluxOS runs on as one this node cannot run', async () => {
+      verifier({
+        errorMeta: { errorType: 'unsupported_architecture' },
+        errorDetail: 'Docker image: org/web:1 does not have a valid architecture',
+        throwIfError: sinon.stub().throws(new Error('Docker image: org/web:1 does not have a valid architecture')),
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+
+    it('refuses an image the registry did not answer for as a failure, not as one this node cannot run', async () => {
+      verifier({
+        errorMeta: { errorType: 'rate_limit' },
+        throwIfError: sinon.stub().throws(new Error('Too many requests')),
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(Error);
+      expect(refused).to.not.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+  });
+
   // An install onto an EXISTING volume: the soft redeploy an update takes whenever hdd
   // is unchanged. Volume creation is what seeds .stignore and this path never reaches
   // it, so a directory the spec newly declares ml: is created here with nothing keeping

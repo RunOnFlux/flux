@@ -31,6 +31,7 @@ const { PeerComponent } = require('../../ZelBack/src/services/appMonitoring/peer
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../../ZelBack/src/services/utils/addressMoveEvents');
 const appInstaller = require('../../ZelBack/src/services/appLifecycle/appInstaller');
+const unrunnableSpecifications = require('../../ZelBack/src/services/appLifecycle/unrunnableSpecifications');
 const hwRequirements = require('../../ZelBack/src/services/appRequirements/hwRequirements');
 const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
@@ -7563,12 +7564,15 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(dbHelper, 'updateOneInDatabase').resolves({ acknowledged: true });
       // The node can take the new specification unless a test says otherwise.
       sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+      // And run every image it installs.
+      sinon.stub(appInstaller, 'verifyImage').resolves({ provider: 'docker.io', authToken: null });
       // The redeploy is gated on a 1-in-N draw; this makes it certain.
       sinon.stub(Math, 'random').returns(0);
     });
 
     afterEach(() => {
       operationRegistry.clear();
+      unrunnableSpecifications.clear();
       sinon.restore();
       globalState.policyReady = policyBefore;
     });
@@ -7885,6 +7889,35 @@ describe('advancedWorkflows tests', () => {
         expect(updated()).to.deep.equal([{
           name: 'myapp', hash: 'newhash', added: ['db'], dropped: [], replaced: [],
         }]);
+      });
+
+      it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        appInstaller.verifyImage.withArgs(sinon.match({ name: 'db' })).rejects(new appInstaller.ImageUnsupportedError('Architecture amd64 not supported by nginx:1.0'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledOnceWithMatch(appInstaller.verifyImage, sinon.match({ name: 'db' }), 'myapp', sinon.match({ hash: 'newhash' }));
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.notCalled(registerAppLocally);
+        sinon.assert.notCalled(softUninstallComponent);
+        sinon.assert.notCalled(hardUninstallComponent);
+        sinon.assert.notCalled(removeComponent);
+        sinon.assert.notCalled(removeAppLocally);
+        sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', unrunnable: true });
+        expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
+      });
+
+      it('leaves the app as it is for a later pass when the registry does not answer for an image, and records nothing', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        appInstaller.verifyImage.rejects(new Error('Too many requests'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.notCalled(registerAppLocally);
+        sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', unrunnable: false });
+        expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal(null);
       });
 
       it('removes a component the update drops with its data, and leaves the one it keeps running', async () => {
@@ -9749,6 +9782,29 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
 
       sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
+
+    describe('a registered specification this node found it cannot run', () => {
+      afterEach(() => unrunnableSpecifications.clear());
+
+      it('removes the app in a turn it owns', async () => {
+        unsuited.resolves(null);
+        unrunnableSpecifications.record('appone', 'registeredhash', 'Architecture amd64 not supported by org/web:2');
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+        expect(appUninstaller.removeAppLocally.firstCall.args[0]).to.equal('appone');
+      });
+
+      it('does not move the app once another specification is the registered one', async () => {
+        unsuited.resolves(null);
+        unrunnableSpecifications.record('appone', 'olderhash', 'Architecture amd64 not supported by org/web:2');
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      });
     });
 
     it('does not move an app when what kind of node this is cannot be read', async () => {
