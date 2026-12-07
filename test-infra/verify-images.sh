@@ -55,7 +55,11 @@ done
 # A suite whose fixture binary is missing dies in its own before() mid-run, so a
 # missing one refuses the run here, before any suite starts.
 while read -r fixture product; do
-  [ -e "$product" ] || stale+=("${product}|fixture not built: bash ${fixture}/build.sh")
+  if [ ! -e "$product" ]; then
+    stale+=("${product}|fixture not built: bash ${fixture}/build.sh")
+  elif [ -f "${fixture}/pin" ] && [ "$(tr -d '[:space:]' < "$product")" != "$(tr -d '[:space:]' < "${fixture}/pin")" ]; then
+    stale+=("${product}|fixture built from another commit than its pin: bash ${fixture}/build.sh")
+  fi
 done < <(test-infra/fixtures.sh products)
 
 if [ "${#stale[@]}" -eq 0 ]; then
