@@ -7781,6 +7781,75 @@ describe('advancedWorkflows tests', () => {
 
     // A version 8 app whose components change is removed and installed again as
     // a whole, and the network is told when it does not come back.
+    // Each app's update goes to its app's manager, and the pass goes on to the next
+    // app: one app's update never holds another's.
+    describe('the pass and each app\'s update', () => {
+      const appNamed = (name, hash, repotag) => ({
+        ...installedApp, name, hash, compose: [{ ...installedApp.compose[0], repotag }],
+      });
+      let softUninstallComponent;
+      let releaseFirst;
+
+      beforeEach(() => {
+        dbHelper.findInDatabase.resolves([appNamed('first', 'old1', 'nginx:1.0'), appNamed('second', 'old2', 'nginx:1.0')]);
+        dbHelper.findOneInDatabase.callsFake(async (db, collection, query) => (query?.name === 'first'
+          ? appNamed('first', 'new1', 'nginx:2.0')
+          : appNamed('second', 'new2', 'nginx:2.0')));
+        softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').callsFake(async (appName) => {
+          if (appName === 'first') await new Promise((resolve) => { releaseFirst = resolve; });
+        });
+        sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+        sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
+        sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
+        sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
+        sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
+        sinon.stub(registryManager, 'getApplicationSpecifications').callsFake(async (name) => appNamed(name, 'new', 'nginx:2.0'));
+        sinon.stub(volumeService, 'ensureMountPathsExist').resolves();
+        sinon.stub(appInspector, 'startAppMonitoring');
+        sinon.stub(appsRuntimeState, 'requestRestart').resolves();
+        sinon.stub(appReconciler, 'applyIntent').callsFake(async (identifier, mutate) => { await mutate(); return true; });
+      });
+
+      // the second app's update has run to its replacement while the first's is held
+      const secondReplaced = async () => {
+        for (let turn = 0; turn < 200 && !dbHelper.replaceOneInDatabase.calledWithMatch(sinon.match.any, sinon.match.any, { name: 'second' }); turn += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise(setImmediate);
+        }
+        return dbHelper.replaceOneInDatabase.calledWithMatch(sinon.match.any, sinon.match.any, { name: 'second' });
+      };
+
+      it('updates the next app while one app\'s update is still running, and ends once both have', async () => {
+        const publish = sinon.spy(fluxEventBus, 'publish');
+        let ended = false;
+        const pass = advancedWorkflows.reinstallOldApplications().then(() => { ended = true; });
+
+        expect(await secondReplaced(), 'the second app waited for the first app\'s update').to.equal(true);
+        sinon.assert.calledWith(softUninstallComponent, 'first');
+        expect(ended, 'the pass ended while an update it started still runs').to.equal(false);
+        expect(publish.calledWith('reinstall:passEnded'), 'the pass said it ended while an update it started still runs').to.equal(false);
+
+        releaseFirst();
+        await pass;
+        sinon.assert.calledWith(publish, 'reinstall:passEnded');
+      });
+
+      it('lets the next pass go through the apps while an update is still running, refusing that app', async () => {
+        const first = advancedWorkflows.reinstallOldApplications();
+        expect(await secondReplaced(), 'fixture: the first pass did not reach the second app').to.equal(true);
+        const uninstallsBefore = softUninstallComponent.withArgs('first').callCount;
+        const secondUpdates = () => dbHelper.replaceOneInDatabase.getCalls().filter((call) => call.args[2]?.name === 'second').length;
+        const secondBefore = secondUpdates();
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(secondUpdates(), 'canary: the next pass did not go through the apps').to.equal(secondBefore + 1);
+        expect(softUninstallComponent.withArgs('first').callCount, 'the next pass took down an app whose update still runs').to.equal(uninstallsBefore);
+        releaseFirst();
+        await first;
+      });
+    });
+
     // An update that adds or drops components is applied component by component:
     // the ones it keeps are left alone or replaced as any other update replaces
     // them, an added one is installed with a volume of its own, a dropped one is

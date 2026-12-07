@@ -4686,15 +4686,19 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 }
 
 /**
- * Check for outdated app versions and reinstall them with newer specifications
- * @returns {Promise<void>} Completion status
+ * Brings every installed app whose specification changed to the specification the
+ * registry lists. Each app's update is sent to its app's manager and the pass goes
+ * on to the next app: one app's update never holds another's. An app another
+ * operation holds is refused and left for a later pass, which finds it again while
+ * it is still out of date.
+ * @returns {Promise<void>} Settles once every update this pass started has ended.
  */
 async function reinstallOldApplications() {
-  // One pass at a time. It is started fire-and-forget from the block scanner, so
-  // a pass that outlives the gap between blocks would otherwise run again on top
-  // of itself. Skipped rather than queued: the scanner runs this again on a later
-  // block, and the app is still obsolete then. Released in a finally, so no return
-  // or throw inside the body can leave it held.
+  // One pass through the apps at a time. It is started fire-and-forget from the
+  // block scanner, so a pass still going through them would otherwise run again on
+  // top of itself. Skipped rather than queued: the scanner runs this again on a
+  // later block, and the app is still obsolete then. Released once the pass has
+  // gone through the apps, on every exit.
   if (reinstallPassLock.locked) {
     log.info('reinstallOldApplications - a reinstall pass is already running, leaving this block to it');
     return;
@@ -4702,10 +4706,12 @@ async function reinstallOldApplications() {
   reinstallPassLock.register();
 
   // Applications whose local record this pass rewrote without redeploying them. Swept
-  // after the pass, never inside it - see the branch that fills this.
+  // once the pass's updates have ended, never inside one - see the branch that fills this.
   const rewrittenWithoutRedeploy = new Set();
+  const updates = [];
 
-  try {
+  // Sends each out-of-date app's update, without waiting for it, to `updates`.
+  async function sendUpdates() {
     const synced = await generalService.checkSynced();
     if (synced !== true) {
       log.info('Checking application status paused. Not yet synced');
@@ -4735,9 +4741,6 @@ async function reinstallOldApplications() {
         // eslint-disable-next-line no-continue
         continue;
       }
-      // get current app specifications for the app name
-      // if match found. Check if hash found.
-      // if same, do nothing. if different remove and install.
 
       // eslint-disable-next-line no-await-in-loop
       let appSpecifications = await getStrictApplicationSpecifications(installedApp.name);
@@ -4749,44 +4752,48 @@ async function reinstallOldApplications() {
 
       const randomNumber = Math.floor((Math.random() * config.fluxapps.redeploy.probability)); // 50%
       if (appSpecifications && appSpecifications.hash !== installedApp.hash) {
-        // eslint-disable-next-line no-await-in-loop
         log.warn(`Application ${installedApp.name} version is obsolete.`);
         if (randomNumber === 0) {
-          // An app another operation holds is refused and left for a later pass,
-          // which finds it again while it is still out of date: the pass never
-          // waits on one app.
-          // eslint-disable-next-line no-await-in-loop
-          await operationRegistry.submit(
+          updates.push(operationRegistry.submit(
             installedApp.name,
             'redeploy',
             (op) => reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op),
             { owner: 'reinstallOldApplications', wait: false },
           ).catch((error) => {
-            if (!(error instanceof operationRegistry.OperationRefusedError)
-              && !(error instanceof operationRegistry.OperationPreemptedError)) throw error;
-            log.info(`reinstallOldApplications - ${installedApp.name}: ${error.message}`);
-          });
+            if (error instanceof operationRegistry.OperationRefusedError
+              || error instanceof operationRegistry.OperationPreemptedError) {
+              log.info(`reinstallOldApplications - ${installedApp.name}: ${error.message}`);
+              return;
+            }
+            log.error(error);
+          }));
         }
       }
     }
+  }
+
+  try {
+    await sendUpdates();
   } catch (error) {
     log.error(error);
   } finally {
     reinstallPassLock.disable();
-    fluxEventBus.publish('reinstall:passEnded', {});
-    // Asked once this pass is over, so the sweep judges what the pass left installed.
-    //
-    // One request for the whole set: a scoped request coalesces into a full pass once
-    // another is in flight, so asking per application buys nothing.
-    //
-    // Not awaited: a pass spaces its removals over minutes and nothing here depends on
-    // it. A node that has no confirmed policy yet does not block on one either - the
-    // pass holds these applications and asks again.
-    if (rewrittenWithoutRedeploy.size) {
-      // eslint-disable-next-line global-require
-      const imageManager = require('../appSecurity/imageManager');
-      imageManager.requestComplianceSweep(rewrittenWithoutRedeploy);
-    }
+  }
+
+  await Promise.all(updates);
+  fluxEventBus.publish('reinstall:passEnded', {});
+  // Asked once this pass's updates have ended, so the sweep judges what they left installed.
+  //
+  // One request for the whole set: a scoped request coalesces into a full pass once
+  // another is in flight, so asking per application buys nothing.
+  //
+  // Not awaited: a pass spaces its removals over minutes and nothing here depends on
+  // it. A node that has no confirmed policy yet does not block on one either - the
+  // pass holds these applications and asks again.
+  if (rewrittenWithoutRedeploy.size) {
+    // eslint-disable-next-line global-require
+    const imageManager = require('../appSecurity/imageManager');
+    imageManager.requestComplianceSweep(rewrittenWithoutRedeploy);
   }
 }
 
