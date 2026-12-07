@@ -8,6 +8,7 @@ const certificateMemory = require('../../ZelBack/src/services/utils/certificateM
 const certifiedSignature = require('../../ZelBack/src/services/utils/certifiedSignature');
 const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const versionTwo = require('../../ZelBack/src/services/utils/versionTwo');
 
 // A request or an answer between two nodes, signed by a runtime key.
 describe('verifySignedFluxnodeMessage, version 2', () => {
@@ -52,6 +53,13 @@ describe('verifySignedFluxnodeMessage, version 2', () => {
   });
 
   it('takes a body a listed node\'s runtime key signed', async () => {
+    expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ asking: 'portsInUse', timestamp: NOW }))).to.equal(true);
+  });
+
+  // A request goes to one node and is stored nowhere: the certificate proves its node
+  // whether or not version 2 is in force, which only what is relayed and stored waits for.
+  it('takes a body a listed node\'s runtime key signed before version 2 is in force', async () => {
+    sinon.stub(versionTwo, 'inForce').returns(false);
     expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(signedBody({ asking: 'portsInUse', timestamp: NOW }))).to.equal(true);
   });
 
