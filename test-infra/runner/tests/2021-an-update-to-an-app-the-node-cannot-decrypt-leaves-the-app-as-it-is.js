@@ -114,11 +114,13 @@ describe('2021: an update to an app the node cannot decrypt leaves the app as it
   it('declines the update and takes nothing down while it cannot decrypt the installed app', async function () {
     this.timeout(900000);
     const mark = subject().getLastEventId();
-    await driveUntil(subject(), async () => declinedAfter(mark, appName, updated.hash, /installed specification could not be decrypted/), {
-      blocks: UPDATE_PASS_BLOCKS, label: 'the update pass declines the update it cannot read the installed app for',
+    const declined = () => declinedAfter(mark, appName, updated.hash, /installed specification could not be decrypted/);
+    await driveUntil(subject(), async () => declined() || (await rowHash(appName)) !== app.hash, {
+      blocks: UPDATE_PASS_BLOCKS, label: 'the update pass judges the update it cannot read the installed app for',
     });
+    expect(await rowHash(appName), 'the node took the update it could not read the installed app for').to.equal(app.hash);
     expect(await containerOf(appName), 'the update replaced web').to.equal(container);
-    expect(await rowHash(appName), 'the node took the update it declined').to.equal(app.hash);
+    expect(declined(), 'the update pass did not say why it left the app').to.equal(true);
   });
 
   it('applies the update once it can decrypt again', async function () {
