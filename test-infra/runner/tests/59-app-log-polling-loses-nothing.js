@@ -311,10 +311,10 @@ describe('a log poll answers at once and loses nothing between polls', function 
   it('hands one stream\'s lines over while the other holds a line it never ends', async function () {
     this.timeout(120000);
     // Restarted so the unended line is in the log since the container last started,
-    // and read whole: a first read of every line holds it.
+    // among the entries the reader's first read opens on.
     const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
     expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
-    let { cursor, logs } = await poll(undefined, openIdentifier, 'all');
+    let { cursor, logs } = await poll(undefined, openIdentifier);
     const numbered = logs.map(lineNumber).filter((n) => n !== null);
     const sinceRestart = () => numbered.slice(numbered.lastIndexOf(1));
     const deadline = Date.now() + 60000;
@@ -329,8 +329,33 @@ describe('a log poll answers at once and loses nothing between polls', function 
       });
       ({ cursor } = body);
     }
-    expect(sinceRestart().slice(0, 30), 'the numbered lines since the restart, held back or out of order')
+    expect(sinceRestart().slice(0, 30), `the numbered lines since the restart, held back or out of order: ${numbered.join(',')}`)
       .to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
+  });
+
+  it('moves a reader to the end once, and says so, when its container restarts under it, then goes on line by line', async function () {
+    this.timeout(180000);
+    let { cursor } = await poll(undefined, openIdentifier);
+    const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
+    expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
+    const numbered = [];
+    let skips = 0;
+    const sinceRestart = () => numbered.slice(numbered.lastIndexOf(1));
+    const deadline = Date.now() + 90000;
+    while ((skips === 0 || sinceRestart().length < 30) && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      // eslint-disable-next-line no-await-in-loop
+      const body = await poll(cursor, openIdentifier);
+      if (body.skipped) skips += 1;
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        if (n !== null) numbered.push(n);
+      });
+      ({ cursor } = body);
+    }
+    expect(skips, 'the reader was not told it was moved to the new run, or was told more than once').to.equal(1);
+    expect(sinceRestart().slice(0, 30), `the numbered lines of the new run: ${numbered.join(',')}`).to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
   });
 
   // These must hold on a node WITHOUT this change as well as one with it, because

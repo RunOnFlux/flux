@@ -4,6 +4,7 @@ const verificationHelper = require('../verificationHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
 const logCursor = require('../utils/logCursor');
+const logFeed = require('../utils/logFeed');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const globalState = require('../utils/globalState');
 const cpuBurstHelper = require('../utils/cpuBurstHelper');
@@ -136,20 +137,30 @@ async function appLogPolling(req, res) {
         parsedLineCount = parseInt(lines, 10) || 100;
       }
 
-      // A reader that sends a position gets everything after it. One that does
-      // not gets the most recent lines, which is what every reader written
-      // before positions existed asks for and still receives.
+      // A reader that sends a position gets everything after it, from the
+      // container's feed (utils/logFeed). One that asks for the last N lines gets
+      // them from the feed too, and a position with them. One that asks for every
+      // line, or from a date it typed, is read once and given no position: what
+      // it asked for is not where the feed starts.
       const position = logCursor.decode(cursor);
-      // The `since` box in a log viewer is a filter a person typed, not a claim
-      // to hold lines. It keeps its line count and can never be answered with
-      // rolledOver, which is about a position that no longer exists.
-      const sinceMs = position ? null : Date.parse(since);
-
-      const result = await dockerService.dockerContainerLogsPolling(appname, {
-        position,
-        since: Number.isFinite(sinceMs) ? sinceMs : null,
-        lineCount: parsedLineCount,
-      });
+      const sinceMs = Date.parse(since);
+      const fromFeed = Boolean(position) || (!Number.isFinite(sinceMs) && parsedLineCount !== 'all');
+      let result;
+      if (fromFeed) {
+        const container = await dockerService.getDockerContainerByIdOrName(appname);
+        const read = await logFeed.read(container.id, container, {
+          position,
+          lineCount: parsedLineCount === 'all' ? logFeed.KEPT_LINES : parsedLineCount,
+          maxLines: logFeed.KEPT_LINES,
+        });
+        result = { ...read, cursor: logCursor.encode(read.position) };
+      } else {
+        const read = await dockerService.dockerContainerLogsPolling(appname, {
+          since: Number.isFinite(sinceMs) ? sinceMs : null,
+          lineCount: parsedLineCount,
+        });
+        result = { ...read, skipped: false, cursor: null };
+      }
 
       res.json({
         logs: result.lines,
@@ -158,23 +169,17 @@ async function appLogPolling(req, res) {
         sinceTimestamp: since,
         // The position reached. A reader hands it back and is answered with what
         // it has not seen; it never has to read it.
-        cursor: result.position ? logCursor.encode(result.position) : cursor || null,
-        // The line this reader asked from no longer exists - docker discarded the
-        // file holding it. What sat between it and the oldest line below is gone
-        // and cannot be fetched by anyone.
-        rolledOver: result.rolledOver,
-        // The line this reader asked from is further back than one read reaches,
-        // so it has been moved to the end of the log and what sat between was
-        // not delivered. Those lines still exist, unlike rolledOver's - reaching
-        // them costs a read of the whole retained log, which is 349ms of blocked
-        // event loop per poll against 1ms bounded, and the position that asks
-        // for it is a value the caller writes. A reader that polls often enough
-        // never sees this.
+        cursor: result.cursor,
+        // Lines are never lost between two reads of one feed, so this is false.
+        rolledOver: false,
+        // The reader was moved to the end of the log, and what sat between was not
+        // handed over: it was further behind than the feed keeps, or its position
+        // names a feed that has closed (the container restarted, nobody read it for
+        // a minute, or FluxOS restarted).
         skipped: result.skipped,
-        // The log holds more than the line limit asked for. Only a caller that
-        // sent one is told, and it is the same answer this field has always
-        // given. A positioned reader is never told it: nothing walks backwards,
-        // so the only thing it could do about it is a poll returning nothing.
+        // The log holds more than the line limit asked for. A positioned reader is
+        // never told it: nothing walks backwards, so the only thing it could do
+        // about it is a poll returning nothing.
         truncated: result.truncated,
         status: 'success',
       });

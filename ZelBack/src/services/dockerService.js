@@ -15,7 +15,6 @@ const log = require('../lib/log');
 const fluxEventBus = require('./utils/fluxEventBus');
 const cpuBurstHelper = require('./utils/cpuBurstHelper');
 const LogFrameDecoder = require('./utils/logFrameDecoder');
-const logCursor = require('./utils/logCursor');
 const appSlice = require('./appLifecycle/appSlice');
 const { requirePlainMountSources } = require('./utils/plainPaths');
 const { appsFolder } = require('./utils/appConstants');
@@ -595,142 +594,20 @@ const LOG_MAX_FILES = 4;
 const LOG_MAX_FILE_MB = 5;
 
 /**
- * The window of a container's log a read asks docker for: `since` (seconds) and
- * `tail` (entries), each only where the read has one.
- * @param {{position: {stream: number, stamp: string, from: string}|null, since: number|null, lineCount: number|'all', maxLines: number}} read
- * @returns {{since?: number|string, tail?: number}}
- */
-function logReadWindow({
-  position, since, lineCount, maxLines,
-}) {
-  const window = {};
-  // A `since` timestamp is a FILTER; a position is a receipt for lines the reader
-  // already holds. Only the second one earns the behaviour below - dropping the
-  // line limit, capping, and reporting rolled-over - because only the second one
-  // is a reader walking forward who will come back for the rest. Treating a
-  // typed-in date as a position removed its line limit and answered it with a
-  // data-loss warning for a line it never claimed to have.
-  if (since !== null) {
-    window.since = since / 1000;
-    if (lineCount && lineCount !== 'all') window.tail = lineCount;
-  } else if (position) {
-    window.since = logCursor.sinceOf(position.from);
-    // `since` on its own has no index to seek with: docker reads from the start
-    // of the oldest file and decodes forward until it finds the first matching
-    // line, so it re-reads the whole retained log on every poll and gets slower
-    // as that log grows - 74ms at 3.5MB, 273ms at 14MB, measured. With `tail`
-    // present it opens at the END and works backwards applying `since` as it
-    // goes, which answers byte-for-byte the same in ~4ms and stays flat however
-    // big the log is.
-    //
-    // `tail` bounds the window over the FILE and `since` is applied inside it, so
-    // the window holds the last line the reader holds, a page after it, and one more
-    // to say whether more was written than a page.
-    window.tail = maxLines + 2;
-  } else if (lineCount && lineCount !== 'all') {
-    window.tail = lineCount;
-  }
-  return window;
-}
-
-/**
- * The page a read hands over, from the lines decoded from docker's answer in the
- * order they ended and the stream of each: what is new to the reader, the
- * position it has reached, and what the page says of itself.
- *
- * A line new to a positioned reader ended after the last line it was handed, so it
- * comes after that line in docker's answer (utils/logCursor); a line it holds, or
- * a piece of one, ended at or before it. The last line it was handed is in
- * docker's answer unless the window ended before it or docker rotated it away.
- *
- * @param {string[]} decoded
- * @param {number[]} streams The stream of each decoded line.
- * @param {{position: {stream: number, stamp: string, from: string}|null, lineCount: number|'all', maxLines: number, windowFull: boolean, openStamps: string[]}} read
- *   `windowFull`: docker answered with as many entries as the read's `tail`.
- *   `openStamps`: the stamps of the lines still being written when it ended.
- * @returns {{lines: string[], position: {stream: number, stamp: string, from: string}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}}
- */
-function logPage(decoded, streams, {
-  position, lineCount, maxLines, windowFull, openStamps = [],
-}) {
-  const stampOf = (line) => line.slice(0, line.indexOf(' '));
-  let fresh = decoded.map((_line, i) => i);
-  let rolledOver = false;
-  let skipped = false;
-  if (position) {
-    const at = decoded.findLastIndex((line, i) => streams[i] === position.stream && stampOf(line) === position.stamp);
-    const reached = at !== -1;
-    fresh = fresh.filter((i) => i > at);
-    if (!reached && windowFull) {
-      // The line asked from is further back than one read reaches. The reader is
-      // moved to the end of the log rather than walked to it: seeing past the
-      // window means a read with no `tail`, which is the unbounded decode the
-      // docblock below measures. A viewer more than a page behind is asking to see
-      // what is happening now, which is what `docker logs`, kubectl and journalctl
-      // all answer by default; `skipped` says what it was not shown.
-      skipped = true;
-    } else if (!reached) {
-      // The line asked from is gone: docker rotated it away between polls, and
-      // what sat between it and the oldest line here is gone with it. Nothing can
-      // recover those lines; `rolledOver` says so.
-      rolledOver = true;
-    }
-    if (fresh.length > maxLines) skipped = true;
-  }
-  if (skipped) fresh = fresh.slice(-maxLines);
-  const lines = fresh.map((i) => decoded[i]);
-
-  // What lies BEHIND a line limit, which is the answer this endpoint has always
-  // given a caller that asked for the last N lines and got N. A positioned reader
-  // is never told it: nothing walks backwards, so the only thing it could do
-  // about it is a poll that returns nothing.
-  const truncated = position === null && lineCount !== 'all' && lines.length >= lineCount;
-
-  let nextPosition = position;
-  if (fresh.length) {
-    const last = fresh[fresh.length - 1];
-    nextPosition = { stream: streams[last], stamp: stampOf(decoded[last]) };
-  }
-  if (nextPosition) {
-    const from = [nextPosition.stamp, ...openStamps]
-      .reduce((earliest, stamp) => (logCursor.nsOf(stamp) < logCursor.nsOf(earliest) ? stamp : earliest));
-    nextPosition = { ...nextPosition, from };
-  }
-
-  return {
-    lines, position: nextPosition, rolledOver, truncated, skipped,
-  };
-}
-
-/**
- * The lines a reader has not seen yet, and the position it has reached.
+ * A container's log read once: the last `lineCount` lines, or every line, or those
+ * from `since` on. A reader that resumes reads by position from its feed
+ * (utils/logFeed); this read has no position.
  *
  * A poll, not a subscription: docker is asked for what it has and closes the
- * connection itself, so the read costs what the read costs. `follow: true` was
- * asked for instead, which never closes - the only way out was a 1500ms timer,
- * so every poll took 1500ms to answer whether one line was waiting or none.
- *
- * A positioned read asks docker from the stamp of the last line handed over
- * (utils/logCursor), so docker's answer holds everything written after it; the
- * page is what in it the reader does not hold (logPage).
- *
- * A positioned read is ONE read, and it always carries a `tail`. That bound is
- * what keeps the cost flat: a read with `since` and no `tail` has no index to
- * seek with, so docker decodes forward from the oldest file and this function
- * then walks every frame of it. Measured on a live node against a 5MB log,
- * 97,510 lines: 1099ms to fetch and 349ms of BLOCKING decode, against 104ms and
- * 1ms for the bounded read - and the event loop is the whole node, so those
- * 349ms answer no peer and no other request. A position is a value the caller
- * supplies, so a stamp older than the log would take that path on every poll.
+ * connection itself. `follow: true` never closes - the only way out was a 1500ms
+ * timer, so every poll took 1500ms to answer whether one line was waiting or none.
  *
  * @param {string} idOrName
- * @param {{position: {stream: number, stamp: string, from: string}|null, since: number|null, lineCount: number|'all', maxLines: number}} options
- * @returns {Promise<{lines: string[], position: {stream: number, stamp: string, from: string}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}>}
+ * @param {{since: number|null, lineCount: number|'all'}} options `since` in ms.
+ * @returns {Promise<{lines: string[], truncated: boolean}>}
  */
 async function dockerContainerLogsPolling(idOrName, options = {}) {
-  const {
-    position = null, since = null, lineCount = 'all', maxLines = 5000,
-  } = options;
+  const { since = null, lineCount = 'all' } = options;
 
   const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
@@ -741,10 +618,8 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
     timestamps: true,
     abortSignal: deadline(REQUEST_TIMEOUT_MS),
   };
-
-  Object.assign(logOptions, logReadWindow({
-    position, since, lineCount, maxLines,
-  }));
+  if (since !== null) logOptions.since = since / 1000;
+  if (lineCount && lineCount !== 'all') logOptions.tail = lineCount;
 
   const payload = await dockerContainer.logs(logOptions);
 
@@ -754,16 +629,13 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
   // Decoded a slice at a time with the event loop released between slices, and
   // through the decoder the follow stream already uses - it carries a partial
   // frame AND a partial line across a boundary, which is what makes an
-  // arbitrary slice safe to hand it. What this replaced walked every frame in
-  // one synchronous pass and then joined every body into a single string.
+  // arbitrary slice safe to hand it.
   //
-  // Measured on a node against an 8.47MB log, 163,417 lines: that pass held the
-  // event loop for 40ms on a clean heap and 564ms on a warm one, against a
-  // 0.3ms idle baseline - and the event loop is the whole node, so those
-  // milliseconds answer no peer and no other request. This holds it for 0.4ms.
-  // Peak RSS halves as well, because the joined 8MB string is never built. The
-  // answer is identical line for line; only who else gets to run changes.
-  const decoder = new LogFrameDecoder({ timestamped: true, streams: true, ordered: false });
+  // Measured on a node against an 8.47MB log, 163,417 lines: one synchronous pass
+  // held the event loop for 40ms on a clean heap and 564ms on a warm one, against
+  // a 0.3ms idle baseline - and the event loop is the whole node. This holds it
+  // for 0.4ms.
+  const decoder = new LogFrameDecoder({ timestamped: true });
   const lines = [];
   for (let at = 0; at < payload.length; at += LOG_DECODE_CHUNK_BYTES) {
     const decoded = decoder.push(payload.subarray(at, Math.min(at + LOG_DECODE_CHUNK_BYTES, payload.length)));
@@ -774,23 +646,13 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
     // eslint-disable-next-line no-await-in-loop
     await new Promise((resolve) => { setImmediate(resolve); });
   }
-  // A line docker has not finished writing - one longer than its 16KB buffer, whose
-  // rest is still to come - is not handed over, and the next read starts early
-  // enough to read it whole (logPage's position). Once the container has stopped
-  // nothing more is coming, and it is handed over as it is.
-  const running = await dockerContainer.inspect().then((info) => info?.State?.Running === true, () => true);
-  if (!running) {
-    const held = decoder.flush();
-    for (let i = 0; i < held.length; i += 1) lines.push(held[i]);
-  }
+  // What the read ends inside is the start of a line still being written, or one
+  // the container ended without a newline: the read hands it over as it stands.
+  const held = decoder.flush();
+  for (let i = 0; i < held.length; i += 1) lines.push(held[i]);
 
-  return logPage(lines, decoder.streams(), {
-    position,
-    lineCount,
-    maxLines,
-    windowFull: logOptions.tail !== undefined && decoder.entries >= logOptions.tail,
-    openStamps: running ? decoder.openStamps() : [],
-  });
+  // What lies BEHIND a line limit: the last N lines asked for and N returned.
+  return { lines, truncated: lineCount !== 'all' && lines.length >= lineCount };
 }
 
 async function obtainPayloadFromStorage(url, appName) {
@@ -2673,8 +2535,6 @@ module.exports = {
   dockerContainerInspect,
   dockerContainerLogs,
   dockerContainerLogsPolling,
-  logReadWindow,
-  logPage,
   dockerContainerStats,
   dockerCreateNetwork,
   dockerGetEvents,
