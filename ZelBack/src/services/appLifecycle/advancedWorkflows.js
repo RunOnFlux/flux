@@ -276,58 +276,6 @@ async function getInstalledAppsFromDb(options = {}) {
 }
 
 /**
- * Ensures that v8+ specs have a compose array.
- * @param {object} appSpecification - App specification.
- * @param {string} context - Calling context.
- */
-function assertV8ComposeArray(appSpecification, context) {
-  if (appSpecification.version >= 8 && !Array.isArray(appSpecification.compose)) {
-    throw new Error(`${context}: Invalid compose for v${appSpecification.version} app ${appSpecification.name}`);
-  }
-}
-
-/**
- * Resolves installed app specs for v8 component structure comparison.
- * @param {object} appSpecifications - New app specifications.
- * @param {object} installedApp - Installed app from local DB.
- * @param {string} context - Calling context.
- * @returns {object|null} Comparable installed app or null.
- */
-function resolveInstalledAppForStructureComparison(appSpecifications, installedApp, context) {
-  if (!installedApp || appSpecifications.version < 8 || installedApp.version < 8) {
-    return null;
-  }
-
-  assertV8ComposeArray(appSpecifications, context);
-
-  // Enterprise app specs cannot be decrypted on non-arcane nodes. Skip comparison there.
-  if ((appSpecifications.enterprise || installedApp.enterprise) && !isArcane) {
-    log.warn(`${context}: Skipping component structure comparison for enterprise app ${appSpecifications.name} on non-arcane node.`);
-    return null;
-  }
-
-  assertV8ComposeArray(installedApp, context);
-  return installedApp;
-}
-
-/**
- * Checks if v8 component structure changed (count or names).
- * @param {object} appSpecifications - New app specifications.
- * @param {object} installedApp - Installed app specifications.
- * @returns {boolean} True when structure changed.
- */
-function hasV8ComponentStructureChange(appSpecifications, installedApp) {
-  const componentCountChanged = appSpecifications.compose.length !== installedApp.compose.length;
-  const oldNames = new Set(installedApp.compose.map((component) => component && component.name).filter(Boolean));
-  const componentNamesChanged = !appSpecifications.compose
-    .map((component) => component && component.name)
-    .filter(Boolean)
-    .every((name) => oldNames.has(name));
-
-  return componentCountChanged || componentNamesChanged;
-}
-
-/**
  * The registry row of `appName`, or null when it has none. Rejects when the
  * registry cannot be read.
  * @param {string} appName
@@ -1470,35 +1418,68 @@ async function runsTaggedImages(appSpecs) {
 }
 
 /**
- * Soft redeploy: the app's containers replaced in place, at appSpecs, on the
- * volumes they have. The app stays installed throughout: its row describes it at
- * every step, and holds appSpecs once the old containers are down.
- * @param {object} appSpecs - App specifications
+ * The app's installed specification, decrypted, or null when this node does not
+ * hold the app.
+ * @param {string} appName
+ * @returns {Promise<object|null>}
+ */
+async function installedSpecification(appName) {
+  const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const stored = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!stored) return null;
+  return specificationFormatter(await checkAndDecryptAppSpecs(stored));
+}
+
+/**
+ * Runs a redeploy of the app as it is installed: its installed specification is
+ * read once the redeploy holds the app. A redeploy never changes the app's
+ * specification; an update does that.
+ * @param {string} appName
  * @param {object} res - Response object
+ * @param {function(object, object): Promise<*>} redeploy - Given the installed specification and the operation
+ * @param {object} options - As redeployingApp takes them
  * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
  */
-async function softRedeploy(appSpecs, res, { parent = null, wait = true } = {}) {
-  return redeployingApp(appSpecs.name, res, (op) => softRedeployApp(appSpecs, res, op), { parent, wait });
+function redeployingInstalledApp(appName, res, redeploy, options) {
+  return redeployingApp(appName, res, async (op) => {
+    const appSpecs = await installedSpecification(appName);
+    if (!appSpecs) throw new Error(`Flux App ${appName} is not installed on this node`);
+    return redeploy(appSpecs, op);
+  }, options);
+}
+
+/**
+ * Soft redeploy: the app's containers replaced in place, at its installed
+ * specification, on the volumes they have. The app stays installed throughout.
+ * @param {string} appName
+ * @param {object} res - Response object
+ * @param {object} [options]
+ * @param {object} [options.parent] - The operation this redeploy is a step of
+ * @param {boolean} [options.wait] - As redeployingApp takes it
+ * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
+ */
+async function softRedeploy(appName, res, { parent = null, wait = true } = {}) {
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => softRedeployApp(appSpecs, res, op), { parent, wait });
 }
 
 /**
  * A soft redeploy onto the images the app's tags name now: the app is taken down
  * only when one of them is not the image its container runs. Refused while
  * another operation holds the app.
- * @param {object} appSpecs The app's installed specification, decrypted.
+ * @param {string} appName
  * @returns {Promise<string|null>} One of SoftRedeployOutcome, or null when refused or stopped.
  */
-async function softRedeployOntoTaggedImages(appSpecs) {
+async function softRedeployOntoTaggedImages(appName) {
   let outcome = null;
-  async function redeploy(op) {
+  async function redeploy(appSpecs, op) {
     outcome = await softRedeployApp(appSpecs, null, op, { onlyIfImagesChanged: true });
   }
-  if (!await redeployingApp(appSpecs.name, null, redeploy, { wait: false })) return null;
+  if (!await redeployingInstalledApp(appName, null, redeploy, { wait: false })) return null;
   return outcome;
 }
 
 /**
- * @param {object} appSpecs
+ * @param {object} appSpecs The app's installed specification, decrypted.
  * @param {object} [res]
  * @param {object} op The redeploy operation holding the app.
  * @param {object} [options]
@@ -1521,44 +1502,9 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
     if (!await mayTearDownToRebuild(appSpecs, res, op)) return SoftRedeployOutcome.NOT_STARTED;
     await reserveForRedeploy(appSpecs);
 
-    // Check if component structure changed for version 8+ apps.
-    if (appSpecs.version >= 8) {
-      const installedAppsRes = await getInstalledAppsFromDb({ decryptApps: true });
-      if (installedAppsRes.status === 'success') {
-        const installedApp = installedAppsRes.data.find((app) => app.name === appSpecs.name);
-        const installedAppForComparison = resolveInstalledAppForStructureComparison(
-          appSpecs,
-          installedApp,
-          'softRedeploy',
-        );
-
-        if (installedAppForComparison && hasV8ComponentStructureChange(appSpecs, installedAppForComparison)) {
-          log.warn(`Soft redeploy requested for ${appSpecs.name}, but component structure changed.`);
-          log.warn(`Component count: ${installedAppForComparison.compose.length} -> ${appSpecs.compose.length}`);
-          log.warn('Automatically escalating to hard redeploy for component structure safety.');
-          const escalationMessage = messageHelper.createWarningMessage(
-            `Component structure changed for v${appSpecs.version} app. Escalating to hard redeploy for safety.`,
-          );
-          if (res) {
-            res.write(serviceHelper.ensureString(escalationMessage));
-            if (res.flush) res.flush();
-          }
-          // Call hardRedeploy instead
-          // eslint-disable-next-line no-use-before-define
-          await hardRedeploy(appSpecs, res, { parent: op });
-          return SoftRedeployOutcome.REDEPLOYED;
-        }
-      }
-    }
     log.info('Starting softRedeploy');
     await fluxosTrial.settled();
     const tier = await generalService.nodeTier();
-    const dbopen = dbHelper.databaseConnection();
-    const appsDatabase = dbopen.db(config.database.appslocal.database);
-    const appsQuery = { name: appSpecs.name };
-    const stored = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, appsQuery, {});
-    if (!stored) throw new Error(`Flux App ${appSpecs.name} not found`);
-    const installed = specificationFormatter(await checkAndDecryptAppSpecs(stored));
 
     // eslint-disable-next-line global-require
     const appInstaller = require('./appInstaller');
@@ -1573,22 +1519,18 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
       return SoftRedeployOutcome.UNCHANGED;
     }
 
-    // The app is replaced in place: its containers come down and go up again
-    // around one write of its row, which never stops describing it.
+    // The app is replaced in place: its containers come down and go up again,
+    // and its row describes it throughout.
     tornDown = true;
-    if (installed.version >= 4) {
-      await softUninstallComposedApp(installed, appSpecs.name, res);
+    if (appSpecs.version >= 4) {
+      await softUninstallComposedApp(appSpecs, appSpecs.name, res);
     } else {
-      await softUninstallSimpleApp(installed, appSpecs.name, dockerService.getAppIdentifier(appSpecs.name), res);
+      await softUninstallSimpleApp(appSpecs, appSpecs.name, dockerService.getAppIdentifier(appSpecs.name), res);
     }
     const appRedeployResponse = messageHelper.createSuccessMessage('Application softly removed. Awaiting installation...');
     log.info(appRedeployResponse);
     tell(appRedeployResponse);
 
-    await dbHelper.replaceOneInDatabase(appsDatabase, localAppsInformation, appsQuery, withoutEnterpriseSecrets([appSpecs])[0]);
-    // a folder the new specification adds has not been looked at; one it keeps
-    // keeps its state
-    folderStates.installed(appSpecs);
     await appInstaller.ensureAppDockerNetwork(appSpecs.name, res);
     await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal, { imagesPulled: true });
     await appNetworkLinker.reconnectLinkedApps(appSpecs.name);
@@ -1624,12 +1566,17 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
 }
 
 /**
- * Hard redeploy - removes and reinstalls app locally (hard)
- * @param {object} appSpecs - App specifications
+ * Hard redeploy: the app removed and installed again, at its installed
+ * specification, on new volumes.
+ * @param {string} appName
  * @param {object} res - Response object
+ * @param {object} [options]
+ * @param {object} [options.parent] - The operation this redeploy is a step of
+ * @param {boolean} [options.wait] - As redeployingApp takes it
+ * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
  */
-async function hardRedeploy(appSpecs, res, { parent = null, wait = true } = {}) {
-  return redeployingApp(appSpecs.name, res, (op) => hardRedeployApp(appSpecs, res, op), { parent, wait });
+async function hardRedeploy(appName, res, { parent = null, wait = true } = {}) {
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => hardRedeployApp(appSpecs, res, op), { parent, wait });
 }
 
 async function hardRedeployApp(appSpecs, res, op) {
@@ -2037,14 +1984,10 @@ async function redeployComponentAPI(req, res) {
  * @returns {Promise<void>}
  */
 async function redeployHere(appname, force) {
-  const specifications = await registryManagerModule.getApplicationSpecifications(appname);
-  if (!specifications) {
-    throw new Error('Application not found');
-  }
   if (force) {
-    await hardRedeploy(specifications, null);
+    await hardRedeploy(appname, null);
   } else {
-    await softRedeploy(specifications, null);
+    await softRedeploy(appname, null);
   }
 }
 
@@ -2095,20 +2038,12 @@ async function redeployAPI(req, res) {
       return;
     }
 
-    // Dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const registryManager = require('../appDatabase/registryManager');
-    const specifications = await registryManager.getApplicationSpecifications(appname);
-    if (!specifications) {
-      throw new Error('Application not found');
-    }
-
     res.setHeader('Content-Type', 'application/json');
 
     if (force) {
-      await hardRedeploy(specifications, res);
+      await hardRedeploy(appname, res);
     } else {
-      await softRedeploy(specifications, res);
+      await softRedeploy(appname, res);
     }
   } catch (error) {
     log.error(error);
@@ -4574,35 +4509,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // eslint-disable-next-line global-require
     const appInstaller = require('./appInstaller');
 
-    // Check if component structure changed (count or names) for version 8+ apps.
-    const installedAppForComparison = resolveInstalledAppForStructureComparison(
-      appSpecifications,
-      installedApp,
-      'reinstallOldApplications',
-    );
-    const hasComponentStructureChange = Boolean(
-      installedAppForComparison && hasV8ComponentStructureChange(appSpecifications, installedAppForComparison),
-    );
-
-    // For version 8+ apps with component structure changes, force full hard redeploy
-    if (appSpecifications.version >= 8 && hasComponentStructureChange) {
-      log.warn(`Application ${appSpecifications.name} (v${appSpecifications.version}) has component structure changes.`);
-      log.warn(`Component count: ${installedAppForComparison.compose.length} -> ${appSpecifications.compose.length}`);
-      log.warn('Performing full hard redeploy to handle component changes...');
-      log.warn(`REMOVAL REASON: Component structure change (v8+) - ${appSpecifications.name} component count/names changed`);
-
-      // A hard redeploy: removed and installed again as a whole. One that does
-      // not bring the app back tells the network.
-      const outcome = await appRebuild.rebuildApp(appSpecifications, null, { parent: op });
-      if (outcome === InstallOutcome.INSTALLED) {
-        log.info(`Application ${appSpecifications.name} redeployed with new component structure`);
-      } else {
-        log.error(`Application ${appSpecifications.name} was not redeployed for a component structure change (${outcome}).`);
-      }
-
-      return;
-    }
-
     // Each tiered component takes this node's tier's figures: the check below and
     // the components built further down are both made from them.
     appSpecifications.compose.forEach((component) => {
@@ -4614,12 +4520,18 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       });
     });
 
-    // A component whose disk changes is removed and installed again, and every install waits until
-    // the node knows whether it maps its ports through UPnP: until then the app runs as it is, and
-    // a later pass updates it.
+    // The components by name: one only the new specification has is added, one only
+    // the installed one has is dropped.
+    const installedComponentNamed = (name) => installedApp.compose.find((component) => component.name === name);
+    const dropped = installedApp.compose.filter((component) => !appSpecifications.compose.some((c) => c.name === component.name));
+    const added = appSpecifications.compose.filter((component) => !installedComponentNamed(component.name));
+
+    // A component that is added, or whose disk changes, is installed with a new volume, and
+    // every install waits until the node knows whether it maps its ports through UPnP: until
+    // then the app runs as it is, and a later pass updates it.
     const rebuildsComponent = appSpecifications.compose.some((component) => {
-      const installed = installedApp.compose.find((c) => c.name === component.name);
-      return installed && component.hdd !== installed.hdd;
+      const installed = installedComponentNamed(component.name);
+      return !installed || component.hdd !== installed.hdd;
     });
     if (rebuildsComponent && !upnpd.upnpKnown()) {
       log.warn(`Application ${appSpecifications.name} is not updated yet: the node does not yet know whether it maps its ports through UPnP. It keeps running as it is.`);
@@ -4637,34 +4549,41 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     }
 
     try {
-      const reversedCompose = [...appSpecifications.compose].reverse();
+      // The installed components come down in reverse order: one the update drops
+      // goes with its data, one whose disk changes with its volume, any other
+      // changed one keeps its volume. An unchanged one stays up.
       // eslint-disable-next-line no-restricted-syntax
-      for (const appComponent of reversedCompose) {
-        const installedComponent = installedApp.compose.find((component) => component.name === appComponent.name);
+      for (const installedComponent of [...installedApp.compose].reverse()) {
+        const appComponent = appSpecifications.compose.find((component) => component.name === installedComponent.name);
+        const appId = dockerService.getAppIdentifier(`${installedComponent.name}_${appSpecifications.name}`);
 
-        if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
+        if (!appComponent) {
+          log.warn(`REMOVAL REASON: Component dropped by an update - ${installedComponent.name}_${appSpecifications.name}`);
+          // eslint-disable-next-line no-await-in-loop
+          await appUninstaller.removeComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
+          log.warn(`Application component ${installedComponent.name}_${appSpecifications.name} removed: the update drops it.`);
+        } else if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
+          // eslint-disable-next-line no-continue
+          continue;
         } else if (appComponent.hdd === installedComponent.hdd) {
           log.warn(`Beginning Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
-          // soft redeployment
-          const appId = dockerService.getAppIdentifier(`${appComponent.name}_${appSpecifications.name}`);
           // Bare app name: the callee joins it with the component's own
           // name for the monitoring key and for cleanupPorts. The installed
           // component, not the new one: the uninstall removes its image and
           // closes its ports.
+          // eslint-disable-next-line no-await-in-loop
           await appUninstaller.softUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} softly removed. Awaiting installation...`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
         } else {
           log.warn(`Beginning Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           log.warn(`REMOVAL REASON: Hard redeployment (component) - ${appComponent.name}_${appSpecifications.name} HDD changed from ${installedComponent.hdd} to ${appComponent.hdd}`);
-          // hard redeployment
-          const appId = dockerService.getAppIdentifier(`${appComponent.name}_${appSpecifications.name}`);
-          // same contract as the soft branch above
+          // eslint-disable-next-line no-await-in-loop
           await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} removed. Awaiting installation...`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
         }
+        // eslint-disable-next-line no-await-in-loop
+        await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
       }
       // connect to mongodb
       const dbopen = dbHelper.databaseConnection();
@@ -4696,7 +4615,17 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       for (const appComponent of appSpecifications.compose) {
         const installedComponent = installedApp.compose.find((component) => component.name === appComponent.name);
 
-        if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
+        if (!installedComponent) {
+          log.warn(`Installing component ${appComponent.name}_${appSpecifications.name}: the update adds it.`);
+          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
+          // With a volume of its own, as an install makes one.
+          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op }); // component
+          if (outcome !== InstallOutcome.INSTALLED) {
+            log.error(`Component ${appComponent.name}_${appSpecifications.name} was not installed (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler creates what is missing.`);
+            allComponentsBack = false;
+            break;
+          }
+        } else if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
         } else if (appComponent.hdd === installedComponent.hdd) {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
@@ -4730,6 +4659,13 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         // eslint-disable-next-line no-use-before-define
         await appDockerRestart(appSpecifications.name);
         announceComponentsRedeployed(appSpecifications.name, replaced);
+        fluxEventBus.publish('app:updated', {
+          name: appSpecifications.name,
+          hash: appSpecifications.hash,
+          added: added.map((component) => component.name),
+          dropped: dropped.map((component) => component.name),
+          replaced: replaced.map(({ component }) => component),
+        });
       }
     } catch (error) {
       log.error(error);

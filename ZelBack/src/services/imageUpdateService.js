@@ -286,7 +286,7 @@ async function triggerAppUpdate(appSpec) {
   try {
     log.info(`Updating ${appSpec.name} onto the images its tags name`);
 
-    const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec);
+    const outcome = await advancedWorkflows.softRedeployOntoTaggedImages(appSpec.name);
     // an app another operation holds is left for the next check
     if (!outcome) return false;
     const { SoftRedeployOutcome } = advancedWorkflows;

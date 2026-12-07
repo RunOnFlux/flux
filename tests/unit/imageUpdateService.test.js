@@ -361,7 +361,7 @@ describe('imageUpdateService tests', () => {
       const result = await imageUpdateService.triggerAppUpdate(appSpec);
 
       expect(result).to.equal(true);
-      sinon.assert.calledOnceWithExactly(advancedWorkflowsStub.softRedeployOntoTaggedImages, appSpec);
+      sinon.assert.calledOnceWithExactly(advancedWorkflowsStub.softRedeployOntoTaggedImages, appSpec.name);
     });
 
     it('counts nothing redeployed when the pulled images are the ones running', async () => {
@@ -417,7 +417,7 @@ describe('imageUpdateService tests', () => {
       await imageUpdateService.checkForImageUpdates();
 
       sinon.assert.calledOnce(advancedWorkflowsStub.softRedeployOntoTaggedImages);
-      expect(advancedWorkflowsStub.softRedeployOntoTaggedImages.firstCall.args[0].name).to.equal('App2');
+      expect(advancedWorkflowsStub.softRedeployOntoTaggedImages.firstCall.args[0]).to.equal('App2');
     });
 
     it('should handle installedApps error gracefully', async () => {

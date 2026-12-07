@@ -167,6 +167,8 @@ describe('appUninstaller tests', () => {
       appDockerKill: sinon.stub().resolves(),
       appDockerImageRemove: sinon.stub().resolves(),
       dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+      removeFluxAppDockerNetwork: sinon.stub().resolves(),
+      forceRemoveFluxAppDockerNetwork: sinon.stub().resolves(),
       getAppIdentifier: sinon.stub().returns('testapp'),
       isContainerNotFound,
     };
@@ -472,6 +474,35 @@ describe('appUninstaller tests', () => {
       await appUninstaller.softUninstallApplication(appName, appId, appSpecifications, res);
 
       expect(res.write.called).to.be.true;
+    });
+  });
+
+  // A component an update drops leaves the node with its data, and with it what
+  // the node holds about it; the app and its other components stay.
+  describe('removing a component the app no longer has', () => {
+    const db = { name: 'db', repotag: 'repo/db:v1' };
+
+    it('removes its container and clears its runtime record and the reconciler\'s state for it', async () => {
+      const forgotten = [];
+      appUninstaller.setOnComponentRemoved((identifier) => forgotten.push(identifier));
+      try {
+        await appUninstaller.removeComponent('testapp', 'fluxdb_testapp', db, null, null);
+      } finally {
+        appUninstaller.setOnComponentRemoved(null);
+      }
+
+      sinon.assert.calledWith(dockerServiceStub.appDockerRemove, 'fluxdb_testapp');
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.remove, 'db_testapp');
+      expect(forgotten).to.deep.equal(['db_testapp']);
+      sinon.assert.callOrder(dockerServiceStub.appDockerRemove, runtimeStateStub.remove);
+    });
+
+    it('leaves the app\'s network and its other components alone', async () => {
+      await appUninstaller.removeComponent('testapp', 'fluxdb_testapp', db, null, null);
+
+      sinon.assert.notCalled(dockerServiceStub.removeFluxAppDockerNetwork);
+      sinon.assert.notCalled(dockerServiceStub.forceRemoveFluxAppDockerNetwork);
+      expect(dockerServiceStub.appDockerRemove.args.map(([id]) => id)).to.deep.equal(['fluxdb_testapp']);
     });
   });
 
