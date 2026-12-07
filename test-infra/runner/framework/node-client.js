@@ -691,11 +691,10 @@ export function nodeClient(nodeNum) {
     // An owner's start, stop or restart of an app on THIS node - `action` is appstart,
     // appstop or apprestart - answered as { status, headers, data }.
     appControl: (action, appname, zelidauth) => request('GET', `/apps/${action}/${appname}`, { headers: { zelidauth } }),
-    // Redeploy the WHOLE app on this node, reading the spec from the global table
-    // rather than from what is installed - so a spec seeded since the install is
-    // what the redeploy is judged against. Body is drained as text for the same
-    // reason as redeployComponent. force=true is the hard redeploy, which destroys
-    // the app's data on this node.
+    // Redeploy the WHOLE app on this node, at the specification it has installed.
+    // Body is drained as text for the same reason as redeployComponent, and ends
+    // when the redeploy does. force=true is the hard redeploy, which destroys the
+    // app's data on this node.
     redeployApp: async (appname, zelidauth, { force = false } = {}) => {
       const res = await controlFetch(
         `${url}/apps/redeploy/${appname}/${force}/false`,
