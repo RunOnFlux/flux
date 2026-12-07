@@ -1420,7 +1420,9 @@ async function runsTaggedImages(appSpecs) {
 
 /**
  * The app's installed specification, decrypted, or null when this node does not
- * hold the app.
+ * hold the app. Its hash and height are the row's: a redeploy that writes the row
+ * writes them back. For this node's own use only: it is never answered to a
+ * caller, and an enterprise app's row is written without its secrets.
  * @param {string} appName
  * @returns {Promise<object|null>}
  */
@@ -1428,7 +1430,11 @@ async function installedSpecification(appName) {
   const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
   const stored = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, { name: appName }, { projection: { _id: 0 } });
   if (!stored) return null;
-  return specificationFormatter(await checkAndDecryptAppSpecs(stored));
+  const decrypted = await checkAndDecryptAppSpecs(stored);
+  // the decrypted blob carries its fields as the owner's client sent them
+  if (!(decrypted.version >= 8 && decrypted.enterprise)) return decrypted;
+  const { hash, height } = decrypted;
+  return { ...specificationFormatter(decrypted), hash, height };
 }
 
 /**

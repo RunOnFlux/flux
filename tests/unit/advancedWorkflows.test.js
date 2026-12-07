@@ -9999,9 +9999,10 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
 // A redeploy reads the app's installed specification from its local row: this
 // stubs that row with a well-formed one for the app named.
-function stubInstalledRow(appName) {
+function stubInstalledRow(appName, fields = {}) {
   sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
   sinon.stub(dbHelper, 'findOneInDatabase').resolves({
+    ...fields,
     version: 4,
     name: appName,
     description: `${appName} app`,
@@ -10242,6 +10243,30 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
 
       sinon.assert.calledWithMatch(admit, { name: 'plainapp' });
     });
+  });
+});
+
+// A hard redeploy writes the app's row again; the row's hash and height are what
+// the expiry sweep and the node's announcements read.
+describe('a hard redeploy keeps the app\'s hash and height', () => {
+  afterEach(() => {
+    sinon.restore();
+    resetGlobalState();
+  });
+
+  it('reinstalls the app with the hash and height of its row', async () => {
+    resetGlobalState();
+    // eslint-disable-next-line global-require
+    require('../../ZelBack/src/services/utils/globalState').policyReady = true;
+    stubInstalledRow('plainapp', { hash: 'installedhash', height: 2950000 });
+    sinon.stub(serviceHelper, 'delay').resolves();
+    // eslint-disable-next-line global-require
+    const rebuildApp = sinon.stub(require('../../ZelBack/src/services/appLifecycle/appRebuild'), 'rebuildApp').resolves(InstallOutcome.INSTALLED);
+
+    await advancedWorkflows.hardRedeploy('plainapp', null);
+
+    sinon.assert.calledOnce(rebuildApp);
+    expect(rebuildApp.firstCall.args[0]).to.include({ name: 'plainapp', hash: 'installedhash', height: 2950000 });
   });
 });
 
