@@ -64,8 +64,8 @@ describe('a node reads each block when fluxd announces it', function () {
       zmqTopics: { [HEIGHT_TOPIC]: ['hashblock', 'hashblockheight'], [HASH_TOPIC]: ['hashblock'] },
       configOverrides: { fluxapps: { daemonInfoIntervalMs: POLL_MS, explorerPollIntervalMs: POLL_MS } },
     });
-    await Promise.all([POLLING, HEIGHT_TOPIC, HASH_TOPIC].map((i) => node(i).waitForEvent('daemon:blockNotifications', () => true, 300000)));
-    await blockReadBy([HEIGHT_TOPIC, HASH_TOPIC], 'each announced node has read a block');
+    // Each node has read fluxd's height once, at boot, before it subscribes.
+    await Promise.all([POLLING, HEIGHT_TOPIC, HASH_TOPIC].map((i) => node(i).waitForEvent('daemon:polled', () => true, 300000)));
   });
 
   after(async function () {
@@ -73,14 +73,16 @@ describe('a node reads each block when fluxd announces it', function () {
     await env?.teardown();
   });
 
-  it('follows the block topic its fluxd publishes, and polls where it publishes none', () => {
-    const followed = (i) => node(i).getEventBuffer().find((e) => e.event === 'daemon:blockNotifications').data.topic;
+  it('follows the block topic its fluxd publishes, and polls where it publishes none', async function () {
+    this.timeout(60000);
+    const followed = async (i) => (await node(i).waitForEvent('daemon:blockNotifications', () => true, 30000)).data.topic;
 
-    expect([POLLING, HEIGHT_TOPIC, HASH_TOPIC].map(followed)).to.deep.equal([null, 'hashblockheight', 'hashblock']);
+    expect(await Promise.all([POLLING, HEIGHT_TOPIC, HASH_TOPIC].map(followed))).to.deep.equal([null, 'hashblockheight', 'hashblock']);
   });
 
   it('reads a block as fluxd announces it, on hashblockheight and on hashblock', async function () {
-    this.timeout(60000);
+    this.timeout(90000);
+    await blockReadBy([HEIGHT_TOPIC, HASH_TOPIC], 'each announced node reads a block within READ_MS of it being made');
     const marks = [HEIGHT_TOPIC, HASH_TOPIC].map((i) => node(i).getLastEventId());
 
     const { currentHeight } = await advanceBlock();
