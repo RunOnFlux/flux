@@ -17,22 +17,22 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // every container comes back on its network, rebuilds nothing.
 //
 // A container whose network configuration is gone starts on no network. Docker
-// before 29.10 leaves a container that way when a start fails setting up its
-// networking (a host port another process holds); the node's docker here keeps
-// the configuration through that failure, so the case removes it as that
-// failure did, disconnecting the stopped container while the reconciler's
+// 29.0 to 29.9 leaves a container that way when a start fails setting up its
+// networking (a host port another process holds); the first case removes it as
+// that failure does, whatever the docker, disconnecting the stopped container while the reconciler's
 // restart is held (reconciler:beforeStart). The reconciler reads the container
 // after its own start and rebuilds it in that pass. A container disconnected
 // while it runs is rebuilt on docker's disconnect event.
 //
 // A start after one that failed on a held host port is the field's way into
-// that state, on docker before 29.10; on a later docker the container keeps its
-// network through the failure and nothing is rebuilt. The suite runs on every
-// docker in test-infra/docker-versions.
+// that state, on docker 29.0 to 29.9; on any other docker the container keeps
+// its network through the failure and nothing is rebuilt. The suite runs on
+// every docker in test-infra/docker-versions.
 //
-// Each rebuild must come before the node's next sweep of every component
-// (`reconciler:swept`), the one other pass that reads the container: each case
-// starts as an announcement is sent, and the sweep comes with the next one.
+// Each rebuild must come before any sweep of every component
+// (`reconciler:swept`), the one other pass that reads the container, after the
+// start or disconnect that left it off its network: each disconnect case starts
+// as an announcement is sent, and the sweep comes with the next one.
 // Each case has an app of its own, whose first run is proven before it acts:
 // an unproven component has a pass booked for when it will be, and the restarts
 // one case makes would pace another's.
@@ -74,12 +74,12 @@ describe('a container off its network is rebuilt at once', function () {
     return client().waitForEvent('app:running', () => true, 120000, { afterId: from });
   };
   const sweptAfter = (id) => client().getEventBuffer().find((e) => e.id > id && e.event === 'reconciler:swept');
-  // Docker before 29.10 drops a container's network configuration when a start
+  // Docker 29.0 to 29.9 drops a container's network configuration when a start
   // fails setting up its networking.
   const dockerStripsOnFailedStart = async () => {
     const { stdout } = await execInContainer(node(), "docker version --format '{{.Server.Version}}'");
     const [major, minor] = stdout.trim().split('.').map(Number);
-    return major < 29 || (major === 29 && minor < 10);
+    return major === 29 && minor < 10;
   };
 
   before(async function () {
@@ -123,7 +123,7 @@ describe('a container off its network is rebuilt at once', function () {
     const started = await actuated(app, 'started', sent.id, 60000);
     const rebuilt = await actuated(app, 'networkDetached', started.id, 60000).catch(() => null);
     expect(rebuilt, 'the container its start brought up off its network was not rebuilt').to.not.equal(null);
-    expect(sweptAfter(sent.id)?.id ?? Infinity, 'the container was rebuilt only after a sweep').to.be.above(rebuilt.id);
+    expect(sweptAfter(started.id)?.id ?? Infinity, 'the container was rebuilt only after a sweep').to.be.above(rebuilt.id);
 
     await actuated(app, 'started', rebuilt.id, 120000);
     await waitFor(() => onItsNetwork(app), { timeout: 60000, interval: 2000, label: 'the rebuilt container runs on its network with its port' });
@@ -170,7 +170,7 @@ describe('a container off its network is rebuilt at once', function () {
     if (strips) {
       const rebuilt = await actuated(app, 'networkDetached', started.id, 60000).catch(() => null);
       expect(rebuilt, 'the container its start brought up off its network was not rebuilt').to.not.equal(null);
-      expect(sweptAfter(sent.id)?.id ?? Infinity, 'the container was rebuilt only after a sweep').to.be.above(rebuilt.id);
+      expect(sweptAfter(started.id)?.id ?? Infinity, 'the container was rebuilt only after a sweep').to.be.above(rebuilt.id);
       await actuated(app, 'started', rebuilt.id, 120000);
     } else {
       await assertNoEvent(client(), 'reconciler:actuated', (d) => d?.identifier === app.identifier && d?.action === 'networkDetached', 20000, { afterId: started.id });
