@@ -1020,6 +1020,41 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('a volume FluxOS owes a component', () => {
+    it('is owed once recorded, and not before', async () => {
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+      await appsRuntimeState.setVolumeOwed('fluxwww_App');
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(true);
+    });
+
+    it('is no longer owed once an image is recorded for the component', async () => {
+      await appsRuntimeState.setVolumeOwed('www_App');
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+    });
+
+    it('a read failure rejects rather than answering "not owed"', async () => {
+      readFails = true;
+      const outcome = await appsRuntimeState.isVolumeOwed('www_App').then(() => null, (error) => error);
+      expect(outcome, 'an unread record answered false').to.be.an('error');
+    });
+
+    it('rejects when the mark cannot be written', async () => {
+      const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
+        '../../lib/log': logStub,
+        '../dbHelper': {
+          databaseConnection: () => ({ db: () => ({}) }),
+          findOneInDatabase: async () => null,
+          updateOneInDatabase: async () => { throw new Error('db unavailable'); },
+          removeDocumentsFromCollection: async () => {},
+        },
+        '../dockerService': { getBaseAppName: (id) => id },
+      });
+      const outcome = await failing.setVolumeOwed('www_App').then(() => null, (error) => error);
+      expect(outcome, 'an install nothing records as owed would go ahead').to.be.an('error');
+    });
+  });
+
   describe('an image FluxOS deletes', () => {
     it('is read back with the path it was deleted from and no stamp', async () => {
       await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
@@ -1364,6 +1399,17 @@ describe('appsRuntimeState tests', () => {
       const merged = upserts[0].set;
       expect(merged.volumeImagePath).to.equal('/mnt/old.img');
       expect(merged.volumeFsUuid, 'the stamp came from a twin that named another image').to.equal('u-old');
+    });
+
+    it('carries a volume owed through the merge', async () => {
+      docs = [
+        { identifier: 'www_App', volumeOwed: true, updatedAt: 1000 },
+        { identifier: 'www_App', operatorStopped: true, updatedAt: 9000 },
+      ];
+
+      await prepState.prepareCollection();
+
+      expect(upserts[0].set.volumeOwed, 'the component would wait on its volume forever').to.equal(true);
     });
 
     it('takes the deletion mark with the image it is about', async () => {

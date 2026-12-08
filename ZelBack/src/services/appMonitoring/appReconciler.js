@@ -1007,6 +1007,17 @@ async function reconcile(rawIdentifier) {
   // even while the container stays stopped - a g:/r: component's syncthing
   // folder lives on it. An app whose volume cannot be mounted stays inert.
   const volumeMount = await volumeService.ensureAppVolumeMounted(identifier);
+  // A volume FluxOS owes the component is made by the recreate, which installs a
+  // component with no volume on a new one.
+  if (volumeMount.reason === 'volume_owed') {
+    const owedActual = await dockerActual(identifier);
+    if (owedActual.reachable && !owedActual.exists) {
+      fluxEventBus.publish('reconciler:actuated', { identifier, action: 'volumeOwed' });
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
+      await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
+      return;
+    }
+  }
   if (!volumeMount.mounted) {
     // A stop takes nothing from the app dir, and deferring it would leave the
     // container running over a missing volume with the mount-safety hold

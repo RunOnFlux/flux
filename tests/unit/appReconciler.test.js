@@ -656,6 +656,30 @@ describe('appReconciler tests', () => {
       expect(volumeEvents[0].args[0]).to.equal('App');
     });
 
+    it('installs a component on the volume FluxOS owes it, recording nothing', async () => {
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]);
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnceWithMatch(stubs.containerHealthMonitor.recreateMissingContainers, 'www_App');
+      sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+    });
+
+    it('installs nothing over a container that is there when a volume is owed', async () => {
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
+
+      await appReconciler.reconcile('www_App');
+
+      // the canary: the pass reached the volume
+      sinon.assert.calledWith(stubs.volumeService.ensureAppVolumeMounted, 'www_App');
+      sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+      sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+    });
+
     it('records nothing and starts nothing for an image FluxOS deleted', async () => {
       stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_removed_by_fluxos' });
       await appReconciler.reconcile('www_App');

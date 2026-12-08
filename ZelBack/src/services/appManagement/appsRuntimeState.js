@@ -782,7 +782,40 @@ async function remove(rawIdentifier) {
  * @param {string|null} volumeFsUuid Filesystem UUID inside the image.
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
-  await setFields(identifier, { volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false });
+  await setFields(identifier, {
+    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false,
+  });
+}
+
+/**
+ * Records that FluxOS owes the component a new volume: set by an update before it
+ * writes a row naming a component it installs on a new volume, and by volume
+ * creation before it allocates the image; cleared when an image is recorded for
+ * the component. While it is set, a volume that is missing, or an image that holds
+ * no filesystem, is FluxOS's unfinished work, and the reconciler installs the
+ * component on a new volume.
+ *
+ * Rejects when the record cannot be written: an install it cannot cover must not
+ * be made.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ */
+async function setVolumeOwed(identifier) {
+  await setFields(identifier, { volumeOwed: true });
+}
+
+/**
+ * Whether FluxOS owes the component a new volume (setVolumeOwed). Rejects when the
+ * record cannot be read: read as "no", FluxOS would call its own unfinished
+ * install tampering and leave the component down.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<boolean>}
+ */
+async function isVolumeOwed(rawIdentifier) {
+  const identifier = canonical(rawIdentifier);
+  const state = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { identifier }, { projection: { _id: 0 } });
+  return state?.volumeOwed === true;
 }
 
 /**
@@ -974,6 +1007,8 @@ module.exports = {
   stopRequestedSince,
   setVolumeImage,
   setVolumeImageRemovedByFluxOs,
+  setVolumeOwed,
+  isVolumeOwed,
   getVolumeImage,
   remove,
   BACKOFF_DELAYS_MS,

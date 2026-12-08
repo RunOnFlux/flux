@@ -473,15 +473,16 @@ async function verifyFolderMountSafety(appId, folderPath) {
       result.isSafe = false;
       result.reason = 'base_directory_missing';
       noteSafetyObservation(appId, result.reason, log.warn, `verifyFolderMountSafety - ${appId} base directory does not exist: ${baseDir}`);
-      // A teardown FluxOS began takes the directory down with the image; a
-      // record that cannot be read decides nothing.
-      const removedByFluxOs = await appsRuntimeState.getVolumeImage(appId)
-        .then((image) => image?.removedByFluxOs === true)
+      // A teardown FluxOS began takes the directory down with the image, and a
+      // volume FluxOS owes the component has none yet; a record that cannot be
+      // read decides nothing.
+      const fluxOsOwn = await Promise.all([appsRuntimeState.getVolumeImage(appId), appsRuntimeState.isVolumeOwed(appId)])
+        .then(([image, owed]) => image?.removedByFluxOs === true || owed)
         .catch((error) => {
-          log.warn(`verifyFolderMountSafety - whether FluxOS removed the volume of ${appId} could not be read (${error.message}); not recorded`);
+          log.warn(`verifyFolderMountSafety - whether the volume of ${appId} is FluxOS's own doing could not be read (${error.message}); not recorded`);
           return null;
         });
-      if (removedByFluxOs === false) {
+      if (fluxOsOwn === false) {
         await appTamperingDetectionService.recordEvent(appId, 'mount_vanished', `Base directory missing: ${baseDir}`);
       }
       return result;

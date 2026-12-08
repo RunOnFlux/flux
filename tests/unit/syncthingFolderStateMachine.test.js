@@ -203,6 +203,7 @@ const appsRuntimeStateMock = {
   unfinishedRestore: sinon.stub(),
   setRestoreScanned: sinon.stub().resolves(),
   getVolumeImage: sinon.stub().resolves(null),
+  isVolumeOwed: sinon.stub().resolves(false),
 };
 
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
@@ -235,6 +236,8 @@ describe('syncthingFolderStateMachine tests', () => {
     appsRuntimeStateMock.setRestoreScanned.resolves();
     appsRuntimeStateMock.getVolumeImage.reset();
     appsRuntimeStateMock.getVolumeImage.resolves(null);
+    appsRuntimeStateMock.isVolumeOwed.reset();
+    appsRuntimeStateMock.isVolumeOwed.resolves(false);
     peerIdentityMock.reset();
     primaryRoleMock.holdAsStandby.resetHistory();
     peerComponentMock.componentStateOnPeers.reset();
@@ -4651,6 +4654,16 @@ describe('syncthingFolderStateMachine tests', () => {
     it('records nothing when the base directory went with a volume FluxOS is deleting', async () => {
       fsMock.promises.stat.rejects(new Error('ENOENT'));
       appsRuntimeStateMock.getVolumeImage.withArgs('test-app').resolves({ path: '/dat/test-appFLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+
+      const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
+
+      expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
+    it('records nothing when the base directory is missing for a volume FluxOS owes', async () => {
+      fsMock.promises.stat.rejects(new Error('ENOENT'));
+      appsRuntimeStateMock.isVolumeOwed.withArgs('test-app').resolves(true);
 
       const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
 

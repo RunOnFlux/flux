@@ -670,6 +670,16 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // replaced and can win the election for a volume that is about to be empty.
     folderStates.recreated(appId);
     globalState.seedMarks.delete(appId);
+    // An image a creation left before it was formatted is FluxOS's own, and would
+    // be left on disk by one made elsewhere. The volume is owed from here until
+    // its image is recorded, so a creation that stops part way is made again.
+    if (await appsRuntimeState.isVolumeOwed(appId)) {
+      const leftover = await volumeService.getVolumeFilePath(appId);
+      if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
+        await execAsRoot('rm', ['-f', leftover.path]);
+      }
+    }
+    await appsRuntimeState.setVolumeOwed(appId);
     await execAsRoot('fallocate', ['-l', `${appSpecifications.hdd}G`, volumeFile]);
     const allocateSpace2 = {
       status: 'Space allocated',
@@ -4568,10 +4578,11 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       return;
     }
 
-    // So is every image the update installs. One the registry does not answer for
-    // leaves the app as it is for a later pass; one with no build for this node's
-    // architecture marks the specification as one this node cannot run, and the
-    // give-up pass hands the app back.
+    // So is every image the update installs, which is pulled here, while the app
+    // runs: the installs below use it. One the registry does not answer for, or
+    // that cannot be pulled, leaves the app as it is for a later pass; one with no
+    // build for this node's architecture marks the specification as one this node
+    // cannot run, and the give-up pass hands the app back.
     try {
       // eslint-disable-next-line no-restricted-syntax
       for (const component of appSpecifications.compose) {
@@ -4579,7 +4590,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         // eslint-disable-next-line no-continue
         if (installedComponent && unchanged(installedComponent, component)) continue;
         // eslint-disable-next-line no-await-in-loop
-        await appInstaller.verifyImage(component, appSpecifications.name, appSpecifications);
+        await appInstaller.verifyAndPullImage(component, appSpecifications.name, true, null, appSpecifications, { signal: op.signal });
       }
     } catch (error) {
       if (error instanceof appInstaller.ImageUnsupportedError) {
@@ -4639,6 +4650,15 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       log.warn(`Compositions of application ${appSpecifications.name} uninstalled. Continuing with installation...`);
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.UPDATE_AFTER_TEARDOWN, appSpecifications.name);
 
+      // A component the row names that is to have a new volume is owed one from
+      // before the row names it: an install that does not finish leaves it to the
+      // reconciler, which installs it.
+      // eslint-disable-next-line no-restricted-syntax
+      for (const name of newVolume) {
+        // eslint-disable-next-line no-await-in-loop
+        await appsRuntimeState.setVolumeOwed(`${name}_${appSpecifications.name}`);
+      }
+
       // The app's row becomes the new specification in one write, before any
       // container is created: until it lands the row still holds the old one,
       // so the app always has a row describing it.
@@ -4675,7 +4695,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           log.warn(`Installing component ${appComponent.name}_${appSpecifications.name}: the update adds it.`);
           await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // With a volume of its own, as an install makes one.
-          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op }); // component
+          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
             log.error(`Component ${appComponent.name}_${appSpecifications.name} was not installed (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler creates what is missing.`);
             allComponentsBack = false;
@@ -4687,7 +4707,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // install the app
-          const outcome = await softInstallComponent(appSpecifications, appComponent, undefined, { parent: op }); // component
+          const outcome = await softInstallComponent(appSpecifications, appComponent, undefined, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
             log.error(`Component ${appComponent.name}_${appSpecifications.name} was not reinstalled (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler recreates what is missing.`);
             allComponentsBack = false;
@@ -4698,7 +4718,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           log.warn(`Continuing Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // install the app
-          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op }); // component
+          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
             log.error(`Component ${appComponent.name}_${appSpecifications.name} was not reinstalled (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler recreates what is missing.`);
             allComponentsBack = false;

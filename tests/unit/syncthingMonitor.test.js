@@ -1584,6 +1584,15 @@ describe('syncthingMonitor tests', () => {
       expect(folderStateMap.get('fluxg')).to.deep.equal({ state: 'volumeGone' });
     });
 
+    it('records a folder whose volume FluxOS owes as volume gone', async () => {
+      volumeWillNotMount('volume_owed');
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(folderStateMap.get('fluxg')).to.deep.equal({ state: 'volumeGone' });
+    });
+
     it('records a folder whose volume image FluxOS deleted as volume gone', async () => {
       volumeWillNotMount('volume_removed_by_fluxos');
 

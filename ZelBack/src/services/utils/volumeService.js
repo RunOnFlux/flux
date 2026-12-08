@@ -785,6 +785,18 @@ async function getComponentAppIdsFromVolumeFiles(appName) {
 }
 
 /**
+ * Whether FluxOS owes the component a new volume, or null when that cannot be read.
+ * @param {string} appId Docker app id.
+ * @returns {Promise<boolean|null>}
+ */
+async function volumeOwed(appId) {
+  return appsRuntimeState.isVolumeOwed(appId).catch((error) => {
+    log.warn(`ensureAppVolumeMounted - whether a volume is owed to ${appId} could not be read (${error.message})`);
+    return null;
+  });
+}
+
+/**
  * Ensures an app component's data volume is loop-mounted at its app dir - the
  * level-based desired state FluxOS itself owns (a rw mount replays a dirty
  * ext4 journal automatically). Idempotent: a mounted volume is a no-op. Never
@@ -846,7 +858,11 @@ async function ensureAppVolumeMounted(identifier) {
   const discovered = await getVolumeFilePath(appId);
   if (!discovered.path) {
     if (!discovered.conclusive) return { mounted: false, reason: discovered.blocked };
-    // FluxOS deleted it, in a teardown a restart cut short: the absence is its own.
+    // FluxOS owes the component a new volume, or deleted it in a teardown a
+    // restart cut short: either way the absence is its own.
+    const owed = await volumeOwed(appId);
+    if (owed === null) return { mounted: false, reason: 'record_unreadable' };
+    if (owed) return { mounted: false, reason: 'volume_owed' };
     if (discovered.recorded?.removedByFluxOs) return { mounted: false, reason: 'volume_removed_by_fluxos' };
     return { mounted: false, reason: 'volume_file_missing' };
   }
@@ -988,12 +1004,17 @@ async function ensureAppVolumeMounted(identifier) {
     if (kind) {
       return { mounted: false, reason: `mount_host_refused: ${mountRes.error.message}` };
     }
-    // The image holds no filesystem. If this node recorded stamping one at this
+    // The image holds no filesystem. A volume FluxOS owes the component is one
+    // whose creation stopped between allocating the file and formatting it, and
+    // the reconciler makes it again. If this node recorded stamping one at this
     // path it has been overwritten, which is evidence about the volume. If it
     // never recorded one, the install died between allocating the file and
     // formatting it - the node's own unfinished work, not the operator's, so it
     // is not laid at the image. (A record that would not read returned above, so
     // no record here means there is none, not that it could not be asked for.)
+    const owed = await volumeOwed(appId);
+    if (owed === null) return { mounted: false, reason: 'record_unreadable' };
+    if (owed) return { mounted: false, reason: 'volume_owed' };
     if (stamped) {
       return { mounted: false, reason: `mount_failed: ${mountRes.error.message}` };
     }

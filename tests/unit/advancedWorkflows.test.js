@@ -5028,10 +5028,75 @@ describe('advancedWorkflows tests', () => {
         },
       ];
       sinon.stub(volumeService, 'placementVolumesInGib').resolves(oneDisk);
+      sinon.stub(appsRuntimeState, 'isVolumeOwed').resolves(false);
+      sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
     });
 
     afterEach(() => {
       volGlobalState.receiveOnlySyncthingAppsCache.clear();
+    });
+
+    // A volume is owed from before its image is allocated until it is recorded, so
+    // a creation that stops part way is made again rather than read as tampering.
+    describe('the volume it owes', () => {
+      const leftover = '/dat/fluxfrontend_TestAppFLUXFSVOL';
+      let commands;
+      let volSvc;
+
+      beforeEach(() => {
+        const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
+        sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
+        const svcHelper = require('../../ZelBack/src/services/serviceHelper');
+        commands = sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (
+          cmd === 'fallocate' ? { error: new Error('reached the allocation') } : {}));
+        // eslint-disable-next-line global-require
+        volSvc = require('../../ZelBack/src/services/utils/volumeService');
+        sinon.stub(volSvc, 'getVolumeFilePath').resolves({ path: leftover, conclusive: true });
+        sinon.stub(volSvc, 'isPathMounted').resolves(false);
+      });
+
+      const create = () => advancedWorkflows.createAppVolume(component, 'TestApp', true, null).then(() => null, (error) => error);
+      const ran = (cmd) => commands.getCalls().find((call) => call.args[0] === cmd);
+      // the creation's own cleanup removes the image once the allocation fails
+      const removedBeforeAllocation = () => commands.getCalls()
+        .some((call) => call.args[0] === 'rm' && call.args[1].params.includes(leftover) && call.calledBefore(ran('fallocate')));
+
+      it('is owed before the image is allocated', async () => {
+        expect((await create())?.message, 'fixture: the creation reached the allocation').to.equal('reached the allocation');
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setVolumeOwed, identifier);
+        expect(appsRuntimeState.setVolumeOwed.calledBefore(ran('fallocate'))).to.equal(true);
+      });
+
+      it('allocates nothing when it cannot be recorded as owed', async () => {
+        appsRuntimeState.setVolumeOwed.rejects(new Error('mongo unavailable'));
+
+        expect((await create())?.message).to.equal('mongo unavailable');
+        expect(ran('fallocate'), 'allocated a volume nothing records as owed').to.equal(undefined);
+      });
+
+      it('removes the image an earlier creation of an owed volume left, before allocating', async () => {
+        appsRuntimeState.isVolumeOwed.resolves(true);
+
+        await create();
+
+        expect(removedBeforeAllocation(), 'the leftover image was left on disk').to.equal(true);
+      });
+
+      it('removes nothing for a volume that was not owed', async () => {
+        await create();
+
+        expect(removedBeforeAllocation()).to.equal(false);
+      });
+
+      it('removes nothing that is mounted', async () => {
+        appsRuntimeState.isVolumeOwed.resolves(true);
+        volSvc.isPathMounted.resolves(true);
+
+        await create();
+
+        expect(removedBeforeAllocation()).to.equal(false);
+      });
     });
 
     it('seeds .stignore from the spec, at volume creation', async () => {
@@ -5268,6 +5333,8 @@ describe('advancedWorkflows tests', () => {
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
       sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (
         cmd === 'fallocate' ? { error: new Error('reached the allocation') } : {}));
+      sinon.stub(appsRuntimeState, 'isVolumeOwed').resolves(false);
+      sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
     };
 
     const attempt = async () => {
@@ -7564,8 +7631,9 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(dbHelper, 'updateOneInDatabase').resolves({ acknowledged: true });
       // The node can take the new specification unless a test says otherwise.
       sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
-      // And run every image it installs.
-      sinon.stub(appInstaller, 'verifyImage').resolves({ provider: 'docker.io', authToken: null });
+      // And pull every image it installs.
+      sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
+      sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
       // The redeploy is gated on a 1-in-N draw; this makes it certain.
       sinon.stub(Math, 'random').returns(0);
     });
@@ -7879,8 +7947,8 @@ describe('advancedWorkflows tests', () => {
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.calledOnceWithMatch(registerAppLocally, sinon.match({ name: 'myapp', hash: 'newhash' }), sinon.match({ name: 'db' }), undefined, false, { parent: sinon.match.object });
-        sinon.assert.callOrder(replaceRow, registerAppLocally);
+        sinon.assert.calledOnceWithMatch(registerAppLocally, sinon.match({ name: 'myapp', hash: 'newhash' }), sinon.match({ name: 'db' }), undefined, false, { parent: sinon.match.object, imagePulled: true });
+        sinon.assert.callOrder(appInstaller.verifyAndPullImage, replaceRow, registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
         sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(hardUninstallComponent);
@@ -7891,13 +7959,55 @@ describe('advancedWorkflows tests', () => {
         }]);
       });
 
-      it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
-        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
-        appInstaller.verifyImage.withArgs(sinon.match({ name: 'db' })).rejects(new appInstaller.ImageUnsupportedError('Architecture amd64 not supported by nginx:1.0'));
+      it('pulls the image of every component it installs while the app runs, and installs from it', async () => {
+        update(v8([web, db], 'oldhash'), v8([{ ...web, repotag: 'nginx:2.0' }, db], 'newhash'));
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.calledOnceWithMatch(appInstaller.verifyImage, sinon.match({ name: 'db' }), 'myapp', sinon.match({ hash: 'newhash' }));
+        sinon.assert.calledOnceWithMatch(appInstaller.verifyAndPullImage, sinon.match({ name: 'web', repotag: 'nginx:2.0' }), 'myapp', true, null, sinon.match({ hash: 'newhash' }));
+        sinon.assert.callOrder(appInstaller.verifyAndPullImage, softUninstallComponent);
+        sinon.assert.calledOnceWithMatch(installApplicationSoft, sinon.match({ name: 'web' }), 'myapp', true, undefined, sinon.match.object, sinon.match({ imagePulled: true }));
+      });
+
+      it('leaves the app as it is when an image cannot be pulled', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        appInstaller.verifyAndPullImage.rejects(new Error('toomanyrequests: rate limit exceeded'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.notCalled(registerAppLocally);
+        sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', unrunnable: false });
+      });
+
+      it('owes a new volume to a component it adds, before the row names it', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setVolumeOwed, 'db_myapp');
+        sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow, registerAppLocally);
+      });
+
+      it('owes a new volume to a component whose disk changes once its old one is gone, and none to one it drops', async () => {
+        update(v8([web, db], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setVolumeOwed, 'web_myapp');
+        expect(hardUninstallComponent.callCount, 'fixture: both components were taken down').to.equal(2);
+        sinon.assert.callOrder(hardUninstallComponent, appsRuntimeState.setVolumeOwed, replaceRow);
+        expect(hardUninstallComponent.lastCall.calledBefore(appsRuntimeState.setVolumeOwed.firstCall)).to.equal(true);
+      });
+
+      it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        appInstaller.verifyAndPullImage.withArgs(sinon.match({ name: 'db' })).rejects(new appInstaller.ImageUnsupportedError('Architecture amd64 not supported by nginx:1.0'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledOnceWithMatch(appInstaller.verifyAndPullImage, sinon.match({ name: 'db' }), 'myapp', true, null, sinon.match({ hash: 'newhash' }));
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
@@ -7915,7 +8025,7 @@ describe('advancedWorkflows tests', () => {
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.notCalled(appInstaller.verifyImage);
+        sinon.assert.notCalled(appInstaller.verifyAndPullImage);
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
@@ -7926,7 +8036,7 @@ describe('advancedWorkflows tests', () => {
 
       it('leaves the app as it is for a later pass when the registry does not answer for an image, and records nothing', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
-        appInstaller.verifyImage.rejects(new Error('Too many requests'));
+        appInstaller.verifyAndPullImage.rejects(new Error('Too many requests'));
 
         await advancedWorkflows.reinstallOldApplications();
 
