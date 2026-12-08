@@ -69,6 +69,7 @@ async function handleContainerDie(event) {
   // itself when it settles (never by this event), so a die that arrives after
   // the operation resolved simply falls through to a desired-state no-op.
   if (globalState.stoppingContainers.has(containerName)) {
+    fluxEventBus.count('containerEvents:die', containerName, 'skippedStopping');
     return;
   }
 
