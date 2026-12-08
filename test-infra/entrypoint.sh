@@ -316,6 +316,9 @@ if [ -n "$FLUX_E2E_FRONT_PROXY" ]; then
   mkdir -p /etc/flux-harness/front-proxy /etc/systemd/system/fluxos.service.d
   printf '{"uiPort":%s,"apiPort":%s,"apiPortHttps":%s}\n' $((api - 1)) "$api" $((api + 1)) > /etc/flux-harness/front-proxy/ports.json
   printf '[Unit]\nWants=fluxos-proxy.service\n[Service]\nRuntimeDirectory=fluxos\nRuntimeDirectoryPreserve=yes\nEnvironment=FLUXOS_API_SOCKET=/run/fluxos/api.sock\n' > /etc/systemd/system/fluxos.service.d/front-proxy.conf
+  # Syncthing listens two above the API port the proxy serves, as FluxOS moves it.
+  mkdir -p /etc/systemd/system/syncthing-forward.service.d
+  printf '[Unit]\nAfter=fluxos-proxy.service\n[Service]\nExecStart=\nExecStart=/bin/bash -c '"'"'exec socat TCP-LISTEN:$$(( $$(jq -r .apiPort /run/flux-config/fluxos-proxy/ports.json) + 2 )),fork,reuseaddr TCP:$${FLUX_SYNCTHING_HOST}:$${FLUX_SYNCTHING_PORT:-8384}'"'"'\n' > /etc/systemd/system/syncthing-forward.service.d/front-proxy.conf
   unset FLUX_E2E_FRONT_PROXY
 fi
 

@@ -1,14 +1,19 @@
 #!/bin/bash
 # Renders nginx's config from the ports configd publishes, as the node image's
-# fluxos-proxy-render does. The API port is checked as a number in 1025-65535.
+# fluxos-proxy-render does. Each port is checked as a number in 1025-65535.
 set -euo pipefail
 
 published=/run/flux-config/fluxos-proxy/ports.json
 runtime=/run/fluxos-proxy
 
-api=$(jq -er .apiPort "$published")
-[[ "$api" =~ ^[0-9]+$ ]] && ((api > 1024 && api < 65536)) || { echo "bad port: $api" >&2; exit 1; }
+port() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (($1 > 1024 && $1 < 65536)) || { echo "bad port: $1" >&2; exit 1; }
+  echo "$1"
+}
+
+api=$(port "$(jq -er .apiPort "$published")")
+ui=$(port "$(jq -er .uiPort "$published")")
 
 mkdir -p "$runtime"
-sed -e "s/@LISTEN_API@/listen $api; listen [::]:$api;/" /flux/test-infra/front-proxy/nginx.conf.in >"$runtime/nginx.conf.new"
+sed -e "s/@LISTEN_API@/listen $api; listen [::]:$api;/; s/@UI@/$ui/g" /flux/test-infra/front-proxy/nginx.conf.in >"$runtime/nginx.conf.new"
 mv "$runtime/nginx.conf.new" "$runtime/nginx.conf"
