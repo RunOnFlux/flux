@@ -257,13 +257,16 @@ describe('networkStateManager tests', () => {
         expect(fetcher.callCount).to.equal(1);
       });
 
-      it('and a second inside the same floor are read once', async () => {
+      it('and a second inside the same floor are read once, for the second', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
         blockEmitter.emit('blocksProcessed', 1946562);
         blockEmitter.emit('blocksProcessed', 1946563);
         now += 5_000n * 1_000_000n;
         await clock.tickAsync(5_000);
 
         expect(fetcher.callCount).to.equal(1);
+        expect(reads).to.deep.equal([1946563]);
       });
 
       it('is not read once the manager has stopped', async () => {
@@ -1119,6 +1122,8 @@ describe('networkStateManager tests', () => {
     };
 
     const nsm = new NetworkStateManager(fetcher, options);
+    const reads = [];
+    nsm.on('updated', (height) => reads.push(height));
     const startPromise = nsm.start();
     await clock.tickAsync(fetchtime);
     await startPromise;
@@ -1149,6 +1154,8 @@ describe('networkStateManager tests', () => {
     await nsm.waitIndexesReady;
     expect(nsm.fetchQueued).to.be.false;
     expect(nsm.indexesReady).to.be.true;
+    // the queued fetch is for the newest block that arrived while the first ran
+    expect(reads).to.deep.equal([null, blockCount - 2, blockCount]);
 
     // do one more block, to make sure it will still process blocks
     // Advance to next fetch phase before emitting the block

@@ -131,9 +131,15 @@ class NetworkStateManager extends EventEmitter {
   #boundEventHandler = null;
 
   /**
-   * Whether a block that arrived inside the fetch interval waits for it to end
+   * The newest block that arrived inside the fetch interval, read when it ends;
+   * null when none waits
    */
-  #fetchDeferred = false;
+  #deferredBlock = null;
+
+  /**
+   * The newest block that arrived while a fetch ran, read once it has finished
+   */
+  #queuedBlock = null;
 
   /**
    * Until we get onto NodeJS > 17.0.0 - we need this. I.e. we have no
@@ -568,7 +574,7 @@ class NetworkStateManager extends EventEmitter {
 
   /**
    *
-   * @param {number?} blockHeight Just for logging (from event emitter)
+   * @param {number?} blockHeight The block the read is for, when a block asked for it
    * @returns {Promise<void>}
    */
   async fetchNetworkState(blockHeight = null) {
@@ -653,7 +659,7 @@ class NetworkStateManager extends EventEmitter {
         this.#started = true;
       }
 
-      this.emit('updated');
+      this.emit('updated', blockHeight);
     }
 
     const elapsed = Number(process.hrtime.bigint() - start) / 1000000;
@@ -668,44 +674,47 @@ class NetworkStateManager extends EventEmitter {
   }
 
   #startEventEmitter() {
+    // A block that cannot be read at once - inside the fetch interval, or while a
+    // fetch runs - is read when it can be, and a later block arriving meanwhile takes
+    // its place: one read covers both, made for the newest.
     const handler = async (blockHeight) => {
-      // A block inside the fetch interval is read when the interval ends: dropped,
-      // it would leave this node on the list before it until the next block.
+      let height = blockHeight;
+
       if (!this.canFetch) {
-        if (this.#fetchDeferred) return;
+        const waiting = this.#deferredBlock !== null;
+        this.#deferredBlock = blockHeight;
+        if (waiting) return;
         log.info(
           `Block ${blockHeight} inside the fetch interval - node list read `
           + `in ${this.remainingFetchSeconds}s`,
         );
-        this.#fetchDeferred = true;
         const woke = await this.#controller
           .sleep(NetworkStateManager.#minFetchIntervalMs - this.lastFetchElapsedMs)
           .then(() => true, () => false);
-        this.#fetchDeferred = false;
+        height = this.#deferredBlock;
+        this.#deferredBlock = null;
         if (!woke) return;
       }
 
       if (this.#fetchQueued) {
-        log.info(
-          `Block ${blockHeight} received but a fetch `
-          + 'is already queued... skipping',
-        );
+        this.#queuedBlock = height;
+        log.info(`Block ${height} received while a fetch is queued - read with it`);
 
         return;
       }
 
       if (this.fetchRunning) {
-        log.info(
-          // eslint-disable-next-line no-useless-concat
-          'Block received but fetching in progress... ' + 'queueing next fetch',
-        );
+        log.info(`Block ${height} received while fetching - queueing the next fetch`);
 
         this.#fetchQueued = true;
+        this.#queuedBlock = height;
         await this.waitFetchComplete;
+        height = this.#queuedBlock;
         this.#fetchQueued = false;
+        this.#queuedBlock = null;
       }
 
-      await this.fetchNetworkState(blockHeight);
+      await this.fetchNetworkState(height);
     };
 
     this.#boundEventHandler = handler;
