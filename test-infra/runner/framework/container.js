@@ -279,6 +279,15 @@ export async function getAppContainerId(container, appName, componentName) {
   return id === '' ? null : id;
 }
 
+// Where an app container's mount at `destination` comes from on the node; '' when
+// nothing is mounted there.
+export async function appMountSource(container, appName, componentName, destination) {
+  const { stdout } = await execInContainer(container,
+    `docker inspect --format '{{range .Mounts}}{{if eq .Destination "${destination}"}}{{.Source}}{{end}}{{end}}' ${appContainerName(appName, componentName)}`,
+  );
+  return stdout.trim();
+}
+
 // the actual exit code the reconciler reads from Docker (null if container absent)
 export async function getAppContainerExitCode(container, appName, componentName) {
   const { stdout } = await execInContainer(container,

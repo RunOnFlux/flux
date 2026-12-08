@@ -23,7 +23,7 @@ import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
-import { execInContainer, getAppContainerId } from '../framework/container.js';
+import { appMountSource, execInContainer, getAppContainerId } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -43,9 +43,7 @@ describe('an update rebuilds a component whose mount names a component it change
   const subject = () => env.clients[SUBJECT];
   const node = () => subject().container;
   const containerOf = (component) => getAppContainerId(node(), appName, component);
-  // where a container's mount at `destination` comes from on the node
-  const mountSource = async (component, destination) => (await execInContainer(node(),
-    `docker inspect --format '{{range .Mounts}}{{if eq .Destination "${destination}"}}{{.Source}}{{end}}{{end}}' flux${component}_${appName}`)).stdout.trim();
+  const mountSource = (component, destination) => appMountSource(node(), appName, component, destination);
   // web's 0:/db mount, and the data of the component it should be: that component's own /data
   const webMountsFrom = () => mountSource('web', '/db');
   const dataOf = (component) => mountSource(component, '/data');
