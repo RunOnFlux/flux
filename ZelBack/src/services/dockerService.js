@@ -1533,6 +1533,7 @@ async function appDockerStop(idOrName, timeout) {
     const opts = timeout !== undefined ? { t: timeout } : {};
     opts.abortSignal = deadline(stopBudgetMs(timeout));
     await dockerContainer.stop(opts);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_STOPPED_BEFORE_SETTLED, dockerName);
   } finally {
     globalState.stoppingContainers.delete(dockerName);
   }
