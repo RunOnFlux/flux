@@ -920,7 +920,7 @@ describe('routeGuards', () => {
       sinon.stub(dbHelper, 'databaseConnection').callsFake(() => connection);
       const app = express();
       app.use(requireDatabaseFirst);
-      ['/flux/version', '/flux/eventstream', '/flux/teststate/orchestrator', '/id/loginphrase'].forEach((route) => {
+      ['/flux/version', '/flux/checkfluxavailability/:ip?/:port?', '/flux/eventstream', '/flux/teststate/orchestrator', '/id/loginphrase'].forEach((route) => {
         app.get(route, (req, res) => res.json({ status: 'success' }));
       });
       server = app.listen(0);
@@ -940,6 +940,14 @@ describe('routeGuards', () => {
       expect((await request(server).get('/flux/teststate/orchestrator')).status).to.equal(200);
       connection = { db: () => ({}) };
       expect((await request(server).get('/id/loginphrase')).status).to.equal(200);
+    });
+
+    it('answers the availability check another node asks of this one, and a route named with a trailing slash, before FluxOS has connected', async () => {
+      expect((await request(server).get('/flux/checkfluxavailability/203.0.113.7/16127')).status).to.equal(200);
+      expect((await request(server).get('/flux/checkfluxavailability?ip=203.0.113.7&port=16127')).status).to.equal(200);
+      expect((await request(server).get('/flux/version/')).status).to.equal(200);
+      expect((await request(server).get('/id/loginphrase/')).status, 'a slash opens no other route').to.equal(503);
+      expect((await request(server).get('/')).status, 'the root is not a route that reads no database').to.equal(503);
     });
 
     it('stands ahead of every route the API serves', () => {

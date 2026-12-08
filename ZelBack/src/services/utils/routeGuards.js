@@ -111,10 +111,12 @@ function requireDatabase(req, res, next) {
 
 /**
  * The routes that read no database, answered while FluxOS connects to it: the
- * version, and the event bus's routes (fluxEventBus), which 404 in production.
+ * version, the check another node asks of this one from outside, and the event
+ * bus's routes (fluxEventBus), which 404 in production. Matched with any
+ * trailing slash dropped, as the routes themselves are.
  */
-const DATABASE_FREE_ROUTES = new Set(['/flux/version', '/flux/eventstream', '/flux/testcounters', '/flux/testcheckpoints']);
-const DATABASE_FREE_PREFIXES = ['/flux/teststate/'];
+const DATABASE_FREE_ROUTES = new Set(['/flux/version', '/flux/checkfluxavailability', '/flux/eventstream', '/flux/testcounters', '/flux/testcheckpoints']);
+const DATABASE_FREE_PREFIXES = ['/flux/checkfluxavailability/', '/flux/teststate/'];
 
 /**
  * requireDatabase ahead of every route but those that read no database, so no
@@ -125,7 +127,8 @@ const DATABASE_FREE_PREFIXES = ['/flux/teststate/'];
  * @returns {*} next(), or a 503 carrying a Retry-After
  */
 function requireDatabaseFirst(req, res, next) {
-  if (DATABASE_FREE_ROUTES.has(req.path) || DATABASE_FREE_PREFIXES.some((prefix) => req.path.startsWith(prefix))) return next();
+  const path = req.path.replace(/(.)\/+$/, '$1');
+  if (DATABASE_FREE_ROUTES.has(path) || DATABASE_FREE_PREFIXES.some((prefix) => path.startsWith(prefix))) return next();
   return requireDatabase(req, res, next);
 }
 
