@@ -1,6 +1,8 @@
 const dockerService = require('../../services/dockerService');
 const serviceHelper = require('../../services/serviceHelper');
 const { trackTerminalSession } = require('../../services/analyticsService');
+const { authOfSocket } = require('../../services/utils/privileges');
+const { callerFluxId } = require('../../services/sessionGrants/sessionCaller');
 
 const log = require('../log');
 const apiSocket = require('../../services/utils/apiSocket');
@@ -45,8 +47,8 @@ async function dockerTerminalHandler(socket) {
       session.stream = null;
     }
     if (session.opened) {
-      const { zelidauth, appName, component } = session.opened;
-      trackTerminalSession(zelidauth, appName, 'close', clientIp, component);
+      const { zelid, appName, component } = session.opened;
+      trackTerminalSession(zelid, appName, 'close', clientIp, component);
       session.opened = null;
     }
   };
@@ -96,9 +98,9 @@ async function dockerTerminalHandler(socket) {
       socket.emit('error', 'No container specified.');
       return;
     }
-    // Analytics takes the zelidauth this event was authorised by, and none from a
-    // grant-authenticated connection, whose argument nothing verifies.
-    const analyticsAuth = socket.data?.sessionCaller ? null : zelidauth;
+    // The Flux ID this event was authorised as: a grant connection's caller, else the
+    // zelidauth argument's (a grant connection's argument is not what admitted it).
+    const caller = callerFluxId(authOfSocket(socket, zelidauth));
     if (session.claimed) {
       socket.emit('error', 'This connection already has a terminal.');
       return;
@@ -147,8 +149,8 @@ async function dockerTerminalHandler(socket) {
         return;
       }
 
-      trackTerminalSession(analyticsAuth, analyticsAppName, 'open', clientIp, component);
-      session.opened = { zelidauth: analyticsAuth, appName: analyticsAppName, component };
+      trackTerminalSession(caller, analyticsAppName, 'open', clientIp, component);
+      session.opened = { zelid: caller, appName: analyticsAppName, component };
 
       const cmd = {
         AttachStdout: true,

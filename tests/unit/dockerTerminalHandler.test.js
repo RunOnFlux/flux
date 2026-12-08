@@ -95,15 +95,28 @@ describe('dockerTerminalHandler tests', () => {
   });
 
   // The event's zelidauth argument is not what admitted a grant-authenticated
-  // connection, so analytics is handed none.
-  it('hands analytics no credential for a grant-authenticated connection', async () => {
+  // connection: its caller is the grant's.
+  it('records a grant-authenticated connection under the grant\'s Flux ID, not the event\'s argument', async () => {
     const socket = makeSocket();
     const caller = new SessionCaller({ fluxid: '1Owner', team: false, scope: 'console' });
     socket.data = { sessionCaller: caller };
     dockerTerminalHandler(socket);
-    await socket.fire('exec', 'unverified', 'fluxcomp_myapp', 'sh', '', 'root');
+    await socket.fire('exec', 'zelid=1Other&signature=x&loginPhrase=y', 'fluxcomp_myapp', 'sh', '', 'root');
 
-    expect(sessionsOfType('open').map((call) => call.args[0])).to.deep.equal([null]);
+    expect(sessionsOfType('open').map((call) => call.args[0])).to.deep.equal(['1Owner']);
+  });
+
+  it('records a zelidauth connection under the Flux ID of the login that admitted it, and never the login itself', async () => {
+    const stream = { on: sinon.stub(), destroy: sinon.stub(), write: sinon.stub() };
+    getDockerContainerByIdOrName.resolves({ exec: (cmd, cb) => cb(null, { start: (options, done) => done(null, stream), resize: sinon.stub() }) });
+    const socket = makeSocket();
+    dockerTerminalHandler(socket);
+    await socket.fire('exec', 'zelid=1Legacy&signature=x&loginPhrase=y', 'fluxcomp_myapp', 'sh', '', 'root');
+    socket.connected = false;
+    await socket.fire('disconnect');
+
+    expect(sessionsOfType('open').map((call) => call.args[0])).to.deep.equal(['1Legacy']);
+    expect(sessionsOfType('close').map((call) => call.args[0])).to.deep.equal(['1Legacy']);
   });
 
   // Every argument arrives as whatever the client serialised: this is a socket
