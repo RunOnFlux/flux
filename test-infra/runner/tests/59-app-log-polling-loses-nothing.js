@@ -403,8 +403,12 @@ describe('a log poll answers at once and loses nothing between polls', function 
 
   it('hands a reader the run its container had between two polls, the container stopped at both', async function () {
     this.timeout(180000);
-    const stopped = await execInContainer(holder.container, `docker stop flux${fastIdentifier}`);
-    expect(stopped.exitCode, `could not stop: ${stopped.output}`).to.equal(0);
+    // Stopped through FluxOS, so it is held stopped and not started again under the reader.
+    await holder.getAuthed(`/apps/appstop/${fastIdentifier}`, auth.zelidauth);
+    await waitFor(async () => {
+      const state = await execInContainer(holder.container, `docker inspect -f '{{.State.Running}}' flux${fastIdentifier}`);
+      return state.output.trim() === 'false';
+    }, { timeout: 60000, interval: 1000, label: 'the container has stopped' });
     // A reader that has read the stopped run to its end.
     let { cursor } = await poll(undefined, fastIdentifier);
     ({ cursor } = await poll(cursor, fastIdentifier, '5000'));
