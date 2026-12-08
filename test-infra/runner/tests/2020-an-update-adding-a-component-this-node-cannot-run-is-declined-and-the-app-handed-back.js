@@ -133,11 +133,15 @@ describe('2020: an update adding a component this node cannot run is declined an
     const waitMs = departureWaitMs(HOLDERS.map((i) => i + 1), NODES);
     allowFromNow(this, waitMs + 240000);
     await Promise.all(HOLDERS.map((i) => env.clients[i].releaseCheckpoint(GIVEUP_BEFORE_PASS)));
+    // A holder that decides on its turn while its update pass holds the app is
+    // refused and leaves it to a later turn: the one that hands it back is the
+    // one that removes it.
     let departed;
     await driveUntil(HOLDERS.map((i) => env.clients[i]), async () => {
-      departed = HOLDERS.find(gaveUpUnsuited);
+      departed = HOLDERS.find((i) => eventsOf(i, 'app:removed', (d) => d.name === appName).length > 0);
       return departed !== undefined;
-    }, { timeoutMs: waitMs, label: `a holder gives ${appName} up as unsuited` });
+    }, { timeoutMs: waitMs, label: `a holder hands ${appName} back` });
+    expect(gaveUpUnsuited(departed), `node ${departed} removed ${appName} without giving it up as unsuited`).to.equal(true);
     await driveUntil(env.clients[HOLDERS.find((i) => i !== departed)], async () => !(await installedInstanceIndices(env, appName)).includes(departed), {
       timeoutMs: 120000, label: `node ${departed} no longer holds ${appName}`,
     });
