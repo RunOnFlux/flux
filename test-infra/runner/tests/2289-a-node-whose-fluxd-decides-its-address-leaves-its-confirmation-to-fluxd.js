@@ -33,7 +33,11 @@ describe('a node whose fluxd decides its address and moves its port', function (
 
   before(async function () {
     this.timeout(600000);
-    env = await createTestEnv({ hookCtx: this, nodes: 4, proxiedNodes: [DECIDED, UNDECIDED] });
+    // Reconfirmed at production's cadence: a confirmation to another address is taken
+    // five blocks after the node's last, so a fleet reconfirming every block takes none.
+    env = await createTestEnv({
+      hookCtx: this, nodes: 4, proxiedNodes: [DECIDED, UNDECIDED], confirmationIntervalBlocks: 600,
+    });
     await setDecidedAddress(node(DECIDED).ip, node(DECIDED).ip);
     await bootAndPeer(env);
   });
