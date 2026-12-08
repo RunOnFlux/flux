@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const serviceHelper = require('../serviceHelper');
 const { guardedRequestOptions, BLOCKED_ADDRESS_CODE } = require('./urlSecurity');
 
@@ -354,7 +355,7 @@ class ImageVerifier {
     };
   }
 
-  async #handleAxiosError(endpointUrl, error) {
+  async #handleAxiosError(endpointUrl, error, request = {}) {
     const connectionErrors = [
       'ECONNREFUSED',
       'ECONNABORTED',
@@ -443,8 +444,8 @@ class ImageVerifier {
     if (!this.authConfigured) return { data: null };
 
     return this.#axiosInstance
-      .get(endpointUrl)
-      .catch((err) => this.#handleAxiosError(endpointUrl, err));
+      .get(endpointUrl, request)
+      .catch((err) => this.#handleAxiosError(endpointUrl, err, request));
   }
 
   async #evaluateImageManifest(manifestIndex) {
@@ -553,16 +554,52 @@ class ImageVerifier {
     return imageManifest;
   }
 
+  /**
+   * The registry's answer was not what it was asked for. Nothing is known about
+   * the image from it, and a later answer may differ.
+   * @param {string} detail
+   */
+  #invalidReply(detail) {
+    this.#lookupErrorDetail = detail;
+    this.#lookupErrorMeta = {
+      httpStatus: null,
+      errorCode: null,
+      errorType: 'invalid_reply',
+    };
+  }
+
+  /**
+   * The image config a manifest names. A blob is named by its digest, so an
+   * answer that does not hash to it is not the config, whatever it says.
+   * @param {string} digest
+   * @returns {Promise<object|null>} null when the registry gave no config.
+   */
   async #fetchConfig(digest) {
     const blobsEndpoint = this.namespace
       ? `${this.namespace}/${this.repository}/blobs/${digest}`
       : `${this.repository}/blobs/${digest}`;
 
-    const { data: imageConfig } = await this.#axiosInstance
-      .get(blobsEndpoint)
-      .catch((error) => this.#handleAxiosError(blobsEndpoint, error));
+    const request = { responseType: 'arraybuffer' };
+    const { data } = await this.#axiosInstance
+      .get(blobsEndpoint, request)
+      .catch((error) => this.#handleAxiosError(blobsEndpoint, error, request));
+    if (this.error) return null;
 
-    return imageConfig;
+    const body = Buffer.from(data ?? []);
+    const [algorithm, expected] = String(digest).split(':');
+    const actual = ['sha256', 'sha512'].includes(algorithm)
+      ? crypto.createHash(algorithm).update(body).digest('hex')
+      : null;
+    if (!actual || actual !== expected) {
+      this.#invalidReply(`Docker image: ${this.rawImageTag} config does not match its digest ${digest}`);
+      return null;
+    }
+    try {
+      return JSON.parse(body.toString('utf8'));
+    } catch (error) {
+      this.#invalidReply(`Docker image: ${this.rawImageTag} config is not JSON`);
+      return null;
+    }
   }
 
   /**
