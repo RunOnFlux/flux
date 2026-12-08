@@ -18,7 +18,7 @@
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { advanceBlock } from '../framework/daemon-control.js';
+import { advanceBlock, getState } from '../framework/daemon-control.js';
 import { dropZmqMessages, restartZmqPublisher } from '../framework/fluxd-control.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -92,6 +92,11 @@ describe('a node reads each block when fluxd announces it', function () {
 
   it('processes the block it read, and reads the node list after it', async function () {
     this.timeout(60000);
+    // An explorer catching up after boot processes block after block without a
+    // wait. Once the list is read for the chain's tip it has processed every block
+    // and waits its poll, so only the read of the next block can wake it.
+    const { currentHeight: tip } = await getState();
+    await node(HEIGHT_TOPIC).waitForEvent('networkstate:updated', (d) => d.blockHeight === tip, READ_MS + LIST_FETCH_INTERVAL_MS);
     const mark = node(HEIGHT_TOPIC).getLastEventId();
 
     const { currentHeight } = await advanceBlock();
