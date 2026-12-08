@@ -9,6 +9,10 @@ const { guardedRequestOptions, BLOCKED_ADDRESS_CODE } = require('./urlSecurity')
 class ImageVerifier {
   static defaultDockerRegistry = 'registry-1.docker.io';
 
+  // Flux takes images from public registries only, so a provider is a public host: a
+  // dotted domain, with or without a port. A single word with a port names a registry
+  // only a private network resolves (localhost, a test fleet's) and never an app's; a
+  // single word without one is a Docker Hub namespace.
   static imagePattern = /^(?:(?<provider>(?:(?:[\w-]+(?:\.[\w-]+)+)(?::\d+)?)|[\w]+:\d+)\/)?\/?(?<namespace>(?:(?:[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)\/){0,2})(?<repository>[a-z0-9-_.]+\/{0,1}[a-z0-9-_.]+)[:]?(?<tag>[\w][\w.-]{0,127})?/;
 
   static wwwAuthHeaderPattern = /(?<scheme>Bearer|Basic)\s+realm="(?<realm>[^"]+)"(?:,\s*service="(?<service>[^"]+)")?(?:,\s*scope="(?<scope>[^"]+)")?/;
