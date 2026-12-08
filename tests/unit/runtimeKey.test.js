@@ -212,11 +212,26 @@ describe('runtimeKey', () => {
       expect(runtimeKey.signer(NOW)).to.equal(null);
     });
 
-    it('signs through the certificate\'s last second and not after it', async () => {
+    it('signs up to the moment the certificate ends, as every node reads it, and not after', async () => {
       await runtimeKey.certify(NOW);
-      const last = (Math.floor(NOW / 1000) + WEEK_S) * 1000;
-      expect(runtimeKey.signer(last + 999)).to.not.equal(null);
-      expect(runtimeKey.signer(last + 1000)).to.equal(null);
+      const endsAt = (Math.floor(NOW / 1000) + WEEK_S) * 1000;
+      expect(runtimeKey.signer(endsAt)).to.not.equal(null);
+      expect(runtimeKey.signer(endsAt + 1)).to.equal(null);
+    });
+
+    it('signs nothing once the certificate has ended, though the signer was taken before', async () => {
+      const clock = sinon.useFakeTimers({ now: NOW, toFake: ['Date'] });
+      try {
+        await runtimeKey.certify(NOW);
+        const endsAt = (Math.floor(NOW / 1000) + WEEK_S) * 1000;
+        clock.setSystemTime(endsAt);
+        const taken = runtimeKey.signer();
+        expect(taken.sign('at the end')).to.be.a('string');
+        clock.setSystemTime(endsAt + 1);
+        expect(taken.sign('past the end')).to.equal(null);
+      } finally {
+        clock.restore();
+      }
     });
   });
 

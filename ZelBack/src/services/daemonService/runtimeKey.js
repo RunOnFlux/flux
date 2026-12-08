@@ -252,7 +252,7 @@ function refresh(now = Date.now()) {
  * @returns {boolean}
  */
 function certificateInLife() {
-  return certificate !== null && Math.floor(Date.now() / 1000) <= certificate.notAfter;
+  return certificate !== null && Date.now() <= certificate.notAfter * 1000;
 }
 
 /**
@@ -298,16 +298,20 @@ function signingCertificate() {
  * What signs a message as this node: its collateral, the certificate
  * (signingCertificate), and the runtime key's signature.
  * @param {number} [now]
- * @returns {{from: string, cert: string, sign: (message: string) => string}|null}
- *   Null where there is no certificate in its life.
+ * @returns {{from: string, cert: string, sign: (message: string) => ?string}|null}
+ *   Null where there is no certificate in its life; `sign` answers null once it
+ *   has ended.
  */
 function signer(now = Date.now()) {
-  if (!certificate || Math.floor(now / 1000) > certificate.notAfter) return null;
+  // A message stamped past notAfter is refused by every node that reads it, and a
+  // message is stamped before it is signed: nothing is signed past it.
+  if (!certificate || now > certificate.notAfter * 1000) return null;
   const { privateKey } = runtimeKey();
+  const endsAt = certificate.notAfter * 1000;
   return {
     from: certificate.collateral,
     cert: signingCertificate().cert,
-    sign: (message) => bitcoinMessage.sign(message, privateKey, true, randomBytes(32)).toString('base64'),
+    sign: (message) => (Date.now() > endsAt ? null : bitcoinMessage.sign(message, privateKey, true, randomBytes(32)).toString('base64')),
   };
 }
 
