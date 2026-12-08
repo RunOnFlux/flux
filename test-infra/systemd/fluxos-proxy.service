@@ -1,0 +1,23 @@
+[Unit]
+# The node image's front proxy, on a node the harness runs behind it
+# (createTestEnv's proxiedNodes): nginx serves FluxOS's API port from FluxOS's
+# socket, and writes the ports FluxOS follows once it holds them.
+Description=FluxOS front proxy (harness node)
+ConditionPathExists=/etc/flux-harness/front-proxy/ports.json
+
+[Service]
+Type=forking
+PIDFile=/run/fluxos-proxy/nginx.pid
+# The ports configd published, or the node's first ports when it has published none.
+ExecStartPre=/bin/bash -c 'test -e /run/flux-config/fluxos-proxy/ports.json || install -D -m 0644 /etc/flux-harness/front-proxy/ports.json /run/flux-config/fluxos-proxy/ports.json'
+ExecStartPre=/flux/test-infra/front-proxy/render
+ExecStart=/usr/sbin/nginx -e stderr -c /run/fluxos-proxy/nginx.conf
+ExecStartPost=/flux/test-infra/front-proxy/ports
+ExecReload=/flux/test-infra/front-proxy/render
+ExecReload=/usr/sbin/nginx -e stderr -t -q -c /run/fluxos-proxy/nginx.conf
+ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/flux/test-infra/front-proxy/ports
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

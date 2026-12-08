@@ -53,7 +53,10 @@ RUN set -eu; \
     systemd \
     dbus \
     openssh-client \
-    && rm -rf /var/lib/apt/lists/*
+    nginx \
+    jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /dev/null /etc/systemd/system/nginx.service
 
 # The node's docker: the newest release unless DOCKER_VERSION names one, as apt
 # spells it (5:27.5.1-1~ubuntu.24.04~noble), for a run against an older docker.
