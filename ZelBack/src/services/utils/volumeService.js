@@ -784,6 +784,40 @@ async function getComponentAppIdsFromVolumeFiles(appName) {
   return { appIds: [...appIds], conclusive };
 }
 
+// A volume is built whole beside the name it is used under and moved there
+// once finished, so an image under its own name is always a finished one.
+// These name the image while it is built and the folder its contents are
+// prepared in.
+const UNFINISHED_IMAGE_SUFFIX = '.partial';
+const STAGED_CONTENTS_SUFFIX = '.contents';
+
+function unfinishedImagePath(volumeFile) {
+  return `${volumeFile}${UNFINISHED_IMAGE_SUFFIX}`;
+}
+
+function stagedContentsPath(volumeFile) {
+  return `${volumeFile}${STAGED_CONTENTS_SUFFIX}`;
+}
+
+/**
+ * Deletes what an unfinished build of a component's volume left, on every disk
+ * a volume can be built on. Nothing under the image's own name is touched.
+ * @param {string} appId Docker app id.
+ * @returns {Promise<void>}
+ */
+async function removeUnfinishedVolume(appId) {
+  const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
+  try {
+    (await eligibleHostMounts()).forEach((mount) => dirs.add(mount.target));
+  } catch (error) {
+    log.warn(`removeUnfinishedVolume - findmnt failed (${error.message}), so only the appvolumes locations are cleared for ${appId}`);
+  }
+  const volumeFiles = [...dirs].map((dir) => path.join(dir, `${appId}FLUXFSVOL`));
+  const paths = volumeFiles.flatMap((volumeFile) => [unfinishedImagePath(volumeFile), stagedContentsPath(volumeFile)]);
+  const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', ...paths], logError: false });
+  if (removed.error) log.warn(`removeUnfinishedVolume - ${appId}'s unfinished volume could not be removed: ${removed.error.message}`);
+}
+
 /**
  * Whether FluxOS owes the component a new volume, or null when that cannot be read.
  * @param {string} appId Docker app id.
@@ -1246,4 +1280,7 @@ module.exports = {
   recordVolumeImage,
   getComponentAppIdsFromVolumeFiles,
   ensureAppVolumeMounted,
+  unfinishedImagePath,
+  stagedContentsPath,
+  removeUnfinishedVolume,
 };

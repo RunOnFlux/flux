@@ -152,6 +152,7 @@ describe('appUninstaller tests', () => {
 
     volumeServiceStub = {
       getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }),
+      removeUnfinishedVolume: sinon.stub().resolves(),
       isPathMounted: sinon.stub().resolves(false),
     };
 
@@ -746,7 +747,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -823,7 +824,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -909,7 +910,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -1059,7 +1060,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }),

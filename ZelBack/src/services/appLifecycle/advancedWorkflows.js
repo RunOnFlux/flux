@@ -556,6 +556,76 @@ async function checkAndRemoveEnterpriseAppsOnNonArcane() {
 // These are now managed through the globalState module
 
 /**
+ * Prepares in a folder what a component's new volume holds: appdata, the
+ * directories and files its other mounts name, every one of them open to any
+ * container user, and for a synced component syncthing's folder marker and the
+ * ignore file its first scan reads.
+ * @param {object} appSpecifications - The component's specification.
+ * @param {string} contentsDir - The folder, which must not exist.
+ * @param {object} res - Response object for streaming
+ * @returns {Promise<void>}
+ */
+async function stageVolumeContents(appSpecifications, contentsDir, res) {
+  const tell = (status) => {
+    log.info({ status });
+    if (res) {
+      res.write(serviceHelper.ensureString({ status }));
+      if (res.flush) res.flush();
+    }
+  };
+  tell('Making application data directories and files...');
+  // eslint-disable-next-line global-require
+  const mountParser = require('../utils/mountParser');
+  const parsedMounts = mountParser.parseContainerData(appSpecifications.containerData);
+  const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
+
+  await execAsRoot('mkdir', ['-p', path.join(contentsDir, 'appdata')]);
+  await execAsRoot('chmod', ['777', contentsDir, path.join(contentsDir, 'appdata')]);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const pathInfo of requiredPaths) {
+    if (pathInfo.name !== 'appdata') {
+      const localPath = path.join(contentsDir, pathInfo.name);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot(pathInfo.isFile ? 'touch' : 'mkdir', pathInfo.isFile ? [localPath] : ['-p', localPath]);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('chmod', ['777', localPath]);
+    }
+  }
+
+  // Syncthing is configured once for the whole volume, from the primary mount's flags.
+  const primaryFlags = mountParser.getPrimaryFlags(parsedMounts);
+  if (primaryFlags.includes('r') || primaryFlags.includes('g') || primaryFlags.includes('s')) {
+    // The marker is inside the volume, never on the bare mountpoint: it is
+    // syncthing's guard against syncing an unmounted folder.
+    await execAsRoot('mkdir', ['-p', path.join(contentsDir, SYNCTHING_FOLDER_MARKER)]);
+    // Present before the folder is ever handed to syncthing, because its first
+    // scan indexes whatever it finds: an ml: directory populated before the
+    // first converge pass would be replicated once, and unwinding that costs a
+    // db/revert.
+    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts));
+    await fs.promises.writeFile(path.join(contentsDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
+  }
+  tell('Application data directories and files created');
+}
+
+/**
+ * Opens a volume image's top folder to any container user, as its other
+ * folders are. mke2fs leaves it at its own default whatever the folder it was
+ * filled from.
+ * @param {string} imageFile - The image, not mounted.
+ * @returns {Promise<void>}
+ * @throws when the folder is not open afterwards.
+ */
+async function openVolumeRoot(imageFile) {
+  // debugfs answers 0 whether or not its request took, so the mode is read back.
+  await execAsRoot('debugfs', ['-w', '-R', 'set_inode_field / mode 040777', imageFile]);
+  const stat = await serviceHelper.runCommand('debugfs', { runAsRoot: true, params: ['-R', 'stat /', imageFile], logError: false });
+  if (!/Mode:\s+0?777\b/.test(String(stat.stdout || ''))) {
+    throw new Error(`The top folder of ${imageFile} could not be opened to container users`);
+  }
+}
+
+/**
  * Create app volume with space checking
  * @param {object} appSpecifications - App specifications
  * @param {string} appName - Application name
@@ -635,6 +705,13 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     if (res.flush) res.flush();
   }
 
+  // The image is built whole under its build name, its contents prepared in a
+  // folder beside it and written in as it is formatted, and moved to its own
+  // name once finished: an image under its own name is always a finished one.
+  // Until it is moved and recorded the volume is owed, so a build that stops
+  // anywhere short of that is made again.
+  let unfinishedFile = null;
+  let contentsDir = null;
   try {
     const allocateSpace = {
       status: 'Allocating space...',
@@ -652,6 +729,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       await execAsRoot('mkdir', ['-p', appVolumesPath]);
       volumeFile = path.join(appVolumesPath, `${appId}FLUXFSVOL`);
     }
+    unfinishedFile = volumeService.unfinishedImagePath(volumeFile);
+    contentsDir = volumeService.stagedContentsPath(volumeFile);
 
     // A volume being created is by definition not synced, so any surviving
     // receiveOnlySyncthingAppsCache entry for this component describes a dead
@@ -670,9 +749,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // replaced and can win the election for a volume that is about to be empty.
     folderStates.recreated(appId);
     globalState.seedMarks.delete(appId);
-    // An image a creation left before it was formatted is FluxOS's own, and would
-    // be left on disk by one made elsewhere. The volume is owed from here until
-    // its image is recorded, so a creation that stops part way is made again.
+    // An owed volume holds no data: an image under its name - one moved into
+    // place and not yet recorded - is FluxOS's own, and is made again.
     if (await appsRuntimeState.isVolumeOwed(appId)) {
       const leftover = await volumeService.getVolumeFilePath(appId);
       if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
@@ -680,7 +758,9 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       }
     }
     await appsRuntimeState.setVolumeOwed(appId);
-    await execAsRoot('fallocate', ['-l', `${appSpecifications.hdd}G`, volumeFile]);
+    await volumeService.removeUnfinishedVolume(appId);
+    await execAsRoot('rm', ['-rf', unfinishedFile, contentsDir]);
+    await execAsRoot('fallocate', ['-l', `${appSpecifications.hdd}G`, unfinishedFile]);
     const allocateSpace2 = {
       status: 'Space allocated',
     };
@@ -689,6 +769,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(allocateSpace2));
       if (res.flush) res.flush();
     }
+
+    await stageVolumeContents(appSpecifications, contentsDir, res);
 
     const makeFilesystem = {
       status: 'Creating filesystem...',
@@ -704,10 +786,9 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // tell this image from a file somebody else left under the same name.
     const volumeFsUuid = crypto.randomUUID();
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_FORMAT, appName);
-    await execAsRoot('mke2fs', ['-t', 'ext4', '-U', volumeFsUuid, volumeFile]);
-    await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
-    // an unfinished restore describes the data on the volume this one replaces
-    if (await appsRuntimeState.isRestoreUnfinished(appId)) await appsRuntimeState.setRestoreUnfinished(appId, false);
+    await execAsRoot('mke2fs', ['-t', 'ext4', '-U', volumeFsUuid, '-d', contentsDir, unfinishedFile]);
+    await openVolumeRoot(unfinishedFile);
+    await execAsRoot('rm', ['-rf', contentsDir]);
     const makeFilesystem2 = {
       status: 'Filesystem created',
     };
@@ -716,6 +797,13 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(makeFilesystem2));
       if (res.flush) res.flush();
     }
+
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_COMMIT, appName);
+    await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
+    unfinishedFile = null;
+    await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
+    // an unfinished restore describes the data on the volume this one replaces
+    if (await appsRuntimeState.isRestoreUnfinished(appId)) await appsRuntimeState.setRestoreUnfinished(appId, false);
 
     const makeDirectory = {
       status: 'Making directory...',
@@ -772,238 +860,18 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       if (res.flush) res.flush();
     }
 
-    // Create the appdata directory first (required for all apps)
-    const makeAppDataDir = {
-      status: 'Creating appdata directory...',
-    };
-    log.info(makeAppDataDir);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeAppDataDir));
-      if (res.flush) res.flush();
-    }
-    await execAsRoot('mkdir', ['-p', path.join(appDir, 'appdata')]);
-    const makeAppDataDir2 = {
-      status: 'Appdata directory created',
-    };
-    log.info(makeAppDataDir2);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeAppDataDir2));
-      if (res.flush) res.flush();
-    }
-
-    const makeDirectoryB = {
-      status: 'Making application data directories and files...',
-    };
-    log.info(makeDirectoryB);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectoryB));
-      if (res.flush) res.flush();
-    }
-
-    // Parse containerData to get all required local paths
-    // eslint-disable-next-line global-require
-    const mountParser = require('../utils/mountParser');
-    let parsedMounts;
-    try {
-      parsedMounts = mountParser.parseContainerData(appSpecifications.containerData);
-    } catch (error) {
-      log.error(`Failed to parse containerData: ${error.message}`);
-      throw error;
-    }
-
-    const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
-    log.info(`Creating ${requiredPaths.length} local path(s) for ${appId}`);
-
-    // Create all required directories and files (appdata and additional mounts at same level)
-    // eslint-disable-next-line no-restricted-syntax
-    for (const pathInfo of requiredPaths) {
-      // Skip appdata itself as it's already created above
-      if (pathInfo.name === 'appdata') {
-        continue; // eslint-disable-line no-continue
-      }
-
-      if (pathInfo.isFile) {
-        // For file mounts, create file directly with 777 permissions
-        // This allows any container user to write to the file
-        // File will be bind-mounted directly to the container
-
-        const createFileStatus = {
-          status: `Creating file mount: ${pathInfo.name}...`,
-        };
-        log.info(createFileStatus);
-        if (res) {
-          res.write(serviceHelper.ensureString(createFileStatus));
-          if (res.flush) res.flush();
-        }
-
-        // Create file directly at same level as appdata with 777 permissions
-        const filePath = path.join(appDir, pathInfo.name);
-        // eslint-disable-next-line no-await-in-loop
-        await execAsRoot('touch', [filePath]);
-        // eslint-disable-next-line no-await-in-loop
-        await execAsRoot('chmod', ['777', filePath]);
-
-        log.info(`File mount created with 777 permissions: ${pathInfo.name}`);
-
-        const createFileStatus2 = {
-          status: `File mount created: ${pathInfo.name}`,
-        };
-        log.info(createFileStatus2);
-        if (res) {
-          res.write(serviceHelper.ensureString(createFileStatus2));
-          if (res.flush) res.flush();
-        }
-      } else {
-        // Create a directory at same level as appdata
-        const createDirStatus = {
-          status: `Creating directory: ${pathInfo.name}...`,
-        };
-        log.info(createDirStatus);
-        if (res) {
-          res.write(serviceHelper.ensureString(createDirStatus));
-          if (res.flush) res.flush();
-        }
-        // eslint-disable-next-line no-await-in-loop
-        await execAsRoot('mkdir', ['-p', path.join(appDir, pathInfo.name)]);
-        const createDirStatus2 = {
-          status: `Directory created: ${pathInfo.name}`,
-        };
-        log.info(createDirStatus2);
-        if (res) {
-          res.write(serviceHelper.ensureString(createDirStatus2));
-          if (res.flush) res.flush();
-        }
-      }
-    }
-
-    const makeDirectoryB2 = {
-      status: 'Application data directories and files created',
-    };
-    log.info(makeDirectoryB2);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectoryB2));
-      if (res.flush) res.flush();
-    }
-
-    const permissionsDirectory = {
-      status: 'Adjusting permissions...',
-    };
-    log.info(permissionsDirectory);
-    if (res) {
-      res.write(serviceHelper.ensureString(permissionsDirectory));
-      if (res.flush) res.flush();
-    }
-    await execAsRoot('chmod', ['777', appDir]);
-    await execAsRoot('chmod', ['777', path.join(appDir, 'appdata')]);
-
-    // Set permissions for all created paths (appdata and additional mounts at same level)
-    // eslint-disable-next-line no-restricted-syntax
-    for (const pathInfo of requiredPaths) {
-      // Skip appdata itself as it's already handled above
-      if (pathInfo.name === 'appdata') {
-        continue; // eslint-disable-line no-continue
-      }
-      // eslint-disable-next-line no-await-in-loop
-      await execAsRoot('chmod', ['777', path.join(appDir, pathInfo.name)]);
-    }
-    const permissionsDirectory2 = {
-      status: 'Permissions adjusted',
-    };
-    log.info(permissionsDirectory2);
-    if (res) {
-      res.write(serviceHelper.ensureString(permissionsDirectory2));
-      if (res.flush) res.flush();
-    }
-
-    // Check if primary mount has syncthing flags (r:, g:, or s:)
-    // Syncthing is configured ONCE for the entire appdata folder based on primary mount flags only
-    const primaryFlags = mountParser.getPrimaryFlags(parsedMounts);
-    const hasSyncthingFlag = primaryFlags.includes('r') || primaryFlags.includes('g') || primaryFlags.includes('s');
-
-    if (hasSyncthingFlag) {
-      const stFolderCreation = {
-        status: 'Creating .stfolder for syncthing...',
-      };
-      log.info(stFolderCreation);
-      if (res) {
-        res.write(serviceHelper.ensureString(stFolderCreation));
-        if (res.flush) res.flush();
-      }
-      // Create .stfolder in parent directory for syncthing (not inside appdata).
-      // The marker lives INSIDE the mounted volume, never on the bare
-      // mountpoint - it is syncthing's own guard against syncing an unmounted
-      // dir, and the immutable bare mountpoint guarantees it can never be
-      // recreated there.
-      await execAsRoot('mkdir', ['-p', path.join(appDir, SYNCTHING_FOLDER_MARKER)]);
-      const stFolderCreation2 = {
-        status: '.stfolder created',
-      };
-      log.info(stFolderCreation2);
-      if (res) {
-        res.write(serviceHelper.ensureString(stFolderCreation2));
-        if (res.flush) res.flush();
-      }
-
-      // Create .stignore with the FluxOS policy lines - what keeps backup and
-      // an operation's staging off the network - plus the directories this spec
-      // declared local with ml: (in parent directory; the app dir is 777 by now
-      // so no elevation is needed).
-      //
-      // Written HERE, before the folder is ever handed to syncthing, because the
-      // first scan indexes whatever it finds: an ml: directory populated between
-      // registration and the first converge pass would be replicated once before
-      // any later ignore could stop it, and unwinding that costs a db/revert.
-      const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts));
-      await fs.promises.writeFile(path.join(appDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
-      const stiFileCreation = {
-        status: '.stignore created',
-      };
-      log.info(stiFileCreation);
-      if (res) {
-        res.write(serviceHelper.ensureString(stiFileCreation));
-        if (res.flush) res.flush();
-      }
-    }
-
     // No @reboot crontab entry: remounting after reboot is owned by FluxOS
     // itself (startup mount pass + reconciler), which re-asserts the mount as
     // desired state instead of depending on an unreconciled crontab line.
     const message = messageHelper.createSuccessMessage('Flux App volume creation completed.');
     return message;
   } catch (error) {
-    clearInterval(global.allocationInterval);
-    clearInterval(global.verificationInterval);
-    // delete allocation, then uninstall as cron may not have been set
-    const cleaningRemoval = {
-      status: 'ERROR OCCURED: Pre-removal cleaning...',
-    };
-    log.info(cleaningRemoval);
-    if (res) {
-      res.write(serviceHelper.ensureString(cleaningRemoval));
-      if (res.flush) res.flush();
-    }
-    const appDir = path.join(appsFolder, appId);
-    // Unmount the volume if it's mounted (failure = was not mounted, fine)
-    const unmount = await serviceHelper.runCommand('umount', {
-      runAsRoot: true, hostMountNamespace: true, params: [appDir], logError: false,
-    });
-    if (unmount.error) {
-      log.warn('Volume not mounted or already unmounted during cleanup');
-    }
-    const volumeFile = useThisVolume.mount === '/'
-      ? path.join(appVolumesPath, `${appId}FLUXFSVOL`)
-      : path.join(useThisVolume.mount, `${appId}FLUXFSVOL`);
-    await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', volumeFile] });
-    // clear the immutable flag set before mounting, or the removal fails
-    await serviceHelper.runCommand('chattr', { runAsRoot: true, params: ['-i', appDir], logError: false });
-    await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', appDir] });
-    const aloocationRemoval2 = {
-      status: 'Pre-removal cleaning completed. Forcing removal.',
-    };
-    log.info(aloocationRemoval2);
-    if (res) {
-      res.write(serviceHelper.ensureString(aloocationRemoval2));
-      if (res.flush) res.flush();
+    // Only what was not finished is removed. A volume moved to its own name is
+    // the component's, and the reconciler mounts it.
+    const unfinished = [unfinishedFile, contentsDir].filter(Boolean);
+    if (unfinished.length) {
+      const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', ...unfinished], logError: false });
+      if (removed.error) log.warn(`createAppVolume - ${appId}'s unfinished volume could not be removed: ${removed.error.message}`);
     }
     throw error;
   }

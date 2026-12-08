@@ -683,6 +683,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
 
   // Clean up volume path
   await cleanupVolumePath(volume.volumePath, `component ${componentName}`, res, volume.conclusive);
+  await volumeService.removeUnfinishedVolume(appId);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
@@ -840,6 +841,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
 
   // Clean up volume path
   await cleanupVolumePath(volume.volumePath, appName, res, volume.conclusive);
+  await volumeService.removeUnfinishedVolume(appId);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {

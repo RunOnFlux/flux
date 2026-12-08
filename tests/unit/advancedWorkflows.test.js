@@ -4993,8 +4993,12 @@ describe('advancedWorkflows tests', () => {
 
   describe('createAppVolume synced-mark invalidation', () => {
     const identifier = 'fluxfrontend_TestApp';
-    const component = { name: 'frontend', hdd: 1 };
+    const component = { name: 'frontend', hdd: 1, containerData: '/data' };
+    const volumeFile = '/dat/fluxfrontend_TestAppFLUXFSVOL';
     let volGlobalState;
+    // Every command succeeds, and the volume's top folder reads back open.
+    const commandsSucceed = async (cmd, { params = [] } = {}) => (
+      cmd === 'debugfs' && params[0] === '-R' ? { stdout: 'Inode: 2   Type: directory    Mode:  0777   Flags: 0x80000\n' } : {});
 
     const armSyncedMark = () => {
       volGlobalState.receiveOnlySyncthingAppsCache.set(identifier, {
@@ -5028,6 +5032,7 @@ describe('advancedWorkflows tests', () => {
         },
       ];
       sinon.stub(volumeService, 'placementVolumesInGib').resolves(oneDisk);
+      sinon.stub(volumeService, 'removeUnfinishedVolume').resolves();
       sinon.stub(appsRuntimeState, 'isVolumeOwed').resolves(false);
       sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
     });
@@ -5097,6 +5102,83 @@ describe('advancedWorkflows tests', () => {
 
         expect(removedBeforeAllocation()).to.equal(false);
       });
+
+    });
+
+    // The image is built under its build name and moved to its own name only
+    // once it is made, so an image under its own name is always a finished one.
+    describe('the image it builds', () => {
+      const unfinishedFile = `${volumeFile}.partial`;
+      const contentsDir = `${volumeFile}.contents`;
+      let commands;
+      let recorded;
+
+      beforeEach(() => {
+        const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
+        sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
+        const svcHelper = require('../../ZelBack/src/services/serviceHelper');
+        commands = sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
+        // eslint-disable-next-line global-require
+        const volSvc = require('../../ZelBack/src/services/utils/volumeService');
+        recorded = sinon.stub(volSvc, 'recordNewVolumeImage').resolves();
+        sinon.stub(volSvc, 'useDirectIo').resolves();
+      });
+
+      const create = () => advancedWorkflows.createAppVolume(component, 'TestApp', true, null).then(() => null, (error) => error);
+      const call = (cmd, predicate = () => true) => commands.getCalls().find((c) => c.args[0] === cmd && predicate(c.args[1].params));
+      const removes = (target) => (c) => c.args[0] === 'rm' && c.args[1].params.includes(target);
+      const failAt = (failing) => commands.callsFake(async (cmd, opts) => (
+        cmd === failing ? { error: new Error(`${failing} failed`) } : commandsSucceed(cmd, opts)));
+
+      it('formats the image under its build name, filled from its prepared contents', async () => {
+        expect(await create()).to.equal(null);
+
+        const mke2fs = call('mke2fs');
+        expect(mke2fs.args[1].params.slice(-3)).to.deep.equal(['-d', contentsDir, unfinishedFile]);
+        expect(call('fallocate').args[1].params).to.include(unfinishedFile);
+        expect(call('mkdir', (params) => params.includes(`${contentsDir}/appdata`)), 'appdata was not prepared').to.not.equal(undefined);
+      });
+
+      it('moves the image to its own name once it is made, then records it', async () => {
+        expect(await create()).to.equal(null);
+
+        const moved = call('mv');
+        expect(moved.args[1].params).to.deep.equal(['-f', unfinishedFile, volumeFile]);
+        expect(moved.calledAfter(call('mke2fs'))).to.equal(true);
+        sinon.assert.calledOnceWithMatch(recorded, identifier, volumeFile);
+        expect(recorded.firstCall.calledAfter(moved)).to.equal(true);
+        expect(call('mount').args[1].params).to.include(volumeFile);
+      });
+
+      it('leaves the volume owed and removes only its unfinished build when the build fails', async () => {
+        failAt('mke2fs');
+
+        expect((await create())?.message).to.equal('mke2fs failed');
+
+        expect(call('mv'), 'an unfinished image was moved to its own name').to.equal(undefined);
+        sinon.assert.notCalled(recorded);
+        sinon.assert.calledOnce(appsRuntimeState.setVolumeOwed);
+        const cleanup = commands.getCalls().filter(removes(unfinishedFile)).pop();
+        expect(cleanup.args[1].params).to.include(contentsDir);
+        expect(commands.getCalls().some(removes(volumeFile)), 'an image under its own name was removed').to.equal(false);
+      });
+
+      it('moves no image whose top folder could not be opened', async () => {
+        commands.callsFake(async (cmd, opts) => (cmd === 'debugfs' && opts.params[0] === '-R'
+          ? { stdout: 'Inode: 2   Type: directory    Mode:  0755   Flags: 0x80000\n' } : commandsSucceed(cmd, opts)));
+
+        expect((await create())?.message).to.match(/could not be opened/);
+        expect(call('mv')).to.equal(undefined);
+      });
+
+      it('leaves a moved image in place when its mount fails', async () => {
+        failAt('mount');
+
+        expect((await create())?.message).to.equal('mount failed');
+
+        sinon.assert.calledOnce(recorded);
+        expect(commands.getCalls().some(removes(volumeFile)), 'the finished volume was removed').to.equal(false);
+      });
     });
 
     it('seeds .stignore from the spec, at volume creation', async () => {
@@ -5137,7 +5219,7 @@ describe('advancedWorkflows tests', () => {
       const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
       sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
-      sinon.stub(svcHelper, 'runCommand').resolves({});
+      sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
       // eslint-disable-next-line global-require
       const volSvc = require('../../ZelBack/src/services/utils/volumeService');
       sinon.stub(volSvc, 'recordNewVolumeImage').resolves();
@@ -5184,9 +5266,9 @@ describe('advancedWorkflows tests', () => {
       const volumeService = require('../../ZelBack/src/services/utils/volumeService');
       const record = sinon.stub(volumeService, 'recordNewVolumeImage').resolves();
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
-      // let the filesystem be made, then stop before anything mounts it
-      const runCommand = sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (
-        cmd === 'mkdir' ? { error: new Error('stopped after the filesystem') } : {}));
+      // let the volume be made and moved into place, then stop before anything mounts it
+      const runCommand = sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd, opts) => (
+        cmd === 'mount' ? { error: new Error('stopped after the filesystem') } : commandsSucceed(cmd, opts)));
 
       let thrown = null;
       try {
@@ -5205,8 +5287,8 @@ describe('advancedWorkflows tests', () => {
       expect(stampAt, 'the filesystem was created without a stamp').to.be.greaterThan(-1);
       const uuid = params[stampAt + 1];
       expect(uuid).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-      // the image path is the last argument to mke2fs, and it is what is recorded
-      sinon.assert.calledWith(record, identifier, params[params.length - 1], uuid);
+      // the image is recorded under its own name, with the stamp it was made with
+      sinon.assert.calledWith(record, identifier, volumeFile, uuid);
     });
 
     // The volume has been reformatted under a new stamp by this point, so a
@@ -5220,7 +5302,7 @@ describe('advancedWorkflows tests', () => {
       const volumeService = require('../../ZelBack/src/services/utils/volumeService');
       sinon.stub(volumeService, 'recordNewVolumeImage').rejects(new Error('mongo unavailable'));
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
-      sinon.stub(svcHelper, 'runCommand').resolves({ error: null, stdout: '', stderr: '' });
+      sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
 
       let thrown = null;
       try {
@@ -5317,7 +5399,7 @@ describe('advancedWorkflows tests', () => {
     // 60 and extrahdd is 20, so with 100 GiB already used the reserve floors
     // at extrahdd, 20. An app asking for 1 GiB is placed on a volume only
     // where available > 1 + 20.
-    const component = { name: 'frontend', hdd: 1 };
+    const component = { name: 'frontend', hdd: 1, containerData: '/data' };
 
     const withVolume = (availableGib) => {
       sinon.stub(hwRequirements, 'getNodeSpecs').resolves({ ssdStorage: 10000 });
@@ -5329,6 +5411,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(volumeService, 'placementVolumesInGib').resolves([{
         filesystem: '/dev/sda1', mount: '/dat', size: 1000, used: 100, available: availableGib,
       }]);
+      sinon.stub(volumeService, 'removeUnfinishedVolume').resolves();
       // eslint-disable-next-line global-require
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
       sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (

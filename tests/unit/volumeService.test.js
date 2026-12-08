@@ -106,6 +106,32 @@ describe('volumeService tests', () => {
     .map((p, i) => `${400 + i} 29 7:${i} / ${p} rw,relatime shared:${i} - ext4 /dev/loop${i} rw`)
     .join('\n');
 
+  describe('removeUnfinishedVolume', () => {
+    const row = (target) => ({
+      source: '/dev/sdb1', target, fstype: 'ext4', sizeBytes: 1e12, usedBytes: 0, availableBytes: 1e12,
+    });
+
+    it('removes the build name and prepared contents on every disk a volume can be built on, and nothing under the image\'s own name', async () => {
+      deviceHelperStub.listMountedFilesystems.resolves([row('/dat')]);
+
+      await volumeService.removeUnfinishedVolume('fluxdb_app');
+
+      const removed = callsFor('rm').flatMap((c) => c.args[1].params).filter((param) => param !== '-rf');
+      const expected = [APP_VOLUMES, LEGACY_APP_VOLUMES, '/dat'].flatMap((dir) => [
+        `${dir}/fluxdb_appFLUXFSVOL.partial`, `${dir}/fluxdb_appFLUXFSVOL.contents`]);
+      expect(removed).to.have.members(expected);
+    });
+
+    it('still clears the appvolumes locations when the mount table cannot be read', async () => {
+      deviceHelperStub.listMountedFilesystems.rejects(new Error('findmnt failed'));
+
+      await volumeService.removeUnfinishedVolume('fluxdb_app');
+
+      const removed = callsFor('rm').flatMap((c) => c.args[1].params);
+      expect(removed).to.include(`${APP_VOLUMES}/fluxdb_appFLUXFSVOL.partial`);
+    });
+  });
+
   describe('isPathMounted tests', () => {
     it('should return true when mountinfo lists the path as a mount point', async () => {
       fsStub.promises.readFile.resolves(mountinfoWith('/dat', '/some/dir'));
