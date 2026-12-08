@@ -42,7 +42,11 @@ describe('a node whose api port moves away and back', function () {
 
   before(async function () {
     this.timeout(600000);
-    env = await createTestEnv({ hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT] });
+    // Reconfirmed at production's cadence: a confirmation to another address is taken
+    // five blocks after the node's last, so a fleet reconfirming every block takes none.
+    env = await createTestEnv({
+      hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], confirmationIntervalBlocks: 600,
+    });
     await bootAndPeer(env);
     await node(SUBJECT).waitForEvent('ownAddress:known', (d) => d.address === at(HOME_PORT), 120000);
     await waitListedAt(HOME_PORT, 'the chain lists the subject at its first port');
