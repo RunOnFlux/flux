@@ -1712,12 +1712,12 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
       log.warn(`Beginning Hard Redeployment of component ${fullComponentName}...`);
       log.warn(`REMOVAL REASON: Hard redeploy initiated - ${fullComponentName} being removed as part of hard redeploy process (hardRedeployComponent)`);
 
+      // Owed from before it comes down: a reinstall that does not finish leaves
+      // it to the reconciler, which installs it on a new volume.
+      await appsRuntimeState.setVolumeOwed(fullComponentName);
       // same contract as the soft path above: bare app name, real docker id
       await appUninstaller.hardUninstallComponent(appName, dockerService.getAppIdentifier(fullComponentName), componentSpec, res, stopAppMonitoring, false);
       componentRemoved = true;
-      // Its volume is gone and owed: a reinstall that does not finish leaves it to
-      // the reconciler, which installs it on a new one.
-      await appsRuntimeState.setVolumeOwed(fullComponentName);
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} removed. Awaiting installation...`);
       log.info(appRedeployResponse);
@@ -4511,6 +4511,10 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         } else {
           log.warn(`Beginning Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           log.warn(`REMOVAL REASON: Hard redeployment (component) - ${appComponent.name}_${appSpecifications.name} HDD changed from ${installedComponent.hdd} to ${appComponent.hdd}`);
+          // Owed from before it comes down: whatever becomes of the update, the
+          // reconciler installs it again on a new volume.
+          // eslint-disable-next-line no-await-in-loop
+          await appsRuntimeState.setVolumeOwed(`${appComponent.name}_${appSpecifications.name}`);
           // eslint-disable-next-line no-await-in-loop
           await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} removed. Awaiting installation...`);

@@ -7279,7 +7279,7 @@ describe('advancedWorkflows tests', () => {
       );
     });
 
-    it('hard redeploy owes the component a new volume once it has taken it down, before reinstalling it', async () => {
+    it('hard redeploy owes the component a new volume from before it takes it down', async () => {
       const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
       sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       const { setVolumeOwed } = appsRuntimeState;
@@ -7287,17 +7287,7 @@ describe('advancedWorkflows tests', () => {
       await advancedWorkflows.hardRedeployComponent('myapp', 'web', null);
 
       sinon.assert.calledOnceWithExactly(setVolumeOwed, 'web_myapp');
-      sinon.assert.callOrder(hardUninstallComponent, setVolumeOwed, appInstaller.registerAppLocally);
-    });
-
-    it('hard redeploy owes nothing for a component it did not take down', async () => {
-      sinon.stub(appUninstaller, 'hardUninstallComponent').rejects(new Error('container could not be removed'));
-      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-      const { setVolumeOwed } = appsRuntimeState;
-
-      await advancedWorkflows.hardRedeployComponent('myapp', 'web', null).catch(() => {});
-
-      sinon.assert.notCalled(setVolumeOwed);
+      sinon.assert.callOrder(setVolumeOwed, hardUninstallComponent, appInstaller.registerAppLocally);
     });
 
     // Every install waits until the node knows whether it maps its ports through UPnP; a redeploy
@@ -8169,15 +8159,16 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow, registerAppLocally);
       });
 
-      it('owes a new volume to a component whose disk changes once its old one is gone, and none to one it drops', async () => {
+      it('owes a new volume to a component whose disk changes from before its old one comes down, and none to one it drops', async () => {
         update(v8([web, db], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.calledOnceWithExactly(appsRuntimeState.setVolumeOwed, 'web_myapp');
+        sinon.assert.alwaysCalledWithExactly(appsRuntimeState.setVolumeOwed, 'web_myapp');
         expect(hardUninstallComponent.callCount, 'fixture: both components were taken down').to.equal(2);
-        sinon.assert.callOrder(hardUninstallComponent, appsRuntimeState.setVolumeOwed, replaceRow);
-        expect(hardUninstallComponent.lastCall.calledBefore(appsRuntimeState.setVolumeOwed.firstCall)).to.equal(true);
+        const webTakenDown = hardUninstallComponent.getCalls().find((call) => call.args[1] === 'fluxweb_myapp');
+        expect(appsRuntimeState.setVolumeOwed.firstCall.calledBefore(webTakenDown), 'web came down before its volume was owed').to.equal(true);
+        sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow);
       });
 
       it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
