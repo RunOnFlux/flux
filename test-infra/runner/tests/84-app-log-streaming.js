@@ -31,7 +31,9 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { listAppContainers, getAppContainerId, execInContainer } from '../framework/container.js';
+import {
+  listAppContainers, getAppContainerId, execInContainer, restartDockerd,
+} from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { authenticate } from '../auth.js';
@@ -788,5 +790,38 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100`, auth.zelidauth);
     expect(body.cursor, 'the poll stopped handing back a position').to.be.a('string');
     expect(body.skipped, 'a first-time reader was told it skipped lines').to.not.be.true;
+  });
+
+  // Last: it takes the node's docker down under everything that follows it.
+  it('tells a viewer and a reader when the node\'s docker goes away, and the reader goes on into the run that follows', async function () {
+    this.timeout(300000);
+
+    const viewer = watch();
+    await viewer.ready;
+    const first = await holder.getAuthed(`/apps/applogpolling/${identifier}/100`, auth.zelidauth);
+    let { cursor } = first;
+
+    await restartDockerd(holder.container);
+    const cameBack = Date.now();
+    await waitFor(
+      async () => viewer.ended || viewer.errors.length > 0,
+      { timeout: 60000, interval: 500, label: 'the viewer was told its container went away' },
+    );
+    viewer.close();
+
+    // FluxOS starts the app again; the reader is answered throughout, and once the
+    // container runs again its new run reaches the reader.
+    // The first line of a run docker stamped after it came back. Node and runner
+    // share the host's clock.
+    const runAfter = (line) => line.endsWith(' log line 1') && Date.parse(line.slice(0, line.indexOf(' '))) >= cameBack;
+    let reached = false;
+    await waitFor(async () => {
+      const query = `?cursor=${encodeURIComponent(cursor)}`;
+      const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100${query}`, auth.zelidauth);
+      if (body.status !== 'success') return false;
+      ({ cursor } = body);
+      reached = reached || body.logs.some(runAfter);
+      return reached;
+    }, { timeout: 180000, interval: 2000, label: 'the reader was handed the run after docker came back' });
   });
 });
