@@ -235,6 +235,7 @@ export function nodeClient(nodeNum) {
         'locations:moved',
         'messageCapability:changed',
         'networkstate:updated',
+        'networkstate:deferred',
         'orchestrator:started',
         'orchestrator:stateChanged',
         'app:installed',

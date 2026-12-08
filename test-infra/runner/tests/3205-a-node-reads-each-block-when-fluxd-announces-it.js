@@ -5,6 +5,9 @@
  * block it read and the node list follows it, and a node that missed announcements,
  * through a gap in their sequence or a restarted publisher, reads fluxd again.
  *
+ * A block that comes inside the node list's fetch interval is read when the interval
+ * ends, once for every block inside it, for the newest.
+ *
  * Every node polls fluxd's height, and its explorer polls that height, once every
  * POLL_MS, so a block read inside READ_MS of being made was read because it was
  * announced. Node 1 is told fluxd publishes both block topics, node 2 hashblock
@@ -110,6 +113,22 @@ describe('a node reads each block when fluxd announces it', function () {
       READ_MS + LIST_FETCH_INTERVAL_MS,
       { afterId: read.id },
     );
+  });
+
+  it('reads the node list once for blocks inside its fetch interval, for the newest of them', async function () {
+    this.timeout(60000);
+    const mark = node(HEIGHT_TOPIC).getLastEventId();
+    const { currentHeight: opening } = await advanceBlock();
+    const listed = await node(HEIGHT_TOPIC).waitForEvent('networkstate:updated', (d) => d.blockHeight === opening, READ_MS + LIST_FETCH_INTERVAL_MS, { afterId: mark });
+
+    // Both blocks are processed inside the interval that began with the read for `opening`.
+    const { currentHeight: first } = await advanceBlock();
+    await node(HEIGHT_TOPIC).waitForEvent('networkstate:deferred', (d) => d.blockHeight === first, READ_MS, { afterId: listed.id });
+    const { currentHeight: second } = await advanceBlock();
+    await node(HEIGHT_TOPIC).waitForEvent('networkstate:deferred', (d) => d.blockHeight === second, READ_MS, { afterId: listed.id });
+
+    const read = await node(HEIGHT_TOPIC).waitForEvent('networkstate:updated', () => true, READ_MS + LIST_FETCH_INTERVAL_MS, { afterId: listed.id });
+    expect(read.data.blockHeight).to.equal(second);
   });
 
   it('reads fluxd again when an announcement it should have had never came', async function () {
