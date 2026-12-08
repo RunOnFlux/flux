@@ -109,3 +109,27 @@ export async function moveProxiedApiPort(env, index, apiPort) {
   await setNodeAddress(client.ip, `${client.ip}:${apiPort}`, { scope: 'benchmark' });
   await client.followTo(client.ip, apiPort);
 }
+
+/**
+ * The address the chain lists a node at, as another node's node list holds it, ip:port:
+ * a bare IP is at 16127.
+ * @param {object} observer The client whose list is read.
+ * @param {string} ip The listed node's IP.
+ * @returns {Promise<string|null>}
+ */
+export async function listedAddressOf(observer, ip) {
+  const nodes = await observer.getNodeList();
+  const entry = nodes.find((n) => n.ip === ip || n.ip?.startsWith(`${ip}:`));
+  if (!entry) return null;
+  return entry.ip.includes(':') ? entry.ip : `${entry.ip}:16127`;
+}
+
+/**
+ * The address a node holds as its own, as /flux/info reports it. The route caches for
+ * 60 s: a wait on it outlasts that.
+ * @param {object} client
+ * @returns {Promise<string|null>}
+ */
+export async function ownAddressOf(client) {
+  return (await client.get('/flux/info')).data?.flux?.ip ?? null;
+}
