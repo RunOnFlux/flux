@@ -202,6 +202,7 @@ const appsRuntimeStateMock = {
   setRestoreUnfinished: sinon.stub().resolves(),
   unfinishedRestore: sinon.stub(),
   setRestoreScanned: sinon.stub().resolves(),
+  getVolumeImage: sinon.stub().resolves(null),
 };
 
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
@@ -232,6 +233,8 @@ describe('syncthingFolderStateMachine tests', () => {
     appsRuntimeStateMock.unfinishedRestore.reset();
     appsRuntimeStateMock.setRestoreScanned.reset();
     appsRuntimeStateMock.setRestoreScanned.resolves();
+    appsRuntimeStateMock.getVolumeImage.reset();
+    appsRuntimeStateMock.getVolumeImage.resolves(null);
     peerIdentityMock.reset();
     primaryRoleMock.holdAsStandby.resetHistory();
     peerComponentMock.componentStateOnPeers.reset();
@@ -4642,6 +4645,27 @@ describe('syncthingFolderStateMachine tests', () => {
 
       expect(result.isSafe).to.be.false;
       expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.calledWith(appTamperingDetectionServiceMock.recordEvent, 'test-app', 'mount_vanished');
+    });
+
+    it('records nothing when the base directory went with a volume FluxOS is deleting', async () => {
+      fsMock.promises.stat.rejects(new Error('ENOENT'));
+      appsRuntimeStateMock.getVolumeImage.withArgs('test-app').resolves({ path: '/dat/test-appFLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+
+      const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
+
+      expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
+    it('records nothing when whether FluxOS is deleting the volume cannot be read', async () => {
+      fsMock.promises.stat.rejects(new Error('ENOENT'));
+      appsRuntimeStateMock.getVolumeImage.withArgs('test-app').rejects(new Error('MongoNetworkError'));
+
+      const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
+
+      expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
     });
   });
 

@@ -92,6 +92,8 @@ describe('appUninstaller tests', () => {
   let messageStoreStub;
   let canSendMessagesStub;
   let runCommandStub;
+  let crontabStub;
+  let crontabJobs;
   let dockerServiceStub;
   let imageReaperStub;
   let runtimeStateStub;
@@ -154,6 +156,10 @@ describe('appUninstaller tests', () => {
     };
 
     runCommandStub = sinon.stub().resolves({ error: null, stdout: '', stderr: '' });
+    crontabJobs = [];
+    crontabStub = {
+      load: sinon.stub().callsFake((callback) => callback(null, { jobs: () => crontabJobs, remove: sinon.stub(), save: sinon.stub() })),
+    };
 
     imageReaperStub = { reclaimImages: sinon.stub().resolves({ removed: 1, kept: 0, deferred: 0 }) };
     runtimeStateStub = {
@@ -175,6 +181,7 @@ describe('appUninstaller tests', () => {
     };
 
     appUninstaller = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
+      crontab: crontabStub,
       './imageReaper': imageReaperStub,
       '../appManagement/appsRuntimeState': runtimeStateStub,
       '../appManagement/appPlacements': appPlacementsStub,
@@ -486,14 +493,30 @@ describe('appUninstaller tests', () => {
     const image = '/mnt/data/fluxdb_testappFLUXFSVOL';
     const rmOf = (path) => runCommandStub.getCalls().find((call) => call.args[0] === 'rm' && call.args[1].params.includes(path));
 
-    it('records the image deleted by FluxOS before it deletes it', async () => {
+    const firstOf = (command) => runCommandStub.getCalls().find((call) => call.args[0] === command);
+
+    it('records the image deleted by FluxOS before it takes any of the volume down', async () => {
       volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
 
       await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
 
       sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image);
       expect(rmOf(image), 'the image was deleted').to.exist;
-      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(rmOf(image))).to.be.true;
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount')), 'unmounted first').to.be.true;
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('rm')), 'deleted the mount directory first').to.be.true;
+    });
+
+    it('records an image only the crontab names', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: null, conclusive: true });
+      crontabJobs = [{
+        comment: () => 'fluxdb_testapp',
+        command: () => 'sudo mount -o loop /mnt/old/fluxdb_testappFLUXFSVOL /mnt/appdata/flux-apps/fluxdb_testapp',
+        isValid: () => true,
+      }];
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', '/mnt/old/fluxdb_testappFLUXFSVOL');
     });
 
     it('records it for an app with no components too', async () => {
@@ -502,7 +525,7 @@ describe('appUninstaller tests', () => {
       await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null);
 
       sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL');
-      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(rmOf('/mnt/data/fluxtestappFLUXFSVOL'))).to.be.true;
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount'))).to.be.true;
     });
 
     it('leaves the image and rejects when the mark cannot be written', async () => {
@@ -513,7 +536,8 @@ describe('appUninstaller tests', () => {
         .then(() => null, (error) => error);
 
       expect(outcome?.message).to.equal('db down');
-      expect(rmOf(image), 'deleted an image the record does not cover').to.equal(undefined);
+      expect(firstOf('umount'), 'unmounted a volume the record does not cover').to.equal(undefined);
+      expect(firstOf('rm'), 'deleted what the record does not cover').to.equal(undefined);
     });
 
     it('writes no mark when there is no image to delete', async () => {

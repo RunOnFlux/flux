@@ -787,14 +787,14 @@ async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
 
 /**
  * Records that FluxOS is deleting the component's volume image at this path: set
- * before the file is deleted, and cleared when an image is recorded for the
+ * before its mount, mount directory or file is taken down, and cleared when an image is recorded for the
  * component again or its record is removed. While it is set, the image's absence
  * is FluxOS's own and the record claims no stamp for anything at the path. It is
  * durable because a FluxOS restart can fall between the delete and the write that
  * ends the component's teardown.
  *
- * Rejects when the record cannot be written: a delete it cannot cover must not be
- * made.
+ * Rejects when the record cannot be written: a teardown it cannot cover must not
+ * be made.
  *
  * @param {string} identifier Component identifier or docker app id.
  * @param {string} volumeImagePath Absolute path of the image being deleted.

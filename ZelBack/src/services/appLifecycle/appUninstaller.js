@@ -486,11 +486,7 @@ async function cleanupCrontab(appId, res) {
 }
 
 /**
- * Clean up volume path. The image is recorded as deleted by FluxOS before it is
- * deleted (appsRuntimeState.setVolumeImageRemovedByFluxOs), so its absence is
- * never read as tampering; a record that cannot be written leaves the image and
- * rejects.
- * @param {string} appId - Docker app identifier of the component
+ * Clean up volume path
  * @param {string} volumepath - Volume path to clean
  * @param {string} entityName - Entity name for logging
  * @param {object} res - Response object for streaming
@@ -501,7 +497,7 @@ async function cleanupCrontab(appId, res) {
  *   search.
  * @returns {Promise<void>}
  */
-async function cleanupVolumePath(appId, volumepath, entityName, res, conclusive = true) {
+async function cleanupVolumePath(volumepath, entityName, res, conclusive = true) {
   if (!volumepath) {
     // Nothing to delete and nowhere left to look are different answers, and
     // only the first of them means the disk is clear. An image whose location
@@ -523,7 +519,6 @@ async function cleanupVolumePath(appId, volumepath, entityName, res, conclusive 
     if (res.flush) res.flush();
   }
 
-  await appsRuntimeState.setVolumeImageRemovedByFluxOs(appId, volumepath);
   // Passed as an argument rather than interpolated into a command string. The
   // path can come from the recorded image now, which reached this node as a
   // kernel string and went through the database - so whitespace in it would
@@ -548,6 +543,26 @@ async function cleanupVolumePath(appId, volumepath, entityName, res, conclusive 
     res.write(serviceHelper.ensureString({ status: `Volume of ${entityName} cleaned` }));
     if (res.flush) res.flush();
   }
+}
+
+/**
+ * Finds the image a hard uninstall deletes and records it as FluxOS's to delete
+ * (appsRuntimeState.setVolumeImageRemovedByFluxOs) before the mount, the mount
+ * directory or the image goes: a FluxOS restart part way through leaves an
+ * absence the record says FluxOS made, which is never read as tampering. The
+ * image is discovered deterministically; the crontab (legacy remount mechanism)
+ * is only cleaned up, never relied on - a missing entry used to orphan the image
+ * on disk. Rejects when the record cannot be written, with the volume untouched.
+ * @param {string} appId - Docker app identifier
+ * @param {object} res - Response object for streaming
+ * @returns {Promise<{volumePath: string|null, conclusive: boolean}>}
+ */
+async function volumeToRemove(appId, res) {
+  const discovered = await volumeService.getVolumeFilePath(appId);
+  const crontabVolume = await cleanupCrontab(appId, res);
+  const volumePath = discovered.path ?? crontabVolume;
+  if (volumePath) await appsRuntimeState.setVolumeImageRemovedByFluxOs(appId, volumePath);
+  return { volumePath, conclusive: discovered.conclusive };
 }
 
 /**
@@ -658,20 +673,16 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(componentSpecifications, appName, res, `component ${componentName}`);
 
+  const volume = await volumeToRemove(appId, res);
+
   // Unmount volume
   await unmountVolume(appId, `component ${componentName}`, res);
 
   // Clean up data
   await cleanupAppData(appId, `component ${componentName}`, res);
 
-  // The backing image is discovered deterministically; the crontab (legacy
-  // remount mechanism) is only cleaned up, never relied on - a missing entry
-  // used to orphan the image on disk.
-  const discovered = await volumeService.getVolumeFilePath(appId);
-  const crontabVolume = await cleanupCrontab(appId, res);
-
   // Clean up volume path
-  await cleanupVolumePath(appId, discovered.path ?? crontabVolume, `component ${componentName}`, res, discovered.conclusive);
+  await cleanupVolumePath(volume.volumePath, `component ${componentName}`, res, volume.conclusive);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
@@ -824,20 +835,16 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(appSpecifications, appName, res, appName);
 
+  const volume = await volumeToRemove(appId, res);
+
   // Unmount volume
   await unmountVolume(appId, appName, res);
 
   // Clean up data
   await cleanupAppData(appId, appName, res);
 
-  // The backing image is discovered deterministically; the crontab (legacy
-  // remount mechanism) is only cleaned up, never relied on - a missing entry
-  // used to orphan the image on disk.
-  const discovered = await volumeService.getVolumeFilePath(appId);
-  const crontabVolume = await cleanupCrontab(appId, res);
-
   // Clean up volume path
-  await cleanupVolumePath(appId, discovered.path ?? crontabVolume, appName, res, discovered.conclusive);
+  await cleanupVolumePath(volume.volumePath, appName, res, volume.conclusive);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
