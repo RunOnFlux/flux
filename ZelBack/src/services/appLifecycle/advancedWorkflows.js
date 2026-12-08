@@ -693,6 +693,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // image up instead of searching the disks for a filename, and what lets it
     // tell this image from a file somebody else left under the same name.
     const volumeFsUuid = crypto.randomUUID();
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_FORMAT, appName);
     await execAsRoot('mke2fs', ['-t', 'ext4', '-U', volumeFsUuid, volumeFile]);
     await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
     // an unfinished restore describes the data on the volume this one replaces

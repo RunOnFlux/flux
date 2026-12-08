@@ -127,6 +127,8 @@ const Checkpoint = Object.freeze({
   // An in-place update has taken down the components it drops or replaces and
   // has not yet written the app's new row. Keyed by the app's name.
   UPDATE_AFTER_TEARDOWN: 'update:afterTeardown',
+  // A volume's image is allocated and not yet formatted. Keyed by the app's name.
+  VOLUME_BEFORE_FORMAT: 'volume:beforeFormat',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',
