@@ -551,30 +551,33 @@ describe('appUninstaller tests', () => {
     });
   });
 
-  describe('removing a component the app no longer has', () => {
-    const db = { name: 'db', repotag: 'repo/db:v1' };
-
-    it('removes its container and clears its runtime record and the reconciler\'s state for it', async () => {
+  describe('forgetting a component the app no longer has', () => {
+    it('clears its runtime record and the reconciler\'s state for it', async () => {
       const forgotten = [];
       appUninstaller.setOnComponentRemoved((identifier) => forgotten.push(identifier));
       try {
-        await appUninstaller.removeComponent('testapp', 'fluxdb_testapp', db, null, null);
+        await appUninstaller.forgetComponent('testapp', 'db');
       } finally {
         appUninstaller.setOnComponentRemoved(null);
       }
 
-      sinon.assert.calledWith(dockerServiceStub.appDockerRemove, 'fluxdb_testapp');
       sinon.assert.calledOnceWithExactly(runtimeStateStub.remove, 'db_testapp');
       expect(forgotten).to.deep.equal(['db_testapp']);
-      sinon.assert.callOrder(dockerServiceStub.appDockerRemove, runtimeStateStub.remove);
     });
 
-    it('leaves the app\'s network and its other components alone', async () => {
-      await appUninstaller.removeComponent('testapp', 'fluxdb_testapp', db, null, null);
+    it('takes nothing down', async () => {
+      await appUninstaller.forgetComponent('testapp', 'db');
 
-      sinon.assert.notCalled(dockerServiceStub.removeFluxAppDockerNetwork);
-      sinon.assert.notCalled(dockerServiceStub.forceRemoveFluxAppDockerNetwork);
-      expect(dockerServiceStub.appDockerRemove.args.map(([id]) => id)).to.deep.equal(['fluxdb_testapp']);
+      sinon.assert.notCalled(dockerServiceStub.appDockerRemove);
+      sinon.assert.notCalled(runCommandStub);
+    });
+
+    it('rejects when the record cannot be removed', async () => {
+      runtimeStateStub.remove.rejects(new Error('db down'));
+
+      const outcome = await appUninstaller.forgetComponent('testapp', 'db').then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('db down');
     });
   });
 

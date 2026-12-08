@@ -7834,7 +7834,7 @@ describe('advancedWorkflows tests', () => {
       let removeAppLocally;
       let announceRemoval;
       let registerAppLocally;
-      let removeComponent;
+      let forgetComponent;
       let softUninstallComponent;
       let hardUninstallComponent;
       let installApplicationSoft;
@@ -7853,7 +7853,7 @@ describe('advancedWorkflows tests', () => {
       beforeEach(() => {
         removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves(RemovalOutcome.REMOVED);
         announceRemoval = sinon.stub(appUninstaller, 'announceRemoval').resolves();
-        removeComponent = sinon.stub(appUninstaller, 'removeComponent').resolves();
+        forgetComponent = sinon.stub(appUninstaller, 'forgetComponent').resolves();
         softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
         hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
         registerAppLocally = sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
@@ -7883,7 +7883,7 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.callOrder(replaceRow, registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
         sinon.assert.notCalled(hardUninstallComponent);
-        sinon.assert.notCalled(removeComponent);
+        sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(removeAppLocally);
         sinon.assert.notCalled(announceRemoval);
         expect(updated()).to.deep.equal([{
@@ -7902,7 +7902,7 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
         sinon.assert.notCalled(hardUninstallComponent);
-        sinon.assert.notCalled(removeComponent);
+        sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(removeAppLocally);
         sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', unrunnable: true });
         expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
@@ -7919,7 +7919,7 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
-        sinon.assert.notCalled(removeComponent);
+        sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(removeAppLocally);
         sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', reason: 'its installed specification could not be decrypted' });
       });
@@ -7941,8 +7941,9 @@ describe('advancedWorkflows tests', () => {
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.calledOnceWithMatch(removeComponent, 'myapp', 'fluxdb_myapp', sinon.match({ name: 'db', ports: ['31001'] }), null, sinon.match.func);
-        sinon.assert.callOrder(removeComponent, replaceRow);
+        sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp', sinon.match({ name: 'db', ports: ['31001'] }), null, sinon.match.func);
+        sinon.assert.calledOnceWithExactly(forgetComponent, 'myapp', 'db');
+        sinon.assert.callOrder(hardUninstallComponent, replaceRow, forgetComponent);
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.notCalled(softUninstallComponent);
         sinon.assert.notCalled(removeAppLocally);
@@ -7950,6 +7951,18 @@ describe('advancedWorkflows tests', () => {
         expect(updated()).to.deep.equal([{
           name: 'myapp', hash: 'newhash', added: [], dropped: ['db'], replaced: [],
         }]);
+      });
+
+      it('keeps what this node holds about a dropped component while the row still names it', async () => {
+        update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
+        replaceRow.rejects(Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        // the canary: the update reached the row
+        sinon.assert.calledOnce(replaceRow);
+        sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp');
+        sinon.assert.notCalled(forgetComponent);
       });
 
       it('replaces a kept component that changed beside one the update adds', async () => {
@@ -7976,7 +7989,7 @@ describe('advancedWorkflows tests', () => {
         await advancedWorkflows.reinstallOldApplications();
 
         expect(touched(softUninstallComponent), 'web still mounts the dropped component').to.deep.equal(['fluxweb_myapp']);
-        sinon.assert.calledOnceWithMatch(removeComponent, 'myapp', 'fluxdb_myapp');
+        sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp');
         sinon.assert.calledOnceWithMatch(registerAppLocally, sinon.match.any, sinon.match({ name: 'pg' }));
         expect(updated()[0]).to.deep.include({ added: ['pg'], dropped: ['db'], replaced: ['web'] });
       });
@@ -8006,7 +8019,7 @@ describe('advancedWorkflows tests', () => {
 
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
-        sinon.assert.notCalled(removeComponent);
+        sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(removeAppLocally);
       });
 

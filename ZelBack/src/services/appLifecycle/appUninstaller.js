@@ -711,20 +711,15 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
 }
 
 /**
- * Removes a component an app no longer has: its container, volume, data, ports and
- * folder, then what this node holds about it - its runtime record and the
- * reconciler's state for it. The app's row is the caller's.
+ * Drops what this node holds about a component its app's row no longer names:
+ * its runtime record and the reconciler's state for it. Rejects when the record
+ * cannot be removed.
  * @param {string} appName - Parent application name
- * @param {string} appId - Component ID
- * @param {object} componentSpecifications - The component as the installed specification has it
- * @param {object} res - Response object for streaming
- * @param {function} stopAppMonitoring - Function to stop monitoring
+ * @param {string} componentName - The component's name
  * @returns {Promise<void>}
  */
-// eslint-disable-next-line no-shadow
-async function removeComponent(appName, appId, componentSpecifications, res, stopAppMonitoring) {
-  await hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring);
-  const identifier = `${componentSpecifications.name}_${appName}`;
+async function forgetComponent(appName, componentName) {
+  const identifier = `${componentName}_${appName}`;
   await appsRuntimeState.remove(identifier);
   if (onComponentRemoved) onComponentRemoved(identifier);
 }
@@ -1582,8 +1577,8 @@ module.exports = {
   announceKeptRemovals,
   finishRemoval,
   hardUninstallComponent,
+  forgetComponent,
   hardUninstallApplication,
-  removeComponent,
   softUninstallComponent,
   softUninstallApplication,
   cleanupPorts,

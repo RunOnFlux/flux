@@ -4606,7 +4606,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         if (!appComponent) {
           log.warn(`REMOVAL REASON: Component dropped by an update - ${installedComponent.name}_${appSpecifications.name}`);
           // eslint-disable-next-line no-await-in-loop
-          await appUninstaller.removeComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
+          await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${installedComponent.name}_${appSpecifications.name} removed: the update drops it.`);
         } else if (unchanged(installedComponent, appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
@@ -4654,6 +4654,14 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
       await dbHelper.replaceOneInDatabase(appsDatabase, localAppsInformation, appsQuery, dbSpecs, { upsert: true });
       log.info(`Database entry of ${appSpecifications.name} replaced with its new specification BEFORE component Docker container creation (composed redeployment path)`);
+      // What this node holds about a dropped component goes once the row no longer
+      // names it: until then its runtime record is what says FluxOS removed the
+      // volume the row describes.
+      // eslint-disable-next-line no-restricted-syntax
+      for (const component of dropped) {
+        // eslint-disable-next-line no-await-in-loop
+        await appUninstaller.forgetComponent(appSpecifications.name, component.name);
+      }
 
       let allComponentsBack = true;
       const replaced = [];
