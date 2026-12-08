@@ -6,8 +6,8 @@
  * ways and keep their links.
  *
  * This is the network every node is on until the floor is raised: the latest
- * release runs beside this one, and the floor is mainnet's (8.22.0), below
- * `runtimeKeySignsFrom`. Every node's fluxd certifies, so the new nodes hold
+ * release runs beside this one, and the floor is mainnet's
+ * (minimumFluxOSAllowedVersion), below `runtimeKeySignsFrom`. Every node's fluxd certifies, so the new nodes hold
  * certificates they must not yet sign under; the release before never asks.
  *
  * Out of reach: the floor rising mid-run. A network's floor arrives with a release
