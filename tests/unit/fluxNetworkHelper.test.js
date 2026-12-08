@@ -2187,8 +2187,10 @@ describe('fluxNetworkHelper tests', () => {
       writeFileStub = sinon.stub(fs, 'writeFile').resolves();
       sinon.stub(geolocationService, 'setNodeGeolocation');
       sinon.stub(appQueryService, 'installedApps').resolves({ status: 'success', data: [] });
-      sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction').resolves({ status: 'success', data: null });
-      sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+      sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction').resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'confirmtx' } });
+      // listed where the node was, by a fluxd that decides no address: FluxOS confirms the move
+      sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').resolves({ status: 'success', data: { ip: '127.0.0.1:16127', last_confirmed_height: 0 } });
+      sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1000);
       // Backup original userconfig
       originalUserConfig = globalThis.userconfig;
       // Mock userconfig with expected test values
@@ -2770,6 +2772,8 @@ describe('fluxNetworkHelper tests', () => {
         }];
       getBenchmarksStub = sinon.stub(benchmarkService, 'getBenchmarks');
       isDaemonSyncedStub = sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced');
+      // a chain far enough past the node's last confirmation for it to confirm again
+      sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1080000);
       deterministicFluxListStub = sinon.stub(fluxCommunicationUtils, 'deterministicFluxList');
       getFluxNodeStatusStub = sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus');
       nodeDosState.setDosMessage(null);

@@ -23,6 +23,7 @@ const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
+const ownListing = require('./ownListing');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('./benchmarkService');
 const verificationHelper = require('./verificationHelper');
@@ -2139,8 +2140,10 @@ function ownAddressCollection() {
  * a height, and `ipChangeHold` the hold a change over the limit started:
  * `{ fromHeight }`, null when none stands. The rest records which of the move's steps that
  * cannot be read back from the node itself are done, each by the `movedAt` of
- * the move it was done for: `appsHandledAt`, `announcedAt`, `geolocatedAt`,
- * `confirmationAcceptedAt`, and `settledAt` once the move is wholly in place.
+ * the move it was done for: `appsHandledAt`, `announcedAt`, `geolocatedAt`, and
+ * `settledAt` once the move is wholly in place. `confirmation`, `minedElsewhere` and
+ * `askAfterHeight` are ownListing's: the node's own confirmation, held across moves until
+ * the chain has it.
  * @returns {Promise<object|null>}
  */
 async function ownAddressRecord() {
@@ -2213,38 +2216,30 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
         appsHandledAt: null,
         announcedAt: null,
         geolocatedAt: null,
-        confirmationAcceptedAt: null,
         settledAt: null,
         recordedAt: new Date(),
       },
-      // what the record held of IP changes before they were counted in blocks
-      $unset: { recentIpChanges: '' },
+      // what the record held of IP changes before they were counted in blocks, and of
+      // a confirmation before it was tracked until mined
+      $unset: { recentIpChanges: '', confirmationAcceptedAt: '' },
     },
     { upsert: true },
   );
   if (ipChanged) await enforceIpChangeHold();
 }
 
+// The own address record, as ownListing keeps this node's confirmation in it.
+const ownListingStore = { read: ownAddressRecord, write: updateOwnAddressRecord };
+
 /**
- * Whether the chain lists this node at `socketAddress`, and if not, asks for a
- * confirmation that lists it there, once per move: a refused one is asked for
- * again on the next pass.
- * @param {object} record This node's own address record.
- * @returns {Promise<boolean>} Whether the chain lists it there.
+ * Whether the chain lists this node at `socketAddress` with nothing of its own on the way,
+ * asking for the confirmation that lists it there where FluxOS is the one to ask
+ * (ownListing).
+ * @param {string} socketAddress
+ * @returns {Promise<boolean>}
  */
-async function confirmOwnAddress(record) {
-  const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
-  const listed = status?.status === 'success' ? status.data?.ip : null;
-  if (listed && socketAddressesMatch(listed, record.socketAddress)) return true;
-  if (record.confirmationAcceptedAt === record.movedAt) return false;
-  const result = await daemonServiceFluxnodeRpcs.createConfirmationTransaction();
-  if (result?.status === 'success' && result.data?.status !== 'Fail to send') {
-    log.info(`createConfirmationTransaction: ${JSON.stringify(result)}`);
-    await updateOwnAddressRecord({ confirmationAcceptedAt: record.movedAt });
-  } else {
-    log.warn(`own address - the confirmation of ${record.socketAddress} was refused, asked again on the next pass: ${JSON.stringify(result)}`);
-  }
-  return false;
+function confirmOwnAddress(socketAddress) {
+  return ownListing.settleOwnListing(socketAddress, ownListingStore);
 }
 
 /**
@@ -2345,7 +2340,7 @@ async function reconcileMoveSteps(record) {
   }
   // Settled only once its apps are handled and it is located: a settled move is
   // not reconciled again.
-  if (await confirmOwnAddress(record) && appsHandled && geolocated) await updateOwnAddressRecord({ settledAt: movedAt });
+  if (await confirmOwnAddress(to) && appsHandled && geolocated) await updateOwnAddressRecord({ settledAt: movedAt });
 }
 
 // Work on this node's own address, one piece at a time in the order it came.
@@ -3107,9 +3102,8 @@ async function checkDeterministicNodesCollisions() {
             await leaveConfiguredAddress(formerSocket, localSocketAddr);
           } else if (errorCall) {
             // Other node is confirmed offline after grace period - take over the collateral
-            log.info(`Other node at ${askingIP}:${askingIpPort} confirmed offline. Creating confirmation transaction to take over collateral...`);
-            const daemonResult = await daemonServiceFluxnodeRpcs.createConfirmationTransaction();
-            log.info(`node was confirmed on a different machine ip - createConfirmationTransaction: ${JSON.stringify(daemonResult)}`);
+            log.info(`Other node at ${askingIP}:${askingIpPort} confirmed offline. Taking over the collateral at ${localSocketAddr}`);
+            await confirmOwnAddress(localSocketAddr);
             releaseDosOwnedBy(isCollisionMessage);
           } else if (peersFind === PeerFinding.UNKNOWN) {
             log.info(`Whether the node at ${askingIP}:${askingIpPort} is gone cannot be said yet; the next pass asks again`);

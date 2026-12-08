@@ -5,6 +5,8 @@ const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
+const daemonServiceNetworkRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
 const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
@@ -48,8 +50,15 @@ describe('fluxNetworkHelper own address tests', () => {
     await records.deleteMany({});
     originalUserConfig = globalThis.userconfig;
     sinon.stub(fs, 'writeFile').resolves();
-    sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction').resolves({ status: 'success' });
-    sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').resolves({ status: 'error' });
+    sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction').resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'confirmtx' } });
+    // listed at an address no case holds, last confirmed long enough ago for another,
+    // by a fluxd that decides no address: FluxOS is the one that confirms
+    sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').resolves({ status: 'success', data: { ip: '192.0.2.250:16127', last_confirmed_height: 0 } });
+    sinon.stub(daemonServiceNetworkRpcs, 'getNetworkInfo').resolves({ status: 'success', data: {} });
+    sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1000);
+    // fluxd's mempool holds the confirmation it accepted
+    sinon.stub(daemonServiceUtils, 'executeCall').callThrough()
+      .withArgs('getRawMemPool', [false]).resolves({ status: 'success', data: ['confirmtx'] });
     sinon.stub(geolocationService, 'setNodeGeolocation');
     // the lookup found where the node now is, unless a case says
     sinon.stub(geolocationService, 'getNodeGeolocation').callsFake(async () => {
@@ -767,14 +776,15 @@ describe('fluxNetworkHelper own address tests', () => {
       await adopt('198.51.100.55:16127');
       const confirm = daemonServiceFluxnodeRpcs.createConfirmationTransaction;
       confirm.onFirstCall().resolves({ status: 'error', data: { message: 'benchmark unreachable' } });
-      confirm.onSecondCall().resolves({ status: 'success', data: { status: 'Successfully Sent' } });
+      confirm.onSecondCall().resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'confirmtx' } });
 
       await fluxNetworkHelper.handleOwnAddress('198.51.100.56:16127');
       await pass('198.51.100.56:16127');
       await pass('198.51.100.56:16127');
       expect(confirm.callCount, 'refused, then accepted, then not asked again').to.equal(2);
 
-      daemonServiceFluxnodeRpcs.getFluxNodeStatus.resolves({ status: 'success', data: { ip: '198.51.100.56' } });
+      // mined: the chain lists the node there, confirmed after it asked
+      daemonServiceFluxnodeRpcs.getFluxNodeStatus.resolves({ status: 'success', data: { ip: '198.51.100.56', last_confirmed_height: 1001 } });
       await pass('198.51.100.56:16127');
       const { movedAt, settledAt } = await fullRecord();
       expect(settledAt).to.equal(movedAt);
@@ -831,7 +841,7 @@ describe('fluxNetworkHelper own address tests', () => {
     };
 
     beforeEach(() => {
-      height = sinon.stub(daemonServiceMiscRpcs, 'chainHeight');
+      height = daemonServiceMiscRpcs.chainHeight;
       chainAt(HEIGHT);
       sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       restart();
