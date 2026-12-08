@@ -46,8 +46,9 @@ describe('2031: a component a hard redeploy takes down is installed again whatev
   const subject = () => env.clients[SUBJECT];
   const node = () => subject().container;
   const containerOf = (component) => getAppContainerId(node(), appName, component);
+  // db's volume image's filesystem UUID, or '' when it has none
   const volumeUuid = async () => (await execInContainer(node(),
-    `blkid -c /dev/null -o value -s UUID $(find / -not -path '/proc/*' -name 'fluxdb_${appName}FLUXFSVOL' 2>/dev/null) 2>/dev/null; true`)).stdout.trim();
+    `image=$(find / -not -path '/proc/*' -name 'fluxdb_${appName}FLUXFSVOL' 2>/dev/null | head -1); [ -n "$image" ] && blkid -c /dev/null -o value -s UUID "$image"; true`)).stdout.trim();
   const component = (name) => ({
     name,
     description: `${name} component`,
