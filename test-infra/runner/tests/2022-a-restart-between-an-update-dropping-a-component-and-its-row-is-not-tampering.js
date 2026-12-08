@@ -4,14 +4,18 @@
  * writing the app's new row is not called tampering, and the update completes.
  *
  * App on node 1 runs web and db. An update drops db; it is held at
- * update:afterTeardown, db's container and its runtime record gone and the row
- * still the old specification, and FluxOS is restarted there. The row names db, so
- * the reconciler creates it: a component with no container recorded on this node
- * has nothing to have vanished from, and no container_vanished is recorded. The
- * next update pass drops db again and writes the new row.
+ * update:afterTeardown, db's container, volume and runtime record gone and the row
+ * still the old specification, and FluxOS is restarted there. The row names db,
+ * so the startup volume check and the reconciler both find db's volume missing;
+ * FluxOS deleted it, so neither records a tampering event. The next update pass
+ * drops db again and writes the new row, web running in the same container
+ * throughout.
  *
  * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85),
- * so each drive is budgeted at three passes. The image update check never runs.
+ * so each drive is budgeted at three passes. A restarted node builds its app
+ * registry on its first blocks and removes every app if that takes longer than
+ * system.bootSyncTimeoutMs, so the chain is driven until it has. The image update
+ * check never runs.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -33,6 +37,8 @@ const A_DAY_MS = 24 * 60 * 60 * 1000;
 // three update passes at the longest period (suite 85)
 const UPDATE_PASS_BLOCKS = 108;
 const AFTER_TEARDOWN = 'update:afterTeardown';
+// the registry is built on the first block a restarted node processes
+const REGISTRY_BUILT_BLOCKS = 10;
 
 describe('2022: a restart between an update dropping a component and its row is not tampering', function () {
   let env;
@@ -59,7 +65,7 @@ describe('2022: a restart between an update dropping a component and its row is 
 
   let app;
   let updated;
-  let since;
+  let web;
 
   before(async function () {
     this.timeout(900000);
@@ -77,6 +83,7 @@ describe('2022: a restart between an update dropping a component and its row is 
     await waitFor(async () => Boolean(await containerOf('web')) && Boolean(await containerOf('db')), {
       timeout: 180000, interval: 2000, label: 'web and db run before the update',
     });
+    web = await containerOf('web');
     await stopTicker();
   });
 
@@ -85,7 +92,7 @@ describe('2022: a restart between an update dropping a component and its row is 
     await env?.teardown();
   });
 
-  it('records no container_vanished for the component it had taken down when FluxOS restarts', async function () {
+  it('records no tampering for the component it had taken down when FluxOS restarts', async function () {
     this.timeout(900000);
     updated = await buildSeedableUpdate(app, (spec) => {
       spec.compose = spec.compose.filter((each) => each.name !== 'db');
@@ -100,15 +107,20 @@ describe('2022: a restart between an update dropping a component and its row is 
     expect(await containerOf('db'), 'fixture: the update held with db still running').to.equal(null);
     expect(await rowHash(), 'fixture: the update wrote its row before the hold').to.equal(app.hash);
 
-    since = Date.now();
+    const since = Date.now();
     const restarted = subject().getLastEventId();
     await restartFluxos(subject().container);
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+      blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
+    });
 
-    // The row still names db, so the reconciler creates it.
-    await subject().waitForEvent('reconciler:actuated', (d) => d.identifier === `db_${appName}` && d.action === 'recreated', 180000, { afterId: restarted });
-    const vanished = (await dbClient(SUBJECT + 1).tamperingEvents(appName))
-      .filter((e) => e.eventType === 'container_vanished' && Date.parse(e.lastSeen) >= since);
-    expect(vanished, `FluxOS called its own update's removal tampering: ${JSON.stringify(vanished)}`).to.have.lengthOf(0);
+    // The row still names db: the reconciler has looked at its volume.
+    const unavailable = await subject().waitForEvent('reconciler:actuated', (d) => d.identifier === `db_${appName}` && d.action === 'volumeUnavailable', 180000, { afterId: restarted });
+    expect(await rowHash(), 'the app was removed after the restart').to.equal(app.hash);
+    const recorded = (await dbClient(SUBJECT + 1).tamperingEvents(appName))
+      .filter((e) => Date.parse(e.lastSeen) >= since);
+    expect(recorded, `FluxOS called its own update's removal tampering: ${JSON.stringify(recorded)}`).to.have.lengthOf(0);
+    expect(unavailable.data.reason).to.equal('volume_removed_by_fluxos');
   });
 
   it('completes the update on a later pass', async function () {
@@ -116,6 +128,6 @@ describe('2022: a restart between an update dropping a component and its row is 
     await driveUntil(subject(), async () => (await rowHash()) === updated.hash && (await containerOf('db')) === null, {
       blocks: UPDATE_PASS_BLOCKS, label: 'the update pass drops db and writes the new row',
     });
-    expect(await containerOf('web'), 'web is not running').to.be.a('string');
+    expect(await containerOf('web'), 'web was not kept: the app was removed and installed again').to.equal(web);
   });
 });
