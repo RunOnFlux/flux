@@ -101,3 +101,11 @@ export function getSubnetConfig(base = resolveBase()) {
 // The repotag prefix used in seeded app specs and pulled by node dockerd via the
 // registry's network alias — base-independent.
 export const REGISTRY_REPO_HOST = `${REGISTRY_ALIAS}:${REGISTRY_PORT}`;
+
+// The same registry through the external HTTP stub, which answers a request a suite
+// has set a fault for (setRegistryFault) and passes every other one to the registry.
+// An image pushed to REGISTRY_REPO_HOST is pulled under this prefix unchanged. The
+// alias matches the SAN on fixtures/registry-tls/faults-cert.pem and the node's
+// certs.d entry (entrypoint.sh).
+export const REGISTRY_FAULTS_ALIAS = 'fluxregistry-faults';
+export const REGISTRY_FAULTS_HOST = `${REGISTRY_FAULTS_ALIAS}:${REGISTRY_PORT}`;

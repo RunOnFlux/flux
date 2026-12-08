@@ -12,9 +12,12 @@
 #   storage.runonflux.io  the only address a storage link may name, served by
 #                         the external HTTP stub so the fetch a node makes on a
 #                         specification's behalf runs without leaving the fleet
+#   fluxregistry-faults   the registry again, through the external HTTP stub,
+#                         which answers what a suite sets for a repository and
+#                         passes every other request to fluxregistry
 #
 # Outputs (committed): ca.pem, server-cert.pem, server-key.pem,
-# storage-cert.pem, storage-key.pem. ca-key.pem is intermediate and removed
+# storage-cert.pem, storage-key.pem, faults-cert.pem, faults-key.pem. ca-key.pem is intermediate and removed
 # here, so another cert under this CA means re-running this script and
 # replacing every output together.
 set -euo pipefail
@@ -22,6 +25,7 @@ cd "$(dirname "$0")"
 
 REGISTRY_ALIAS=fluxregistry
 STORAGE_ALIAS=storage.runonflux.io
+FAULTS_ALIAS=fluxregistry-faults
 
 # Self-signed CA (nodes trust ca.pem; dockerd loads it under certs.d/fluxregistry:5000/)
 openssl genrsa -out ca-key.pem 4096
@@ -41,6 +45,7 @@ sign_for() {
 
 sign_for server "$REGISTRY_ALIAS"
 sign_for storage "$STORAGE_ALIAS"
+sign_for faults "$FAULTS_ALIAS"
 
 rm -f ca.srl ca-key.pem
-echo "Regenerated CA + certs (SAN DNS:${REGISTRY_ALIAS}, DNS:${STORAGE_ALIAS})"
+echo "Regenerated CA + certs (SAN DNS:${REGISTRY_ALIAS}, DNS:${STORAGE_ALIAS}, DNS:${FAULTS_ALIAS})"

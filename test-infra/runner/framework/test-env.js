@@ -20,7 +20,7 @@ import { waitFor } from './wait.js';
 import { HttpPollWaitStrategy } from './http-wait-strategy.js';
 import { TcpPollWaitStrategy } from './tcp-wait-strategy.js';
 import {
-  getSubnetConfig, setIpGroups, SLOT_WIDTH, REGISTRY_ALIAS, STORAGE_HOST,
+  getSubnetConfig, setIpGroups, SLOT_WIDTH, REGISTRY_ALIAS, REGISTRY_FAULTS_ALIAS, STORAGE_HOST,
 } from './subnet-config.js';
 import { closeDb, dbClient } from './db-client.js';
 import { FLUXD_PUBLISHED_PORT, newFluxdLogin, setFluxdLogin } from './fluxd-control.js';
@@ -1715,9 +1715,10 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   watchInfra(env, 'syncthingStub', syncthingStub);
 
   const externalStub = await new StaticIpContainer(image('flux-e2e-external-http-stub'))
-    // Also answers as Flux storage: the alias resolves through Docker's embedded
-    // DNS, and the cert under /certs is signed by the CA the nodes trust.
-    .withStaticIp(networkName, EXTERNAL_STUB_IP, [STORAGE_HOST])
+    // Also answers as Flux storage, and as the registry a suite can set faults on:
+    // the aliases resolve through Docker's embedded DNS, and the certs under /certs
+    // are signed by the CA the nodes trust.
+    .withStaticIp(networkName, EXTERNAL_STUB_IP, [STORAGE_HOST, REGISTRY_FAULTS_ALIAS])
     .withBindMounts([{ source: join(fixturesDir, 'registry-tls'), target: '/certs', mode: 'ro' }])
     .withEnvironment({ STUB_PORT: '3000', CONTROL_PORT: '3001' })
     .withWaitStrategy(new HttpPollWaitStrategy(`http://${EXTERNAL_STUB_IP}:3001/health`))

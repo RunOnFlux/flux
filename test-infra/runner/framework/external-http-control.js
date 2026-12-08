@@ -412,3 +412,37 @@ export async function upnpGatewayState(ip) {
   const res = await fetch(`${CONTROL}/upnp-gateway/${ip}`);
   return res.json();
 }
+
+/**
+ * Has the registry under REGISTRY_FAULTS_HOST answer a GET of `on` for `repo` - and for
+ * `reference`, a tag or digest, when one is given - with `status` and `body` instead
+ * of the registry's answer. Every other request it serves is passed to the registry.
+ * Faults stay until clearRegistryFaults.
+ * @param {string} repo Repository path, as it follows the host in a repotag.
+ * @param {object} [fault]
+ * @param {string|null} [fault.reference]
+ * @param {'manifests'|'blobs'} [fault.on]
+ * @param {number} [fault.status] - 200 by default
+ * @param {string} [fault.body] - empty by default
+ * @param {string} [fault.contentType]
+ */
+export async function setRegistryFault(repo, fault = {}) {
+  const res = await post('/registry-faults', { repo, ...fault });
+  if (!res.ok) throw new Error(`setRegistryFault: ${JSON.stringify(res)}`);
+}
+
+/** Passes every request under REGISTRY_FAULTS_HOST to the registry again. */
+export async function clearRegistryFaults() {
+  const res = await fetch(`${CONTROL}/registry-faults`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`clearRegistryFaults: ${res.status}`);
+}
+
+/**
+ * The faults set, and every request served under REGISTRY_FAULTS_HOST, oldest first:
+ * { at, method, path, from, faulted }.
+ * @returns {Promise<{faults: object[], requests: object[]}>}
+ */
+export async function registryFaultState() {
+  const res = await fetch(`${CONTROL}/registry-faults`);
+  return res.json();
+}
