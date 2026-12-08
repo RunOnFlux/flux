@@ -259,12 +259,15 @@ describe('networkStateManager tests', () => {
 
       it('and a second inside the same floor are read once, for the second', async () => {
         const reads = [];
+        const deferred = [];
         nsm.on('updated', (height) => reads.push(height));
+        nsm.on('deferred', (height) => deferred.push(height));
         blockEmitter.emit('blocksProcessed', 1946562);
         blockEmitter.emit('blocksProcessed', 1946563);
         now += 5_000n * 1_000_000n;
         await clock.tickAsync(5_000);
 
+        expect(deferred).to.deep.equal([1946562, 1946563]);
         expect(fetcher.callCount).to.equal(1);
         expect(reads).to.deep.equal([1946563]);
       });

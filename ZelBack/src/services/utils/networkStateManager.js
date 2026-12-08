@@ -683,6 +683,7 @@ class NetworkStateManager extends EventEmitter {
       if (!this.canFetch) {
         const waiting = this.#deferredBlock !== null;
         this.#deferredBlock = blockHeight;
+        this.emit('deferred', blockHeight);
         if (waiting) return;
         log.info(
           `Block ${blockHeight} inside the fetch interval - node list read `
