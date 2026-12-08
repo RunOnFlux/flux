@@ -1715,6 +1715,9 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
       // same contract as the soft path above: bare app name, real docker id
       await appUninstaller.hardUninstallComponent(appName, dockerService.getAppIdentifier(fullComponentName), componentSpec, res, stopAppMonitoring, false);
       componentRemoved = true;
+      // Its volume is gone and owed: a reinstall that does not finish leaves it to
+      // the reconciler, which installs it on a new one.
+      await appsRuntimeState.setVolumeOwed(fullComponentName);
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} removed. Awaiting installation...`);
       log.info(appRedeployResponse);

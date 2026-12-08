@@ -528,6 +528,8 @@ describe('advancedWorkflows tests', () => {
       let res;
 
       beforeEach(() => {
+        // the redeploy owes a component it takes down a new volume
+        sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
         // eslint-disable-next-line global-require
         globalState = require('../../ZelBack/src/services/utils/globalState');
         resetGlobalState();
@@ -7226,6 +7228,8 @@ describe('advancedWorkflows tests', () => {
     let serviceHelper;
 
     beforeEach(() => {
+      // the redeploy owes a component it takes down a new volume
+      sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
       /* eslint-disable global-require */
       globalState = require('../../ZelBack/src/services/utils/globalState');
       appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
@@ -7273,6 +7277,27 @@ describe('advancedWorkflows tests', () => {
         false,
         { parent: sinon.match({ key: 'myapp', type: 'redeploy' }), imagePulled: true },
       );
+    });
+
+    it('hard redeploy owes the component a new volume once it has taken it down, before reinstalling it', async () => {
+      const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
+      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+      const { setVolumeOwed } = appsRuntimeState;
+
+      await advancedWorkflows.hardRedeployComponent('myapp', 'web', null);
+
+      sinon.assert.calledOnceWithExactly(setVolumeOwed, 'web_myapp');
+      sinon.assert.callOrder(hardUninstallComponent, setVolumeOwed, appInstaller.registerAppLocally);
+    });
+
+    it('hard redeploy owes nothing for a component it did not take down', async () => {
+      sinon.stub(appUninstaller, 'hardUninstallComponent').rejects(new Error('container could not be removed'));
+      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+      const { setVolumeOwed } = appsRuntimeState;
+
+      await advancedWorkflows.hardRedeployComponent('myapp', 'web', null).catch(() => {});
+
+      sinon.assert.notCalled(setVolumeOwed);
     });
 
     // Every install waits until the node knows whether it maps its ports through UPnP; a redeploy
@@ -7432,6 +7457,8 @@ describe('advancedWorkflows tests', () => {
     let req;
 
     beforeEach(() => {
+      // the redeploy owes a component it takes down a new volume
+      sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
       /* eslint-disable global-require */
       globalState = require('../../ZelBack/src/services/utils/globalState');
       appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
