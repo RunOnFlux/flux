@@ -211,6 +211,19 @@ module.exports = {
     initialHeaderFloor: net.daemon.initialHeaderFloor,
     chainSubdir: net.daemon.chainSubdir,
     zmqport: 16123,
+    subscriptions: {
+      // Shallow on purpose: falling behind becomes a sequence gap, and a gap is
+      // answered by reading fluxd again over RPC.
+      receiveHighWaterMark: 400,
+      // fluxd answers ZMTP heartbeats but never sends them, so this side decides how
+      // soon an open but dead socket is noticed: at worst the interval plus the
+      // timeout, inside one block.
+      heartbeatIntervalMs: 5000,
+      heartbeatTimeoutMs: 20000,
+      reconnectIntervalMs: 500,
+      reconnectMaxIntervalMs: 15000,
+      connectTimeoutMs: 3000,
+    },
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
   minimumFluxOSAllowedVersion: net.minimumFluxOSAllowedVersion,

@@ -57,8 +57,10 @@ const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const appQueryService = require('./appQuery/appQueryService');
+const blockNotifications = require('./daemonService/blockNotifications');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const daemonSubscriptionService = require('./daemonService/daemonSubscriptionService');
 const runtimeKey = require('./daemonService/runtimeKey');
 const paymentPositions = require('./migrations/paymentPositions');
 const placements = require('./migrations/placements');
@@ -506,6 +508,9 @@ async function startFluxFunctions() {
     await daemonServiceUtils.waitForFluxd();
     // awaited so isDaemonSynced cache is populated before hash sync reads it
     await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+    // After waitForFluxd, which learns where fluxd publishes each topic.
+    blockNotifications.start();
+    daemonSubscriptionService.start();
     // Before daemonReady, so manageAppsOnBoot's wait for fluxd ends on the hold.
     const addressIndexed = fluxNetworkHelper.checkInsightExplorerAllowed(daemonServiceMiscRpcs.isInsightExplorer());
     globalState.daemonReady = true;

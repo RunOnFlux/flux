@@ -223,6 +223,58 @@ describe('networkStateManager tests', () => {
     it('does not refresh on a block arriving inside the floor', async () => {
       expect(await refreshesAfter(24_900)).to.equal(0);
     });
+
+    describe('a block inside the floor', () => {
+      let clock;
+      let blockEmitter;
+      let nsm;
+      let now;
+
+      beforeEach(async () => {
+        blockEmitter = new EventEmitter();
+        fetcher.resolves(defaultNetworkState);
+        now = 1_000_000_000n;
+        sinon.stub(process.hrtime, 'bigint').callsFake(() => now);
+        nsm = new NetworkStateManager(fetcher, { stateEvent: 'blocksProcessed', stateEmitter: blockEmitter });
+        await nsm.start();
+        fetcher.resetHistory();
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        now += 20_000n * 1_000_000n;
+      });
+
+      afterEach(async () => {
+        clock.restore();
+        await nsm.stop();
+      });
+
+      it('is read when the floor ends', async () => {
+        blockEmitter.emit('blocksProcessed', 1946562);
+        await clock.tickAsync(4_999);
+        expect(fetcher.callCount).to.equal(0);
+
+        now += 5_000n * 1_000_000n;
+        await clock.tickAsync(1);
+        expect(fetcher.callCount).to.equal(1);
+      });
+
+      it('and a second inside the same floor are read once', async () => {
+        blockEmitter.emit('blocksProcessed', 1946562);
+        blockEmitter.emit('blocksProcessed', 1946563);
+        now += 5_000n * 1_000_000n;
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(1);
+      });
+
+      it('is not read once the manager has stopped', async () => {
+        blockEmitter.emit('blocksProcessed', 1946562);
+        await nsm.stop();
+        now += 5_000n * 1_000_000n;
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(0);
+      });
+    });
   });
 
   it('should return filter map when searching state by pubkey', async () => {
