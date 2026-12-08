@@ -8198,6 +8198,40 @@ describe('advancedWorkflows tests', () => {
         expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal(null);
       });
 
+      it('forgets it cannot run a specification once every image it installs is runnable here, before touching the app', async () => {
+        unrunnableSpecifications.record('myapp', 'newhash', 'Architecture amd64 not supported by nginx:1.0');
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        let markWhenTouched;
+        registerAppLocally.callsFake(async () => {
+          markWhenTouched = unrunnableSpecifications.reasonFor('myapp', 'newhash');
+          return InstallOutcome.INSTALLED;
+        });
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(markWhenTouched, 'fixture: the update did not install db').to.not.equal(undefined);
+        expect(markWhenTouched, 'the mark outlived the check that found every image runnable').to.equal(null);
+      });
+
+      it('keeps that it cannot run a specification while the registry does not answer for an image', async () => {
+        unrunnableSpecifications.record('myapp', 'newhash', 'Architecture amd64 not supported by nginx:1.0');
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        appInstaller.verifyAndPullImage.rejects(new Error('Too many requests'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
+      });
+
+      it('keeps what it found of another specification when this one is runnable', async () => {
+        unrunnableSpecifications.record('myapp', 'olderhash', 'Architecture amd64 not supported by nginx:1.0');
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(unrunnableSpecifications.reasonFor('myapp', 'olderhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
+      });
+
       it('removes a component the update drops with its data, and leaves the one it keeps running', async () => {
         update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
 

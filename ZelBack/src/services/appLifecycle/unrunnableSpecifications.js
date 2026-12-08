@@ -1,6 +1,7 @@
 // The registered specifications this node cannot run, by app name: the
 // specification's hash and why. The update pass records one whose image has no
-// build for this node's architecture; the give-up pass reads it while that
+// build for this node's architecture, and forgets it when it finds every image
+// of that specification runnable here; the give-up pass reads it while that
 // specification is still the registered one, and hands the app back as UNSUITED.
 // Held in memory: after a restart the next update pass finds the same again.
 
@@ -30,6 +31,16 @@ function reasonFor(appName, hash) {
 }
 
 /**
+ * Forgets that this node cannot run an app at a specification.
+ * @param {string} appName
+ * @param {string} hash The specification's hash.
+ * @returns {void}
+ */
+function forget(appName, hash) {
+  if (recorded.get(appName)?.hash === hash) recorded.delete(appName);
+}
+
+/**
  * Forgets every app but the given ones.
  * @param {Set<string>} appNames The apps this node holds.
  * @returns {void}
@@ -47,6 +58,7 @@ function clear() {
 
 module.exports = {
   record,
+  forget,
   reasonFor,
   keepOnly,
   clear,

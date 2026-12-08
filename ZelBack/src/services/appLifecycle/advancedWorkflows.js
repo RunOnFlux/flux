@@ -4451,7 +4451,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // runs: the installs below use it. One the registry does not answer for, or
     // that cannot be pulled, leaves the app as it is for a later pass; one with no
     // build for this node's architecture marks the specification as one this node
-    // cannot run, and the give-up pass hands the app back.
+    // cannot run, and the give-up pass hands the app back. Every image runnable
+    // here clears that mark.
     try {
       // eslint-disable-next-line no-restricted-syntax
       for (const component of appSpecifications.compose) {
@@ -4474,6 +4475,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       });
       return;
     }
+    unrunnableSpecifications.forget(appSpecifications.name, appSpecifications.hash);
 
     try {
       // The installed components come down in reverse order: one the update drops
