@@ -319,9 +319,9 @@ async function getDockerContainerByIdOrName(idOrName) {
   });
   let myContainer = containers.find((container) => container.Names[0] === dockerName);
 
-  // Only the reconciler passes a raw docker id, and a name filter cannot match
-  // one, so it costs a second request rather than making every other caller pay
-  // for a listing.
+  // A caller holding docker's id rather than the name (a docker event names a
+  // container by it) costs a second request: a name filter cannot match an id,
+  // and every other caller is spared a listing.
   if (!myContainer && /^[0-9a-f]{12,64}$/.test(idOrName)) {
     containers = await docker.listContainers({
       all: true,
