@@ -157,13 +157,13 @@ describe('analytics service', () => {
   });
 
   it('sends a buffer over a hundred events as separately signed batches of at most a hundred', async () => {
-    for (let i = 0; i < 101; i += 1) analytics.trackTerminalSession('1Owner', `app${i}`, 'open');
+    for (let i = 0; i < 250; i += 1) analytics.trackTerminalSession('1Owner', `app${i}`, 'open');
     await settle();
     await clock.tickAsync(10_000);
     await settle();
 
     const batches = await posted();
-    expect(batches.map((b) => b.events.length).reduce((a, b) => a + b, 0)).to.equal(101);
+    expect(batches.map((b) => b.events.length).reduce((a, b) => a + b, 0)).to.equal(250);
     expect(batches.every((b) => b.events.length <= 100 && b.verified && b.bodyIsSigned)).to.equal(true);
   });
 });
