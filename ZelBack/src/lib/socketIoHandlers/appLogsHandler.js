@@ -290,6 +290,7 @@ async function openFeed(io, container, containerId, feed) {
   feed.queuedSeq = source.seq;
   feed.recentSeq = source.seq;
   enqueue(source.lines, source.seq);
+  feed.truncated += source.truncated;
   feed.timer = setInterval(() => flush(io, containerId), BATCH_MS);
   // A container stopped before it was followed: its lines, then its end, once
   // the viewer that opened the feed is subscribed.

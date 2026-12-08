@@ -216,6 +216,17 @@ describe('logFrameDecoder', () => {
     expect(decoder.flush()).to.deep.equal(['err-start ']);
   });
 
+  it('names the line each cut belongs to, by its place among the lines handed over, once the line has ended', () => {
+    const decoder = new LogFrameDecoder({ maxLineLength: 10 });
+
+    expect(decoder.push(frame('short\n0123456789ABCDE'))).to.deep.equal(['short', '0123456789']);
+    expect(decoder.push(frame('next\n', 2))).to.deep.equal(['next']);
+    expect(decoder.takeCuts(), 'named before the cut line had ended').to.deep.equal([]);
+    expect(decoder.push(frame('FGHIJ\n'))).to.deep.equal([]);
+    expect(decoder.takeCuts()).to.deep.equal([{ line: 1, characters: 10 }]);
+    expect(decoder.takeCuts(), 'a cut was named twice').to.deep.equal([]);
+  });
+
   describe('a line on one stream that does not end', () => {
     // 20KB on stdout with no newline, then lines on stderr, as a progress bar
     // drawn with carriage returns writes.

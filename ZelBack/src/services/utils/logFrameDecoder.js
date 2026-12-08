@@ -71,6 +71,10 @@ class LogFrameDecoder {
     this.lines = new Map();
     /** Lines ended and not yet handed over */
     this.ended = [];
+    /** How many lines it has handed over */
+    this.handedOver = 0;
+    /** What was cut from which line, by its place among those handed over, since last taken */
+    this.cuts = [];
   }
 
   /**
@@ -141,7 +145,10 @@ class LogFrameDecoder {
    * @returns {void}
    */
   #end(line, text) {
-    if (text.trim()) this.ended.push(text);
+    if (!text.trim()) return;
+    this.ended.push(text);
+    line.handedOverAs = this.handedOver;
+    this.handedOver += 1;
   }
 
   /**
@@ -169,6 +176,7 @@ class LogFrameDecoder {
       return;
     }
     this.truncated += line.discarded;
+    if (line.discarded) this.cuts.push({ line: line.handedOverAs, characters: line.discarded });
     line.discarded = 0;
   }
 
@@ -183,6 +191,18 @@ class LogFrameDecoder {
   takeTruncated() {
     const held = this.truncated;
     this.truncated = 0;
+    return held;
+  }
+
+  /**
+   * What was cut from each line since this was last asked: the line's place
+   * among the lines handed over (0 for the first), and the characters cut.
+   *
+   * @returns {{line: number, characters: number}[]}
+   */
+  takeCuts() {
+    const held = this.cuts;
+    this.cuts = [];
     return held;
   }
 

@@ -94,7 +94,16 @@ function tell(feed, event, ...args) {
   });
 }
 
-function keep(feed, lines, truncated) {
+/**
+ * Lines that have ended, numbered on from the feed's last, and what was cut from
+ * lines it holds.
+ * @param {object} feed
+ * @param {string[]} lines
+ * @param {number} truncated The characters cut, in all.
+ * @param {{seq: number, characters: number}[]} cuts The same, by line.
+ */
+function keep(feed, lines, truncated, cuts) {
+  cuts.forEach(({ seq, characters }) => feed.cuts.set(seq, (feed.cuts.get(seq) ?? 0) + characters));
   for (let i = 0; i < lines.length; i += 1) {
     feed.lines.push(lines[i]);
     feed.characters += lines[i].length;
@@ -108,6 +117,7 @@ function keep(feed, lines, truncated) {
   if (drop) {
     feed.lines = feed.lines.slice(drop);
     feed.first += drop;
+    feed.cuts.forEach((_characters, seq) => { if (seq < feed.first) feed.cuts.delete(seq); });
   }
   if (lines.length || truncated) tell(feed, 'onLines', lines, feed.next - 1, truncated);
 }
@@ -243,17 +253,26 @@ async function attachStream(containerId, container, feed, from) {
     if (done || feed.closed || feed.stream !== stream) return;
     handle(...args);
   };
+  // The number this stream's first line takes, which numbers the lines the
+  // decoder says were cut.
+  const base = feed.next;
+  const settle = (lines) => keep(
+    feed,
+    lines,
+    decoder.takeTruncated(),
+    decoder.takeCuts().map(({ line, characters }) => ({ seq: base + line, characters })),
+  );
   const on = {
     data: (chunk) => {
       try {
-        keep(feed, decoder.push(chunk), decoder.takeTruncated());
+        settle(decoder.push(chunk));
       } catch (error) {
         log.error(`logFeed: ${containerId}: ${error.message}`);
       }
     },
     end: () => {
       done = true;
-      keep(feed, decoder.flush(), decoder.takeTruncated());
+      settle(decoder.flush());
       feed.ended = true;
       stream.destroy();
       caughtUp();
@@ -308,6 +327,8 @@ function openFeed(containerId, container) {
     lostAfter: 0,
     // Whether the log held more than the feed opened with.
     cut: false,
+    // The characters cut from each line held that was cut, by its number.
+    cuts: new Map(),
   };
   feeds.set(containerId, feed);
   feed.following = runOf(container).then((run) => {
@@ -407,10 +428,10 @@ async function read(containerId, container, { position, lineCount, maxLines }) {
  * @param {string} containerId
  * @param {object} container A dockerode container.
  * @param {{last: number, onLines: Function, onEnd: Function, onError: Function}} follower
- * @returns {{ready: Promise<{feed: string, lines: string[], seq: number, ended: boolean}>, unfollow: function(): void}}
- *   `ready` once the feed holds the log: its last `last` lines and the number of
- *   the last of them, after which `onLines` carries on; `ended` when the
- *   container has stopped, and nothing follows.
+ * @returns {{ready: Promise<{feed: string, lines: string[], seq: number, truncated: number, ended: boolean}>, unfollow: function(): void}}
+ *   `ready` once the feed holds the log: its last `last` lines, the number of the
+ *   last of them, after which `onLines` carries on, and the characters cut from
+ *   them; `ended` when the container has stopped, and nothing follows.
  */
 function follow(containerId, container, follower) {
   const following = feeds.get(containerId) ?? openFeed(containerId, container);
@@ -432,10 +453,14 @@ function follow(containerId, container, follower) {
     // taken together, so no line is in both and none in neither.
     following.followers.delete(opening);
     following.followers.add(follower);
+    const lines = follower.last > 0 ? following.lines.slice(-follower.last) : [];
+    let truncated = 0;
+    following.cuts.forEach((characters, seq) => { if (seq >= following.next - lines.length) truncated += characters; });
     return {
       feed: following.id,
-      lines: follower.last > 0 ? following.lines.slice(-follower.last) : [],
+      lines,
       seq: following.next - 1,
+      truncated,
       ended: following.ended || following.closed,
     };
   }, (error) => {

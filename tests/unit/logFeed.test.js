@@ -262,6 +262,18 @@ describe('logFeed', () => {
       following.unfollow();
     });
 
+    it('says what was cut from the lines it opens with, and from no others', async () => {
+      const { MAX_LINE_LENGTH } = require('../../ZelBack/src/services/utils/logFrameDecoder'); // eslint-disable-line global-require
+      const long = `${STAMP} ${'x'.repeat(MAX_LINE_LENGTH + 100)}`;
+      await firstRead([line(1, 'a'), frame(1, `${long}\n`), line(1, 'b')]);
+      const withCut = logFeed.follow('c1', container, { ...follower([]), last: 2 });
+      expect((await withCut.ready).truncated).to.equal(long.length - MAX_LINE_LENGTH);
+      withCut.unfollow();
+      const without = logFeed.follow('c1', container, { ...follower([]), last: 1 });
+      expect((await without.ready).truncated).to.equal(0);
+      without.unfollow();
+    });
+
     it('hands a stopped container\'s ended feed over as ended, and a restarted one\'s new runs', async () => {
       await firstRead([line(1, 'a')]);
       await stops(0);
