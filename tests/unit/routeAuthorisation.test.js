@@ -293,6 +293,7 @@ const POLICY = {
   'POST /session/revoke': 'public',
   'POST /apps/instruction': 'public',
   'GET /apps/instructions/:appname': 'public',
+  'GET /session/revocation/:fluxid': 'public',
   'POST /zelid/verifylogin': 'public',
   'POST /zelid/providesign': 'public',
   'POST /zelid/checkprivilege': 'public reports',
