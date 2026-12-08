@@ -6,7 +6,6 @@ const log = require('../lib/log');
 const apiSocket = require('./utils/apiSocket');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const generalService = require('./generalService');
-const verificationHelper = require('./verificationHelper');
 const { getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
 const { Privilege, authOf } = require('./utils/privileges');
 const { isSessionCaller, callerFluxId } = require('./sessionGrants/sessionCaller');
@@ -14,8 +13,8 @@ const { isSessionCaller, callerFluxId } = require('./sessionGrants/sessionCaller
 /**
  * Audit events, reported by this node to the audit service (config.analytics.url).
  *
- * Each event names the Flux ID that made the call, as this node verified it: a
- * grant's caller, or a zelidauth login whose signature checks out. Batches go out
+ * Each event names the Flux ID that made the call, as the router verified it: a
+ * grant's caller, or the zelidauth login it admitted to the route. Batches go out
  * signed with this node's key under a flux-node-report line naming its collateral,
  * so the audit service records which node reported them. No caller's credential
  * leaves this node.
@@ -70,16 +69,15 @@ async function nodeOutpoint() {
 }
 
 /**
- * The Flux ID a credential proves, or null: a grant's caller, or the Flux ID of a
- * zelidauth login whose signature this node verifies.
- * @param {object|string|null} auth - authOf(req)
- * @returns {Promise<string|null>}
+ * The Flux ID the router verified for a request, or null: a grant's caller, or the
+ * Flux ID of the zelidauth login the router admitted to the route (`admittedAs`).
+ * @param {import('express').Request} req
+ * @returns {string|null}
  */
-async function verifiedFluxId(auth) {
-  if (!auth) return null;
+function verifiedFluxId(req) {
+  const auth = authOf(req);
   if (isSessionCaller(auth)) return auth.fluxid;
-  if (typeof auth !== 'string') return null;
-  if (await verificationHelper.verifyPrivilege(Privilege.USER, auth) !== true) return null;
+  if (!req.admittedAs || req.admittedAs === Privilege.FLUX_NODE) return null;
   return callerFluxId(auth);
 }
 
@@ -213,7 +211,7 @@ async function flushEvents() {
 /**
  * Express middleware that captures request/response metadata for analytics.
  * Non-blocking — calls next() immediately, records on res 'finish' an event for a
- * request whose caller this node verifies.
+ * request whose caller the router verified.
  */
 function analyticsMiddleware(req, res, next) {
   if (!analyticsUrlCached) {
@@ -221,16 +219,12 @@ function analyticsMiddleware(req, res, next) {
     return;
   }
 
-  if (!authOf(req)) {
-    next();
-    return;
-  }
-
+  // The caller is known once the router has run, so it is read when the response finishes.
   const startTime = Date.now();
 
-  res.once('finish', async () => {
+  res.once('finish', () => {
     try {
-      const zelid = await verifiedFluxId(authOf(req));
+      const zelid = verifiedFluxId(req);
       if (!zelid) return;
 
       const clientIp = (apiSocket.socketPath() ? null : req.headers['x-forwarded-for']?.split(',')[0]?.trim()) || apiSocket.callerAddress(req);
