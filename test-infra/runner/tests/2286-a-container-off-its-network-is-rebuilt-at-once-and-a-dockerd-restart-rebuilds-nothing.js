@@ -1,4 +1,5 @@
 // weight: heavy
+// docker: each
 import {
   describe, it, before, afterEach,
 } from 'mocha';
@@ -24,6 +25,11 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // after its own start and rebuilds it in that pass. A container disconnected
 // while it runs is rebuilt on docker's disconnect event.
 //
+// A start after one that failed on a held host port is the field's way into
+// that state, on docker before 29.10; on a later docker the container keeps its
+// network through the failure and nothing is rebuilt. The suite runs on every
+// docker in test-infra/docker-versions.
+//
 // Each rebuild must come before the node's next sweep of every component
 // (`reconciler:swept`), the one other pass that reads the container: each case
 // starts as an announcement is sent, and the sweep comes with the next one.
@@ -42,6 +48,7 @@ describe('a container off its network is rebuilt at once', function () {
     started: { name: `e2eoffstart${stamp}` },
     disconnected: { name: `e2eoffrun${stamp}` },
     restarted: { name: `e2eoffdockerd${stamp}` },
+    held: { name: `e2eoffport${stamp}` },
   };
   Object.values(apps).forEach((app) => {
     Object.assign(app, { identifier: `${app.name}_${app.name}`, containerName: `flux${app.name}_${app.name}`, network: `fluxDockerNetwork_${app.name}` });
@@ -67,6 +74,13 @@ describe('a container off its network is rebuilt at once', function () {
     return client().waitForEvent('app:running', () => true, 120000, { afterId: from });
   };
   const sweptAfter = (id) => client().getEventBuffer().find((e) => e.id > id && e.event === 'reconciler:swept');
+  // Docker before 29.10 drops a container's network configuration when a start
+  // fails setting up its networking.
+  const dockerStripsOnFailedStart = async () => {
+    const { stdout } = await execInContainer(node(), "docker version --format '{{.Server.Version}}'");
+    const [major, minor] = stdout.trim().split('.').map(Number);
+    return major < 29 || (major === 29 && minor < 10);
+  };
 
   before(async function () {
     this.timeout(600000);
@@ -127,6 +141,41 @@ describe('a container off its network is rebuilt at once', function () {
 
     await actuated(app, 'started', rebuilt.id, 120000);
     await waitFor(() => onItsNetwork(app), { timeout: 60000, interval: 2000, label: 'the rebuilt container runs on its network with its port' });
+  });
+
+  it('rebuilds a container whose start after a held host port comes up off its network, and only that', async function () {
+    this.timeout(300000);
+    const app = apps.held;
+    const strips = await dockerStripsOnFailedStart();
+    const sent = await announcement();
+
+    await client().holdCheckpoint(BEFORE_START, app.identifier);
+    await crashAppContainer(node(), app.name);
+    await client().waitForEvent('checkpoint:held', (d) => d?.name === BEFORE_START && d?.key === app.identifier, 60000, { afterId: sent.id });
+    const { stdout: holder } = await execInContainer(node(),
+      `nohup node -e "require('net').createServer().listen(${app.hostPort}, '0.0.0.0')" >/dev/null 2>&1 & echo $!`);
+    const portHex = app.hostPort.toString(16).toUpperCase().padStart(4, '0');
+    await waitFor(async () => (await execInContainer(node(), `grep -c ':${portHex} 00000000:0000 0A' /proc/net/tcp`)).stdout.trim() === '1', {
+      timeout: 15000, interval: 300, label: 'another process holds the app\'s host port',
+    });
+    await client().releaseCheckpoint(BEFORE_START, app.identifier);
+
+    const failed = await actuated(app, 'startFailed', sent.id, 30000);
+    expect(failed.data.reason, 'canary: the start failed setting up the container\'s networking').to.match(/networking/);
+    expect((await attachment(app)).nets, `the failed start ${strips ? 'kept' : 'dropped'} the container's network`)
+      .to.deep.equal(strips ? [] : [app.network]);
+    await execInContainer(node(), `kill ${holder.trim()}`);
+
+    const started = await actuated(app, 'started', failed.id, 120000);
+    if (strips) {
+      const rebuilt = await actuated(app, 'networkDetached', started.id, 60000).catch(() => null);
+      expect(rebuilt, 'the container its start brought up off its network was not rebuilt').to.not.equal(null);
+      expect(sweptAfter(sent.id)?.id ?? Infinity, 'the container was rebuilt only after a sweep').to.be.above(rebuilt.id);
+      await actuated(app, 'started', rebuilt.id, 120000);
+    } else {
+      await assertNoEvent(client(), 'reconciler:actuated', (d) => d?.identifier === app.identifier && d?.action === 'networkDetached', 20000, { afterId: started.id });
+    }
+    await waitFor(() => onItsNetwork(app), { timeout: 60000, interval: 2000, label: 'the container runs on its network with its port' });
   });
 
   it('rebuilds nothing when dockerd restarts', async function () {
