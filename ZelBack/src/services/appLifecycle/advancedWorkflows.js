@@ -4862,6 +4862,8 @@ async function reinstallOldApplications({ height = null } = {}) {
       if (appSpecifications && appSpecifications.hash !== installedApp.hash) {
         log.warn(`Application ${installedApp.name} version is obsolete.`);
         if (randomNumber === 0) {
+          // eslint-disable-next-line no-await-in-loop
+          await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REINSTALL_BEFORE_UPDATE, installedApp.name);
           updates.push(operationRegistry.submit(
             installedApp.name,
             'redeploy',
