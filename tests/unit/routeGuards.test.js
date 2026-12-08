@@ -942,10 +942,9 @@ describe('routeGuards', () => {
       expect((await request(server).get('/id/loginphrase')).status).to.equal(200);
     });
 
-    it('answers the availability check another node asks of this one, and a route named with a trailing slash, before FluxOS has connected', async () => {
-      expect((await request(server).get('/flux/checkfluxavailability/203.0.113.7/16127')).status).to.equal(200);
-      expect((await request(server).get('/flux/checkfluxavailability?ip=203.0.113.7&port=16127')).status).to.equal(200);
+    it('answers a route that reads no database named with a trailing slash, and the availability check 503, before FluxOS has connected', async () => {
       expect((await request(server).get('/flux/version/')).status).to.equal(200);
+      expect((await request(server).get('/flux/checkfluxavailability/203.0.113.7/16127')).status, 'the check needs the node list, started once FluxOS has connected').to.equal(503);
       expect((await request(server).get('/id/loginphrase/')).status, 'a slash opens no other route').to.equal(503);
       expect((await request(server).get('/')).status, 'the root is not a route that reads no database').to.equal(503);
     });

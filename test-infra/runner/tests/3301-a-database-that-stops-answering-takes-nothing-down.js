@@ -267,14 +267,15 @@ describe('a database that stops answering takes nothing down', function () {
       expect(zelidauth, 'logged in once the node connected').to.be.a('string');
     });
 
-    it('answers the check another node asks of it, and its version named with a trailing slash, before it reaches its database', async function () {
+    it('answers the check another node asks of it 503 with a Retry-After at once, and its version named with a trailing slash, before it reaches its database', async function () {
       this.timeout(240000);
       const client = env.clients[idx];
       const asker = new URL(env.clients[idx + 1].url);
       await beforeItReachesItsDatabase(client, async () => {
-        const check = await fetch(`${client.url}/flux/checkfluxavailability/${asker.hostname}/${asker.port}`);
-        expect(check.status, `the check another node asks was refused: ${await check.clone().text()}`).to.equal(200);
-        expect((await check.json()).status, 'the check was not answered').to.be.oneOf(['success', 'error']);
+        // The check needs the node list, which FluxOS starts once it has connected.
+        const check = await fetch(`${client.url}/flux/checkfluxavailability/${asker.hostname}/${asker.port}`, { signal: AbortSignal.timeout(10000) });
+        expect(check.status, `the check another node asks: ${await check.clone().text()}`).to.equal(503);
+        expect(check.headers.get('retry-after'), 'a 503 that says when to come back').to.match(/^\d+$/);
         const version = await fetch(`${client.url}/flux/version/`);
         expect(version.status, 'the version named with a trailing slash was refused').to.equal(200);
       });

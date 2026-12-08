@@ -110,13 +110,13 @@ function requireDatabase(req, res, next) {
 }
 
 /**
- * The routes that read no database, answered while FluxOS connects to it: the
- * version, the check another node asks of this one from outside, and the event
- * bus's routes (fluxEventBus), which 404 in production. Matched with any
- * trailing slash dropped, as the routes themselves are.
+ * The routes that need nothing FluxOS starts once it has connected to its
+ * database, answered while it connects: the version, and the event bus's routes
+ * (fluxEventBus), which 404 in production. Matched with any trailing slash
+ * dropped, as the routes themselves are.
  */
-const DATABASE_FREE_ROUTES = new Set(['/flux/version', '/flux/checkfluxavailability', '/flux/eventstream', '/flux/testcounters', '/flux/testcheckpoints']);
-const DATABASE_FREE_PREFIXES = ['/flux/checkfluxavailability/', '/flux/teststate/'];
+const DATABASE_FREE_ROUTES = new Set(['/flux/version', '/flux/eventstream', '/flux/testcounters', '/flux/testcheckpoints']);
+const DATABASE_FREE_PREFIXES = ['/flux/teststate/'];
 
 /**
  * requireDatabase ahead of every route but those that read no database, so no
