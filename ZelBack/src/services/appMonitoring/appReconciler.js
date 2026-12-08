@@ -660,6 +660,11 @@ async function recreateForNetworkHeal(identifier, op) {
     await containerHealthMonitor.recreateMissingContainers(identifier, { softOnly: true, start: false, signal: op.signal });
     appInspector.startAppMonitoring(identifier);
     log.info(`appReconciler - recreated ${identifier} to clear a detached network endpoint`);
+    // The starts that left the container detached are no fault of the container
+    // rebuilt here: it starts with a clear ladder, and heals are paced on their own.
+    await appsRuntimeState.clearRestartLadder(identifier).catch((error) => {
+      log.warn(`appReconciler - the restart ladder of ${identifier} was not cleared after its rebuild: ${error.message}`);
+    });
     fluxEventBus.publish('reconciler:actuated', { identifier, action: 'recreated', reason: 'networkDetached' });
     enqueue(identifier);
   } catch (err) {
