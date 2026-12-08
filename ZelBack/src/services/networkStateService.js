@@ -98,6 +98,9 @@ async function start(options = {}) {
       fluxEventBus.publish('networkstate:updated', { nodes: stateManager.nodeCount, blockHeight });
       listUpdates.emit('updated');
     });
+    stateManager.on('deferred', (blockHeight) => {
+      fluxEventBus.publish('networkstate:deferred', { blockHeight });
+    });
 
     setImmediate(() => stateManager.start());
   });
