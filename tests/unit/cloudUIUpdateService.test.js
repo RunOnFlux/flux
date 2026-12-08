@@ -249,7 +249,7 @@ describe('cloudUIUpdateService tests', () => {
     it('should return hash and tag from valid GitHub release', async () => {
       const mockRelease = {
         data: {
-          target_commitish: 'master',
+          target_commitish: 'main',
           tag_name: 'v1.2.3',
           assets: [
             {
@@ -269,10 +269,10 @@ describe('cloudUIUpdateService tests', () => {
       });
     });
 
-    it('should return null if release is not from master branch', async () => {
+    it('should return null if release is not from the main branch', async () => {
       const mockRelease = {
         data: {
-          target_commitish: 'develop',
+          target_commitish: 'master',
           tag_name: 'v1.2.3',
           assets: [],
         },
@@ -288,7 +288,7 @@ describe('cloudUIUpdateService tests', () => {
     it('should return null if no assets in release', async () => {
       const mockRelease = {
         data: {
-          target_commitish: 'master',
+          target_commitish: 'main',
           tag_name: 'v1.2.3',
           assets: [],
         },
@@ -304,7 +304,7 @@ describe('cloudUIUpdateService tests', () => {
     it('should return null if dist.tar.gz not found in assets', async () => {
       const mockRelease = {
         data: {
-          target_commitish: 'master',
+          target_commitish: 'main',
           tag_name: 'v1.2.3',
           assets: [
             { name: 'other-file.zip' },
@@ -322,7 +322,7 @@ describe('cloudUIUpdateService tests', () => {
     it('should return null if dist.tar.gz has no digest', async () => {
       const mockRelease = {
         data: {
-          target_commitish: 'master',
+          target_commitish: 'main',
           tag_name: 'v1.2.3',
           assets: [
             { name: 'dist.tar.gz' },
@@ -581,7 +581,7 @@ describe('cloudUIUpdateService tests', () => {
 
         const mockRelease = {
           data: {
-            target_commitish: 'master',
+            target_commitish: 'main',
             tag_name: 'v1.2.3',
             assets: [
               {
@@ -609,7 +609,7 @@ describe('cloudUIUpdateService tests', () => {
 
         const mockRelease = {
           data: {
-            target_commitish: 'master',
+            target_commitish: 'main',
             tag_name: 'v1.2.4',
             assets: [
               {
@@ -653,7 +653,7 @@ describe('cloudUIUpdateService tests', () => {
         // axios throws after getting version info
         axiosStub.get.resolves({
           data: {
-            target_commitish: 'master',
+            target_commitish: 'main',
             tag_name: 'v1.0.0',
             assets: [{ name: 'dist.tar.gz', digest: 'sha256:newhash' }],
           },

@@ -5,7 +5,9 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 const log = require('../lib/log');
 
-const REPO = 'RunOnFlux/fluxos-frontend';
+// The Flux Cloud console (RunOnFlux/fluxcloud-web) replaced fluxos-frontend; it releases from main.
+const REPO = 'RunOnFlux/fluxcloud-web';
+const RELEASE_BRANCH = 'main';
 const RELEASE_API = `${config.github.apiBaseUrl}/repos/${REPO}/releases/latest`;
 const PROJECT_ROOT = path.join(__dirname, '..', '..', '..');
 const CLOUDUI_DIR = path.join(PROJECT_ROOT, 'CloudUI');
@@ -93,9 +95,9 @@ async function getRemoteVersionInfo() {
 
     const release = response.data;
 
-    // Verify release is from master branch
-    if (release.target_commitish !== 'master') {
-      log.info('CloudUI: Latest release is not from master branch, skipping');
+    // Verify release is from the release branch
+    if (release.target_commitish !== RELEASE_BRANCH) {
+      log.info(`CloudUI: Latest release is not from the ${RELEASE_BRANCH} branch, skipping`);
       return null;
     }
 

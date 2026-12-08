@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Update CloudUI Script
-# Downloads the latest dist.tar.gz from fluxos-frontend GitHub releases,
+# Downloads the latest dist.tar.gz from fluxcloud-web GitHub releases,
 # verifies the SHA256 checksum, and updates the CloudUI folder.
 #
 # The API base URL is required - see the note on API_BASE_URL below for why it is
@@ -43,7 +43,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-REPO="RunOnFlux/fluxos-frontend"
+REPO="RunOnFlux/fluxcloud-web"
 CLOUDUI_DIR="$PROJECT_ROOT/CloudUI"
 STORE_NAME=".cloudui"
 STORE_DIR="$PROJECT_ROOT/$STORE_NAME"
