@@ -248,6 +248,20 @@ describe('imageVerifier tests', () => {
       expect(() => verifier.throwIfError()).to.throw(`Connection Error ENETUNREACH: ${repotag} not available`);
     });
 
+    // A registry that answers 200 with no manifest says nothing about the image: the
+    // verifier has nothing to evaluate and no error to report, and its caller tells
+    // this from an image with no build for the node's architecture.
+    it('evaluates nothing and reports no error when the registry answers with no manifest', async () => {
+      axiosGetStub.callsFake(async () => ({ data: '' }));
+
+      const verifier = new ImageVerifier('megachips/ipshow:web', { architecture: 'amd64', architectureSet: ['amd64', 'arm64'] });
+
+      expect(await verifier.verifyImage()).to.equal(false);
+      expect(verifier.evaluated).to.equal(false);
+      expect(verifier.error).to.equal(false);
+      expect(verifier.supported).to.equal(false);
+    });
+
     it('should throw if HTTP error other than 401', async () => {
       const repotag = 'megachips/ipshow:web';
 

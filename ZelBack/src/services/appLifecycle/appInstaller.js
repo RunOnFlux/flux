@@ -133,7 +133,8 @@ class ImageUnsupportedError extends Error {
  * @param {string} appName - Application name
  * @param {object} fullAppSpecs - Full app specifications
  * @returns {Promise<{provider: string, authToken: (string|null)}>} What a pull of the image needs.
- * @throws {ImageUnsupportedError} When the image has no build for this node's architecture.
+ * @throws {ImageUnsupportedError} When the image has no build for this node's architecture,
+ *   or declares no architecture.
  */
 async function verifyImage(appSpecifications, appName, fullAppSpecs) {
   // check image and its architecture
@@ -190,6 +191,13 @@ async function verifyImage(appSpecifications, appName, fullAppSpecs) {
   imgVerifier.throwIfError();
 
   if (!imgVerifier.supported) {
+    // A registry that answered with no manifest said nothing about the image.
+    if (!imgVerifier.evaluated) {
+      throw new Error(`The registry answered for ${appSpecifications.repotag} with no manifest`);
+    }
+    if (!imgVerifier.supportedArchitectures.length) {
+      throw new ImageUnsupportedError(`${appSpecifications.repotag} declares no architecture`);
+    }
     throw new ImageUnsupportedError(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`);
   }
 

@@ -295,7 +295,7 @@ describe('appInstaller tests', () => {
     });
 
     it('refuses an image with no build for this node\'s architecture as one this node cannot run', async () => {
-      verifier({ supported: false });
+      verifier({ supported: false, evaluated: true, supportedArchitectures: ['arm64'] });
 
       const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
 
@@ -313,6 +313,25 @@ describe('appInstaller tests', () => {
       const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
 
       expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+
+    it('refuses an image that declares no architecture as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: true, supportedArchitectures: [] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('org/web:1 declares no architecture');
+    });
+
+    it('refuses an image the registry answered with no manifest for as a failure, not as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: false, supportedArchitectures: [] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(Error);
+      expect(refused).to.not.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('The registry answered for org/web:1 with no manifest');
     });
 
     it('refuses an image the registry did not answer for as a failure, not as one this node cannot run', async () => {
