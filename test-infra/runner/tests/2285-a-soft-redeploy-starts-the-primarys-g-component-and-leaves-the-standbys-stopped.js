@@ -1,5 +1,7 @@
 // weight: heavy
-import { describe, it, before } from 'mocha';
+import {
+  describe, it, before, afterEach,
+} from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
@@ -24,6 +26,12 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // which in production is an hour away and here comes with every announcement.
 // On the standby it stays stopped, through a sweep and the election passes
 // after it.
+//
+// The primary's stop is held once docker has stopped the container until the
+// node has handled the container's die event, so the die is taken as the
+// redeploy's own stop and queues nothing. That is the order a container that
+// takes its time over SIGTERM gives; the test image exits at once, and its die
+// otherwise arrives after the stop has settled and queues a pass of its own.
 
 const APP_UID = 1000;
 
@@ -36,6 +44,7 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
   const STANDBY = 2;
   const HOLDERS = [PRIMARY, STANDBY];
   const DB = `db_${appName}`;
+  const STOP_SETTLED = 'container:stoppedBeforeSettled';
 
   const client = (i) => env.clients[i];
   const { folderOf, oneHolderAtMost, holdsFor } = watchGComponents(() => env, {
@@ -76,14 +85,29 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
     await holdsFor(15000, { [PRIMARY]: ['db'], [STANDBY]: [] });
   });
 
+  afterEach(async function () {
+    await Promise.all((env?.clients ?? []).map((c) => c.releaseAllCheckpoints().catch(() => {})));
+  });
+
   afterTeardown(async function () {
     await env?.teardown();
   });
 
   it('runs the primary\'s g: component again before the reconciler\'s next sweep', async function () {
     this.timeout(300000);
+    const auth = await ownerAuth(PRIMARY);
+    const dieSkipped = () => client(PRIMARY).getDecisionCount('containerEvents:die', folderOf('db'), 'skippedStopping');
+    const skippedBefore = await dieSkipped();
+    await client(PRIMARY).holdCheckpoint(STOP_SETTLED, folderOf('db'));
     const from = client(PRIMARY).getLastEventId();
-    await client(PRIMARY).redeployApp(appName, await ownerAuth(PRIMARY));
+    const redeploy = client(PRIMARY).redeployApp(appName, auth);
+    redeploy.catch(() => {});
+    await client(PRIMARY).waitForEvent('checkpoint:held', (d) => d?.name === STOP_SETTLED && d?.key === folderOf('db'), 120000, { afterId: from });
+    await waitFor(async () => (await dieSkipped()) > skippedBefore, {
+      timeout: 60000, interval: 500, label: 'the primary took db\'s die as its own stop\'s',
+    });
+    await client(PRIMARY).releaseCheckpoint(STOP_SETTLED, folderOf('db'));
+    await redeploy;
 
     const outcome = await redeployEnded(PRIMARY, from);
     expect(outcome.data.outcome, 'canary: the primary redeployed the app').to.equal('installed');
@@ -103,7 +127,7 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
 
     const outcome = await redeployEnded(STANDBY, from);
     expect(outcome.data.outcome, 'canary: the standby redeployed the app').to.equal('installed');
-    const containers = await listAppContainers(client(STANDBY).container);
+    const containers = await listAppContainers(client(STANDBY).container, { all: true });
     expect(containers.some((c) => c.name === folderOf('db')), 'canary: the standby holds a db container').to.equal(true);
     await client(STANDBY).waitForEvent('reconciler:swept', () => true, 120000, { afterId: outcome.id });
     await holdsFor(30000, { [PRIMARY]: ['db'], [STANDBY]: [] });
