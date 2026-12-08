@@ -3,6 +3,7 @@ const dockerService = require('../dockerService');
 const globalState = require('../utils/globalState');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appReconciler = require('./appReconciler');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 // Consumes Docker's container events for the reconciler. A 'die' becomes "this
 // component needs reconciling"; a 'stop' records that something asked Docker to
@@ -51,6 +52,7 @@ async function handleContainerDie(event) {
   // itself when it settles (never by this event), so a die that arrives after
   // the operation resolved simply falls through to a desired-state no-op.
   if (globalState.stoppingContainers.has(containerName)) {
+    fluxEventBus.count('containerEvents:die', containerName, 'skippedStopping');
     return;
   }
 

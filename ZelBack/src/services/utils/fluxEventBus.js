@@ -109,6 +109,10 @@ const Checkpoint = Object.freeze({
   // FluxOS has recorded that it is taking an app container down and has not yet
   // asked docker to remove it. Keyed by the container's docker name.
   CONTAINER_BEFORE_REMOVE: 'container:beforeRemove',
+  // Docker has stopped an app container FluxOS stopped, and FluxOS still marks it
+  // as stopping, so a die event handled now is taken as its own. Keyed by the
+  // container's docker name.
+  CONTAINER_STOPPED_BEFORE_SETTLED: 'container:stoppedBeforeSettled',
   // An install holds its app and has the app's record, and has not created any
   // of its containers. Keyed by the app name.
   INSTALL_BEFORE_CONTAINERS: 'install:beforeContainers',
