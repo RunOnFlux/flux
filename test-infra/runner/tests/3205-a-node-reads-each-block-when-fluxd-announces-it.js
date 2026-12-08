@@ -96,10 +96,15 @@ describe('a node reads each block when fluxd announces it', function () {
 
     const { currentHeight } = await advanceBlock();
 
-    // The list is read when the block is processed, or when the list's fetch interval
-    // ends if the block came inside it.
+    // The list is read for the block once the explorer has processed it, or when the
+    // list's fetch interval ends if the block came inside it.
     const read = await readOf(HEIGHT_TOPIC, currentHeight, mark);
-    await node(HEIGHT_TOPIC).waitForEvent('networkstate:updated', () => true, READ_MS + LIST_FETCH_INTERVAL_MS, { afterId: read.id });
+    await node(HEIGHT_TOPIC).waitForEvent(
+      'networkstate:updated',
+      (d) => d.blockHeight === currentHeight,
+      READ_MS + LIST_FETCH_INTERVAL_MS,
+      { afterId: read.id },
+    );
   });
 
   it('reads fluxd again when an announcement it should have had never came', async function () {
