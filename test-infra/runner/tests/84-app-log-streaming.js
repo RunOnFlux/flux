@@ -716,6 +716,40 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     second.close();
   });
 
+  it('hands a viewer of a container stopped before it was followed its lines, then its end', async function () {
+    this.timeout(180000);
+
+    await holder.getAuthed(`/apps/appstop/${identifier}`, auth.zelidauth);
+    await waitFor(
+      async () => {
+        const containers = await listAppContainers(holder.container, { all: true });
+        return !containers.find((c) => c.name === `flux${identifier}`)?.status?.startsWith('Up');
+      },
+      { timeout: 60000, interval: 1000, label: 'the container has stopped' },
+    );
+    // A poll reads the stopped container's log to its end.
+    const polled = await holder.getAuthed(`/apps/applogpolling/${identifier}/100`, auth.zelidauth);
+    expect(polled.status, `applogpolling refused: ${JSON.stringify(polled).slice(0, 300)}`).to.equal('success');
+
+    const viewer = watch();
+    try {
+      await viewer.ready;
+      await waitFor(async () => viewer.ended, { timeout: 30000, interval: 200, label: 'the viewer was told the container stopped' });
+      expect(viewer.errors, 'the viewer was told its stream failed').to.be.empty;
+      expect(viewer.lines, 'the viewer opened on nothing').to.not.be.empty;
+    } finally {
+      viewer.close();
+      await holder.getAuthed(`/apps/appstart/${identifier}`, auth.zelidauth);
+      await waitFor(
+        async () => {
+          const containers = await listAppContainers(holder.container, { all: true });
+          return containers.find((c) => c.name === `flux${identifier}`)?.status?.startsWith('Up');
+        },
+        { timeout: 120000, interval: 2000, label: 'the container is running again' },
+      );
+    }
+  });
+
   it('leaves the polling endpoint answering exactly as it did', async function () {
     this.timeout(90000);
 
