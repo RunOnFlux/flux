@@ -108,3 +108,33 @@ export async function heldFluxdRefusals(client) {
 export async function releaseFluxdRefusals(client) {
   return (await controlJson(`${CONTROL}/fluxd-refusals/hold/${client.ip}`, { method: 'DELETE' })).released;
 }
+
+/**
+ * The topics fluxd tells the node at `ip` it publishes (getzmqnotifications), of
+ * hashblock and hashblockheight, which the daemon stub publishes on every block.
+ * Read by the node when it waits for fluxd at boot.
+ * @param {string} ip
+ * @param {string[]} topics
+ */
+export async function setZmqTopics(ip, topics) {
+  const answer = await post(`/zmq-topics/${ip}`, { topics });
+  if (JSON.stringify(answer.topics) !== JSON.stringify(topics)) throw new Error(`setZmqTopics ${ip}: ${JSON.stringify(answer)}`);
+}
+
+/**
+ * The next `count` messages of `topic` are not sent, as a publisher whose queue
+ * overflowed drops them: a subscriber sees a gap in the topic's sequence.
+ * @param {string} topic
+ * @param {number} [count]
+ */
+export async function dropZmqMessages(topic, count = 1) {
+  return post('/zmq/drop', { topic, count });
+}
+
+/**
+ * Closes fluxd's publisher and binds it again with its sequences from zero, as a
+ * fluxd restart looks to a subscriber.
+ */
+export async function restartZmqPublisher() {
+  return post('/zmq/restart');
+}

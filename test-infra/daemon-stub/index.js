@@ -3,6 +3,7 @@ const express = require('express');
 const secp256k1 = require('secp256k1');
 const fs = require('fs');
 const path = require('path');
+const zmq = require('zeromq');
 
 const app = express();
 app.use(express.json());
@@ -479,7 +480,7 @@ const rpcHandlers = {
 
   getzmqnotifications: (params, sourceIp) => {
     if (releasedFluxdNodes.has(sourceIp.replace('::ffff:', ''))) throw rpcError(-32601, 'Method not found');
-    return [];
+    return zmqNotificationsFor(sourceIp);
   },
 
   getinfo: () => ({
@@ -1065,6 +1066,7 @@ function tickBlock() {
     });
     console.log(`Block ${currentHeight}: ${txs.length} app tx(s)`);
   }
+  announceBlock(currentHeight);
 }
 
 function startTicker() {
@@ -1086,6 +1088,84 @@ if (TICKER_AUTOSTART) {
   startTicker();
 } else {
   console.log('Block ticker paused (TICKER_AUTOSTART=false). POST /ticker/start to begin.');
+}
+
+// -- ZMQ publisher --
+//
+// One PUB socket, as fluxd binds one, carrying hashblock and hashblockheight for
+// every block this stub makes. A message is three frames: topic, payload, and a
+// little-endian uint32 sequence counted per topic from zero, which a publisher
+// restart sets back to zero as a fluxd restart does.
+//
+// getzmqnotifications tells a node the topics in zmqTopicsByNode for its address,
+// at ZMQ_ENDPOINT; a node with none set is told of none, as a fluxd without zmqpub
+// settings answers, and keeps to polling.
+
+const ZMQ_PORT = Number(process.env.ZMQ_PORT) || 16123;
+const ZMQ_ENDPOINT = process.env.ZMQ_ENDPOINT || `tcp://127.0.0.1:${ZMQ_PORT}`;
+const ZMQ_TOPICS = ['hashblock', 'hashblockheight'];
+
+let publisher = null;
+const nextSequence = new Map();
+const zmqTopicsByNode = new Map();
+// Sends are chained so a node reads blocks in the order they were made.
+let sendChain = Promise.resolve();
+
+function sequenceFrame(seq) {
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(seq, 0);
+  return buf;
+}
+
+// The 32 bytes a block's hash is published as: the stub's hashes are labels, not hex.
+function hashBytes(height) {
+  return crypto.createHash('sha256').update(hashAt(height)).digest();
+}
+
+function publish(topic, payload) {
+  if (!publisher) return;
+  const seq = nextSequence.get(topic) ?? 0;
+  nextSequence.set(topic, seq + 1);
+  const frames = [Buffer.from(topic, 'utf8'), payload, sequenceFrame(seq)];
+  sendChain = sendChain
+    .then(() => publisher.send(frames))
+    .catch((e) => console.error(`ZMQ publish of ${topic} seq ${seq} failed: ${e.message}`));
+}
+
+function announceBlock(height) {
+  const hash = hashBytes(height);
+  const heightFrame = Buffer.alloc(4);
+  heightFrame.writeUInt32LE(height, 0);
+  publish('hashblock', hash);
+  publish('hashblockheight', Buffer.concat([hash, heightFrame]));
+}
+
+async function bindPublisher() {
+  publisher = new zmq.Publisher();
+  // A port closed a moment ago can still be held; rebinding retries for two seconds.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await publisher.bind(`tcp://0.0.0.0:${ZMQ_PORT}`);
+      console.log(`ZMQ publisher bound on ${ZMQ_PORT}, announced as ${ZMQ_ENDPOINT}`);
+      return;
+    } catch (e) {
+      if (attempt === 19) throw e;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 100); });
+    }
+  }
+}
+
+bindPublisher().catch((e) => {
+  console.error(`ZMQ publisher failed to bind: ${e.message}`);
+  process.exit(1);
+});
+
+function zmqNotificationsFor(sourceIp) {
+  const node = sourceIp ? nodeBySourceIp(sourceIp) : null;
+  const topics = node ? zmqTopicsByNode.get(node.ip.split(':')[0]) ?? [] : [];
+  return topics.map((topic) => ({ type: `pub${topic}`, address: ZMQ_ENDPOINT, hwm: 1000 }));
 }
 
 // -- Test harness control API --
@@ -1179,6 +1259,7 @@ control.post('/advance-block', (req, res) => {
     });
     console.log(`Block ${currentHeight}: ${txs.length} app tx(s) (manual advance)`);
   }
+  announceBlock(currentHeight);
   res.json({ currentHeight });
 });
 
@@ -1810,6 +1891,39 @@ control.get('/journal', (req, res) => {
 control.delete('/journal', (req, res) => {
   requestJournal.length = 0;
   res.json({ cleared: true });
+});
+
+// The topics getzmqnotifications tells the node at `ip` this fluxd publishes:
+// { topics }, a subset of ZMQ_TOPICS. An empty list is a fluxd that publishes none.
+control.post('/zmq-topics/:ip', (req, res) => {
+  const topics = req.body?.topics ?? [];
+  if (!Array.isArray(topics) || topics.some((topic) => !ZMQ_TOPICS.includes(topic))) {
+    return res.status(400).json({ error: `topics must be a list of ${ZMQ_TOPICS.join(', ')}` });
+  }
+  zmqTopicsByNode.set(req.params.ip, [...topics]);
+  return res.json({ ip: req.params.ip, topics });
+});
+
+// The next `count` messages of `topic` are counted and not sent, as a publisher
+// whose queue overflowed drops them: a subscriber sees the gap in the sequence.
+control.post('/zmq/drop', (req, res) => {
+  const { topic, count = 1 } = req.body || {};
+  if (!ZMQ_TOPICS.includes(topic)) return res.status(400).json({ error: `topic must be one of ${ZMQ_TOPICS.join(', ')}` });
+  nextSequence.set(topic, (nextSequence.get(topic) ?? 0) + Number(count));
+  return res.json({ topic, nextSequence: nextSequence.get(topic) });
+});
+
+// Closes and binds the publisher again, its sequences from zero: a fluxd restart
+// as a subscriber sees one.
+control.post('/zmq/restart', async (req, res) => {
+  const closing = publisher;
+  publisher = null;
+  await sendChain.catch(() => {});
+  closing?.close();
+  nextSequence.clear();
+  sendChain = Promise.resolve();
+  await bindPublisher();
+  res.json({ restarted: true });
 });
 
 control.listen(CONTROL_PORT, () => console.log(`Control API listening on port ${CONTROL_PORT}`));
