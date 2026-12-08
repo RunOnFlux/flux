@@ -241,7 +241,8 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
   const before = JSON.stringify(bare);
 
   const spec = JSON.parse(before);
-  spec.compose = (spec.compose ?? []).map((component) => ({ ...component }));
+  // a version 3 specification has no compose
+  if (spec.compose) spec.compose = spec.compose.map((component) => ({ ...component }));
   mutate(spec);
 
   if (JSON.stringify(spec) === before) {

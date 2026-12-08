@@ -288,6 +288,14 @@ export async function appMountSource(container, appName, componentName, destinat
   return stdout.trim();
 }
 
+// A version 3 app's one container, named for the app alone: its docker id, or null
+// when it is absent.
+export async function getLegacyAppContainerId(container, appName) {
+  const { stdout } = await execInContainer(container, `docker inspect --format '{{.Id}}' flux${appName} 2>/dev/null || echo ""`);
+  const id = stdout.trim();
+  return id === '' ? null : id;
+}
+
 // the actual exit code the reconciler reads from Docker (null if container absent)
 export async function getAppContainerExitCode(container, appName, componentName) {
   const { stdout } = await execInContainer(container,
