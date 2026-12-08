@@ -16,7 +16,7 @@ import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
-import { moveProxiedApiPort } from '../framework/node-address.js';
+import { listedAddressOf, moveProxiedApiPort, ownAddressOf } from '../framework/node-address.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
@@ -32,23 +32,12 @@ describe('a node whose api port moves away and back', function () {
   const node = (i) => env.clients[i];
   const at = (port) => `${node(SUBJECT).ip}:${port}`;
 
-  // The address the chain lists the subject at, as the observer's node list holds it:
-  // a bare IP is at 16127.
-  async function listedBy(observer) {
-    const nodes = await node(observer).getNodeList();
-    const entry = nodes.find((n) => n.ip === node(SUBJECT).ip || n.ip?.startsWith(`${node(SUBJECT).ip}:`));
-    if (!entry) return null;
-    return entry.ip.includes(':') ? entry.ip : `${entry.ip}:${HOME_PORT}`;
-  }
-
-  // The node's own address, as /flux/info reports it. The route caches for 60 s, so a
-  // wait for it outlasts that.
   async function waitHoldsAt(port, label) {
-    await waitFor(async () => (await node(SUBJECT).get('/flux/info')).data?.flux?.ip === at(port), { timeout: 150000, interval: 5000, label });
+    await waitFor(async () => (await ownAddressOf(node(SUBJECT))) === at(port), { timeout: 150000, interval: 5000, label });
   }
 
   async function waitListedAt(port, label) {
-    await waitFor(async () => (await listedBy(OBSERVER)) === at(port), { timeout: 120000, interval: 2000, label });
+    await waitFor(async () => (await listedAddressOf(node(OBSERVER), node(SUBJECT).ip)) === at(port), { timeout: 120000, interval: 2000, label });
   }
 
   before(async function () {

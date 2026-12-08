@@ -594,3 +594,21 @@ export async function releaseAllRpc() {
 export async function resetAll() {
   return post('/reset');
 }
+
+/**
+ * A node's pooled confirmation, and the next one it sends, stays in the mempool unmined
+ * for `blocks` blocks.
+ * @param {string} node Where the node really is.
+ * @param {number} blocks
+ */
+export async function holdConfirmation(node, blocks) {
+  return post(`/confirmation-hold/${String(node).split(':')[0]}`, { blocks });
+}
+
+/**
+ * A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
+ * @param {string} node Where the node really is.
+ */
+export async function dropConfirmation(node) {
+  return post(`/confirmation-drop/${String(node).split(':')[0]}`, {});
+}
