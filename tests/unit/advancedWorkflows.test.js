@@ -7076,6 +7076,24 @@ describe('advancedWorkflows tests', () => {
       sinon.assert.notCalled(removePlacement);
       sinon.assert.notCalled(recordPlacement);
     });
+
+    // A mount by position (0:/db) resolves against the component list the
+    // containers are created with.
+    it('takes a composed app down last component first, and creates it against its components in specification order', async () => {
+      const order = ['db', 'web', 'worker'];
+      row = {
+        name: 'TestApp',
+        version: 8,
+        compose: order.map((name) => ({ name, repotag: 'nginx:latest', containerData: name === 'web' ? '/data|0:/db' : '/data' })),
+      };
+      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+
+      await advancedWorkflows.softRedeploy('TestApp', null);
+
+      expect(softUninstallComponent.args.map((args) => args[2].name)).to.deep.equal(['worker', 'web', 'db']);
+      expect(installSoft.args.map((args) => args[0].name)).to.deep.equal(order);
+      installSoft.args.forEach((args) => expect(args[4].compose.map((component) => component.name)).to.deep.equal(order));
+    });
   });
 
   describe('component redeploy argument contract tests', () => {

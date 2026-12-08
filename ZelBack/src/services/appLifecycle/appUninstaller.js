@@ -1319,7 +1319,7 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
     if (appSpecifications.version >= 4 && !isComponent) {
       // it is a composed application
       // eslint-disable-next-line no-restricted-syntax
-      for (const appComposedComponent of appSpecifications.compose.reverse()) {
+      for (const appComposedComponent of [...appSpecifications.compose].reverse()) {
         appId = dockerService.getAppIdentifier(`${appComposedComponent.name}_${appSpecifications.name}`);
         const appComponentSpecifications = appComposedComponent;
         // eslint-disable-next-line no-await-in-loop

@@ -1158,7 +1158,7 @@ async function softUninstallComposedApp(appSpecifications, appName, res) {
 
   // Uninstall all components in reverse order
   // eslint-disable-next-line no-restricted-syntax
-  for (const appComposedComponent of appSpecifications.compose.reverse()) {
+  for (const appComposedComponent of [...appSpecifications.compose].reverse()) {
     const appId = dockerService.getAppIdentifier(`${appComposedComponent.name}_${appSpecifications.name}`);
     // eslint-disable-next-line no-await-in-loop
     await appUninstaller.softUninstallComponent(appName, appId, appComposedComponent, res, stopAppMonitoring);
