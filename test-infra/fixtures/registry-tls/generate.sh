@@ -12,7 +12,7 @@
 #   storage.runonflux.io  the only address a storage link may name, served by
 #                         the external HTTP stub so the fetch a node makes on a
 #                         specification's behalf runs without leaving the fleet
-#   fluxregistry-faults   the registry again, through the external HTTP stub,
+#   fluxregistryfaults   the registry again, through the external HTTP stub,
 #                         which answers what a suite sets for a repository and
 #                         passes every other request to fluxregistry
 #
@@ -25,7 +25,7 @@ cd "$(dirname "$0")"
 
 REGISTRY_ALIAS=fluxregistry
 STORAGE_ALIAS=storage.runonflux.io
-FAULTS_ALIAS=fluxregistry-faults
+FAULTS_ALIAS=fluxregistryfaults
 
 # Self-signed CA (nodes trust ca.pem; dockerd loads it under certs.d/fluxregistry:5000/)
 openssl genrsa -out ca-key.pem 4096
