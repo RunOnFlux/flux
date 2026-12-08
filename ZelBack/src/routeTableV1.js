@@ -549,6 +549,7 @@ module.exports = [
   { method: 'post', path: '/session/revoke', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
   { method: 'post', path: '/apps/instruction', guards: ['requireRegistryReady'], auth: ANYONE, module: appInstructions, fn: 'postInstruction' },
   { method: 'get', path: '/apps/instructions/:appname', guards: ['requireRegistryReady', 'requireInstructionsReady'], auth: ANYONE, module: appInstructions, fn: 'getInstructions' },
+  { method: 'get', path: '/session/revocation/:fluxid', auth: ANYONE, module: sessionRevocations, fn: 'getGrantRevocation' },
   { method: 'post', path: '/zelid/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' }, // DEPRECATED
   { method: 'post', path: '/zelid/providesign', auth: ANYONE, module: idService, fn: 'provideSign' }, // DEPRECATED
   { method: 'post', path: '/zelid/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED

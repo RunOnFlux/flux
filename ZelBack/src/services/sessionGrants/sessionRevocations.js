@@ -8,6 +8,7 @@ const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
 const sessionSockets = require('./sessionSockets');
 const fluxEventBus = require('../utils/fluxEventBus');
+const globalState = require('../utils/globalState');
 
 /**
  * Session revocations: a wallet-signed line that ends every grant a Flux ID issued
@@ -93,8 +94,33 @@ async function postRevocation(req, res) {
   }
 }
 
+/**
+ * GET /session/revocation/:fluxid: the latest grant revocation this node holds for a
+ * Flux ID, `{line, sig}`, or null.
+ *
+ * A service that accepts grants reads a Flux ID's cutoff here. The line carries the
+ * wallet's own signature, so the service verifies it rather than trusting the node.
+ * A node still taking revocations from its peers answers 503, so the caller asks
+ * another node.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ */
+async function getGrantRevocation(req, res) {
+  try {
+    if (!globalState.isSyncStreamComplete('sessionrevocations')) {
+      res.status(503).json(messageHelper.createErrorMessage('This node does not yet hold every session revocation', 'ServiceUnavailable', 503));
+      return;
+    }
+    res.json(messageHelper.createDataMessage(await sessionStores.grantRevocation(req.params.fluxid)));
+  } catch (error) {
+    log.error(error);
+    res.status(503).json(messageHelper.createErrorMessage('Node could not read the revocation', 'ServiceUnavailable', 503));
+  }
+}
+
 module.exports = {
   GOSSIP_TYPE,
+  getGrantRevocation,
   postRevocation,
   recordRevocation,
   revocationMessage,
