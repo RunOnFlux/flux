@@ -172,10 +172,11 @@ async function appLogPolling(req, res) {
         cursor: result.cursor,
         // Lines are never lost between two reads of one feed, so this is false.
         rolledOver: false,
-        // The reader was moved to the end of the log, and what sat between was not
-        // handed over: it was further behind than the feed keeps, or its position
-        // names a feed that has closed (the container restarted, nobody read it for
-        // a minute, or FluxOS restarted).
+        // The reader was moved on without the lines between its position and what
+        // it was handed: it was further behind than the feed keeps, the container
+        // wrote more across a restart than the feed reads back, or its position
+        // names a feed that has gone (unused for five minutes, its stream failed,
+        // or FluxOS restarted).
         skipped: result.skipped,
         // The log holds more than the line limit asked for. A positioned reader is
         // never told it: nothing walks backwards, so the only thing it could do
