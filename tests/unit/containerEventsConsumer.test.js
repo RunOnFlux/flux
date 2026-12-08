@@ -11,7 +11,7 @@ describe('containerEventsConsumer die bridge', () => {
   beforeEach(() => {
     stubs = {
       log: { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
-      dockerService: { dockerGetEvents: sinon.stub() },
+      dockerService: { dockerGetEvents: sinon.stub(), dockerContainerInspect: sinon.stub() },
       globalState: (() => {
         const state = resetGlobalState();
         state.bootContainerStateSettled = true;
@@ -73,7 +73,8 @@ describe('containerEventsConsumer die bridge', () => {
       stubs.dockerService.dockerGetEvents.resolves(stream);
       try {
         await containerEventsConsumer.start();
-        expect(stubs.dockerService.dockerGetEvents.firstCall.args[0].filters.event).to.have.members(['die', 'stop']);
+        expect(stubs.dockerService.dockerGetEvents.firstCall.args[0].filters.event).to.have.members(['die', 'stop', 'disconnect']);
+        expect(stubs.dockerService.dockerGetEvents.firstCall.args[0].filters.type).to.have.members(['container', 'network']);
 
         stream.emit('data', Buffer.from(stopLine('fluxwww_app')));
         await new Promise((resolve) => { setImmediate(resolve); });
@@ -92,6 +93,43 @@ describe('containerEventsConsumer die bridge', () => {
     it('ignores the stop of a container that is not Flux\'s', async () => {
       await containerEventsConsumer.handleContainerStop(JSON.parse(stopLine('some_other_container')));
       sinon.assert.notCalled(stubs.appsRuntimeState.recordStopRequested);
+    });
+  });
+
+  // A network disconnect names the network, and the container by docker's id.
+  describe('network disconnects', () => {
+    const containerId = 'c67e78d1f6d47f8a6639e86218b0662c3f0b199de98fa3110c6beee2e9192c7b';
+    const disconnectLine = `{"Type":"network","Action":"disconnect","Actor":{"ID":"ee3850d6","Attributes":{"container":"${containerId}","name":"fluxDockerNetwork_app","type":"bridge"}}}\n`;
+    const inspected = (name, running) => ({ Name: `/${name}`, State: { Running: running } });
+
+    it('reconciles a Flux container that lost a network while it runs, by its name', async () => {
+      stubs.dockerService.dockerContainerInspect.withArgs(containerId).resolves(inspected('fluxwww_app', true));
+      const stream = new EventEmitter();
+      stream.destroy = sinon.stub();
+      stubs.dockerService.dockerGetEvents.resolves(stream);
+      try {
+        await containerEventsConsumer.start();
+        stream.emit('data', Buffer.from(disconnectLine));
+        await new Promise((resolve) => { setImmediate(resolve); });
+        sinon.assert.calledOnceWithExactly(stubs.appReconciler.enqueue, 'fluxwww_app');
+        sinon.assert.notCalled(stubs.appsRuntimeState.recordExit);
+      } finally {
+        containerEventsConsumer.stop();
+      }
+    });
+
+    it('leaves the disconnect of a container that is no longer running to its die', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves(inspected('fluxwww_app', false));
+      await containerEventsConsumer.handleNetworkDisconnect(JSON.parse(disconnectLine));
+      sinon.assert.notCalled(stubs.appReconciler.enqueue);
+    });
+
+    it('ignores the disconnect of a container that is gone or not Flux\'s', async () => {
+      stubs.dockerService.dockerContainerInspect.rejects(Object.assign(new Error('Container not found'), { code: 'CONTAINER_NOT_FOUND' }));
+      await containerEventsConsumer.handleNetworkDisconnect(JSON.parse(disconnectLine));
+      stubs.dockerService.dockerContainerInspect.resolves(inspected('some_other_container', true));
+      await containerEventsConsumer.handleNetworkDisconnect(JSON.parse(disconnectLine));
+      sinon.assert.notCalled(stubs.appReconciler.enqueue);
     });
   });
 
