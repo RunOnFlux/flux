@@ -264,9 +264,9 @@ fi
 # Trust test registry CA for dockerd (Node.js uses NODE_EXTRA_CA_CERTS directly).
 # The registry is reached by a stable network alias (fluxregistry), not an IP, so
 # this path is base-independent — dockerd pulls fluxregistry:5000/... under any subnet.
-# fluxregistryfaults is the same registry through the external HTTP stub.
+# fluxregistry-faults is the same registry through the external HTTP stub.
 if [ -f /usr/local/share/ca-certificates/test-registry.crt ]; then
-  for registry in fluxregistry:5000 fluxregistryfaults:5000; do
+  for registry in fluxregistry:5000 fluxregistry-faults:5000; do
     mkdir -p "/etc/docker/certs.d/${registry}"
     cp /usr/local/share/ca-certificates/test-registry.crt "/etc/docker/certs.d/${registry}/ca.crt"
   done

@@ -107,5 +107,5 @@ export const REGISTRY_REPO_HOST = `${REGISTRY_ALIAS}:${REGISTRY_PORT}`;
 // An image pushed to REGISTRY_REPO_HOST is pulled under this prefix unchanged. The
 // alias matches the SAN on fixtures/registry-tls/faults-cert.pem and the node's
 // certs.d entry (entrypoint.sh).
-export const REGISTRY_FAULTS_ALIAS = 'fluxregistryfaults';
+export const REGISTRY_FAULTS_ALIAS = 'fluxregistry-faults';
 export const REGISTRY_FAULTS_HOST = `${REGISTRY_FAULTS_ALIAS}:${REGISTRY_PORT}`;
