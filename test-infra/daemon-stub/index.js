@@ -159,7 +159,7 @@ const releasedFluxdNodes = new Set();
 const certifyingNodes = new Set();
 // The identity upgrade's activation height on this chain.
 let identityActivationHeight = 0;
-// getblockchaininfo's `upgrades` entry for the identity upgrade, keyed by its branch id.
+// The identity upgrade's branch id, which getblockchaininfo's `features.identity` carries.
 const IDENTITY_BRANCH_ID = '76b809bb';
 // By node IP: how long the certificates fluxd gives it last, in seconds, where not CERTIFICATE_LIFE_S.
 const certificateLives = new Map();
@@ -454,12 +454,13 @@ const rpcHandlers = {
     verificationprogress: 1,
     chainwork: '0000000000000000000000000000000000000000000000000000000000000001',
     ...(certifyingNodes.has(sourceIp.replace('::ffff:', '')) ? { chain_id: chainOf(sourceIp.replace('::ffff:', '')) } : {}),
-    upgrades: certifyingNodes.has(sourceIp.replace('::ffff:', ''))
+    features: certifyingNodes.has(sourceIp.replace('::ffff:', ''))
       ? {
-        [IDENTITY_BRANCH_ID]: {
+        identity: {
           name: 'Identity',
           activationheight: identityActivationHeight,
           status: localHeightFor(sourceIp) >= identityActivationHeight ? 'active' : 'pending',
+          branchid: IDENTITY_BRANCH_ID,
         },
       }
       : {},

@@ -14,7 +14,6 @@ const recoveredListeners = new Set();
 // The identity upgrade as fluxd last reported it: {activationHeight, active}, or
 // null where fluxd reports none, as every fluxd before the identity release.
 let identityUpgrade = null;
-const IDENTITY_UPGRADE = 'Identity';
 // The chain fluxd is on, as it last reported it (`chain_id`): 32 bytes, hex, in
 // the byte order its identity signatures carry. Null where fluxd reports none.
 let chainId = null;
@@ -70,7 +69,9 @@ async function fluxDaemonBlockchainInfo() {
       return false;
     }
     currentDaemonHeight = daemonBlockChainInfo.data.blocks;
-    const upgrade = Object.values(daemonBlockChainInfo.data.upgrades ?? {}).find((u) => u?.name === IDENTITY_UPGRADE);
+    // `features` holds every upgrade by name; `upgrades` holds one a branch id, and every
+    // Flux upgrade shares one, so it names only the latest in force.
+    const upgrade = daemonBlockChainInfo.data.features?.identity;
     identityUpgrade = Number.isSafeInteger(upgrade?.activationheight)
       ? { activationHeight: upgrade.activationheight, active: upgrade.status === 'active' }
       : null;
@@ -141,7 +142,7 @@ function onDaemonRecovered(listener) {
 
 /**
  * The identity upgrade as fluxd last reported it in getblockchaininfo's
- * `upgrades`. A fluxd that reports it is of the identity release, and certifies
+ * `features`. A fluxd that reports it is of the identity release, and certifies
  * FluxOS's runtime key.
  * @returns {{activationHeight: number, active: boolean}|null} Null where fluxd
  *   reports no identity upgrade.

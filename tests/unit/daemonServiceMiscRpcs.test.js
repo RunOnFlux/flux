@@ -320,26 +320,41 @@ describe('daemonServiceMiscRpcs tests', () => {
       daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
     });
 
-    const polled = async (upgrades) => {
-      sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { blocks: 100, headers: 100, upgrades } });
+    const polled = async (features, upgrades) => {
+      sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { blocks: 100, headers: 100, features, upgrades } });
       await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
       return daemonServiceMiscRpcs.getIdentityUpgrade();
     };
 
     it('is its activation height, and whether it is active, as fluxd last reported it', async () => {
-      expect(await polled({ '76b809bb': { name: 'Identity', activationheight: 2000, status: 'pending' } }))
+      expect(await polled({ identity: { name: 'Identity', activationheight: 2000, status: 'pending', branchid: '76b809bb' } }))
         .to.eql({ activationHeight: 2000, active: false });
       sinon.restore();
-      expect(await polled({ '76b809bb': { name: 'Identity', activationheight: 2000, status: 'active' } }))
+      expect(await polled({ identity: { name: 'Identity', activationheight: 2000, status: 'active', branchid: '76b809bb' } }))
         .to.eql({ activationHeight: 2000, active: true });
     });
 
     it('is null where fluxd reports no identity upgrade, or one without a height', async () => {
-      expect(await polled({ '76b809bb': { name: 'Overwinter', activationheight: 1, status: 'active' } })).to.equal(null);
+      expect(await polled({ overwinter: { name: 'Overwinter', activationheight: 1, status: 'active', branchid: '5ba81b19' } })).to.equal(null);
       sinon.restore();
-      expect(await polled({ '76b809bb': { name: 'Identity', status: 'pending' } })).to.equal(null);
+      expect(await polled({ identity: { name: 'Identity', status: 'pending', branchid: '76b809bb' } })).to.equal(null);
       sinon.restore();
       expect(await polled(undefined)).to.equal(null);
+    });
+
+    it('is read from features alone: an upgrades entry naming identity does not count', async () => {
+      // A fluxd without `features` writes every upgrade under one branch id in `upgrades`.
+      expect(await polled(undefined, { '76b809bb': { name: 'Identity', activationheight: 2000, status: 'active' } }))
+        .to.equal(null);
+    });
+
+    it('stays active when a later upgrade is the one upgrades names', async () => {
+      const features = {
+        identity: { name: 'Identity', activationheight: 2000, status: 'active', branchid: '76b809bb' },
+        later: { name: 'Later', activationheight: 3000, status: 'active', branchid: '76b809bb' },
+      };
+      const upgrades = { '76b809bb': { name: 'Later', activationheight: 3000, status: 'active' } };
+      expect(await polled(features, upgrades)).to.eql({ activationHeight: 2000, active: true });
     });
   });
 
