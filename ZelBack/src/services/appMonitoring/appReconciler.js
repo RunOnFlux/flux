@@ -524,13 +524,18 @@ async function passesActingOn(mainAppName, type) {
 
 /**
  * Passes again, on the next turn, the components that waited for the app's
- * operation to end. Told by the operation registry while the reconciler runs.
+ * operation to end, and every component of the app an election has decided: the
+ * operation may have replaced its container, and its own stops raise no die event.
+ * Told by the operation registry while the reconciler runs.
  * @param {string} mainAppName The app whose lease was released.
  */
 function passReleased(mainAppName) {
-  const identifiers = awaitingRelease.get(mainAppName);
-  if (!identifiers) return;
+  const identifiers = awaitingRelease.get(mainAppName) ?? new Set();
   awaitingRelease.delete(mainAppName);
+  controllerDesired.forEach((state, identifier) => {
+    if ((identifier.split('_')[1] || identifier) === mainAppName) identifiers.add(identifier);
+  });
+  if (!identifiers.size) return;
   // eslint-disable-next-line no-use-before-define
   setImmediate(() => identifiers.forEach((identifier) => enqueue(identifier)));
 }
