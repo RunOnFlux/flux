@@ -1267,8 +1267,10 @@ async function getPublicIp() {
 }
 
 /**
- * Get this node's socket address (ip:port): fluxd's decided address at FluxOS's
- * API port when fluxd has one, otherwise the address in FluxBench's benchmarks.
+ * Get this node's socket address (ip:port): fluxd's decided IP when fluxd has one,
+ * otherwise the IP in FluxBench's benchmarks, at FluxOS's own API port. The port is
+ * FluxOS's whatever FluxBench reports: FluxOS chooses it, and FluxBench reports the
+ * port it last read.
  * @returns {Promise<string|null>} Normalized socket address (always ip:port) or null.
  */
 async function getLocalSocketAddress(options = {}) {
@@ -1304,16 +1306,15 @@ async function getLocalSocketAddress(options = {}) {
     localSocketAddressEvents.emit('unresolved');
     return null;
   }
-  return reportLocalSocketAddress(ipaddress);
+  return reportLocalSocketAddress(`${extractIp(ipaddress)}:${publicPorts.getApiPort()}`);
 }
 
 /**
- * What fluxd or FluxBench reports as this node's address, taken as its own. A node
- * that holds an address and has adopted one stays at it when a different one is
- * reported: an address it has moved away from is a report that lags its move, and
- * any other is a move, which switches the node's address once it is recorded and
- * its location rows carried (adjustExternalIp). Its address and its rows therefore
- * change together.
+ * This node's address as its source reports it, taken as its own. A node that holds
+ * an address and has adopted one stays at it when a different one is reported, which
+ * is a move - an address it held before included - and switches the node's address
+ * once it is recorded and its location rows carried (adjustExternalIp). Its address
+ * and its rows therefore change together.
  * @param {string} reported
  * @returns {string|null} This node's socket address.
  */
@@ -1324,13 +1325,11 @@ function reportLocalSocketAddress(reported) {
     return localSocketAddress;
   }
   localSocketAddressFreshUntil = process.hrtime.bigint() + LOCAL_SOCKET_ADDRESS_TTL_NS;
-  if (!ownAddressesLeft.has(address)) {
-    reportedMoveTo = address;
-    setOwnMoveInProgress(true);
-    if (!socketAddressesMatch(address, reportedMoveHandedOver)) {
-      reportedMoveHandedOver = address;
-      localSocketAddressEvents.emit('reported', address);
-    }
+  reportedMoveTo = address;
+  setOwnMoveInProgress(true);
+  if (!socketAddressesMatch(address, reportedMoveHandedOver)) {
+    reportedMoveHandedOver = address;
+    localSocketAddressEvents.emit('reported', address);
   }
   return localSocketAddress;
 }
@@ -1984,7 +1983,7 @@ async function switchToOwnMove() {
     if (record.movedFrom && record.announce && onOwnAddressRecorded) {
       await onOwnAddressRecorded(record.movedFrom, record.socketAddress, record.movedAt);
     }
-    noteOwnAddress(record.socketAddress, record.movedFrom);
+    noteOwnAddress(record.socketAddress);
     setLocalSocketAddress(record.socketAddress);
     switchedMoveAt = record.movedAt;
   } finally {
@@ -2144,18 +2143,13 @@ async function updateOwnAddressRecord(fields) {
   await ownAddressCollection().updateOne({ _id: OWN_ADDRESS_RECORD_ID }, { $set: fields });
 }
 
-// The address this node last adopted as its own, and the addresses it has moved
-// away from, held as each is recorded so reading them costs nothing.
+// The address this node last adopted as its own, held as it is recorded so reading
+// it costs nothing.
 let adoptedOwnAddress = null;
-const ownAddressesLeft = new Set();
 
-function noteOwnAddress(current, previous) {
+function noteOwnAddress(current) {
   const to = normalizeSocketAddress(current);
-  if (!to) return;
-  const from = normalizeSocketAddress(previous);
-  if (from && from !== to) ownAddressesLeft.add(from);
-  ownAddressesLeft.delete(to);
-  adoptedOwnAddress = to;
+  if (to) adoptedOwnAddress = to;
 }
 
 /**
@@ -2164,7 +2158,7 @@ function noteOwnAddress(current, previous) {
  * @returns {Promise<void>}
  */
 async function writeOwnAddressRecord(socketAddress) {
-  noteOwnAddress(socketAddress, null);
+  noteOwnAddress(socketAddress);
   await ownAddressCollection().updateOne(
     { _id: OWN_ADDRESS_RECORD_ID },
     { $set: { socketAddress, movedFrom: null, movedAt: null, recordedAt: new Date() }, $unset: { recentIpChanges: '' } },
@@ -2514,7 +2508,7 @@ async function handleOwnAddressPass(current) {
   const reported = normalizeSocketAddress(current);
   if (!reported) return;
   const record = await ownAddressRecord();
-  if (record) noteOwnAddress(record.socketAddress, record.movedFrom);
+  if (record) noteOwnAddress(record.socketAddress);
   const previous = record ? record.socketAddress : await configuredFormerAddress(reported);
   if (!socketAddressesMatch(previous, reported)) {
     if (!record && !await fluxGoneFrom(previous)) {
