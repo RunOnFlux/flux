@@ -28,7 +28,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId } from '../framework/container.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
-import { PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING, seedApp } from '../framework/residential-fleet.js';
+import { GIVE_UP_PERIOD_BLOCKS, PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING, seedApp } from '../framework/residential-fleet.js';
 import { allowFromNow } from '../framework/time-budget.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -39,8 +39,8 @@ const UPDATE_AFTER_TEARDOWN = 'update:afterTeardown';
 const HOLDERS = [0, 1, 2];
 // three update passes at the longest period (suite 85)
 const UPDATE_PASS_BLOCKS = 108;
-// five give-up passes
-const GIVEUP_PASS_BLOCKS = 5 * PASS_PERIOD_BLOCKS;
+// two give-up passes
+const GIVEUP_PASS_BLOCKS = 2 * GIVE_UP_PERIOD_BLOCKS;
 
 describe('2029: an update whose image is fixed is not handed back as one the node cannot run', function () {
   let env;

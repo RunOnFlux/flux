@@ -40,6 +40,9 @@ export const subnet = getSubnetConfig();
 // measurably did not - the other node evaluated twice more before
 // network:appremoved arrived and both holders left.
 export const PASS_PERIOD_BLOCKS = 2;
+// The give-up pass runs every PASS_PERIOD_BLOCKS times PON_SPEED_MULTIPLIER blocks on a
+// chain past the PoN fork, which every harness chain is.
+export const GIVE_UP_PERIOD_BLOCKS = PASS_PERIOD_BLOCKS * PON_SPEED_MULTIPLIER;
 const SHARED_POLL_MS = loadSharedConfig().fluxapps.explorerPollIntervalMs;
 const PACING_FLEET = { removeFluxAppsPeriod: PASS_PERIOD_BLOCKS, explorerPollIntervalMs: SHARED_POLL_MS };
 export const PASS_MS = giveUpPassMs(PACING_FLEET, harnessBlockCostMs(PACING_FLEET));

@@ -27,7 +27,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId } from '../framework/container.js';
 import { clearRegistryFaults, registryFaultState, setRegistryFault } from '../framework/external-http-control.js';
-import { PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING } from '../framework/residential-fleet.js';
+import { GIVE_UP_PERIOD_BLOCKS, PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING } from '../framework/residential-fleet.js';
 import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
@@ -39,7 +39,7 @@ const A_DAY_MS = 24 * 60 * 60 * 1000;
 // three update passes at the longest period (suite 85)
 const UPDATE_PASS_BLOCKS = 108;
 // two give-up passes
-const GIVE_UP_PASS_BLOCKS = 2 * PASS_PERIOD_BLOCKS + 2;
+const GIVE_UP_PASS_BLOCKS = 2 * GIVE_UP_PERIOD_BLOCKS;
 
 describe('2030: an update whose image config the registry answers wrongly is declined and applied once it answers', function () {
   let env;
