@@ -24,7 +24,7 @@ describe('analytics service', () => {
   let clock;
 
   beforeEach(() => {
-    clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     post = sinon.stub().resolves({ data: { accepted: 1 } });
     verifyPrivilege = sinon.stub().resolves(false);
     collateral = sinon.stub().resolves({ txhash: TXHASH, txindex: 0 });
@@ -143,7 +143,7 @@ describe('analytics service', () => {
     expect(post.called).to.equal(false);
 
     collateral.resolves({ txhash: TXHASH, txindex: 0 });
-    await clock.tickAsync(10_000);
+    await clock.tickAsync(20_000);
     await settle();
     const [batch] = await posted();
     expect(batch.events.map((e) => e.zelid)).to.deep.equal(['1GrantCaller']);
