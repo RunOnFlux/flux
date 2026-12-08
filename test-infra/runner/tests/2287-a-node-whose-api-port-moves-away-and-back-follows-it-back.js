@@ -32,11 +32,13 @@ describe('a node whose api port moves away and back', function () {
   const node = (i) => env.clients[i];
   const at = (port) => `${node(SUBJECT).ip}:${port}`;
 
-  // The address the chain lists the subject at, as the observer's node list holds it.
+  // The address the chain lists the subject at, as the observer's node list holds it:
+  // a bare IP is at 16127.
   async function listedBy(observer) {
     const nodes = await node(observer).getNodeList();
-    const entry = nodes.find((n) => n.ip?.startsWith(`${node(SUBJECT).ip}:`) || n.ip === node(SUBJECT).ip);
-    return entry?.ip ?? null;
+    const entry = nodes.find((n) => n.ip === node(SUBJECT).ip || n.ip?.startsWith(`${node(SUBJECT).ip}:`));
+    if (!entry) return null;
+    return entry.ip.includes(':') ? entry.ip : `${entry.ip}:${HOME_PORT}`;
   }
 
   // The node's own address, as /flux/info reports it. The route caches for 60 s, so a
