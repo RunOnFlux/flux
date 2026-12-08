@@ -106,11 +106,16 @@ describe('2023: a component an update adds and cannot install is installed later
     const app = await buildSeedableApp({
       env, name: appName, instances: 1, compose: [component('web')],
     });
+    const installed = subject().getLastEventId();
     await installOnNodes(env, app, [SUBJECT]);
     await waitFor(async () => Boolean(await containerOf('web')), {
       timeout: 180000, interval: 2000, label: 'web runs before the update',
     });
     web = await containerOf('web');
+    // web has run here only once its first run is proven: an app none of whose
+    // components has run here is a failed install, which a failed recreate removes
+    await subject().waitForEvent('reconciler:actuated', (d) => d.identifier === `web_${appName}` && d.action === 'firstRunProven',
+      180000, { afterId: installed });
     await stopTicker();
 
     // The table takes nothing more: what it maps now stays, and a new mapping is refused.
