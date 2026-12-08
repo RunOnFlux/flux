@@ -1083,6 +1083,34 @@ describe('appLogsHandler tests', () => {
       expect(appLogsHandler.feeds.has('abc123'), 'the record goes with the end').to.be.false;
     });
 
+    it('tells a viewer that joined a stopped container\'s opening feed its end, when the viewer that opened it leaves', async () => {
+      const polling = logFeed.read('abc123', docker(container), { position: null, lineCount: 100, maxLines: 5000 });
+      await until(() => container.logs.called);
+      logStream.emit('data', frame('2027-01-15T08:00:02Z last words\n'));
+      logStream.emit('end');
+      await polling;
+      // The feed is opening while docker says which run the container is on.
+      let answerInspect;
+      container.inspect = sinon.stub().returns(new Promise((resolve) => { answerInspect = resolve; }));
+
+      const nsp = makeNamespace();
+      const a = makeSocket('s1', nsp);
+      const b = makeSocket('s2', nsp);
+      b.emit.callsFake((event) => b.received.push({ event }));
+      appLogsHandler(a); appLogsHandler(b);
+      const opening = subscribe(a);
+      await until(() => container.inspect.called);
+      await subscribe(b);
+      a.connected = false;
+      await a.fire('disconnect');
+      answerInspect({ State: { Running: false, StartedAt: '2027-01-15T08:00:01Z' } });
+      await opening;
+
+      expect(b.received.map((r) => r.event)).to.deep.equal(['subscribed', 'logs', 'ended']);
+      expect(b.received[1].payload.lines.map((l) => l.slice(l.indexOf(' ') + 1))).to.deep.equal(['last words']);
+      expect(appLogsHandler.feeds.has('abc123'), 'the record goes with the end').to.be.false;
+    });
+
     it('follows another container once the one it had stopped', async () => {
       const socket = makeSocket('s1', makeNamespace());
       appLogsHandler(socket);

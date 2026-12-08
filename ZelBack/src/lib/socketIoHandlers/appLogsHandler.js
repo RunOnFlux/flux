@@ -558,6 +558,8 @@ async function appLogsHandler(socket) {
       // nothing and return.
       if (mine.abandoned || clientGone || !socket.connected) {
         drop();
+        // The viewers that joined while it opened are told a stopped container's end.
+        if (feeds.get(containerId) === mine.feed && mine.feed.subscribers.size) mine.feed.end?.();
         return;
       }
 
