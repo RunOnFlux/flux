@@ -112,10 +112,10 @@ const volumeFaultNoted = new Map();
 
 // A running container attached to NO network is healed by recreating it
 // (force-remove + fresh create; a plain start brings it up detached again, and
-// `network connect` does not restore published host ports). A start that fails
-// setting up the container's networking (a host port another process holds)
-// strips the container of its networks, and every later start of it succeeds
-// detached. Docker attaches networks during the start and serves its API only
+// `network connect` does not restore published host ports). On docker before
+// 29.10, a start that fails setting up the container's networking (a host port
+// another process holds) strips the container of its networks, and every later
+// start of it succeeds detached. Docker attaches networks during the start and serves its API only
 // once it has restored the containers it kept running, so one inspect is the
 // answer: the inspect after each start this node makes, and a network
 // disconnect event for a container detached later. The remove is destructive,
