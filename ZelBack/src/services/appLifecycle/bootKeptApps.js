@@ -1,16 +1,24 @@
-// The apps boot kept, each until its location record on this node lapses. The
-// network stops counting an app here when that record lapses, so an app this node
-// has not announced by then is held as departing - never started, never announced -
+// The apps boot kept, each until LAPSE_MARGIN_MS before its location record on this
+// node lapses. The network stops counting an app here when that record lapses, and
+// an announcement takes time to reach every node, so an app this node has not
+// announced by the margin is held as departing - never started, never announced -
 // and removed. The removal is announced: an announcement whose list was taken before
-// the lapse goes out ahead of it and renews the record. An announcement that names
-// an app renews its record and ends its hold (globalState.keptApps), as does the
-// app's uninstall; a lapse acts only on the hold it was set for.
+// the hold ended goes out ahead of it. An announcement that names an app renews its
+// record and ends its hold (globalState.keptApps), as does the app's uninstall; a
+// lapse acts only on the hold it was set for.
 
 const log = require('../../lib/log');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const appUninstaller = require('./appUninstaller');
+
+/**
+ * How long before its record lapses a kept app stops being announced: longer than an
+ * announcement takes to reach every node, so none that names the app arrives after
+ * the record has lapsed there.
+ */
+const LAPSE_MARGIN_MS = 15000;
 
 /**
  * Removes an app whose location this node no longer holds. The network has dropped
@@ -44,7 +52,7 @@ async function lapse(appName, hold) {
 }
 
 /**
- * Holds an app boot kept until its location record lapses.
+ * Holds an app boot kept until LAPSE_MARGIN_MS before its location record lapses.
  * @param {string} appName
  * @param {symbol} hold The hold boot decided the app under.
  * @param {number} lapsesAt When the record lapses, epoch ms.
@@ -52,7 +60,7 @@ async function lapse(appName, hold) {
  */
 function keep(appName, hold, lapsesAt) {
   globalState.keptApps.set(appName, hold);
-  setTimeout(() => lapse(appName, hold), Math.max(0, lapsesAt - Date.now()));
+  setTimeout(() => lapse(appName, hold), Math.max(0, lapsesAt - LAPSE_MARGIN_MS - Date.now()));
 }
 
 /**
@@ -65,6 +73,7 @@ function announced(appNames) {
 }
 
 module.exports = {
+  LAPSE_MARGIN_MS,
   keep,
   announced,
   removeAppBootMayNotStart,

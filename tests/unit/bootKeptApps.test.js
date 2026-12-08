@@ -29,10 +29,13 @@ describe('bootKeptApps tests', () => {
     sinon.restore();
   });
 
-  it('removes an app whose record lapses before an announcement names it, and announces the removal', async () => {
+  // Longer than an announcement takes to reach every node.
+  const MARGIN_MS = 15000;
+
+  it('removes an app no announcement has named by the margin before its record lapses, and announces the removal', async () => {
     bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
 
-    await clock.tickAsync(59999);
+    await clock.tickAsync(60000 - MARGIN_MS - 1);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
     await clock.tickAsync(1);
 
@@ -51,6 +54,23 @@ describe('bootKeptApps tests', () => {
     removed('removed');
     await clock.tickAsync(0);
     expect(globalState.departingApps.has('AppA')).to.equal(false);
+  });
+
+  it('removes an app an announcement names only inside the margin, which would reach some nodes after the record lapsed there', async () => {
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(60000));
+
+    await clock.tickAsync(60000 - MARGIN_MS);
+    bootKeptApps.announced(['AppA']);
+    await clock.tickAsync(0);
+
+    sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, true);
+  });
+
+  it('removes an app whose record lapses within the margin of boot keeping it at once', async () => {
+    bootKeptApps.keep('AppA', Symbol('AppA'), lapsesIn(MARGIN_MS - 1));
+    await clock.tickAsync(0);
+
+    sinon.assert.calledOnce(appUninstallerStub.removeAppLocally);
   });
 
   it('removes nothing once an announcement that names the app has gone out', async () => {
