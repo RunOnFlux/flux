@@ -390,6 +390,22 @@ describe('networkStateService tests', () => {
     expect(node).to.be.deep.equal(null);
   });
 
+  it('returns the listed node with a collateral, by its txhash and output index', async () => {
+    fluxnodeRpcStub.resolves(defaultNetworkState);
+    await networkStateService.start({ stateEmitter: new EventEmitter() });
+
+    const node = await networkStateService.getFluxnodeByCollateral('38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174:0');
+    const unlisted = await networkStateService.getFluxnodeByCollateral('38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174:1');
+    await networkStateService.stop();
+
+    expect(node.ip).to.equal('47.199.51.61:16137');
+    expect(unlisted).to.equal(null);
+  });
+
+  it('returns no node by collateral before the node list is read', async () => {
+    expect(await networkStateService.getFluxnodeByCollateral('38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174:0')).to.equal(null);
+  });
+
   it('should return a random single socketAddress from the state, that is not this node', async () => {
     const localSocketAddress = '47.199.51.62:16147';
     const otherSocketAddresses = ['47.199.51.61:16137', '47.199.51.61:16147'];

@@ -8,8 +8,9 @@
  * with a flux.conf that lacks the key. The app is pinned to it, so the removal can
  * only be this node's.
  *
- * The daemon is the harness's stub, which answers the address index whatever
- * flux.conf says: what is under test is FluxOS's reading of flux.conf, not fluxd.
+ * The node's fluxd is a release with no getindexinfo, so FluxOS takes the index
+ * from flux.conf. The stub answers the address index whatever flux.conf says:
+ * what is under test is FluxOS's reading of flux.conf, not fluxd.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -19,6 +20,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { removeFluxdConfKey } from '../framework/fluxd-conf.js';
+import { runReleasedFluxd } from '../framework/daemon-control.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -70,6 +72,7 @@ describe('a node whose fluxd keeps no address index is held out of service', fun
   it('holds the node out of service from its next start, and its API says why', async function () {
     this.timeout(300000);
     mark = held.getLastEventId();
+    await runReleasedFluxd(held.ip);
     await removeFluxdConfKey(held.container, 'insightexplorer');
 
     await env.restartNode(HELD);

@@ -10,9 +10,9 @@
  * nothing of its own, whatever router it is behind.
  *
  * A UPnP node whose router has not taken its own ports asks again until it does, and its boot
- * waits for them within the deadline it gives its database (system.bootSyncTimeoutMs, 30 s in
- * the harness). Past it, the node is held out of service as upnpRouter and removes its apps; the
- * router taking its ports ends the hold. A router that answers and refuses one of them - another
+ * waits for them within its deadline (system.bootDeadlineMs from FluxOS's start, 60 s in the
+ * harness). Past it, the node is held out of service by its boot, under a reason naming the
+ * router, and removes its apps; the router taking its ports ends the hold. A router that answers and refuses one of them - another
  * machine holds the node's api port - and a router with UPnP off are each held.
  *
  * The boot reaches its apps once the node's database is ready, so the node is one of a peered
@@ -42,7 +42,7 @@ const SUBJECT = 1;
 const API_PORT = 16137;
 const LISTEN_PORT = 8080;
 const USERCONFIG = '/flux/config/userconfig.js';
-const HELD = /UPnP: the router has not taken this node's ports/;
+const HELD = /boot did not meet .*the router taking this node's ports/;
 
 describe('a node maps through UPnP only when it says so, and is ready once its router maps it', function () {
   let env;
@@ -125,7 +125,7 @@ describe('a node maps through UPnP only when it says so, and is ready once its r
     await client.followTo(nodeIp, API_PORT);
   });
 
-  // The node started again behind `router`; resolves once it is held as upnpRouter
+  // The node started again behind `router`; resolves once its boot holds it out for the router
   const startHeld = async (router) => {
     await crashFluxos(client.container, { hold: true });
     await router();
@@ -146,7 +146,7 @@ describe('a node maps through UPnP only when it says so, and is ready once its r
     expect(String((await client.getDOSState()).data.dosMessage ?? ''), 'the hold ended').to.not.match(HELD);
   };
 
-  it('is held out of service as upnpRouter, and gives up its apps, when its router refuses its ports past its boot\'s deadline, until the router takes them', async function () {
+  it('is held out of service by its boot, and gives up its apps, when its router refuses its ports past its boot\'s deadline, until the router takes them', async function () {
     this.timeout(600000);
     await pushBusybox('e2eupnpready', 'v1', 'busybox', {
       entrypoint: ['/bin/busybox', 'nc', '-lk', '-p', String(LISTEN_PORT), '-e', '/bin/busybox', 'echo', 'ok'],
@@ -188,7 +188,7 @@ describe('a node maps through UPnP only when it says so, and is ready once its r
     await routerTakesItsPorts();
   });
 
-  it('is held out of service as upnpRouter when its router has UPnP off past its boot\'s deadline, until the router takes its ports', async function () {
+  it('is held out of service by its boot when its router has UPnP off past its boot\'s deadline, until the router takes its ports', async function () {
     this.timeout(600000);
     const { mark } = await startHeld(() => disableUpnpGateway(nodeIp));
     const verification = await client.waitForEvent('upnp:verified', () => true, 1000, { afterId: mark });

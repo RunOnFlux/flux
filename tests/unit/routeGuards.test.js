@@ -26,10 +26,15 @@ const {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireDatabaseFirst,
+  requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,
 } = require('../../ZelBack/src/services/utils/routeGuards');
+const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
+const bootDeadline = require('../../ZelBack/src/services/utils/bootDeadline');
 const upnpd = require('../../ZelBack/src/services/upnpd');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -246,6 +251,149 @@ describe('routeGuards', () => {
       sinon.stub(upnpd, 'upnpKnown').returns(true);
 
       const res = await get('/apps/installapplocally/myapp');
+
+      expect(res.status).to.equal(200);
+      expect(handlerCalls).to.equal(1);
+    });
+  });
+
+  // A request another node signs, on a node that does not yet know who it is.
+  // A caller reads this 403 as "the node holds nothing" and may start a second primary on it.
+  describe('requireOwnIdentityHoldingNothingWhenOut', () => {
+    let server;
+    let held;
+    let handlerCalls;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      held = sinon.stub();
+      const app = express();
+      app.post('/apps/heldcomponents', requireOwnIdentityHoldingNothingWhenOut(held), (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success', data: 'answered' });
+      });
+      server = app.listen(0);
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      await closeServer(server);
+    });
+
+    it('answers 503 while an out-of-service node still holds something, and does not run the handler', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
+      held.resolves(['fluxgame_myapp']);
+
+      const res = await request(server).post('/apps/heldcomponents');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.equal('15');
+      expect(res.body.data.message).to.equal('Node is out of service and still removing what it holds');
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('answers 503 while an out-of-service node cannot say what it holds', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
+      held.resolves(null);
+
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
+    });
+
+    it('answers 503 when reading what it holds fails', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
+      held.rejects(new Error('docker did not answer'));
+
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
+    });
+
+    it('answers 403 once an out-of-service node holds nothing', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
+      held.resolves([]);
+
+      const res = await request(server).post('/apps/heldcomponents');
+
+      expect(res.status).to.equal(403);
+      expect(res.body.data.message).to.equal(`Node is out of service: ${bootDeadline.OUT_OF_SERVICE}`);
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('reads what it holds at most once a second', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
+      held.resolves(['fluxgame_myapp']);
+
+      await request(server).post('/apps/heldcomponents');
+      await request(server).post('/apps/heldcomponents');
+
+      sinon.assert.calledOnce(held);
+    });
+
+    it('is requireOwnIdentity for a node that knows its collateral, or is starting', async () => {
+      const standing = sinon.stub(bootDeadline, 'standing').returns({ state: 'known' });
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(200);
+
+      standing.returns({ state: 'starting', secondsLeft: 20 });
+      expect((await request(server).post('/apps/heldcomponents')).status).to.equal(503);
+      sinon.assert.notCalled(held);
+    });
+  });
+
+  describe('requireOwnIdentity', () => {
+    let app;
+    let server;
+    let handlerCalls;
+
+    beforeEach(() => {
+      handlerCalls = 0;
+      app = express();
+      app.post('/flux/identity', requireOwnIdentity, (req, res) => {
+        handlerCalls += 1;
+        res.json({ status: 'success', data: 'answered' });
+      });
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      if (server) { await closeServer(server); server = null; }
+    });
+
+    const post = (path) => {
+      if (!server) server = app.listen(0);
+      return request(server).post(path);
+    };
+
+    it('answers 503 while the node is starting, with the time left before boot stops waiting for fluxd', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'starting', secondsLeft: 217 });
+
+      const res = await post('/flux/identity');
+
+      expect(res.status).to.equal(503);
+      expect(res.headers['retry-after']).to.equal('217');
+      expect(res.body.data.message).to.equal('Node is starting and does not know its collateral yet');
+      expect(handlerCalls).to.equal(0);
+    });
+
+    it('answers 403 once boot has stopped waiting for fluxd, and says it is out of service', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'outOfService' });
+
+      const res = await post('/flux/identity');
+
+      expect(res.status).to.equal(403);
+      expect(res.headers['retry-after']).to.equal(undefined);
+      expect(res.body.data.message).to.equal(`Node is out of service: ${bootDeadline.OUT_OF_SERVICE}`);
+      expect(handlerCalls).to.equal(0);
+    });
+
+    // Not on the peer door: a node fluxd no longer confirms still answers as itself.
+    it('answers once the node knows its collateral, whether or not it accepts peers', async () => {
+      sinon.stub(bootDeadline, 'standing').returns({ state: 'known' });
+      const accepting = peerManager.acceptingConnections;
+      peerManager.acceptingConnections = false;
+      let res;
+      try {
+        res = await post('/flux/identity');
+      } finally {
+        peerManager.acceptingConnections = accepting;
+      }
 
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);
@@ -760,6 +908,50 @@ describe('routeGuards', () => {
       const res = await get();
       expect(res.status).to.equal(200);
       expect(handlerCalls).to.equal(1);
+    });
+  });
+
+  describe('requireDatabaseFirst', () => {
+    let server;
+    let connection;
+
+    beforeEach(() => {
+      connection = null;
+      sinon.stub(dbHelper, 'databaseConnection').callsFake(() => connection);
+      const app = express();
+      app.use(requireDatabaseFirst);
+      ['/flux/version', '/flux/checkfluxavailability/:ip?/:port?', '/flux/eventstream', '/flux/teststate/orchestrator', '/id/loginphrase'].forEach((route) => {
+        app.get(route, (req, res) => res.json({ status: 'success' }));
+      });
+      server = app.listen(0);
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      await closeServer(server);
+    });
+
+    it('answers every route but those that read no database 503, with a Retry-After, until FluxOS has connected', async () => {
+      const login = await request(server).get('/id/loginphrase');
+      expect(login.status).to.equal(503);
+      expect(login.headers['retry-after']).to.match(/^\d+$/);
+      expect((await request(server).get('/flux/version')).status).to.equal(200);
+      expect((await request(server).get('/flux/eventstream')).status, 'the event bus reads no database').to.equal(200);
+      expect((await request(server).get('/flux/teststate/orchestrator')).status).to.equal(200);
+      connection = { db: () => ({}) };
+      expect((await request(server).get('/id/loginphrase')).status).to.equal(200);
+    });
+
+    it('answers a route that reads no database named with a trailing slash, and the availability check 503, before FluxOS has connected', async () => {
+      expect((await request(server).get('/flux/version/')).status).to.equal(200);
+      expect((await request(server).get('/flux/checkfluxavailability/203.0.113.7/16127')).status, 'the check needs the node list, started once FluxOS has connected').to.equal(503);
+      expect((await request(server).get('/id/loginphrase/')).status, 'a slash opens no other route').to.equal(503);
+      expect((await request(server).get('/')).status, 'the root is not a route that reads no database').to.equal(503);
+    });
+
+    it('stands ahead of every route the API serves', () => {
+      const { FluxServer } = require('../../ZelBack/src/lib/fluxServer');
+      expect(FluxServer.defaultMiddlewares).to.include(requireDatabaseFirst);
     });
   });
 

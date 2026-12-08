@@ -5,7 +5,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
   execInContainer, isAppContainerRunning, crashFluxos, releaseFluxos, shutdownFluxosGracefully,
-  redirectOutbound, clearOutboundRedirect, fluxosPid,
+  redirectOutbound, clearOutboundRedirect, fluxosPid, patchConfigAtNextStart, restoreStartConfig,
 } from '../framework/container.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
@@ -49,16 +49,25 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //     the primary, and FDM names the returned one. The other holder keeps its
 //     promotion, the returned one does not start, and its unsent write is
 //     discarded.
+//   - A primary that crashed returns and its fluxd never names its collateral, so
+//     it goes out of service and removes the component. While the removal has not
+//     finished it says it cannot say yet what it holds, and the other holder starts
+//     nothing; once it holds nothing it says it is out of service, and the other
+//     holder takes the component over.
 //   - A primary that crashed returns paused and its boot cannot finish. It
-//     answers peers that it holds the component, from syncthing, before its boot
-//     settles and before the monitor's first pass; promotedfolders still answers
-//     that it is not ready. Once its boot finishes it resumes as primary.
+//     says it holds the component, from syncthing, before its boot settles and
+//     before the monitor's first pass; promotedfolders still answers that it is
+//     not ready, and the other holder, asked before its fluxd has named its
+//     collateral, does not rule it out. Once its boot finishes it resumes as primary.
 //
 // Throughout, at most one node runs the component.
 
 const APP_UID = 1000;
 const BEFORE_RUN = 'masterSlave:beforeRun';
-const BOOT_DAEMON_TIMEOUT_MS = 600000;
+// Boot's deadline: a boot held at the daemon outlasts the harness's 60s.
+const BOOT_DEADLINE_MS = 600000;
+// Boot's deadline at the start that takes a returning primary out of service.
+const OUT_OF_SERVICE_DEADLINE_MS = 30000;
 const API_PORT = 16127;
 // How long an identity verdict is held, so a redirect put in or taken out is
 // noticed within a pass or two.
@@ -157,9 +166,9 @@ describe('a returning node waits paused until its role is decided', function () 
           sigtermExpiryS: SIGTERM_EXPIRY_S,
           locationTtlS: LOCATION_TTL_S,
         },
-        // A boot held at the daemon outlasts the harness's 30s, after which a
-        // node removes every app.
-        system: { bootDaemonTimeoutMs: BOOT_DAEMON_TIMEOUT_MS },
+        // A boot held at the daemon outlasts the harness's 60s, after which the
+        // node is out of service and removes every app.
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
       },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
@@ -601,10 +610,13 @@ describe('a returning node waits paused until its role is decided', function () 
 
     after(async () => {
       if (primary !== undefined) await disableRpcFailure(client(primary).ip).catch(() => {});
-      if (other !== undefined) await client(other).releaseAllCheckpoints().catch(() => {});
+      await Promise.all(HOLDERS.map(async (i) => {
+        await restoreStartConfig(client(i).container).catch(() => {});
+        await client(i).releaseAllCheckpoints().catch(() => {});
+      }));
     });
 
-    it('answers that it holds the component from syncthing before its boot settles, and resumes as primary once it does', async function () {
+    it('is not ruled out by the other holder before its boot settles, and resumes as primary once it does', async function () {
       this.timeout(1200000);
       await waitFor(async () => (await runners()).length === 1, {
         timeout: 300000, interval: 2000, label: 'fixture: one node runs the component',
@@ -639,14 +651,15 @@ describe('a returning node waits paused until its role is decided', function () 
       expect(await client(primary).getDecisionCount('syncthing:folderPass', folder, 'evaluated'), 'monitor passes over the folder on the returned primary').to.equal(0);
       expect((await client(primary).get('/apps/promotedfolders'))?.data?.ready, 'promotedfolders, before the monitor has run').to.equal(false);
 
-      // Released, the other holder's election asks the returned primary, finds it
-      // holds the component, and starts nothing.
-      const heldFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'heldOnPeer');
+      // Released, the other holder's election asks the returned primary, which
+      // does not know its collateral while its daemon refuses it and answers that
+      // it cannot say yet what it holds; the other holder starts nothing.
+      const notReadyFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerNotReady');
       const passesFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'evaluated');
       await client(other).releaseCheckpoint('masterSlave:beforeDecision', identifier);
-      await waitFor(async () => (await client(other).getDecisionCount('masterSlave:decision', identifier, 'heldOnPeer')) > heldFrom
+      await waitFor(async () => (await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerNotReady')) > notReadyFrom
         && (await client(other).getDecisionCount('masterSlave:decision', identifier, 'evaluated')) >= passesFrom + 3, {
-        timeout: 300000, interval: 2000, label: 'three election passes on the other holder, finding the returned primary holds the component',
+        timeout: 300000, interval: 2000, label: 'three election passes on the other holder, finding the returned primary not ready',
       });
       expect(await runners(), 'the component while the returned primary\'s boot is held').to.deep.equal([]);
 
@@ -658,6 +671,62 @@ describe('a returning node waits paused until its role is decided', function () 
         timeout: 300000, interval: 2000, label: 'the returned primary runs the component again',
       });
       expect(await runners(), 'the writer').to.deep.equal([primary]);
+    });
+
+    it('is not ruled out while out of service and still holding the component, and is once it holds nothing', async function () {
+      this.timeout(2400000);
+      await waitFor(async () => (await runners()).length === 1, {
+        timeout: 300000, interval: 2000, label: 'fixture: one node runs the component',
+      });
+      [primary] = await runners();
+      [other] = HOLDERS.filter((i) => i !== primary);
+      const readAsEmptyFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerOutOfService');
+
+      const otherMark = client(other).getLastEventId();
+      await client(other).holdCheckpoint('masterSlave:beforeDecision', identifier);
+      await fluxEvent(other, 'checkpoint:held', (d) => d.name === 'masterSlave:beforeDecision' && d.key === identifier, otherMark);
+
+      // fluxd never answers, so at boot's deadline the node goes out of service,
+      // starting the removal of the component; the removal is held before it tears
+      // anything down. The deadline is 30 s for this start, well inside the life of the
+      // node's last announcement (LOCATION_TTL_S), so the other holder still counts it a
+      // holder and asks it.
+      await enableRpcFailure(client(primary).ip);
+      await crashFluxos(client(primary).container, { hold: true });
+      await patchConfigAtNextStart(client(primary).container, {
+        testCheckpointsHeldAtStart: ['removal:beforeTeardown'],
+        system: { bootDeadlineMs: OUT_OF_SERVICE_DEADLINE_MS },
+      });
+      const returned = client(primary).getLastEventId();
+      await releaseFluxos(client(primary).container);
+      await fluxEvent(primary, 'checkpoint:held', (d) => d.name === 'removal:beforeTeardown' && d.key === appName, returned, OUT_OF_SERVICE_DEADLINE_MS + 300000);
+
+      const asked = await client(primary).request('POST', '/apps/heldcomponents', { body: {} });
+      expect({ status: asked.status, message: asked.data?.data?.message }, 'the out-of-service node, still holding the component')
+        .to.deep.equal({ status: 503, message: 'Node is out of service and still removing what it holds' });
+
+      const notReadyFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerNotReady');
+      const passesFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'evaluated');
+      await client(other).releaseCheckpoint('masterSlave:beforeDecision', identifier);
+      await waitFor(async () => (await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerNotReady')) > notReadyFrom
+        && (await client(other).getDecisionCount('masterSlave:decision', identifier, 'evaluated')) >= passesFrom + 3, {
+        timeout: 300000, interval: 2000, label: 'three election passes on the other holder, finding the out-of-service node not ready',
+      });
+      expect(await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerOutOfService'), 'passes that read the node as holding nothing')
+        .to.equal(readAsEmptyFrom);
+      expect(await isAppContainerRunning(client(other).container, appName), 'the component on the other holder').to.equal(false);
+
+      // Its removal finishes: it answers that it is out of service, and the other holder,
+      // reading that or the removal it announces, takes the component over.
+      // Held from the start for any key, so released for any key.
+      await client(primary).releaseCheckpoint('removal:beforeTeardown');
+      await waitFor(async () => (await client(primary).request('POST', '/apps/heldcomponents', { body: {} })).status === 403, {
+        timeout: 300000, interval: 2000, label: 'the out-of-service node answering 403 once it holds nothing',
+      });
+      await waitFor(async () => (await runners()).length === 1, {
+        timeout: 600000, interval: 2000, label: 'the other holder taking the component over',
+      });
+      expect(await runners(), 'the writer').to.deep.equal([other]);
     });
   });
 });

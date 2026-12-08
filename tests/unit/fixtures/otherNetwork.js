@@ -27,6 +27,8 @@ module.exports = {
     port: 36225,
     rpcport: 36224,
   },
+  // A floor above mainnet's, at the release that signs with a runtime key.
+  minimumFluxOSAllowedVersion: '8.26.0',
   fluxTeamFluxID: LAB_TEAM_FLUXID,
   fluxSupportTeamFluxID: [LAB_TEAM_FLUXID],
   fluxapps: {

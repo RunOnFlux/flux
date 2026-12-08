@@ -114,7 +114,7 @@ describe('logFrameDecoder', () => {
     const decoder = new LogFrameDecoder();
 
     expect(decoder.push(frame('x'.repeat(70000)))).to.deep.equal([]);
-    expect(decoder.partial.length, 'the default decoder cut a line').to.equal(70000);
+    expect(decoder.flush().map((line) => line.length), 'the default decoder cut a line').to.deep.equal([70000]);
     expect(decoder.takeTruncated()).to.equal(0);
   });
 
@@ -130,7 +130,6 @@ describe('logFrameDecoder', () => {
     const decoder = new LogFrameDecoder({ maxLineLength: 10 });
 
     expect(decoder.push(frame('0123456789ABCDE'))).to.deep.equal(['0123456789']);
-    expect(decoder.partial, 'the tail was held rather than dropped').to.equal('');
     expect(decoder.takeTruncated(), 'counted before the line it belongs to had ended').to.equal(0);
 
     expect(decoder.push(frame('FGHIJ')), 'the tail arrived as a line of its own').to.deep.equal([]);
@@ -157,7 +156,7 @@ describe('logFrameDecoder', () => {
 
     expect(decoder.push(frame('0123456789ABCDE\nshort\n'))).to.deep.equal(['0123456789', 'short']);
     expect(decoder.takeTruncated()).to.equal(5);
-    expect(decoder.discarding, 'a line that ended was treated as one still arriving').to.be.false;
+    expect(decoder.push(frame('next\n')), 'a line that ended was treated as one still arriving').to.deep.equal(['next']);
   });
 
   it('drops the rest of a cut line rather than splitting it into more lines', () => {
@@ -185,6 +184,62 @@ describe('logFrameDecoder', () => {
 
     expect(decoder.push(Buffer.concat([frame('out\n', 1), frame('err\n', 2)])))
       .to.deep.equal(['out', 'err']);
+  });
+
+  it('assembles a long stdout line whole when a stderr line arrives between its frames', () => {
+    // Docker copies stdout and stderr separately, so a stderr line written just
+    // before a long stdout line can land among that line's 16KB frames.
+    const decoder = new LogFrameDecoder({ maxLineLength: 1024 * 1024, timestamped: true });
+    const ERR_STAMP = '2026-09-07T20:29:23.500000000Z';
+    const piece = 'B'.repeat(16384);
+    const frames = [];
+    for (let i = 0; i < 14; i += 1) frames.push(frame(`${STAMP} ${piece}`, 1));
+    frames.push(frame(`${ERR_STAMP} log line 30\n`, 2));
+    for (let i = 14; i < 79; i += 1) frames.push(frame(`${STAMP} ${piece}`, 1));
+    frames.push(frame(`${STAMP} ${'B'.repeat(5667)}\n`, 1));
+
+    const lines = decoder.push(Buffer.concat(frames));
+
+    expect(lines, 'the stderr line was spliced into the stdout line').to.deep.equal([
+      `${ERR_STAMP} log line 30`,
+      `${STAMP} ${'B'.repeat(1024 * 1024 - STAMP.length - 1)}`,
+    ]);
+    expect(decoder.takeTruncated(), 'what was cut is the whole line past the cap')
+      .to.equal(STAMP.length + 1 + (79 * 16384 + 5667) - 1024 * 1024);
+  });
+
+  it('holds each stream\'s unfinished line apart, and releases both at the end', () => {
+    const decoder = new LogFrameDecoder();
+
+    expect(decoder.push(Buffer.concat([frame('out-start ', 1), frame('err-start ', 2), frame('out-end\n', 1)])))
+      .to.deep.equal(['out-start out-end']);
+    expect(decoder.flush()).to.deep.equal(['err-start ']);
+  });
+
+  it('names the line each cut belongs to, by its place among the lines handed over, once the line has ended', () => {
+    const decoder = new LogFrameDecoder({ maxLineLength: 10 });
+
+    expect(decoder.push(frame('short\n0123456789ABCDE'))).to.deep.equal(['short', '0123456789']);
+    expect(decoder.push(frame('next\n', 2))).to.deep.equal(['next']);
+    expect(decoder.takeCuts(), 'named before the cut line had ended').to.deep.equal([]);
+    expect(decoder.push(frame('FGHIJ\n'))).to.deep.equal([]);
+    expect(decoder.takeCuts()).to.deep.equal([{ line: 1, characters: 10 }]);
+    expect(decoder.takeCuts(), 'a cut was named twice').to.deep.equal([]);
+  });
+
+  describe('a line on one stream that does not end', () => {
+    // 20KB on stdout with no newline, then lines on stderr, as a progress bar
+    // drawn with carriage returns writes.
+    const open = frame('x'.repeat(20 * 1024), 1);
+    const errs = Buffer.concat(Array.from({ length: 10000 }, (_v, i) => frame(`e${i}\n`, 2)));
+
+    it('holds back nothing: each line on the other stream is handed over as it ends, and the open line at the end', () => {
+      const decoder = new LogFrameDecoder();
+      const released = decoder.push(Buffer.concat([open, errs]));
+      expect(released).to.have.lengthOf(10000);
+      expect(released[9999]).to.equal('e9999');
+      expect(decoder.flush()).to.deep.equal(['x'.repeat(20 * 1024)]);
+    });
   });
 
   it('drops blank lines rather than reporting them as log lines', () => {

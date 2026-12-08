@@ -31,7 +31,9 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { listAppContainers, getAppContainerId } from '../framework/container.js';
+import {
+  listAppContainers, getAppContainerId, execInContainer, restartDockerd,
+} from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { authenticate } from '../auth.js';
@@ -46,6 +48,10 @@ const CONNECT_TIMEOUT_MS = 20000;
 // package and reaching into ZelBack for a number would make this suite depend on
 // the node's module layout instead of on its behaviour.
 const NODE_MAX_LINE_LENGTH = 1024 * 1024;
+
+// The entries of docker's log a container's feed opens on: `OPEN_ENTRIES` in
+// utils/logFeed.js, written out for the same reason.
+const NODE_FEED_OPEN_ENTRIES = 5000;
 
 // Comfortably past it, and not a round multiple of anything docker frames with,
 // so a count that came from the framing rather than from the line would not
@@ -68,6 +74,9 @@ describe('an app log stream loses nothing and is shared between viewers', functi
   // and a megabyte arriving every few seconds is not that.
   const blobComponent = `${appName}c`;
   const blobIdentifier = `${blobComponent}_${appName}`;
+  // A fourth, whose stdout holds a line it never ends while its stderr goes on.
+  const openComponent = `${appName}d`;
+  const openIdentifier = `${openComponent}_${appName}`;
   let holder;
   let auth;
 
@@ -95,12 +104,15 @@ describe('an app log stream loses nothing and is shared between viewers', functi
       errors: [],
       ended: false,
       subscribed: null,
+      // The position the last batch brought the viewer to.
+      cursor: null,
       close() { socket.close(); },
     };
 
     socket.on('logs', (payload) => {
       viewer.frames += 1;
       viewer.lines.push(...payload.lines);
+      if (typeof payload.cursor === 'string') viewer.cursor = payload.cursor;
     });
     socket.on('skipped', (payload) => viewer.skipped.push(payload));
     socket.on('truncated', (payload) => viewer.truncated.push(payload));
@@ -139,7 +151,7 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     const app = await buildSeedableApp({
       env,
       name: appName,
-      compose: [component, secondComponent, blobComponent].map((name) => ({
+      compose: [component, secondComponent, blobComponent, openComponent].map((name) => ({
         name,
         description: 'writes numbered log lines on an interval',
         repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
@@ -148,9 +160,11 @@ describe('an app log stream loses nothing and is shared between viewers', functi
         // Only the third writes the unholdable line, and it writes it between
         // numbered ones so a reader that gave up on it can be shown not to have
         // given up on them.
-        environmentParameters: name === blobComponent
-          ? ['LOG_EVERY_MS=100', `LOG_BLOB_BYTES=${BLOB_BYTES}`, 'LOG_BLOB_AFTER=30']
-          : ['LOG_EVERY_MS=100'],
+        environmentParameters: {
+          [blobComponent]: ['LOG_EVERY_MS=100', `LOG_BLOB_BYTES=${BLOB_BYTES}`, 'LOG_BLOB_AFTER=30'],
+          // Past docker's 16KB entry, so docker has written part of the line.
+          [openComponent]: ['LOG_EVERY_MS=100', 'LOG_OPEN_BYTES=20000'],
+        }[name] ?? ['LOG_EVERY_MS=100'],
         commands: [],
         containerPorts: [80],
         containerData: '/tmp',
@@ -165,7 +179,7 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     await waitFor(
       async () => {
         const containers = await listAppContainers(holder.container, { all: true });
-        return [identifier, secondIdentifier, blobIdentifier].every(
+        return [identifier, secondIdentifier, blobIdentifier, openIdentifier].every(
           (name) => containers.find((c) => c.name === `flux${name}`)?.status?.startsWith('Up'),
         );
       },
@@ -296,37 +310,16 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     // part of what the container wrote and are not counted as cut from it.
     const perLine = (cut.indexOf(' ') + 1) + BLOB_BYTES - NODE_MAX_LINE_LENGTH;
 
-    // WHAT THE READER LOSES IS ONLY WHAT DOCKER NEVER SENT, AND THAT IS ALWAYS
-    // WHOLE FRAMES.
+    // Every cut line reports exactly what was cut from it, except the first
+    // line of the stream. `tail` counts docker's 16KB entries, not lines, so the
+    // stream can open part-way through a blob, and the node reports nothing for
+    // a line whose start it never saw. That first line is left out of the count.
     //
-    // `tail` counts docker's ENTRIES, not lines, and a blob this size is eighty
-    // of them - so the backfill window can open in the MIDDLE of a line. That
-    // line reaches the reader with its front missing, and the notice for it
-    // honestly reports the overflow of what arrived: short by exactly the frames
-    // docker skipped. No accounting in the reader can recover bytes that never
-    // crossed the socket, and the fragment is not always the first line either -
-    // a run has been seen with two of them, five frames and three, landing in
-    // different notices.
-    //
-    // Measured, never argued. Every shortfall observed across runs on a loaded
-    // box and an idle one: 65,536, 49,152, 98,304, 81,920, 163,840 - each an
-    // exact multiple of 16,384, and the fragments delivered alongside them were
-    // each a whole number of frames plus the line's own stamp.
-    //
-    // So the invariant is the total, against the cut lines actually delivered,
-    // with any difference required to be whole frames. It keeps every tooth the
-    // per-notice form had: a stamp counted as content is 31 bytes and fails, a
-    // line counted twice overshoots and fails, and a line reported in
-    // instalments while its tail was still arriving is an arbitrary remainder
-    // and fails.
     // Both halves read from a stream that has gone quiet, because a notice and
-    // the line it belongs to are flushed together: sampled mid-batch, the count
-    // of delivered lines and the characters reported against them are one blob
-    // apart and the arithmetic is out by a whole line for a reason that is not
-    // a defect.
-    const DOCKER_FRAME_BYTES = 16 * 1024;
+    // the line it belongs to are flushed together: sampled mid-batch, they are
+    // one blob apart.
     const tally = () => ({
-      cutLines: viewer.lines.filter((line) => line.length === NODE_MAX_LINE_LENGTH).length,
+      cutLines: viewer.lines.slice(1).filter((line) => line.length === NODE_MAX_LINE_LENGTH).length,
       reported: viewer.truncated.reduce((total, notice) => total + notice.characters, 0),
     });
     let steady = tally();
@@ -344,11 +337,8 @@ describe('an app log stream loses nothing and is shared between viewers', functi
         .to.equal(viewer.subscribed.container);
     });
 
-    const shortfall = (cutLines * perLine) - reported;
-    expect(shortfall, `${reported} reported against ${cutLines} cut lines of ${perLine} is more than was cut`)
-      .to.be.at.least(0);
-    expect(shortfall % DOCKER_FRAME_BYTES, `${shortfall} missing is not a whole number of docker frames`)
-      .to.equal(0);
+    expect(reported, `what was reported against ${cutLines} cut lines of ${perLine}`)
+      .to.equal(cutLines * perLine);
 
     // And the numbered lines carry on across it: a reader that gave up on the
     // blob must not give up on what followed it. The window is closed by what
@@ -369,6 +359,67 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     }
 
     viewer.close();
+  });
+
+  it('hands a viewer one stream\'s lines while the other holds a line it never ends', async function () {
+    this.timeout(120000);
+    // The container writes its unended line as it starts, so it is restarted and
+    // watched at once: the stream opens on the last entries of the log, and the
+    // line has to be among them.
+    const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
+    expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
+    const viewer = watch(openIdentifier);
+    try {
+      await viewer.ready;
+      const entries = await execInContainer(holder.container, `docker logs --since $(docker inspect -f '{{.State.StartedAt}}' flux${openIdentifier}) flux${openIdentifier} 2>&1 | wc -l`);
+      expect(Number(entries.stdout.trim()), 'fixture: the unended line is older than the entries the stream opened on')
+        .to.be.below(NODE_FEED_OPEN_ENTRIES);
+      // Numbered from 1 again since the restart, after whatever the stream opened on.
+      const sinceRestart = () => {
+        const numbers = viewer.lines.map(lineNumber).filter((n) => n !== null);
+        return numbers.slice(numbers.lastIndexOf(1));
+      };
+      await waitFor(() => sinceRestart().length >= 30, {
+        timeout: 60000, interval: 1000, label: 'thirty numbered stderr lines since the restart reach the viewer',
+      });
+      expect(sinceRestart().slice(0, 30)).to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
+    } finally {
+      viewer.close();
+    }
+  });
+
+  it('hands a pane over from the stream to the poll at the position the stream named, every line once', async function () {
+    this.timeout(120000);
+    const viewer = watch(identifier);
+    let streamed;
+    let cursor;
+    try {
+      await viewer.ready;
+      await waitFor(() => viewer.lines.map(lineNumber).filter((n) => n !== null).length >= 20 && viewer.cursor, {
+        timeout: 60000, interval: 500, label: 'twenty numbered lines and a position from the stream',
+      });
+      viewer.close();
+      // Taken together: the lines the batches carried and the position the last named.
+      streamed = viewer.lines.map(lineNumber).filter((n) => n !== null);
+      ({ cursor } = viewer);
+    } finally {
+      viewer.close();
+    }
+    const polled = [];
+    await waitFor(async () => {
+      const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100?cursor=${encodeURIComponent(cursor)}`, auth.zelidauth);
+      expect(body.status, `applogpolling refused: ${JSON.stringify(body).slice(0, 300)}`).to.equal('success');
+      expect(body.skipped, 'the poll did not take the stream\'s position').to.equal(false);
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        if (n !== null) polled.push(n);
+      });
+      ({ cursor } = body);
+      return polled.length >= 20;
+    }, { timeout: 60000, interval: 500, label: 'twenty numbered lines polled from the stream\'s position' });
+    const last = streamed[streamed.length - 1];
+    expect(polled.slice(0, 20), `the poll did not go on from the stream's last line ${last}`)
+      .to.deep.equal(Array.from({ length: 20 }, (_v, i) => last + 1 + i));
   });
 
   it('batches, so a chatty container does not cost a message per line', async function () {
@@ -667,6 +718,61 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     second.close();
   });
 
+  it('hands a viewer of a container stopped before it was followed its lines, then its end, and the runs it had since', async function () {
+    this.timeout(240000);
+
+    await holder.getAuthed(`/apps/appstop/${identifier}`, auth.zelidauth);
+    await waitFor(
+      async () => {
+        const containers = await listAppContainers(holder.container, { all: true });
+        return !containers.find((c) => c.name === `flux${identifier}`)?.status?.startsWith('Up');
+      },
+      { timeout: 60000, interval: 1000, label: 'the container has stopped' },
+    );
+    // A poll reads the stopped container's log to its end.
+    const polled = await holder.getAuthed(`/apps/applogpolling/${identifier}/100`, auth.zelidauth);
+    expect(polled.status, `applogpolling refused: ${JSON.stringify(polled).slice(0, 300)}`).to.equal('success');
+
+    const viewer = watch();
+    try {
+      await viewer.ready;
+      await waitFor(async () => viewer.ended, { timeout: 30000, interval: 200, label: 'the viewer was told the container stopped' });
+      expect(viewer.errors, 'the viewer was told its stream failed').to.be.empty;
+      expect(viewer.lines, 'the viewer opened on nothing').to.not.be.empty;
+      viewer.close();
+
+      // Two more runs while nobody follows it, and a viewer comes back.
+      const ran = await execInContainer(holder.container, [
+        `docker start flux${identifier}`, 'sleep 2', `docker stop flux${identifier}`,
+        `docker start flux${identifier}`, 'sleep 2', `docker stop flux${identifier}`,
+      ].join(' && '));
+      expect(ran.exitCode, `could not run it again: ${ran.output}`).to.equal(0);
+      const newest = await execInContainer(holder.container, `docker logs --tail 1 flux${identifier} 2>&1`);
+      const back = watch();
+      try {
+        await back.ready;
+        await waitFor(async () => back.ended, { timeout: 30000, interval: 200, label: 'the viewer that came back was told the container stopped' });
+        expect(back.errors, 'the viewer that came back was told its stream failed').to.be.empty;
+        expect(back.lines.filter((l) => / log line 1$/.test(l)), 'the two runs since are not in what it opened on').to.have.lengthOf.at.least(2);
+        const last = back.lines[back.lines.length - 1];
+        expect(last.slice(last.indexOf(' ') + 1), 'it did not open on the newest line docker holds')
+          .to.equal(newest.output.trim());
+      } finally {
+        back.close();
+      }
+    } finally {
+      viewer.close();
+      await holder.getAuthed(`/apps/appstart/${identifier}`, auth.zelidauth);
+      await waitFor(
+        async () => {
+          const containers = await listAppContainers(holder.container, { all: true });
+          return containers.find((c) => c.name === `flux${identifier}`)?.status?.startsWith('Up');
+        },
+        { timeout: 120000, interval: 2000, label: 'the container is running again' },
+      );
+    }
+  });
+
   it('leaves the polling endpoint answering exactly as it did', async function () {
     this.timeout(90000);
 
@@ -684,5 +790,38 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100`, auth.zelidauth);
     expect(body.cursor, 'the poll stopped handing back a position').to.be.a('string');
     expect(body.skipped, 'a first-time reader was told it skipped lines').to.not.be.true;
+  });
+
+  // Last: it takes the node's docker down under everything that follows it.
+  it('tells a viewer and a reader when the node\'s docker goes away, and the reader goes on into the run that follows', async function () {
+    this.timeout(300000);
+
+    const viewer = watch();
+    await viewer.ready;
+    const first = await holder.getAuthed(`/apps/applogpolling/${identifier}/100`, auth.zelidauth);
+    let { cursor } = first;
+
+    await restartDockerd(holder.container);
+    const cameBack = Date.now();
+    await waitFor(
+      async () => viewer.ended || viewer.errors.length > 0,
+      { timeout: 60000, interval: 500, label: 'the viewer was told its container went away' },
+    );
+    viewer.close();
+
+    // FluxOS starts the app again; the reader is answered throughout, and once the
+    // container runs again its new run reaches the reader.
+    // The first line of a run docker stamped after it came back. Node and runner
+    // share the host's clock.
+    const runAfter = (line) => line.endsWith(' log line 1') && Date.parse(line.slice(0, line.indexOf(' '))) >= cameBack;
+    let reached = false;
+    await waitFor(async () => {
+      const query = `?cursor=${encodeURIComponent(cursor)}`;
+      const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100${query}`, auth.zelidauth);
+      if (body.status !== 'success') return false;
+      ({ cursor } = body);
+      reached = reached || body.logs.some(runAfter);
+      return reached;
+    }, { timeout: 180000, interval: 2000, label: 'the reader was handed the run after docker came back' });
   });
 });

@@ -4,28 +4,32 @@ const { expect } = require('chai');
 const logCursor = require('../../ZelBack/src/services/utils/logCursor');
 
 describe('logCursor tests', () => {
-  it('round-trips a position', () => {
-    const token = logCursor.encode({ ms: 1788508223926, count: 4 });
+  const FEED = '0123456789abcdef';
 
-    expect(logCursor.decode(token)).to.deep.equal({ ms: 1788508223926, count: 4 });
+  it('round-trips a position', () => {
+    expect(logCursor.decode(logCursor.encode({ feed: FEED, seq: 42 }))).to.deep.equal({ feed: FEED, seq: 42 });
   });
 
   it('is opaque, so the shape can change without every reader changing', () => {
-    const token = logCursor.encode({ ms: 1788508223926, count: 4 });
-
-    expect(token, 'a reader that parses this becomes a compatibility constraint').to.not.include('1788508223926');
+    expect(logCursor.encode({ feed: FEED, seq: 42 }), 'a reader that parses this becomes a compatibility constraint').to.not.include(FEED);
   });
 
   // A reader with no usable position is a reader at the start, which is answered
   // the same as a first request. Refusing would take a log view down over a
-  // cursor a browser kept from an older node.
+  // cursor a browser kept from another node.
   it('treats anything it did not issue as no position at all', () => {
-    ['', null, undefined, 'not-base64!!', Buffer.from('{}').toString('base64url'),
-      Buffer.from('{"v":2,"ms":1,"count":0}').toString('base64url'),
-      Buffer.from('{"v":1,"ms":-1,"count":0}').toString('base64url'),
-      Buffer.from('{"v":1,"ms":1,"count":1.5}').toString('base64url'),
-    ].forEach((token) => {
-      expect(logCursor.decode(token), `${token} should not decode`).to.equal(null);
+    const token = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    ['', null, undefined, 'not-base64!!', token({}),
+      token({ v: 1, ms: 1, count: 0 }),
+      token({ v: 2, stream: 1, stamp: '2027-01-15T08:00:01Z', from: '2027-01-15T08:00:01Z' }),
+      token({ v: 3, feed: 'ABCDEF0123456789', seq: 1 }),
+      token({ v: 3, feed: '0123', seq: 1 }),
+      token({ v: 3, feed: FEED, seq: -1 }),
+      token({ v: 3, feed: FEED, seq: 1.5 }),
+      token({ v: 3, feed: FEED, seq: 2 ** 60 }),
+      token({ v: 3, feed: FEED }),
+    ].forEach((t) => {
+      expect(logCursor.decode(t), `${t} should not decode`).to.equal(null);
     });
   });
 });

@@ -1,7 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const { EventEmitter } = require('node:events');
 const { resetGlobalState } = require('./fixtures/globalState');
 const proxyquire = require('proxyquire').noCallThru();
 
@@ -13,8 +12,8 @@ describe('appStartupManager tests', () => {
   let dockerServiceStub;
   let fluxNetworkHelperStub;
   let nodeDosStateStub;
+  let bootDeadlineStub;
   let upnpServiceStub;
-  let routerEventsStub;
   let registryManagerStub;
   let advancedWorkflowsStub;
   let appReconcilerStub;
@@ -27,6 +26,8 @@ describe('appStartupManager tests', () => {
   let appSliceStub;
   let nodeStatusMonitor;
   let confirmationStub;
+  let appNetworkLinkerStub;
+  let bootKeptAppsStub;
   // The owners holding the node out of service, and who listens for a new one.
   let stickyHolds;
   let holdListeners;
@@ -56,15 +57,18 @@ describe('appStartupManager tests', () => {
 
     fluxNetworkHelperStub = {
       getLocalSocketAddress: sinon.stub(),
+      waitForLocalSocketAddress: sinon.stub().resolves('10.0.0.1:16127'),
       allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
     };
 
+    // Boot's apps step ends at the deadline; read where the step starts.
+    bootDeadlineStub = { at: sinon.stub().callsFake(() => Date.now() + config.system.bootDeadlineMs) };
     nodeDosStateStub = {
       isNodeDos: sinon.stub().returns(false),
       isStickyDosHeldBy: sinon.stub().returns(false),
       setStickyDos: sinon.stub().callsFake((owner, reason) => holdNode(owner, reason)),
       clearStickyDos: sinon.stub(),
-      StickyDosOwner: { HOST_STALL: 'hostStall', UPNP_ROUTER: 'upnpRouter' },
+      StickyDosOwner: { HOST_STALL: 'hostStall', BOOT: 'boot' },
       onStickyDos: (listener) => {
         holdListeners.push(listener);
         stickyHolds.forEach((reason, owner) => listener(owner, reason));
@@ -78,7 +82,6 @@ describe('appStartupManager tests', () => {
       isUPNPReady: sinon.stub().returns(false),
       whenUPNPReady: sinon.stub().resolves(),
     };
-    routerEventsStub = new EventEmitter();
 
     portManagerStub = {
       appsWithPorts: sinon.stub().resolves({ apps: [], unreadable: [] }),
@@ -138,6 +141,17 @@ describe('appStartupManager tests', () => {
     // boot shares with the monitor.
     nodeStatusMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {});
 
+    appNetworkLinkerStub = { reconcileAllAppNetworkLinks: sinon.stub().resolves() };
+    // The real removal, the timers stubbed: bootKeptApps' own tests own them.
+    bootKeptAppsStub = {
+      ...proxyquire('../../ZelBack/src/services/appLifecycle/bootKeptApps', {
+        './appUninstaller': appUninstallerStub,
+        '../../lib/log': logStub,
+        '../utils/globalState': globalStateStub,
+      }),
+      keep: sinon.stub(),
+      announced: sinon.stub(),
+    };
     appStartupManager = proxyquire('../../ZelBack/src/services/appLifecycle/appStartupManager', {
       '../../lib/log': logStub,
       '../dbHelper': dbHelperStub,
@@ -145,15 +159,16 @@ describe('appStartupManager tests', () => {
       '../serviceHelper': { delay: sinon.stub().resolves(), ensureNumber: (value) => Number(value) },
       '../appNetwork/portManager': portManagerStub,
       '../upnpService': upnpServiceStub,
-      '../upnpRouter': { routerEvents: routerEventsStub },
       '../fluxNetworkHelper': fluxNetworkHelperStub,
       '../nodeDosState': nodeDosStateStub,
+      '../utils/bootDeadline': bootDeadlineStub,
       '../appDatabase/registryManager': registryManagerStub,
       './advancedWorkflows': advancedWorkflowsStub,
       '../appMonitoring/appReconciler': appReconcilerStub,
       './appUninstaller': appUninstallerStub,
       './appSlice': appSliceStub,
-      './appNetworkLinker': { reconcileAllAppNetworkLinks: sinon.stub().resolves() },
+      './appNetworkLinker': appNetworkLinkerStub,
+      './bootKeptApps': bootKeptAppsStub,
       '../appMonitoring/nodeStatusMonitor': nodeStatusMonitor,
       '../appManagement/appPlacements': appPlacementsStub,
       '../utils/globalState': globalStateStub,
@@ -182,86 +197,64 @@ describe('appStartupManager tests', () => {
     sinon.restore();
   });
 
-  describe('appHasValidLocationOnNode', () => {
-    it('should return true when expireAt is in the future', async () => {
-      const expireAt = new Date(Date.now() + (60 * 1000)); // 1 minute from now
+  describe('appLocationLapsesAt', () => {
+    it('answers when the record lapses while it is in the future', async () => {
+      const expireAt = new Date(Date.now() + (60 * 1000));
       dbHelperStub.findInDatabase.resolves([{ expireAt }]);
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
+      const result = await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127');
 
-      expect(result).to.equal(true);
+      expect(result).to.equal(expireAt.getTime());
     });
 
-    it('should return false when no location records exist', async () => {
+    it('answers 0 when no location records exist', async () => {
       dbHelperStub.findInDatabase.resolves([]);
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
-
-      expect(result).to.equal(false);
+      expect(await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127')).to.equal(0);
     });
 
-    it('should return false when records is null', async () => {
+    it('answers 0 when the records are null', async () => {
       dbHelperStub.findInDatabase.resolves(null);
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
-
-      expect(result).to.equal(false);
+      expect(await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127')).to.equal(0);
     });
 
-    it('should return false when expireAt is in the past', async () => {
-      const expireAt = new Date(Date.now() - (60 * 1000)); // 1 minute ago
-      dbHelperStub.findInDatabase.resolves([{ expireAt }]);
+    it('answers 0 when the record has lapsed', async () => {
+      dbHelperStub.findInDatabase.resolves([{ expireAt: new Date(Date.now() - (60 * 1000)) }]);
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
-
-      expect(result).to.equal(false);
+      expect(await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127')).to.equal(0);
     });
 
-    it('should return true if at least one record is still valid among mixed records', async () => {
-      const expiredRecord = new Date(Date.now() - (60 * 1000));
+    it('answers the latest expiry among the records, a lapsed one beside it', async () => {
       const validRecord = new Date(Date.now() + (300 * 1000));
       dbHelperStub.findInDatabase.resolves([
-        { expireAt: expiredRecord },
+        { expireAt: new Date(Date.now() - (60 * 1000)) },
+        { expireAt: new Date(Date.now() + (100 * 1000)) },
         { expireAt: validRecord },
       ]);
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
-
-      expect(result).to.equal(true);
+      expect(await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127')).to.equal(validRecord.getTime());
     });
 
     it('answers unknown when the records cannot be read, neither valid nor expired', async () => {
       dbHelperStub.findInDatabase.rejects(new Error('DB connection lost'));
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
-
-      expect(result).to.equal(null);
+      expect(await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127')).to.equal(null);
     });
 
-    it('should query with correct app name and IP', async () => {
+    it('reads the records of the app at this address, by their expiry alone', async () => {
       dbHelperStub.findInDatabase.resolves([]);
 
-      await appUtilities.appHasValidLocationOnNode('testApp', '192.168.1.1:16127');
+      await appUtilities.appLocationLapsesAt('testApp', '192.168.1.1:16127');
 
-      const query = dbHelperStub.findInDatabase.firstCall.args[2];
-      expect(query).to.deep.equal({ name: 'testApp', ip: '192.168.1.1:16127' });
+      expect(dbHelperStub.findInDatabase.firstCall.args[2]).to.deep.equal({ name: 'testApp', ip: '192.168.1.1:16127' });
+      expect(dbHelperStub.findInDatabase.firstCall.args[3]).to.deep.equal({ _id: 0, expireAt: 1 });
     });
 
-    it('should project only the expireAt field', async () => {
-      dbHelperStub.findInDatabase.resolves([]);
-
-      await appUtilities.appHasValidLocationOnNode('testApp', '10.0.0.1:16127');
-
-      const projection = dbHelperStub.findInDatabase.firstCall.args[3];
-      expect(projection).to.deep.equal({ _id: 0, expireAt: 1 });
-    });
-
-    it('should return false when expireAt field is missing from record', async () => {
+    it('answers 0 when the record carries no expiry', async () => {
       dbHelperStub.findInDatabase.resolves([{ broadcastedAt: new Date() }]);
 
-      const result = await appUtilities.appHasValidLocationOnNode('myApp', '10.0.0.1:16127');
-
-      expect(result).to.equal(false);
+      expect(await appUtilities.appLocationLapsesAt('myApp', '10.0.0.1:16127')).to.equal(0);
     });
   });
 
@@ -288,8 +281,6 @@ describe('appStartupManager tests', () => {
       // Default: no g: syncthing mode
       registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
 
-      // Default: node IP available
-      fluxNetworkHelperStub.getLocalSocketAddress.resolves('10.0.0.1:16127');
     });
 
     it('should start app when location record has not expired', async () => {
@@ -303,14 +294,14 @@ describe('appStartupManager tests', () => {
       const futureExpiry = new Date(Date.now() + (300 * 1000));
       dbHelperStub.findInDatabase.onSecondCall().resolves([{ expireAt: futureExpiry }]);
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
       expect(results.appsStarted).to.deep.equal(['AppA']);
-      expect(results.appsRemoved).to.deep.equal([]);
+      expect(results.appsLeaving).to.deep.equal([]);
       expect(appReconcilerStub.enqueue.calledWith('AppA')).to.equal(true);
     });
 
-    it('should remove app when location record has expired', async () => {
+    it('decides to remove an app whose location record has expired, holding it as departing, and removes nothing itself', async () => {
       dockerServiceStub.dockerListContainers.resolves([
         { Names: ['/fluxAppA'], State: 'exited' },
       ]);
@@ -320,15 +311,17 @@ describe('appStartupManager tests', () => {
       const pastExpiry = new Date(Date.now() - (60 * 1000));
       dbHelperStub.findInDatabase.onSecondCall().resolves([{ expireAt: pastExpiry }]);
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
-      expect(results.appsRemoved).to.deep.equal(['AppA']);
+      expect(results.appsLeaving).to.deep.equal(['AppA']);
       expect(results.appsStarted).to.deep.equal([]);
-      expect(appUninstallerStub.removeAppLocally.calledWith('AppA', null, true, true, false)).to.equal(true);
+      expect(globalStateStub.departingApps.has('AppA'), 'not held as departing').to.equal(true);
+      expect(appUninstallerStub.removeAppLocally.called, 'removed before boot decided').to.equal(false);
       expect(appReconcilerStub.enqueue.called).to.equal(false);
+      globalStateStub.departingApps.leave('AppA');
     });
 
-    it('should remove app when location record is missing', async () => {
+    it('decides to remove an app whose location record is missing', async () => {
       dockerServiceStub.dockerListContainers.resolves([
         { Names: ['/fluxAppA'], State: 'exited' },
       ]);
@@ -337,25 +330,11 @@ describe('appStartupManager tests', () => {
       // No location records
       dbHelperStub.findInDatabase.onSecondCall().resolves([]);
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
-      expect(results.appsRemoved).to.deep.equal(['AppA']);
+      expect(results.appsLeaving).to.deep.equal(['AppA']);
       expect(results.appsStarted).to.deep.equal([]);
-      expect(appUninstallerStub.removeAppLocally.called).to.equal(true);
-    });
-
-    it('should skip location check and start app when IP is not available', async () => {
-      fluxNetworkHelperStub.getLocalSocketAddress.resolves(null);
-
-      dockerServiceStub.dockerListContainers.resolves([
-        { Names: ['/fluxAppA'], State: 'exited' },
-      ]);
-      dbHelperStub.findInDatabase.onFirstCall().resolves([{ name: 'AppA' }]);
-
-      const results = await appStartupManager.reconcileAppsOnBoot();
-
-      expect(results.appsStarted).to.deep.equal(['AppA']);
-      expect(results.appsRemoved).to.deep.equal([]);
+      globalStateStub.departingApps.leave('AppA');
     });
 
     it('should handle mixed apps: start valid, remove expired', async () => {
@@ -376,26 +355,11 @@ describe('appStartupManager tests', () => {
       const pastExpiry = new Date(Date.now() - (60 * 1000));
       dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt: pastExpiry }]);
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
       expect(results.appsStarted).to.deep.equal(['AppA']);
-      expect(results.appsRemoved).to.deep.equal(['AppB']);
-    });
-
-    it('hands an app it could not remove to be finished, never starting it', async () => {
-      dockerServiceStub.dockerListContainers.resolves([
-        { Names: ['/fluxAppA'], State: 'exited' },
-      ]);
-      dbHelperStub.findInDatabase.onFirstCall().resolves([{ name: 'AppA' }]);
-      // Expired location
-      dbHelperStub.findInDatabase.onSecondCall().resolves([]);
-      appUninstallerStub.removeAppLocally.resolves('failed');
-
-      const results = await appStartupManager.reconcileAppsOnBoot();
-
-      expect(results.appsFailed.map((failure) => failure.app)).to.deep.equal(['AppA']);
-      expect(appReconcilerStub.enqueue.calledWith('AppA'), 'an app boot could not remove was started').to.equal(false);
-      sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, false);
+      expect(results.appsLeaving).to.deep.equal(['AppB']);
+      globalStateStub.departingApps.leave('AppB');
     });
 
     describe('an app whose location record cannot be read', () => {
@@ -417,7 +381,7 @@ describe('appStartupManager tests', () => {
         dbHelperStub.findInDatabase.onThirdCall().returns(new Promise((resolve) => { answer = resolve; }));
 
         let returned = false;
-        const reconciling = appStartupManager.reconcileAppsOnBoot().then((results) => { returned = true; return results; });
+        const reconciling = appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127').then((results) => { returned = true; return results; });
         await settle();
 
         expect(returned, 'boot decided its apps with one still held').to.equal(false);
@@ -430,12 +394,15 @@ describe('appStartupManager tests', () => {
         expect((await reconciling).appsUnconfirmed).to.deep.equal(['AppA']);
       });
 
-      it('is started, and released, once its record reads valid', async () => {
-        dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt: futureExpiry() }]);
+      it('is started, kept under its hold until its record lapses, and released, once its record reads valid', async () => {
+        const expireAt = futureExpiry();
+        dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt }]);
+        const held = sinon.spy(globalStateStub.unconfirmedApps, 'set');
 
-        await appStartupManager.reconcileAppsOnBoot();
+        await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
+        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', held.firstCall.args[1], expireAt.getTime());
         expect(globalStateStub.unconfirmedApps.has('AppA'), 'a confirmed app is still held').to.equal(false);
         expect(appUninstallerStub.removeAppLocally.called).to.equal(false);
       });
@@ -445,7 +412,7 @@ describe('appStartupManager tests', () => {
         dbHelperStub.findInDatabase.onCall(3).rejects(new Error('DB error'));
         dbHelperStub.findInDatabase.onCall(4).resolves([{ expireAt: futureExpiry() }]);
 
-        await appStartupManager.reconcileAppsOnBoot();
+        await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
         expect(dbHelperStub.findInDatabase.callCount, 'the record was not read until it answered').to.equal(5);
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
@@ -460,9 +427,9 @@ describe('appStartupManager tests', () => {
             throw new Error('DB error');
           });
 
-          const outcome = await appStartupManager.reconcileAppsOnBoot().then(() => null, (error) => error);
+          const outcome = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127').then(() => null, (error) => error);
 
-          expect(outcome?.message).to.match(/did not decide its apps within 300s/);
+          expect(outcome?.message).to.match(/did not decide its apps by its deadline/);
           expect(appReconcilerStub.enqueue.called, 'an app whose location is unknown was started').to.equal(false);
           expect(appUninstallerStub.removeAppLocally.called, 'an app whose location is unknown was removed').to.equal(false);
         } finally {
@@ -470,38 +437,29 @@ describe('appStartupManager tests', () => {
         }
       });
 
-      it('is removed once its record reads expired, telling the network nothing', async () => {
+      it('is decided for removal once its record reads as lapsing too soon to announce it, never started', async () => {
+        dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt: new Date(Date.now() + 10000) }]);
+
+        const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
+
+        expect(results.appsLeaving).to.deep.equal(['AppA']);
+        expect(globalStateStub.departingApps.has('AppA'), 'not held as departing').to.equal(true);
+        expect(appReconcilerStub.enqueue.called, 'an app whose record lapses within the margin was started').to.equal(false);
+        expect(bootKeptAppsStub.keep.called, 'an app whose record lapses within the margin was kept').to.equal(false);
+        globalStateStub.departingApps.leave('AppA');
+      });
+
+      it('is decided for removal once its record reads expired: held as departing in place of its hold', async () => {
         dbHelperStub.findInDatabase.onThirdCall().resolves([]);
 
-        await appStartupManager.reconcileAppsOnBoot();
+        const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
-        sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+        expect(results.appsLeaving).to.deep.equal(['AppA']);
+        expect(globalStateStub.departingApps.has('AppA'), 'not held as departing').to.equal(true);
+        expect(globalStateStub.unconfirmedApps.has('AppA')).to.equal(false);
+        expect(appUninstallerStub.removeAppLocally.called, 'removed before boot decided').to.equal(false);
         expect(appReconcilerStub.enqueue.called, 'an app whose location expired was started').to.equal(false);
-        expect(globalStateStub.unconfirmedApps.has('AppA')).to.equal(false);
-      });
-
-      it('stays held until its removal has run', async () => {
-        dbHelperStub.findInDatabase.onThirdCall().resolves([]);
-        let finishRemoval;
-        appUninstallerStub.removeAppLocally.returns(new Promise((resolve) => { finishRemoval = resolve; }));
-
-        const reconciling = appStartupManager.reconcileAppsOnBoot();
-        await settle();
-        expect(globalStateStub.unconfirmedApps.has('AppA'), 'released while its removal was running').to.equal(true);
-
-        finishRemoval('removed');
-        await reconciling;
-        expect(globalStateStub.unconfirmedApps.has('AppA')).to.equal(false);
-      });
-
-      it('is handed to be finished when its removal does not finish', async () => {
-        dbHelperStub.findInDatabase.onThirdCall().resolves([]);
-        appUninstallerStub.removeAppLocally.resolves('busy');
-
-        await appStartupManager.reconcileAppsOnBoot();
-
-        sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, false);
-        expect(appReconcilerStub.enqueue.called).to.equal(false);
+        globalStateStub.departingApps.leave('AppA');
       });
 
       describe('whose hold ends before its record is read', () => {
@@ -514,55 +472,44 @@ describe('appStartupManager tests', () => {
 
         it('is not removed when it was uninstalled meanwhile and its record reads expired', async () => {
           const answer = recordAnswersLater();
-          const reconciling = appStartupManager.reconcileAppsOnBoot();
+          const reconciling = appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
           await settle();
 
           globalStateStub.unconfirmedApps.delete('AppA');
           answer([]);
-          await reconciling;
+          const results = await reconciling;
 
-          expect(appUninstallerStub.removeAppLocally.called, 'removed an app installed again after its uninstall').to.equal(false);
+          expect(results.appsLeaving, 'decided the removal of an app installed again after its uninstall').to.deep.equal([]);
+          expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
           expect(appReconcilerStub.enqueue.called).to.equal(false);
         });
 
         it('is not started when it was uninstalled meanwhile and its record reads valid', async () => {
           const answer = recordAnswersLater();
-          const reconciling = appStartupManager.reconcileAppsOnBoot();
+          const reconciling = appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
           await settle();
 
           globalStateStub.unconfirmedApps.delete('AppA');
           answer([{ expireAt: futureExpiry() }]);
-          await reconciling;
+          const results = await reconciling;
 
           expect(appReconcilerStub.enqueue.called, 'started an app on the word of a hold that had ended').to.equal(false);
-          expect(appUninstallerStub.removeAppLocally.called).to.equal(false);
+          expect(results.appsLeaving).to.deep.equal([]);
         });
 
         it('decides nothing for a later hold under the same name, and leaves that hold in place', async () => {
           const answer = recordAnswersLater();
-          const reconciling = appStartupManager.reconcileAppsOnBoot();
+          const reconciling = appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
           await settle();
 
           const later = Symbol('AppA');
           globalStateStub.unconfirmedApps.set('AppA', later);
           answer([]);
-          await reconciling;
+          const results = await reconciling;
 
-          expect(appUninstallerStub.removeAppLocally.called, 'decided an app another hold now covers').to.equal(false);
+          expect(results.appsLeaving, 'decided an app another hold now covers').to.deep.equal([]);
+          expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
           expect(globalStateStub.unconfirmedApps.get('AppA'), 'released a hold that was not its own').to.equal(later);
-        });
-
-        it('leaves a later hold in place when its own removal ends', async () => {
-          dbHelperStub.findInDatabase.onThirdCall().resolves([]);
-          const later = Symbol('AppA');
-          appUninstallerStub.removeAppLocally.callsFake(async () => {
-            globalStateStub.unconfirmedApps.set('AppA', later);
-            return 'removed';
-          });
-
-          await appStartupManager.reconcileAppsOnBoot();
-
-          expect(globalStateStub.unconfirmedApps.get('AppA'), 'released a hold set after its removal began').to.equal(later);
         });
       });
 
@@ -582,7 +529,7 @@ describe('appStartupManager tests', () => {
         });
         dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt: futureExpiry() }]);
 
-        await appStartupManager.reconcileAppsOnBoot();
+        await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'web_MixedApp');
       });
@@ -612,13 +559,14 @@ describe('appStartupManager tests', () => {
       // NormalApp has expired location
       dbHelperStub.findInDatabase.onSecondCall().resolves([]);
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
       // SyncApp skipped by g: mode check (before location check)
       expect(results.appsSkippedGMode).to.deep.equal(['SyncApp']);
       // NormalApp removed because location expired
-      expect(results.appsRemoved).to.deep.equal(['NormalApp']);
+      expect(results.appsLeaving).to.deep.equal(['NormalApp']);
       expect(results.appsStarted).to.deep.equal([]);
+      globalStateStub.departingApps.leave('NormalApp');
     });
 
     it('should partially start mixed compose: non-g components only, g: component left for masterSlaveApps', async () => {
@@ -642,7 +590,7 @@ describe('appStartupManager tests', () => {
       const futureExpiry = new Date(Date.now() + (300 * 1000));
       dbHelperStub.findInDatabase.onSecondCall().resolves([{ expireAt: futureExpiry }]);
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
       expect(results.appsPartiallyStarted).to.deep.equal(['MixedApp']);
       expect(results.appsStarted).to.deep.equal([]);
@@ -669,7 +617,7 @@ describe('appStartupManager tests', () => {
         ],
       });
 
-      const results = await appStartupManager.reconcileAppsOnBoot();
+      const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
       expect(results.appsSkippedGMode).to.deep.equal(['AllGApp']);
       expect(results.appsStarted).to.deep.equal([]);
@@ -743,6 +691,8 @@ describe('appStartupManager tests', () => {
   });
 
   describe('manageAppsOnBoot', () => {
+    // lets the removals boot started in the background run as far as they can
+    const removalsRun = () => new Promise((resolve) => { setImmediate(resolve); });
     describe('on a node that maps through UPnP', () => {
       const KEEP = { machineRebooted: false, downtimeMs: 1000, cleanShutdown: true };
 
@@ -766,26 +716,18 @@ describe('appStartupManager tests', () => {
         sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
       });
 
-      it('holds the node out of service as upnpRouter when the router has not taken its ports by the boot deadline, and leaves its apps to the hold\'s removal', async () => {
-        const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-        try {
-          upnpServiceStub.whenUPNPReady.returns(new Promise(() => {}));
-          appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+      it('waits for the router until boot\'s deadline holds the node out, and leaves its apps to the hold\'s removal', async () => {
+        upnpServiceStub.whenUPNPReady.returns(new Promise(() => {}));
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-          const booting = appStartupManager.manageAppsOnBoot(KEEP);
-          await clock.tickAsync(config.system.bootSyncTimeoutMs - 1);
-          sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
-          await clock.tickAsync(1);
-          await booting;
+        const booting = appStartupManager.manageAppsOnBoot(KEEP);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        nodeDosStateStub.setStickyDos('boot', 'boot did not meet the router taking this node\'s ports within 300s of FluxOS\'s start');
 
-          sinon.assert.calledOnceWithMatch(nodeDosStateStub.setStickyDos, 'upnpRouter', sinon.match(/router has not taken this node's ports/));
-          sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-          sinon.assert.calledWithMatch(logStub.error, /out of service \(UPnP: the router has not taken this node's ports/);
-          expect(globalStateStub.bootContainerStateSettled).to.equal(true);
-          expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'no reconcile').to.equal(false);
-        } finally {
-          clock.restore();
-        }
+        expect(await booting).to.equal('outOfService');
+        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+        expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'no reconcile').to.equal(false);
       });
 
       it('waits on nothing of flux-upnpd where it maps the node\'s ports, and never holds the node out for it', async () => {
@@ -804,12 +746,176 @@ describe('appStartupManager tests', () => {
         }
       });
 
-      it('ends the upnpRouter hold once the router takes its ports', () => {
-        nodeDosStateStub.isStickyDosHeldBy.withArgs('upnpRouter').returns(true);
+    });
 
-        routerEventsStub.emit('upnpReady');
+    describe('boot\'s deadline', () => {
+      const KEEP = { machineRebooted: false, downtimeMs: 1000, cleanShutdown: true };
+      const EXPIRED = { machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false };
 
-        sinon.assert.calledOnceWithExactly(nodeDosStateStub.clearStickyDos, 'upnpRouter');
+      it('is met once boot keeps its apps, while it re-links their networks', async () => {
+        dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
+        registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+        const futureExpiry = new Date(Date.now() + (300 * 1000));
+        dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [{ expireAt: futureExpiry }] : [{ name: 'AppA' }]));
+        const linking = new Promise((resolve) => {
+          appNetworkLinkerStub.reconcileAllAppNetworkLinks.callsFake(() => { resolve(); return new Promise(() => {}); });
+        });
+
+        appStartupManager.manageAppsOnBoot(KEEP);
+        await linking;
+
+        sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
+        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on the network links').to.equal(true);
+        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
+      });
+
+      it('is met, and boot settles, once boot decides to remove every app, each held until its removal ends', async () => {
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+        let removed;
+        const removing = new Promise((resolve) => {
+          appUninstallerStub.removeAppLocally.callsFake(() => { resolve(); return new Promise((done) => { removed = done; }); });
+        });
+
+        expect(await appStartupManager.manageAppsOnBoot(EXPIRED)).to.equal('locationsExpired');
+        await removing;
+
+        expect(globalStateStub.bootContainerStateSettled, 'boot waited on the removals').to.equal(true);
+        expect(globalStateStub.departingApps.has('app1'), 'not held while it is removed').to.equal(true);
+        removed('removed');
+        await removalsRun();
+        expect(globalStateStub.departingApps.has('app1')).to.equal(false);
+      });
+
+      [
+        ['its locations expired', () => EXPIRED],
+        ['it is not confirmed', () => { confirmationStub.isConfirmed.returns(false); return KEEP; }],
+        ['it is in DOS', () => { nodeDosStateStub.isNodeDos.returns(true); return KEEP; }],
+      ].forEach(([why, arrange]) => {
+        it(`holds every app as departing before it decides to remove them all because ${why}, and releases each once removed`, async () => {
+          const context = arrange();
+          appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+          let departingWhenDecided = null;
+          globalStateStub.waitForBootAppsDecided().then(() => { departingWhenDecided = globalStateStub.departingApps.has('app1'); });
+
+          await appStartupManager.manageAppsOnBoot(context);
+          await removalsRun();
+
+          expect(departingWhenDecided, 'the decision was known before the app was held').to.equal(true);
+          sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+          expect(globalStateStub.departingApps.has('app1')).to.equal(false);
+        });
+      });
+
+      describe('an app with no valid location record', () => {
+        const arrangeLapsed = () => {
+          dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
+          registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+          dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [] : [{ name: 'AppA' }]));
+        };
+
+        it('is removed once boot has settled, held as departing until its removal ends, telling the network nothing', async () => {
+          arrangeLapsed();
+          let removed;
+          const removing = new Promise((resolve) => {
+            appUninstallerStub.removeAppLocally.callsFake(() => { resolve(); return new Promise((done) => { removed = done; }); });
+          });
+
+          expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
+          await removing;
+
+          expect(globalStateStub.bootContainerStateSettled, 'boot waited on the removal').to.equal(true);
+          expect(globalStateStub.departingApps.has('AppA'), 'not held as departing while it is removed').to.equal(true);
+          removed('removed');
+          await removalsRun();
+          sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+          expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
+          expect(appReconcilerStub.enqueue.called, 'an app with no valid location was started').to.equal(false);
+        });
+
+        it('is removed, never started, when its record lapses too soon to announce it', async () => {
+          dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
+          registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+          dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [{ expireAt: new Date(Date.now() + 10000) }] : [{ name: 'AppA' }]));
+
+          expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
+          await removalsRun();
+
+          sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+          expect(appReconcilerStub.enqueue.called, 'an app whose record lapses within the margin was started').to.equal(false);
+          expect(bootKeptAppsStub.keep.called, 'an app whose record lapses within the margin was kept').to.equal(false);
+        });
+
+        it('stays held as departing while its removal runs past the removal deadline, until the removal ends', async () => {
+          const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          try {
+            arrangeLapsed();
+            let removed;
+            appUninstallerStub.removeAppLocally.callsFake(() => new Promise((done) => { removed = done; }));
+
+            await appStartupManager.manageAppsOnBoot(KEEP);
+            await clock.tickAsync(config.fluxapps.appRemovalDeadlineMs + 1);
+
+            expect(globalStateStub.departingApps.has('AppA'), 'released while its removal still runs').to.equal(true);
+            removed('removed');
+            await clock.tickAsync(0);
+            expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
+          } finally {
+            clock.restore();
+          }
+        });
+
+        it('is handed to be finished, never started, when its removal does not finish', async () => {
+          arrangeLapsed();
+          appUninstallerStub.removeAppLocally.resolves('failed');
+
+          expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
+          await removalsRun();
+
+          sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, false);
+          expect(appReconcilerStub.enqueue.called, 'an app boot could not remove was started').to.equal(false);
+        });
+
+        it('is left held by nothing of boot\'s own when boot then misses its deadline and removes every app', async () => {
+          const clock = sinon.useFakeTimers({ toFake: ['Date'] });
+          try {
+            dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }, { Names: ['/fluxAppB'], State: 'exited' }]);
+            registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+            dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => {
+              if (!query?.ip) return [{ name: 'AppA' }, { name: 'AppB' }];
+              if (query.name === 'AppA') return [];
+              clock.tick(15000);
+              throw new Error('DB error');
+            });
+            appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'AppA' }, { name: 'AppB' }] });
+
+            expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('appsUndecided');
+            await removalsRun();
+
+            sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'AppA');
+            expect(globalStateStub.departingApps.has('AppA'), 'still held as departing once removed').to.equal(false);
+          } finally {
+            clock.restore();
+          }
+        });
+      });
+
+      it('checks each place against the address boot waited for, and keeps each app until its place lapses', async () => {
+        let addressKnown;
+        fluxNetworkHelperStub.waitForLocalSocketAddress.returns(new Promise((resolve) => { addressKnown = resolve; }));
+        dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
+        registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+        const lapsesAt = new Date(Date.now() + (300 * 1000));
+        dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [{ expireAt: lapsesAt }] : [{ name: 'AppA' }]));
+
+        const boot = appStartupManager.manageAppsOnBoot(KEEP);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        expect(dbHelperStub.findInDatabase.calledWithMatch(sinon.match.any, sinon.match.any, { ip: sinon.match.string }), 'a place was read before the address was known').to.equal(false);
+        addressKnown('25.1.0.7:16127');
+        expect(await boot).to.equal('reconciled');
+
+        sinon.assert.calledWithMatch(dbHelperStub.findInDatabase, sinon.match.any, sinon.match.any, { name: 'AppA', ip: '25.1.0.7:16127' });
+        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', sinon.match.symbol, lapsesAt.getTime());
+        sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
       });
     });
 
@@ -840,14 +946,34 @@ describe('appStartupManager tests', () => {
         expect(portManagerStub.declareInstalledAppsPorts.firstCall.calledAfter(reconciled())).to.equal(true);
       });
 
-      it('are the installed apps\' once boot has removed them all', async () => {
+      it('wait on boot having decided the apps, and boot\'s deadline does not wait on them', async () => {
+        upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
+        const declaring = new Promise((resolve) => {
+          portManagerStub.declareInstalledAppsPorts.callsFake(() => { resolve(); return new Promise(() => {}); });
+        });
+
+        appStartupManager.manageAppsOnBoot(KEEP);
+        await declaring;
+
+        expect(globalStateStub.bootAppsDecided, 'boot\'s deadline still waits on flux-upnpd').to.equal(true);
+        expect(globalStateStub.bootContainerStateSettled).to.not.equal(true);
+      });
+
+      it('are declared once boot decides to remove them all, with every app held as departing', async () => {
         upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+        let removed;
+        appUninstallerStub.removeAppLocally.returns(new Promise((done) => { removed = done; }));
+        let departingWhenDeclared = null;
+        portManagerStub.declareInstalledAppsPorts.callsFake(async () => { departingWhenDeclared = globalStateStub.departingApps.has('app1'); });
 
         await appStartupManager.manageAppsOnBoot(EXPIRED);
+        await removalsRun();
 
         sinon.assert.calledOnce(portManagerStub.declareInstalledAppsPorts);
-        expect(portManagerStub.declareInstalledAppsPorts.firstCall.calledAfter(appUninstallerStub.removeAppLocally.lastCall)).to.equal(true);
+        expect(departingWhenDeclared, 'declared with an app being removed not held').to.equal(true);
+        removed('removed');
+        await removalsRun();
       });
 
       it('are the installed apps\' when boot leaves them to an out-of-service hold', async () => {
@@ -891,7 +1017,7 @@ describe('appStartupManager tests', () => {
       it('is left to the hold\'s removal when it is held before boot decides, even with its locations expired', async () => {
         holdNode('insightExplorer', 'fluxd is running without insightexplorer=1');
 
-        await appStartupManager.manageAppsOnBoot(EXPIRED);
+        expect(await appStartupManager.manageAppsOnBoot(EXPIRED)).to.equal('outOfService');
 
         leftToTheHold();
         sinon.assert.notCalled(globalStateStub.waitForDaemonReady);
@@ -947,7 +1073,6 @@ describe('appStartupManager tests', () => {
       try {
         dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
         registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
-        fluxNetworkHelperStub.getLocalSocketAddress.resolves('10.0.0.1:16127');
         // a location read fails, and each failure is a retry's wait gone by
         dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => {
           if (!query?.ip) return [{ name: 'AppA' }];
@@ -956,7 +1081,7 @@ describe('appStartupManager tests', () => {
         });
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'AppA' }] });
 
-        await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('appsUndecided');
 
         sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'AppA');
         sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Apps not decided at boot - removing AppA/);
@@ -967,31 +1092,63 @@ describe('appStartupManager tests', () => {
       }
     });
 
+    [
+      ['fluxd is not ready', () => globalStateStub.waitForDaemonReady.returns(new Promise(() => {}))],
+      ['the app database is not ready', () => globalStateStub.waitForDbReady.returns(new Promise(() => {}))],
+      ['this node\'s address is not known', () => fluxNetworkHelperStub.waitForLocalSocketAddress.returns(new Promise(() => {}))],
+    ].forEach(([what, arrange]) => {
+      it(`waits while ${what} until boot's deadline holds the node out, and leaves its apps to the hold's removal`, async () => {
+        arrange();
+        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+        await new Promise((resolve) => { setImmediate(resolve); });
+        expect(globalStateStub.bootContainerStateSettled, 'settled before the deadline').to.not.equal(true);
+        nodeDosStateStub.setStickyDos('boot', 'boot did not meet fluxd ready within 300s of FluxOS\'s start');
+
+        expect(await boot).to.equal('outOfService');
+        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+      });
+    });
+
+    it('removes every app when the node is not confirmed at boot', async () => {
+      confirmationStub.isConfirmed.returns(false);
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('notConfirmed');
+      await removalsRun();
+
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      sinon.assert.notCalled(globalStateStub.waitForDbReady);
+    });
+
     it('removes every app of a node in DOS that no owner holds', async () => {
       nodeDosStateStub.isNodeDos.returns(true);
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-      await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('nodeDos');
+      await removalsRun();
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
       sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Node DOS - removing app1/);
       sinon.assert.notCalled(globalStateStub.waitForDbReady);
     });
 
-    it('moves past an app whose removal does not return within the deadline, and boot still settles', async () => {
+    it('settles at once, and moves past an app whose removal does not return within the deadline, the app held while it runs', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'stuck' }, { name: 'next' }] });
         appUninstallerStub.removeAppLocally.withArgs('stuck').returns(new Promise(() => {}));
 
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false });
+        await appStartupManager.manageAppsOnBoot({ machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false });
+        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
         await clock.tickAsync(config.fluxapps.appRemovalDeadlineMs - 1);
         sinon.assert.neverCalledWith(appUninstallerStub.removeAppLocally, 'next');
         await clock.tickAsync(1);
-        await boot;
 
         sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'next');
-        expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+        expect(globalStateStub.departingApps.has('stuck'), 'released while its removal still runs').to.equal(true);
       } finally {
         clock.restore();
       }
@@ -1020,6 +1177,7 @@ describe('appStartupManager tests', () => {
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       await appStartupManager.manageAppsOnBoot({ machineRebooted: true, downtimeMs: 8000000, cleanShutdown: false });
+      await removalsRun();
 
       sinon.assert.calledOnce(appSliceStub.stopEmptySlices);
       sinon.assert.callOrder(appSliceStub.stopEmptySlices, appUninstallerStub.removeAppLocally);
@@ -1072,6 +1230,7 @@ describe('appStartupManager tests', () => {
       });
 
       await appStartupManager.manageAppsOnBoot(bootContext);
+      await removalsRun();
 
       expect(appUninstallerStub.removeAppLocally.calledTwice).to.be.true;
       expect(appUninstallerStub.removeAppLocally.firstCall.args[0]).to.equal('app1');
@@ -1087,10 +1246,10 @@ describe('appStartupManager tests', () => {
         data: [{ name: 'app1' }],
       });
 
-      await appStartupManager.manageAppsOnBoot(bootContext);
+      expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('locationsExpired');
+      await removalsRun();
 
       expect(appUninstallerStub.removeAppLocally.calledOnce).to.be.true;
-      expect(logStub.info.calledWithMatch(/Locations expired/)).to.be.true;
     });
 
     it('should wait for dbReady then start apps when machine rebooted with valid locations', async () => {
@@ -1101,27 +1260,9 @@ describe('appStartupManager tests', () => {
       dockerServiceStub.dockerListContainers.resolves([]);
       dbHelperStub.findInDatabase.resolves([]);
 
-      await appStartupManager.manageAppsOnBoot(bootContext);
+      expect(await appStartupManager.manageAppsOnBoot(bootContext)).to.equal('reconciled');
 
       expect(globalStateStub.waitForDbReady.calledOnce).to.be.true;
-      expect(logStub.info.calledWithMatch(/node confirmed, reconciling/)).to.be.true;
-    });
-
-    it('should remove all apps on sync timeout', async () => {
-      // waitForDbReady never resolves — simulate timeout
-      globalStateStub.waitForDbReady.returns(new Promise(() => {}));
-      appQueryServiceStub.installedApps.resolves({
-        status: 'success',
-        data: [{ name: 'app1' }],
-      });
-
-      // manageAppsOnBoot will race waitForDbReady vs 5min timeout.
-      // We can't wait 5 minutes in a test, so we'll test the timeout path
-      // by temporarily overriding SYNC_TIMEOUT_MS. Since it's a const in the
-      // module, we test the behavior indirectly: verify that when dbReady
-      // resolves, apps are started (tested above). The timeout path is
-      // structurally identical to the locations-expired path (calls removeAllApps).
-      // Full integration testing of the 5-minute timeout is done on a live node.
     });
 
     it('should not remove apps on clean shutdown with short downtime', async () => {

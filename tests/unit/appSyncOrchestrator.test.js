@@ -293,6 +293,15 @@ describe('AppSyncOrchestrator', () => {
       expect(startBroadcastingStub.calledOnce).to.be.true;
     });
 
+    it('starts announcing while boot has not settled: each announcement waits for boot\'s decision itself', async () => {
+      globalStateStub.waitForBootContainerStateSettled.returns(new Promise(() => {}));
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+      expect(startBroadcastingStub.calledOnce).to.be.true;
+    });
+
     it('should start sync from the latched level when the threshold edge fired before start', async () => {
       // peerThresholdReached is edge-triggered and latched in FluxPeerManager:
       // if peers connected before start() subscribed, the edge never re-fires.
@@ -362,6 +371,50 @@ describe('AppSyncOrchestrator', () => {
 
       for (const peer of peers) {
         expect(peer.send.callCount).to.equal(4);
+      }
+    });
+
+    it('should sign each version 2 request for the peer it goes to, and ask no peer the list does not show', async () => {
+      // eslint-disable-next-line global-require
+      const codec = require('../../ZelBack/src/services/utils/peerCodec');
+      const FROM = `${'0f'.repeat(32)}:3`;
+      const CERT = Buffer.alloc(69, 9).toString('base64');
+      const SIGNATURE = Buffer.alloc(65, 8).toString('base64');
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const listedAt = new Map([[peers[0].key, `${'01'.repeat(32)}:0`], [peers[1].key, `${'02'.repeat(32)}:1`]]);
+      const signedTexts = [];
+      ({ AppSyncOrchestrator } = proxyquire('../../ZelBack/src/services/appMessaging/appSyncOrchestrator', {
+        ...proxyquireMap,
+        '../utils/peerCodec': codec,
+        '../utils/nodeSigner': {
+          nodeSigner: async () => ({
+            version: 2,
+            from: FROM,
+            cert: CERT,
+            sign: async (text) => { signedTexts.push(text); return SIGNATURE; },
+          }),
+        },
+        '../fluxCommunicationUtils': { collateralAt: async (key) => listedAt.get(key) ?? null },
+      }));
+
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+
+      expect(peers[2].send.called, 'a peer the list shows nothing at was asked').to.equal(false);
+      for (const peer of peers.slice(0, 2)) {
+        expect(peer.send.callCount).to.equal(4);
+        const types = peer.send.args.map(([frame]) => {
+          const decoded = codec.decodeSignedSyncRequest(frame);
+          expect(decoded).to.include({
+            version: 2, from: FROM, to: listedAt.get(peer.key), cert: CERT, signature: SIGNATURE,
+          });
+          expect(signedTexts).to.include(codec.buildSyncSignatureMessageV2(decoded.type, 0, decoded.requestTimestamp, FROM, decoded.to));
+          return decoded.type;
+        });
+        expect(types).to.have.members([0x20, 0x21, 0x22, 0x23]);
       }
     });
 
@@ -1687,6 +1740,41 @@ describe('AppSyncOrchestrator', () => {
       for (const peer of peers) expect(peer.send.callCount, 'a request went out unsigned').to.equal(0);
 
       signMessageStub.returns('fakesig==');
+      peerEmitter.emit('peerConnected', peers[0].key, 99);
+      await clock.tickAsync(0);
+
+      for (const peer of peers) expect(peer.send.callCount, 'a peer was left marked asked by a pass that sent nothing').to.equal(4);
+      await orchestrator.stop();
+    });
+
+    it('asks no peer while the list shows none of them, and asks each once the list does', async () => {
+      // eslint-disable-next-line global-require
+      const codec = require('../../ZelBack/src/services/utils/peerCodec');
+      const peers = makeEligiblePeers(3);
+      getEligibleSyncPeersStub = sinon.stub().returns(peers);
+      const listedAt = new Map();
+      ({ AppSyncOrchestrator } = proxyquire('../../ZelBack/src/services/appMessaging/appSyncOrchestrator', {
+        ...proxyquireMap,
+        '../utils/peerCodec': codec,
+        '../utils/nodeSigner': {
+          nodeSigner: async () => ({
+            version: 2,
+            from: `${'0f'.repeat(32)}:3`,
+            cert: Buffer.alloc(69, 9).toString('base64'),
+            sign: async () => Buffer.alloc(65, 8).toString('base64'),
+          }),
+        },
+        '../fluxCommunicationUtils': { collateralAt: async (key) => listedAt.get(key) ?? null },
+      }));
+
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      await clock.tickAsync(0);
+
+      for (const peer of peers) expect(peer.send.callCount, 'a peer the list does not show was asked').to.equal(0);
+
+      peers.forEach((peer, i) => listedAt.set(peer.key, `${String(i + 1).padStart(2, '0').repeat(32)}:0`));
       peerEmitter.emit('peerConnected', peers[0].key, 99);
       await clock.tickAsync(0);
 

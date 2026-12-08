@@ -39,6 +39,9 @@ const RING_BUFFER_SIZE = 1024;
 const Checkpoint = Object.freeze({
   // A node is becoming the primary of a g: component: committed, not yet running.
   MASTERSLAVE_BEFORE_START: 'masterSlave:beforeStart',
+  // A node's announcement cycle has waited for boot's decision, the placements
+  // and its address, and has not yet taken the cycle lock a removal waits on.
+  APPS_BEFORE_ANNOUNCEMENT_CYCLE: 'apps:beforeAnnouncementCycle',
   // A node has recorded its running announcement where the state sync serves it
   // from, and has not yet sent it.
   APPS_BEFORE_ANNOUNCEMENT_SENT: 'apps:beforeAnnouncementSent',
@@ -176,6 +179,9 @@ const Checkpoint = Object.freeze({
   // This node finds an address with location rows the node list does not hold,
   // and has not yet evicted it. Keyed by the address.
   LOCATIONS_BEFORE_EVICTION: 'locations:beforeEviction',
+  // Boot is about to read this node's location record of an app it found stopped,
+  // on its first read or a read again. Keyed by app name.
+  BOOT_BEFORE_LOCATION_READ: 'boot:beforeLocationRead',
   // Boot has read the location record of an app it held unconfirmed, and has not
   // yet released the app or acted on the answer. Keyed by app name.
   BOOT_BEFORE_LOCATION_DECISION: 'boot:beforeLocationDecision',

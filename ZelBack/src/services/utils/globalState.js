@@ -9,6 +9,7 @@ let masterSlaveAppsRunning = false;
 let shutdownInProgress = false;
 const daemonReadyGate = new AsyncGate();
 const bootContainerStateSettledGate = new AsyncGate();
+const bootAppsDecidedGate = new AsyncGate();
 const dbReadyGate = new AsyncGate();
 const policyReadyGate = new AsyncGate();
 let appStateAuthoritative = false;
@@ -120,6 +121,12 @@ const departingApps = {
 // In-memory deliberately: a restart runs the boot check again.
 const unconfirmedApps = new Map();
 
+// Apps boot kept, each until its location record on this node lapses
+// (bootKeptApps). Keyed by app name; the value is the hold boot decided the app
+// under, so the lapse can tell its own hold from a later one under the same name.
+// An announcement that names the app, or the app's full uninstall, ends its hold.
+const keptApps = new Map();
+
 // Containers intentionally stopped by FluxOS — containerEventsConsumer skips die events for these
 const stoppingContainers = new Set();
 
@@ -193,6 +200,12 @@ module.exports = {
   get bootContainerStateSettled() { return bootContainerStateSettledGate.ready; },
   set bootContainerStateSettled(value) { if (value) bootContainerStateSettledGate.open(); else bootContainerStateSettledGate.close(); },
   waitForBootContainerStateSettled() { return bootContainerStateSettledGate.wait(); },
+
+  // Boot has decided which installed apps this node runs; set before flux-upnpd is
+  // given their ports, which boot's deadline does not wait on.
+  get bootAppsDecided() { return bootAppsDecidedGate.ready; },
+  set bootAppsDecided(value) { if (value) bootAppsDecidedGate.open(); else bootAppsDecidedGate.close(); },
+  waitForBootAppsDecided() { return bootAppsDecidedGate.wait(); },
 
   get dbReady() { return dbReadyGate.ready; },
   set dbReady(value) { if (value) dbReadyGate.open(); else dbReadyGate.close(); },
@@ -278,6 +291,7 @@ module.exports = {
   get runningAppsCache() { return runningAppsCache; },
   get departingApps() { return departingApps; },
   get unconfirmedApps() { return unconfirmedApps; },
+  get keptApps() { return keptApps; },
   get announceCycle() { return announceCycle; },
   get stoppingContainers() { return stoppingContainers; },
   get operationStoppedContainers() { return operationStoppedContainers; },

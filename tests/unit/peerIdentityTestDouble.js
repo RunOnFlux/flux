@@ -46,6 +46,11 @@ function makePeerIdentityDouble({ post } = {}) {
       response = await post(`http://${address.split(':')[0]}:${address.split(':')[1]}${path}`, { ...fields, challenge }, { timeout: options.timeout });
     } catch (error) {
       if (!error.response) return { verdict: IdentityVerdict.UNREACHABLE, reason: error.message };
+      if ([503, 403].includes(error.response.status)) {
+        return {
+          verdict: IdentityVerdict.UNVERIFIABLE, status: error.response.status, data: error.response.data, mayReadUnsigned: false,
+        };
+      }
       return unproven({ status: error.response.status, data: error.response.data });
     }
     if (said?.verdict === IdentityVerdict.VERIFIED && !unsigned.has(address)) {

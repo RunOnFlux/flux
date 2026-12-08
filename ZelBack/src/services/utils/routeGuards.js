@@ -10,10 +10,11 @@ const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
 const upnpd = require('../upnpd');
+const bootDeadline = require('./bootDeadline');
 
-// What a caller turned away during boot is told to wait. The boot chain is
-// bounded by its own daemon and sync timeouts rather than by this number, so it
-// is a pacing hint and not a deadline: short enough that a dashboard retry feels
+// What a caller turned away during boot is told to wait. Boot is bounded by its
+// one deadline (utils/bootDeadline) rather than by this number, so it is a pacing
+// hint and not a deadline: short enough that a dashboard retry feels
 // responsive, long enough that a client polling through a slow boot is not
 // making a request a second.
 const BOOT_RETRY_AFTER_SECONDS = 15;
@@ -36,6 +37,9 @@ const BUSY_RETRY_AFTER_SECONDS = 10;
 // What a caller turned away because flux-upnpd has not yet said whether the node
 // maps through UPnP is told to wait: flux-upnpd says it as it starts.
 const UPNP_RETRY_AFTER_SECONDS = 15;
+// An out-of-service node still removing what it holds: removals take seconds to minutes.
+const REMOVAL_RETRY_AFTER_SECONDS = 15;
+
 
 // The daemon's own RPC error while it is still loading (RPC_IN_WARMUP).
 const RPC_IN_WARMUP = -28;
@@ -73,8 +77,8 @@ function serviceUnavailable(res, message, retryAfterSeconds) {
  * into bootPending rather than actuating, and crash recovery holds off. This is
  * the same rule at the front door.
  *
- * A refusal rather than a wait: the boot chain can run to its daemon timeout, and
- * holding a request open that long serves the caller worse than telling them when
+ * A refusal rather than a wait: boot can run to its deadline, and holding a
+ * request open that long serves the caller worse than telling them when
  * to come back.
  * @param {object} req Request
  * @param {object} res Response
@@ -103,6 +107,29 @@ function requireBootSettled(req, res, next) {
 function requireDatabase(req, res, next) {
   if (dbHelper.databaseConnection()) return next();
   return serviceUnavailable(res, 'Node has not yet connected to its database', BOOT_RETRY_AFTER_SECONDS);
+}
+
+/**
+ * The routes that need nothing FluxOS starts once it has connected to its
+ * database, answered while it connects: the version, and the event bus's routes
+ * (fluxEventBus), which 404 in production. Matched with any trailing slash
+ * dropped, as the routes themselves are.
+ */
+const DATABASE_FREE_ROUTES = new Set(['/flux/version', '/flux/eventstream', '/flux/testcounters', '/flux/testcheckpoints']);
+const DATABASE_FREE_PREFIXES = ['/flux/teststate/'];
+
+/**
+ * requireDatabase ahead of every route but those that read no database, so no
+ * request reads through a client that does not exist yet.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), or a 503 carrying a Retry-After
+ */
+function requireDatabaseFirst(req, res, next) {
+  const path = req.path.replace(/(.)\/+$/, '$1');
+  if (DATABASE_FREE_ROUTES.has(path) || DATABASE_FREE_PREFIXES.some((prefix) => path.startsWith(prefix))) return next();
+  return requireDatabase(req, res, next);
 }
 
 /**
@@ -148,6 +175,53 @@ function requirePolicyReady(req, res, next) {
 function requireUpnpKnown(req, res, next) {
   if (upnpd.upnpKnown()) return next();
   return serviceUnavailable(res, 'Node does not yet know whether it maps its ports through UPnP', UPNP_RETRY_AFTER_SECONDS);
+}
+
+/**
+ * Refuse a request another node makes of this node until this node knows its
+ * collateral, which fluxd names: before that it cannot say whether a request is
+ * for it, nor sign as itself. Until boot's deadline (utils/bootDeadline) the node
+ * is starting, a 503 whose Retry-After is the time left; after it the node is out
+ * of service, a 403, until fluxd names it.
+ * @param {object} req Request
+ * @param {object} res Response
+ * @param {Function} next Next handler
+ * @returns {*} next(), a 503 carrying a Retry-After, or a 403
+ */
+function requireOwnIdentity(req, res, next) {
+  const standing = bootDeadline.standing();
+  if (standing.state === 'known') return next();
+  if (standing.state === 'starting') {
+    return serviceUnavailable(res, 'Node is starting and does not know its collateral yet', standing.secondsLeft);
+  }
+  return res.status(403).json(messageHelper.createErrorMessage(`Node is out of service: ${bootDeadline.OUT_OF_SERVICE}`, 'OutOfService', 403));
+}
+
+/**
+ * requireOwnIdentity for a route whose callers read the out-of-service 403 as "this
+ * node holds nothing": the 403 is answered only once `held` finds nothing, and a 503
+ * until then. An out-of-service node removes its apps as it goes out of service,
+ * and until that finishes its containers may still run.
+ * @param {function(): Promise<Array|null>} held What the node holds; null while it
+ *   cannot say. Read at most once a second.
+ * @returns {Function} express middleware
+ */
+function requireOwnIdentityHoldingNothingWhenOut(held) {
+  let read = null;
+  const holdings = () => {
+    if (!read || Date.now() - read.at >= 1000) {
+      read = { at: Date.now(), list: Promise.resolve().then(held).catch(() => null) };
+    }
+    return read.list;
+  };
+  return async function requireOwnIdentityHolding(req, res, next) {
+    if (bootDeadline.standing().state !== 'outOfService') return requireOwnIdentity(req, res, next);
+    const list = await holdings();
+    if (list === null || list.length) {
+      return serviceUnavailable(res, 'Node is out of service and still removing what it holds', REMOVAL_RETRY_AFTER_SECONDS);
+    }
+    return requireOwnIdentity(req, res, next);
+  };
 }
 
 /**
@@ -459,6 +533,9 @@ module.exports = {
   requireAppStateReady,
   requireBootSettled,
   requireDatabase,
+  requireDatabaseFirst,
+  requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
   requireUpnpKnown,

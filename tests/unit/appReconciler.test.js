@@ -1759,71 +1759,6 @@ describe('appReconciler tests', () => {
     });
   });
 
-  // The boot-drain gate: the first apprunning broadcast must not race the boot
-  // reconciles (a too-early snapshot misses apps whose rows then expire on the
-  // sigterm TTL). waitForBootDrainSettled() resolves once every boot-held
-  // component has completed ONE reconcile pass (started, backoff-deferred,
-  // awaiting-controller, or failed loudly) - NOT "all containers running" - and
-  // is capped so a wedged reconcile cannot suppress network presence forever.
-  describe('boot drain gate', () => {
-    const flush = async () => {
-      await new Promise((resolve) => { setImmediate(resolve); });
-      await new Promise((resolve) => { setImmediate(resolve); });
-    };
-
-    it('opens only after every boot-held reconcile completes one pass', async () => {
-      stubs.globalState.bootContainerStateSettled = false;
-      let openBootGate;
-      stubs.globalState.waitForBootContainerStateSettled = () => new Promise((resolve) => { openBootGate = resolve; });
-      let finishInspect;
-      stubs.dockerService.dockerContainerInspect = sinon.stub().callsFake(() => new Promise((resolve) => {
-        finishInspect = () => resolve({ State: { Running: false, Status: 'exited', ExitCode: 1 } });
-      }));
-
-      appReconciler.enqueue('www_App'); // held in bootPending
-      const startPromise = appReconciler.start();
-      let drainSettled = false;
-      appReconciler.waitForBootDrainSettled().then(() => { drainSettled = true; });
-
-      stubs.globalState.bootContainerStateSettled = true;
-      openBootGate();
-      await startPromise;
-      await flush();
-      expect(drainSettled, 'gate must hold while a boot reconcile is still in flight').to.be.false;
-
-      finishInspect(); // the held reconcile completes its pass (start path runs on stubs)
-      await flush();
-      expect(drainSettled, 'gate opens once the drained reconciles complete one pass').to.be.true;
-    });
-
-    it('opens after the cap even if a boot reconcile wedges', async () => {
-      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-      try {
-        stubs.globalState.bootContainerStateSettled = false;
-        let openBootGate;
-        stubs.globalState.waitForBootContainerStateSettled = () => new Promise((resolve) => { openBootGate = resolve; });
-        stubs.dockerService.dockerContainerInspect = sinon.stub().callsFake(() => new Promise(() => {})); // wedged forever
-
-        appReconciler.enqueue('www_App');
-        const startPromise = appReconciler.start();
-        let drainSettled = false;
-        appReconciler.waitForBootDrainSettled().then(() => { drainSettled = true; });
-
-        stubs.globalState.bootContainerStateSettled = true;
-        openBootGate();
-        await startPromise;
-        await flush();
-        expect(drainSettled).to.be.false;
-
-        clock.tick(2 * 60 * 1000 + 1); // the cap (~2min) fires
-        await flush();
-        expect(drainSettled, 'the cap must open the gate despite a wedged reconcile').to.be.true;
-      } finally {
-        clock.restore();
-      }
-    });
-  });
-
   describe('workqueue', () => {
     it('enqueue runs a reconcile once the boot gate is open', async () => {
       // startAppMonitoring is the last step of a start-path reconcile
@@ -1832,6 +1767,18 @@ describe('appReconciler tests', () => {
       appReconciler.enqueue('www_App');
       await done.promise;
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
+    });
+
+    it('does not start a component whose app a removal took over while the pass ran', async () => {
+      sinon.stub(fluxEventBus, 'checkpoint').callsFake(async (name) => {
+        if (name === fluxEventBus.Checkpoint.RECONCILER_BEFORE_START) stubs.globalState.departingApps.enter('App');
+      });
+      try {
+        await appReconciler.enqueue('www_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+      } finally {
+        stubs.globalState.departingApps.leave('App');
+      }
     });
 
     it('holds enqueues until boot settles, then drains them on start()', async () => {

@@ -1,7 +1,7 @@
 [Unit]
 # fluxd's run files on a node whose unit passes the node key as a credential: the
-# cookie fluxd accepts and fluxd.json naming the port it serves RPC on, as fluxd
-# writes them when it starts. Once per boot; a suite stops and starts fluxd by
+# cookie fluxd accepts and fluxd.json naming the port it serves RPC on and where
+# the cookie is, as fluxd writes them when it starts. Once per boot; a suite stops and starts fluxd by
 # removing and writing them (framework/fluxd-control.js).
 Description=fluxd's run files (harness node)
 Before=fluxos.service

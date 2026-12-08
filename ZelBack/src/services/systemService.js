@@ -10,6 +10,7 @@ const hash = require('object-hash');
 
 const log = require('../lib/log');
 const serviceHelper = require('./serviceHelper');
+const runtimePaths = require('../../runtimePaths');
 const syncthingService = require('./syncthingService');
 const fifoQueue = require('./utils/fifoQueue');
 const fluxEventBus = require('./utils/fluxEventBus');
@@ -786,7 +787,8 @@ async function monitorAptCache(event) {
 }
 
 /**
- * Where systemd is told to make /run/fluxd at every boot on a legacy node.
+ * Where systemd is told to make /run/fluxd, and FluxOS's own run directory, at
+ * every boot on a legacy node.
  */
 const FLUXD_TMPFILES_RULE = '/etc/tmpfiles.d/fluxd.conf';
 
@@ -796,8 +798,10 @@ const FLUXD_TMPFILES_RULE = '/etc/tmpfiles.d/fluxd.conf';
  * in /run, which a reboot empties; on ArcaneOS its unit's RuntimeDirectory does.
  * Here a tmpfiles rule does, owned by the owner of fluxd's data directory: fluxd
  * writes its data directory, so that is the account fluxd runs as, whatever
- * starts it and whether or not it is running. The rule is rewritten when the
- * owner differs and applied every time. Never rejects.
+ * starts it and whether or not it is running. The same rule makes FluxOS's run
+ * directory, FluxOS's alone, which keeps the key it signs with across its own
+ * restarts and never on a disk. The rule is rewritten when it differs and
+ * applied every time. Never rejects.
  * @returns {Promise<boolean>} True when the rule is in place and applied.
  */
 async function ensureFluxdRunDirectory() {
@@ -812,7 +816,8 @@ async function ensureFluxdRunDirectory() {
       return false;
     }
     const { uid, gid } = await fs.stat(fluxdDir);
-    const rule = `d /run/fluxd 0755 ${uid} ${gid} -\n`;
+    // fluxd's run directory, its user's; and FluxOS's own, which holds the key it signs with.
+    const rule = `d /run/fluxd 0755 ${uid} ${gid} -\nd ${runtimePaths.runDir()} 0700 ${process.getuid()} ${process.getgid()} -\n`;
 
     const current = await fs.readFile(FLUXD_TMPFILES_RULE, 'utf8').catch(() => null);
     if (current !== rule) {

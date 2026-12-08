@@ -1599,6 +1599,37 @@ describe('explorerService tests', () => {
       expect(step.next).to.deep.equal(Step.block(config.fluxapps.epochstart));
     });
 
+    // What waits for the explorer (the app database's readiness) learns it is at the tip
+    // from blocksProcessed, so an explorer that starts there says so without a new block.
+    it('says once that it is at the tip when it starts there with no block to process', async () => {
+      findInDatabaseStub.returns({ generalScannedHeight: 200000 });
+      sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+      sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+      fakeDatabase(sinon.fake.returns({
+        collection: sinon.fake.returns({
+          createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+          find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+        }),
+      }));
+      getBlockCountStub.returns({ status: 'success', data: 200000 });
+      daemonServiceMiscRpcs.isDaemonSynced.returns({ data: { synced: true, height: 200000 } });
+      const processed = sinon.spy();
+      explorerService.getBlockEmitter().on('blocksProcessed', processed);
+      try {
+        const started = await runStep(Step.init(false, false));
+        expect(started.next).to.deep.equal(Step.poll());
+        sinon.assert.notCalled(processed);
+
+        const polled = await runStep(Step.poll());
+        await runStep(Step.poll());
+
+        expect(polled.next).to.deep.equal(Step.poll());
+        sinon.assert.calledOnceWithExactly(processed, 200000);
+      } finally {
+        explorerService.getBlockEmitter().off('blocksProcessed', processed);
+      }
+    });
+
     describe('the fluxnode address record', () => {
       const atHeight = (scanned) => {
         findInDatabaseStub.returns({ generalScannedHeight: scanned });

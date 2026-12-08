@@ -7,7 +7,8 @@ describe('peerNotification tests', () => {
   let peerNotification;
   let logStub;
   let enqueueAllStub;
-  let waitForBootDrainSettledStub;
+  let waitForBootAppsDecidedStub;
+  let announcedStub;
   let storeAppRunningMessageStub;
   let storeAppStateEventStub;
   let signBroadcastStub;
@@ -99,8 +100,8 @@ describe('peerNotification tests', () => {
     },
     '../appMonitoring/appReconciler': {
       enqueueAll: enqueueAllStub,
-      waitForBootDrainSettled: waitForBootDrainSettledStub,
     },
+    '../appLifecycle/bootKeptApps': { announced: announcedStub },
     '../appQuery/appQueryService': {
       installedApps: opts.installedApps ?? installedAppsStub,
       decryptEnterpriseApps: sinon.stub().callsFake(async (apps) => ({ readable: apps, unreadable: [], inPlace: apps })),
@@ -126,6 +127,7 @@ describe('peerNotification tests', () => {
       unconfirmedApps,
       announceCycle,
       runningAppsCache: new Set(),
+      waitForBootAppsDecided: waitForBootAppsDecidedStub,
     },
     '../utils/nodeSigner': { nodeSigner: nodeSignerStub },
     '../appManagement/appPlacements': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
@@ -143,7 +145,8 @@ describe('peerNotification tests', () => {
     // every installed app has a record unless a test says otherwise
     placementsOfStub = sinon.stub().callsFake(async (names) => new Map(names.map((name) => [name, new Date('2026-09-01T00:00:00.000Z')])));
     enqueueAllStub = sinon.stub().resolves();
-    waitForBootDrainSettledStub = sinon.stub().resolves();
+    waitForBootAppsDecidedStub = sinon.stub().resolves();
+    announcedStub = sinon.stub();
     waitForBackfillStub = sinon.stub().resolves();
     waitForLocalSocketAddressStub = sinon.stub().resolves('192.168.1.1:16127');
     getKnownLocalSocketAddressStub = sinon.stub().returns('192.168.1.1:16127');
@@ -487,26 +490,37 @@ describe('peerNotification tests', () => {
       expect(sendToAllStub.called, 'must not broadcast an empty snapshot').to.be.false;
     });
 
-    // The first broadcast after boot races the reconciler's container starts; a
-    // too-early snapshot misses apps whose rows then expire on the sigterm TTL.
-    // Every broadcast waits for the reconciler's boot drain to settle (the gate
-    // resolves immediately in steady state, and is capped reconciler-side so a
-    // wedged reconcile cannot suppress network presence).
-    it('waits for the reconciler boot drain before broadcasting', async () => {
-      let openDrainGate;
-      waitForBootDrainSettledStub.callsFake(() => new Promise((resolve) => { openDrainGate = resolve; }));
+    it('takes no snapshot before boot has decided the installed apps', async () => {
+      let decide;
+      waitForBootAppsDecidedStub.callsFake(() => new Promise((resolve) => { decide = resolve; }));
 
       const callPromise = peerNotification.checkAndNotifyPeersOfRunningApps();
       await new Promise((resolve) => { setImmediate(resolve); });
       await new Promise((resolve) => { setImmediate(resolve); });
-      expect(storeAppRunningMessageStub.called, 'must not snapshot/broadcast before the boot drain settles').to.be.false;
+      expect(installedAppsStub.called, 'read the installed apps before boot decided them').to.be.false;
       expect(sendToAllStub.called).to.be.false;
 
-      openDrainGate();
+      decide();
       await callPromise;
-      expect(sendToAllStub.calledOnce, 'broadcast proceeds once the drain settles').to.be.true;
+      expect(sendToAllStub.calledOnce, 'the announcement goes out once boot has decided').to.be.true;
       const [message] = storeAppRunningMessageStub.firstCall.args;
       expect(message.apps.map((a) => a.name)).to.deep.equal(['app1']);
+    });
+
+    it('ends the wait of each app boot kept that the announcement it sent named', async () => {
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.calledOnceWithExactly(announcedStub, ['app1']);
+      expect(announcedStub.calledAfter(sendToAllStub)).to.be.true;
+    });
+
+    it('ends no wait when it could not sign the announcement', async () => {
+      signBroadcastStub.resolves(null);
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.notCalled(sendToAllStub);
+      sinon.assert.notCalled(announcedStub);
     });
 
     it('reads no placement record before every app installed at start has one', async () => {

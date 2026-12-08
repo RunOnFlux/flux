@@ -45,6 +45,17 @@
  *                 than written once, so a viewer that attaches at any point
  *                 meets one rather than having to be there at the start.
  *   LOG_BLOB_AFTER  how many numbered lines between blobs (default 50).
+ *   LOG_OPEN_BYTES  if > 0, this many bytes on stdout with no newline, written
+ *                 once at the start and never ended, and every numbered line on
+ *                 stderr: a stream holding a line that never ends, beside one
+ *                 that goes on, as a progress bar drawn with carriage returns
+ *                 leaves it.
+ *   LOG_BLOB_SPREAD_MS  if > 0, the blob is written in 4KB pieces this far
+ *                 apart, and the numbered lines go on meanwhile, on stderr: a
+ *                 log with lines landing inside a long one, and a reader that
+ *                 polls while it is still being written. The blob then begins
+ *                 `blob <n> `, the numbered line it follows, so a reader can
+ *                 tell each blob from the others; it is still LOG_BLOB_BYTES long.
  *
  *                 Lines ALTERNATE between stdout and stderr, and that is the
  *                 point rather than decoration. Docker gives each stream its own
@@ -267,16 +278,31 @@ int main(void)
             const char *blob_after_s = getenv("LOG_BLOB_AFTER");
             const unsigned long blob_after =
                 blob_after_s ? strtoul(blob_after_s, NULL, 10) : 50;
+            const char *spread_s = getenv("LOG_BLOB_SPREAD_MS");
+            const long spread_ms = spread_s ? atol(spread_s) : 0;
+            const struct timespec spread = {
+                .tv_sec = spread_ms / 1000,
+                .tv_nsec = (spread_ms % 1000) * 1000000L,
+            };
 
             char line[64];
             char filler[4096];
             for (size_t i = 0; i < sizeof(filler); i++)
                 filler[i] = 'B';
 
+            const char *open_s = getenv("LOG_OPEN_BYTES");
+            long open_left = open_s ? atol(open_s) : 0;
+            const int stdout_held = open_left > 0;
+            while (open_left > 0) {
+                long want = open_left > (long)sizeof(filler) ? (long)sizeof(filler) : open_left;
+                (void)!write(STDOUT_FILENO, filler, (size_t)want);
+                open_left -= want;
+            }
+
             for (unsigned long n = 1;; n++) {
                 int len = snprintf(line, sizeof(line), "log line %lu\n", n);
                 if (len > 0)
-                    (void)!write(n & 1 ? STDOUT_FILENO : STDERR_FILENO,
+                    (void)!write(n & 1 && !stdout_held ? STDOUT_FILENO : STDERR_FILENO,
                                  line, (size_t)len);
 
                 /* One line, written in pieces, with its newline only at the end:
@@ -285,12 +311,27 @@ int main(void)
                  * interleave with the stderr half of the numbered lines. */
                 if (blob > 0 && blob_after > 0 && n % blob_after == 0) {
                     long written = 0;
+                    if (spread_ms > 0) {
+                        char head[32];
+                        int head_len = snprintf(head, sizeof(head), "blob %lu ", n);
+                        if (head_len > 0 && head_len < blob) {
+                            (void)!write(STDOUT_FILENO, head, (size_t)head_len);
+                            written = head_len;
+                        }
+                    }
                     while (written < blob) {
                         long want = blob - written;
                         if (want > (long)sizeof(filler))
                             want = (long)sizeof(filler);
                         (void)!write(STDOUT_FILENO, filler, (size_t)want);
                         written += want;
+                        if (spread_ms > 0 && written < blob) {
+                            nanosleep(&spread, NULL);
+                            n++;
+                            len = snprintf(line, sizeof(line), "log line %lu\n", n);
+                            if (len > 0)
+                                (void)!write(STDERR_FILENO, line, (size_t)len);
+                        }
                     }
                     (void)!write(STDOUT_FILENO, "\n", 1);
                 }

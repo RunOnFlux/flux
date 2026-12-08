@@ -29,4 +29,14 @@ function logDir() {
   return process.env.FLUXOS_LOG_PATH || CHECKOUT;
 }
 
-module.exports = { logDir, userconfigDir, userconfigPath };
+/**
+ * @returns {string} FluxOS's run directory: memory, emptied by a reboot and kept across a
+ *   restart of FluxOS. The unit names it on ArcaneOS; elsewhere FluxOS keeps a boot-time rule for it.
+ */
+function runDir() {
+  return process.env.RUNTIME_DIRECTORY || '/run/fluxos';
+}
+
+module.exports = {
+  logDir, runDir, userconfigDir, userconfigPath,
+};

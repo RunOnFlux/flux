@@ -43,8 +43,7 @@ module.exports = {
   system: {
     bootIdPath: '/tmp/flux-boot-config/boot-id',
     heartbeatIntervalMs: 10000,
-    bootSyncTimeoutMs: 30000,
-    bootDaemonTimeoutMs: 30000,
+    bootDeadlineMs: 60000,
   },
   peers: {
     wsPingIntervalMs: 2000,

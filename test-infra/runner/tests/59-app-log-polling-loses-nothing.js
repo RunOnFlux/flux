@@ -32,6 +32,12 @@
  * The lines are numbered by the container itself, which is what makes that
  * checkable: a gap and a repeat are both visible in the sequence, and identical
  * lines would hide both.
+ *
+ * A second component writes a long line slowly - longer than docker's 16KB
+ * entry, in pieces 100ms apart - with numbered lines landing inside it on the
+ * other stream, so polls arrive while it is still being written and while lines
+ * of the other stream sit inside it. Each long line is handed over once and
+ * whole, and every numbered line once.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -39,7 +45,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
-import { listAppContainers } from '../framework/container.js';
+import { listAppContainers, execInContainer } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { authenticate } from '../auth.js';
@@ -54,6 +60,16 @@ describe('a log poll answers at once and loses nothing between polls', function 
   const appName = `e2elogpoll${Date.now()}`;
   const component = `${appName}a`;
   const identifier = `${component}_${appName}`;
+  const spreadComponent = `${appName}b`;
+  const spreadIdentifier = `${spreadComponent}_${appName}`;
+  // A third, whose stdout holds a line it never ends while its stderr goes on.
+  const openComponent = `${appName}c`;
+  const openIdentifier = `${openComponent}_${appName}`;
+  // A fourth, writing fast on both streams, that nothing reads before its own cases.
+  const fastComponent = `${appName}d`;
+  const fastIdentifier = `${fastComponent}_${appName}`;
+  // Longer than docker's 16KB entry, so docker writes it as several entries.
+  const BLOB_BYTES = 40003;
   let holder;
   let auth;
 
@@ -66,9 +82,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
     return match ? Number(match[1]) : null;
   };
 
-  async function poll(cursor) {
+  async function poll(cursor, of = identifier, lines = '100') {
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
-    const body = await holder.getAuthed(`/apps/applogpolling/${identifier}/100${query}`, auth.zelidauth);
+    const body = await holder.getAuthed(`/apps/applogpolling/${of}/${lines}${query}`, auth.zelidauth);
     expect(body.status, `applogpolling refused: ${JSON.stringify(body).slice(0, 300)}`).to.equal('success');
     return body;
   }
@@ -104,6 +120,49 @@ describe('a log poll answers at once and loses nothing between polls', function 
         ram: 100,
         hdd: 1,
         repoauth: '',
+      }, {
+        name: spreadComponent,
+        description: 'writes long log lines slowly, numbered lines landing inside them',
+        repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
+        ports: [],
+        domains: [''],
+        environmentParameters: ['LOG_EVERY_MS=100', `LOG_BLOB_BYTES=${BLOB_BYTES}`, 'LOG_BLOB_AFTER=5', 'LOG_BLOB_SPREAD_MS=100'],
+        commands: [],
+        containerPorts: [81],
+        containerData: '/tmp',
+        cpu: 0.1,
+        ram: 100,
+        hdd: 1,
+        repoauth: '',
+      }, {
+        name: openComponent,
+        description: 'holds a stdout line it never ends while its numbered lines go to stderr',
+        repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
+        ports: [],
+        domains: [''],
+        // Past docker's 16KB entry, so docker has written part of the line.
+        environmentParameters: ['LOG_EVERY_MS=100', 'LOG_OPEN_BYTES=20000'],
+        commands: [],
+        containerPorts: [82],
+        containerData: '/tmp',
+        cpu: 0.1,
+        ram: 100,
+        hdd: 1,
+        repoauth: '',
+      }, {
+        name: fastComponent,
+        description: 'writes numbered log lines fast, alternating stdout and stderr',
+        repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
+        ports: [],
+        domains: [''],
+        environmentParameters: ['LOG_EVERY_MS=2'],
+        commands: [],
+        containerPorts: [83],
+        containerData: '/tmp',
+        cpu: 0.1,
+        ram: 100,
+        hdd: 1,
+        repoauth: '',
       }],
     });
 
@@ -111,9 +170,9 @@ describe('a log poll answers at once and loses nothing between polls', function 
     await waitFor(
       async () => {
         const containers = await listAppContainers(holder.container, { all: true });
-        return containers.find((c) => c.name === `flux${identifier}`)?.status?.startsWith('Up');
+        return [identifier, spreadIdentifier, openIdentifier, fastIdentifier].every((id) => containers.find((c) => c.name === `flux${id}`)?.status?.startsWith('Up'));
       },
-      { timeout: 120000, interval: 2000, label: 'the log-writing component is running' },
+      { timeout: 120000, interval: 2000, label: 'every log-writing component is running' },
     );
 
     auth = await authenticate(holder.url, appOwnerKey());
@@ -225,6 +284,187 @@ describe('a log poll answers at once and loses nothing between polls', function 
         `a gap between ${ordered[i - 1]} and ${ordered[i]}`,
       ).to.equal(ordered[i - 1] + 1);
     }
+  });
+
+  it('hands a long line written around the polls over once and whole, and every line inside it once', async function () {
+    this.timeout(120000);
+    const blobOf = (line) => {
+      const match = /blob (\d+) (B+)$/.exec(line);
+      return match ? { n: Number(match[1]), bytes: match[0].length } : null;
+    };
+    let { cursor } = await poll(undefined, spreadIdentifier);
+    const numbered = [];
+    const blobs = [];
+    for (let i = 0; i < 48; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      // eslint-disable-next-line no-await-in-loop
+      const body = await poll(cursor, spreadIdentifier);
+      expect(body.rolledOver, 'docker discarded a line this reader had not read').to.be.false;
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        const blob = blobOf(line);
+        expect(n !== null || blob !== null, `a line neither numbered nor a whole long line: ${line.slice(0, 120)}`).to.equal(true);
+        if (n !== null) numbered.push(n);
+        if (blob) {
+          expect(blob.bytes, `long line ${blob.n} handed over in part`).to.equal(BLOB_BYTES);
+          blobs.push(blob.n);
+        }
+      });
+      ({ cursor } = body);
+    }
+
+    expect(blobs.length, 'fixture: long lines were written while the reader polled').to.be.at.least(3);
+    expect(new Set(blobs).size, `a long line was delivered twice: ${blobs.join(',')}`).to.equal(blobs.length);
+    const steps = blobs.slice(1).map((n, i) => n - blobs[i]);
+    expect(new Set(steps).size, `a long line went missing between: ${blobs.join(',')}`).to.equal(1);
+    expect(new Set(numbered).size, 'a numbered line was delivered twice').to.equal(numbered.length);
+    const ordered = [...numbered].sort((a, b) => a - b);
+    for (let i = 1; i < ordered.length; i += 1) {
+      expect(ordered[i], `a gap between ${ordered[i - 1]} and ${ordered[i]}`).to.equal(ordered[i - 1] + 1);
+    }
+  });
+
+  it('hands one stream\'s lines over while the other holds a line it never ends', async function () {
+    this.timeout(120000);
+    // Restarted so the unended line is in the log since the container last started,
+    // among the entries the reader's first read opens on.
+    const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
+    expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
+    let { cursor, logs } = await poll(undefined, openIdentifier);
+    const numbered = logs.map(lineNumber).filter((n) => n !== null);
+    const sinceRestart = () => numbered.slice(numbered.lastIndexOf(1));
+    const deadline = Date.now() + 60000;
+    while (sinceRestart().length < 30 && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      // eslint-disable-next-line no-await-in-loop
+      const body = await poll(cursor, openIdentifier);
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        if (n !== null) numbered.push(n);
+      });
+      ({ cursor } = body);
+    }
+    expect(sinceRestart().slice(0, 30), `the numbered lines since the restart, held back or out of order: ${numbered.join(',')}`)
+      .to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
+  });
+
+  it('goes on across its container restarting under it: the rest of the stopped run, then the new run, none twice and none missed', async function () {
+    this.timeout(180000);
+    let { cursor } = await poll(undefined, openIdentifier);
+    const restarted = await execInContainer(holder.container, `docker restart flux${openIdentifier}`);
+    expect(restarted.exitCode, `could not restart: ${restarted.output}`).to.equal(0);
+    const numbered = [];
+    let skips = 0;
+    // The new run numbers its lines from 1 again.
+    const newRun = () => numbered.slice(numbered.indexOf(1));
+    const deadline = Date.now() + 90000;
+    while ((numbered.indexOf(1) === -1 || newRun().length < 30) && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      // eslint-disable-next-line no-await-in-loop
+      const body = await poll(cursor, openIdentifier);
+      if (body.skipped) skips += 1;
+      body.logs.forEach((line) => {
+        const n = lineNumber(line);
+        if (n !== null) numbered.push(n);
+      });
+      ({ cursor } = body);
+    }
+    const stoppedRun = numbered.slice(0, numbered.indexOf(1));
+    expect(skips, `the reader was moved rather than taken on: ${numbered.join(',')}`).to.equal(0);
+    stoppedRun.forEach((n, i) => {
+      if (i) expect(n, `the stopped run's lines out of step: ${numbered.join(',')}`).to.equal(stoppedRun[i - 1] + 1);
+    });
+    expect(newRun().slice(0, 30), `the new run's lines: ${numbered.join(',')}`).to.deep.equal(Array.from({ length: 30 }, (_v, i) => i + 1));
+  });
+
+  // The newest line docker holds for a container, read on the node.
+  async function newestHeld(of) {
+    const tail = await execInContainer(holder.container, `docker logs --tail 4 flux${of} 2>&1`);
+    expect(tail.exitCode, `could not read docker's log: ${tail.output}`).to.equal(0);
+    return Math.max(...tail.output.split('\n').map(lineNumber).filter((n) => n !== null));
+  }
+
+  it('answers a first read with the last lines the log holds, however docker sends them', async function () {
+    this.timeout(120000);
+    // More lines than a feed opens with, so docker's stream sends its backlog in
+    // many pieces.
+    await waitFor(async () => (await newestHeld(fastIdentifier)) > 6000, {
+      timeout: 90000, interval: 2000, label: 'the fast writer has written past a feed\'s opening window',
+    });
+    const newest = await newestHeld(fastIdentifier);
+    const body = await poll(undefined, fastIdentifier);
+    const numbered = body.logs.map(lineNumber).filter((n) => n !== null);
+    expect(numbered, `a first read of the last 100 lines: ${numbered.join(',')}`).to.have.lengthOf(100);
+    expect(Math.max(...numbered), `the newest line docker held before the read was ${newest}`).to.be.at.least(newest);
+  });
+
+  it('hands a reader the run its container had between two polls, the container stopped at both', async function () {
+    this.timeout(180000);
+    // Stopped through FluxOS, so it is held stopped and not started again under the reader.
+    await holder.getAuthed(`/apps/appstop/${fastIdentifier}`, auth.zelidauth);
+    await waitFor(async () => {
+      const state = await execInContainer(holder.container, `docker inspect -f '{{.State.Running}}' flux${fastIdentifier}`);
+      return state.output.trim() === 'false';
+    }, { timeout: 60000, interval: 1000, label: 'the container has stopped' });
+    // A reader that has read the stopped run to its end.
+    let { cursor } = await poll(undefined, fastIdentifier);
+    ({ cursor } = await poll(cursor, fastIdentifier, '5000'));
+    const ran = await execInContainer(holder.container, `docker start flux${fastIdentifier} && sleep 2 && docker stop flux${fastIdentifier}`);
+    expect(ran.exitCode, `could not run it again: ${ran.output}`).to.equal(0);
+    const running = await execInContainer(holder.container, `docker inspect -f '{{.State.Running}}' flux${fastIdentifier}`);
+    expect(running.output.trim(), 'the container is stopped at the poll').to.equal('false');
+
+    const body = await poll(cursor, fastIdentifier, '5000');
+    const numbered = body.logs.map(lineNumber).filter((n) => n !== null);
+    expect(body.skipped, 'the reader was moved rather than taken on').to.be.false;
+    expect(numbered, 'the run since the last poll was not handed over').to.not.be.empty;
+    const sorted = [...numbered].sort((a, b) => a - b);
+    expect(sorted, `the new run, each line once from its first: ${numbered.join(',')}`)
+      .to.deep.equal(Array.from({ length: sorted.length }, (_v, i) => i + 1));
+    expect(sorted.length, 'the new run, to the newest line docker holds').to.equal(await newestHeld(fastIdentifier));
+  });
+
+  it('hands a reader every run since its last poll, the last still running at the poll, each line once', async function () {
+    this.timeout(240000);
+    // Held stopped by FluxOS from the case before, and read to its end.
+    let { cursor } = await poll(undefined, fastIdentifier);
+    ({ cursor } = await poll(cursor, fastIdentifier, '5000'));
+    const held = await execInContainer(holder.container, `docker logs flux${fastIdentifier} 2>&1 | wc -l`);
+    const heldLines = Number(held.output.trim());
+
+    const ran = await execInContainer(holder.container, [
+      `docker start flux${fastIdentifier}`, 'sleep 1', `docker stop flux${fastIdentifier}`,
+      `docker start flux${fastIdentifier}`, 'sleep 1', `docker stop flux${fastIdentifier}`,
+      `docker start flux${fastIdentifier}`, 'sleep 1',
+    ].join(' && '));
+    expect(ran.exitCode, `could not run it again: ${ran.output}`).to.equal(0);
+
+    const collected = [];
+    let skips = 0;
+    const take = async () => {
+      const body = await poll(cursor, fastIdentifier, '5000');
+      if (body.skipped) skips += 1;
+      collected.push(...body.logs.map(lineNumber));
+      ({ cursor } = body);
+    };
+    await take();
+    expect(collected.filter((n) => n === 1), 'the runs since the last poll, two stopped and one running').to.have.lengthOf(3);
+    await holder.getAuthed(`/apps/appstop/${fastIdentifier}`, auth.zelidauth);
+    await waitFor(async () => {
+      const state = await execInContainer(holder.container, `docker inspect -f '{{.State.Running}}' flux${fastIdentifier}`);
+      return state.output.trim() === 'false';
+    }, { timeout: 60000, interval: 1000, label: 'the container has stopped' });
+    await take();
+
+    const written = await execInContainer(holder.container, `docker logs flux${fastIdentifier} 2>&1 | tail -n +${heldLines + 1}`);
+    const expected = written.output.split('\n').filter((l) => l.trim()).map(lineNumber);
+    const count = (numbers) => numbers.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map());
+    expect(skips, 'the reader was moved rather than taken on').to.equal(0);
+    expect(collected.length, 'every line the three runs wrote, once').to.equal(expected.length);
+    expect([...count(collected)].sort(), 'the same lines docker holds for the three runs').to.deep.equal([...count(expected)].sort());
   });
 
   // These must hold on a node WITHOUT this change as well as one with it, because

@@ -288,9 +288,9 @@ fi
 rm -f /usr/sbin/policy-rc.d
 
 # A node whose unit passes the node key as a credential, as the node image's unit
-# does: FluxOS takes the key from the credential and reaches fluxd with the cookie
-# and port in fluxd's run files (flux-harness-fluxd.service), never reading
-# flux.conf. FLUX_E2E_NODE_KEY_FROM is the flux.conf fixture the key comes from,
+# does, and has no flux.conf: FluxOS reaches fluxd with the cookie and port fluxd
+# publishes in its run files (flux-harness-fluxd.service).
+# FLUX_E2E_NODE_KEY_FROM is the flux.conf fixture the key comes from,
 # FLUX_E2E_FLUXD_LOGIN the cookie, FLUX_E2E_FLUXD_RPCPORT the port fluxd publishes.
 # None of them reaches FluxOS's environment.
 if [ -n "$FLUX_E2E_FLUXD_LOGIN" ]; then
@@ -302,7 +302,7 @@ if [ -n "$FLUX_E2E_FLUXD_LOGIN" ]; then
     exit 3
   fi
   printf '%s' "$FLUX_E2E_FLUXD_LOGIN" > /etc/flux-harness/fluxd/rpc.cookie
-  printf '{"address":"%s","pid":1,"rpcport":%s}\n' "$FLUX_NODE_IP" "$FLUX_E2E_FLUXD_RPCPORT" > /etc/flux-harness/fluxd/fluxd.json
+  printf '{"address":"%s","pid":1,"rpcport":%s,"dirs":{"rpccookie":"/run/fluxd/rpc.cookie"}}\n' "$FLUX_NODE_IP" "$FLUX_E2E_FLUXD_RPCPORT" > /etc/flux-harness/fluxd/fluxd.json
   mkdir -p /etc/systemd/system/fluxos.service.d
   printf '[Service]\nLoadCredential=node-key:/etc/flux-harness/node-key\n' > /etc/systemd/system/fluxos.service.d/credential.conf
   unset FLUX_E2E_FLUXD_LOGIN FLUX_E2E_NODE_KEY_FROM FLUX_E2E_FLUXD_RPCPORT

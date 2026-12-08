@@ -37,10 +37,10 @@ if (RENEWAL_TEST_LEASE_S / 2 <= 10) {
   throw new Error('3006: a renewed lease must outlast the renewal test\'s lookup');
 }
 const LONG_LEASE_S = 35 * 60;
-// A restarted node has bootSyncTimeoutMs to sync its app state before it removes every app
-// it holds; the shared fleet's 30 s would decide that race for the harness, so it is
-// production's here.
-const BOOT_SYNC_TIMEOUT_MS = 300000;
+// A restarted node has bootDeadlineMs from its start to sync its app state, or it is out of
+// service and gives up every app it holds; the shared fleet's 60 s would decide that race for
+// the harness, so it is production's here.
+const BOOT_DEADLINE_MS = 300000;
 // The renewal test, then one refresh cycle (portRestoreIntervalMs, 30 s in the harness), with
 // room for the boot that precedes them.
 const ANSWERED_AND_REFRESHED_MS = 240000;
@@ -119,7 +119,7 @@ describe('long-lived mappings carry a lease only on a router that renews one', f
       nodes: 3,
       configOverrides: {
         fluxapps: { minOutgoing: 1, minIncoming: 1 },
-        system: { bootSyncTimeoutMs: BOOT_SYNC_TIMEOUT_MS },
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
         upnp: { renewalTestLeaseS: RENEWAL_TEST_LEASE_S },
       },
     });

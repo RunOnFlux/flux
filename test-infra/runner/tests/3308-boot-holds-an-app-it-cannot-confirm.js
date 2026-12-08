@@ -6,7 +6,8 @@
  * started. When the record cannot be read the node cannot tell, so boot reads it
  * again until it answers and does not settle before then: the node announces
  * nothing, starts nothing and takes no app request until every app is decided.
- * Past bootAppsReconcileTimeoutMs boot removes every app and settles.
+ * Past boot's deadline (bootDeadlineMs from FluxOS's start) the node is out of service,
+ * every app is removed, and boot settles.
  *
  * Here FluxOS is killed and held down, the apps' containers are stopped, and the
  * node's reads of the location collection are refused before FluxOS comes back. The
@@ -60,9 +61,10 @@ const BEFORE_DECISION = 'boot:beforeLocationDecision';
 const RECORD_OUTLIVES_MS = 60 * 60 * 1000;
 // Down this long, every location record of the holder has expired on every node.
 const RECORDS_EXPIRE_MS = loadSharedConfig().fluxapps.locationTtlS * 1000 + BOOT_DRIFT_MS;
-// How long boot takes to decide its apps before it removes them all: longer than the
-// valid-record case holds a read refused and a decision at its checkpoint.
-const BOOT_APPS_RECONCILE_TIMEOUT_MS = 180000;
+// Boot's deadline from FluxOS's start, by which it decides its apps or is out of service:
+// longer than the valid-record case takes to boot, with a read refused and a decision held
+// at its checkpoint.
+const BOOT_DEADLINE_MS = 240000;
 
 function step(what) {
   console.log(`# 3308 ${new Date().toISOString()} ${what}`);
@@ -160,7 +162,7 @@ describe('boot holds an app whose location it cannot read', function () {
       tickerAutostart: false,
       configOverrides: {
         fluxapps: { minOutgoing: 1, minIncoming: 1 },
-        system: { bootAppsReconcileTimeoutMs: BOOT_APPS_RECONCILE_TIMEOUT_MS },
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
       },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
@@ -386,9 +388,9 @@ describe('boot holds an app whose location it cannot read', function () {
       step('taking the node down, its location reads refused for longer than boot waits');
       ({ anchors, release } = await rebootUnreadable([plain], { keep: [plainApp] }));
       heldAtBoot = Boolean(await heard('boot:appUnconfirmed', (d) => d.name === plainApp, 120000, anchors[HOLDER]));
-      await sleepUnlessInfraDead(BOOT_APPS_RECONCILE_TIMEOUT_MS / 2);
+      await sleepUnlessInfraDead(BOOT_DEADLINE_MS / 2);
       settledBeforeDeadline = did('boot:settled', anchors[HOLDER]);
-      settled = Boolean(await heard('boot:settled', () => true, BOOT_APPS_RECONCILE_TIMEOUT_MS + 300000, anchors[HOLDER]));
+      settled = Boolean(await heard('boot:settled', () => true, BOOT_DEADLINE_MS + 300000, anchors[HOLDER]));
       await waitFor(async () => (await installedNames()).length === 0, {
         timeout: 300000, interval: 5000, label: 'every app removed',
       }).catch(() => {});

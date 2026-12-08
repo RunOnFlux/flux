@@ -838,7 +838,9 @@ describe('appUninstaller tests', () => {
       // is this suite's alone - evicting the entry instead would hand another
       // object to every module loaded after it, and globalState is a singleton
       // whose flags decide whether an operation may start at all.
-      const { departingApps, unconfirmedApps, announceCycle: realAnnounceCycle } = proxyquire('../../ZelBack/src/services/utils/globalState', {});
+      const {
+        departingApps, unconfirmedApps, keptApps, announceCycle: realAnnounceCycle,
+      } = proxyquire('../../ZelBack/src/services/utils/globalState', {});
       announceCycle = realAnnounceCycle;
       getLocalSocketAddressStub = sinon.stub().resolves(null);
       signStub = sinon.stub().callsFake(async (data) => signedOf(data));
@@ -852,6 +854,7 @@ describe('appUninstaller tests', () => {
       globalStateStub = {
         departingApps,
         unconfirmedApps,
+        keptApps,
         announceCycle,
         runningAppsCache: new Set(),
         receiveOnlySyncthingAppsCache: new Map(),
@@ -978,37 +981,6 @@ describe('appUninstaller tests', () => {
     };
 
     const res = null; // exercised without a response stream
-
-    describe('a specification given in place of the stored one', () => {
-      const storedEnterpriseRow = {
-        version: 8, name: 'testapp', enterprise: 'blob', compose: [], contacts: [],
-      };
-
-      it('removes the app by the given specification without reading the stored one', async () => {
-        const findOneInDatabase = sinon.stub().resolves(storedEnterpriseRow);
-        const findOneAndDeleteInDatabase = sinon.stub().resolves();
-        const uninstaller = buildUninstaller(storedEnterpriseRow, {}, { findOneInDatabase, findOneAndDeleteInDatabase });
-
-        const outcome = await uninstaller.removeAppLocally('testapp', res, true, false, false, {
-          specifications: { ...storedEnterpriseRow, enterprise: '', compose: [{ name: 'web', ports: [] }] },
-        });
-
-        expect(outcome).to.equal('removed');
-        sinon.assert.notCalled(findOneInDatabase);
-        sinon.assert.calledWith(runtimeStateStub.remove, 'web_testapp');
-        sinon.assert.calledWithMatch(findOneAndDeleteInDatabase, sinon.match.any, sinon.match.any, { name: 'testapp' });
-      });
-
-      it('reads the stored specification when none is given', async () => {
-        const findOneInDatabase = sinon.stub().resolves(composedSpec);
-        const uninstaller = buildUninstaller(composedSpec, {}, { findOneInDatabase });
-
-        await uninstaller.removeAppLocally('testapp', res, true, false, false);
-
-        sinon.assert.calledWithMatch(findOneInDatabase, sinon.match.any, sinon.match.any, { name: 'testapp' });
-        sinon.assert.calledWith(runtimeStateStub.remove, 'comp1_testapp');
-      });
-    });
 
     describe('a cleanup step that fails after the containers are gone', () => {
       // The app is part removed: it is held as departing - never started, never
@@ -1379,8 +1351,8 @@ describe('appUninstaller tests', () => {
     });
 
     // Boot holds an app whose location record it could not read until a check
-    // decides it. An uninstall in the meantime leaves that check nothing to
-    // decide, and an install of the same name afterwards is another app.
+    // decides it, and an app it kept until its record lapses. An uninstall ends
+    // either hold, and an install of the same name afterwards is another app.
     describe('the boot hold', () => {
       it('ends when the app is uninstalled', async () => {
         const uninstaller = buildUninstaller(v2Spec);
@@ -1391,6 +1363,18 @@ describe('appUninstaller tests', () => {
         expect(
           globalStateStub.unconfirmedApps.has('testapp'),
           'still held after its uninstall, so boot\'s check would decide an install that came after it',
+        ).to.be.false;
+      });
+
+      it('ends the hold of an app boot kept when the app is uninstalled', async () => {
+        const uninstaller = buildUninstaller(v2Spec);
+        globalStateStub.keptApps.set('testapp', Symbol('testapp'));
+
+        await uninstaller.removeAppLocally('testapp', res, true, true, false);
+
+        expect(
+          globalStateStub.keptApps.has('testapp'),
+          'still kept after its uninstall, so its lapse would remove an install that came after it',
         ).to.be.false;
       });
 

@@ -46,7 +46,22 @@ describe('IOUtils downloadFileFromUrl', () => {
       return;
     }
     res.write(content.subarray(start, stopAt));
-    if (cutAt !== null) setTimeout(() => req.socket.destroy(), 20);
+    // Cut once what was sent is on disk, so the attempt has something to resume
+    // from however long the client takes to open the file.
+    if (cutAt !== null) {
+      const onDisk = setInterval(() => {
+        let size = 0;
+        try {
+          ({ size } = fs.statSync(path.join(dir, 'backup_comp.tar.gz')));
+        } catch {
+          return;
+        }
+        if (size < cutAt) return;
+        clearInterval(onDisk);
+        req.socket.destroy();
+      }, 5);
+      req.socket.once('close', () => clearInterval(onDisk));
+    }
     // a stall just never writes again, with the socket left open
   };
 

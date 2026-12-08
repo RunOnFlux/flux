@@ -27,6 +27,7 @@ const config = require('config');
 const log = require('../../ZelBack/src/lib/log');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
@@ -924,8 +925,11 @@ describe('fluxNetworkHelper tests', () => {
   });
 
   describe('getFluxNodePublicKey tests', () => {
+    const collateral = `COutPoint(${'ab'.repeat(32)}, 1)`;
+
     afterEach(() => {
       sinon.restore();
+      daemonNodeKey.forget();
     });
 
     sameKey.forEach(({
@@ -951,11 +955,37 @@ describe('fluxNetworkHelper tests', () => {
       const mockedPrivKey = '5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh';
       const expectedPublicKey = '0474eb4690689bb408139249eda7f361b7881c4254ccbe303d3b4d58c2b48897d0f070b44944941998551f9ea0e1befd96f13adf171c07c885e62d0c2af56d3dab';
       const daemonStub = sinon.stub(daemonServiceUtils, 'getConfigValue').resolves(mockedPrivKey);
+      daemonNodeKey.take({ status: 'CONFIRMED', collateral });
 
       const publicKey = await fluxNetworkHelper.getFluxNodePublicKey();
 
       expect(publicKey).to.be.equal(expectedPublicKey);
       sinon.assert.calledWithExactly(daemonStub, 'zelnodeprivkey');
+    });
+
+    it('Should answer the key fluxd holds, and never read flux.conf for it', async () => {
+      const confStub = sinon.stub(daemonServiceUtils, 'getConfigValue').resolves('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
+      daemonNodeKey.take({
+        status: 'CONFIRMED', collateral, identity_state: 'Signing', node_pubkey: '02aa',
+      });
+
+      expect(await fluxNetworkHelper.getFluxNodePublicKey()).to.equal('02aa');
+      sinon.assert.notCalled(confStub);
+    });
+
+    it('Should answer nothing, and never read flux.conf, where fluxd keeps the key and reports none', async () => {
+      const confStub = sinon.stub(daemonServiceUtils, 'getConfigValue').resolves('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
+      daemonNodeKey.take({ status: 'CONFIRMED', collateral, identity_state: 'Signing' });
+
+      expect(await fluxNetworkHelper.getFluxNodePublicKey()).to.equal(null);
+      sinon.assert.notCalled(confStub);
+    });
+
+    it('Should answer nothing, and never read flux.conf, before fluxd\'s status is read', async () => {
+      const confStub = sinon.stub(daemonServiceUtils, 'getConfigValue').resolves('5JTeg79dTLzzHXoJPALMWuoGDM8QmLj4n5f6MeFjx8dzsirvjAh');
+
+      expect(await fluxNetworkHelper.getFluxNodePublicKey()).to.equal(null);
+      sinon.assert.notCalled(confStub);
     });
 
     // Null rather than the Error itself. It never threw despite the name this

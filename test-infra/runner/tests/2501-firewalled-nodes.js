@@ -61,12 +61,15 @@ describe('2501 firewalled nodes', function suite() {
   const firewallAdjusted = (index) => env.clients[index].waitForEvent('firewall:adjusted', () => true, FLUXOS_RULES_TIMEOUT_MS);
 
   before(async function hook() {
+    // The fleet is never peered, so no node could sync its app state: every node is
+    // synced from the start, or each would be out of service at boot's deadline.
     env = await createTestEnv({
       hookCtx: this,
       nodes: 3,
       legacyNodes: [LEGACY],
       firewall: [LEGACY, ARCANE],
       tickerAutostart: false,
+      syncedNodes: [0, 1, 2],
     });
   });
 
@@ -258,11 +261,13 @@ describe('2501 firewalled nodes', function suite() {
 
     const auth = await authenticate(node.url, fluxTeamKey());
     const opened = fetch(`${node.url}/flux/allowport/${fluxosPort}`, { headers: { zelidauth: auth.zelidauth } }).then((res) => res.json());
-    // FluxOS's change is under way and waiting on the lock; a ufw command has
-    // read the rules by now.
+    // A FluxOS change is under way and waiting on the lock; a ufw command has
+    // read the rules by now. FluxOS runs its ufw commands one at a time, so the
+    // change waiting may be one of its own (the availability check's test port)
+    // with this one queued behind it.
     try {
-      await waitFor(async () => (await execInContainer(node.container, `pgrep -f '[${String(fluxosPort)[0]}]${String(fluxosPort).slice(1)}'`)).exitCode === 0, {
-        timeout: 30000, interval: 200, label: 'FluxOS\'s ufw change to start',
+      await waitFor(async () => (await execInContainer(node.container, 'pgrep -f "apply-node-firewal[l]"')).exitCode === 0, {
+        timeout: 30000, interval: 200, label: 'a FluxOS ufw change waiting on the lock',
       });
       await new Promise((resolve) => { setTimeout(resolve, 2000); });
     } finally {

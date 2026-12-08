@@ -200,6 +200,14 @@ export function nodeClient(nodeNum) {
         // answer once its location record could be read
         'boot:appUnconfirmed',
         'boot:appConfirmed',
+        // an app boot kept whose location record lapsed before this node announced it
+        'boot:keptAppLapsed',
+        'boot:removalPastDeadline',
+        // this node's address, learned and lost
+        'ownAddress:known',
+        'ownAddress:lost',
+        // what an announcement names, and the installed apps it leaves out
+        'app:snapshot',
         'confirmation:changed',
         'daemon:polled',
         'daemon:rpcAvailable',
@@ -277,6 +285,7 @@ export function nodeClient(nodeNum) {
         'peers:thresholdReached',
         // An Arcane link's handshake, by connection: authenticated, or failed and why
         'peers:linkAuthenticated',
+        'runtimeKey:certified',
         'peers:linkFailed',
         // A node taken out of service for losing its peer set, and given back.
         // dos:changed alone cannot carry this: it fires for every DOS owner, so

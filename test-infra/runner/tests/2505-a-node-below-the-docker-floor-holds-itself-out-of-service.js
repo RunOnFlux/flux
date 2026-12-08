@@ -27,7 +27,11 @@ describe('2505 a node below the Docker floor holds itself out of service', funct
   dumpLogsOnFailure(() => env);
 
   before(async function hook() {
-    env = await createTestEnv({ hookCtx: this, nodes: 2, tickerAutostart: false });
+    // The fleet is never peered, so no node could sync its app state: both are synced
+    // from the start, or each would be out of service at boot's deadline.
+    env = await createTestEnv({
+      hookCtx: this, nodes: 2, tickerAutostart: false, syncedNodes: [0, 1],
+    });
     await Promise.all(env.clients.map((client) => waitForBootSettled(client, 240000)));
     const node = env.clients[BELOW];
     dockerVersion = (await execInContainer(node.container, 'docker version -f {{.Server.Version}}')).stdout.trim();

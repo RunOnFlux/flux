@@ -24,48 +24,14 @@ const { TIMED_OUT } = require('../utils/withinDeadline');
 const portManager = require('../appNetwork/portManager');
 const upnpService = require('../upnpService');
 const upnpd = require('../upnpd');
-const { routerEvents } = require('../upnpRouter');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const nodeConfirmationService = require('../nodeConfirmationService');
 const { localAppsInformation, SIGTERM_EXPIRY_MS, RUNNING_EXPIRY_MS } = require('../utils/appConstants');
-const { getNonGComponentIdentifiers, parseContainerName, appHasValidLocationOnNode } = require('../utils/appUtilities');
-const { RemovalOutcome } = require('../utils/removalOutcome');
+const { getNonGComponentIdentifiers, parseContainerName, appLocationLapsesAt } = require('../utils/appUtilities');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
-
-const SYNC_TIMEOUT_MS = config.system.bootSyncTimeoutMs ?? 300000;
-// How long boot takes to decide the apps it finds stopped, start to end; past it
-// every app is removed.
-const BOOT_APPS_RECONCILE_TIMEOUT_MS = config.system.bootAppsReconcileTimeoutMs ?? 300000;
-
-// The router taking this node's ports ends the hold boot put on it for not taking them.
-routerEvents.on('upnpReady', () => {
-  if (nodeDosState.isStickyDosHeldBy(nodeDosState.StickyDosOwner.UPNP_ROUTER)) {
-    nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.UPNP_ROUTER);
-  }
-});
-
-/**
- * Await a promise, giving up after a deadline. The timer is cleared however the
- * race ends, so work that finishes early leaves nothing pending behind it.
- * @param {Promise<any>} work What to wait for.
- * @param {number} timeoutMs How long to wait.
- * @param {string} reason Message of the error thrown when the deadline passes.
- * @returns {Promise<any>} Whatever `work` resolved to.
- */
-async function awaitWithin(work, timeoutMs, reason) {
-  let timer;
-  try {
-    return await Promise.race([
-      work,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(reason)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const bootDeadline = require('../utils/bootDeadline');
+const bootKeptApps = require('./bootKeptApps');
 
 /**
  * Get all installed apps from local database
@@ -135,26 +101,16 @@ async function openInstalledAppPorts() {
 
 
 /**
- * Removes an app whose location this node no longer holds. The network has dropped
- * the record, so the removal tells it nothing. A removal that does not finish holds
- * the app as departing - never started by the reconciler, never announced as
- * running - and is run again until it does.
+ * Hands the components boot starts to the reconciler, the app kept until its
+ * location record lapses (bootKeptApps).
  * @param {string} appName
- * @returns {Promise<boolean>} Whether the app is gone now.
- */
-async function removeAppBootMayNotStart(appName) {
-  const outcome = await appUninstaller.removeAppLocally(appName, null, true, true, false);
-  if (outcome === RemovalOutcome.REMOVED || outcome === RemovalOutcome.NOT_INSTALLED) return true;
-  appUninstaller.finishRemoval(appName, true, false);
-  return false;
-}
-
-/**
- * Hands the components boot starts to the reconciler.
  * @param {string[]} componentsToStart
+ * @param {number} lapsesAt When this node's location record of the app lapses, epoch ms.
+ * @param {symbol} hold The hold boot decided the app under.
  * @returns {void}
  */
-function startAtBoot(componentsToStart) {
+function startAtBoot(appName, componentsToStart, lapsesAt, hold) {
+  bootKeptApps.keep(appName, hold, lapsesAt);
   // the reconciler actuates once the boot gate opens (daemon/DB ready) and applies
   // desired-state + restart policy
   // eslint-disable-next-line no-restricted-syntax
@@ -165,22 +121,21 @@ function startAtBoot(componentsToStart) {
 }
 
 /**
- * Boot did not decide every app it found stopped within
- * BOOT_APPS_RECONCILE_TIMEOUT_MS.
+ * Boot did not decide every app it found stopped by its deadline (utils/bootDeadline).
  */
 class BootAppsReconcileTimeout extends Error {
   constructor() {
-    super(`boot did not decide its apps within ${BOOT_APPS_RECONCILE_TIMEOUT_MS / 1000}s`);
+    super('boot did not decide its apps by its deadline');
   }
 }
 
 /**
- * Whether this node holds an unexpired location record for an app, read every
+ * When this node's location record for an app lapses, read every
  * BOOT_STEP_RETRY_MS until it answers.
  * @param {string} appName
  * @param {string} localSocketAddr
  * @param {number} deadline When boot's app step ends (ms).
- * @returns {Promise<boolean>}
+ * @returns {Promise<number>} As appLocationLapsesAt: 0 when no record is unexpired.
  * @throws {BootAppsReconcileTimeout} When the record has not answered by `deadline`.
  */
 async function readLocationBefore(appName, localSocketAddr, deadline) {
@@ -190,8 +145,10 @@ async function readLocationBefore(appName, localSocketAddr, deadline) {
     // eslint-disable-next-line no-await-in-loop
     await serviceHelper.delay(waitMs);
     // eslint-disable-next-line no-await-in-loop
-    const valid = await appHasValidLocationOnNode(appName, localSocketAddr);
-    if (valid !== null) return valid;
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_LOCATION_READ, appName);
+    // eslint-disable-next-line no-await-in-loop
+    const lapsesAt = await appLocationLapsesAt(appName, localSocketAddr);
+    if (lapsesAt !== null) return lapsesAt;
     log.warn(`appStartupManager - App ${appName}: its location record could not be read, reading it again`);
   }
 }
@@ -199,66 +156,66 @@ async function readLocationBefore(appName, localSocketAddr, deadline) {
 /**
  * Decides an app held in globalState.unconfirmedApps once its location record can
  * be read; boot waits for it. A valid record releases the app and starts the
- * components boot starts; any other answer removes it, the app held until the
- * removal has finished or holds it as departing. An app whose hold has ended by
- * then - uninstalled meanwhile, perhaps installed again since - is not this
- * check's to decide, and it does nothing.
+ * components boot starts; any other answer decides its removal (leaveAtBoot). An
+ * app whose hold has ended by then - uninstalled meanwhile, perhaps installed
+ * again since - is not this check's to decide, and it does nothing.
  * @param {string} appName
  * @param {string[]} componentsToStart
  * @param {string} localSocketAddr
  * @param {symbol} hold The hold this check decides, as boot set it.
  * @param {number} deadline When boot's app step ends (ms).
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} Whether boot removes the app.
  * @throws {BootAppsReconcileTimeout} When the record has not answered by `deadline`.
  */
 async function confirmHeldApp(appName, componentsToStart, localSocketAddr, hold, deadline) {
   const isHeld = () => globalState.unconfirmedApps.get(appName) === hold;
-  const valid = await readLocationBefore(appName, localSocketAddr, deadline);
+  const lapsesAt = await readLocationBefore(appName, localSocketAddr, deadline);
+  const valid = bootKeptApps.outlastsMargin(lapsesAt);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_LOCATION_DECISION, appName);
   // Nothing awaits between this check and the decision below, so the hold cannot
   // end in between.
   if (!isHeld()) {
     log.info(`appStartupManager - App ${appName}: its hold ended before its location record was read, nothing to decide`);
     fluxEventBus.publish('boot:appConfirmed', { name: appName, valid, released: true });
-    return;
+    return false;
   }
   fluxEventBus.publish('boot:appConfirmed', { name: appName, valid });
   if (valid) {
     log.info(`appStartupManager - App ${appName}: its location record is valid, starting it`);
     globalState.unconfirmedApps.delete(appName);
-    startAtBoot(componentsToStart);
-    return;
+    startAtBoot(appName, componentsToStart, lapsesAt, hold);
+    return false;
   }
-  log.warn(`appStartupManager - App ${appName}: no valid location record for this node (${localSocketAddr}), removing locally`);
-  try {
-    await removeAppBootMayNotStart(appName);
-  } finally {
-    if (isHeld()) globalState.unconfirmedApps.delete(appName);
-  }
+  log.warn(`appStartupManager - App ${appName}: no location record for this node (${localSocketAddr}) that lasts long enough to announce it, removing it once boot has decided`);
+  globalState.departingApps.enter(appName);
+  globalState.unconfirmedApps.delete(appName);
+  return true;
 }
 /**
  * Reconcile local app state against the network on boot. For each stopped
  * container, checks whether this node still has a valid location record.
  * - Valid location, non-g components: started.
  * - Valid location, g: components: left stopped (managed by masterSlaveApps).
- * - Expired/missing location: app removed locally (node was reassigned).
+ * - Expired/missing location: held as departing and added to `leaving`, for its
+ *   removal once boot has decided (the node was reassigned).
  * - Unreadable location: app held stopped until the record can be read, then
  *   decided as above (confirmHeldApp).
+ * @param {string} localSocketAddr This node's address, which its location records name.
+ * @param {string[]} [leaving] Where the apps boot removes are added, each as it is decided.
  * @returns {Promise<Object>} Results of the reconciliation
  */
-async function reconcileAppsOnBoot() {
+async function reconcileAppsOnBoot(localSocketAddr, leaving = []) {
   const results = {
     appsChecked: 0,
     appsStarted: [],
     appsPartiallyStarted: [], // mixed compose: non-g components started, g: components left for masterSlaveApps
     appsSkippedGMode: [],
     appsSkippedNoSpec: [],
-    appsRemoved: [],
+    appsLeaving: leaving, // no valid location: removed once boot has decided
     appsUnconfirmed: [], // location unreadable: held stopped until it can be read
-    appsFailed: [],
   };
 
-  const deadline = Date.now() + BOOT_APPS_RECONCILE_TIMEOUT_MS;
+  const deadline = bootDeadline.at();
   try {
     log.info('appStartupManager - Starting boot reconciliation check');
 
@@ -290,9 +247,6 @@ async function reconcileAppsOnBoot() {
     }
 
     log.info(`appStartupManager - Stopped containers belong to ${appsWithStoppedContainers.size} app(s)`);
-
-    // Get this node's IP for location checks
-    const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
 
     // Process each app
     // eslint-disable-next-line no-restricted-syntax
@@ -344,39 +298,36 @@ async function reconcileAppsOnBoot() {
         continue;
       }
 
-      // Check if the app still has a valid location record for this node
-      // If the node was offline longer than the TTL (~7 minutes after sigterm),
-      // the location record expired and the app was respawned elsewhere
-      if (localSocketAddr) {
+      // Whether the app still has a valid location record for this node. Once the
+      // node was offline longer than the TTL (~7 minutes after sigterm), the record
+      // expired and the app was respawned elsewhere.
+      // eslint-disable-next-line no-await-in-loop
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_LOCATION_READ, appName);
+      // eslint-disable-next-line no-await-in-loop
+      const lapsesAt = await appLocationLapsesAt(appName, localSocketAddr);
+      if (lapsesAt === null) {
+        // Whether the network placed it elsewhere while this node was down is not
+        // known, so it is neither started nor removed until it is, and boot does
+        // not settle before then: the node announces nothing until every app it
+        // found stopped is decided.
+        log.warn(`appStartupManager - App ${appName}: its location record could not be read, held stopped until it can be`);
+        const hold = Symbol(appName);
+        globalState.unconfirmedApps.set(appName, hold);
+        fluxEventBus.publish('boot:appUnconfirmed', { name: appName });
+        results.appsUnconfirmed.push(appName);
         // eslint-disable-next-line no-await-in-loop
-        const hasValidLocation = await appHasValidLocationOnNode(appName, localSocketAddr);
-        if (hasValidLocation === null) {
-          // Whether the network placed it elsewhere while this node was down is not
-          // known, so it is neither started nor removed until it is, and boot does
-          // not settle before then: the node announces nothing until every app it
-          // found stopped is decided.
-          log.warn(`appStartupManager - App ${appName}: its location record could not be read, held stopped until it can be`);
-          const hold = Symbol(appName);
-          globalState.unconfirmedApps.set(appName, hold);
-          fluxEventBus.publish('boot:appUnconfirmed', { name: appName });
-          results.appsUnconfirmed.push(appName);
-          // eslint-disable-next-line no-await-in-loop
-          await confirmHeldApp(appName, componentsToStart, localSocketAddr, hold, deadline);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        if (!hasValidLocation) {
-          // placed elsewhere while this node was down: removed, never started
-          log.warn(`appStartupManager - App ${appName}: no valid location record for this node (${localSocketAddr}), removing locally`);
-          // eslint-disable-next-line no-await-in-loop
-          const removed = await removeAppBootMayNotStart(appName);
-          if (removed) results.appsRemoved.push(appName);
-          else results.appsFailed.push({ app: appName, error: 'not removed; held stopped until it is' });
-          // eslint-disable-next-line no-await-in-loop
-          await serviceHelper.delay(2000);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
+        if (await confirmHeldApp(appName, componentsToStart, localSocketAddr, hold, deadline)) leaving.push(appName);
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+      if (!bootKeptApps.outlastsMargin(lapsesAt)) {
+        // placed elsewhere while this node was down, or about to be: never started,
+        // and removed once boot has decided
+        log.warn(`appStartupManager - App ${appName}: no location record for this node (${localSocketAddr}) that lasts long enough to announce it, removing it once boot has decided`);
+        globalState.departingApps.enter(appName);
+        leaving.push(appName);
+        // eslint-disable-next-line no-continue
+        continue;
       }
 
       // App has valid location - start the non-g components individually so that any
@@ -387,7 +338,7 @@ async function reconcileAppsOnBoot() {
         log.info(`appStartupManager - App ${appName} has valid location, starting app`);
       }
 
-      startAtBoot(componentsToStart);
+      startAtBoot(appName, componentsToStart, lapsesAt, Symbol(appName));
 
       if (isPartial) {
         results.appsPartiallyStarted.push(appName);
@@ -401,17 +352,11 @@ async function reconcileAppsOnBoot() {
       + `Apps checked: ${results.appsChecked}, `
       + `Apps started: ${results.appsStarted.length}, `
       + `Apps partially started (mixed g:): ${results.appsPartiallyStarted.length}, `
-      + `Apps removed (expired location): ${results.appsRemoved.length}, `
+      + `Apps to remove (no valid location): ${results.appsLeaving.length}, `
       + `Apps held (location unreadable): ${results.appsUnconfirmed.length}, `
       + `Apps skipped (g: mode): ${results.appsSkippedGMode.length}, `
-      + `Apps skipped (no spec): ${results.appsSkippedNoSpec.length}, `
-      + `Apps failed: ${results.appsFailed.length}`,
+      + `Apps skipped (no spec): ${results.appsSkippedNoSpec.length}`,
     );
-
-    // Re-apply app-to-app network links (networkWith token in the description).
-    // Idempotent and best-effort — defensive in case docker did not restore a
-    // secondary network membership across the reboot.
-    await appNetworkLinker.reconcileAllAppNetworkLinks();
 
     return results;
   } catch (error) {
@@ -420,19 +365,79 @@ async function reconcileAppsOnBoot() {
   }
 }
 
-async function removeAllApps(reason) {
+/**
+ * Holds every installed app as departing, read until the installed apps answer:
+ * from here the reconciler starts none of them and the node's announcements name
+ * none of them.
+ * @returns {Promise<string[]>} The apps held.
+ */
+async function holdAllDeparting() {
   const appQueryService = require('../appQuery/appQueryService');
-  const installedAppsRes = await appQueryService.installedApps();
-  if (installedAppsRes.status === 'success') {
-    for (const app of installedAppsRes.data) {
-      log.warn(`REMOVAL REASON: ${reason} - removing ${app.name}`);
-      // One removal that never returns must not hold boot, or every app after it.
+  const names = await untilSucceeds('Reading the installed apps boot removes', async () => {
+    const installedAppsRes = await appQueryService.installedApps();
+    if (installedAppsRes.status !== 'success') throw new Error('the installed apps could not be read');
+    return installedAppsRes.data.map((app) => app.name);
+  });
+  names.forEach((name) => globalState.departingApps.enter(name));
+  return names;
+}
+
+/**
+ * A removal that ends the departing hold boot put on its app when the removal
+ * itself ends, however long after the removal deadline that is.
+ * @param {Function} remove Removes one app, called as removeAppLocally is.
+ * @returns {Function} Called as removeAppLocally is.
+ */
+function releasedWhenRemoved(remove) {
+  return async function removeAndRelease(name, ...args) {
+    try {
+      return await remove(name, ...args);
+    } finally {
+      globalState.departingApps.leave(name);
+    }
+  };
+}
+
+/**
+ * Removes each app boot held as departing, one after another. Each removal is
+ * waited on for at most the removal deadline, so one that never returns holds up
+ * no app after it, and its app stays held until the removal ends.
+ * @param {string[]} names
+ * @param {string} reason
+ * @param {Function} [remove] Removes one app, called as removeAppLocally is.
+ * @returns {Promise<void>}
+ */
+async function removeDeparting(names, reason, remove = appUninstaller.removeAppLocally) {
+  const removeAndRelease = releasedWhenRemoved(remove);
+  for (const name of names) {
+    log.warn(`REMOVAL REASON: ${reason} - removing ${name}`);
+    try {
       // eslint-disable-next-line no-await-in-loop
-      const outcome = await nodeStatusMonitor.removeWithinDeadline(appUninstaller.removeAppLocally, app.name);
-      if (outcome === TIMED_OUT) log.error(`appStartupManager - ${app.name} was not removed within ${config.fluxapps.appRemovalDeadlineMs / 1000}s, moving on`);
-      else if (outcome === nodeStatusMonitor.STILL_REMOVING) log.warn(`appStartupManager - ${app.name} is still being removed, moving on`);
+      const outcome = await nodeStatusMonitor.removeWithinDeadline(removeAndRelease, name);
+      if (outcome === TIMED_OUT) {
+        log.error(`appStartupManager - ${name} was not removed within ${config.fluxapps.appRemovalDeadlineMs / 1000}s, moving on; it stays held until its removal ends`);
+        fluxEventBus.publish('boot:removalPastDeadline', { name });
+      } else if (outcome === nodeStatusMonitor.STILL_REMOVING) {
+        // the removal already running holds the app itself
+        globalState.departingApps.leave(name);
+        log.warn(`appStartupManager - ${name} is still being removed, moving on`);
+      }
+    } catch (error) {
+      log.error(`appStartupManager - ${name} was not removed: ${error.message}`);
     }
   }
+}
+
+/**
+ * Carries out boot's decision to remove these apps, held as departing, without
+ * boot waiting for it.
+ * @param {string[]} names
+ * @param {string} reason
+ * @param {Function} [remove] Removes one app, called as removeAppLocally is.
+ * @returns {void}
+ */
+function removeInBackground(names, reason, remove) {
+  removeDeparting(names, reason, remove).catch((error) => log.error(`appStartupManager - removals at boot: ${error.message}`));
 }
 
 /**
@@ -452,12 +457,17 @@ const OUT_OF_SERVICE = Symbol('outOfService');
 
 /**
  * Decide the apps this node runs after boot: remove them all when the node may
- * run none, otherwise wait for fluxd, confirmation and the app database and
- * reconcile them. A node an owner holds out of service, at any point of this,
- * is left to the removal the hold starts (nodeStatusMonitor.initialize): boot
- * removes nothing for it and starts nothing. Boot settles however it ends.
+ * run none, otherwise wait for fluxd, confirmation, the app database and this
+ * node's address and reconcile them, all by boot's deadline (utils/bootDeadline): a wait not met by
+ * then ends on the hold the deadline puts on the node. A node an owner holds out
+ * of service, at any point of this, is left to the removal the hold starts
+ * (nodeStatusMonitor.initialize): boot removes nothing for it and starts nothing.
+ * Boot's deadline is met once boot decides, before the decision is carried out.
+ * The apps it removes are removed in the background, each held as departing
+ * until its removal ends. Boot settles however it ends.
  * @param {object} bootContext AppSyncOrchestrator.readBootContext
- * @returns {Promise<void>}
+ * @returns {Promise<'outOfService'|'locationsExpired'|'notConfirmed'|'nodeDos'|'reconciled'|'appsUndecided'>}
+ *   What boot decided for the apps, as boot:settled publishes it.
  */
 async function manageAppsOnBoot(bootContext) {
   let stopWatching = () => {};
@@ -474,14 +484,31 @@ async function manageAppsOnBoot(bootContext) {
     const done = await work;
     return isOutOfService() ? OUT_OF_SERVICE : done;
   };
-  const leaveToItsRemoval = () => log.error(`appStartupManager - Node is out of service (${nodeDosState.getStickyDosMessage()}); its removal unloads the apps, and boot starts none`);
+  const leaveToItsRemoval = () => {
+    log.error(`appStartupManager - Node is out of service (${nodeDosState.getStickyDosMessage()}); its removal unloads the apps, and boot starts none`);
+    return 'outOfService';
+  };
+  // What boot decided for the apps, published as it settles; null when it ended in an error.
+  let decision = null;
+  const decide = (outcome) => {
+    decision = outcome;
+    globalState.bootAppsDecided = true;
+    return outcome;
+  };
+  // Every installed app is held as departing before the decision is made known, so
+  // the announcement it releases names none of them.
+  const removeAll = async (outcome, reason) => {
+    const leaving = await holdAllDeparting();
+    decide(outcome);
+    removeInBackground(leaving, reason);
+    return decision;
+  };
   try {
     await tidyPlacementsOnBoot();
     // ahead of every container start, so no slice in use can be empty here
     await appSlice.stopEmptySlices();
     if (isOutOfService()) {
-      leaveToItsRemoval();
-      return;
+      return decide(leaveToItsRemoval());
     }
     if (bootContext.firstBoot) {
       log.info('appStartupManager - First boot (no heartbeat history), waiting for sync');
@@ -493,91 +520,83 @@ async function manageAppsOnBoot(bootContext) {
 
       if (locationsExpired) {
         log.info(`appStartupManager - Locations expired (downtime ${Math.round(bootContext.downtimeMs / 1000)}s, cleanShutdown=${bootContext.cleanShutdown}), removing all apps`);
-        await removeAllApps('Locations expired');
-        return;
+        return await removeAll('locationsExpired', 'Locations expired');
       }
     }
 
-    // Locations still valid — wait for daemon + sync then reconcile.
-    const DAEMON_TIMEOUT_MS = config.system.bootDaemonTimeoutMs ?? 300000;
-    try {
-      if (await awaitWithin(unlessTakenOut(globalState.waitForDaemonReady()), DAEMON_TIMEOUT_MS, 'daemon_timeout') === OUT_OF_SERVICE) {
-        leaveToItsRemoval();
-        return;
-      }
-    } catch (error) {
-      if (error.message === 'daemon_timeout') {
-        log.error(`appStartupManager - Daemon not ready after ${DAEMON_TIMEOUT_MS / 1000}s, removing all apps`);
-        await removeAllApps('Daemon unavailable');
-        return;
-      }
-      throw error;
+    // Locations still valid — wait for daemon + sync then reconcile. Each wait ends
+    // when it is met or when boot's deadline holds the node out of service
+    // (utils/bootDeadline).
+    if (await unlessTakenOut(globalState.waitForDaemonReady()) === OUT_OF_SERVICE) {
+      return decide(leaveToItsRemoval());
     }
 
     if (await unlessTakenOut(nodeConfirmationService.waitForConfirmationStatus()) === OUT_OF_SERVICE) {
-      leaveToItsRemoval();
-      return;
+      return decide(leaveToItsRemoval());
     }
     if (!nodeConfirmationService.isConfirmed()) {
       log.info('appStartupManager - Node not confirmed, removing all apps');
-      await removeAllApps('Node not confirmed');
-      return;
+      return await removeAll('notConfirmed', 'Node not confirmed');
     }
 
     if (nodeDosState.isNodeDos()) {
       log.error('appStartupManager - Node is in DOS state, removing all apps');
-      await removeAllApps('Node DOS');
-      return;
+      return await removeAll('nodeDos', 'Node DOS');
     }
 
-    // A UPnP node is ready once its router has taken its own ports, as it is once
-    // its database is: both within the one deadline. Where flux-upnpd maps the
-    // node's ports, mapping them is flux-upnpd's and boot waits on nothing of it.
+    // The app database, this node's address (its location records name it) and, on
+    // a UPnP node, its router having taken its own ports: all within the one
+    // deadline. Where flux-upnpd maps the node's ports, mapping them is
+    // flux-upnpd's and boot waits on nothing of it.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const upnpNode = !upnpd.connection() && upnpService.isUPNP();
-    try {
-      if (await awaitWithin(unlessTakenOut(Promise.all([globalState.waitForDbReady(), upnpNode ? upnpService.whenUPNPReady() : null])), SYNC_TIMEOUT_MS, 'sync_timeout') === OUT_OF_SERVICE) {
-        leaveToItsRemoval();
-        return;
-      }
-    } catch (error) {
-      if (error.message === 'sync_timeout') {
-        if (upnpNode && !upnpService.isUPNPReady()) {
-          const reason = `UPnP: the router has not taken this node's ports within ${SYNC_TIMEOUT_MS / 1000}s of its start`;
-          nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.UPNP_ROUTER, reason);
-          leaveToItsRemoval();
-          return;
-        }
-        log.error(`appStartupManager - DB not ready after ${SYNC_TIMEOUT_MS / 1000}s, removing all apps`);
-        await removeAllApps('Sync timeout');
-        return;
-      }
-      throw error;
-    }
+    const ready = await unlessTakenOut(Promise.all([
+      globalState.waitForDbReady(),
+      fluxNetworkHelper.waitForLocalSocketAddress(),
+      upnpNode ? upnpService.whenUPNPReady() : null,
+    ]));
+    if (ready === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+    const [, localSocketAddr] = ready;
 
-    log.info('appStartupManager - Daemon, DB, and node confirmed, reconciling apps');
+    log.info('appStartupManager - Daemon, DB, address and node confirmed, reconciling apps');
     await openInstalledAppPorts();
     // Every installed app's ports are wanted before the reconcile can remove an
     // app, whose removal then releases them; the apps start without waiting on
     // the mappings, which follow in the background. flux-upnpd is given them
     // where boot ends, below.
     if (!upnpd.connection()) await portManager.declareInstalledAppsPorts();
+    // The apps boot removes for having no valid location record, each held as
+    // departing as it is decided and removed once boot has decided them all.
+    const leaving = [];
     try {
-      await reconcileAppsOnBoot();
+      await reconcileAppsOnBoot(localSocketAddr, leaving);
     } catch (error) {
       if (!(error instanceof BootAppsReconcileTimeout)) throw error;
       log.error(`appStartupManager - ${error.message}, removing all apps`);
-      await removeAllApps('Apps not decided at boot');
+      try {
+        return await removeAll('appsUndecided', 'Apps not decided at boot');
+      } finally {
+        leaving.forEach((name) => globalState.departingApps.leave(name));
+      }
     }
+    decide('reconciled');
+    // The network has dropped this node's record of each, so the removal tells it nothing.
+    removeInBackground(leaving, 'No valid location record for this node at boot', bootKeptApps.removeAppBootMayNotStart);
+    // Re-apply app-to-app network links (networkWith token in the description),
+    // in case docker did not restore a secondary network membership across the
+    // reboot. The apps boot keeps start once boot settles, after this.
+    await appNetworkLinker.reconcileAllAppNetworkLinks();
   } finally {
     stopWatching();
+    globalState.bootAppsDecided = true;
     // However boot ends, flux-upnpd is given the ports of the apps it leaves
     // installed; until then it keeps the set it was last given.
     if (upnpd.connection()) await portManager.declareInstalledAppsPorts();
     globalState.bootContainerStateSettled = true;
-    fluxEventBus.publish('boot:settled', {});
+    fluxEventBus.publish('boot:settled', { decision });
     log.info('appStartupManager - Boot container state settled');
   }
+  return decision;
 }
 
 module.exports = {

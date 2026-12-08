@@ -20,6 +20,8 @@ const dbHelper = require('./dbHelper');
 const messageHelper = require('./messageHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
+const ownCollateral = require('./utils/ownCollateral');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('./benchmarkService');
@@ -651,12 +653,34 @@ async function checkFluxAvailability(req, res) {
  * we dialled one address, and what comes back has to be from the node that lives
  * there rather than a signature made by, or relayed from, somewhere else.
  *
- * @param {object} processedBody The parsed body, carrying pubKey and signature
- * @param {{socketAddress?: string}} [options] The address the signer must hold
+ * A body is in one of two forms. Version 1 carries `pubKey`, a listed node's
+ * key, and is signed by it. Version 2 carries `version: 2`, `from` (its node's
+ * collateral) and `cert`, and is signed by the runtime key the certificate
+ * names: the node is the one listed with that collateral, and `socketAddress`
+ * binds it to the address the list shows for that node. A body is checked as it
+ * arrives, so the certificate's expiry is held against this node's clock.
+ *
+ * A version 2 body says who it is for: `to`, the recipient's collateral, under
+ * the signature. One for another node is refused, and `addressed` refuses one
+ * that names nobody: a request, which is otherwise good at every node.
+ *
+ * @param {object} processedBody The parsed body, carrying its signer and signature
+ * @param {{socketAddress?: string, addressed?: boolean}} [options] The address
+ *   the signer must hold; whether a version 2 body must be for this node
  * @returns {Promise<boolean>} True when a listed Fluxnode signed this body
  */
 async function verifySignedFluxnodeMessage(processedBody, options = {}) {
-  if (!processedBody || !processedBody.pubKey || !processedBody.signature) return false;
+  if (!processedBody || !processedBody.signature) return false;
+
+  if (processedBody.version === 2 && processedBody.cert && !processedBody.pubKey) {
+    if ((processedBody.to !== undefined || options.addressed) && !ownCollateral.isFor(processedBody.to)) return false;
+    const body = { ...processedBody };
+    delete body.signature;
+    const atAddress = (node) => !options.socketAddress || socketAddressesMatch(node.ip, options.socketAddress);
+    return await fluxCommunicationUtils.certifiedSigner(processedBody, JSON.stringify(body), Date.now(), atAddress) !== null;
+  }
+
+  if (!processedBody.pubKey) return false;
 
   const { pubKey, signature } = processedBody;
 
@@ -752,7 +776,7 @@ async function checkAppAvailability(req, res) {
       const ipPort = processedBody.port;
 
       // pubkey of the message has to be on the list
-      const verified = await verifySignedFluxnodeMessage(processedBody);
+      const verified = await verifySignedFluxnodeMessage(processedBody, { addressed: true });
       if (!verified && authorized !== true) {
         throw new Error('Unable to verify request authenticity');
       }
@@ -967,7 +991,7 @@ async function keepUPNPPortsOpen(req, res) {
     }
 
     // pubkey of the message has to be on the list
-    const verified = await verifySignedFluxnodeMessage(processedBody);
+    const verified = await verifySignedFluxnodeMessage(processedBody, { addressed: true });
     if (!verified && authorized !== true) {
       res.status(401).end();
       throw new Error('Unable to verify request authenticity');
@@ -1036,7 +1060,11 @@ function setLocalSocketAddress(value) {
     lastKnownSocketAddress = localSocketAddress;
     localSocketAddressEvents.emit('change', localSocketAddress);
   }
-  if (localSocketAddress && !wasKnown) localSocketAddressEvents.emit('known', localSocketAddress);
+  if (localSocketAddress && !wasKnown) {
+    localSocketAddressEvents.emit('known', localSocketAddress);
+    fluxEventBus.publish('ownAddress:known', { address: localSocketAddress });
+  }
+  if (!localSocketAddress && wasKnown) fluxEventBus.publish('ownAddress:lost', {});
 }
 
 /**
@@ -1362,12 +1390,19 @@ async function getFluxNodePrivateKey(privatekey) {
 }
 
 /**
- * To get FluxNode public key.
- * @param {string} privatekey Private key.
- * @returns {string} Public key.
+ * The public half of `privatekey`, or else of this node's key: fluxd's where fluxd
+ * keeps it (daemonNodeKey), flux.conf's where it does not.
+ * @param {string} [privatekey] Private key.
+ * @returns {Promise<string|null>} Null until fluxd's status is read, and while a
+ *   fluxd that keeps the key cannot sign with it.
  */
 async function getFluxNodePublicKey(privatekey) {
   try {
+    if (!privatekey) {
+      const reported = daemonNodeKey.get();
+      if (!reported) return null;
+      if (reported.heldByFluxd) return reported.pubKey;
+    }
     const pkWIF = await getFluxNodePrivateKey(privatekey);
     const { privateKey, compressed } = decodeWIF(pkWIF);
     const pubKey = privKeyToPubKey(privateKey, compressed);
