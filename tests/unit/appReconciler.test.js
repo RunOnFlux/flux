@@ -2130,6 +2130,18 @@ describe('appReconciler tests', () => {
       }
     });
 
+    it('starts the rebuilt container with a clear restart ladder', async () => {
+      await appReconciler.reconcile('www_App');
+      expect(stubs.appsRuntimeState.clearRestartLadder.calledWith('www_App'), 'the starts that left it detached are not held against the rebuild').to.be.true;
+      expect(stubs.appsRuntimeState.clearRestartLadder.calledAfter(stubs.containerHealthMonitor.recreateMissingContainers)).to.be.true;
+    });
+
+    it('leaves the restart ladder when the rebuild fails', async () => {
+      stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('host port still in use'));
+      await appReconciler.reconcile('www_App');
+      expect(stubs.appsRuntimeState.clearRestartLadder.called).to.be.false;
+    });
+
     it('refuses to destroy a container it could never recreate (v1-3 app with no compose spec)', async () => {
       // recreateMissingContainers throws unconditionally on a spec with no compose
       // array, and the heal never escalates - so removing such a container would
