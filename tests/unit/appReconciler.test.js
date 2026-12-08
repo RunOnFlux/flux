@@ -111,7 +111,6 @@ describe('appReconciler tests', () => {
       containerHealthMonitor: { recreateMissingContainers: sinon.stub().resolves() },
       appUninstaller: { removeAppLocally: sinon.stub().resolves() },
       appTamperingDetectionService: { recordEvent: sinon.stub().resolves(), isNetworkMissingError: () => false, classifyVolumeFault },
-      serviceHelper: { delay: sinon.stub().resolves() },
       // a volume that does not mount decides nothing by default
       unusableVolume: {
         VolumeDecision, decide: sinon.stub().resolves(VolumeDecision.NONE), giveUp: sinon.stub(), mounted: sinon.stub(),
@@ -131,7 +130,6 @@ describe('appReconciler tests', () => {
       '../appLifecycle/appUninstaller': stubs.appUninstaller,
       '../appLifecycle/unusableVolume': stubs.unusableVolume,
       '../appTamperingDetectionService': stubs.appTamperingDetectionService,
-      '../serviceHelper': stubs.serviceHelper,
       '../utils/appConstants': { localAppsInformation: 'zelappsinformation' },
     });
   });
@@ -1872,45 +1870,61 @@ describe('appReconciler tests', () => {
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
     });
 
-    describe('a component an election decided, once a redeploy of its app ends', () => {
-      const redeployEnds = async () => {
-        const token = operationRegistry.acquire('App', 'redeploy', 'test');
+    describe('the components of an app an operation lets go', () => {
+      const operationEnds = async (type = 'redeploy') => {
+        const token = operationRegistry.acquire('App', type, 'test');
         stubs.dockerService.dockerContainerInspect.resetHistory();
         operationRegistry.release('App', token);
-        await new Promise((resolve) => { setImmediate(resolve); });
-        await new Promise((resolve) => { setImmediate(resolve); });
+        for (let turn = 0; turn < 5; turn += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => { setImmediate(resolve); });
+        }
       };
       const decide = (identifier, state) => {
         stubs.globalState.bootContainerStateSettled = false;
         appReconciler.setControllerDesired(identifier, state, 'masterSlave');
         stubs.globalState.bootContainerStateSettled = true;
       };
+      const installed = (...apps) => {
+        stubs.appQueryService.installedApps.callsFake(async (name) => ({ status: 'success', data: apps.filter((app) => app.name === name) }));
+      };
 
       beforeEach(async () => {
         stubs.globalState.waitForBootContainerStateSettled = async () => {};
         await appReconciler.start();
         localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] };
+        installed(localSpec);
         stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'created', ExitCode: 0 } });
       });
 
-      it('starts the primary\'s container', async () => {
+      it('starts the primary\'s container a redeploy left created', async () => {
         decide('db_App', 'running');
-        await redeployEnds();
+        await operationEnds();
         expect(stubs.dockerService.appDockerStart.calledOnceWith('db_App')).to.be.true;
       });
 
       it('leaves the standby\'s container stopped', async () => {
         decide('db_App', 'stopped');
-        await redeployEnds();
+        await operationEnds();
         expect(stubs.dockerService.dockerContainerInspect.called, 'the standby was not passed').to.be.true;
         expect(stubs.dockerService.appDockerStart.called).to.be.false;
       });
 
+      it('heals a component an install started that came up detached', async () => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'www', containerData: '/data' }] };
+        installed(localSpec);
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+        stubs.dockerService.isContainerDetachedFromNetwork.returns(true);
+        await operationEnds('install');
+        expect(stubs.dockerService.appDockerForceRemove.calledWith('www_App', false)).to.be.true;
+      });
+
       it('leaves another app\'s component alone', async () => {
+        installed(localSpec, { name: 'OtherApp', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] });
         decide('db_OtherApp', 'running');
-        await redeployEnds();
-        expect(stubs.dockerService.dockerContainerInspect.called).to.be.false;
-        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+        await operationEnds();
+        expect(stubs.dockerService.dockerContainerInspect.calledWith('db_OtherApp')).to.be.false;
+        expect(stubs.dockerService.appDockerStart.calledWith('db_OtherApp')).to.be.false;
       });
     });
 
@@ -1986,7 +2000,6 @@ describe('appReconciler tests', () => {
         const verdict = await appReconciler.holdStopped(['www_App']);
         expect(verdict).to.deep.equal({ stopped: false, refused: [{ identifier: 'www_App', reason: 'busy' }] });
         expect(stubs.dockerService.appDockerStop.called).to.be.false;
-        expect(stubs.serviceHelper.delay.called).to.be.false;
       });
 
       it('refuses while the node is starting, when no pass can run', async () => {
@@ -2055,27 +2068,21 @@ describe('appReconciler tests', () => {
       clock.restore();
     });
 
-    it('converges after a successful start: the verification pass re-checks but does not act again', async () => {
-      // a successful start schedules ONE verification pass (a container can come up
-      // detached from its network). That pass must find the container running and
-      // stop there - not start it again, and not keep re-arming itself.
+    it('converges after a successful start: reads the started container once and acts no further', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-      stubs.dockerService.appDockerStart.callsFake(async () => {
-        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
-      });
+      try {
+        stubs.dockerService.appDockerStart.callsFake(async () => {
+          stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+        });
 
-      await appReconciler.reconcile('www_App');
-      expect(stubs.dockerService.appDockerStart.callCount).to.equal(1);
+        await appReconciler.reconcile('www_App');
 
-      clock.tick(60 * 1000);
-      await new Promise((resolve) => { setImmediate(() => { setImmediate(resolve); }); });
-      expect(stubs.dockerService.dockerContainerInspect.callCount, 'the verification pass ran').to.be.above(1);
-      expect(stubs.dockerService.appDockerStart.callCount, 'a running container is left alone').to.equal(1);
-
-      clock.tick(10 * 60 * 1000); // no further passes are armed once it is healthy
-      await new Promise((resolve) => { setImmediate(() => { setImmediate(resolve); }); });
-      expect(stubs.dockerService.appDockerStart.callCount).to.equal(1);
-      clock.restore();
+        expect(stubs.dockerService.appDockerStart.callCount).to.equal(1);
+        expect(stubs.dockerService.dockerContainerInspect.callCount, 'the pass reads the container before and after its start').to.equal(2);
+        expect(clock.countTimers(), 'a healthy start books no later pass').to.equal(0);
+      } finally {
+        clock.restore();
+      }
     });
 
     it('hands docker FinishedAt to the backoff decision (true death time even when the die event was missed)', async () => {
@@ -2680,37 +2687,26 @@ describe('appReconciler tests', () => {
   });
 
   describe('network-detach heal', () => {
-    // A running container reported as detached from its own docker network (stale
-    // libnetwork endpoint). isContainerDetachedFromNetwork is stubbed directly so
-    // these tests drive the reconciler's control flow, not the classifier (covered
-    // by dockerService tests).
-    //
-    // A heal needs the detach to (a) survive an in-pass re-inspect and (b) persist
-    // for DETACHED_PERSIST_MS of wall-clock. Date is faked so tests can cross that
-    // window without waiting; setTimeout is NOT faked, so the reconciler's own
-    // scheduleRetry timers never fire and each pass is driven explicitly.
-    let clock;
+    // A running container reported as detached from its own docker network.
+    // isContainerDetachedFromNetwork is stubbed directly so these tests drive the
+    // reconciler's control flow, not the classifier (covered by dockerService
+    // tests). setTimeout is not faked, so the reconciler's own scheduleRetry
+    // timers never fire and each pass is driven explicitly.
+    const running = { State: { Running: true, Status: 'running', ExitCode: 0 } };
+    const stopped = { State: { Running: false, Status: 'exited', ExitCode: 0 } };
 
     beforeEach(() => {
-      clock = sinon.useFakeTimers({ toFake: ['Date'] });
-      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      stubs.dockerService.dockerContainerInspect.resolves(running);
       stubs.dockerService.classifyContainerNetworkAttachment.returns({
         managed: true, running: true, networkMode: 'fluxDockerNetwork_App', attached: false,
       });
       stubs.dockerService.isContainerDetachedFromNetwork.returns(true);
     });
 
-    // first pass opens the persistence window; the second, past it, may act
-    const healPasses = async (id = 'www_App') => {
-      await appReconciler.reconcile(id);
-      clock.tick(61 * 1000);
-      await appReconciler.reconcile(id);
-    };
-
     it('keeps the container while the network policy is unconfirmed, as it could not be recreated', async () => {
       stubs.globalState.policyReady = false;
 
-      await healPasses();
+      await appReconciler.reconcile('www_App');
 
       sinon.assert.notCalled(stubs.dockerService.appDockerForceRemove);
       sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
@@ -2719,7 +2715,7 @@ describe('appReconciler tests', () => {
     it('counts a recreate that fails as a failed rebuild, paced by the heal ladder', async () => {
       stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('registry unavailable'));
 
-      await healPasses();
+      await appReconciler.reconcile('www_App');
 
       sinon.assert.calledOnceWithExactly(stubs.appsRuntimeState.recordRebuildFailure, 'www_App', { paced: true });
       sinon.assert.notCalled(stubs.appUninstaller.removeAppLocally);
@@ -2746,24 +2742,13 @@ describe('appReconciler tests', () => {
       expect(stubs.appsRuntimeState.clearNetworkHeal.calledWith('www_App')).to.be.true;
     });
 
-    it('confirms in-pass before acting: a detached read that clears on re-inspect destroys nothing', async () => {
-      // a pass reads the attachment three times: the stale-state clear, the running
-      // branch, then the heal's confirming re-inspect. Detached for the first two,
-      // attached on the re-inspect - i.e. the first read was transient.
-      stubs.dockerService.isContainerDetachedFromNetwork.onCall(2).returns(false);
-      await appReconciler.reconcile('www_App');
-      expect(stubs.serviceHelper.delay.called, 'settles before re-reading').to.be.true;
-      expect(stubs.dockerService.dockerContainerInspect.callCount, 're-inspects to confirm').to.be.at.least(2);
-      expect(stubs.dockerService.appDockerForceRemove.called, 'a transient detached read must never destroy a healthy container').to.be.false;
-    });
-
     // The remove and the recreate are one rebuild, an operation on the app.
     it('clears a stale endpoint holding the app, and not while another operation holds it', async () => {
       let heldAtRemove = null;
       stubs.dockerService.appDockerForceRemove.callsFake(async () => { heldAtRemove = operationRegistry.get('App'); });
       const token = operationRegistry.acquire('App', 'backup', 'test');
 
-      await healPasses();
+      await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.appDockerForceRemove.called, 'removed under the backup').to.be.false;
       operationRegistry.release('App', token);
       await appReconciler.reconcile('www_App');
@@ -2771,17 +2756,8 @@ describe('appReconciler tests', () => {
       expect(heldAtRemove).to.deep.include({ type: 'rebuild' });
     });
 
-    it('waits for the detach to persist before destroying anything', async () => {
-      await appReconciler.reconcile('www_App'); // confirmed detached, but only just now
-      expect(stubs.dockerService.appDockerForceRemove.called, 'a detach seen for the first time is not yet actionable').to.be.false;
-
-      clock.tick(61 * 1000);
+    it('heals a detached container in the pass that reads it: durable flag before the remove, monitoring stopped, soft-only recreate, never uninstall', async () => {
       await appReconciler.reconcile('www_App');
-      expect(stubs.dockerService.appDockerForceRemove.called, 'a detach that persisted is healed').to.be.true;
-    });
-
-    it('heals a persisted detach: durable flag before the remove, monitoring stopped, soft-only recreate, never uninstall', async () => {
-      await healPasses();
       expect(
         stubs.appsRuntimeState.setNetworkHealRemoval.calledWith('www_App', true),
         'records the deliberate removal durably',
@@ -2799,13 +2775,66 @@ describe('appReconciler tests', () => {
       expect(stubs.appUninstaller.removeAppLocally.called, 'the heal must NEVER uninstall the app').to.be.false;
     });
 
+    it('heals a container its start brings up detached, in the pass that started it', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves(stopped);
+      stubs.dockerService.appDockerStart.callsFake(async () => { stubs.dockerService.dockerContainerInspect.resolves(running); });
+
+      await appReconciler.reconcile('www_App');
+
+      expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
+      expect(stubs.dockerService.appDockerForceRemove.calledWith('www_App', false), 'the detached start is healed at once').to.be.true;
+      expect(stubs.dockerService.appDockerForceRemove.calledAfter(stubs.dockerService.appDockerStart)).to.be.true;
+    });
+
+    it('records the restart a start carried out before healing it', async () => {
+      stubs.dockerService.dockerContainerInspect.resolves(stopped);
+      stubs.dockerService.appDockerStart.callsFake(async () => { stubs.dockerService.dockerContainerInspect.resolves(running); });
+      stubs.appsRuntimeState.getState.resolves({ restartGeneration: 2, actuatedRestartGeneration: 1 });
+
+      await appReconciler.reconcile('www_App');
+
+      expect(stubs.appsRuntimeState.recordRestartGeneration.calledWith('www_App', 2)).to.be.true;
+      expect(stubs.appsRuntimeState.recordRestartGeneration.calledBefore(stubs.dockerService.appDockerForceRemove)).to.be.true;
+    });
+
+    it('heals a container an operator restart brings up detached, once the restart is recorded', async () => {
+      // attached when the pass reads it, detached once restarted
+      stubs.dockerService.isContainerDetachedFromNetwork.returns(false);
+      stubs.dockerService.appDockerRestart.callsFake(async () => { stubs.dockerService.isContainerDetachedFromNetwork.returns(true); });
+      stubs.appsRuntimeState.getState.resolves({ restartGeneration: 3, actuatedRestartGeneration: 2 });
+
+      await appReconciler.reconcile('www_App');
+
+      expect(stubs.dockerService.appDockerRestart.calledOnceWith('www_App')).to.be.true;
+      expect(stubs.appsRuntimeState.recordRestartGeneration.calledWith('www_App', 3)).to.be.true;
+      expect(stubs.dockerService.appDockerForceRemove.calledWith('www_App', false), 'the detached restart is healed at once').to.be.true;
+      expect(stubs.appsRuntimeState.recordRestartGeneration.calledBefore(stubs.dockerService.appDockerForceRemove)).to.be.true;
+    });
+
+    it('leaves a container its start brings up attached alone, with no later pass booked', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        stubs.dockerService.dockerContainerInspect.resolves(stopped);
+        stubs.dockerService.isContainerDetachedFromNetwork.returns(false);
+        stubs.dockerService.appDockerStart.callsFake(async () => { stubs.dockerService.dockerContainerInspect.resolves(running); });
+
+        await appReconciler.reconcile('www_App');
+
+        expect(stubs.dockerService.appDockerStart.calledOnce).to.be.true;
+        expect(stubs.dockerService.appDockerForceRemove.called).to.be.false;
+        expect(clock.countTimers(), 'a start that came up attached books no later look').to.equal(0);
+      } finally {
+        clock.restore();
+      }
+    });
+
     it('refuses to destroy a container it could never recreate (v1-3 app with no compose spec)', async () => {
       // recreateMissingContainers throws unconditionally on a spec with no compose
       // array, and the heal never escalates - so removing such a container would
       // destroy it permanently.
       localSpec = { name: 'App', version: 3, containerData: '/data' };
 
-      await healPasses('App');
+      await appReconciler.reconcile('App');
 
       expect(stubs.dockerService.appDockerForceRemove.called, 'must not remove what it cannot recreate').to.be.false;
       expect(stubs.appUninstaller.removeAppLocally.called).to.be.false;
@@ -2818,67 +2847,30 @@ describe('appReconciler tests', () => {
       // AFTER the container was destroyed
       stubs.volumeService.verifyAppVolumeMount.resolves(false);
 
-      await healPasses();
+      await appReconciler.reconcile('www_App');
 
       expect(stubs.dockerService.appDockerForceRemove.called, 'a container whose volume cannot be verified must be left alone').to.be.false;
       expect(stubs.containerHealthMonitor.recreateMissingContainers.called).to.be.false;
     });
 
-    it('aborts the remove if another operation took the container over during the confirmation', async () => {
-      // isManagedElsewhere is sampled at reconcile entry, but the heal spends seconds
-      // confirming - a redeploy/backup starting in that window must not have its
-      // container force-removed underneath it.
-      await appReconciler.reconcile('www_App'); // opens the persistence window
-      clock.tick(61 * 1000);
-      stubs.serviceHelper.delay.callsFake(async () => {
-        operationRegistry.acquire('App', 'redeploy', 'test'); // a redeploy starts mid-settle
+    ['redeploy', 'backup'].forEach((type) => {
+      it(`aborts the remove if a ${type} took the app while the heal checked its preconditions`, async () => {
+        // isManagedElsewhere is sampled at reconcile entry, and the heal reads the
+        // network and the volume before it removes anything
+        stubs.dockerService.dockerNetworkState.callsFake(async () => {
+          operationRegistry.acquire('App', type, 'test');
+          return 'exists';
+        });
+
+        await appReconciler.reconcile('www_App');
+
+        expect(stubs.dockerService.appDockerForceRemove.called, 'must not actuate on a container another subsystem owns').to.be.false;
       });
-
-      await appReconciler.reconcile('www_App');
-
-      expect(stubs.dockerService.appDockerForceRemove.called, 'must not actuate on a container another subsystem owns').to.be.false;
-    });
-
-    it('aborts the remove if a backup took the app during the confirmation', async () => {
-      // isManagedElsewhere is sampled at reconcile entry, but the heal spends seconds
-      // confirming - a redeploy/backup starting in that window must not have its
-      // container force-removed underneath it.
-      await appReconciler.reconcile('www_App'); // opens the persistence window
-      clock.tick(61 * 1000);
-      stubs.serviceHelper.delay.callsFake(async () => {
-        operationRegistry.acquire('App', 'backup', 'test'); // a backup starts mid-settle
-      });
-
-      await appReconciler.reconcile('www_App');
-
-      expect(stubs.dockerService.appDockerForceRemove.called, 'must not actuate on a container another subsystem owns').to.be.false;
-    });
-
-    it('does not rebuild the whole node when many containers look detached at once', async () => {
-      // a dockerd restart can serve inspects before libnetwork restores endpoint IPs,
-      // and the reconnect sweep enqueues everything at that moment
-      localSpec = {
-        name: 'App',
-        version: 4,
-        compose: [{ name: 'www', containerData: '/data' }, { name: 'api', containerData: '/data' }, { name: 'db', containerData: '/data' }],
-      };
-
-      await appReconciler.reconcile('www_App');
-      await appReconciler.reconcile('api_App');
-      await appReconciler.reconcile('db_App');
-      clock.tick(61 * 1000);
-      await appReconciler.reconcile('www_App');
-      await appReconciler.reconcile('api_App');
-      await appReconciler.reconcile('db_App');
-
-      expect(stubs.dockerService.appDockerForceRemove.called, 'a node-wide detach is a docker fault, not N stale endpoints').to.be.false;
-      const storm = stubs.log.error.getCalls().some((c) => /docker-level fault/.test(c.args[0]));
-      expect(storm, 'says loudly that it refused a node-wide rebuild').to.be.true;
     });
 
     it('does not destroy the container when docker confirms its network is gone (records network_pruned)', async () => {
       stubs.dockerService.dockerNetworkState.resolves('absent');
-      await healPasses();
+      await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.appDockerForceRemove.called, 'must not remove a container it cannot recreate').to.be.false;
       expect(stubs.containerHealthMonitor.recreateMissingContainers.called).to.be.false;
       const pruned = stubs.appTamperingDetectionService.recordEvent.getCalls().some((c) => c.args[1] === 'network_pruned');
@@ -2887,7 +2879,7 @@ describe('appReconciler tests', () => {
 
     it('defers (destroys nothing, records nothing) when docker cannot say whether the network exists', async () => {
       stubs.dockerService.dockerNetworkState.resolves('unknown');
-      await healPasses();
+      await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.appDockerForceRemove.called, 'an unreadable network is not a missing network').to.be.false;
       const pruned = stubs.appTamperingDetectionService.recordEvent.getCalls().some((c) => c.args[1] === 'network_pruned');
       expect(pruned, 'must not record a false network_pruned on a transient docker error').to.be.false;
@@ -2895,7 +2887,7 @@ describe('appReconciler tests', () => {
 
     it('paces heal attempts on its own durable ladder, not the crash-restart one', async () => {
       stubs.appsRuntimeState.networkHealWaitMs.resolves(30 * 1000); // the heal ladder says: not yet
-      await healPasses();
+      await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.appDockerForceRemove.called, 'no destructive action while backing off').to.be.false;
       expect(stubs.appsRuntimeState.setNetworkHealRemoval.called).to.be.false;
       expect(
@@ -2909,7 +2901,7 @@ describe('appReconciler tests', () => {
       // and the ladder is what stops the retries hammering - without them, no remove
       stubs.appsRuntimeState.setNetworkHealRemoval.rejects(new Error('db unavailable'));
 
-      await healPasses();
+      await appReconciler.reconcile('www_App');
 
       expect(stubs.dockerService.appDockerForceRemove.called, 'an unrecordable heal must not happen at all').to.be.false;
       const noted = stubs.log.error.getCalls().some((c) => /cannot record the network heal/.test(c.args[0]));
@@ -2918,7 +2910,7 @@ describe('appReconciler tests', () => {
 
     it('restores monitoring when the force-remove itself fails', async () => {
       stubs.dockerService.appDockerForceRemove.rejects(new Error('device or resource busy'));
-      await healPasses();
+      await appReconciler.reconcile('www_App');
       expect(
         stubs.appInspector.startAppMonitoring.calledWith('www_App'),
         'the container is still there: it must not be left unmonitored',
@@ -2928,7 +2920,7 @@ describe('appReconciler tests', () => {
 
     it('a recreate failure retries, records the diagnostics, and never uninstalls the app', async () => {
       stubs.containerHealthMonitor.recreateMissingContainers.rejects(new Error('host port still in use'));
-      await healPasses();
+      await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.appDockerForceRemove.called).to.be.true;
       expect(stubs.appUninstaller.removeAppLocally.called, 'a transient recreate failure must not uninstall').to.be.false;
       const failed = stubs.appTamperingDetectionService.recordEvent.getCalls().some((c) => c.args[1] === 'recreation_failed');
@@ -2942,13 +2934,12 @@ describe('appReconciler tests', () => {
       for (let i = 0; i < 8; i += 1) {
         // eslint-disable-next-line no-await-in-loop
         await appReconciler.reconcile('www_App');
-        clock.tick(61 * 1000);
       }
       expect(stubs.appUninstaller.removeAppLocally.called, 'never uninstalls, however long it stays broken').to.be.false;
       expect(
         stubs.containerHealthMonitor.recreateMissingContainers.callCount,
         'keeps trying (paced by its ladder) rather than parking in a terminal state',
-      ).to.be.at.least(6);
+      ).to.equal(8);
       // the durable tampering signal is recorded once per episode, not per attempt
       const detachedEvents = stubs.appTamperingDetectionService.recordEvent.getCalls().filter((c) => c.args[1] === 'network_detached').length;
       expect(detachedEvents, 'records network_detached once per episode, not per attempt').to.equal(1);
@@ -2998,26 +2989,6 @@ describe('appReconciler tests', () => {
     });
   });
 
-  describe('post-start attachment verification', () => {
-    it('re-checks a container shortly after starting it, instead of waiting for the hourly sweep', async () => {
-      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-      try {
-        await appReconciler.reconcile('www_App'); // stopped -> start
-        expect(stubs.dockerService.appDockerStart.calledOnce).to.be.true;
-        const inspectsAfterStart = stubs.dockerService.dockerContainerInspect.callCount;
-
-        clock.tick(30 * 1000); // the post-start verification pass
-        await new Promise((resolve) => { setImmediate(resolve); });
-
-        expect(
-          stubs.dockerService.dockerContainerInspect.callCount,
-          'the start is when a container can come up detached, so it must be looked at again',
-        ).to.be.above(inspectsAfterStart);
-      } finally {
-        clock.restore();
-      }
-    });
-  });
   // The reconcile pass's decision table for a synced component, one row per cell.
   describe('decision table for a synced component', () => {
     // lock, opinion, container, restart pending -> what the pass does, and whether
