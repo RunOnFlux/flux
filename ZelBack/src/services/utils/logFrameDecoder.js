@@ -54,6 +54,9 @@ class LogFrameDecoder {
    *
    *   `joinMidStream` says the read attached to a stream already in progress
    *   (see #newLine).
+   *
+   *   `onFrame(streamId, body)` is shown each whole frame, as docker sent it,
+   *   before it is read into a line; a frame it answers false to is skipped.
    */
   constructor(options = {}) {
     /** Bytes that are not yet a complete frame */
@@ -63,6 +66,7 @@ class LogFrameDecoder {
     this.maxLineLength = options.maxLineLength ?? Infinity;
     this.timestamped = options.timestamped ?? false;
     this.joinMidStream = options.joinMidStream ?? false;
+    this.onFrame = options.onFrame ?? null;
     /** The line being assembled on each stream, by the stream id in the header */
     this.lines = new Map();
     /** Lines ended and not yet handed over */
@@ -197,11 +201,14 @@ class LogFrameDecoder {
       // The body has not all arrived: leave the header with it, so the next
       // chunk resumes at a frame boundary rather than mid-body.
       if (offset + 8 + length > this.bytes.length) break;
-      const line = this.#lineOf(this.bytes[offset]);
+      const streamId = this.bytes[offset];
       let body = this.bytes.toString('utf8', offset + 8, offset + 8 + length);
-      if (this.timestamped) body = this.#ownStamp(line, body);
-      line.open = !body.endsWith('\n');
-      this.#take(line, body);
+      if (!this.onFrame || this.onFrame(streamId, body) !== false) {
+        const line = this.#lineOf(streamId);
+        if (this.timestamped) body = this.#ownStamp(line, body);
+        line.open = !body.endsWith('\n');
+        this.#take(line, body);
+      }
       offset += 8 + length;
     }
     this.bytes = offset ? this.bytes.subarray(offset) : this.bytes;

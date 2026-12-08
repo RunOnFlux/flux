@@ -181,6 +181,8 @@ function claimFeed(containerId) {
     feedId: null,
     queuedSeq: 0,
     recentSeq: 0,
+    // Set when the container had stopped before it was followed: tells the room it ended.
+    end: null,
   };
   feeds.set(containerId, feed);
   return feed;
@@ -289,7 +291,9 @@ async function openFeed(io, container, containerId, feed) {
   feed.recentSeq = source.seq;
   enqueue(source.lines, source.seq);
   feed.timer = setInterval(() => flush(io, containerId), BATCH_MS);
-  if (source.ended) ended();
+  // A container stopped before it was followed: its lines, then its end, once
+  // the viewer that opened the feed is subscribed.
+  if (source.ended) feed.end = ended;
 }
 
 /**
@@ -568,6 +572,7 @@ async function appLogsHandler(socket) {
 
       mine.feed.subscribers.add(mine);
       socket.emit('subscribed', { container: containerId });
+      mine.feed.end?.();
     } catch (error) {
       log.error(`appLogsHandler: ${nameOrId}: ${error.message}`);
       socket.emit('error', 'Error following logs.', nameOrId);

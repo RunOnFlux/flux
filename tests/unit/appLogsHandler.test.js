@@ -15,6 +15,23 @@ describe('appLogsHandler tests', () => {
   let container;
   let emitted;
 
+  // Docker's one-off read of the log's last record answers an empty log, so a
+  // feed holds what its stream sends from then on.
+  const docker = (found) => {
+    if (!found) return found;
+    found.logs.withArgs(sinon.match({ follow: false })).resolves(Buffer.alloc(0));
+    // eslint-disable-next-line no-param-reassign
+    found.inspect ??= sinon.stub().resolves({ State: { Running: true, StartedAt: '2027-01-15T08:00:01Z' } });
+    return found;
+  };
+  // The container is started again: a run that began after the one it was followed in.
+  const runsAgain = (c) => {
+    // eslint-disable-next-line no-param-reassign
+    c.inspect = sinon.stub().resolves({ State: { Running: true, StartedAt: '2027-01-15T08:00:09Z' } });
+  };
+  // The follow streams a container was asked for.
+  const streamsOf = (c) => c.logs.getCalls().filter((call) => call.args[0].follow).length;
+
   function frame(text, streamId = 1) {
     const body = Buffer.from(text, 'utf8');
     const header = Buffer.alloc(8);
@@ -84,7 +101,9 @@ describe('appLogsHandler tests', () => {
     getDockerContainerByIdOrName = sinon.stub().resolves(container);
     appLogsHandler = proxyquire('../../ZelBack/src/lib/socketIoHandlers/appLogsHandler', {
       '../../services/verificationHelper': { verifyPrivilege },
-      '../../services/dockerService': { getDockerContainerByIdOrName },
+      '../../services/dockerService': {
+        getDockerContainerByIdOrName: (...args) => getDockerContainerByIdOrName(...args).then(docker),
+      },
     });
   });
 
@@ -200,7 +219,7 @@ describe('appLogsHandler tests', () => {
       await subscribe(a);
       await subscribe(b);
 
-      expect(container.logs.callCount, 'a stream per viewer multiplies the daemon\'s work').to.equal(1);
+      expect(streamsOf(container), 'a stream per viewer multiplies the daemon\'s work').to.equal(1);
       expect(appLogsHandler.feeds.get('abc123').subscribers.size).to.equal(2);
     });
 
@@ -337,7 +356,7 @@ describe('appLogsHandler tests', () => {
       await subscribe(socket);
 
       expect(socket.emit.calledWith('subscribed', { container: 'abc123' }), 'a repeat is answered').to.be.true;
-      expect(container.logs.callCount, 'the daemon was asked twice for one container').to.equal(1);
+      expect(streamsOf(container), 'the daemon was asked twice for one container').to.equal(1);
       expect(appLogsHandler.feeds.get('abc123').subscribers.size).to.equal(1);
     });
 
@@ -646,7 +665,7 @@ describe('appLogsHandler tests', () => {
       answerDaemon();
       await settled;
 
-      expect(container.logs.callCount, 'the second viewer looked into the gap before the first had claimed it').to.equal(1);
+      expect(streamsOf(container), 'the second viewer looked into the gap before the first had claimed it').to.equal(1);
       expect(appLogsHandler.feeds.get('abc123').subscribers.size, 'both viewers hold the one feed').to.equal(2);
     });
 
@@ -688,7 +707,7 @@ describe('appLogsHandler tests', () => {
       const late = makeSocket('s3', nsp);
       appLogsHandler(late);
       await late.fire('subscribe', 'zelidauth', 'fluxcomp_myapp');
-      expect(container.logs.callCount, 'a second stream was opened').to.equal(1);
+      expect(streamsOf(container), 'a second stream was opened').to.equal(1);
 
       // The daemon sends the line down every stream it still has open.
       streams.forEach((stream) => stream.emit('data', frame('one-line\n')));
@@ -993,6 +1012,7 @@ describe('appLogsHandler tests', () => {
       appLogsHandler(first);
       await subscribe(first);
       streams[0].emit('end');
+      runsAgain(container);
 
       const second = makeSocket('s2', nsp);
       appLogsHandler(second);
@@ -1045,6 +1065,24 @@ describe('appLogsHandler tests', () => {
       return stream;
     };
 
+    it('hands a viewer of a container that stopped before it was followed its lines, then its end', async () => {
+      // A poll has read the stopped container's log to its end.
+      const polling = logFeed.read('abc123', docker(container), { position: null, lineCount: 100, maxLines: 5000 });
+      await until(() => container.logs.called);
+      logStream.emit('data', frame('2027-01-15T08:00:02Z last words\n'));
+      logStream.emit('end');
+      await polling;
+
+      const socket = makeSocket('s1', makeNamespace());
+      socket.emit.callsFake((event) => socket.received.push({ event }));
+      appLogsHandler(socket);
+      await subscribe(socket);
+
+      expect(socket.received.map((r) => r.event)).to.deep.equal(['subscribed', 'logs', 'ended']);
+      expect(socket.received[1].payload.lines.map((l) => l.slice(l.indexOf(' ') + 1))).to.deep.equal(['last words']);
+      expect(appLogsHandler.feeds.has('abc123'), 'the record goes with the end').to.be.false;
+    });
+
     it('follows another container once the one it had stopped', async () => {
       const socket = makeSocket('s1', makeNamespace());
       appLogsHandler(socket);
@@ -1064,6 +1102,7 @@ describe('appLogsHandler tests', () => {
 
       // And the container that stopped can be taken again, which is the dead
       // entry being replaced rather than merely ignored.
+      runsAgain(container);
       container.logs = sinon.stub().resolves(freshStream());
       getDockerContainerByIdOrName.resolves(container);
       await subscribe(socket);
@@ -1120,6 +1159,7 @@ describe('appLogsHandler tests', () => {
       logStream.emit('end');
       expect(appLogsHandler.feeds.has('abc123'), 'the container stopped').to.be.false;
 
+      runsAgain(container);
       container.logs = sinon.stub().resolves(freshStream());
       await subscribe(second);
       expect(appLogsHandler.feeds.has('abc123'), 'the other viewer reopened it').to.be.true;
@@ -1294,6 +1334,7 @@ describe('appLogsHandler tests', () => {
 
         // The container is started again - the same container, so the same id
         // and the same room - and a second viewer opens a feed for it.
+        runsAgain(container);
         const restarted = freshStream();
         container.logs = sinon.stub().resolves(restarted);
         const next = makeSocket('s2', nsp);
