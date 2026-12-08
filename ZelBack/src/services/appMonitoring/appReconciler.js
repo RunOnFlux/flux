@@ -435,10 +435,16 @@ async function passesActingOn(mainAppName, type) {
   await Promise.all(passes);
 }
 
+// An operation that has let an app go may have replaced the containers an
+// election decided, and its own stops raise no die event: every such component
+// of the app is passed again, with those deferred to the operation.
 operationRegistry.onReleased((mainAppName) => {
-  const identifiers = awaitingRelease.get(mainAppName);
-  if (!identifiers) return;
+  const identifiers = awaitingRelease.get(mainAppName) ?? new Set();
   awaitingRelease.delete(mainAppName);
+  controllerDesired.forEach((state, identifier) => {
+    if ((identifier.split('_')[1] || identifier) === mainAppName) identifiers.add(identifier);
+  });
+  if (!identifiers.size) return;
   // eslint-disable-next-line no-use-before-define
   setImmediate(() => identifiers.forEach((identifier) => enqueue(identifier)));
 });
