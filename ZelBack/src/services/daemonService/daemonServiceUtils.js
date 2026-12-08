@@ -491,6 +491,15 @@ function setConfigValue(parameter, value, options = {}) {
 }
 
 /**
+ * Removes a key from the configuration file's contents held in memory.
+ * @param {string} parameter Config key.
+ * @returns {void}
+ */
+function deleteConfigValue(parameter) {
+  fluxdConfig?.delete(parameter);
+}
+
+/**
  * The DaemonConfig object
  * @returns {daemonConfig.DaemonConfig}
  */
@@ -562,6 +571,7 @@ function setFluxdClient(testClient) {
 module.exports = {
   buildFluxdClient,
   createBackupFluxdConfig,
+  deleteConfigValue,
   executeCall,
   executeBatchCall,
   fluxdDataDir,
