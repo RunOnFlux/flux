@@ -132,6 +132,9 @@ const Checkpoint = Object.freeze({
   REINSTALL_BEFORE_UPDATE: 'reinstall:beforeUpdate',
   // A volume's image is allocated and not yet formatted. Keyed by the app's name.
   VOLUME_BEFORE_FORMAT: 'volume:beforeFormat',
+  // A volume's image is formatted and recorded, and not yet mounted. Keyed by the
+  // app's name.
+  VOLUME_BEFORE_MOUNT: 'volume:beforeMount',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',

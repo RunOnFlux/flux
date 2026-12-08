@@ -757,6 +757,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(mountingStatus));
       if (res.flush) res.flush();
     }
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_MOUNT, appName);
     const mounted = await serviceHelper.runCommand('mount', {
       runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, appDir],
     });
