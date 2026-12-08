@@ -29,7 +29,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId, restartFluxos, setNodeApiPort } from '../framework/container.js';
 import { setUpnpCapacity, upnpGatewayState } from '../framework/external-http-control.js';
 import { putBehindRouter } from '../framework/upnp-routers.js';
-import { waitFor, waitForBootSettled } from '../framework/wait.js';
+import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -91,11 +91,10 @@ describe('2023: a component an update adds and cannot install is installed later
         },
       },
     });
-    // the first boot writes userconfig.js; a node with an api port in it maps its
-    // ports through UPnP once it has verified its router
-    await waitForBootSettled(subject());
-    await setNodeApiPort(subject().container, API_PORT);
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
+    // a node with an api port in its userconfig.js maps its ports through UPnP once
+    // it has verified its router
+    await setNodeApiPort(subject().container, API_PORT);
     const afterId = subject().getLastEventId();
     await putBehindRouter(nodeIp, 'miniupnpd-2');
     await restartFluxos(subject().container);
