@@ -50,6 +50,12 @@ const HELD_RECORDS = 5000;
 /** How long docker has to deliver the log a feed is opened on, as for any docker request. */
 const REQUEST_TIMEOUT_MS = config.fluxapps.dockerRequestTimeoutMs;
 
+/**
+ * How long docker has to answer an inspect, or a follow request: it answers a
+ * follow request before it reads the log.
+ */
+const PROBE_TIMEOUT_MS = config.fluxapps.dockerProbeTimeoutMs;
+
 /** How long a feed outlives its last use: a read, or a follower letting it go. */
 const FEED_IDLE_MS = 5 * 60 * 1000;
 
@@ -141,7 +147,8 @@ function nameOf(streamId, body) {
  * @returns {Promise<string|null>} docker's State.StartedAt
  */
 function runOf(container) {
-  return container.inspect().then((info) => info?.State?.StartedAt ?? null, () => null);
+  return container.inspect({ abortSignal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+    .then((info) => info?.State?.StartedAt ?? null, () => null);
 }
 
 /**
@@ -178,9 +185,20 @@ async function lastRecord(container) {
  */
 async function attachStream(containerId, container, feed, from) {
   const { repeats, ...window } = from;
-  const stream = await container.logs({
-    follow: true, stdout: true, stderr: true, timestamps: true, ...window,
-  });
+  // Cancels the request only until docker answers it: the stream it answers
+  // with runs as long as it is followed.
+  const deadline = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+  const answer = new AbortController();
+  const unanswered = () => answer.abort(new Error(`docker did not answer for the log of ${containerId} within ${PROBE_TIMEOUT_MS} ms`));
+  deadline.addEventListener('abort', unanswered, { once: true });
+  let stream;
+  try {
+    stream = await container.logs({
+      follow: true, stdout: true, stderr: true, timestamps: true, ...window, abortSignal: answer.signal,
+    });
+  } finally {
+    deadline.removeEventListener('abort', unanswered);
+  }
   if (feed.closed) {
     stream.destroy();
     return;

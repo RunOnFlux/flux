@@ -70,7 +70,7 @@ describe('logFeed', () => {
 
   it('follows the container once, with the last entries for context, and hands a first reader the last lines', async () => {
     const first = await firstRead([line(1, 'a'), line(2, 'b'), line(1, 'c')], 2);
-    expect(follows()[0].args[0]).to.deep.equal({
+    expect(follows()[0].args[0]).to.deep.include({
       follow: true, stdout: true, stderr: true, timestamps: true, tail: logFeed.OPEN_ENTRIES,
     });
     expect(first.lines.map(textOf)).to.deep.equal(['b', 'c']);
@@ -179,6 +179,52 @@ describe('logFeed', () => {
     });
   });
 
+  describe('docker not answering', () => {
+    const PROBE_MS = 50;
+    // A request docker never answers: it fails only when it is cancelled.
+    const unanswered = (options) => new Promise((_resolve, reject) => {
+      options?.abortSignal?.addEventListener('abort', () => reject(options.abortSignal.reason));
+    });
+    const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+    beforeEach(() => {
+      logFeed = proxyquire('../../ZelBack/src/services/utils/logFeed', {
+        '../../lib/log': { error: sinon.stub() },
+        config: { fluxapps: { dockerProbeTimeoutMs: PROBE_MS, dockerRequestTimeoutMs: 120000 } },
+      });
+    });
+
+    it('opens the feed once docker has not said which run the container is on within its deadline', async () => {
+      container.inspect = sinon.stub().callsFake(unanswered);
+      const reading = firstRead([line(1, 'a')]);
+      const first = await reading;
+      expect(first.lines.map(textOf)).to.deep.equal(['a']);
+    });
+
+    it('refuses a read once docker has not answered the follow request within its deadline, and the next read opens afresh', async () => {
+      const answering = container.logs;
+      container.logs = sinon.stub().callsFake((options) => (options.follow ? unanswered(options) : answering(options)));
+      const refused = await logFeed.read('c1', container, { position: null, lineCount: 100, maxLines: 5000 })
+        .then(() => null, (error) => error);
+      expect(refused?.message).to.match(/did not answer/);
+      expect(logFeed.feeds.has('c1')).to.equal(false);
+
+      container.logs = answering;
+      const first = await firstRead([line(1, 'a')]);
+      expect(first.lines.map(textOf)).to.deep.equal(['a']);
+    });
+
+    it('does not cut a stream docker answered, however long it runs past the deadline', async () => {
+      const first = await firstRead([line(1, 'a')]);
+      await wait(PROBE_MS * 3);
+      expect(follows()[0].args[0].abortSignal.aborted).to.equal(false);
+      streams[0].write(line(1, 'b'));
+      await turn();
+      const next = await logFeed.read('c1', container, { position: first.position, lineCount: 100, maxLines: 5000 });
+      expect(next.lines.map(textOf)).to.deep.equal(['b']);
+    });
+  });
+
   it('hands a positioned reader every line after its position once, whatever the streams interleave', async () => {
     const first = await firstRead([line(1, 'a')]);
     streams[0].write(Buffer.concat([frame(1, `${STAMP} long-`), line(2, 'b'), frame(1, `${STAMP} line\n`)]));
@@ -262,7 +308,7 @@ describe('logFeed', () => {
       streams[1].write(Buffer.concat([line(1, 'a'), LATER(2, 'b'), NEXT(1, 'run2'), NEXT(1, 'run3')]));
       await stops(1);
       const next = await reading;
-      expect(follows()[1].args[0]).to.deep.equal({
+      expect(follows()[1].args[0]).to.deep.include({
         follow: true, stdout: true, stderr: true, timestamps: true, tail: logFeed.HELD_RECORDS,
       });
       expect(next.lines.map(textOf)).to.deep.equal(['run2', 'run3']);
