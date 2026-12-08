@@ -58,12 +58,12 @@ async function recordOnce(key, expireAt) {
  * The replay key of a request: its session key and nonce, held for twice the
  * freshness window after the request was signed.
  *
- * @param {{key: string, nonce: string, created: number}} replayKey - created in seconds
+ * @param {{key: string, nonce: string, issued: number}} replayKey - issued in ms
  * @param {number} windowMs
  * @returns {Promise<boolean>} false for a nonce already accepted
  */
-async function recordNonce({ key, nonce, created }, windowMs) {
-  return recordOnce(`nonce ${key} ${nonce}`, created * 1000 + 2 * windowMs);
+async function recordNonce({ key, nonce, issued }, windowMs) {
+  return recordOnce(`nonce ${key} ${nonce}`, issued + 2 * windowMs);
 }
 
 /**

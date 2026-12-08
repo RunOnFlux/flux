@@ -21,20 +21,20 @@ describe('session grant stores', () => {
   });
 
   it('accepts a nonce once, and refuses it again for the same key', async () => {
-    const key = { key: 'K1', nonce: 'N1', created: 1_700_000_000 };
+    const key = { key: 'K1', nonce: 'N1', issued: 1_700_000_000_000 };
     expect(await sessionStores.recordNonce(key, WINDOW)).to.equal(true);
     expect(await sessionStores.recordNonce(key, WINDOW)).to.equal(false);
     expect(await sessionStores.recordNonce({ ...key, key: 'K2' }, WINDOW)).to.equal(true);
   });
 
   it('accepts one of two copies of a request arriving together', async () => {
-    const key = { key: 'K1', nonce: 'N2', created: 1_700_000_000 };
+    const key = { key: 'K1', nonce: 'N2', issued: 1_700_000_000_000 };
     const answers = await Promise.all(Array.from({ length: 8 }, () => sessionStores.recordNonce(key, WINDOW)));
     expect(answers.filter(Boolean)).to.have.length(1);
   });
 
   it('holds a nonce for twice the window after its request was signed, and an approval until it expires', async () => {
-    await sessionStores.recordNonce({ key: 'K', nonce: 'N', created: 1_700_000_000 }, WINDOW);
+    await sessionStores.recordNonce({ key: 'K', nonce: 'N', issued: 1_700_000_000_000 }, WINDOW);
     await sessionStores.recordApproval({ fluxid: 'T', id: 'A', expires: 1_700_000_900_000 });
     const rows = await local().collection(config.database.local.collections.sessionReplay).find().sort({ _id: 1 }).toArray();
     expect(rows.map((r) => [r._id, r.expireAt.getTime()])).to.deep.equal([
