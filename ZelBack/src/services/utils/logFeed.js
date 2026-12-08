@@ -335,8 +335,9 @@ function openFeed(containerId, container) {
     following: null,
     // The names of the last records taken, in docker's order.
     held: [],
-    // The number of the last line before records docker discarded unread.
-    lostAfter: 0,
+    // The number of the last line before records docker discarded unread; -1
+    // while none were.
+    lostAfter: -1,
     // Whether the log held more than the feed opened with.
     cut: false,
     // The characters cut from each line held that was cut, by its number.

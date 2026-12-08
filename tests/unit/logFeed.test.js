@@ -102,6 +102,15 @@ describe('logFeed', () => {
     expect(first.truncated).to.equal(false);
   });
 
+  it('hands a reader whose first read was empty the lines written since, and says nothing was skipped', async () => {
+    const first = await firstRead([]);
+    streams[0].write(Buffer.concat([line(1, 'a'), line(2, 'b')]));
+    await turn();
+    const next = await logFeed.read('c1', container, { position: first.position, lineCount: 100, maxLines: 5000 });
+    expect(next.lines.map(textOf)).to.deep.equal(['a', 'b']);
+    expect(next.skipped).to.equal(false);
+  });
+
   it('says a first read was cut when the log held more than the feed opened with, and not when it held less', async () => {
     const full = await firstRead(Array.from({ length: logFeed.OPEN_ENTRIES }, (_v, i) => line(1, `L${i}`)), 6000);
     expect(full.lines).to.have.lengthOf(logFeed.OPEN_ENTRIES);
