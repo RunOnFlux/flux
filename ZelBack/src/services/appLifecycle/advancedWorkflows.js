@@ -1725,6 +1725,7 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
 
       await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
 
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
       // Register component
       log.warn(`Continuing Hard Redeployment of component ${fullComponentName}...`);
       const outcome = await appInstaller.registerAppLocally(appSpecifications, componentSpec, res, false, { parent: op, imagePulled: true });
