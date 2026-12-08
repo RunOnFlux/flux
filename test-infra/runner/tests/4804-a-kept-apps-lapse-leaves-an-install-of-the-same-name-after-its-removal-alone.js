@@ -1,6 +1,6 @@
 /*
- * Boot keeps an app until this node's location record of it lapses, and removes it
- * then if the node has not announced it. The app's uninstall ends that hold: an
+ * Boot keeps an app until 15 s before this node's location record of it lapses, and
+ * removes it then if the node has not announced it. The app's uninstall ends that hold: an
  * install of the same name afterwards is another app, and the earlier record's
  * lapse leaves it alone.
  *
@@ -10,7 +10,7 @@
  * before it takes the lock a removal waits on: an announcement that waits past the
  * lapse, as one waiting on the node's placements or its address does. Boot keeps
  * both apps; the reinstalled app is uninstalled and installed again on the holder,
- * unannounced, before its earlier record lapses.
+ * unannounced, before its earlier hold ends.
  *
  * The other app is the canary: kept by the same boot and left alone, its record
  * lapses a few seconds after the reinstalled app's, and it is removed.
@@ -38,6 +38,8 @@ const HOLDER = 1;
 const BOOT_DEADLINE_MS = 180000;
 // From FluxOS's release: after boot has decided, with room for a removal and an install.
 const REINSTALLED_LAPSES_AFTER_MS = BOOT_DEADLINE_MS + 150000;
+// A kept app's hold ends this long before its record lapses (bootKeptApps.LAPSE_MARGIN_MS).
+const HOLD_MARGIN_MS = 15000;
 const CANARY_LAPSES_AFTER_MS = REINSTALLED_LAPSES_AFTER_MS + 5000;
 const CYCLE = 'apps:beforeAnnouncementCycle';
 
@@ -70,7 +72,7 @@ describe('a kept app\'s lapse leaves a reinstall alone', function () {
   let holderDb;
   let anchor;
   let settled;
-  let reinstalledLapsesAt;
+  let reinstalledHoldEndsAt;
   let reinstalledAt;
   let reinstallMark;
 
@@ -101,7 +103,7 @@ describe('a kept app\'s lapse leaves a reinstall alone', function () {
       if (stopped.exitCode !== 0) throw new Error(`could not stop ${appName}: ${stopped.output}`);
     }
     await patchConfigAtNextStart(holder.container, { testCheckpointsHeldAtStart: [CYCLE] });
-    reinstalledLapsesAt = Date.now() + REINSTALLED_LAPSES_AFTER_MS;
+    reinstalledHoldEndsAt = Date.now() + REINSTALLED_LAPSES_AFTER_MS - HOLD_MARGIN_MS;
     if (await holderDb.extendAppLocation(reinstalledApp, holder.ip, REINSTALLED_LAPSES_AFTER_MS) < 1) throw new Error('the holder has no record of the reinstalled app');
     if (await holderDb.extendAppLocation(canaryApp, holder.ip, CANARY_LAPSES_AFTER_MS) < 1) throw new Error('the holder has no record of the canary app');
     anchor = holder.getLastEventId();
@@ -117,8 +119,8 @@ describe('a kept app\'s lapse leaves a reinstall alone', function () {
     reinstallMark = holder.getLastEventId();
     await installSeededOnNodes(env, apps[reinstalledApp], [HOLDER], { timeout: 120000 });
     reinstalledAt = Date.now();
-    if (reinstalledAt >= reinstalledLapsesAt) {
-      throw new Error(`the reinstall finished ${reinstalledAt - reinstalledLapsesAt} ms after the earlier record lapsed`);
+    if (reinstalledAt >= reinstalledHoldEndsAt) {
+      throw new Error(`the reinstall finished ${reinstalledAt - reinstalledHoldEndsAt} ms after the earlier hold ended`);
     }
   });
 

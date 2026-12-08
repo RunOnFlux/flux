@@ -1,8 +1,9 @@
 /*
  * Boot keeps an app because this node's location record of it is unexpired, and the
  * network stops counting the app here when that record lapses. An app boot kept that
- * this node has not announced by then is held as departing at once - never started -
- * and removed, and its removal is announced, so no peer goes on counting it here.
+ * this node has not announced 15 s before then is held as departing at once - never
+ * started - and removed, and its removal is announced, so no peer goes on counting it
+ * here.
  *
  * The holder's FluxOS is killed and held, both apps' containers are stopped, and its
  * own records are set to lapse at chosen times: the lapsing app's just after boot's

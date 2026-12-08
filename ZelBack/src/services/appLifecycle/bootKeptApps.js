@@ -52,6 +52,16 @@ async function lapse(appName, hold) {
 }
 
 /**
+ * Whether a location record lapsing at `lapsesAt` leaves time to announce its app:
+ * one that lapses within LAPSE_MARGIN_MS is as good as lapsed.
+ * @param {number} lapsesAt Epoch ms; 0 for no unexpired record.
+ * @returns {boolean}
+ */
+function outlastsMargin(lapsesAt) {
+  return lapsesAt - LAPSE_MARGIN_MS > Date.now();
+}
+
+/**
  * Holds an app boot kept until LAPSE_MARGIN_MS before its location record lapses.
  * @param {string} appName
  * @param {symbol} hold The hold boot decided the app under.
@@ -74,6 +84,7 @@ function announced(appNames) {
 
 module.exports = {
   LAPSE_MARGIN_MS,
+  outlastsMargin,
   keep,
   announced,
   removeAppBootMayNotStart,

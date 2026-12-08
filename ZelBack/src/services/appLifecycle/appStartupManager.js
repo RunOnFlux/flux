@@ -168,7 +168,7 @@ async function readLocationBefore(appName, localSocketAddr, deadline) {
 async function confirmHeldApp(appName, componentsToStart, localSocketAddr, hold, deadline) {
   const isHeld = () => globalState.unconfirmedApps.get(appName) === hold;
   const lapsesAt = await readLocationBefore(appName, localSocketAddr, deadline);
-  const valid = lapsesAt > 0;
+  const valid = bootKeptApps.outlastsMargin(lapsesAt);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_LOCATION_DECISION, appName);
   // Nothing awaits between this check and the decision below, so the hold cannot
   // end in between.
@@ -184,7 +184,7 @@ async function confirmHeldApp(appName, componentsToStart, localSocketAddr, hold,
     startAtBoot(appName, componentsToStart, lapsesAt, hold);
     return false;
   }
-  log.warn(`appStartupManager - App ${appName}: no valid location record for this node (${localSocketAddr}), removing it once boot has decided`);
+  log.warn(`appStartupManager - App ${appName}: no location record for this node (${localSocketAddr}) that lasts long enough to announce it, removing it once boot has decided`);
   globalState.departingApps.enter(appName);
   globalState.unconfirmedApps.delete(appName);
   return true;
@@ -316,9 +316,10 @@ async function reconcileAppsOnBoot(localSocketAddr, leaving = []) {
         // eslint-disable-next-line no-continue
         continue;
       }
-      if (!lapsesAt) {
-        // placed elsewhere while this node was down: never started, and removed once boot has decided
-        log.warn(`appStartupManager - App ${appName}: no valid location record for this node (${localSocketAddr}), removing it once boot has decided`);
+      if (!bootKeptApps.outlastsMargin(lapsesAt)) {
+        // placed elsewhere while this node was down, or about to be: never started,
+        // and removed once boot has decided
+        log.warn(`appStartupManager - App ${appName}: no location record for this node (${localSocketAddr}) that lasts long enough to announce it, removing it once boot has decided`);
         globalState.departingApps.enter(appName);
         leaving.push(appName);
         // eslint-disable-next-line no-continue

@@ -437,6 +437,18 @@ describe('appStartupManager tests', () => {
         }
       });
 
+      it('is decided for removal once its record reads as lapsing too soon to announce it, never started', async () => {
+        dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt: new Date(Date.now() + 10000) }]);
+
+        const results = await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
+
+        expect(results.appsLeaving).to.deep.equal(['AppA']);
+        expect(globalStateStub.departingApps.has('AppA'), 'not held as departing').to.equal(true);
+        expect(appReconcilerStub.enqueue.called, 'an app whose record lapses within the margin was started').to.equal(false);
+        expect(bootKeptAppsStub.keep.called, 'an app whose record lapses within the margin was kept').to.equal(false);
+        globalStateStub.departingApps.leave('AppA');
+      });
+
       it('is decided for removal once its record reads expired: held as departing in place of its hold', async () => {
         dbHelperStub.findInDatabase.onThirdCall().resolves([]);
 
@@ -818,6 +830,19 @@ describe('appStartupManager tests', () => {
           sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
           expect(globalStateStub.departingApps.has('AppA')).to.equal(false);
           expect(appReconcilerStub.enqueue.called, 'an app with no valid location was started').to.equal(false);
+        });
+
+        it('is removed, never started, when its record lapses too soon to announce it', async () => {
+          dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
+          registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
+          dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip ? [{ expireAt: new Date(Date.now() + 10000) }] : [{ name: 'AppA' }]));
+
+          expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
+          await removalsRun();
+
+          sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
+          expect(appReconcilerStub.enqueue.called, 'an app whose record lapses within the margin was started').to.equal(false);
+          expect(bootKeptAppsStub.keep.called, 'an app whose record lapses within the margin was kept').to.equal(false);
         });
 
         it('stays held as departing while its removal runs past the removal deadline, until the removal ends', async () => {
