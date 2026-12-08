@@ -179,6 +179,9 @@ const Checkpoint = Object.freeze({
   // This node finds an address with location rows the node list does not hold,
   // and has not yet evicted it. Keyed by the address.
   LOCATIONS_BEFORE_EVICTION: 'locations:beforeEviction',
+  // Boot is about to read this node's location record of an app it found stopped,
+  // on its first read or a read again. Keyed by app name.
+  BOOT_BEFORE_LOCATION_READ: 'boot:beforeLocationRead',
   // Boot has read the location record of an app it held unconfirmed, and has not
   // yet released the app or acted on the answer. Keyed by app name.
   BOOT_BEFORE_LOCATION_DECISION: 'boot:beforeLocationDecision',

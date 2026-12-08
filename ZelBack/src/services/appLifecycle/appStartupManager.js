@@ -145,6 +145,8 @@ async function readLocationBefore(appName, localSocketAddr, deadline) {
     // eslint-disable-next-line no-await-in-loop
     await serviceHelper.delay(waitMs);
     // eslint-disable-next-line no-await-in-loop
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_LOCATION_READ, appName);
+    // eslint-disable-next-line no-await-in-loop
     const lapsesAt = await appLocationLapsesAt(appName, localSocketAddr);
     if (lapsesAt !== null) return lapsesAt;
     log.warn(`appStartupManager - App ${appName}: its location record could not be read, reading it again`);
@@ -299,6 +301,8 @@ async function reconcileAppsOnBoot(localSocketAddr, leaving = []) {
       // Whether the app still has a valid location record for this node. Once the
       // node was offline longer than the TTL (~7 minutes after sigterm), the record
       // expired and the app was respawned elsewhere.
+      // eslint-disable-next-line no-await-in-loop
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_LOCATION_READ, appName);
       // eslint-disable-next-line no-await-in-loop
       const lapsesAt = await appLocationLapsesAt(appName, localSocketAddr);
       if (lapsesAt === null) {
