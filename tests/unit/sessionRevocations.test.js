@@ -7,6 +7,7 @@ const sessionRevocations = require('../../ZelBack/src/services/sessionGrants/ses
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
 const sessionLog = require('../../ZelBack/src/services/sessionGrants/sessionLog');
 const fluxCommunicationMessagesSender = require('../../ZelBack/src/services/fluxCommunicationMessagesSender');
+const globalState = require('../../ZelBack/src/services/utils/globalState');
 
 describe('session revocations', () => {
   let owner;
@@ -87,13 +88,45 @@ describe('session revocations', () => {
     });
   });
 
+  const response = () => {
+    const res = { statusCode: 200, body: null };
+    res.status = (code) => { res.statusCode = code; return res; };
+    res.json = (body) => { res.body = body; return res; };
+    return res;
+  };
+
+  describe('GET /session/revocation/:fluxid', () => {
+    beforeEach(() => {
+      sinon.stub(globalState, 'isSyncStreamComplete').withArgs('sessionrevocations').returns(true);
+    });
+
+    it('answers the latest grant revocation this node holds for the Flux ID, line and signature', async () => {
+      const signed = grantRevocation();
+      sinon.stub(sessionStores, 'grantRevocation').withArgs(owner.address).resolves(signed);
+      const res = response();
+      await sessionRevocations.getGrantRevocation({ params: { fluxid: owner.address } }, res);
+      expect(res.body).to.deep.equal({ status: 'success', data: signed });
+    });
+
+    it('answers null for a Flux ID this node holds no revocation for', async () => {
+      sinon.stub(sessionStores, 'grantRevocation').resolves(null);
+      const res = response();
+      await sessionRevocations.getGrantRevocation({ params: { fluxid: other.address } }, res);
+      expect(res.body).to.deep.equal({ status: 'success', data: null });
+    });
+
+    it('answers 503 while this node is still taking revocations from its peers, and reads nothing', async () => {
+      globalState.isSyncStreamComplete.withArgs('sessionrevocations').returns(false);
+      sinon.stub(sessionStores, 'grantRevocation').resolves(null);
+      const res = response();
+      await sessionRevocations.getGrantRevocation({ params: { fluxid: owner.address } }, res);
+      expect(res.statusCode).to.equal(503);
+      expect(res.body.data.message).to.equal('This node does not yet hold every session revocation');
+      sinon.assert.notCalled(sessionStores.grantRevocation);
+    });
+  });
+
   describe('POST /session/revoke', () => {
-    const response = () => {
-      const res = { statusCode: 200, body: null };
-      res.status = (code) => { res.statusCode = code; return res; };
-      res.json = (body) => { res.body = body; return res; };
-      return res;
-    };
 
     beforeEach(() => {
       sinon.stub(fluxCommunicationMessagesSender, 'broadcastMessageToAll').resolves({});

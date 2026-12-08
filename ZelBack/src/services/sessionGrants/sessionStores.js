@@ -88,6 +88,17 @@ async function revocationCutoff(fluxid) {
 }
 
 /**
+ * The latest grant revocation a Flux ID has signed, as it was received.
+ *
+ * @param {string} fluxid
+ * @returns {Promise<{line: string, sig: string}|null>}
+ */
+async function grantRevocation(fluxid) {
+  const row = await revocations().findOne({ _id: `grant ${fluxid}` }, { projection: { _id: 0, line: 1, sig: 1 } });
+  return row ? { line: row.line, sig: row.sig } : null;
+}
+
+/**
  * Record a grant cutoff, keeping the later of it and any held.
  *
  * @param {string} fluxid
@@ -147,6 +158,7 @@ async function recordDelegationRevocation(owner, id, expires, { line, sig }) {
 }
 
 module.exports = {
+  grantRevocation,
   isDelegationRevoked,
   recordApproval,
   recordDelegationRevocation,
