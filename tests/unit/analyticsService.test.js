@@ -18,7 +18,6 @@ describe('analytics service', () => {
 
   let analytics;
   let post;
-  let verifyPrivilege;
   let collateral;
   let signature;
   let clock;
@@ -26,14 +25,12 @@ describe('analytics service', () => {
   beforeEach(() => {
     clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     post = sinon.stub().resolves({ data: { accepted: 1 } });
-    verifyPrivilege = sinon.stub().resolves(false);
     collateral = sinon.stub().resolves({ txhash: TXHASH, txindex: 0 });
     signature = sinon.stub().callsFake(async (line) => signLine(line, nodeKey));
     analytics = proxyquire('../../ZelBack/src/services/analyticsService', {
       config: { analytics: { url: 'https://audit.test' }, network: 'mainnet' },
       axios: { post },
       './generalService': { obtainNodeCollateralInformation: collateral },
-      './verificationHelper': { verifyPrivilege },
       './utils/fluxBroadcastHelper': { getFluxMessageSignature: signature },
       './fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves('203.0.113.7:16127') },
       './utils/apiSocket': { socketPath: () => null, callerAddress: () => '198.51.100.5' },
@@ -53,13 +50,16 @@ describe('analytics service', () => {
     }
   };
 
-  /** Run a request through the middleware and finish it. */
-  async function request({ sessionCaller, zelidauth, url = '/apps/appstart/web' } = {}) {
+  /** Run a request through the middleware, then the router's verdict, then finish it. */
+  async function request({
+    sessionCaller, zelidauth, admittedAs, url = '/apps/appstart/web',
+  } = {}) {
     const req = { originalUrl: url, method: 'GET', headers: zelidauth ? { zelidauth } : {} };
-    if (sessionCaller) req.sessionCaller = sessionCaller;
     const res = new EventEmitter();
     res.statusCode = 200;
     analytics.analyticsMiddleware(req, res, () => {});
+    if (sessionCaller) req.sessionCaller = sessionCaller;
+    if (admittedAs) req.admittedAs = admittedAs;
     res.emit('finish');
     await settle();
   }
@@ -96,8 +96,7 @@ describe('analytics service', () => {
   });
 
   it('sends no caller credential to the audit service', async () => {
-    verifyPrivilege.resolves(true);
-    await request({ zelidauth: legacyLogin });
+    await request({ zelidauth: legacyLogin, admittedAs: 'user' });
     await analytics.flushEvents();
 
     const [batch] = await posted();
@@ -105,26 +104,30 @@ describe('analytics service', () => {
     expect(JSON.stringify(batch.events)).to.not.include('phrase');
   });
 
-  it('reports a zelidauth call under its Flux ID once this node verifies the login', async () => {
-    verifyPrivilege.withArgs('user', legacyLogin).resolves(true);
-    await request({ zelidauth: legacyLogin });
+  it('reports a zelidauth call under its Flux ID once the router admitted the login', async () => {
+    await request({ zelidauth: legacyLogin, admittedAs: 'appowner' });
     await analytics.flushEvents();
 
     const [batch] = await posted();
     expect(batch.events.map((e) => e.zelid)).to.deep.equal([legacyUser]);
   });
 
-  it('reports nothing for a zelidauth login this node does not verify', async () => {
+  it('reports nothing for a zelidauth login the router did not admit', async () => {
     await request({ zelidauth: legacyLogin });
     await analytics.flushEvents();
     expect(post.called).to.equal(false);
   });
 
-  it('reports nothing for a call that carries no credential', async () => {
-    await request();
+  it('reports nothing for a call the router admitted as a Flux node', async () => {
+    await request({ zelidauth: legacyLogin, admittedAs: 'fluxnode' });
     await analytics.flushEvents();
     expect(post.called).to.equal(false);
-    expect(verifyPrivilege.called).to.equal(false);
+  });
+
+  it('reports nothing for a call that carries no credential', async () => {
+    await request({ admittedAs: 'user' });
+    await analytics.flushEvents();
+    expect(post.called).to.equal(false);
   });
 
   it('reports a terminal session under the Flux ID it was opened as', async () => {
