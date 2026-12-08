@@ -58,6 +58,14 @@ describe('session grant stores', () => {
     expect(row.receivedAt).to.be.instanceOf(Date);
   });
 
+  it('answers a Flux ID\'s latest grant revocation as it was received, and null for one it holds none for', async () => {
+    expect(await sessionStores.grantRevocation('F')).to.equal(null);
+    await sessionStores.recordGrantRevocation('F', 1000, signed('at 1000'));
+    await sessionStores.recordGrantRevocation('F', 2000, signed('at 2000'));
+    expect(await sessionStores.grantRevocation('F')).to.deep.equal(signed('at 2000'));
+    expect(await sessionStores.grantRevocation('G')).to.equal(null);
+  });
+
   it('records a delegation revocation once and answers it until it expires', async () => {
     expect(await sessionStores.isDelegationRevoked('O', 'D')).to.equal(false);
     expect(await sessionStores.recordDelegationRevocation('O', 'D', 5000, signed('revoke D'))).to.equal(true);
