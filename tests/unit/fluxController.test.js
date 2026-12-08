@@ -403,4 +403,66 @@ describe('fluxController tests', () => {
       'the loop swallowed a fault the node restarts for',
     ).to.eventually.be.rejectedWith('the runner gave up');
   });
+
+  describe('wake', () => {
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers();
+    });
+
+    afterEach(async () => {
+      clock.restore();
+    });
+
+    it('runs the next iteration at once instead of after its wait', async () => {
+      const fc = new FluxController();
+      let runs = 0;
+      fc.startLoop(async () => { runs += 1; return 60_000; });
+      await clock.tickAsync(0);
+      expect(runs).to.equal(1);
+
+      fc.wake();
+      await clock.tickAsync(0);
+
+      expect(runs).to.equal(2);
+      await clock.tickAsync(59_999);
+      expect(runs).to.equal(2);
+      await clock.tickAsync(1);
+      expect(runs).to.equal(3);
+      await fc.abort();
+    });
+
+    it('called while an iteration runs, makes the wait after it nothing', async () => {
+      const fc = new FluxController();
+      let runs = 0;
+      let release;
+      fc.startLoop(async () => {
+        runs += 1;
+        if (runs === 1) await new Promise((resolve) => { release = resolve; });
+        return 60_000;
+      });
+      await clock.tickAsync(0);
+
+      fc.wake();
+      release();
+      await clock.tickAsync(0);
+
+      expect(runs).to.equal(2);
+      await fc.abort();
+    });
+
+    it('does nothing to a loop that is not running', async () => {
+      const fc = new FluxController();
+      let runs = 0;
+      fc.startLoop(async () => { runs += 1; return 60_000; });
+      await clock.tickAsync(0);
+      await fc.abort();
+
+      fc.wake();
+      await clock.tickAsync(60_000);
+
+      expect(runs).to.equal(1);
+    });
+  });
 });

@@ -329,6 +329,23 @@ describe('daemonConfig tests', () => {
     sinon.assert.calledOnceWithExactly(writeStub, '/home/testuser/.flux/flux.conf', fluxdConfigs.withMultivalueOptionOverwritten);
   });
 
+  it('removes every line that sets a key, and leaves the rest as written', async () => {
+    setPlatform('linux');
+    sinon.stub(fs, 'stat').resolves({ found: true });
+    sinon.stub(fs, 'readFile').resolves('rpcuser=user\naddnode=1.2.3.4\n# a comment\naddnode=5.6.7.8\nlisten=1\n');
+    const writeStub = sinon.stub(fs, 'writeFile').resolves();
+
+    const dc = new DaemonConfig();
+    await dc.resolvePaths();
+    await dc.parseConfig();
+
+    dc.delete('addnode');
+    await dc.write();
+
+    expect(dc.get('addnode')).to.equal(undefined);
+    sinon.assert.calledOnceWithExactly(writeStub, '/home/testuser/.flux/flux.conf', 'rpcuser=user\n# a comment\nlisten=1\n');
+  });
+
   it('should not add array item if it already exists', async () => {
     const optionName = 'addnode';
     const optionvalue = '202.61.236.202';

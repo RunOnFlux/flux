@@ -293,6 +293,23 @@ describe('daemonServiceMiscRpcs tests', () => {
       }
     });
 
+    it('reads fluxd\'s height when asked to, as a poll does', async () => {
+      const listener = sinon.stub();
+      const stop = daemonServiceMiscRpcs.onDaemonHeight(listener);
+      try {
+        daemonServiceBlockchainRpcsStub.resolves({ status: 'success', data: { blocks: 123458, headers: 123458 } });
+
+        await daemonServiceMiscRpcs.refreshDaemonHeight();
+        await new Promise((resolve) => { setImmediate(resolve); });
+
+        expect(daemonServiceMiscRpcs.getCurrentDaemonHeight()).to.equal(123458);
+        sinon.assert.calledOnceWithExactly(listener, 123458);
+      } finally {
+        stop();
+        daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
+      }
+    });
+
     it('logs a height listener that fails and keeps polling', async () => {
       const logError = sinon.stub(log, 'error');
       const stop = daemonServiceMiscRpcs.onDaemonHeight(() => Promise.reject(new Error('listener failed')));

@@ -131,6 +131,11 @@ class NetworkStateManager extends EventEmitter {
   #boundEventHandler = null;
 
   /**
+   * Whether a block that arrived inside the fetch interval waits for it to end
+   */
+  #fetchDeferred = false;
+
+  /**
    * Until we get onto NodeJS > 17.0.0 - we need this. I.e. we have no
    * structured clone
    */
@@ -664,13 +669,20 @@ class NetworkStateManager extends EventEmitter {
 
   #startEventEmitter() {
     const handler = async (blockHeight) => {
+      // A block inside the fetch interval is read when the interval ends: dropped,
+      // it would leave this node on the list before it until the next block.
       if (!this.canFetch) {
+        if (this.#fetchDeferred) return;
         log.info(
-          'Throttling networkUpdate - using cached nodelist '
-          + `(${this.nodeCount} nodes). Next call allowed in ${this.remainingFetchSeconds}s`,
+          `Block ${blockHeight} inside the fetch interval - node list read `
+          + `in ${this.remainingFetchSeconds}s`,
         );
-
-        return;
+        this.#fetchDeferred = true;
+        const woke = await this.#controller
+          .sleep(NetworkStateManager.#minFetchIntervalMs - this.lastFetchElapsedMs)
+          .then(() => true, () => false);
+        this.#fetchDeferred = false;
+        if (!woke) return;
       }
 
       if (this.#fetchQueued) {

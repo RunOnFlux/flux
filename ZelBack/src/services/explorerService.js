@@ -39,6 +39,8 @@ const appsMessagesCollection = config.database.appsglobal.collections.appsMessag
 // stop cancels the wait and, once the step in flight has finished, runs nothing
 // more. One loop at a time: a start while one runs or stops is refused.
 const processor = new FluxController();
+// A new height is a block to process now, not at the next poll.
+daemonServiceMiscRpcs.onDaemonHeight(() => processor.wake());
 let nextStep = null;
 let zelAppSpecsMigrationDone = false;
 let explorerReadyEmitted = false;
