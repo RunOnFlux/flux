@@ -113,6 +113,63 @@ describe('logFeed', () => {
     expect(short.truncated).to.equal(false);
   });
 
+  describe('a stream that does not deliver the log', () => {
+    // A read that has not had the log docker held is refused, not answered with part of it.
+    async function refusal(reading) {
+      return reading.then(() => null, (error) => error);
+    }
+
+    it('refuses a read once docker\'s deadline passes, and lets the feed go', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        container.last = line(1, 'never sent');
+        const refused = refusal(logFeed.read('c1', container, { position: null, lineCount: 100, maxLines: 5000 }));
+        await opened(0);
+        streams[0].write(line(1, 'a'));
+        await turn();
+        clock.tick(119999);
+        await turn();
+        expect(logFeed.feeds.has('c1'), 'let go before docker\'s deadline').to.equal(true);
+        clock.tick(1);
+        expect((await refused)?.message).to.match(/did not deliver/);
+        expect(logFeed.feeds.has('c1')).to.equal(false);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('refuses a read whose stream closes without ending, and lets the feed go', async () => {
+      container.last = line(1, 'never sent');
+      const refused = refusal(logFeed.read('c1', container, { position: null, lineCount: 100, maxLines: 5000 }));
+      await opened(0);
+      streams[0].write(line(1, 'a'));
+      await turn();
+      streams[0].destroy();
+      expect((await refused)?.message).to.match(/without ending/);
+      expect(logFeed.feeds.has('c1')).to.equal(false);
+    });
+
+    it('refuses a read whose stream fails', async () => {
+      container.last = line(1, 'never sent');
+      const refused = refusal(logFeed.read('c1', container, { position: null, lineCount: 100, maxLines: 5000 }));
+      await opened(0);
+      streams[0].destroy(new Error('daemon went away'));
+      expect((await refused)?.message).to.equal('daemon went away');
+      expect(logFeed.feeds.has('c1')).to.equal(false);
+    });
+
+    it('tells a follower a stream that closes without ending once it has the log', async () => {
+      const got = [];
+      await firstRead([line(1, 'a')]);
+      const following = logFeed.follow('c1', container, { last: 1, onLines: () => {}, onError: (error) => got.push(error.message) });
+      await following.ready;
+      streams[0].destroy();
+      await turn();
+      expect(got).to.have.lengthOf(1);
+      expect(logFeed.feeds.has('c1')).to.equal(false);
+    });
+  });
+
   it('hands a positioned reader every line after its position once, whatever the streams interleave', async () => {
     const first = await firstRead([line(1, 'a')]);
     streams[0].write(Buffer.concat([frame(1, `${STAMP} long-`), line(2, 'b'), frame(1, `${STAMP} line\n`)]));
@@ -184,20 +241,20 @@ describe('logFeed', () => {
       expect(follows(), 'no stream opens while the container has not run again').to.have.lengthOf(1);
     });
 
-    it('goes on into every run since, from the last record held, each record once, the container running or not', async () => {
+    it('goes on into every run since, on the log\'s last records, each record once, the container running or not', async () => {
       const first = await firstRead([line(1, 'a'), LATER(2, 'b')]);
       await stops(0);
-      // Two runs since, the second already stopped: the log from b's stamp repeats
-      // b and a stdout record stamped no earlier but written before it.
+      // Two runs since, the second already stopped: the log's last records repeat
+      // the stopped run's ahead of the new ones.
       container.run = '2027-01-15T08:00:30Z';
       container.last = NEXT(1, 'run3');
       const reading = logFeed.read('c1', container, { position: first.position, lineCount: 100, maxLines: 5000 });
       await opened(1);
-      streams[1].write(Buffer.concat([LATER(2, 'b'), NEXT(1, 'run2'), NEXT(1, 'run3')]));
+      streams[1].write(Buffer.concat([line(1, 'a'), LATER(2, 'b'), NEXT(1, 'run2'), NEXT(1, 'run3')]));
       await stops(1);
       const next = await reading;
       expect(follows()[1].args[0]).to.deep.equal({
-        follow: true, stdout: true, stderr: true, timestamps: true, since: '1800000009.250000000',
+        follow: true, stdout: true, stderr: true, timestamps: true, tail: logFeed.HELD_RECORDS,
       });
       expect(next.lines.map(textOf)).to.deep.equal(['run2', 'run3']);
       expect(next.skipped).to.equal(false);
@@ -216,7 +273,20 @@ describe('logFeed', () => {
       expect(next.lines.map(textOf)).to.deep.equal(['new']);
     });
 
-    it('says what docker discarded before the feed read it is gone', async () => {
+    it('takes a new run stamped before the stopped one, the clock having gone back between them', async () => {
+      const first = await firstRead([NEXT(1, 'a')]);
+      await stops(0);
+      container.run = '2027-01-15T08:00:10Z';
+      container.last = LATER(1, 'earlier');
+      const reading = logFeed.read('c1', container, { position: first.position, lineCount: 100, maxLines: 5000 });
+      await opened(1);
+      streams[1].write(Buffer.concat([NEXT(1, 'a'), LATER(1, 'earlier')]));
+      const next = await reading;
+      expect(next.lines.map(textOf)).to.deep.equal(['earlier']);
+      expect(next.skipped).to.equal(false);
+    });
+
+    it('says the records written past the window a new run opens on were not read', async () => {
       const first = await firstRead([line(1, 'a')]);
       await stops(0);
       container.run = '2027-01-15T08:00:30Z';

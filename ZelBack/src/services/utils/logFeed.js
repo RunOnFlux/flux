@@ -18,8 +18,8 @@
  *   later read names as the log's last is in the stream: once the stream has
  *   delivered it, the feed holds every line written before it was opened.
  * - A follow stream ends when its container stops. A feed follows the container
- *   across its runs: once it has run again, a new stream starts at the stamp of
- *   the last record held, and the records it repeats are dropped by name. A
+ *   across its runs: once it has run again, a new stream opens on the log's last
+ *   HELD_RECORDS records, and those the feed holds are dropped by name. A
  *   position stays good across any number of runs.
  *
  * A feed is named by an id of its own. A position in it stays good until the feed
@@ -29,6 +29,7 @@
  * reader is told (`skipped`).
  */
 const crypto = require('node:crypto');
+const config = require('config');
 const LogFrameDecoder = require('./logFrameDecoder');
 const log = require('../../lib/log');
 
@@ -40,12 +41,14 @@ const KEPT_LINES = 5000;
 const KEPT_CHARACTERS = 8 * 1024 * 1024;
 
 /**
- * The names of the last records a feed holds, by which a stream started at the
- * last one's stamp drops what it repeats. Docker starts such a stream at the
- * first record stamped no earlier, and stdout and stderr records reach the file
- * out of stamp order by far fewer than this.
+ * The names of the last records a feed has taken, in docker's order: the last
+ * records of the log when its stream ended. A stream opened on the log's last
+ * this many records repeats them ahead of any new one.
  */
 const HELD_RECORDS = 5000;
+
+/** How long docker has to deliver the log a feed is opened on, as for any docker request. */
+const REQUEST_TIMEOUT_MS = config.fluxapps.dockerRequestTimeoutMs;
 
 /** How long a feed outlives its last use: a read, or a follower letting it go. */
 const FEED_IDLE_MS = 5 * 60 * 1000;
@@ -133,16 +136,6 @@ function nameOf(streamId, body) {
 }
 
 /**
- * Docker's `since` for a record's stamp: Unix seconds and nanoseconds.
- * @param {string} stamp RFC3339Nano, as docker stamps a record.
- * @returns {string}
- */
-function sinceOf(stamp) {
-  const [, seconds, fraction = ''] = /^(.*T\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(stamp);
-  return `${Date.parse(`${seconds}Z`) / 1000}.${fraction.padEnd(9, '0')}`;
-}
-
-/**
  * The container's current run: when it started.
  * @param {object} container A dockerode container.
  * @returns {Promise<string|null>} docker's State.StartedAt
@@ -158,7 +151,7 @@ function runOf(container) {
  */
 async function lastRecord(container) {
   const payload = await container.logs({
-    follow: false, stdout: true, stderr: true, timestamps: true, tail: 1,
+    follow: false, stdout: true, stderr: true, timestamps: true, tail: 1, abortSignal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(payload ?? '');
   let last = null;
@@ -179,9 +172,8 @@ async function lastRecord(container) {
  * @param {string} containerId
  * @param {object} container A dockerode container.
  * @param {object} feed
- * @param {{tail: number}|{since: string, repeats: Set<string>}} from Docker's
- *   window, and for a stream started at a stamp, the names of the records held
- *   that it may repeat.
+ * @param {{tail: number, repeats?: Set<string>}} from Docker's window, and for a
+ *   feed going on into a new run, the names of the records it holds.
  * @returns {Promise<void>}
  */
 async function attachStream(containerId, container, feed, from) {
@@ -196,7 +188,11 @@ async function attachStream(containerId, container, feed, from) {
   feed.stream = stream;
   feed.ended = false;
   let caughtUp;
-  const held = new Promise((resolve) => { caughtUp = resolve; });
+  let failed;
+  const held = new Promise((resolve, reject) => {
+    caughtUp = resolve;
+    failed = reject;
+  });
   // What arrives before the log's last record is named, held in order.
   let early = [];
   let hold = (...event) => early.push(event);
@@ -210,25 +206,26 @@ async function attachStream(containerId, container, feed, from) {
   }
   if (!awaited) caughtUp();
 
-  // A stream started at a stamp repeats records the feed holds, ahead of any it
-  // does not. The first record it does not hold is the first new one; if the
-  // first record it sends is one the feed does not hold, the records between
-  // were discarded by docker before they were read.
+  // A stream going on into a new run repeats records the feed holds, ahead of
+  // any it does not. The first record it does not hold is the first new one; if
+  // the first record it sends is one the feed does not hold, more were written
+  // than the window reaches, and those before it were not read.
   let repeating = Boolean(repeats);
   let first = true;
   let opening = 0;
   const decoder = new LogFrameDecoder({
     maxLineLength: LogFrameDecoder.MAX_LINE_LENGTH,
     timestamped: true,
-    // `tail` opens the stream at an entry, which may be part-way through a line.
-    joinMidStream: 'tail' in window,
+    // `tail` opens the stream at an entry, which may be part-way through a line;
+    // a new run's records follow the stopped run's whole lines.
+    joinMidStream: !repeats,
     onFrame: (streamId, body) => {
       const name = nameOf(streamId, body);
       if (awaited) {
         opening += 1;
         if (name === awaited) {
           awaited = null;
-          if ('tail' in window && opening >= window.tail) feed.cut = true;
+          if (!repeats && opening >= window.tail) feed.cut = true;
           caughtUp();
         }
       }
@@ -236,11 +233,13 @@ async function attachStream(containerId, container, feed, from) {
       if (repeating && repeats.has(name)) {
         take = false;
       } else {
-        if (repeating && first) feed.lostAfter = feed.next - 1;
+        if (repeating && first) {
+          feed.lostAfter = feed.next - 1;
+          decoder.joinMidStream = true;
+        }
         repeating = false;
         feed.held.push(name);
         if (feed.held.length > HELD_RECORDS) feed.held.shift();
-        feed.lastStamp = body.slice(0, body.indexOf(' '));
       }
       first = false;
       return take;
@@ -281,15 +280,29 @@ async function attachStream(containerId, container, feed, from) {
     error: (error) => {
       done = true;
       log.error(`logFeed: ${containerId}: ${error.message}`);
+      failed(error);
       closeFeed(containerId, feed);
-      caughtUp();
       tell(feed, 'onError', error);
     },
-    close: () => caughtUp(),
   };
+  // Closed without ending: the stream failed, whatever it delivered.
+  const closed = () => {
+    const error = new Error(`docker closed the log of ${containerId} without ending it`);
+    failed(error);
+    own(on.error)(error);
+  };
+  // A stream that has not delivered the log by docker's deadline is not one to
+  // answer from.
+  const late = setTimeout(() => {
+    const error = new Error(`docker did not deliver the log of ${containerId} within ${REQUEST_TIMEOUT_MS} ms`);
+    failed(error);
+    if (!done && feed.stream === stream) own(on.error)(error);
+  }, REQUEST_TIMEOUT_MS);
+  late.unref?.();
+  held.then(() => clearTimeout(late), () => clearTimeout(late));
   const arrived = early;
   early = null;
-  const handle = (event, ...args) => (event === 'close' ? on.close() : own(on[event])(...args));
+  const handle = (event, ...args) => (event === 'close' ? closed() : own(on[event])(...args));
   arrived.forEach(([event, ...args]) => handle(event, ...args));
   hold = handle;
   await held;
@@ -320,9 +333,8 @@ function openFeed(containerId, container) {
     // The container run the feed last followed, and the stream following it.
     run: null,
     following: null,
-    // The names of the last records held, and the stamp of the last.
+    // The names of the last records taken, in docker's order.
     held: [],
-    lastStamp: null,
     // The number of the last line before records docker discarded unread.
     lostAfter: 0,
     // Whether the log held more than the feed opened with.
@@ -355,8 +367,8 @@ async function current(containerId, container, feed) {
     feed.checking = runOf(container).then((run) => {
       if (!run || run === feed.run || feed.closed) return undefined;
       feed.run = run;
-      const from = feed.lastStamp
-        ? { since: sinceOf(feed.lastStamp), repeats: new Set(feed.held) }
+      const from = feed.held.length
+        ? { tail: HELD_RECORDS, repeats: new Set(feed.held) }
         : { tail: OPEN_ENTRIES };
       feed.following = attachStream(containerId, container, feed, from).catch((error) => {
         closeFeed(containerId, feed);
