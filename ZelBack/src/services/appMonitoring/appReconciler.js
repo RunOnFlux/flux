@@ -1058,11 +1058,12 @@ async function reconcile(rawIdentifier) {
     // fleet query for an event sees a node whether the fault was there at boot
     // or arose mid-run. Once per distinct reason per component, not every retry.
     const faultKey = String(volumeMount.reason).split(':')[0];
-    if (volumeFaultNoted.get(identifier) !== faultKey) {
+    const faultEvent = appTamperingDetectionService.classifyVolumeFault(volumeMount.reason);
+    if (faultEvent && volumeFaultNoted.get(identifier) !== faultKey) {
       volumeFaultNoted.set(identifier, faultKey);
       await appTamperingDetectionService.recordEvent(
         mainAppName,
-        appTamperingDetectionService.classifyVolumeFault(volumeMount.reason),
+        faultEvent,
         `Volume for ${identifier} not mountable: ${volumeMount.reason}`,
       );
     }

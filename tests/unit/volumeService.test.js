@@ -1273,6 +1273,33 @@ describe('volumeService tests', () => {
       expect(callsFor('mount')).to.have.lengthOf(0);
     });
 
+    it('reports an image FluxOS deleted as its own, not as missing', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'volume_removed_by_fluxos' });
+      expect(callsFor('mount')).to.have.lengthOf(0);
+    });
+
+    it('does not call an image FluxOS deleted its own while the search was incomplete', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').rejects(Object.assign(new Error('EIO'), { code: 'EIO' }));
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'candidate_path_unreadable' });
+    });
+
     it('should treat a lost mount race as success when the dir turns out mounted', async () => {
       let mountpointCalls = 0;
       dispatchRunCommand({
@@ -1473,6 +1500,44 @@ describe('volumeService tests', () => {
 
       expect(result.reason).to.include('volume_incomplete_install');
       expect(result.reason).to.not.include('mount_failed');
+    });
+
+    // FluxOS marks the record before it deletes the image, so an image at the
+    // path afterwards is one the delete did not take or one FluxOS was making
+    // in its place: the stamp the record held claims nothing about it.
+    it('reports an incomplete install when an image FluxOS deleted is replaced by one with no filesystem', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1', removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        mount: async () => ({ error: new Error('bad superblock'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: Object.assign(new Error('exit 2'), { code: 2 }), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+      fsStub.promises.readdir.resolves([]);
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result.reason).to.include('volume_incomplete_install');
+    });
+
+    it('mounts and records an image at the path of one FluxOS deleted, whatever its stamp', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1', removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'made-in-its-place\n', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+      fsStub.promises.readdir.resolves([]);
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result.mounted).to.be.true;
+      expect(result.imageMoved).to.not.equal(true);
+      sinon.assert.calledWith(appsRuntimeStateStub.setVolumeImage, 'fluxapp1', '/dat/fluxapp1FLUXFSVOL', 'made-in-its-place');
     });
   });
 

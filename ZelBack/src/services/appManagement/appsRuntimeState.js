@@ -782,7 +782,25 @@ async function remove(rawIdentifier) {
  * @param {string|null} volumeFsUuid Filesystem UUID inside the image.
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
-  await setFields(identifier, { volumeImagePath, volumeFsUuid: volumeFsUuid || null });
+  await setFields(identifier, { volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false });
+}
+
+/**
+ * Records that FluxOS is deleting the component's volume image at this path: set
+ * before the file is deleted, and cleared when an image is recorded for the
+ * component again or its record is removed. While it is set, the image's absence
+ * is FluxOS's own and the record claims no stamp for anything at the path. It is
+ * durable because a FluxOS restart can fall between the delete and the write that
+ * ends the component's teardown.
+ *
+ * Rejects when the record cannot be written: a delete it cannot cover must not be
+ * made.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string} volumeImagePath Absolute path of the image being deleted.
+ */
+async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath) {
+  await setFields(identifier, { volumeImagePath, volumeFsUuid: null, volumeImageRemovedByFluxOs: true });
 }
 
 /**
@@ -796,7 +814,8 @@ async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
  * one. This does not go through getState for that reason.
  *
  * @param {string} rawIdentifier Component identifier or docker app id.
- * @returns {Promise<{path: string, fsUuid: string|null}|null>}
+ * @returns {Promise<{path: string, fsUuid: string|null, removedByFluxOs: boolean}|null>}
+ *   removedByFluxOs: FluxOS deleted the image at the path (setVolumeImageRemovedByFluxOs)
  * @throws When the state cannot be read.
  */
 async function getVolumeImage(rawIdentifier) {
@@ -809,7 +828,11 @@ async function getVolumeImage(rawIdentifier) {
     { projection: { _id: 0 } },
   );
   if (!state || !state.volumeImagePath) return null;
-  return { path: state.volumeImagePath, fsUuid: state.volumeFsUuid || null };
+  return {
+    path: state.volumeImagePath,
+    fsUuid: state.volumeFsUuid || null,
+    removedByFluxOs: state.volumeImageRemovedByFluxOs === true,
+  };
 }
 
 /**
@@ -847,7 +870,7 @@ async function prepareCollection() {
       // "whichever was written last".
       const oldestFirst = [...twins].sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
       // The image record is one claim - that the file at this path carries
-      // this UUID - so it moves as a pair. Merged field-wise it could take
+      // this UUID, or that FluxOS deleted it - so it moves whole. Merged field-wise it could take
       // the path from one twin and the stamp from another, and a record
       // saying an image carries a UUID it never carried refuses that volume
       // for good: the refusal returns before the line that would replace it.
@@ -860,7 +883,11 @@ async function prepareCollection() {
       const restore = withRestore.length ? withRestore[withRestore.length - 1] : null;
       const merged = {
         ...Object.assign({}, ...oldestFirst),
-        ...(image ? { volumeImagePath: image.volumeImagePath, volumeFsUuid: image.volumeFsUuid || null } : {}),
+        ...(image ? {
+          volumeImagePath: image.volumeImagePath,
+          volumeFsUuid: image.volumeFsUuid || null,
+          volumeImageRemovedByFluxOs: image.volumeImageRemovedByFluxOs === true,
+        } : {}),
         identifier,
         // a lock anywhere is a lock: never auto-start a deliberately stopped app
         operatorStopped: twins.some((t) => t.operatorStopped === true),
@@ -946,6 +973,7 @@ module.exports = {
   recordStopRequested,
   stopRequestedSince,
   setVolumeImage,
+  setVolumeImageRemovedByFluxOs,
   getVolumeImage,
   remove,
   BACKOFF_DELAYS_MS,

@@ -1584,6 +1584,15 @@ describe('syncthingMonitor tests', () => {
       expect(folderStateMap.get('fluxg')).to.deep.equal({ state: 'volumeGone' });
     });
 
+    it('records a folder whose volume image FluxOS deleted as volume gone', async () => {
+      volumeWillNotMount('volume_removed_by_fluxos');
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(folderStateMap.get('fluxg')).to.deep.equal({ state: 'volumeGone' });
+    });
+
     it('keeps a folder whose volume image is gone so on a pass that finds it unmounted without asking why', async () => {
       folderStateMap.set('fluxg', { state: 'volumeGone' });
       installedApps([{ name: 'fluxg', version: 3, containerData: 'g:/appdata' }]);

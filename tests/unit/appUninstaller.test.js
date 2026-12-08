@@ -158,6 +158,7 @@ describe('appUninstaller tests', () => {
     imageReaperStub = { reclaimImages: sinon.stub().resolves({ removed: 1, kept: 0, deferred: 0 }) };
     runtimeStateStub = {
       setRemovedByFluxOs: sinon.stub().resolves(),
+      setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
       remove: sinon.stub().resolves(),
     };
     dockerServiceStub = {
@@ -479,6 +480,53 @@ describe('appUninstaller tests', () => {
 
   // A component an update drops leaves the node with its data, and with it what
   // the node holds about it; the app and its other components stay.
+  // A restart between the delete and the end of the teardown leaves a record
+  // naming an image that is gone; the mark is what says FluxOS took it.
+  describe('the record of a volume FluxOS deletes', () => {
+    const image = '/mnt/data/fluxdb_testappFLUXFSVOL';
+    const rmOf = (path) => runCommandStub.getCalls().find((call) => call.args[0] === 'rm' && call.args[1].params.includes(path));
+
+    it('records the image deleted by FluxOS before it deletes it', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image);
+      expect(rmOf(image), 'the image was deleted').to.exist;
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(rmOf(image))).to.be.true;
+    });
+
+    it('records it for an app with no components too', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: '/mnt/data/fluxtestappFLUXFSVOL', conclusive: true });
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null);
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL');
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(rmOf('/mnt/data/fluxtestappFLUXFSVOL'))).to.be.true;
+    });
+
+    it('leaves the image and rejects when the mark cannot be written', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+      runtimeStateStub.setVolumeImageRemovedByFluxOs.rejects(new Error('db down'));
+
+      const outcome = await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null)
+        .then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('db down');
+      expect(rmOf(image), 'deleted an image the record does not cover').to.equal(undefined);
+    });
+
+    it('writes no mark when there is no image to delete', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: null, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
+
+      // the canary: the teardown reached the volume step
+      sinon.assert.calledWith(volumeServiceStub.getVolumeFilePath, 'fluxdb_testapp');
+      sinon.assert.notCalled(runtimeStateStub.setVolumeImageRemovedByFluxOs);
+    });
+  });
+
   describe('removing a component the app no longer has', () => {
     const db = { name: 'db', repotag: 'repo/db:v1' };
 
@@ -929,7 +977,11 @@ describe('appUninstaller tests', () => {
     let appSliceStub;
 
     function buildUninstaller(spec, constantOverrides = {}, dbOverrides = {}) {
-      runtimeStateStub = { remove: sinon.stub().resolves(), setRemovedByFluxOs: sinon.stub().resolves() };
+      runtimeStateStub = {
+        remove: sinon.stub().resolves(),
+        setRemovedByFluxOs: sinon.stub().resolves(),
+        setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
+      };
       appSliceStub = { release: sinon.stub().resolves() };
       // The REAL departing tracker, taken fresh per test rather than
       // reimplemented here: a fake that counts differently from the module

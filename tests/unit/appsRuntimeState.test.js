@@ -1020,6 +1020,50 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('an image FluxOS deletes', () => {
+    it('is read back with the path it was deleted from and no stamp', async () => {
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('fluxwww_App', '/dat/fluxwww_AppFLUXFSVOL');
+
+      expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: null, removedByFluxOs: true,
+      });
+    });
+
+    it('is recorded for a component that had no image record', async () => {
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL');
+
+      expect((await appsRuntimeState.getVolumeImage('www_App')).removedByFluxOs).to.equal(true);
+    });
+
+    it('ends when an image is recorded for the component again', async () => {
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL');
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-2');
+
+      expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', removedByFluxOs: false,
+      });
+    });
+
+    it('rejects when the mark cannot be written', async () => {
+      const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
+        '../../lib/log': logStub,
+        '../dbHelper': {
+          databaseConnection: () => ({ db: () => ({}) }),
+          findOneInDatabase: async () => null,
+          updateOneInDatabase: async () => { throw new Error('db unavailable'); },
+          removeDocumentsFromCollection: async () => {},
+        },
+        '../dockerService': { getBaseAppName: (id) => id },
+      });
+
+      let thrown = null;
+      await failing.setVolumeImageRemovedByFluxOs('www_App', '/dat/x').catch((e) => { thrown = e; });
+
+      expect(thrown, 'a delete the record does not cover would go ahead').to.be.an('error');
+    });
+  });
+
   describe('removedByFluxOs (FluxOS took the container down)', () => {
     it('persists the record and reads it back', async () => {
       await appsRuntimeState.setRemovedByFluxOs('fluxwww_App', true);
@@ -1320,6 +1364,24 @@ describe('appsRuntimeState tests', () => {
       const merged = upserts[0].set;
       expect(merged.volumeImagePath).to.equal('/mnt/old.img');
       expect(merged.volumeFsUuid, 'the stamp came from a twin that named another image').to.equal('u-old');
+    });
+
+    it('takes the deletion mark with the image it is about', async () => {
+      docs = [
+        {
+          identifier: 'www_App', volumeImagePath: '/mnt/old.img', volumeFsUuid: null, volumeImageRemovedByFluxOs: true, updatedAt: 1000,
+        },
+        // a mark with no path beside it describes no image
+        {
+          identifier: 'www_App', volumeImageRemovedByFluxOs: false, updatedAt: 9000,
+        },
+      ];
+
+      await prepState.prepareCollection();
+
+      const merged = upserts[0].set;
+      expect(merged.volumeImagePath).to.equal('/mnt/old.img');
+      expect(merged.volumeImageRemovedByFluxOs, 'an image FluxOS deleted would read as tampering').to.equal(true);
     });
 
     it('keeps a stamped image over a later twin that names none', async () => {

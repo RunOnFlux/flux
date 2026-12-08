@@ -961,6 +961,11 @@ describe('appTamperingDetectionService tests', () => {
       expect(service.classifyVolumeFault('a_reason_added_later')).to.equal('mount_vanished');
     });
 
+    // An image FluxOS deleted in a teardown a restart cut short is its own doing.
+    it('records nothing for an image FluxOS deleted', () => {
+      expect(service.classifyVolumeFault('volume_removed_by_fluxos')).to.equal(null);
+    });
+
     // Every reason ensureAppVolumeMounted can return is named above, so the two
     // callers never meet one this does not classify. A new reason added to the
     // mounter without a mapping is caught here, not in production.
@@ -973,13 +978,13 @@ describe('appTamperingDetectionService tests', () => {
         reasons.add(m[1] || m[2]);
         m = re.exec(src);
       }
-      // volume_file_missing and the blocked reasons are forwarded via variables.
-      ['volume_file_missing', 'record_unreadable', 'candidate_path_unreadable', 'mount_table_unreadable'].forEach((r) => reasons.add(r));
+      // The blocked reasons are forwarded via variables.
+      ['record_unreadable', 'candidate_path_unreadable', 'mount_table_unreadable'].forEach((r) => reasons.add(r));
       const classified = {
         volume_file_missing: 1, volume_image_unrecognised: 1, mount_failed: 1, mount_point_not_a_directory: 1,
         host_filesystem_readonly: 1, mount_point_unavailable: 1, mount_table_unreadable: 1,
         candidate_path_unreadable: 1, record_unreadable: 1, loop_unavailable: 1, mount_host_refused: 1,
-        volume_incomplete_install: 1,
+        volume_incomplete_install: 1, volume_removed_by_fluxos: 1,
       };
       const unclassified = [...reasons].filter((r) => !(r in classified));
       expect(unclassified, `unclassified reasons: ${unclassified.join(', ')}`).to.deep.equal([]);

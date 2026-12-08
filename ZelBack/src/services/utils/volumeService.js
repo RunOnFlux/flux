@@ -845,7 +845,10 @@ async function ensureAppVolumeMounted(identifier) {
 
   const discovered = await getVolumeFilePath(appId);
   if (!discovered.path) {
-    return { mounted: false, reason: discovered.conclusive ? 'volume_file_missing' : discovered.blocked };
+    if (!discovered.conclusive) return { mounted: false, reason: discovered.blocked };
+    // FluxOS deleted it, in a teardown a restart cut short: the absence is its own.
+    if (discovered.recorded?.removedByFluxOs) return { mounted: false, reason: 'volume_removed_by_fluxos' };
+    return { mounted: false, reason: 'volume_file_missing' };
   }
   const volumeFile = discovered.path;
   // An image somewhere other than where the record puts it, and no way to tell
@@ -931,7 +934,9 @@ async function ensureAppVolumeMounted(identifier) {
   // the app's own mounted volume takes host-level write access, which can
   // manipulate mounts directly; the stamp defends against a container-level app
   // planting a file where the search looks, not against host root.
-  const stamped = discovered.recorded;
+  // A record FluxOS marked deleted claims no stamp: an image at its path now is
+  // one the delete did not take or one FluxOS was making in its place.
+  const stamped = discovered.recorded?.removedByFluxOs ? null : discovered.recorded;
   const atRecordedPath = Boolean(stamped) && stamped.path === volumeFile;
   if (atRecordedPath && stamped.fsUuid) {
     const found = await imageFsUuid(volumeFile);

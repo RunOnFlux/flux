@@ -131,12 +131,14 @@ async function ensureInstalledAppVolumesMounted() {
       // here and in the reconciler, so a fleet query for an event sees every
       // node whether the fault was there at boot or arose mid-run.
       const eventType = appTamperingDetectionService.classifyVolumeFault(mountResult.reason);
-      // eslint-disable-next-line no-await-in-loop
-      await appTamperingDetectionService.recordEvent(
-        appId,
-        eventType,
-        `Volume not mountable at startup: ${mountResult.reason}`,
-      );
+      if (eventType) {
+        // eslint-disable-next-line no-await-in-loop
+        await appTamperingDetectionService.recordEvent(
+          appId,
+          eventType,
+          `Volume not mountable at startup: ${mountResult.reason}`,
+        );
+      }
     } else if (mountResult.alreadyMounted) {
       results.alreadyMounted.push(appId);
     } else {

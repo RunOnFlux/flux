@@ -656,6 +656,15 @@ describe('appReconciler tests', () => {
       expect(volumeEvents[0].args[0]).to.equal('App');
     });
 
+    it('records nothing and starts nothing for an image FluxOS deleted', async () => {
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_removed_by_fluxos' });
+      await appReconciler.reconcile('www_App');
+      // the canary: the pass reached the volume
+      sinon.assert.calledWith(stubs.volumeService.ensureAppVolumeMounted, 'www_App');
+      sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+    });
+
     // The stamp exists to catch exactly this, and a substitution found while
     // the volume is unmounted otherwise scored nothing until the node next
     // booted - the boot sweep being the only thing that recorded it.

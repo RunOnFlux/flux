@@ -486,7 +486,11 @@ async function cleanupCrontab(appId, res) {
 }
 
 /**
- * Clean up volume path
+ * Clean up volume path. The image is recorded as deleted by FluxOS before it is
+ * deleted (appsRuntimeState.setVolumeImageRemovedByFluxOs), so its absence is
+ * never read as tampering; a record that cannot be written leaves the image and
+ * rejects.
+ * @param {string} appId - Docker app identifier of the component
  * @param {string} volumepath - Volume path to clean
  * @param {string} entityName - Entity name for logging
  * @param {object} res - Response object for streaming
@@ -497,7 +501,7 @@ async function cleanupCrontab(appId, res) {
  *   search.
  * @returns {Promise<void>}
  */
-async function cleanupVolumePath(volumepath, entityName, res, conclusive = true) {
+async function cleanupVolumePath(appId, volumepath, entityName, res, conclusive = true) {
   if (!volumepath) {
     // Nothing to delete and nowhere left to look are different answers, and
     // only the first of them means the disk is clear. An image whose location
@@ -519,6 +523,7 @@ async function cleanupVolumePath(volumepath, entityName, res, conclusive = true)
     if (res.flush) res.flush();
   }
 
+  await appsRuntimeState.setVolumeImageRemovedByFluxOs(appId, volumepath);
   // Passed as an argument rather than interpolated into a command string. The
   // path can come from the recorded image now, which reached this node as a
   // kernel string and went through the database - so whitespace in it would
@@ -666,7 +671,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   const crontabVolume = await cleanupCrontab(appId, res);
 
   // Clean up volume path
-  await cleanupVolumePath(discovered.path ?? crontabVolume, `component ${componentName}`, res, discovered.conclusive);
+  await cleanupVolumePath(appId, discovered.path ?? crontabVolume, `component ${componentName}`, res, discovered.conclusive);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
@@ -832,7 +837,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   const crontabVolume = await cleanupCrontab(appId, res);
 
   // Clean up volume path
-  await cleanupVolumePath(discovered.path ?? crontabVolume, appName, res, discovered.conclusive);
+  await cleanupVolumePath(appId, discovered.path ?? crontabVolume, appName, res, discovered.conclusive);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
