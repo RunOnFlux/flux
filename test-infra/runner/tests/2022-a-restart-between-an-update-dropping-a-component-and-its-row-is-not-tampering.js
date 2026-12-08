@@ -88,7 +88,7 @@ describe('2022: a restart between an update dropping a component and its row is 
   });
 
   afterTeardown(async function () {
-    await subject()?.releaseCheckpoint(AFTER_TEARDOWN).catch(() => {});
+    await subject()?.releaseAllCheckpoints().catch(() => {});
     await env?.teardown();
   });
 

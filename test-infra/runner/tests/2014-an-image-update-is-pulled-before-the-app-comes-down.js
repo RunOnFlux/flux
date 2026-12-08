@@ -14,7 +14,7 @@
  *
  * The app is delivered to node 1 alone, so no other node's spawner takes it.
  */
-import { describe, it, before, afterEach } from 'mocha';
+import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { pushImage, pushUpdatedImage } from '../framework/registry-helper.js';
@@ -71,11 +71,8 @@ describe('an image update is pulled before the app comes down', function () {
     expect(await isAppContainerRunning(subject().container, appName), 'fixture: the app is not running').to.equal(true);
   });
 
-  afterEach(async function () {
-    await subject()?.releaseAllCheckpoints().catch(() => {});
-  });
-
   afterTeardown(async function () {
+    await subject()?.releaseAllCheckpoints().catch(() => {});
     await env?.teardown();
   });
 
@@ -95,7 +92,7 @@ describe('an image update is pulled before the app comes down', function () {
   it('then runs the app on the update', async function () {
     this.timeout(300000);
     const mark = subject().getLastEventId();
-    await subject().releaseCheckpoint(BEFORE_PULL);
+    await subject().releaseCheckpoint(BEFORE_PULL, appName);
 
     await waitFor(async () => outcome(mark), { timeout: 240000, interval: 1000, label: 'the held check to finish its redeploy' });
 
