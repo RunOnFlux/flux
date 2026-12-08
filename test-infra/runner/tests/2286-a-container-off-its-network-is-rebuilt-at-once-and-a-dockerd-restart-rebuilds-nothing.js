@@ -55,9 +55,13 @@ describe('a container off its network is rebuilt at once', function () {
     env = await createTestEnv({ hookCtx: this, nodes: 3 });
     await bootAndPeer(env);
     const app = await buildSeedableApp({ env, name: appName, instances: 1 });
-    [hostPort] = app.compose[0].ports;
+    [hostPort] = app.spec.compose[0].ports;
+    const installed = client().getLastEventId();
     await installOnNodes(env, app, [SUBJECT]);
     await waitFor(async () => (await networks()).running, { timeout: 120000, interval: 2000, label: 'the app runs on the subject' });
+    // A component whose first run is not yet proven has a pass booked for when it
+    // will be; the one this app has run here for long enough has none.
+    await client().waitForEvent('reconciler:actuated', (d) => d?.identifier === identifier && d?.action === 'firstRunProven', 180000, { afterId: installed });
     const at = await networks();
     expect(Object.keys(at.nets), 'fixture: the container runs on its own network').to.deep.equal([`fluxDockerNetwork_${appName}`]);
   });

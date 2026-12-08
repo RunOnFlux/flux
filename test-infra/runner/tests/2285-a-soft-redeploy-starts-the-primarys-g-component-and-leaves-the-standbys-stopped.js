@@ -77,10 +77,14 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
     const app = await buildSeedableApp({
       env, name: appName, instances: HOLDERS.length, compose: [gComponent(appName, 'db')],
     });
+    const installed = client(PRIMARY).getLastEventId();
     await installOnNodes(env, app, [PRIMARY]);
     await waitHolding(async () => (await oneHolderAtMost())[PRIMARY].includes('db'), {
       timeout: 300000, interval: 3000, label: 'the primary runs db',
     });
+    // A component whose first run is not yet proven has a pass booked for when it
+    // will be; the one this app has run here for long enough has none.
+    await client(PRIMARY).waitForEvent('reconciler:actuated', (d) => d?.identifier === DB && d?.action === 'firstRunProven', 180000, { afterId: installed });
     await installOnNodes(env, app, [STANDBY]);
     await waitFor(() => isFolderSynced(client(STANDBY), folderOf('db')), {
       timeout: 300000, interval: 3000, label: 'the standby has the primary\'s db data',
