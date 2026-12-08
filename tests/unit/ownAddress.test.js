@@ -527,13 +527,22 @@ describe('fluxNetworkHelper own address tests', () => {
       expect(fluxNetworkHelper.ownMoveUnderway()).to.equal(false);
     });
 
-    it('takes an address reported for it that it has moved away from as lagging its move, not as a move', async () => {
+    it('takes an IP it has moved away from, reported again, as a move back', async () => {
       configure('198.51.100.136');
       await holding('198.51.100.136:16127', '198.51.100.135:16127');
       sinon.stub(benchmarkService, 'getBenchmarks').resolves({ status: 'success', data: { ipaddress: '198.51.100.135:16127' } });
 
       expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal('198.51.100.136:16127');
-      expect(fluxNetworkHelper.pendingOwnMove()).to.equal(null);
+      expect(fluxNetworkHelper.pendingOwnMove()).to.equal('198.51.100.135:16127');
+    });
+
+    it('takes the API port moving back to one it has moved away from as a move back', async () => {
+      configure('198.51.100.141');
+      await holding('198.51.100.141:16127', '198.51.100.141:16197');
+
+      await fluxNetworkHelper.followPublicPorts({ apiPort: 16197 }, { apiPort: 16127 });
+
+      expect(fluxNetworkHelper.pendingOwnMove()).to.equal('198.51.100.141:16197');
     });
 
     it('switches inside the announcement cycle lock', async () => {
@@ -1098,7 +1107,9 @@ describe('fluxNetworkHelper own address tests', () => {
       sinon.stub(networkStateService, 'isReady').returns(true);
     });
 
+    // This node serves its API at `own`'s port, and FluxBench reports `own`.
     function collateralListedAt(listed, own) {
+      globalThis.userconfig.initial.apiport = Number(own.split(':')[1]);
       sinon.stub(benchmarkService, 'getBenchmarks').resolves({ status: 'success', data: { ipaddress: own } });
       sinon.stub(fluxCommunicationUtils, 'deterministicFluxList').resolves([{ ip: listed, collateral: 'C' }]);
       daemonServiceFluxnodeRpcs.getFluxNodeStatus.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: 'C', ip: listed } });
