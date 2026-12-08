@@ -1,7 +1,8 @@
 # The harness copy of the node image's front proxy (flux_iso
 # mkosi/tree/usr/share/flux/fluxos-proxy/nginx.conf.in), serving FluxOS's API port:
 # the same headers, upgrades and limits, to FluxOS's socket. A harness node has no
-# UI or chain-stream socket and no TLS port, so those servers are left out.
+# UI or chain-stream socket and no TLS port: the UI port answers /health as the
+# image's UI does, and the TLS server is left out.
 user root;
 worker_processes 2;
 pid /run/fluxos-proxy/nginx.pid;
@@ -36,5 +37,9 @@ http {
     location = /proxy-health { return 204; }
     location ^~ /ioutils/fileupload { client_max_body_size 10g; proxy_pass http://fluxos; }
     location / { proxy_pass http://fluxos; }
+  }
+  server {
+    listen @UI@; listen [::]:@UI@;
+    location = /health { default_type text/plain; return 200 'OK'; }
   }
 }
