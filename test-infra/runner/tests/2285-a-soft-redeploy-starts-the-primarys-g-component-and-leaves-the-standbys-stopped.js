@@ -22,10 +22,12 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // The redeploy replaces the container and leaves the new one created: the
 // election's decision for the node stands, and the reconciler carries it out
 // once the redeploy lets the app go. On the primary the component runs again
-// before the reconciler's next sweep of every component (`reconciler:swept`),
-// which in production is an hour away and here comes with every announcement.
-// On the standby it stays stopped, through a sweep and the election passes
-// after it.
+// with no sweep of every component (`reconciler:swept`) to start it: in
+// production the sweep is an hour away, and here it comes with every
+// announcement, so the primary's announcement cycle is held where it has swept
+// and not yet sent. The hold ends well inside the life of the primary's last
+// announcement (locationTtlS). On the standby the component stays stopped,
+// through a sweep and the election passes after it.
 //
 // The primary's stop is held once docker has stopped the container until the
 // node has handled the container's die event, so the die is taken as the
@@ -45,6 +47,7 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
   const HOLDERS = [PRIMARY, STANDBY];
   const DB = `db_${appName}`;
   const STOP_SETTLED = 'container:stoppedBeforeSettled';
+  const ANNOUNCING = 'apps:beforeAnnouncementSent';
 
   const client = (i) => env.clients[i];
   const { folderOf, oneHolderAtMost, holdsFor } = watchGComponents(() => env, {
@@ -98,6 +101,9 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
     const auth = await ownerAuth(PRIMARY);
     const dieSkipped = () => client(PRIMARY).getDecisionCount('containerEvents:die', folderOf('db'), 'skippedStopping');
     const skippedBefore = await dieSkipped();
+    const parkedFrom = client(PRIMARY).getLastEventId();
+    await client(PRIMARY).holdCheckpoint(ANNOUNCING);
+    await client(PRIMARY).waitForEvent('checkpoint:held', (d) => d?.name === ANNOUNCING, 60000, { afterId: parkedFrom });
     await client(PRIMARY).holdCheckpoint(STOP_SETTLED, folderOf('db'));
     const from = client(PRIMARY).getLastEventId();
     const redeploy = client(PRIMARY).redeployApp(appName, auth);
@@ -112,9 +118,10 @@ describe('a soft redeploy starts the primary\'s g: component', function () {
     const outcome = await redeployEnded(PRIMARY, from);
     expect(outcome.data.outcome, 'canary: the primary redeployed the app').to.equal('installed');
     const started = await client(PRIMARY).waitForEvent('reconciler:actuated', (d) => d?.identifier === DB
-      && d?.action === 'started', 120000, { afterId: outcome.id });
-    const swept = after(PRIMARY, outcome.id).find((e) => e.event === 'reconciler:swept');
-    expect(swept?.id ?? Infinity, 'the primary started db only after a sweep').to.be.above(started.id);
+      && d?.action === 'started', 20000, { afterId: outcome.id }).catch(() => null);
+    expect(after(PRIMARY, parkedFrom).filter((e) => e.event === 'reconciler:swept' && e.id > from), 'canary: a sweep ran while announcements were held').to.deep.equal([]);
+    expect(started, 'the primary did not start db with no sweep to start it').to.not.equal(null);
+    await client(PRIMARY).releaseCheckpoint(ANNOUNCING);
     await waitHolding(async () => (await oneHolderAtMost())[PRIMARY].includes('db'), {
       timeout: 60000, interval: 3000, label: 'the primary runs db',
     });
