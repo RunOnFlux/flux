@@ -7911,11 +7911,87 @@ describe('advancedWorkflows tests', () => {
 
       await advancedWorkflows.reinstallOldApplications();
 
-      // the install stops when a removal stops the pass's redeploy of the app
-      sinon.assert.calledWith(install, sinon.match.any, 'myapp', false, null, sinon.match.any, { signal: sinon.match.instanceOf(AbortSignal) });
+      // the install stops when a removal stops the pass's redeploy of the app, and
+      // uses the image pulled before the app came down
+      sinon.assert.calledWith(install, sinon.match.any, 'myapp', false, null, sinon.match.any, { signal: sinon.match.instanceOf(AbortSignal), imagePulled: true });
       sinon.assert.calledOnce(soft);
       expect(soft.firstCall.args[1]).to.equal(dockerService.getAppIdentifier('myapp'));
       expect(soft.firstCall.args[4]).to.equal(stopAppMonitoring);
+    });
+
+    describe('a version 3 app', () => {
+      // eslint-disable-next-line global-require
+      const appInstallerModule = require('../../ZelBack/src/services/appLifecycle/appInstaller');
+      // eslint-disable-next-line global-require
+      const upnpdModule = require('../../ZelBack/src/services/upnpd');
+      const v3 = {
+        version: 3, name: 'myapp', hash: 'oldhash', owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC', hdd: 5, repotag: 'nginx:1.0',
+      };
+      let softUninstall;
+      let hardUninstall;
+      let softInstall;
+      let hardInstall;
+
+      beforeEach(() => {
+        dbHelper.findInDatabase.resolves([v3]);
+        softUninstall = sinon.stub(appUninstaller, 'softUninstallApplication').resolves();
+        hardUninstall = sinon.stub(appUninstaller, 'hardUninstallApplication').resolves();
+        softInstall = sinon.stub(appInstallerModule, 'installApplicationSoft').resolves();
+        hardInstall = sinon.stub(appInstallerModule, 'installApplicationHard').resolves();
+        sinon.stub(upnpdModule, 'upnpKnown').returns(true);
+      });
+
+      it('pulls its new image while it runs, before it comes down', async () => {
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', repotag: 'nginx:2.0' });
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledWithMatch(appInstallerModule.verifyAndPullImage, { repotag: 'nginx:2.0' }, 'myapp', false);
+        sinon.assert.callOrder(appInstallerModule.checkAppRequirements, appInstallerModule.verifyAndPullImage, softUninstall, softInstall);
+      });
+
+      it('declines an update whose image has no build for this node, touching nothing, and marks it unrunnable', async () => {
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', repotag: 'nginx:2.0' });
+        appInstallerModule.verifyAndPullImage.rejects(new appInstallerModule.ImageUnsupportedError('Architecture amd64 not supported by nginx:2.0'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(softUninstall);
+        sinon.assert.notCalled(hardUninstall);
+        sinon.assert.notCalled(dbHelper.updateOneInDatabase);
+        expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal('Architecture amd64 not supported by nginx:2.0');
+      });
+
+      it('declines an update the node cannot take, touching nothing', async () => {
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', repotag: 'nginx:2.0' });
+        appInstallerModule.checkAppRequirements.rejects(new Error('Insufficient space on Flux Node to spawn an application'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(appInstallerModule.verifyAndPullImage);
+        sinon.assert.notCalled(softUninstall);
+        sinon.assert.notCalled(dbHelper.updateOneInDatabase);
+      });
+
+      it('owes it a new volume from before a resize takes it down, and installs it from the pulled image', async () => {
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledWithExactly(appsRuntimeState.setVolumeOwed, 'myapp');
+        sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, hardUninstall, hardInstall);
+        sinon.assert.calledWithMatch(hardInstall, sinon.match.any, 'myapp', false, null, sinon.match.any, { imagePulled: true });
+      });
+
+      it('waits for the node to know whether it maps its ports through UPnP before a resize', async () => {
+        upnpdModule.upnpKnown.returns(false);
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(hardUninstall);
+        sinon.assert.notCalled(dbHelper.updateOneInDatabase);
+      });
     });
 
     // The canary for it: an application this pass redeploys is judged by the installer

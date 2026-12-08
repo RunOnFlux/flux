@@ -4211,6 +4211,60 @@ async function checkAndRemoveApplicationInstance({
  * @param {object} op The redeploy.
  * @returns {Promise<void>}
  */
+/**
+ * What an update checks before it takes anything of the app down. Until each
+ * passes the app runs as it is, and a later pass updates it:
+ * - an update that installs onto a new volume waits until the node knows whether
+ *   it maps its ports through UPnP, which every install does;
+ * - a node that cannot take the new specification declines it;
+ * - every image the update installs is pulled here, while the app runs, for the
+ *   installs to use. One the registry does not answer for, or that cannot be
+ *   pulled, declines the update; one with no build for this node's architecture
+ *   marks the specification as one this node cannot run, which the give-up pass
+ *   hands back. Every image runnable here clears that mark.
+ * A declined update is published as app:updateDeclined.
+ * @param {object} appSpecifications The new specification.
+ * @param {object} what
+ * @param {boolean} what.newVolume Whether anything is installed onto a new volume.
+ * @param {Array<{specs: object, isComponent: boolean}>} what.images What the update installs.
+ * @param {object} op The update's operation.
+ * @returns {Promise<boolean>} Whether the update goes on.
+ */
+async function mayReplace(appSpecifications, { newVolume, images }, op) {
+  // eslint-disable-next-line global-require
+  const appInstaller = require('./appInstaller');
+  const decline = (reason, unrunnable = false) => {
+    log.warn(`Application ${appSpecifications.name} was not updated: ${reason}. It keeps running as it is.`);
+    fluxEventBus.publish('app:updateDeclined', {
+      name: appSpecifications.name, hash: appSpecifications.hash, reason, unrunnable,
+    });
+  };
+  if (newVolume && !upnpd.upnpKnown()) {
+    log.warn(`Application ${appSpecifications.name} is not updated yet: the node does not yet know whether it maps its ports through UPnP. It keeps running as it is.`);
+    return false;
+  }
+  try {
+    await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name }); // entire app
+  } catch (error) {
+    decline(error.message);
+    return false;
+  }
+  try {
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { specs, isComponent } of images) {
+      // eslint-disable-next-line no-await-in-loop
+      await appInstaller.verifyAndPullImage(specs, appSpecifications.name, isComponent, null, appSpecifications, { signal: op.signal });
+    }
+  } catch (error) {
+    const unrunnable = error instanceof appInstaller.ImageUnsupportedError;
+    if (unrunnable) unrunnableSpecifications.record(appSpecifications.name, appSpecifications.hash, error.message);
+    decline(error.message, unrunnable);
+    return false;
+  }
+  unrunnableSpecifications.forget(appSpecifications.name, appSpecifications.hash);
+  return true;
+}
+
 async function reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op) {
   // The new spec decides whether this node keeps the app at all, and it is
   // asked before any of the three redeploy branches below takes anything
@@ -4362,6 +4416,9 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // this mid-redeploy is owed the specification the containers are being
     // built from, and a redeploy that does not complete is the reconciler's,
     // which rebuilds what the row describes.
+    const newVolume = appSpecifications.hdd !== installedApp.hdd;
+    if (!await mayReplace(appSpecifications, { newVolume, images: [{ specs: appSpecifications, isComponent: false }] }, op)) return;
+
     await dbHelper.updateOneInDatabase(
       dbHelper.databaseConnection().db(config.database.appslocal.database),
       localAppsInformation,
@@ -4370,17 +4427,20 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       { upsert: true },
     );
 
-    if (appSpecifications.hdd === installedApp.hdd) {
+    if (!newVolume) {
       log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
       // soft redeployment
       await appUninstaller.softUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring);
-      await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal });
+      await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
     } else {
       log.warn(`Beginning Hard Redeployment of ${appSpecifications.name}...`);
       log.warn(`REMOVAL REASON: Hard redeployment - ${appSpecifications.name} HDD changed from ${installedApp.hdd} to ${appSpecifications.hdd}`);
+      // Owed from before it comes down: whatever becomes of the update, the
+      // reconciler installs it again on a new volume.
+      await appsRuntimeState.setVolumeOwed(appSpecifications.name);
       // hard redeployment
       await appUninstaller.hardUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring);
-      await appInstaller.installApplicationHard(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal });
+      await appInstaller.installApplicationHard(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
     }
   } else {
     // composed application
@@ -4429,57 +4489,15 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
       && !mountsChanged(appComponent);
 
-    // A component that is added, or whose disk changes, is installed with a new volume, and
-    // every install waits until the node knows whether it maps its ports through UPnP: until
-    // then the app runs as it is, and a later pass updates it.
+    // A component that is added, or whose disk changes, is installed with a new volume.
     const rebuildsComponent = appSpecifications.compose.some((component) => {
       const installed = installedComponentNamed(component.name);
       return !installed || component.hdd !== installed.hdd;
     });
-    if (rebuildsComponent && !upnpd.upnpKnown()) {
-      log.warn(`Application ${appSpecifications.name} is not updated yet: the node does not yet know whether it maps its ports through UPnP. It keeps running as it is.`);
-      return;
-    }
-
-    // Checked before anything is torn down: an update this node cannot take
-    // leaves the app running as it is.
-    try {
-      await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name }); // entire app
-    } catch (error) {
-      log.warn(`Application ${appSpecifications.name} was not updated: ${error.message}. It keeps running as it is.`);
-      fluxEventBus.publish('app:updateDeclined', { name: appSpecifications.name, hash: appSpecifications.hash, reason: error.message });
-      return;
-    }
-
-    // So is every image the update installs, which is pulled here, while the app
-    // runs: the installs below use it. One the registry does not answer for, or
-    // that cannot be pulled, leaves the app as it is for a later pass; one with no
-    // build for this node's architecture marks the specification as one this node
-    // cannot run, and the give-up pass hands the app back. Every image runnable
-    // here clears that mark.
-    try {
-      // eslint-disable-next-line no-restricted-syntax
-      for (const component of appSpecifications.compose) {
-        const installedComponent = installedComponentNamed(component.name);
-        // eslint-disable-next-line no-continue
-        if (installedComponent && unchanged(installedComponent, component)) continue;
-        // eslint-disable-next-line no-await-in-loop
-        await appInstaller.verifyAndPullImage(component, appSpecifications.name, true, null, appSpecifications, { signal: op.signal });
-      }
-    } catch (error) {
-      if (error instanceof appInstaller.ImageUnsupportedError) {
-        unrunnableSpecifications.record(appSpecifications.name, appSpecifications.hash, error.message);
-      }
-      log.warn(`Application ${appSpecifications.name} was not updated: ${error.message}. It keeps running as it is.`);
-      fluxEventBus.publish('app:updateDeclined', {
-        name: appSpecifications.name,
-        hash: appSpecifications.hash,
-        reason: error.message,
-        unrunnable: error instanceof appInstaller.ImageUnsupportedError,
-      });
-      return;
-    }
-    unrunnableSpecifications.forget(appSpecifications.name, appSpecifications.hash);
+    const changedImages = appSpecifications.compose
+      .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))
+      .map((component) => ({ specs: component, isComponent: true }));
+    if (!await mayReplace(appSpecifications, { newVolume: rebuildsComponent, images: changedImages }, op)) return;
 
     try {
       // The installed components come down in reverse order: one the update drops
