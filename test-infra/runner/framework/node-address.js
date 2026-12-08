@@ -1,5 +1,5 @@
 import {
-  crashFluxos, moveNodeAddress, releaseFluxos, restartFluxos, setNodeApiPort,
+  crashFluxos, execInContainer, moveNodeAddress, releaseFluxos, restartFluxos, setNodeApiPort,
 } from './container.js';
 import { advanceBlock, setNodeAddress } from './daemon-control.js';
 import { dbClient } from './db-client.js';
@@ -86,4 +86,26 @@ export async function giveNodeApiPort(env, index, apiPort, { upnp = true, availa
   if (env.clients.length > 1) {
     await client.waitForEvent('availability:checked', (d) => d.available === true, availableWithinMs, { afterId: mark });
   }
+}
+
+/**
+ * The front proxy of a node run behind it (createTestEnv's proxiedNodes) serves its API
+ * at `apiPort` from now on, as configd moves it when UPnP goes off or on: the new ports
+ * are published and the proxy reloaded, and once nginx holds the port it writes the ports
+ * file FluxOS follows. fluxd's next confirmation for the node carries the port, as fluxd
+ * reads it from FluxOS's port file, and the node's client follows it there.
+ * @param {object} env The test env.
+ * @param {number} index The node's index.
+ * @param {number} apiPort
+ * @returns {Promise<void>}
+ */
+export async function moveProxiedApiPort(env, index, apiPort) {
+  const client = env.clients[index];
+  const ports = JSON.stringify({ uiPort: apiPort - 1, apiPort, apiPortHttps: apiPort + 1 });
+  const published = '/run/flux-config/fluxos-proxy/ports.json';
+  const r = await execInContainer(client.container,
+    `printf '%s\\n' '${ports}' > ${published}.new && mv ${published}.new ${published} && systemctl reload fluxos-proxy`);
+  if (r.exitCode !== 0) throw new Error(`moveProxiedApiPort ${client.ip} to ${apiPort}: ${r.output}`);
+  await setNodeAddress(client.ip, `${client.ip}:${apiPort}`, { scope: 'benchmark' });
+  await client.followTo(client.ip, apiPort);
 }

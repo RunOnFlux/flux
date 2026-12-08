@@ -1,0 +1,24 @@
+#!/bin/bash
+# Waits up to 4 s for nginx's master to hold the API port on both families, then
+# writes the ports file FluxOS follows, as the node image's fluxos-proxy-ports does.
+# nginx answers a HUP it cannot apply by keeping its previous ports, so a port it
+# does not hold fails the reload and the file keeps the ports nginx serves.
+set -euo pipefail
+
+published=/run/flux-config/fluxos-proxy/ports.json
+target=/run/flux-config/fluxos-proxy-ports.json
+pid=$(cat /run/fluxos-proxy/nginx.pid)
+api=$(jq -r .apiPort "$published")
+
+for _ in $(seq 1 40); do
+  held=$(ss -Hltnp | awk -v pid="pid=$pid," 'index($0, pid) {print $4}')
+  if grep -qxF "0.0.0.0:$api" <<<"$held" && grep -qxF "[::]:$api" <<<"$held"; then
+    jq -c '{uiPort, apiPort, apiPortHttps}' "$published" >"$target.new"
+    chmod 0644 "$target.new"
+    mv "$target.new" "$target"
+    exit 0
+  fi
+  sleep 0.1
+done
+echo "nginx does not hold port $api; it keeps its previous ones" >&2
+exit 1
