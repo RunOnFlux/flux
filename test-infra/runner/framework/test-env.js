@@ -1145,6 +1145,10 @@ export async function createTestEnv({
   // { 1: ['hashblockheight'] }. The daemon stub publishes hashblock and
   // hashblockheight on every block; every other node is told of none and polls.
   zmqTopics = {},
+  // Nodes run behind the front proxy, as the node image runs FluxOS, by node index:
+  // FluxOS serves on its socket and follows the API port the proxy publishes, which
+  // node-address.js moveProxiedApiPort moves.
+  proxiedNodes = [],
   // Nodes created with FluxOS not started, by node index: the container boots and
   // FluxOS starts at env.releaseNode(index).
   fluxosHeldNodes = [],
@@ -1215,6 +1219,10 @@ export async function createTestEnv({
   for (const index of credentialNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: credentialNodes names node ${index}, outside a fleet of ${nodes}`);
     if (legacyNodes.includes(index) || pm2Nodes[index] !== undefined) throw new Error(`createTestEnv: credentialNodes names node ${index}, which is not an Arcane node`);
+  }
+  for (const index of proxiedNodes) {
+    if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: proxiedNodes names node ${index}, outside a fleet of ${nodes}`);
+    if (legacyNodes.includes(index) || pm2Nodes[index] !== undefined) throw new Error(`createTestEnv: proxiedNodes names node ${index}, which is not an Arcane node`);
   }
   for (const index of Object.keys(zmqTopics).map(Number)) {
     if (!credentialNodes.includes(index)) throw new Error(`createTestEnv: zmqTopics names node ${index}, which reads its flux.conf fixture: only a credentialNodes node asks fluxd for its topics`);
@@ -1494,7 +1502,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, zmqTopics);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, zmqTopics, proxiedNodes);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1532,7 +1540,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, zmqTopics = {}) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, zmqTopics = {}, proxiedNodes = []) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1995,6 +2003,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     if (pausedSyncthingNodes.includes(i)) nodeEnv.FLUX_SYNCTHING_PAUSED = '1';
     if (freezableDockerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_DOCKER_ROOT = 'true';
     if (freezableContainerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_CONTAINER_ROOT = 'true';
+    if (proxiedNodes.includes(i)) nodeEnv.FLUX_E2E_FRONT_PROXY = '1';
     if (fluxdLogins[i]) {
       // The key's fixture is where the entrypoint takes the credential from;
       // FLUXD_CONFIG_PATH names a file the node does not have.

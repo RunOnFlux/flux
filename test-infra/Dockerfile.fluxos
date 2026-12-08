@@ -54,7 +54,10 @@ RUN set -eu; \
     dbus \
     openssh-client \
     libfaketime \
-    && rm -rf /var/lib/apt/lists/*
+    nginx \
+    jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /dev/null /etc/systemd/system/nginx.service
 
 # The harness clock (runner/framework/harness-clock.js): a suite that shares one
 # preloads this library from a fixed path, whatever the architecture.

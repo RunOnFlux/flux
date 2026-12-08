@@ -311,6 +311,17 @@ if [ -n "$FLUX_E2E_FLUXD_LOGIN" ]; then
   unset FLUX_E2E_FLUXD_LOGIN FLUX_E2E_NODE_KEY_FROM FLUX_E2E_FLUXD_RPCPORT
 fi
 
+# A node behind the front proxy (createTestEnv's proxiedNodes), as the node image runs
+# FluxOS: FluxOS serves on its socket, and fluxos-proxy serves its API port from it,
+# beginning at the node's own.
+if [ -n "$FLUX_E2E_FRONT_PROXY" ]; then
+  api=${FLUX_API_PORT:-16127}
+  mkdir -p /etc/flux-harness/front-proxy /etc/systemd/system/fluxos.service.d
+  printf '{"uiPort":%s,"apiPort":%s,"apiPortHttps":%s}\n' $((api - 1)) "$api" $((api + 1)) > /etc/flux-harness/front-proxy/ports.json
+  printf '[Unit]\nWants=fluxos-proxy.service\n[Service]\nRuntimeDirectory=fluxos\nRuntimeDirectoryPreserve=yes\nEnvironment=FLUXOS_API_SOCKET=/run/fluxos/api.sock\n' > /etc/systemd/system/fluxos.service.d/front-proxy.conf
+  unset FLUX_E2E_FRONT_PROXY
+fi
+
 # Container env does not cross into systemd services (the manager
 # environment arrives empty), so dump it for the
 # units' EnvironmentFile. node writes C-style-quoted values, which keeps
