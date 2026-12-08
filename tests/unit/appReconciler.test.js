@@ -1335,6 +1335,46 @@ describe('appReconciler tests', () => {
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
     });
 
+    describe('a component an election decided, once a redeploy of its app ends', () => {
+      const redeployEnds = async () => {
+        const token = operationRegistry.acquire('App', 'redeploy', 'test');
+        stubs.dockerService.dockerContainerInspect.resetHistory();
+        operationRegistry.release('App', token);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        await new Promise((resolve) => { setImmediate(resolve); });
+      };
+      const decide = (identifier, state) => {
+        stubs.globalState.bootContainerStateSettled = false;
+        appReconciler.setControllerDesired(identifier, state, 'masterSlave');
+        stubs.globalState.bootContainerStateSettled = true;
+      };
+
+      beforeEach(() => {
+        localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] };
+        stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'created', ExitCode: 0 } });
+      });
+
+      it('starts the primary\'s container', async () => {
+        decide('db_App', 'running');
+        await redeployEnds();
+        expect(stubs.dockerService.appDockerStart.calledOnceWith('db_App')).to.be.true;
+      });
+
+      it('leaves the standby\'s container stopped', async () => {
+        decide('db_App', 'stopped');
+        await redeployEnds();
+        expect(stubs.dockerService.dockerContainerInspect.called, 'the standby was not passed').to.be.true;
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+
+      it('leaves another app\'s component alone', async () => {
+        decide('db_OtherApp', 'running');
+        await redeployEnds();
+        expect(stubs.dockerService.dockerContainerInspect.called).to.be.false;
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      });
+    });
+
     // A backup or restore holds its app's components through holdStopped, and the
     // reconciler keeps acting on them: its claim alone stands nothing aside.
     describe('an operation hold', () => {
