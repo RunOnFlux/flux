@@ -716,8 +716,8 @@ describe('an app log stream loses nothing and is shared between viewers', functi
     second.close();
   });
 
-  it('hands a viewer of a container stopped before it was followed its lines, then its end', async function () {
-    this.timeout(180000);
+  it('hands a viewer of a container stopped before it was followed its lines, then its end, and the runs it had since', async function () {
+    this.timeout(240000);
 
     await holder.getAuthed(`/apps/appstop/${identifier}`, auth.zelidauth);
     await waitFor(
@@ -737,6 +737,27 @@ describe('an app log stream loses nothing and is shared between viewers', functi
       await waitFor(async () => viewer.ended, { timeout: 30000, interval: 200, label: 'the viewer was told the container stopped' });
       expect(viewer.errors, 'the viewer was told its stream failed').to.be.empty;
       expect(viewer.lines, 'the viewer opened on nothing').to.not.be.empty;
+      viewer.close();
+
+      // Two more runs while nobody follows it, and a viewer comes back.
+      const ran = await execInContainer(holder.container, [
+        `docker start flux${identifier}`, 'sleep 2', `docker stop flux${identifier}`,
+        `docker start flux${identifier}`, 'sleep 2', `docker stop flux${identifier}`,
+      ].join(' && '));
+      expect(ran.exitCode, `could not run it again: ${ran.output}`).to.equal(0);
+      const newest = await execInContainer(holder.container, `docker logs --tail 1 flux${identifier} 2>&1`);
+      const back = watch();
+      try {
+        await back.ready;
+        await waitFor(async () => back.ended, { timeout: 30000, interval: 200, label: 'the viewer that came back was told the container stopped' });
+        expect(back.errors, 'the viewer that came back was told its stream failed').to.be.empty;
+        expect(back.lines.filter((l) => / log line 1$/.test(l)), 'the two runs since are not in what it opened on').to.have.lengthOf.at.least(2);
+        const last = back.lines[back.lines.length - 1];
+        expect(last.slice(last.indexOf(' ') + 1), 'it did not open on the newest line docker holds')
+          .to.equal(newest.output.trim());
+      } finally {
+        back.close();
+      }
     } finally {
       viewer.close();
       await holder.getAuthed(`/apps/appstart/${identifier}`, auth.zelidauth);

@@ -427,6 +427,46 @@ describe('a log poll answers at once and loses nothing between polls', function 
     expect(sorted.length, 'the new run, to the newest line docker holds').to.equal(await newestHeld(fastIdentifier));
   });
 
+  it('hands a reader every run since its last poll, the last still running at the poll, each line once', async function () {
+    this.timeout(240000);
+    // Held stopped by FluxOS from the case before, and read to its end.
+    let { cursor } = await poll(undefined, fastIdentifier);
+    ({ cursor } = await poll(cursor, fastIdentifier, '5000'));
+    const held = await execInContainer(holder.container, `docker logs flux${fastIdentifier} 2>&1 | wc -l`);
+    const heldLines = Number(held.output.trim());
+
+    const ran = await execInContainer(holder.container, [
+      `docker start flux${fastIdentifier}`, 'sleep 1', `docker stop flux${fastIdentifier}`,
+      `docker start flux${fastIdentifier}`, 'sleep 1', `docker stop flux${fastIdentifier}`,
+      `docker start flux${fastIdentifier}`, 'sleep 1',
+    ].join(' && '));
+    expect(ran.exitCode, `could not run it again: ${ran.output}`).to.equal(0);
+
+    const collected = [];
+    let skips = 0;
+    const take = async () => {
+      const body = await poll(cursor, fastIdentifier, '5000');
+      if (body.skipped) skips += 1;
+      collected.push(...body.logs.map(lineNumber));
+      ({ cursor } = body);
+    };
+    await take();
+    expect(collected.filter((n) => n === 1), 'the runs since the last poll, two stopped and one running').to.have.lengthOf(3);
+    await holder.getAuthed(`/apps/appstop/${fastIdentifier}`, auth.zelidauth);
+    await waitFor(async () => {
+      const state = await execInContainer(holder.container, `docker inspect -f '{{.State.Running}}' flux${fastIdentifier}`);
+      return state.output.trim() === 'false';
+    }, { timeout: 60000, interval: 1000, label: 'the container has stopped' });
+    await take();
+
+    const written = await execInContainer(holder.container, `docker logs flux${fastIdentifier} 2>&1 | tail -n +${heldLines + 1}`);
+    const expected = written.output.split('\n').filter((l) => l.trim()).map(lineNumber);
+    const count = (numbers) => numbers.reduce((m, n) => m.set(n, (m.get(n) ?? 0) + 1), new Map());
+    expect(skips, 'the reader was moved rather than taken on').to.equal(0);
+    expect(collected.length, 'every line the three runs wrote, once').to.equal(expected.length);
+    expect([...count(collected)].sort(), 'the same lines docker holds for the three runs').to.deep.equal([...count(expected)].sort());
+  });
+
   // These must hold on a node WITHOUT this change as well as one with it, because
   // that is the whole claim: every deployed client asks these three ways today
   // and nodes upgrade one at a time. Asserting anything this change added - a
