@@ -103,7 +103,7 @@ describe('2028: a component whose volume creation fails after formatting is inst
     expect(zeroed.exitCode, `fixture: db's image was not zeroed: ${zeroed.output}`).to.equal(0);
 
     failed = subject().getLastEventId();
-    await subject().releaseCheckpoint(BEFORE_MOUNT);
+    await subject().releaseCheckpoint(BEFORE_MOUNT, appName);
     const outcome = await subject().waitForEvent('app:installOutcome', (d) => d.name === appName, 180000, { afterId: failed });
     expect(outcome.data.outcome, 'fixture: db\'s install did not fail').to.not.equal('installed');
   });
