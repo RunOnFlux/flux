@@ -4762,6 +4762,52 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 }
 
 /**
+ * Brings one installed app to the specification the registry lists, as the operation
+ * holding the app: its row and its registered specification are read here, where
+ * nothing else changes them, and an app already at the listed specification, or no
+ * longer installed, is left as it is. An app whose installed or registered
+ * specification cannot be decrypted is left as it is, and the update declined.
+ * @param {string} appName
+ * @param {Set<string>} rewrittenWithoutRedeploy Collects the apps whose row is
+ *   rewritten without a redeploy.
+ * @param {object} op The operation holding the app.
+ * @returns {Promise<void>}
+ */
+async function updateApp(appName, rewrittenWithoutRedeploy, op) {
+  const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const [row] = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!row) return;
+  let appSpecifications = await getStrictApplicationSpecifications(appName);
+  if (!appSpecifications || appSpecifications.hash === row.hash) return;
+  const decline = (reason) => {
+    log.warn(`Application ${appName} was not updated: ${reason}. It keeps running as it is.`);
+    fluxEventBus.publish('app:updateDeclined', {
+      name: appName, hash: appSpecifications.hash, reason, unrunnable: false,
+    });
+  };
+
+  // An update acts on the installed components, so only an app whose row could be
+  // read is updated: an enterprise row that did not decrypt names none.
+  // eslint-disable-next-line global-require
+  const appQueryService = require('../appQuery/appQueryService');
+  const { readable: [installedApp] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
+  if (!installedApp) {
+    decline('its installed specification could not be decrypted');
+    return;
+  }
+  if (appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
+    try {
+      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+    } catch (error) {
+      decline(`its registered specification could not be decrypted (${error.message})`);
+      return;
+    }
+  }
+  log.warn(`Application ${appName} version is obsolete.`);
+  await reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op);
+}
+
+/**
  * Brings every installed app whose specification changed to the specification the
  * registry lists. Each app's update is sent to its app's manager and the pass goes
  * on to the next app: one app's update never holds another's. An app another
@@ -4808,26 +4854,10 @@ async function reinstallOldApplications({ height = null } = {}) {
     if (installedAppsRes.status !== 'success') {
       throw new Error('Failed to get installed Apps');
     }
-    // An update acts on the installed components, so only an app whose row could
-    // be read is updated. An enterprise row that did not decrypt names none, and
-    // is left as it is for a later pass.
-    // eslint-disable-next-line global-require
-    const appQueryService = require('../appQuery/appQueryService');
-    const { readable: appsInstalled, unreadable } = await appQueryService.decryptEnterpriseApps(installedAppsRes.data, { formatSpecs: false });
+    // What is read here only picks the apps to ask about: each app's manager reads
+    // its app again once it holds it, and decides there (updateApp).
     // eslint-disable-next-line no-restricted-syntax
-    for (const unreadApp of unreadable) {
-      // eslint-disable-next-line no-await-in-loop
-      const listed = await getStrictApplicationSpecifications(unreadApp.name);
-      if (listed && listed.hash !== unreadApp.hash) {
-        const reason = 'its installed specification could not be decrypted';
-        log.warn(`Application ${unreadApp.name} was not updated: ${reason}. It keeps running as it is.`);
-        fluxEventBus.publish('app:updateDeclined', {
-          name: unreadApp.name, hash: listed.hash, reason, unrunnable: false,
-        });
-      }
-    }
-    // eslint-disable-next-line no-restricted-syntax
-    for (const installedApp of appsInstalled) {
+    for (const installedApp of installedAppsRes.data) {
       // An app whose removal is pending is not rebuilt: that removal would take
       // the rebuilt app too. A later pass finds it again if it is still installed.
       if (globalState.departingApps.has(installedApp.name)) {
@@ -4835,49 +4865,29 @@ async function reinstallOldApplications({ height = null } = {}) {
         // eslint-disable-next-line no-continue
         continue;
       }
-
       // eslint-disable-next-line no-await-in-loop
-      let appSpecifications = await getStrictApplicationSpecifications(installedApp.name);
-
-      // One app's registered specification that cannot be decrypted leaves that
-      // app as it is; the pass goes on to the others.
-      if (appSpecifications && appSpecifications.hash !== installedApp.hash
-        && appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-        const listedHash = appSpecifications.hash;
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-        } catch (error) {
-          const reason = `its registered specification could not be decrypted (${error.message})`;
-          log.warn(`Application ${installedApp.name} was not updated: ${reason}. It keeps running as it is.`);
-          fluxEventBus.publish('app:updateDeclined', {
-            name: installedApp.name, hash: listedHash, reason, unrunnable: false,
-          });
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-      }
+      const listed = await getStrictApplicationSpecifications(installedApp.name);
+      // eslint-disable-next-line no-continue
+      if (!listed || listed.hash === installedApp.hash) continue;
 
       const randomNumber = Math.floor((Math.random() * config.fluxapps.redeploy.probability)); // 50%
-      if (appSpecifications && appSpecifications.hash !== installedApp.hash) {
-        log.warn(`Application ${installedApp.name} version is obsolete.`);
-        if (randomNumber === 0) {
-          // eslint-disable-next-line no-await-in-loop
-          await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REINSTALL_BEFORE_UPDATE, installedApp.name);
-          updates.push(operationRegistry.submit(
-            installedApp.name,
-            'redeploy',
-            (op) => reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op),
-            { owner: 'reinstallOldApplications', wait: false },
-          ).catch((error) => {
-            if (error instanceof operationRegistry.OperationRefusedError
-              || error instanceof operationRegistry.OperationPreemptedError) {
-              log.info(`reinstallOldApplications - ${installedApp.name}: ${error.message}`);
-              return;
-            }
-            log.error(error);
-          }));
-        }
+      if (randomNumber === 0) {
+        const appName = installedApp.name;
+        // eslint-disable-next-line no-await-in-loop
+        await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REINSTALL_BEFORE_UPDATE, appName);
+        updates.push(operationRegistry.submit(
+          appName,
+          'redeploy',
+          (op) => updateApp(appName, rewrittenWithoutRedeploy, op),
+          { owner: 'reinstallOldApplications', wait: false },
+        ).catch((error) => {
+          if (error instanceof operationRegistry.OperationRefusedError
+            || error instanceof operationRegistry.OperationPreemptedError) {
+            log.info(`reinstallOldApplications - ${appName}: ${error.message}`);
+            return;
+          }
+          log.error(error);
+        }));
       }
     }
   }

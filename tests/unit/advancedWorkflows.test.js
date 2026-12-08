@@ -7959,6 +7959,57 @@ describe('advancedWorkflows tests', () => {
         }]);
       });
 
+      // The pass reads the apps only to pick which to ask about; the app's manager
+      // reads the app again once it holds it, and decides there.
+      it('leaves an app its manager finds already at the listed specification', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        dbHelper.findInDatabase.onCall(1).resolves([v8([web, db], 'newhash')]);
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(dbHelper.findInDatabase.callCount, 'canary: the manager read the app').to.equal(2);
+        sinon.assert.notCalled(appInstaller.verifyAndPullImage);
+        sinon.assert.notCalled(dbHelper.updateOneInDatabase);
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.notCalled(registerAppLocally);
+        expect(updated()).to.deep.equal([]);
+      });
+
+      it('brings the row to the listed specification from the app as its manager reads it', async () => {
+        update(v8([web, db], 'oldhash'), v8([web, { ...db, hdd: db.hdd + 5 }], 'newhash'));
+        // already at the listed disk once the manager holds it, under an older hash
+        dbHelper.findInDatabase.onCall(1).resolves([v8([web, { ...db, hdd: db.hdd + 5 }], 'midhash')]);
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(hardUninstallComponent);
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.calledWithMatch(dbHelper.updateOneInDatabase, sinon.match.any, sinon.match.any, { name: 'myapp' }, { $set: sinon.match({ hash: 'newhash' }) });
+      });
+
+      it('takes no operation on an app the registry lists as it runs', async () => {
+        update(v8([web], 'samehash'), v8([web], 'samehash'));
+        const submit = sinon.spy(operationRegistry, 'submit');
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(submit);
+      });
+
+      it('leaves an app no longer installed once its manager holds it', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+        dbHelper.findInDatabase.onCall(1).resolves([]);
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        expect(dbHelper.findInDatabase.callCount, 'canary: the manager read the app').to.equal(2);
+        expect(dbHelper.findOneInDatabase.callCount, 'the manager read the registry for an app it no longer has').to.equal(1);
+
+        sinon.assert.notCalled(replaceRow);
+        sinon.assert.notCalled(registerAppLocally);
+        expect(updated()).to.deep.equal([]);
+      });
+
       it('pulls the image of every component it installs while the app runs, and installs from it', async () => {
         update(v8([web, db], 'oldhash'), v8([{ ...web, repotag: 'nginx:2.0' }, db], 'newhash'));
 
@@ -8268,7 +8319,9 @@ describe('advancedWorkflows tests', () => {
         const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
         sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
         const other = { ...installedApp, name: 'otherapp' };
-        dbHelper.findInDatabase.resolves([oldFormat, other]);
+        // a query by name answers that app, as the database does
+        dbHelper.findInDatabase.callsFake(async (db, collection, query) => [oldFormat, other]
+          .filter((app) => !query?.name || app.name === query.name));
         dbHelper.findOneInDatabase.callsFake(async (db, collection, query) => (query.name === 'otherapp'
           ? { ...newSpec, name: 'otherapp' } : newSpec));
 
