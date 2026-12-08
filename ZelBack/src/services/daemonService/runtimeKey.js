@@ -173,6 +173,7 @@ async function certify(now = Date.now()) {
   if (!signed || signed.nodeKey !== nodeKey || signed.notAfter !== notAfter) {
     return refused('fluxd\'s certificate is not the node key\'s for this key and time');
   }
+  if (notAfter * 1000 <= now) return refused('fluxd\'s certificate has already ended');
   if (refusal) log.info('runtimeKey - fluxd certified this node\'s key');
   refusal = null;
 

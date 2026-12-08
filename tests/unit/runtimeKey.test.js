@@ -198,6 +198,16 @@ describe('runtimeKey', () => {
       'for another collateral than the one fluxd names': (key) => ({ collateral: `${'c2'.repeat(32)}:0`, node_pubkey: publicOf(nodeKeyA), not_after: notAfter, certificate: certifyAs(nodeKeyA, key, notAfter) }),
       'that is no certificate': () => ({ collateral: COLLATERAL, node_pubkey: publicOf(nodeKeyA), not_after: notAfter, certificate: 'bm9uZQ==' }),
     };
+    it('takes none that has already ended', async () => {
+      const ended = Math.floor(NOW / 1000) - 60;
+      fluxd.answer = async (key) => ({
+        status: 'success',
+        data: { collateral: COLLATERAL, node_pubkey: publicOf(nodeKeyA), not_after: ended, certificate: certifyAs(nodeKeyA, key, ended) },
+      });
+      expect(await runtimeKey.certify(NOW)).to.equal(false);
+      expect(runtimeKey.certified()).to.equal(false);
+    });
+
     for (const [what, data] of Object.entries(refused)) {
       it(`takes none ${what}`, async () => {
         fluxd.answer = async (key) => ({ status: 'success', data: data(key) });
@@ -379,6 +389,16 @@ describe('runtimeKey', () => {
         upgrade = null;
         await tick(runtimeKey.RENEW_MS);
         expect(certifications()).to.equal(1);
+      });
+
+      it('asks again at fluxd\'s next report, not at once, when fluxd gives one that has already ended', async () => {
+        fluxd.lifeS = -60;
+        await reportHeight();
+        await tick(60 * 1000);
+        expect(certifications()).to.equal(1);
+        await reportHeight();
+        expect(certifications()).to.equal(2);
+        expect(runtimeKey.signer()).to.equal(null);
       });
 
       it('stops asking once the certificate in hand has lapsed', async () => {
