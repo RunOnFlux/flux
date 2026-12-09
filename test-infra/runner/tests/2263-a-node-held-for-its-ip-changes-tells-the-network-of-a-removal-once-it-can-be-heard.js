@@ -15,6 +15,7 @@ import { bootAndPeer, seedSpawnerApp } from '../framework/reconciler-suite.js';
 import { buildSeedableTestApp } from '../framework/seed-helper.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { dbClient } from '../framework/db-client.js';
+import { listedAddressOf } from '../framework/node-address.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
@@ -27,9 +28,10 @@ import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-kn
 // address it left, so its peers accept no message from it: the removal starts
 // with the node unable to be heard. No block is mined from the first move until
 // the node is held, so no confirmation can list it at an address between. Then
-// the ticker mines its confirmation at its new address, so the chain lists it
-// where it is and it reconnects to its peers. Once the peer lists it there too,
-// the removal that waited for the install is told, and the peer hears it.
+// the ticker runs, the node's confirmation at its new address is mined, so the
+// chain lists it where it is and it reconnects to its peers. Once the peer lists
+// it there too, the removal that waited for the install is told, and the peer
+// hears it.
 //
 // Node 1 is the subject; three nodes give it the two peers it fetches the
 // network policy from, which it needs to install. Node 0 is the peer that hears
@@ -137,10 +139,11 @@ describe('a node held for its IP changes tells the network of a removal once it 
     await startTicker();
     await subject().waitForEvent('messageCapability:changed', (d) => d.capable === true, 120000, { afterId: movedAt });
     await subject().waitForEvent('peers:added', (d) => d.ip === peer().ip, 120000, { afterId: movedAt });
-    // The peer judges the removal by its own node list, refreshed only on a block. No block was
-    // mined since peerMark until the one carrying the node's confirmation, so the peer's first
-    // refresh after it lists the node where it is.
-    await peer().waitForEvent('networkstate:updated', () => true, 120000, { afterId: peerMark });
+    // The peer judges the removal by its own node list, refreshed on a block: the node is
+    // heard once the peer lists it where it is.
+    await waitFor(async () => (await listedAddressOf(peer(), subject().ip)) === socketOf(subject().ip), {
+      timeout: 120000, interval: 2000, label: 'the peer lists the node where it is',
+    });
     expect(await held(), 'the node is still held, so the removal still stands').to.equal(true);
 
     await subject().releaseCheckpoint(BEFORE_CONTAINERS, installing);
