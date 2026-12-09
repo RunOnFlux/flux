@@ -715,9 +715,9 @@ async function recordOwnAddressMove(oldIp, newIp, broadcastedAt) {
 const OWN_MOVE_RESIGN_MS = 120 * 1000;
 
 // This node's latest move, while it is told to the network: sent to every peer as
-// it connects until this node's fluxd lists the node at the move's new address, a
-// later move replaces it, or it is too old to be applied. A replaced move is never
-// sent again. The move keeps its time however often it is signed: that time decides
+// it connects until this node's fluxd lists the node at the move's new address and
+// a peer has taken the move, which gossip carries on; until a later move replaces
+// it; or until it is too old to be applied. A replaced move is never sent again. The move keeps its time however often it is signed: that time decides
 // which rows it carries and where it falls among the node's moves.
 // `recordedLoaded` is whether the moves recorded before this process started have
 // been read yet.
@@ -756,7 +756,7 @@ function setPendingOwnMove(oldIp, newIp, broadcastedAt) {
     type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
   };
   pendingOwnMove = {
-    oldIp, newIp, data, signed: null, signedAt: 0,
+    oldIp, newIp, data, signed: null, signedAt: 0, taken: false, listed: false,
   };
   // eslint-disable-next-line no-use-before-define
   watchOwnListing();
@@ -786,9 +786,10 @@ async function fluxdListsOwnNodeAt(socketAddress) {
 }
 
 /**
- * On each node list update while a move is told, drops it once this node's fluxd
- * lists the node at its new address: from then on the chain proves the move to any
- * peer that missed it.
+ * On each node list update while a move is told, notes when this node's fluxd lists
+ * the node at its new address, and drops the move once a peer has taken it too:
+ * from then on gossip carries the move, and the chain proves it to any peer that
+ * missed it.
  * @returns {void}
  */
 function watchOwnListing() {
@@ -797,7 +798,9 @@ function watchOwnListing() {
     const move = pendingOwnMove;
     if (!move) return;
     try {
-      if (await fluxdListsOwnNodeAt(move.newIp) && pendingOwnMove === move) dropPendingOwnMove('is listed by the chain');
+      if (!await fluxdListsOwnNodeAt(move.newIp) || pendingOwnMove !== move) return;
+      move.listed = true;
+      if (move.taken) dropPendingOwnMove('is listed by the chain and taken by a peer');
     } catch (error) {
       log.warn(`Whether the chain lists this node at ${move.newIp} cannot be read: ${error.message}`);
     }
@@ -819,7 +822,7 @@ function dropExpiredOwnMove() {
  * status has said where the node key is, and again when that changes: a restart
  * between noticing a move and the chain listing it would otherwise leave the network
  * without it. A move to this address that another key signed is the previous
- * holder's; one the chain lists already is not sent.
+ * holder's. One the chain lists already is sent to the first peer that takes it.
  */
 async function loadRecordedOwnMoves() {
   try {
@@ -830,9 +833,10 @@ async function loadRecordedOwnMoves() {
     const recorded = await registryManager.addressMovesTo(localSocketAddr);
     const latest = [...recorded].filter(([, { signer }]) => own.includes(signer))
       .reduce((newest, move) => (!newest || move[1].at > newest[1].at ? move : newest), null);
-    if (latest && !await fluxdListsOwnNodeAt(localSocketAddr)) {
+    if (latest) {
       const [oldIp, { to, at }] = latest;
       setPendingOwnMove(oldIp, to, at);
+      if (pendingOwnMove?.data.broadcastedAt === at && await fluxdListsOwnNodeAt(localSocketAddr)) pendingOwnMove.listed = true;
     }
     // Only a completed read counts: until then each connecting peer asks again.
     recordedLoaded = true;
@@ -855,6 +859,8 @@ async function sendOwnMovesTo(peerKey) {
       if (!move.signed || Date.now() - move.signedAt > OWN_MOVE_RESIGN_MS) await signOwnMove(move);
       if (move.signed && peer.send(move.signed)) {
         log.info(`Address move from ${move.oldIp} to ${move.newIp} sent to ${peerKey}`);
+        move.taken = true;
+        if (move.listed && pendingOwnMove === move) dropPendingOwnMove('is listed by the chain and taken by a peer');
       }
     } catch (error) {
       log.error(`sendOwnMovesTo - the move from ${move.oldIp} to ${move.newIp} could not be sent to ${peerKey}: ${error.message}`);
@@ -893,7 +899,7 @@ function stopSendingOwnMovesWhenDone() {
  * Tell the network that this node moved. Every connection it holds was made to
  * its old address and carries nothing now, so all of them are dropped; the move
  * replaces any move told before it and goes to each peer as it connects at the
- * new address, until the chain lists the node there.
+ * new address, until the chain lists the node there and a peer has taken it.
  * @param {string} oldIp This node's former socket address.
  * @param {string} newIp Its new socket address.
  * @param {number} broadcastedAt The move's time: when the node's address switched (ms).
