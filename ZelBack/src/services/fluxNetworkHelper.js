@@ -3768,14 +3768,16 @@ function reportUfwLocked() {
 async function nodeFirewallRules() {
   const apiPort = publicPorts.getApiPort();
   const ports = [apiPort, +apiPort - 1, +apiPort + 1, +apiPort + 2, 80, 443, config.daemon.port, ...config.server.allowedPorts];
-  // SSH is allowed, not rate-limited: fail2ban bans repeated failed logins
-  const rules = [
-    ['delete', 'allow', 'in', 'proto', 'udp', 'to', 'any', 'port', '53'],
-    ['delete', 'limit', 'OpenSSH'],
-  ];
-  if (isArcane) rules.push(['prepend', 'allow', 'to', 'any', 'app', 'FluxadmSSH']);
-  // the OpenSSH profile exists only where openssh-server is installed
-  rules.push(['prepend', 'allow', 'to', 'any', 'app', 'OpenSSH']);
+  const rules = [['delete', 'allow', 'in', 'proto', 'udp', 'to', 'any', 'port', '53']];
+  // A legacy node's port 22 is the operator's. The image's fail2ban jail bans repeated failed
+  // logins on both of an ArcaneOS node's SSH ports.
+  if (isArcane) {
+    rules.push(
+      ['delete', 'limit', 'OpenSSH'],
+      ['prepend', 'allow', 'to', 'any', 'app', 'FluxadmSSH'],
+      ['prepend', 'allow', 'to', 'any', 'app', 'OpenSSH'],
+    );
+  }
 
   const { stdout: routes } = await serviceHelper.runCommand('ip', { logError: false, params: ['route'] });
   const routerIP = serviceHelper.ensureString(routes).split('\n')[0].trim().split(/\s+/)[2] || '';
