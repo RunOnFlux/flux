@@ -22,6 +22,7 @@ const { peerManager, PEER_SOURCE, CLOSE_CODES } = require('./utils/peerState');
 const { RUNNING_EXPIRY_MS, isArcane } = require('./utils/appConstants');
 const cacheManager = require('./utils/cacheManager').default;
 const networkStateService = require('./networkStateService');
+const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const nodeConfirmationService = require('./nodeConfirmationService');
 const {
@@ -1237,6 +1238,58 @@ async function getNetworkPaths(req, res) {
   return res.json(messageHelper.createDataMessage(paths));
 }
 
+// Moves refused, by hash(data), with their signer's collateral: a copy is dropped
+// unverified and unlogged while the chain has not confirmed that node again since,
+// and no longer than the move could be applied. A confirmation of the node is a
+// change of what proves or refutes the move, and the next copy is judged again.
+const refusedMoves = new Map();
+const REFUSED_MOVES_KEPT = 10_000;
+// Listening to the address record while any move is held.
+let stopHearingConfirmations = null;
+
+function forgetRefusedMove(messageHash) {
+  refusedMoves.delete(messageHash);
+  if (!refusedMoves.size && stopHearingConfirmations) {
+    stopHearingConfirmations();
+    stopHearingConfirmations = null;
+  }
+}
+
+function onNodesConfirmed(collaterals) {
+  const confirmed = new Set(collaterals);
+  refusedMoves.forEach(({ collateral }, messageHash) => {
+    if (confirmed.has(collateral)) forgetRefusedMove(messageHash);
+  });
+}
+
+/**
+ * Whether a move with `messageHash` stands refused.
+ * @param {string} messageHash
+ * @returns {boolean}
+ */
+function moveStandsRefused(messageHash) {
+  const refused = refusedMoves.get(messageHash);
+  if (!refused) return false;
+  if (refused.until > Date.now()) return true;
+  forgetRefusedMove(messageHash);
+  return false;
+}
+
+/**
+ * Holds a refused move against its copies, while its signer is listed to hold it by.
+ * @param {string} messageHash
+ * @param {object} msgObj The refused move.
+ * @returns {Promise<void>}
+ */
+async function holdRefusedMove(messageHash, msgObj) {
+  const signer = msgObj.version === 2 ? { from: msgObj.from } : msgObj.pubKey;
+  const collateral = await fluxCommunicationUtils.moveSignerCollateral(msgObj.data, signer).catch(() => null);
+  if (!collateral) return;
+  if (refusedMoves.size >= REFUSED_MOVES_KEPT) forgetRefusedMove(refusedMoves.keys().next().value);
+  refusedMoves.set(messageHash, { collateral, until: msgObj.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS });
+  if (!stopHearingConfirmations) stopHearingConfirmations = fluxnodeAddressRecord.onConfirmed(onNodesConfirmed);
+}
+
 async function dispatchFluxMessage(msgObj, peerSocket) {
   const codes = peerSocket.closeCodes;
   const {
@@ -1288,6 +1341,10 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
 
   // Also what a NAK names further down, so it is computed for every message.
   const messageHash = hash(msgObj.data);
+  if (msgObj.data.type === 'fluxipchanged' && moveStandsRefused(messageHash)) {
+    fluxEventBus.count('gossip:refusedMoveCopy', messageHash, peerSocket.ip);
+    return;
+  }
   // THE FILTER IS FOR MESSAGES THAT REACH THIS NODE BY MORE THAN ONE ROUTE, WHICH IS WHAT
   // MAKES CONTENT THEIR IDENTITY. A relayed announcement arriving three ways is one fact and
   // acting once is the point. Everything else is point to point, so it reaches this node once
@@ -1396,6 +1453,7 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     // The relay peer is not at fault. Drop the message, don't punish the relay.
     log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator ${signer} not found in node list`);
     fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, signer, relay: peerSocket.key });
+    if (msgObj.data?.type === 'fluxipchanged') await holdRefusedMove(messageHash, msgObj);
   } else if (verifyResult === VerifyResult.MISDATED) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
