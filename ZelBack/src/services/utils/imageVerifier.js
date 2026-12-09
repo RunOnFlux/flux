@@ -367,6 +367,15 @@ class ImageVerifier {
     };
   }
 
+  /**
+   * Answers a failed registry request. A 401 that names a login is answered by
+   * logging in and sending the request again, with the same method.
+   * @param {string} endpointUrl
+   * @param {Error} error
+   * @param {object} [request] The request's axios config; its `method` ('get' by
+   * default) is the method the request was sent with.
+   * @returns {Promise<object>} The retried response, or `{ data: null }` with the error recorded.
+   */
   async #handleAxiosError(endpointUrl, error, request = {}) {
     const connectionErrors = [
       'ECONNREFUSED',
@@ -455,8 +464,8 @@ class ImageVerifier {
 
     if (!this.authConfigured) return { data: null };
 
-    return this.#axiosInstance
-      .get(endpointUrl, request)
+    const { method = 'get', ...config } = request;
+    return this.#axiosInstance[method](endpointUrl, config)
       .catch((err) => this.#handleAxiosError(endpointUrl, err, request));
   }
 
@@ -654,9 +663,10 @@ class ImageVerifier {
       ? `${this.namespace}/${this.repository}/manifests/${this.tag}`
       : `${this.repository}/manifests/${this.tag}`;
 
+    const request = { method: 'head' };
     const response = await this.#axiosInstance
       .head(manifestEndpoint)
-      .catch((error) => this.#handleAxiosError(manifestEndpoint, error));
+      .catch((error) => this.#handleAxiosError(manifestEndpoint, error, request));
 
     if (!response || !response.headers) return null;
 

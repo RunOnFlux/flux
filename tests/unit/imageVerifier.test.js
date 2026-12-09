@@ -1064,6 +1064,76 @@ describe('imageVerifier tests', () => {
     });
   });
 
+  describe('fetchManifestDigestOnly', () => {
+    const digest = 'sha256:6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3';
+    let tokenStub;
+    let headStub;
+    let getStub;
+
+    const unauthorized = (challenge) => {
+      const error = new Error('Request failed with status code 401');
+      error.response = { status: 401, headers: { 'www-authenticate': challenge } };
+      return error;
+    };
+
+    beforeEach(() => {
+      tokenStub = sinon.stub(serviceHelper, 'axiosGet').resolves({ data: { token: 'registry-token' } });
+      headStub = sinon.stub();
+      getStub = sinon.stub().resolves({ data: Buffer.alloc(0), headers: {} });
+      sinon.stub(serviceHelper, 'axiosInstance').returns({
+        head: headStub, get: getStub, interceptors: { request: { use: sinon.stub() } },
+      });
+    });
+
+    it('logs in on a Bearer challenge and reads the digest from a second HEAD', async () => {
+      headStub.onFirstCall().rejects(unauthorized('Bearer realm="https://public.ecr.aws/token/",service="public.ecr.aws",scope="aws"'));
+      headStub.onSecondCall().resolves({ data: '', headers: { 'docker-content-digest': digest } });
+
+      const verifier = new ImageVerifier('public.ecr.aws/docker/library/nginx:latest');
+
+      expect(await verifier.fetchManifestDigestOnly()).to.equal(digest);
+      expect(tokenStub.calledOnce).to.equal(true);
+      expect(headStub.callCount).to.equal(2);
+      expect(headStub.secondCall.args[0]).to.equal('docker/library/nginx/manifests/latest');
+      expect(getStub.called).to.equal(false);
+    });
+
+    it('logs in on a Basic challenge with credentials and reads the digest from a second HEAD', async () => {
+      headStub.onFirstCall().rejects(unauthorized('Basic realm="https://registry.example.com"'));
+      headStub.onSecondCall().resolves({ data: '', headers: { 'docker-content-digest': digest } });
+
+      const verifier = new ImageVerifier('registry.example.com/team/app:v1');
+      verifier.addCredentials('user:secret');
+
+      expect(await verifier.fetchManifestDigestOnly()).to.equal(digest);
+      expect(headStub.callCount).to.equal(2);
+      expect(getStub.called).to.equal(false);
+    });
+
+    it('returns null, with the refusal recorded, when the HEAD after the login is refused too', async () => {
+      headStub.rejects(unauthorized('Bearer realm="https://auth.example.com/token",service="registry.example.com",scope="repository:team/app:pull"'));
+
+      const verifier = new ImageVerifier('registry.example.com/team/app:v1');
+
+      expect(await verifier.fetchManifestDigestOnly()).to.equal(null);
+      expect(headStub.callCount).to.equal(2);
+      expect(getStub.called).to.equal(false);
+      expect(verifier.errorMeta.errorType).to.equal('auth_failed');
+    });
+
+    it('fetches the tag manifest after a login with a GET for its bytes', async () => {
+      getStub.onFirstCall().rejects(unauthorized('Bearer realm="https://auth.example.com/token",service="registry.example.com",scope="repository:team/app:pull"'));
+      getStub.onSecondCall().resolves({ data: manifestBytes(registryResponses.dockerManifestV2), headers: { 'docker-content-digest': digest } });
+
+      const verifier = new ImageVerifier('registry.example.com/team/app:v1');
+      await verifier.verifyImage();
+
+      expect(getStub.secondCall.args).to.deep.equal(['team/app/manifests/v1', { responseType: 'arraybuffer' }]);
+      expect(headStub.called).to.equal(false);
+      expect(verifier.tagDigest).to.equal(digest);
+    });
+  });
+
   describe('SSRF guard', () => {
     // No axios stub here on purpose: the guard is in the transport itself, so
     // stubbing it would test nothing. An address is refused as its connection
