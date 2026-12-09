@@ -4118,7 +4118,11 @@ describe('fluxCommunication tests', () => {
       });
 
       afterEach(async () => {
-        // the chain lists the node where it moved: nothing is left pending
+        // a peer takes the move and the chain lists the node where it moved: nothing is left pending
+        sinon.stub(peerManager, 'get').returns({ send: () => true });
+        peerManager.emit('peerConnected', '10.0.0.1:16127', 1);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        await new Promise((resolve) => { setImmediate(resolve); });
         listing.listAt(NEW);
         await listing.listUpdated();
       });
@@ -4354,13 +4358,36 @@ describe('fluxCommunication tests', () => {
       await listedThere();
     });
 
-    it('stops once its fluxd lists the node at the new address, and stops listening', async () => {
+    it('stops once its fluxd lists the node at the new address and a peer has taken the move, and stops listening', async () => {
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
       await connect('10.0.0.1:16127');
 
       await listedThere();
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
+      expect(listening()).to.equal(false);
+    });
+
+    it('goes on with a move the chain lists before any peer has taken it, until one has', async () => {
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+
+      await listedThere();
+
+      expect(listening(), 'still waiting for a peer').to.equal(true);
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      expect(await connect('10.0.0.2:16127'), 'taken and listed').to.deep.equal([]);
+      expect(listening()).to.equal(false);
+    });
+
+    it('goes on with a move a peer refused to take until one takes it', async () => {
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+      await listedThere();
+      peers['10.0.0.1:16127'] = { send: sinon.stub().returns(false) };
+      peerManager.emit('peerConnected', '10.0.0.1:16127', 1);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       expect(listening()).to.equal(false);
     });
 
@@ -4430,13 +4457,14 @@ describe('fluxCommunication tests', () => {
       await listedThere();
     });
 
-    it('at startup, sends nothing for a move the chain lists already', async () => {
+    it('at startup, sends a move the chain lists already to the first peer that takes it, and no other', async () => {
       registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
       listing.listAt(NEW);
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
-      expect(await connect('10.0.0.1:16127')).to.deep.equal([]);
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
       expect(listening()).to.equal(false);
     });
 
