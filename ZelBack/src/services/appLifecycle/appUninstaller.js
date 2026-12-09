@@ -555,13 +555,19 @@ async function cleanupVolumePath(volumepath, entityName, res, conclusive = true)
  * on disk. Rejects when the record cannot be written, with the volume untouched.
  * @param {string} appId - Docker app identifier
  * @param {object} res - Response object for streaming
+ * @param {boolean} owesVolume - The component is to have a new volume: recorded as
+ *   owed in the same write, or on its own when there is no image to delete.
  * @returns {Promise<{volumePath: string|null, conclusive: boolean}>}
  */
-async function volumeToRemove(appId, res) {
+async function volumeToRemove(appId, res, owesVolume) {
   const discovered = await volumeService.getVolumeFilePath(appId);
   const crontabVolume = await cleanupCrontab(appId, res);
   const volumePath = discovered.path ?? crontabVolume;
-  if (volumePath) await appsRuntimeState.setVolumeImageRemovedByFluxOs(appId, volumePath);
+  if (volumePath) {
+    await appsRuntimeState.setVolumeImageRemovedByFluxOs(appId, volumePath, { owed: owesVolume });
+  } else if (owesVolume) {
+    await appsRuntimeState.setVolumeOwed(appId);
+  }
   return { volumePath, conclusive: discovered.conclusive };
 }
 
@@ -573,10 +579,12 @@ async function volumeToRemove(appId, res) {
  * @param {object} res - Response object for streaming
  * @param {function} stopAppMonitoring - Function to stop monitoring
  * @param {boolean} force - Use aggressive removal (kill + force remove) for stuck containers
+ * @param {{owesVolume?: boolean}} [options] owesVolume: it is taken down to be
+ *   installed on a new volume, which FluxOS then owes it (volumeToRemove).
  * @returns {Promise<void>}
  */
 // eslint-disable-next-line no-shadow
-async function hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring, force = false) {
+async function hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
   const componentName = componentSpecifications.name;
 
   // Stop monitoring and container
@@ -673,7 +681,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(componentSpecifications, appName, res, `component ${componentName}`);
 
-  const volume = await volumeToRemove(appId, res);
+  const volume = await volumeToRemove(appId, res, owesVolume);
 
   // Unmount volume
   await unmountVolume(appId, `component ${componentName}`, res);
@@ -733,11 +741,13 @@ async function forgetComponent(appName, componentName) {
  * @param {object} res - Response object for streaming
  * @param {function} stopAppMonitoring - Function to stop monitoring
  * @param {boolean} force - Use aggressive removal (kill + force remove) for stuck containers
+ * @param {{owesVolume?: boolean}} [options] owesVolume: it is taken down to be
+ *   installed on a new volume, which FluxOS then owes it (volumeToRemove).
  * @returns {Promise<void>}
  // eslint-disable-next-line no-shadow
  */
 // eslint-disable-next-line no-shadow
-async function hardUninstallApplication(appName, appId, appSpecifications, res, stopAppMonitoring, force = false) {
+async function hardUninstallApplication(appName, appId, appSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
   // Stop monitoring and container
   log.info(`Stopping Flux App ${appName}...`);
   if (res) {
@@ -831,7 +841,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(appSpecifications, appName, res, appName);
 
-  const volume = await volumeToRemove(appId, res);
+  const volume = await volumeToRemove(appId, res, owesVolume);
 
   // Unmount volume
   await unmountVolume(appId, appName, res);

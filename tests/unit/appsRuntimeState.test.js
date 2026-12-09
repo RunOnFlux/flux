@@ -1071,13 +1071,29 @@ describe('appsRuntimeState tests', () => {
       expect((await appsRuntimeState.getVolumeImage('www_App')).removedByFluxOs).to.equal(true);
     });
 
-    it('ends when an image is recorded for the component again', async () => {
+    it('records the volume owed with it when asked', async () => {
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('fluxwww_App', '/dat/fluxwww_AppFLUXFSVOL', { owed: true });
+
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(true);
+      expect((await appsRuntimeState.getVolumeImage('www_App')).removedByFluxOs).to.equal(true);
+    });
+
+    it('does not record the volume owed unless asked', async () => {
       await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL');
+
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+    });
+
+    it('ends, with the volume no longer owed, when an image is recorded for the component again', async () => {
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL', { owed: true });
+      expect(await appsRuntimeState.isVolumeOwed('www_App'), 'fixture: owed').to.equal(true);
       await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-2');
 
       expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
         path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', removedByFluxOs: false,
       });
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
     });
 
     it('rejects when the mark cannot be written', async () => {

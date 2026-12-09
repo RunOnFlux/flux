@@ -789,9 +789,10 @@ async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
 
 /**
  * Records that FluxOS owes the component a new volume: set by an update before it
- * writes a row naming a component it installs on a new volume, and by volume
- * creation before it allocates the image; cleared when an image is recorded for
- * the component. While it is set, a volume that is missing, or an image that holds
+ * writes a row naming a component it installs on a new volume, by volume creation
+ * before it allocates the image, and by a teardown for a new volume
+ * (setVolumeImageRemovedByFluxOs); cleared when an image is recorded for the
+ * component. While it is set, a volume that is missing, or an image that holds
  * no filesystem, is FluxOS's unfinished work, and the reconciler installs the
  * component on a new volume.
  *
@@ -826,14 +827,22 @@ async function isVolumeOwed(rawIdentifier) {
  * durable because a FluxOS restart can fall between the delete and the write that
  * ends the component's teardown.
  *
+ * A teardown that makes way for a new volume records the volume as owed
+ * (setVolumeOwed) in the same write, so the mark exists exactly when the delete
+ * may have begun: an image a restart leaves in place is recorded again at its
+ * next mount, which clears the mark.
+ *
  * Rejects when the record cannot be written: a teardown it cannot cover must not
  * be made.
  *
  * @param {string} identifier Component identifier or docker app id.
  * @param {string} volumeImagePath Absolute path of the image being deleted.
+ * @param {{owed?: boolean}} [options] owed: the component is to have a new volume.
  */
-async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath) {
-  await setFields(identifier, { volumeImagePath, volumeFsUuid: null, volumeImageRemovedByFluxOs: true });
+async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed = false } = {}) {
+  await setFields(identifier, {
+    volumeImagePath, volumeFsUuid: null, volumeImageRemovedByFluxOs: true, ...(owed && { volumeOwed: true }),
+  });
 }
 
 /**

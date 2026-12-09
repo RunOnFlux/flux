@@ -7279,15 +7279,15 @@ describe('advancedWorkflows tests', () => {
       );
     });
 
-    it('hard redeploy owes the component a new volume from before it takes it down', async () => {
+    it('hard redeploy takes the component down owed a new volume', async () => {
       const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
       sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-      const { setVolumeOwed } = appsRuntimeState;
 
       await advancedWorkflows.hardRedeployComponent('myapp', 'web', null);
 
-      sinon.assert.calledOnceWithExactly(setVolumeOwed, 'web_myapp');
-      sinon.assert.callOrder(setVolumeOwed, hardUninstallComponent, appInstaller.registerAppLocally);
+      sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxweb_myapp', sinon.match({ name: 'web' }), null, sinon.match.any, false, { owesVolume: true });
+      sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
+      sinon.assert.callOrder(hardUninstallComponent, appInstaller.registerAppLocally);
     });
 
     // Every install waits until the node knows whether it maps its ports through UPnP; a redeploy
@@ -7973,13 +7973,14 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(dbHelper.updateOneInDatabase);
       });
 
-      it('owes it a new volume from before a resize takes it down, and installs it from the pulled image', async () => {
+      it('takes it down owed a new volume for a resize, and installs it from the pulled image', async () => {
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.calledWithExactly(appsRuntimeState.setVolumeOwed, 'myapp');
-        sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, hardUninstall, hardInstall);
+        sinon.assert.calledOnceWithMatch(hardUninstall, 'myapp', 'fluxmyapp', sinon.match.object, null, sinon.match.any, false, { owesVolume: true });
+        sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
+        sinon.assert.callOrder(hardUninstall, hardInstall);
         sinon.assert.calledWithMatch(hardInstall, sinon.match.any, 'myapp', false, null, sinon.match.any, { imagePulled: true });
       });
 
@@ -8235,15 +8236,16 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow, registerAppLocally);
       });
 
-      it('owes a new volume to a component whose disk changes from before its old one comes down, and none to one it drops', async () => {
+      it('takes a component whose disk changes down owed a new volume, and one it drops not owed', async () => {
         update(v8([web, db], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
 
         await advancedWorkflows.reinstallOldApplications();
 
-        sinon.assert.alwaysCalledWithExactly(appsRuntimeState.setVolumeOwed, 'web_myapp');
         expect(hardUninstallComponent.callCount, 'fixture: both components were taken down').to.equal(2);
-        const webTakenDown = hardUninstallComponent.getCalls().find((call) => call.args[1] === 'fluxweb_myapp');
-        expect(appsRuntimeState.setVolumeOwed.firstCall.calledBefore(webTakenDown), 'web came down before its volume was owed').to.equal(true);
+        const takenDown = (appId) => hardUninstallComponent.getCalls().find((call) => call.args[1] === appId);
+        expect(takenDown('fluxweb_myapp').args[6], 'web came down not owed a volume').to.deep.equal({ owesVolume: true });
+        expect(takenDown('fluxdb_myapp').args[6], 'db, which the update drops, came down owed a volume').to.equal(undefined);
+        sinon.assert.alwaysCalledWithExactly(appsRuntimeState.setVolumeOwed, 'web_myapp');
         sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow);
       });
 

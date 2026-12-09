@@ -166,6 +166,7 @@ describe('appUninstaller tests', () => {
     runtimeStateStub = {
       setRemovedByFluxOs: sinon.stub().resolves(),
       setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
+      setVolumeOwed: sinon.stub().resolves(),
       remove: sinon.stub().resolves(),
     };
     dockerServiceStub = {
@@ -501,7 +502,7 @@ describe('appUninstaller tests', () => {
 
       await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
 
-      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image);
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image, { owed: false });
       expect(rmOf(image), 'the image was deleted').to.exist;
       expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount')), 'unmounted first').to.be.true;
       expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('rm')), 'deleted the mount directory first').to.be.true;
@@ -517,7 +518,7 @@ describe('appUninstaller tests', () => {
 
       await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
 
-      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', '/mnt/old/fluxdb_testappFLUXFSVOL');
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', '/mnt/old/fluxdb_testappFLUXFSVOL', { owed: false });
     });
 
     it('records it for an app with no components too', async () => {
@@ -525,7 +526,7 @@ describe('appUninstaller tests', () => {
 
       await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null);
 
-      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL');
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL', { owed: false });
       expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount'))).to.be.true;
     });
 
@@ -548,6 +549,49 @@ describe('appUninstaller tests', () => {
 
       // the canary: the teardown reached the volume step
       sinon.assert.calledWith(volumeServiceStub.getVolumeFilePath, 'fluxdb_testapp');
+      sinon.assert.notCalled(runtimeStateStub.setVolumeImageRemovedByFluxOs);
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+    });
+
+    // The owed mark lands in the record of the delete: there is no point at which
+    // the volume is owed and still whole.
+    it('records the volume owed in the same write when it comes down for a new one', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null, false, { owesVolume: true });
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image, { owed: true });
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount')), 'unmounted first').to.be.true;
+    });
+
+    it('records it owed for an app with no components too', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: '/mnt/data/fluxtestappFLUXFSVOL', conclusive: true });
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null, null, false, { owesVolume: true });
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL', { owed: true });
+    });
+
+    it('leaves the volume whole and not owed when the record of the delete cannot be written', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+      runtimeStateStub.setVolumeImageRemovedByFluxOs.rejects(new Error('db down'));
+
+      const outcome = await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null, false, { owesVolume: true })
+        .then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('db down');
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+      expect(firstOf('umount'), 'unmounted a volume the record does not cover').to.equal(undefined);
+      expect(firstOf('rm'), 'deleted what the record does not cover').to.equal(undefined);
+    });
+
+    it('records the volume owed on its own when there is no image to delete', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: null, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null, false, { owesVolume: true });
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeOwed, 'fluxdb_testapp');
       sinon.assert.notCalled(runtimeStateStub.setVolumeImageRemovedByFluxOs);
     });
   });
