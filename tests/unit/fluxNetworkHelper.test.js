@@ -5077,4 +5077,35 @@ describe('fluxNetworkHelper tests', () => {
       sinon.assert.calledOnceWithMatch(run, 'sudo ip addr add 169.254.43.43/32 dev lo');
     });
   });
+
+  describe('allowNodeToBindPrivilegedPorts tests', () => {
+    const nodecmd = require('node-cmd');
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('gives node the capability on a legacy node', async () => {
+      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+
+      await fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
+
+      sinon.assert.calledOnceWithMatch(run, "sudo setcap 'cap_net_bind_service=+ep' `which node`");
+    });
+
+    it('sets no file capability on ArcaneOS', async () => {
+      process.env.FLUXOS_PATH = '/usr/lib/fluxos';
+      let arcaneHelper;
+      try {
+        arcaneHelper = proxyquire('../../ZelBack/src/services/fluxNetworkHelper', {});
+      } finally {
+        delete process.env.FLUXOS_PATH;
+      }
+      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+
+      await arcaneHelper.allowNodeToBindPrivilegedPorts();
+
+      sinon.assert.notCalled(run);
+    });
+  });
 });
