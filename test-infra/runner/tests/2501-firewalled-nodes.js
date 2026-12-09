@@ -109,6 +109,18 @@ describe('2501 firewalled nodes', function suite() {
     expect(status.split('\n').filter((line) => /OpenSSH/.test(line) && /LIMIT/.test(line)), 'OpenSSH limits left').to.deep.equal([]);
   });
 
+  // A file capability on the image's node would be written to an ArcaneOS node's
+  // overlay, where it hides the node of every later image.
+  it('gives node the capability to bind privileged ports on the legacy node and none on the Arcane node', async () => {
+    const fileCapability = async (index) => (await execInContainer(env.clients[index].container, 'getcap "$(readlink -f "$(command -v node)")"')).stdout.trim();
+    const decided = async (index) => (await env.clients[index].waitForEvent('privilegedPorts:decided', () => true, FLUXOS_RULES_TIMEOUT_MS)).data.fileCapability;
+
+    expect(await decided(LEGACY), 'the canary: FluxOS sets it on the legacy node').to.equal('set');
+    expect(await fileCapability(LEGACY)).to.match(/cap_net_bind_service=ep/);
+    expect(await decided(ARCANE)).to.equal('skipped');
+    expect(await fileCapability(ARCANE), 'node\'s file capability on the Arcane node').to.equal('');
+  });
+
   it('lets FluxOS add its own rules on both', async () => {
     // eslint-disable-next-line no-restricted-syntax
     for (const index of [LEGACY, ARCANE]) {

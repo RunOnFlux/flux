@@ -225,6 +225,8 @@ export function nodeClient(nodeNum) {
         'firewall:adjusted',
         'firewall:locked',
         'firewall:purged',
+        // whether FluxOS gave node the file capability to bind privileged ports
+        'privilegedPorts:decided',
         'fluxadm:pass',
         'firewall:containerEgressApplied',
         'firewall:defaultsWritten',
