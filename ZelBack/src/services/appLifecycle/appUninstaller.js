@@ -556,7 +556,8 @@ async function cleanupVolumePath(volumepath, entityName, res, conclusive = true)
  * @param {string} appId - Docker app identifier
  * @param {object} res - Response object for streaming
  * @param {boolean} owesVolume - The component is to have a new volume: recorded as
- *   owed in the same write, or on its own when there is no image to delete.
+ *   owed in the same write, or on its own when the search finds no image to
+ *   delete, including when a disk or mount-table fault hid it.
  * @returns {Promise<{volumePath: string|null, conclusive: boolean}>}
  */
 async function volumeToRemove(appId, res, owesVolume) {

@@ -828,9 +828,11 @@ async function isVolumeOwed(rawIdentifier) {
  * ends the component's teardown.
  *
  * A teardown that makes way for a new volume records the volume as owed
- * (setVolumeOwed) in the same write, so the mark exists exactly when the delete
- * may have begun: an image a restart leaves in place is recorded again at its
- * next mount, which clears the mark.
+ * (setVolumeOwed) in the same write: an image a restart leaves in place is
+ * recorded again at its next mount, which clears the mark. A teardown whose
+ * search finds no image marks the volume owed on its own, also when a disk or
+ * mount-table fault hid the image; an image that then mounts again at its
+ * recorded path keeps the mark.
  *
  * Rejects when the record cannot be written: a teardown it cannot cover must not
  * be made.
