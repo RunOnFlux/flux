@@ -22,6 +22,7 @@ const { peerManager, PEER_SOURCE, CLOSE_CODES } = require('./utils/peerState');
 const { RUNNING_EXPIRY_MS, isArcane } = require('./utils/appConstants');
 const cacheManager = require('./utils/cacheManager').default;
 const networkStateService = require('./networkStateService');
+const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const nodeConfirmationService = require('./nodeConfirmationService');
 const {
   extractIp, extractPort, normalizeSocketAddress, parseSocketAddress, socketAddressesMatch,
@@ -548,7 +549,6 @@ function announceToPeers(message, excludeKey) {
 
 async function handleCheckMessageHashPresent(messageHash, fromIP, port) {
   try {
-    noteOwnMoveHeardBack(messageHash);
     // The filter, not the store: the question is whether this node already has the
     // message, and it has plenty it never announced - anything the database already
     // held when it arrived. Asking the store would re-request those.
@@ -714,16 +714,18 @@ async function recordOwnAddressMove(oldIp, newIp, broadcastedAt) {
 // 240s in handleIPChangedMessage) to pass it on.
 const OWN_MOVE_RESIGN_MS = 120 * 1000;
 
-// This node's moves still being told to the network: each is sent to every peer
-// as it connects, and dropped once a peer announces it back or it is too old to
-// be applied. A move keeps the time it was made however often it is signed: that
-// time decides which rows it carries and where it falls among the node's moves.
-// `recordedLoaded` is whether the moves recorded before this process started
-// have been read yet.
-const pendingOwnMoves = [];
+// This node's latest move, while it is told to the network: sent to every peer as
+// it connects until this node's fluxd lists the node at the move's new address, a
+// later move replaces it, or it is too old to be applied. A replaced move is never
+// sent again. The move keeps its time however often it is signed: that time decides
+// which rows it carries and where it falls among the node's moves.
+// `recordedLoaded` is whether the moves recorded before this process started have
+// been read yet.
+let pendingOwnMove = null;
 let sendingOwnMoves = false;
 let recordedLoaded = true;
 let followingNodeKey = false;
+let stopListingCheck = null;
 
 /**
  * Sign a move afresh: a new envelope timestamp over the same move.
@@ -739,39 +741,85 @@ async function signOwnMove(move) {
   /* eslint-enable no-param-reassign */
 }
 
-function addPendingOwnMove(oldIp, newIp, broadcastedAt) {
-  const known = pendingOwnMoves.some((move) => socketAddressesMatch(move.oldIp, oldIp) && socketAddressesMatch(move.newIp, newIp));
-  if (!known) {
-    const data = {
-      type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
-    };
-    pendingOwnMoves.push({
-      oldIp, newIp, data, hash: hash(data), signed: null, signedAt: 0,
-    });
-  }
-}
-
 /**
- * Drops the pending moves too old for a peer to apply.
+ * Makes a move the one told to the network, unless the move told already is the
+ * same or later.
+ * @param {string} oldIp
+ * @param {string} newIp
+ * @param {number} broadcastedAt
  * @returns {void}
  */
-function dropExpiredOwnMoves() {
-  const now = Date.now();
-  for (let i = pendingOwnMoves.length - 1; i >= 0; i -= 1) {
-    const move = pendingOwnMoves[i];
-    if (now - move.data.broadcastedAt >= messageStore.IP_CHANGED_VALIDITY_MS) {
-      pendingOwnMoves.splice(i, 1);
-      log.info(`Address move from ${move.oldIp} to ${move.newIp} is too old to be applied - no longer sent`);
+function setPendingOwnMove(oldIp, newIp, broadcastedAt) {
+  if (pendingOwnMove && pendingOwnMove.data.broadcastedAt >= broadcastedAt) return;
+  if (pendingOwnMove) log.info(`Address move from ${pendingOwnMove.oldIp} to ${pendingOwnMove.newIp} is replaced by the move to ${newIp} - no longer sent`);
+  const data = {
+    type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
+  };
+  pendingOwnMove = {
+    oldIp, newIp, data, signed: null, signedAt: 0,
+  };
+  // eslint-disable-next-line no-use-before-define
+  watchOwnListing();
+}
+
+/**
+ * Stops telling the network of the pending move.
+ * @param {string} why
+ * @returns {void}
+ */
+function dropPendingOwnMove(why) {
+  if (!pendingOwnMove) return;
+  log.info(`Address move from ${pendingOwnMove.oldIp} to ${pendingOwnMove.newIp} ${why} - no longer sent`);
+  pendingOwnMove = null;
+  // eslint-disable-next-line no-use-before-define
+  stopSendingOwnMovesWhenDone();
+}
+
+/**
+ * Whether this node's fluxd lists the node at `socketAddress`.
+ * @param {string} socketAddress
+ * @returns {Promise<boolean>}
+ */
+async function fluxdListsOwnNodeAt(socketAddress) {
+  const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
+  return status?.status === 'success' && Boolean(status.data?.ip) && socketAddressesMatch(status.data.ip, socketAddress);
+}
+
+/**
+ * On each node list update while a move is told, drops it once this node's fluxd
+ * lists the node at its new address: from then on the chain proves the move to any
+ * peer that missed it.
+ * @returns {void}
+ */
+function watchOwnListing() {
+  if (stopListingCheck) return;
+  stopListingCheck = networkStateService.onUpdated(async () => {
+    const move = pendingOwnMove;
+    if (!move) return;
+    try {
+      if (await fluxdListsOwnNodeAt(move.newIp) && pendingOwnMove === move) dropPendingOwnMove('is listed by the chain');
+    } catch (error) {
+      log.warn(`Whether the chain lists this node at ${move.newIp} cannot be read: ${error.message}`);
     }
+  });
+}
+
+/**
+ * Drops the pending move once it is too old for a peer to apply.
+ * @returns {void}
+ */
+function dropExpiredOwnMove() {
+  if (pendingOwnMove && Date.now() - pendingOwnMove.data.broadcastedAt >= messageStore.IP_CHANGED_VALIDITY_MS) {
+    dropPendingOwnMove('is too old to be applied');
   }
 }
 
 /**
- * The moves this node signed to the address it holds now, read once fluxd's
+ * The latest move this node signed to the address it holds now, read once fluxd's
  * status has said where the node key is, and again when that changes: a restart
- * between noticing a move and the network hearing it would otherwise leave the
- * network without it. A move to this address that another key signed is the
- * previous holder's.
+ * between noticing a move and the chain listing it would otherwise leave the network
+ * without it. A move to this address that another key signed is the previous
+ * holder's; one the chain lists already is not sent.
  */
 async function loadRecordedOwnMoves() {
   try {
@@ -780,9 +828,11 @@ async function loadRecordedOwnMoves() {
     const own = [await fluxNetworkHelper.getFluxNodePublicKey(), ownCollateral.get()].filter(Boolean);
     if (!own.length) return;
     const recorded = await registryManager.addressMovesTo(localSocketAddr);
-    // eslint-disable-next-line no-restricted-syntax
-    for (const [oldIp, { to, at, signer }] of recorded) {
-      if (own.includes(signer)) addPendingOwnMove(oldIp, to, at);
+    const latest = [...recorded].filter(([, { signer }]) => own.includes(signer))
+      .reduce((newest, move) => (!newest || move[1].at > newest[1].at ? move : newest), null);
+    if (latest && !await fluxdListsOwnNodeAt(localSocketAddr)) {
+      const [oldIp, { to, at }] = latest;
+      setPendingOwnMove(oldIp, to, at);
     }
     // Only a completed read counts: until then each connecting peer asks again.
     recordedLoaded = true;
@@ -792,18 +842,16 @@ async function loadRecordedOwnMoves() {
 }
 
 /**
- * Send every pending move to a peer that has just connected.
+ * Send the pending move to a peer that has just connected.
  * @param {string} peerKey
  */
 async function sendOwnMovesTo(peerKey) {
   if (!recordedLoaded && daemonNodeKey.get() !== null) await loadRecordedOwnMoves();
-  dropExpiredOwnMoves();
+  dropExpiredOwnMove();
   const peer = peerManager.get(peerKey);
-  if (!peer) return;
-  // eslint-disable-next-line no-restricted-syntax
-  for (const move of pendingOwnMoves) {
+  const move = pendingOwnMove;
+  if (peer && move) {
     try {
-      // eslint-disable-next-line no-await-in-loop
       if (!move.signed || Date.now() - move.signedAt > OWN_MOVE_RESIGN_MS) await signOwnMove(move);
       if (move.signed && peer.send(move.signed)) {
         log.info(`Address move from ${move.oldIp} to ${move.newIp} sent to ${peerKey}`);
@@ -812,6 +860,7 @@ async function sendOwnMovesTo(peerKey) {
       log.error(`sendOwnMovesTo - the move from ${move.oldIp} to ${move.newIp} could not be sent to ${peerKey}: ${error.message}`);
     }
   }
+  // eslint-disable-next-line no-use-before-define
   stopSendingOwnMovesWhenDone();
 }
 
@@ -828,41 +877,29 @@ function stopSendingOwnMoves() {
 }
 
 /**
- * Stop listening for peers once nothing is left to send: every pending move is
- * gone and the recorded ones have been read.
+ * Stop listening for peers and list updates once nothing is left to send: no move
+ * is pending and the recorded ones have been read.
  */
 function stopSendingOwnMovesWhenDone() {
-  if (recordedLoaded && !pendingOwnMoves.length) stopSendingOwnMoves();
-}
-
-/**
- * A peer announced, or relayed, a message this node holds the hash of. When it
- * is one of this node's own moves, the move has gone further than the peers
- * this node sent it to - a peer never announces a message back to the one it
- * had it from - and gossip is carrying it: it is no longer sent.
- * @param {string} messageHash
- * @returns {boolean} Whether it was one of this node's moves.
- */
-function noteOwnMoveHeardBack(messageHash) {
-  const index = pendingOwnMoves.findIndex((move) => move.hash === messageHash);
-  if (index === -1) return false;
-  const [move] = pendingOwnMoves.splice(index, 1);
-  log.info(`Address move from ${move.oldIp} to ${move.newIp} heard back from the network - no longer sent`);
-  stopSendingOwnMovesWhenDone();
-  return true;
+  if (!recordedLoaded || pendingOwnMove) return;
+  stopSendingOwnMoves();
+  if (stopListingCheck) {
+    stopListingCheck();
+    stopListingCheck = null;
+  }
 }
 
 /**
  * Tell the network that this node moved. Every connection it holds was made to
  * its old address and carries nothing now, so all of them are dropped; the move
- * goes to each peer as it connects at the new address, until one announces it
- * back.
+ * replaces any move told before it and goes to each peer as it connects at the
+ * new address, until the chain lists the node there.
  * @param {string} oldIp This node's former socket address.
  * @param {string} newIp Its new socket address.
- * @param {number} broadcastedAt When the move was made (ms).
+ * @param {number} broadcastedAt The move's time: when the node's address switched (ms).
  */
 function announceOwnAddressMove(oldIp, newIp, broadcastedAt) {
-  addPendingOwnMove(oldIp, newIp, broadcastedAt);
+  setPendingOwnMove(oldIp, newIp, broadcastedAt);
   peerManager.dropAllConnections();
   startSendingOwnMoves();
 }
@@ -920,8 +957,8 @@ async function handleOwnAddressMove(oldIp, newIp, broadcastedAt) {
 }
 
 /**
- * At startup, send the moves this node recorded to the address it holds now to
- * each peer as it connects, until one announces it back.
+ * At startup, send the latest move this node recorded to the address it holds now
+ * to each peer as it connects, until the chain lists the node there.
  */
 function announceRecordedOwnMovesWhenConnected() {
   recordedLoaded = false;
@@ -944,7 +981,6 @@ function announceRecordedOwnMovesWhenConnected() {
  */
 async function handleIPChangedMessage(message, fromIP, port) {
   try {
-    noteOwnMoveHeardBack(hash(message.data));
     const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, { message: message.data, envelope });
     // storeIPChangedMessage answers true, false for a move too old to apply, or an
@@ -2892,7 +2928,6 @@ module.exports = {
   announceOwnAddressMove,
   handleOwnAddressMove,
   announceRecordedOwnMovesWhenConnected,
-  noteOwnMoveHeardBack,
   handleAppRemovedMessage,
   handleNodeSigtermMessage,
   initiateAndHandleConnection,

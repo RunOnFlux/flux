@@ -31,6 +31,26 @@ const globalState = require('../../ZelBack/src/services/utils/globalState');
 const generalService = require('../../ZelBack/src/services/generalService');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
+
+/**
+ * Where this node's fluxd lists it, and the node list updates on which a pending move
+ * of its own reads that: `listAt(address)` then `listUpdated()` lists it there.
+ * @returns {{listAt: function(string): void, listUpdated: function(): Promise<void>}}
+ */
+function stubOwnListing() {
+  let listed = null;
+  const listeners = new Set();
+  sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').callsFake(async () => ({ status: 'success', data: { ip: listed } }));
+  sinon.stub(networkStateService, 'onUpdated').callsFake((listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  });
+  return {
+    listAt: (address) => { listed = address; },
+    listUpdated: async () => { await Promise.all([...listeners].map((listener) => listener())); },
+  };
+}
 const verifyPool = require('../../ZelBack/src/services/utils/verifyPool');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
@@ -4087,21 +4107,20 @@ describe('fluxCommunication tests', () => {
     describe('handleOwnAddressMove', () => {
       const AT = 1791698450000;
       let drop;
+      let listing;
 
       beforeEach(() => {
         sinon.stub(fluxCommunicationMessagesSender, 'serialiseAndSignFluxBroadcast').callsFake(async (data) => JSON.stringify({
           version: 1, timestamp: AT, pubKey: '04own', signature: 'sig', data,
         }));
         drop = sinon.stub(peerManager, 'dropAllConnections').returns(0);
+        listing = stubOwnListing();
       });
 
-      afterEach(() => {
-        peerManager.listeners('peerConnected').forEach((listener) => {
-          if (listener.name === 'sendOwnMovesTo') peerManager.off('peerConnected', listener);
-        });
-        fluxCommunication.noteOwnMoveHeardBack(objectHash({
-          type: 'fluxipchanged', version: 1, oldIP: OLD, newIP: NEW, broadcastedAt: AT,
-        }));
+      afterEach(async () => {
+        // the chain lists the node where it moved: nothing is left pending
+        listing.listAt(NEW);
+        await listing.listUpdated();
       });
 
       it('records and announces a move it has not recorded', async () => {
@@ -4262,6 +4281,7 @@ describe('fluxCommunication tests', () => {
     let drop;
     let peers;
     let clock;
+    let listing;
 
     // A peer that has just connected, and what it was sent.
     const connect = async (key) => {
@@ -4289,6 +4309,8 @@ describe('fluxCommunication tests', () => {
       // eslint-disable-next-line global-require
       sinon.stub(require('../../ZelBack/src/services/utils/ownCollateral'), 'get').returns('tx-own:0');
       daemonNodeKey.take({ collateral: COLLATERAL });
+      listing = stubOwnListing();
+      listing.listAt(OLD);
     });
 
     afterEach(() => {
@@ -4300,7 +4322,12 @@ describe('fluxCommunication tests', () => {
       sinon.restore();
     });
 
-    const heardBack = (key) => fluxCommunication.noteOwnMoveHeardBack(objectHash(sentData(key)));
+    // The chain lists the node where it moved: nothing is left pending.
+    const listedThere = async (address = NEW) => {
+      listing.listAt(address);
+      await listing.listUpdated();
+    };
+    const listening = () => peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo');
 
     it('drops every connection at once and sends the move to each peer as it connects', async () => {
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
@@ -4308,44 +4335,33 @@ describe('fluxCommunication tests', () => {
       sinon.assert.calledOnce(drop);
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
+      await listedThere();
     });
 
-    it('stops once a peer announces the move back', async () => {
-      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
-      await connect('10.0.0.1:16127');
-
-      expect(heardBack('10.0.0.1:16127')).to.equal(true);
-
-      expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
-    });
-
-    it('stops once a peer relays the move itself back', async () => {
+    it('goes on sending the move while the chain lists the node where it was, whoever has relayed it', async () => {
       sinon.stub(messageStore, 'storeAppStateEvent').resolves();
       sinon.stub(messageStore, 'storeIPChangedMessage').resolves(true);
       sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(false);
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
       await connect('10.0.0.1:16127');
-
       await fluxCommunication.handleIPChangedMessage({
         version: 1, timestamp: Date.now(), pubKey: '04own', signature: 'sig', data: sentData('10.0.0.1:16127'),
       }, '10.0.0.9', '16127');
 
-      expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
+      await listing.listUpdated();
+
+      expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      await listedThere();
     });
 
-    it('stops once a peer announces the move\'s hash, the way gossip relays it', async () => {
-      sinon.stub(peerManager, 'sendHashRequest');
+    it('stops once its fluxd lists the node at the new address, and stops listening', async () => {
       fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
       await connect('10.0.0.1:16127');
-      const relayer = {
-        ip: '10.0.0.9', port: '16127', key: '10.0.0.9:16127', direction: 'outgoing', msgMap: new Map([['newHash', 0]]), close: () => {},
-      };
 
-      await peerManager.messageDispatcher({ messageHashPresent: objectHash(sentData('10.0.0.1:16127')) }, relayer);
-      await new Promise((resolve) => { setImmediate(resolve); });
+      await listedThere();
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
+      expect(listening()).to.equal(false);
     });
 
     it('signs the move afresh once half the relay window has passed, keeping the time it was made', async () => {
@@ -4357,8 +4373,7 @@ describe('fluxCommunication tests', () => {
       const envelope = (key) => JSON.parse(peers[key].send.firstCall.args[0]);
       expect(envelope('10.0.0.2:16127').timestamp).to.be.above(envelope('10.0.0.1:16127').timestamp);
       expect(sentData('10.0.0.2:16127')).to.deep.equal(sentData('10.0.0.1:16127'));
-      expect(heardBack('10.0.0.2:16127')).to.equal(true);
-      expect(await connect('10.0.0.3:16127')).to.deep.equal([]);
+      await listedThere();
     });
 
     it('stops sending a move once it is too old to be applied', async () => {
@@ -4367,49 +4382,73 @@ describe('fluxCommunication tests', () => {
       clock.tick(messageStore.IP_CHANGED_VALIDITY_MS);
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([]);
-      expect(peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo')).to.equal(false);
+      expect(listening()).to.equal(false);
     });
 
-    it('sends each of two moves, and stops each on its own echo', async () => {
-      fluxCommunication.announceOwnAddressMove('10.0.0.1:16127', '10.0.0.2:16127', Date.now());
-      fluxCommunication.announceOwnAddressMove('10.0.0.2:16127', '10.0.0.3:16127', Date.now());
+    it('sends only its latest move: a move replaced by a later one is never sent again', async () => {
+      const first = Date.now();
+      fluxCommunication.announceOwnAddressMove('10.0.0.1:16127', '10.0.0.2:16127', first);
+      expect(await connect('10.9.0.1:16127')).to.deep.equal(['10.0.0.1:16127>10.0.0.2:16127']);
+      clock.tick(1000);
 
-      expect(await connect('10.9.0.1:16127')).to.deep.equal(['10.0.0.1:16127>10.0.0.2:16127', '10.0.0.2:16127>10.0.0.3:16127']);
-      fluxCommunication.noteOwnMoveHeardBack(objectHash(JSON.parse(peers['10.9.0.1:16127'].send.firstCall.args[0]).data));
+      fluxCommunication.announceOwnAddressMove('10.0.0.2:16127', '10.0.0.1:16127', Date.now());
 
-      expect(await connect('10.9.0.2:16127')).to.deep.equal(['10.0.0.2:16127>10.0.0.3:16127']);
-      fluxCommunication.noteOwnMoveHeardBack(objectHash(JSON.parse(peers['10.9.0.2:16127'].send.firstCall.args[0]).data));
+      expect(await connect('10.9.0.2:16127')).to.deep.equal(['10.0.0.2:16127>10.0.0.1:16127']);
+      await listedThere('10.0.0.2:16127');
+      expect(await connect('10.9.0.3:16127'), 'listed where the replaced move went').to.deep.equal(['10.0.0.2:16127>10.0.0.1:16127']);
+      await listedThere('10.0.0.1:16127');
+    });
+
+    it('keeps the later of two moves when an earlier one is told after it', async () => {
+      const later = Date.now();
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, later);
+      fluxCommunication.announceOwnAddressMove('10.0.0.1:16127', OLD, later - 60000);
+
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
+      await listedThere();
     });
 
     it('sends a port-only move like any other', async () => {
       fluxCommunication.announceOwnAddressMove('198.51.100.40:16127', '198.51.100.40:16157', Date.now());
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal(['198.51.100.40:16127>198.51.100.40:16157']);
-      heardBack('10.0.0.1:16127');
+      await listedThere('198.51.100.40:16157');
     });
 
-    it('at startup, sends the moves it signed to the address it holds now, as they were made, and no others', async () => {
+    it('at startup, sends the latest move it signed to the address it holds now, as it was made, and no other', async () => {
       const at = Date.now() - 60000;
       registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([
         [OLD, { to: NEW, at, signer: '04own' }],
-        ['72.89.45.237:16137', { to: NEW, at: at - 1000, signer: '04previous' }],
+        ['72.89.45.238:16137', { to: NEW, at: at - 30000, signer: '04own' }],
+        ['72.89.45.237:16137', { to: NEW, at: at + 1000, signer: '04previous' }],
       ]));
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
       expect(sentData('10.0.0.1:16127').broadcastedAt).to.equal(at);
-      heardBack('10.0.0.1:16127');
+      await listedThere();
+    });
+
+    it('at startup, sends nothing for a move the chain lists already', async () => {
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
+      listing.listAt(NEW);
+
+      fluxCommunication.announceRecordedOwnMovesWhenConnected();
+
+      expect(await connect('10.0.0.1:16127')).to.deep.equal([]);
+      expect(listening()).to.equal(false);
     });
 
     it('at startup, sends a move that is both recorded and pending once', async () => {
-      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at: Date.now() - 60000, signer: '04own' }]]));
+      const at = Date.now() - 60000;
+      registryManager.addressMovesTo.withArgs(NEW).resolves(new Map([[OLD, { to: NEW, at, signer: '04own' }]]));
 
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
-      fluxCommunication.announceOwnAddressMove(OLD, NEW, Date.now());
+      fluxCommunication.announceOwnAddressMove(OLD, NEW, at);
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
+      await listedThere();
     });
 
     it('at startup, sends a recorded move this node signed in version 2, under its collateral', async () => {
@@ -4418,7 +4457,7 @@ describe('fluxCommunication tests', () => {
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
+      await listedThere();
     });
 
     it('at startup, reads the recorded moves again on the next connection when the read fails', async () => {
@@ -4429,7 +4468,7 @@ describe('fluxCommunication tests', () => {
       await new Promise((resolve) => { setImmediate(resolve); });
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.1:16127');
+      await listedThere();
     });
 
     it('at startup, reads nothing until fluxd\'s status says where the node key is', async () => {
@@ -4442,7 +4481,7 @@ describe('fluxCommunication tests', () => {
 
       daemonNodeKey.take({ collateral: COLLATERAL });
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.2:16127');
+      await listedThere();
     });
 
     it('at startup, reads the recorded moves again once fluxd can sign with the node key', async () => {
@@ -4459,14 +4498,14 @@ describe('fluxCommunication tests', () => {
       await new Promise((resolve) => { setImmediate(resolve); });
 
       expect(await connect('10.0.0.2:16127')).to.deep.equal([`${OLD}>${NEW}`]);
-      heardBack('10.0.0.2:16127');
+      await listedThere();
     });
 
     it('at startup with nothing recorded, stops listening after the first connection', async () => {
       fluxCommunication.announceRecordedOwnMovesWhenConnected();
 
       expect(await connect('10.0.0.1:16127')).to.deep.equal([]);
-      expect(peerManager.listeners('peerConnected').some((listener) => listener.name === 'sendOwnMovesTo')).to.equal(false);
+      expect(listening()).to.equal(false);
     });
   });
 
