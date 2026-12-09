@@ -271,6 +271,92 @@ describe('appInstaller tests', () => {
     sinon.restore();
   });
 
+  describe('verifyImage', () => {
+    const component = { name: 'web', repotag: 'org/web:1' };
+    const app = { name: 'testapp', version: 8, compose: [component] };
+    const verifier = (fields) => baseStubs['../utils/imageVerifier'].ImageVerifier.returns({
+      addCredentials: sinon.stub(),
+      verifyImage: sinon.stub().resolves(),
+      throwIfError: sinon.stub(),
+      supported: true,
+      provider: 'docker.io',
+      errorMeta: null,
+      errorDetail: '',
+      ...fields,
+    });
+
+    it('answers what a pull of the image needs, and pulls nothing', async () => {
+      verifier({});
+
+      const pulled = await appInstaller.verifyImage(component, 'testapp', app);
+
+      expect(pulled).to.deep.equal({ provider: 'docker.io', authToken: null });
+      sinon.assert.notCalled(baseStubs['../dockerService'].pullImage);
+    });
+
+    it('refuses an image with no build for this node\'s architecture as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: true, supportedArchitectures: ['arm64'] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('Architecture amd64 not supported by org/web:1');
+    });
+
+    it('names the image it refused by its tag and the digest the registry gave for it', async () => {
+      verifier({
+        supported: false, evaluated: true, supportedArchitectures: ['arm64'], tagDigest: 'sha256:found',
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused.image).to.deep.equal({ repotag: 'org/web:1', digest: 'sha256:found' });
+    });
+
+    it('refuses an image whose index has no build for any architecture FluxOS runs on as one this node cannot run', async () => {
+      verifier({
+        errorMeta: { errorType: 'unsupported_architecture' },
+        errorDetail: 'Docker image: org/web:1 does not have a valid architecture',
+        throwIfError: sinon.stub().throws(new Error('Docker image: org/web:1 does not have a valid architecture')),
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+
+    it('refuses an image that declares no architecture as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: true, supportedArchitectures: [] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('org/web:1 declares no architecture');
+    });
+
+    it('refuses an image the registry answered with no manifest for as a failure, not as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: false, supportedArchitectures: [] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(Error);
+      expect(refused).to.not.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('The registry answered for org/web:1 with no manifest');
+    });
+
+    it('refuses an image the registry did not answer for as a failure, not as one this node cannot run', async () => {
+      verifier({
+        errorMeta: { errorType: 'rate_limit' },
+        throwIfError: sinon.stub().throws(new Error('Too many requests')),
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(Error);
+      expect(refused).to.not.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+  });
+
   // An install onto an EXISTING volume: the soft redeploy an update takes whenever hdd
   // is unchanged. Volume creation is what seeds .stignore and this path never reaches
   // it, so a directory the spec newly declares ml: is created here with nothing keeping
@@ -278,11 +364,11 @@ describe('appInstaller tests', () => {
   // default with a ten second delay, so it indexes the directory while the container is
   // writing into it. An ignore does not withdraw what already replicated.
   describe('a local directory is covered before it exists', () => {
-    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), clearRemovedByFluxOs = sinon.stub().resolves()) => proxyquire(
+    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), recordContainerCreated = sinon.stub().resolves()) => proxyquire(
       '../../ZelBack/src/services/appLifecycle/appInstaller',
       {
         ...baseStubs,
-        '../appManagement/appsRuntimeState': { isRestoreUnfinished, clearRemovedByFluxOs },
+        '../appManagement/appsRuntimeState': { isRestoreUnfinished, recordContainerCreated },
         // The real derivation, because the folder asked about has to be the
         // component-qualified one that syncthing knows this volume by.
         '../dockerService': { ...baseStubs['../dockerService'], getAppIdentifier: (name) => `flux${name}` },
@@ -372,8 +458,8 @@ describe('appInstaller tests', () => {
     });
 
     it('clears the record of a removal once the container is created', async () => {
-      const clearRemovedByFluxOs = sinon.stub().resolves();
-      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, undefined, clearRemovedByFluxOs);
+      const recordContainerCreated = sinon.stub().resolves();
+      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, undefined, recordContainerCreated);
       const { appDockerCreate } = baseStubs['../dockerService'];
       appDockerCreate.resetHistory();
       const spec = {
@@ -382,8 +468,8 @@ describe('appInstaller tests', () => {
 
       await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: false });
 
-      sinon.assert.calledOnceWithExactly(clearRemovedByFluxOs, 'web_myapp');
-      sinon.assert.callOrder(appDockerCreate, clearRemovedByFluxOs);
+      sinon.assert.calledOnceWithExactly(recordContainerCreated, 'web_myapp');
+      sinon.assert.callOrder(appDockerCreate, recordContainerCreated);
     });
 
     // A soft install keeps the volume, and with it a restore that did not finish on it.

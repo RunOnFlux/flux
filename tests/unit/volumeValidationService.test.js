@@ -422,7 +422,6 @@ describe('volumeValidationService tests', () => {
     function withRedeploy(hardRedeploy) {
       return proxyquire('../../ZelBack/src/services/volumeValidationService', {
         util: utilFake,
-        './appDatabase/registryManager': { getApplicationSpecifications: sinon.stub().resolves({ name: 'myapp' }) },
         './appLifecycle/advancedWorkflows': { hardRedeploy },
       });
     }
@@ -431,7 +430,7 @@ describe('volumeValidationService tests', () => {
       const hardRedeploy = sinon.stub().resolves(true);
 
       expect(await withRedeploy(hardRedeploy).hardRedeployApp('myapp')).to.equal(true);
-      sinon.assert.calledOnceWithExactly(hardRedeploy, { name: 'myapp' }, null, { wait: false });
+      sinon.assert.calledOnceWithExactly(hardRedeploy, 'myapp', null, { wait: false });
     });
 
     it('reports an app another operation holds as not redeployed, for the next validation', async () => {

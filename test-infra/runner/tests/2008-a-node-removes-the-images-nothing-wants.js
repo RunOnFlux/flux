@@ -52,6 +52,7 @@ describe('a node removes the images nothing wants', function () {
   };
   const eventsOf = (name, predicate = () => true, afterId = 0) => subject().getEventBuffer()
     .filter((e) => e.id > afterId && e.event === name && predicate(e.data));
+  const isPass = (d) => d.cause === 'pass';
   const passesDue = (afterId) => eventsOf('blockWork:ran', (d) => d.job === 'imageReap', afterId);
   // Drives the chain one block at a time to the block a pass falls due on, and
   // returns that pass's outcome: exactly one pass, started now.
@@ -59,7 +60,7 @@ describe('a node removes the images nothing wants', function () {
     const mark = subject().getLastEventId();
     await driveUntil(subject(), async () => passesDue(mark).length > 0, { blocks: PASS_BLOCKS, label: 'an image pass falls due' });
     const [due] = passesDue(mark);
-    return (await subject().waitForEvent('images:reaped', () => true, PASS_MS, { afterId: due.id })).data;
+    return (await subject().waitForEvent('images:reaped', isPass, PASS_MS, { afterId: due.id })).data;
   };
 
   before(async function () {
@@ -74,11 +75,11 @@ describe('a node removes the images nothing wants', function () {
     await stopTicker();
     // No pass is running when a test starts: the one at boot and one for every block
     // a pass fell due on have all reported.
-    await subject().waitForEvent('images:reaped', () => true, PASS_MS);
+    await subject().waitForEvent('images:reaped', isPass, PASS_MS);
     const { currentHeight } = await getState();
     await waitForBlockProcessed(subject(), (d) => d.height >= currentHeight, 120000);
     await waitFor(
-      async () => eventsOf('images:reaped').length >= 1 + passesDue().length,
+      async () => eventsOf('images:reaped', isPass).length >= 1 + passesDue().length,
       { timeout: PASS_MS, interval: 1000, label: 'every image pass started has reported' },
     );
     // content of their own, so neither is the same image as any app's

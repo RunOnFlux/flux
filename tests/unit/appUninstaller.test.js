@@ -92,6 +92,8 @@ describe('appUninstaller tests', () => {
   let messageStoreStub;
   let canSendMessagesStub;
   let runCommandStub;
+  let crontabStub;
+  let crontabJobs;
   let dockerServiceStub;
   let imageReaperStub;
   let runtimeStateStub;
@@ -150,14 +152,21 @@ describe('appUninstaller tests', () => {
 
     volumeServiceStub = {
       getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }),
+      removeUnfinishedVolume: sinon.stub().resolves(),
       isPathMounted: sinon.stub().resolves(false),
     };
 
     runCommandStub = sinon.stub().resolves({ error: null, stdout: '', stderr: '' });
+    crontabJobs = [];
+    crontabStub = {
+      load: sinon.stub().callsFake((callback) => callback(null, { jobs: () => crontabJobs, remove: sinon.stub(), save: sinon.stub() })),
+    };
 
     imageReaperStub = { reclaimImages: sinon.stub().resolves({ removed: 1, kept: 0, deferred: 0 }) };
     runtimeStateStub = {
       setRemovedByFluxOs: sinon.stub().resolves(),
+      setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
+      setVolumeOwed: sinon.stub().resolves(),
       remove: sinon.stub().resolves(),
     };
     dockerServiceStub = {
@@ -166,11 +175,15 @@ describe('appUninstaller tests', () => {
       appDockerForceRemove: sinon.stub().resolves(),
       appDockerKill: sinon.stub().resolves(),
       appDockerImageRemove: sinon.stub().resolves(),
+      dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+      removeFluxAppDockerNetwork: sinon.stub().resolves(),
+      forceRemoveFluxAppDockerNetwork: sinon.stub().resolves(),
       getAppIdentifier: sinon.stub().returns('testapp'),
       isContainerNotFound,
     };
 
     appUninstaller = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
+      crontab: crontabStub,
       './imageReaper': imageReaperStub,
       '../appManagement/appsRuntimeState': runtimeStateStub,
       '../appManagement/appPlacements': appPlacementsStub,
@@ -474,26 +487,227 @@ describe('appUninstaller tests', () => {
     });
   });
 
+  // A component an update drops leaves the node with its data, and with it what
+  // the node holds about it; the app and its other components stay.
+  // A restart between the delete and the end of the teardown leaves a record
+  // naming an image that is gone; the mark is what says FluxOS took it.
+  describe('the record of a volume FluxOS deletes', () => {
+    const image = '/mnt/data/fluxdb_testappFLUXFSVOL';
+    const rmOf = (path) => runCommandStub.getCalls().find((call) => call.args[0] === 'rm' && call.args[1].params.includes(path));
+
+    const firstOf = (command) => runCommandStub.getCalls().find((call) => call.args[0] === command);
+
+    it('records the image deleted by FluxOS before it takes any of the volume down', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image, { owed: false });
+      expect(rmOf(image), 'the image was deleted').to.exist;
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount')), 'unmounted first').to.be.true;
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('rm')), 'deleted the mount directory first').to.be.true;
+    });
+
+    it('records an image only the crontab names', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: null, conclusive: true });
+      crontabJobs = [{
+        comment: () => 'fluxdb_testapp',
+        command: () => 'sudo mount -o loop /mnt/old/fluxdb_testappFLUXFSVOL /mnt/appdata/flux-apps/fluxdb_testapp',
+        isValid: () => true,
+      }];
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', '/mnt/old/fluxdb_testappFLUXFSVOL', { owed: false });
+    });
+
+    it('records it for an app with no components too', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: '/mnt/data/fluxtestappFLUXFSVOL', conclusive: true });
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null);
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL', { owed: false });
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount'))).to.be.true;
+    });
+
+    it('leaves the image and rejects when the mark cannot be written', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+      runtimeStateStub.setVolumeImageRemovedByFluxOs.rejects(new Error('db down'));
+
+      const outcome = await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null)
+        .then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('db down');
+      expect(firstOf('umount'), 'unmounted a volume the record does not cover').to.equal(undefined);
+      expect(firstOf('rm'), 'deleted what the record does not cover').to.equal(undefined);
+    });
+
+    it('writes no mark when there is no image to delete', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: null, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null);
+
+      // the canary: the teardown reached the volume step
+      sinon.assert.calledWith(volumeServiceStub.getVolumeFilePath, 'fluxdb_testapp');
+      sinon.assert.notCalled(runtimeStateStub.setVolumeImageRemovedByFluxOs);
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+    });
+
+    // The owed mark lands in the record of the delete: there is no point at which
+    // the volume is owed and still whole.
+    it('records the volume owed in the same write when it comes down for a new one', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null, false, { owesVolume: true });
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxdb_testapp', image, { owed: true });
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+      expect(runtimeStateStub.setVolumeImageRemovedByFluxOs.calledBefore(firstOf('umount')), 'unmounted first').to.be.true;
+    });
+
+    it('records it owed for an app with no components too', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: '/mnt/data/fluxtestappFLUXFSVOL', conclusive: true });
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: '/flux' }, null, null, false, { owesVolume: true });
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeImageRemovedByFluxOs, 'fluxtestapp', '/mnt/data/fluxtestappFLUXFSVOL', { owed: true });
+    });
+
+    it('leaves the volume whole and not owed when the record of the delete cannot be written', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: image, conclusive: true });
+      runtimeStateStub.setVolumeImageRemovedByFluxOs.rejects(new Error('db down'));
+
+      const outcome = await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null, false, { owesVolume: true })
+        .then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('db down');
+      sinon.assert.notCalled(runtimeStateStub.setVolumeOwed);
+      expect(firstOf('umount'), 'unmounted a volume the record does not cover').to.equal(undefined);
+      expect(firstOf('rm'), 'deleted what the record does not cover').to.equal(undefined);
+    });
+
+    it('records the volume owed on its own when there is no image to delete', async () => {
+      volumeServiceStub.getVolumeFilePath.resolves({ path: null, conclusive: true });
+
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxdb_testapp', { name: 'db', repotag: 'repo/db:v1' }, null, null, false, { owesVolume: true });
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeOwed, 'fluxdb_testapp');
+      sinon.assert.notCalled(runtimeStateStub.setVolumeImageRemovedByFluxOs);
+    });
+  });
+
+  describe('forgetting a component the app no longer has', () => {
+    it('clears its runtime record and the reconciler\'s state for it', async () => {
+      const forgotten = [];
+      appUninstaller.setOnComponentRemoved((identifier) => forgotten.push(identifier));
+      try {
+        await appUninstaller.forgetComponent('testapp', 'db');
+      } finally {
+        appUninstaller.setOnComponentRemoved(null);
+      }
+
+      sinon.assert.calledOnceWithExactly(runtimeStateStub.remove, 'db_testapp');
+      expect(forgotten).to.deep.equal(['db_testapp']);
+    });
+
+    it('takes nothing down', async () => {
+      await appUninstaller.forgetComponent('testapp', 'db');
+
+      sinon.assert.notCalled(dockerServiceStub.appDockerRemove);
+      sinon.assert.notCalled(runCommandStub);
+    });
+
+    it('rejects when the record cannot be removed', async () => {
+      runtimeStateStub.remove.rejects(new Error('db down'));
+
+      const outcome = await appUninstaller.forgetComponent('testapp', 'db').then(() => null, (error) => error);
+
+      expect(outcome?.message).to.equal('db down');
+    });
+  });
+
+  // The image an uninstall offers the reaper is the one its container ran, read
+  // before the container goes: the tag the spec names may since name another.
+  describe('the image an uninstall hands to the reaper', () => {
+    const component = { name: 'web', repotag: 'repo/web:v1' };
+    const app = { name: 'testapp', repotag: 'repo/app:v1' };
+    const handed = () => {
+      sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      const [ids, options] = imageReaperStub.reclaimImages.firstCall.args;
+      expect(options.cause).to.equal('uninstall');
+      return ids;
+    };
+
+    it('a soft uninstall of a component hands over the image its container ran, read before the removal', async () => {
+      await appUninstaller.softUninstallComponent('testapp', 'fluxweb_testapp', component, null);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+      sinon.assert.calledWith(dockerServiceStub.dockerContainerInspect, 'fluxweb_testapp');
+      sinon.assert.callOrder(dockerServiceStub.dockerContainerInspect, dockerServiceStub.appDockerRemove);
+    });
+
+    it('a soft uninstall of an app hands over the image its container ran', async () => {
+      await appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+    });
+
+    it('a hard uninstall of a component hands over the image its container ran, read before the removal', async () => {
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxweb_testapp', component, null, null, true);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+      sinon.assert.callOrder(dockerServiceStub.dockerContainerInspect, dockerServiceStub.appDockerForceRemove);
+    });
+
+    it('a hard uninstall of an app hands over the image its container ran', async () => {
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      expect(handed()).to.deep.equal(['sha256:ran']);
+    });
+
+    it('hands over no image when the container\'s image cannot be read, and still removes the container', async () => {
+      dockerServiceStub.dockerContainerInspect.rejects(new Error('docker did not answer'));
+
+      await appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      sinon.assert.calledOnce(dockerServiceStub.appDockerRemove);
+      expect(handed().filter(Boolean)).to.deep.equal([]);
+    });
+
+    it('offers no image when a hard uninstall could not remove the container', async () => {
+      dockerServiceStub.appDockerRemove.rejects(new Error('(HTTP code 500) server error'));
+
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      sinon.assert.notCalled(imageReaperStub.reclaimImages);
+    });
+  });
+
   // A redeploy stopped part way leaves its app with no container; the next soft
-  // uninstall finds none to remove and goes on to the image.
+  // uninstall finds none to remove and goes on. The image that container ran is
+  // not known, so it is left to the reaper's pass.
   describe('a soft uninstall of a container that is not there', () => {
     const goneError = () => Object.assign(new Error('(HTTP code 404) no such container'), { statusCode: 404 });
     const component = { name: 'web', repotag: 'repo/web:v1' };
 
-    it('takes a component with no container as removed and removes its image', async () => {
+    it('takes a component with no container as removed, with no image to hand over', async () => {
+      dockerServiceStub.dockerContainerInspect.rejects(goneError());
       dockerServiceStub.appDockerRemove.rejects(goneError());
 
       await appUninstaller.softUninstallComponent('testapp', 'fluxweb_testapp', component, null);
 
-      sinon.assert.calledOnceWithExactly(imageReaperStub.reclaimImages, ['repo/web:v1'], sinon.match.object);
+      sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      expect(imageReaperStub.reclaimImages.firstCall.args[0].filter(Boolean)).to.deep.equal([]);
     });
 
-    it('takes an app with no container as removed and removes its image', async () => {
+    it('takes an app with no container as removed, with no image to hand over', async () => {
+      dockerServiceStub.dockerContainerInspect.rejects(goneError());
       dockerServiceStub.appDockerRemove.rejects(goneError());
 
       await appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', { name: 'testapp', repotag: 'repo/app:v1' }, null);
 
-      sinon.assert.calledOnceWithExactly(imageReaperStub.reclaimImages, ['repo/app:v1'], sinon.match.object);
+      sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      expect(imageReaperStub.reclaimImages.firstCall.args[0].filter(Boolean)).to.deep.equal([]);
     });
 
     const failure = (promise) => promise.then(() => null, (error) => error);
@@ -577,7 +791,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -592,6 +806,8 @@ describe('appUninstaller tests', () => {
           removeDocumentFromDatabase: sinon.stub().resolves(),
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           appDockerImageRemove: sinon.stub().resolves(),
@@ -652,7 +868,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -667,6 +883,8 @@ describe('appUninstaller tests', () => {
           removeDocumentFromDatabase: sinon.stub().resolves(),
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           appDockerImageRemove: sinon.stub().resolves(),
@@ -736,7 +954,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           ensureNumber: sinon.stub().callsFake(Number),
@@ -762,6 +980,8 @@ describe('appUninstaller tests', () => {
           findInDatabase: sinon.stub(),
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),
           getAppIdentifier: sinon.stub().returns('testapp'),
@@ -829,7 +1049,11 @@ describe('appUninstaller tests', () => {
     let appSliceStub;
 
     function buildUninstaller(spec, constantOverrides = {}, dbOverrides = {}) {
-      runtimeStateStub = { remove: sinon.stub().resolves(), setRemovedByFluxOs: sinon.stub().resolves() };
+      runtimeStateStub = {
+        remove: sinon.stub().resolves(),
+        setRemovedByFluxOs: sinon.stub().resolves(),
+        setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
+      };
       appSliceStub = { release: sinon.stub().resolves() };
       // The REAL departing tracker, taken fresh per test rather than
       // reimplemented here: a fake that counts differently from the module
@@ -880,7 +1104,7 @@ describe('appUninstaller tests', () => {
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
-        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false) },
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), isPathMounted: sinon.stub().resolves(false), removeUnfinishedVolume: sinon.stub().resolves() },
         '../serviceHelper': {
           ensureString: sinon.stub().returnsArg(0),
           runCommand: sinon.stub().resolves({ error: null, stdout: '', stderr: '' }),
@@ -896,6 +1120,8 @@ describe('appUninstaller tests', () => {
           ...dbOverrides,
         },
         '../dockerService': {
+          dockerContainerInspect: sinon.stub().resolves({ Image: 'sha256:ran' }),
+          isContainerNotFound,
           appDockerKill: sinon.stub().resolves(),
           appDockerStop: sinon.stub().resolves(),
           appDockerRemove: sinon.stub().resolves(),

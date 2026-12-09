@@ -264,9 +264,12 @@ fi
 # Trust test registry CA for dockerd (Node.js uses NODE_EXTRA_CA_CERTS directly).
 # The registry is reached by a stable network alias (fluxregistry), not an IP, so
 # this path is base-independent — dockerd pulls fluxregistry:5000/... under any subnet.
+# fluxregistryfaults is the same registry through the external HTTP stub.
 if [ -f /usr/local/share/ca-certificates/test-registry.crt ]; then
-  mkdir -p "/etc/docker/certs.d/fluxregistry:5000"
-  cp /usr/local/share/ca-certificates/test-registry.crt "/etc/docker/certs.d/fluxregistry:5000/ca.crt"
+  for registry in fluxregistry:5000 fluxregistryfaults:5000; do
+    mkdir -p "/etc/docker/certs.d/${registry}"
+    cp /usr/local/share/ca-certificates/test-registry.crt "/etc/docker/certs.d/${registry}/ca.crt"
+  done
 fi
 
 # Write boot_id for test harness control.
@@ -415,13 +418,24 @@ ln -sf /dev/null /etc/systemd/system/containerd.service
 ln -sf /dev/null /etc/systemd/system/docker.service
 ln -sf /dev/null /etc/systemd/system/docker.socket
 
-# The data-root, in the file the dockerd unit reads its configuration from.
+# The data-root and the image store, in the file the dockerd unit reads its
+# configuration from. A fresh data root takes the containerd store unless the
+# node is declared on the classic one, which nodes installed before Docker 29 run.
 mkdir -p /etc/docker
-cat > /etc/docker/daemon.json <<EOF
+if [ "$FLUX_E2E_DOCKER_STORE" = "classic" ]; then
+  cat > /etc/docker/daemon.json <<EOF
+{
+  "data-root": "/mnt/appdata/docker",
+  "features": { "containerd-snapshotter": false }
+}
+EOF
+else
+  cat > /etc/docker/daemon.json <<EOF
 {
   "data-root": "/mnt/appdata/docker"
 }
 EOF
+fi
 
 # The handoff marker. Everything above runs as PID 1's shell, whose output IS the
 # container's stdout; after it, the units' lines reach that stdout only through the
@@ -451,4 +465,8 @@ echo "[entrypoint] setup complete, handing off to systemd as pid 1"
 # /dev/console, and a container without a TTY has none, so a systemd that dies before
 # journald is completely mute. The fallback only fires when the journal is
 # unavailable, so a healthy boot writes nothing to kmsg.
-exec /lib/systemd/systemd --log-target=journal-or-kmsg
+#
+# The harness clock (runner/framework/harness-clock.js) reaches the units through
+# /etc/fluxos-harness.env above, never PID 1: systemd runs on the wall clock.
+exec env -u LD_PRELOAD -u FAKETIME_TIMESTAMP_FILE -u FAKETIME_CACHE_DURATION -u DONT_FAKE_MONOTONIC \
+  /lib/systemd/systemd --log-target=journal-or-kmsg

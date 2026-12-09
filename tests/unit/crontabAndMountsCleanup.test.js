@@ -292,6 +292,28 @@ describe('crontabAndMountsCleanup tests', () => {
       expect(appTamperingDetectionServiceMock.recordEvent.calledWith('fluxapp1', 'mount_vanished')).to.be.false;
     });
 
+    it('records nothing for a volume FluxOS owes', async () => {
+      stubInstalledApps([{ name: 'app1', version: 3 }]);
+      dockerServiceMock.getAppIdentifier.withArgs('app1').returns('fluxapp1');
+      volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+
+      const result = await crontabAndMountsCleanup.ensureInstalledAppVolumesMounted();
+
+      expect(result.failed).to.deep.equal([{ appId: 'fluxapp1', reason: 'volume_owed' }]);
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
+    it('records nothing for an image FluxOS deleted', async () => {
+      stubInstalledApps([{ name: 'app1', version: 3 }]);
+      dockerServiceMock.getAppIdentifier.withArgs('app1').returns('fluxapp1');
+      volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_removed_by_fluxos' });
+
+      const result = await crontabAndMountsCleanup.ensureInstalledAppVolumesMounted();
+
+      expect(result.failed).to.deep.equal([{ appId: 'fluxapp1', reason: 'volume_removed_by_fluxos' }]);
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
     // `mount_vanished` keeps the meaning its other producer gives it, so a
     // reason that is about the mount point rather than the image still lands
     // there and nothing else does.

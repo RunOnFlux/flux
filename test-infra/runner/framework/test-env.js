@@ -20,7 +20,7 @@ import { waitFor } from './wait.js';
 import { HttpPollWaitStrategy } from './http-wait-strategy.js';
 import { TcpPollWaitStrategy } from './tcp-wait-strategy.js';
 import {
-  getSubnetConfig, setIpGroups, SLOT_WIDTH, REGISTRY_ALIAS, STORAGE_HOST,
+  getSubnetConfig, setIpGroups, SLOT_WIDTH, REGISTRY_ALIAS, REGISTRY_FAULTS_ALIAS, STORAGE_HOST,
 } from './subnet-config.js';
 import { closeDb, dbClient } from './db-client.js';
 import { FLUXD_PUBLISHED_PORT, newFluxdLogin, setFluxdLogin } from './fluxd-control.js';
@@ -30,6 +30,7 @@ import {
 } from './infra-death.js';
 import { acquireBootLock, releaseBootLock, BOOT_LOCK_MAX_WAIT_MS } from './boot-lock.js';
 import { stubPeerClient } from './stub-peer-helper.js';
+import { harnessClockFor } from './harness-clock.js';
 import {
   derivePeerThresholds, deriveReadinessThresholds, deriveAdmissionQuorum, carriedPeers, ringArc, dialerCount,
   ringConnections, chooseSyncedNodes,
@@ -1164,12 +1165,20 @@ export async function createTestEnv({
   // adds its own on top. true for every node, or a list of node indices. Off
   // unless E2E_FIREWALL=1 turns it on for the whole run.
   firewall = process.env.E2E_FIREWALL === '1',
+  // The image store every node's docker starts on: 'containerd', which a fresh
+  // Docker 29 data root takes, or 'classic', which nodes installed before it run.
+  // E2E_DOCKER_STORE sets it for the whole run.
+  dockerStore = process.env.E2E_DOCKER_STORE || 'containerd',
   // Nodes placed in another /16 of the run's slot, by node index: { index: group },
   // group 1..SLOT_WIDTH-1. A node not named sits in the slot's first /16 with the
   // infra. FluxOS never dials a peer in its own /16 or a second in one it already
   // has a peer in, so this is how a fleet holds peers a node may dial at will.
   ipGroups = {},
+  // One clock for the chain, the nodes and the runner's signer, which a suite
+  // moves forward with advanceHarnessClock (harness-clock.js).
+  harnessClock = false,
 } = {}) {
+  if (harnessClock !== false && harnessClock !== true) throw new Error(`createTestEnv: harnessClock is true or false, not ${harnessClock}`);
   for (const [index, group] of Object.entries(ipGroups)) {
     if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) >= nodes) {
       throw new Error(`createTestEnv: ipGroups names node ${index}, outside a fleet of ${nodes}`);
@@ -1179,6 +1188,9 @@ export async function createTestEnv({
     }
   }
   setIpGroups(Object.fromEntries(Object.entries(ipGroups).map(([index, group]) => [Number(index) + 1, group])));
+  if (dockerStore !== 'containerd' && dockerStore !== 'classic') {
+    throw new Error(`createTestEnv: dockerStore must be 'containerd' or 'classic', got '${dockerStore}'`);
+  }
   if (syncthing !== 'stub' && syncthing !== 'binary') {
     throw new Error(`createTestEnv: syncthing must be 'stub' or 'binary', got '${syncthing}'`);
   }
@@ -1473,7 +1485,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1511,7 +1523,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1569,9 +1581,13 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     dataCenter, staticIp, initialHeight, policySeeds,
   });
 
+  // the bind mount and environment that put a container on the suite's clock, or null
+  const clock = harnessClockFor(networkName, harnessClock);
+  const onClock = (environment, clockEnvironment = clock?.environment) => (clock ? { ...environment, ...clockEnvironment } : environment);
+  const clockMounts = clock ? [clock.bindMount] : [];
   const daemonStub = await new StaticIpContainer(image('flux-e2e-daemon-stub'))
     .withStaticIp(networkName, DAEMON_IP)
-    .withEnvironment({
+    .withEnvironment(onClock({
       FLUX_TEST_HARNESS: 'true',
       FLUXD_PORT: '16124',
       FLUXD_PUBLISHED_PORT: String(FLUXD_PUBLISHED_PORT),
@@ -1582,12 +1598,12 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       NODE_COUNT: String(nodes),
       INITIAL_HEIGHT: String(initialHeight),
       CONFIRMATION_INTERVAL_BLOCKS: String(confirmationIntervalBlocks),
-    })
+    }))
     .withBindMounts([{
       source: fixturesDir,
       target: '/fixtures',
       mode: 'ro',
-    }])
+    }, ...clockMounts])
     .withWaitStrategy(new HttpPollWaitStrategy(`http://${DAEMON_IP}:18232/state`))
     .start();
   started.push(daemonStub);
@@ -1699,9 +1715,10 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
   watchInfra(env, 'syncthingStub', syncthingStub);
 
   const externalStub = await new StaticIpContainer(image('flux-e2e-external-http-stub'))
-    // Also answers as Flux storage: the alias resolves through Docker's embedded
-    // DNS, and the cert under /certs is signed by the CA the nodes trust.
-    .withStaticIp(networkName, EXTERNAL_STUB_IP, [STORAGE_HOST])
+    // Also answers as Flux storage, and as the registry a suite can set faults on:
+    // the aliases resolve through Docker's embedded DNS, and the certs under /certs
+    // are signed by the CA the nodes trust.
+    .withStaticIp(networkName, EXTERNAL_STUB_IP, [STORAGE_HOST, REGISTRY_FAULTS_ALIAS])
     .withBindMounts([{ source: join(fixturesDir, 'registry-tls'), target: '/certs', mode: 'ro' }])
     .withEnvironment({ STUB_PORT: '3000', CONTROL_PORT: '3001' })
     .withWaitStrategy(new HttpPollWaitStrategy(`http://${EXTERNAL_STUB_IP}:3001/health`))
@@ -1924,6 +1941,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       FLUX_SYNCTHING_HOST: SYNCTHING_IP,
       FLUX_SYNCTHING_PORT: '8384',
       NODE_EXTRA_CA_CERTS: '/usr/local/share/ca-certificates/test-registry.crt',
+      FLUX_E2E_DOCKER_STORE: dockerStore,
       // Present for a node declared static, absent for one behind NAT. The
       // entrypoint installs it before FluxOS starts; see the note there.
       ...(staticIp ? { FLUX_E2E_DEFAULT_ROUTE: subnet.gateway } : {}),
@@ -2122,9 +2140,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       // Only the nodes: the stub resolves normally, or it would relay to itself.
       .withDnsServer(EXTERNAL_STUB_IP)
       .withExtraHosts(fdmExtraHosts(FDM_IP))
-      .withBindMounts(bindMounts)
+      .withBindMounts([...bindMounts, ...clockMounts])
       .withLogConsumer(logCollector)
-      .withEnvironment(nodeEnv)
+      .withEnvironment(onClock(nodeEnv, clock?.nodeEnvironment(i)))
       .withWaitStrategy((fluxosHeldNodes.includes(i)
         ? Wait.forLogMessage('[entrypoint] setup complete, handing off to systemd as pid 1')
         : nodeReadyWaitStrategy(nodeIp)).withStartupTimeout(120000));
@@ -2169,7 +2187,8 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
 
     const stub = await new StaticIpContainer(image('flux-e2e-peer-stub'))
       .withStaticIp(networkName, nodeIp)
-      .withEnvironment({
+      .withBindMounts(clockMounts)
+      .withEnvironment(onClock({
         FLUX_TEST_HARNESS: 'true',
         WS_PORT: '16127',
         CONTROL_PORT: '16128',
@@ -2188,7 +2207,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
         DIAL_TARGETS: (stubPeerings.get(stubIdx) ?? [])
           .map((i) => subnet.nodeIp(i + 1))
           .join(','),
-      })
+      }))
       .withWaitStrategy(new HttpPollWaitStrategy(`http://${nodeIp}:16128/health`))
       .start();
     started.push(stub);

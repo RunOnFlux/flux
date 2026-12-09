@@ -6,7 +6,8 @@
  *
  * On one node the rebuild completes, and the app runs at its new specification. On
  * another the database refuses the write of the new app's row, so the node no longer
- * holds the app and tells the network so; the pass goes on to the next app.
+ * holds the app and tells the network so; the same pass updates the node's other app,
+ * whose update runs beside the rebuild and is not held by it.
  *
  * The change arrives as in suite 85. The pass fires on
  * `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0`, every 16 to 36
@@ -23,7 +24,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { execInContainer, getAppContainerId } from '../framework/container.js';
 import { waitFor, waitForComponentRedeployed } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
-import { failWrites } from '../framework/mongo-control.js';
+import { failCommands } from '../framework/mongo-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -95,7 +96,6 @@ describe('an app upgraded from the old format is rebuilt', function () {
     const legacyFailing = await buildSeedableLegacyApp({ env, name: failing });
     const legacyUpgrading = await buildSeedableLegacyApp({ env, name: upgrading });
     const otherApp = await buildSeedableApp({ env, name: other, instances: 1, compose: [component(other, `${other} first`)] });
-    // in this order: the reinstall pass reaches the app it cannot rebuild first
     await installOnNodes(env, legacyFailing, [FAILS]);
     await installOnNodes(env, otherApp, [FAILS]);
     await installOnNodes(env, legacyUpgrading, [UPGRADES]);
@@ -113,7 +113,9 @@ describe('an app upgraded from the old format is rebuilt', function () {
     await deliverApp(env, otherUpdate, [FAILS]);
     await deliverApp(env, upgraded, [UPGRADES]);
     await stopTicker();
-    release = await failWrites(FAILS + 1, 'localzelapps', 'zelappsinformation', { times: 1 });
+    // An insert alone: the rebuild writes its app's row anew, the other app's update
+    // replaces its row, and the pass runs the two side by side.
+    release = await failCommands(FAILS + 1, 'localzelapps', 'zelappsinformation', { commands: ['insert'], times: 1 });
     step('the reinstall pass is due');
   });
 
@@ -122,20 +124,25 @@ describe('an app upgraded from the old format is rebuilt', function () {
     await env?.teardown();
   });
 
-  it('goes on to the next app in the same pass after one it could not rebuild', async function () {
+  it('updates another app in the same pass as one it could not rebuild', async function () {
     this.timeout(2400000);
     const node = env.clients[FAILS];
     const since = () => node.getEventBuffer().filter((e) => e.id > anchors[FAILS]);
     const failedRebuild = () => since().find((e) => e.event === 'app:rebuilt' && e.data.name === failing && e.data.outcome !== 'installed');
-    const passEndAfter = (event) => since().find((e) => e.event === 'reinstall:passEnded' && e.id > event.id);
-    await driveUntil(node, async () => Boolean(failedRebuild() && passEndAfter(failedRebuild())), {
+    const redeployed = () => since().find((e) => e.event === 'app:componentRedeployed' && e.data.name === other);
+    // Passes overlap: one due while an app's update runs refuses that app and ends at
+    // once. The pass that ran both updates began before both and ended after both.
+    const passOf = (first, last) => since().find((ended) => ended.event === 'reinstall:passEnded' && ended.id > last.id
+      && since().some((began) => began.event === 'blockWork:ran' && began.data.job === 'reinstallOldApplications'
+        && began.data.height === ended.data.height && began.id < first.id));
+    await driveUntil(node, async () => Boolean(failedRebuild() && passOf(failedRebuild(), failedRebuild())), {
       blocks: PASS_BLOCKS, label: 'a reinstall pass rebuilds the app, fails, and ends',
     });
     const rebuilt = failedRebuild();
-    const ended = passEndAfter(rebuilt);
-    const redeployed = since().find((e) => e.event === 'app:componentRedeployed' && e.data.name === other
-      && e.id > rebuilt.id && e.id < ended.id);
-    expect(redeployed, 'the pass stopped at the app it could not rebuild').to.not.equal(undefined);
+    const updated = redeployed();
+    expect(updated, 'the other app was not updated').to.not.equal(undefined);
+    const [first, last] = rebuilt.id < updated.id ? [rebuilt, updated] : [updated, rebuilt];
+    expect(passOf(first, last), 'the pass did not update the other app beside the one it could not rebuild').to.not.equal(undefined);
   });
 
   it('tells the network it no longer holds the app it could not rebuild', async function () {

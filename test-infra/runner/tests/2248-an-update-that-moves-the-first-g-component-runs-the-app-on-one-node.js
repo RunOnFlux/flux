@@ -19,8 +19,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //
 // The first g: component names the app to the election - it keys the election's
 // records, and it is the component a node on a release asks a peer about - so each
-// update moves the app's election onto another component. Each holder reinstalls
-// on its own pass (suite 2242); through all of it no two nodes run any g:
+// update moves the app's election onto another component. Each holder applies each
+// update in place on its own pass (suite 2242); through all of it no two nodes run any g:
 // component of the app at once (g-components.js), and once settled one node runs
 // every g: component the app has and the other runs none.
 //

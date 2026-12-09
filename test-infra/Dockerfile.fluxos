@@ -53,7 +53,13 @@ RUN set -eu; \
     systemd \
     dbus \
     openssh-client \
+    libfaketime \
     && rm -rf /var/lib/apt/lists/*
+
+# The harness clock (runner/framework/harness-clock.js): a suite that shares one
+# preloads this library from a fixed path, whatever the architecture.
+RUN ln -s "$(dpkg -L libfaketime | grep '/libfaketime.so.1$')" /usr/local/lib/libfaketime.so.1 \
+    && test -e /usr/local/lib/libfaketime.so.1
 
 # The node's docker: the newest release unless DOCKER_VERSION names one, as apt
 # spells it (5:27.5.1-1~ubuntu.24.04~noble), for a run against an older docker.

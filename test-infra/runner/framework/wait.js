@@ -353,12 +353,9 @@ export async function waitForImageUpdateChecked(node, timeout = 60000, opts) {
   return node.waitForEvent('imageUpdate:checked', () => true, timeout, opts);
 }
 
-export async function waitForImageUpdateRedeploy(node, appName, timeout = 120000, opts) {
-  return node.waitForEvent('imageUpdate:redeployTriggered', (d) => d.appName === appName, timeout, opts);
-}
-
-export async function waitForImageUpdateRedeployComplete(node, appName, timeout = 120000) {
-  return node.waitForEvent('imageUpdate:redeployComplete', (d) => d.appName === appName, timeout);
+// The image update redeployed an app onto the images its tags name.
+export async function waitForImageUpdateRedeployed(node, appName, timeout = 120000, opts) {
+  return node.waitForEvent('imageUpdate:redeployed', (d) => d.appName === appName, timeout, opts);
 }
 
 /**

@@ -410,6 +410,31 @@ async function rebuildHolding(identifier, rebuild) {
   }
 }
 
+// An install, redeploy or removal takes down every component of its app, so once
+// it holds the app it waits for the passes already acting on them: a restart
+// still under way starts the container it is taking down. A pass that starts
+// after the app is held defers to the operation (heldByConstruction). A rebuild
+// is a pass's own, and acts on that pass's component only.
+const WAITS_FOR_PASSES = new Set(['install', 'remove', 'redeploy']);
+
+/**
+ * What an operation that has taken an app waits for before it runs, while the
+ * reconciler runs: the passes in flight on the app's components, for an
+ * operation that takes them down.
+ * @param {string} mainAppName
+ * @param {string} type The operation's type.
+ * @returns {Promise<void>}
+ */
+async function passesActingOn(mainAppName, type) {
+  if (!WAITS_FOR_PASSES.has(type)) return;
+  const passes = [...inFlight.entries()]
+    .filter(([identifier]) => (identifier.split('_')[1] || identifier) === mainAppName)
+    .map(([, pass]) => pass.catch(() => {}));
+  if (!passes.length) return;
+  fluxEventBus.publish('app:operationWaiting', { appName: mainAppName, operation: type, for: 'reconciler' });
+  await Promise.all(passes);
+}
+
 operationRegistry.onReleased((mainAppName) => {
   const identifiers = awaitingRelease.get(mainAppName);
   if (!identifiers) return;
@@ -529,15 +554,20 @@ async function recreateMissing(identifier, op) {
   const mainAppName = identifier.split('_')[1] || identifier;
 
   // `container_vanished` is the heaviest tampering signal this node emits and it
-  // asserts one thing: a container went away and FluxOS did not take it. FluxOS
-  // records each container it takes down before it sends the removal
-  // (appsRuntimeState.setRemovedByFluxOs), and an absence FluxOS caused is
-  // evidence of nothing. Either way the container is recreated below - only the
-  // accusation is withheld. The record is cleared by the create, not by being
-  // read here: a recreate that fails leaves the absence FluxOS's.
+  // asserts one thing: a container that existed here went away and FluxOS did not
+  // take it. FluxOS records each container once it exists
+  // (appsRuntimeState.recordContainerCreated) and each it takes down before it
+  // sends the removal (appsRuntimeState.setRemovedByFluxOs). An absence FluxOS
+  // caused is evidence of nothing, nor is that of a component with no container
+  // here yet, such as one an update added and could not install. Either way the
+  // container is created below - only the accusation is withheld. The removal
+  // record is cleared by the create, not by being read here: a recreate that
+  // fails leaves the absence FluxOS's.
   let removedByFluxOs;
+  let createdHere;
   try {
     removedByFluxOs = await appsRuntimeState.isRemovedByFluxOs(identifier);
+    createdHere = (await appsRuntimeState.getState(identifier))?.containerCreated === true;
   } catch (err) {
     log.warn(`appReconciler - cannot read whether FluxOS removed the missing ${identifier} (${err.message}); deferring rather than treating it as vanished`);
     scheduleRetry(identifier, MANAGED_RETRY_MS);
@@ -545,6 +575,8 @@ async function recreateMissing(identifier, op) {
   }
   if (removedByFluxOs) {
     log.info(`appReconciler - ${identifier} is missing because FluxOS removed it; recreating without recording a tampering event`);
+  } else if (!createdHere) {
+    log.info(`appReconciler - ${identifier} has had no container here; creating it without recording a tampering event`);
   } else {
     await appTamperingDetectionService.recordEvent(mainAppName, 'container_vanished', `Container ${identifier} missing, not found in Docker`);
   }
@@ -975,6 +1007,17 @@ async function reconcile(rawIdentifier) {
   // even while the container stays stopped - a g:/r: component's syncthing
   // folder lives on it. An app whose volume cannot be mounted stays inert.
   const volumeMount = await volumeService.ensureAppVolumeMounted(identifier);
+  // A volume FluxOS owes the component is made by the recreate, which installs a
+  // component with no volume on a new one.
+  if (volumeMount.reason === 'volume_owed') {
+    const owedActual = await dockerActual(identifier);
+    if (owedActual.reachable && !owedActual.exists) {
+      fluxEventBus.publish('reconciler:actuated', { identifier, action: 'volumeOwed' });
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RECREATE, identifier);
+      await rebuildHolding(identifier, (op) => rebuildMissing(identifier, op));
+      return;
+    }
+  }
   if (!volumeMount.mounted) {
     // A stop takes nothing from the app dir, and deferring it would leave the
     // container running over a missing volume with the mount-safety hold
@@ -1026,11 +1069,12 @@ async function reconcile(rawIdentifier) {
     // fleet query for an event sees a node whether the fault was there at boot
     // or arose mid-run. Once per distinct reason per component, not every retry.
     const faultKey = String(volumeMount.reason).split(':')[0];
-    if (volumeFaultNoted.get(identifier) !== faultKey) {
+    const faultEvent = appTamperingDetectionService.classifyVolumeFault(volumeMount.reason);
+    if (faultEvent && volumeFaultNoted.get(identifier) !== faultKey) {
       volumeFaultNoted.set(identifier, faultKey);
       await appTamperingDetectionService.recordEvent(
         mainAppName,
-        appTamperingDetectionService.classifyVolumeFault(volumeMount.reason),
+        faultEvent,
         `Volume for ${identifier} not mountable: ${volumeMount.reason}`,
       );
     }
@@ -1120,8 +1164,8 @@ async function reconcile(rawIdentifier) {
   if (actual.exists && !dockerService.isContainerDetachedFromNetwork(actual.attachment)) {
     await clearNetworkHealState(identifier);
   }
-  // The container exists, so no absence of it is left to account for.
-  if (actual.exists) await appsRuntimeState.clearRemovedByFluxOs(identifier);
+  // The container exists: its absence from now on is one to account for.
+  if (actual.exists) await appsRuntimeState.recordContainerCreated(identifier);
 
   // what this pass decides from: a start is carried out only while no opinion has
   // been written since (writeIfUnchanged's rule)
@@ -1181,6 +1225,7 @@ async function reconcile(rawIdentifier) {
       const actuatedGeneration = (restartState && restartState.actuatedRestartGeneration) || 0;
       if (desiredGeneration > actuatedGeneration) {
         log.info(`appReconciler - ${identifier} restart requested (generation ${desiredGeneration}); restarting`);
+        await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.RECONCILER_BEFORE_RESTART, identifier);
         try {
           await dockerService.appDockerRestart(identifier);
         } catch (err) {
@@ -1927,6 +1972,7 @@ async function start() {
   if (started) return;
   started = true;
   stopped = false;
+  operationRegistry.setBeforeRun(passesActingOn);
   await globalState.waitForBootContainerStateSettled();
   // drain everything enqueued during boot now that daemon/DB are ready
   const pending = [...bootPending];
@@ -1941,6 +1987,7 @@ async function start() {
 function stop() {
   started = false;
   stopped = true;
+  operationRegistry.setBeforeRun(null);
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();
@@ -1952,6 +1999,7 @@ function stop() {
 module.exports = {
   RunRequest,
   enqueue,
+  passesActingOn,
   applyIntent,
   enqueueAll,
   requestRestartOf,

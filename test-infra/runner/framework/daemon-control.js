@@ -520,6 +520,26 @@ export async function failRpc(ip, method, { times = 1 } = {}) {
 }
 
 /** Answer every method for one node as usual again. */
+/**
+ * Have fluxbench refuse to unwrap an app's key, as it does a key it cannot
+ * unwrap: every spec of the app, or only the spec whose encrypted blob is
+ * `blob`, on every node or only on `ip`.
+ * @param {object} refusal
+ * @param {string} refusal.appName
+ * @param {string} [refusal.blob] One spec's enterprise blob (base64).
+ * @param {string} [refusal.ip] A node's fleet IP, without a port.
+ */
+export async function refuseDecryption({ appName, blob = null, ip = null }) {
+  const key = blob === null ? null : Buffer.from(blob, 'base64').subarray(0, 256).toString('base64');
+  return post('/decrypt-refuse', { appName, key, ip });
+}
+
+/** Unwrap every key again. */
+export async function clearDecryptionRefusals() {
+  const res = await fetch(`${CONTROL}/decrypt-refuse`, { method: 'DELETE' });
+  return res.json();
+}
+
 export async function clearRpcFailures(ip) {
   return del(`/rpc-fail-method/${ip}`);
 }

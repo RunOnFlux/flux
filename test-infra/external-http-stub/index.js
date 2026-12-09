@@ -13,6 +13,10 @@ const PORT = parseInt(process.env.STUB_PORT || '3000', 10);
 const CONTROL_PORT = parseInt(process.env.CONTROL_PORT || '3001', 10);
 const STORAGE_PORT = parseInt(process.env.STORAGE_PORT || '443', 10);
 const STORAGE_TLS_DIR = process.env.STORAGE_TLS_DIR || '/certs';
+// The fleet's registry again, under its own name: every request is passed to the
+// registry, except one a suite has set a fault for.
+const REGISTRY_FAULTS_PORT = parseInt(process.env.REGISTRY_FAULTS_PORT || '5000', 10);
+const REGISTRY_ORIGIN = process.env.REGISTRY_ORIGIN || 'https://fluxregistry:5000';
 
 // The harness fleets live in 25.192.0.0/10 (runner/framework/subnet-config.js).
 const HARNESS_NET_START = (25 * 2 ** 24) + (192 * 2 ** 16);
@@ -1164,6 +1168,119 @@ storage.get('/:name', (req, res) => {
 const control = express();
 control.use(express.json());
 
+// Registry faults, each { repo, reference, on, status, body, contentType, withoutHeaders }:
+// a GET of `on` ('manifests' or 'blobs') for `repo`, and `reference` (a tag or digest)
+// when it names one, is answered with status (200) and body ('') instead of the
+// registry's answer; or, with withoutHeaders, passed to the registry and answered with
+// its answer less those headers. Every request the name serves is recorded, faulted or
+// passed on.
+//
+// Registry logins, by repo: a request for the repo that does not carry the token the
+// name's /token hands out is answered 401 with a Bearer challenge naming that realm,
+// as a registry answers an anonymous client.
+const registryFaults = [];
+const registryLogins = new Set();
+const REGISTRY_TOKEN = 'harness-registry-token';
+const registryRequests = [];
+const REGISTRY_REQUESTS_KEPT = 2000;
+
+function registryFaultFor(method, path) {
+  const match = /^\/v2\/(.+)\/(manifests|blobs)\/([^/?]+)/.exec(path);
+  if (method !== 'GET' || !match) return null;
+  const [, repo, on, reference] = match;
+  return registryFaults.find((fault) => fault.repo === repo && fault.on === on
+    && (!fault.reference || fault.reference === reference)) ?? null;
+}
+
+function serveRegistry(req, res) {
+  const repo = /^\/v2\/(.+)\/(?:manifests|blobs|tags)\//.exec(req.url)?.[1] ?? null;
+  const login = registryLogins.has(repo);
+  const challenged = login && req.headers.authorization !== `Bearer ${REGISTRY_TOKEN}`;
+  const fault = challenged ? null : registryFaultFor(req.method, req.url);
+  registryRequests.push({
+    at: new Date().toISOString(), method: req.method, path: req.url, from: req.socket.remoteAddress?.replace(/^::ffff:/, ''), faulted: Boolean(fault), challenged,
+  });
+  if (registryRequests.length > REGISTRY_REQUESTS_KEPT) registryRequests.shift();
+  if (req.method === 'GET' && /^\/token(?:[/?]|$)/.test(req.url)) {
+    const body = Buffer.from(JSON.stringify({ token: REGISTRY_TOKEN }));
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length });
+    res.end(body);
+    return;
+  }
+  if (challenged) {
+    res.writeHead(401, {
+      'Content-Type': 'application/json',
+      'Docker-Distribution-Api-Version': 'registry/2.0',
+      'WWW-Authenticate': `Bearer realm="https://${req.headers.host}/token",service="${req.headers.host}",scope="repository:${repo}:pull"`,
+    });
+    res.end(JSON.stringify({ errors: [{ code: 'UNAUTHORIZED', message: 'authentication required' }] }));
+    return;
+  }
+  if (fault && !fault.withoutHeaders) {
+    const body = Buffer.from(fault.body ?? '');
+    res.writeHead(fault.status ?? 200, {
+      'Content-Type': fault.contentType ?? 'application/vnd.docker.distribution.manifest.v2+json',
+      'Content-Length': body.length,
+      'Docker-Distribution-Api-Version': 'registry/2.0',
+    });
+    res.end(body);
+    return;
+  }
+  const target = new URL(req.url, REGISTRY_ORIGIN);
+  const forwarded = { ...req.headers, host: target.host };
+  if (login) delete forwarded.authorization;
+  const upstream = https.request(target, {
+    method: req.method,
+    headers: forwarded,
+    ca: fs.readFileSync(`${STORAGE_TLS_DIR}/ca.pem`),
+  }, (answer) => {
+    const headers = { ...answer.headers };
+    // eslint-disable-next-line no-restricted-syntax
+    for (const name of fault?.withoutHeaders ?? []) delete headers[name.toLowerCase()];
+    res.writeHead(answer.statusCode, headers);
+    answer.pipe(res);
+  });
+  upstream.on('error', (error) => {
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
+    res.end(`registry unreachable: ${error.message}`);
+  });
+  req.pipe(upstream);
+}
+
+control.post('/registry-faults', (req, res) => {
+  const {
+    repo, reference = null, on = 'manifests', status = 200, body = '', contentType, withoutHeaders = null,
+  } = req.body || {};
+  if (!repo || !['manifests', 'blobs'].includes(on) || (withoutHeaders !== null && !Array.isArray(withoutHeaders))) {
+    res.status(400).json({ error: 'repo, on as manifests or blobs, and withoutHeaders as a list when given' });
+    return;
+  }
+  registryFaults.push({
+    repo, reference, on, status, body, contentType, withoutHeaders,
+  });
+  res.json({ ok: true, faults: registryFaults });
+});
+
+control.post('/registry-logins', (req, res) => {
+  const { repo } = req.body || {};
+  if (!repo) {
+    res.status(400).json({ error: 'repo' });
+    return;
+  }
+  registryLogins.add(repo);
+  res.json({ ok: true, logins: [...registryLogins] });
+});
+
+control.delete('/registry-faults', (req, res) => {
+  registryFaults.length = 0;
+  registryLogins.clear();
+  res.json({ ok: true });
+});
+
+control.get('/registry-faults', (req, res) => {
+  res.json({ faults: registryFaults, logins: [...registryLogins], requests: registryRequests });
+});
+
 control.post('/storage', (req, res) => {
   const { name, body = null, redirectTo = null } = req.body || {};
   storagePayloads.set(name, { body, redirectTo });
@@ -1888,4 +2005,18 @@ if (fs.existsSync(storageCert) && fs.existsSync(storageKey)) {
   });
 } else {
   console.log(`External HTTP stub Flux storage off: no TLS material in ${STORAGE_TLS_DIR}`);
+}
+
+const faultsCert = `${STORAGE_TLS_DIR}/faults-cert.pem`;
+const faultsKey = `${STORAGE_TLS_DIR}/faults-key.pem`;
+if (fs.existsSync(faultsCert) && fs.existsSync(faultsKey)) {
+  const server = https.createServer({ cert: fs.readFileSync(faultsCert), key: fs.readFileSync(faultsKey) }, serveRegistry);
+  server.on('error', (error) => {
+    console.error(`External HTTP stub registry faults error: ${error.message}`);
+  });
+  server.listen(REGISTRY_FAULTS_PORT, () => {
+    console.log(`External HTTP stub registry faults on port ${REGISTRY_FAULTS_PORT}, passing to ${REGISTRY_ORIGIN}`);
+  });
+} else {
+  console.log(`External HTTP stub registry faults off: no TLS material in ${STORAGE_TLS_DIR}`);
 }

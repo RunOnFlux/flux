@@ -5,10 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { authenticate, signBtcMessage } from '../auth.js';
 import { appOwnerKey } from './keys.js';
 import { buildEnterpriseBlob } from './enterprise-helper.js';
-import { REGISTRY_REPO_HOST } from './subnet-config.js';
+import { REGISTRY_FAULTS_HOST, REGISTRY_REPO_HOST } from './subnet-config.js';
 import { assignPorts } from './port-allocator.js';
 import * as daemon from './daemon-control.js';
 import { waitFor } from './wait.js';
+import { harnessNow } from './harness-clock.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -48,14 +49,15 @@ const defaultSpec = {
   enterprise: '',
 };
 
-// Every repotag must name the harness registry: anything else is verified or
+// Every repotag must name the harness registry, directly or under
+// REGISTRY_FAULTS_HOST: anything else is verified or
 // pulled over live internet, silently coupling the suite to Docker Hub uptime
 // and rate limits (429s failed suites 07/08/09 in the 2026-07-02 gate). A test
 // that deliberately needs an external/unreachable repotag opts out explicitly.
 export function assertHermeticRepotags(spec, allowExternalRepotag) {
   if (allowExternalRepotag) return;
   for (const comp of spec.compose || []) {
-    if (comp.repotag && !comp.repotag.startsWith(`${REGISTRY_REPO_HOST}/`)) {
+    if (comp.repotag && ![REGISTRY_REPO_HOST, REGISTRY_FAULTS_HOST].some((host) => comp.repotag.startsWith(`${host}/`))) {
       throw new Error(`spec repotag leaves the harness: ${comp.repotag} - push to the env registry (${REGISTRY_REPO_HOST}/...) or pass allowExternalRepotag: true for an external-by-design test`);
     }
   }
@@ -106,7 +108,7 @@ export function buildAppSpec({
 
 // Signed by the owner's key: the app owner unless the spec names another.
 export async function signAppSpec(spec, type = 'fluxappregister', ownerKey = appOwnerKey()) {
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const version = 1;
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);

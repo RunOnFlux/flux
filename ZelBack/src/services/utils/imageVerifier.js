@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const serviceHelper = require('../serviceHelper');
 const { guardedRequestOptions, BLOCKED_ADDRESS_CODE } = require('./urlSecurity');
 
@@ -9,6 +10,10 @@ const { guardedRequestOptions, BLOCKED_ADDRESS_CODE } = require('./urlSecurity')
 class ImageVerifier {
   static defaultDockerRegistry = 'registry-1.docker.io';
 
+  // Flux takes images from public registries only, so a provider is a public host: a
+  // dotted domain, with or without a port. A single word with a port names a registry
+  // only a private network resolves (localhost, a test fleet's) and never an app's; a
+  // single word without one is a Docker Hub namespace.
   static imagePattern = /^(?:(?<provider>(?:(?:[\w-]+(?:\.[\w-]+)+)(?::\d+)?)|[\w]+:\d+)\/)?\/?(?<namespace>(?:(?:[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)\/){0,2})(?<repository>[a-z0-9-_.]+\/{0,1}[a-z0-9-_.]+)[:]?(?<tag>[\w][\w.-]{0,127})?/;
 
   static wwwAuthHeaderPattern = /(?<scheme>Bearer|Basic)\s+realm="(?<realm>[^"]+)"(?:,\s*service="(?<service>[^"]+)")?(?:,\s*scope="(?<scope>[^"]+)")?/;
@@ -48,6 +53,8 @@ class ImageVerifier {
   #architectureSupported = false;
 
   #supportedArchitectures = [];
+
+  #tagDigest = null;
 
   authConfigured = false;
 
@@ -144,6 +151,16 @@ class ImageVerifier {
    */
   get supportedArchitectures() {
     return this.#supportedArchitectures;
+  }
+
+  /**
+   * The digest of the tag's manifest as verifyImage fetched it: the registry's
+   * Docker-Content-Digest, or the sha256 of the manifest's bytes when it sends
+   * none. Null when there was no manifest.
+   * @returns {string|null}
+   */
+  get tagDigest() {
+    return this.#tagDigest;
   }
 
   #createAxiosInstance() {
@@ -350,7 +367,16 @@ class ImageVerifier {
     };
   }
 
-  async #handleAxiosError(endpointUrl, error) {
+  /**
+   * Answers a failed registry request. A 401 that names a login is answered by
+   * logging in and sending the request again, with the same method.
+   * @param {string} endpointUrl
+   * @param {Error} error
+   * @param {object} [request] The request's axios config; its `method` ('get' by
+   * default) is the method the request was sent with.
+   * @returns {Promise<object>} The retried response, or `{ data: null }` with the error recorded.
+   */
+  async #handleAxiosError(endpointUrl, error, request = {}) {
     const connectionErrors = [
       'ECONNREFUSED',
       'ECONNABORTED',
@@ -438,9 +464,9 @@ class ImageVerifier {
 
     if (!this.authConfigured) return { data: null };
 
-    return this.#axiosInstance
-      .get(endpointUrl)
-      .catch((err) => this.#handleAxiosError(endpointUrl, err));
+    const { method = 'get', ...config } = request;
+    return this.#axiosInstance[method](endpointUrl, config)
+      .catch((err) => this.#handleAxiosError(endpointUrl, err, request));
   }
 
   async #evaluateImageManifest(manifestIndex) {
@@ -542,6 +568,8 @@ class ImageVerifier {
       ? `${this.namespace}/${this.repository}/manifests/${digest}`
       : `${this.repository}/manifests/${digest}`;
 
+    if (digest === this.tag) return this.#fetchTagManifest(manifestEndpoint);
+
     const { data: imageManifest } = await this.#axiosInstance
       .get(manifestEndpoint)
       .catch((error) => this.#handleAxiosError(manifestEndpoint, error));
@@ -549,16 +577,79 @@ class ImageVerifier {
     return imageManifest;
   }
 
+  /**
+   * The tag's manifest, fetched as bytes so its digest is known whether or not
+   * the registry sends one: a manifest's digest is the hash of its bytes, which is
+   * what Docker-Content-Digest carries, and a registry may leave that header off a
+   * GET (AWS ECR Public sends it on a HEAD only).
+   * @param {string} manifestEndpoint
+   * @returns {Promise<object|string|null>} The manifest, parsed when it is JSON.
+   */
+  async #fetchTagManifest(manifestEndpoint) {
+    const request = { responseType: 'arraybuffer' };
+    const { data, headers } = await this.#axiosInstance
+      .get(manifestEndpoint, request)
+      .catch((error) => this.#handleAxiosError(manifestEndpoint, error, request));
+    if (data === null || data === undefined) return null;
+
+    const body = Buffer.from(data);
+    if (!this.error && body.length) {
+      this.#tagDigest = headers?.['docker-content-digest'] || `sha256:${crypto.createHash('sha256').update(body).digest('hex')}`;
+    }
+    const text = body.toString('utf8');
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      return text;
+    }
+  }
+
+  /**
+   * The registry's answer was not what it was asked for. Nothing is known about
+   * the image from it, and a later answer may differ.
+   * @param {string} detail
+   */
+  #invalidReply(detail) {
+    this.#lookupErrorDetail = detail;
+    this.#lookupErrorMeta = {
+      httpStatus: null,
+      errorCode: null,
+      errorType: 'invalid_reply',
+    };
+  }
+
+  /**
+   * The image config a manifest names. A blob is named by its digest, so an
+   * answer that does not hash to it is not the config, whatever it says.
+   * @param {string} digest
+   * @returns {Promise<object|null>} null when the registry gave no config.
+   */
   async #fetchConfig(digest) {
     const blobsEndpoint = this.namespace
       ? `${this.namespace}/${this.repository}/blobs/${digest}`
       : `${this.repository}/blobs/${digest}`;
 
-    const { data: imageConfig } = await this.#axiosInstance
-      .get(blobsEndpoint)
-      .catch((error) => this.#handleAxiosError(blobsEndpoint, error));
+    const request = { responseType: 'arraybuffer' };
+    const { data } = await this.#axiosInstance
+      .get(blobsEndpoint, request)
+      .catch((error) => this.#handleAxiosError(blobsEndpoint, error, request));
+    if (this.error) return null;
 
-    return imageConfig;
+    const body = Buffer.from(data ?? []);
+    const [algorithm, expected] = String(digest).split(':');
+    const actual = ['sha256', 'sha512'].includes(algorithm)
+      ? crypto.createHash(algorithm).update(body).digest('hex')
+      : null;
+    if (!actual || actual !== expected) {
+      this.#invalidReply(`Docker image: ${this.rawImageTag} config does not match its digest ${digest}`);
+      return null;
+    }
+    try {
+      return JSON.parse(body.toString('utf8'));
+    } catch (error) {
+      this.#invalidReply(`Docker image: ${this.rawImageTag} config is not JSON`);
+      return null;
+    }
   }
 
   /**
@@ -572,9 +663,10 @@ class ImageVerifier {
       ? `${this.namespace}/${this.repository}/manifests/${this.tag}`
       : `${this.repository}/manifests/${this.tag}`;
 
+    const request = { method: 'head' };
     const response = await this.#axiosInstance
       .head(manifestEndpoint)
-      .catch((error) => this.#handleAxiosError(manifestEndpoint, error));
+      .catch((error) => this.#handleAxiosError(manifestEndpoint, error, request));
 
     if (!response || !response.headers) return null;
 

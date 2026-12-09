@@ -75,6 +75,12 @@ describe('a running node whose keys change is heard through the change, unrestar
     inForce: await counter(i, 'broadcast:certifiedBy', subjectCollateral(), 'inForce'),
     pending: await counter(i, 'broadcast:certifiedBy', subjectCollateral(), 'pending'),
   })));
+  // Every peer's node list shows the subject under `key` alone. A peer counts a message
+  // by its own list, fetched at its own blocks, so it can lag the subject's.
+  const peersList = (key) => waitFor(async () => (await Promise.all(peers.map((i) => env.clients[i].getNodeList())))
+    .every((list) => list.some((n) => n.ip?.split(':')[0] === subjectIp && n.pubkey === key && !n.identity_pending_node_pubkey)), {
+    timeout: CERTIFICATE_LOOK_MS, interval: 1000, label: 'every peer lists the subject under its new key',
+  });
   // Each peer's counts rose by `rose` and no other.
   const expectCertifiedBy = (before, after, rose) => peers.forEach((i, at) => {
     const other = rose === 'inForce' ? 'pending' : 'inForce';
@@ -146,6 +152,7 @@ describe('a running node whose keys change is heard through the change, unrestar
       const s = await state();
       return s?.nodeKey === newKey.pubkey && s?.pendingNodeKey === null && s?.signsUnder === newKey.pubkey;
     }, { timeout: CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject\'s certificate is the new key\'s' });
+    await peersList(newKey.pubkey);
     const before = await certifiedBy();
     await heardFromSubject();
     expectCertifiedBy(before, await certifiedBy(), 'inForce');
@@ -164,6 +171,7 @@ describe('a running node whose keys change is heard through the change, unrestar
       const s = await state();
       return s?.nodeKey === replacedKey.pubkey && s?.pendingNodeKey === null && s?.signsUnder === replacedKey.pubkey;
     }, { timeout: CERTIFICATE_LOOK_MS * 2, interval: 2000, label: 'the subject\'s certificate is the replaced key\'s' });
+    await peersList(replacedKey.pubkey);
     const before = await certifiedBy();
     await heardFromSubject();
     expectCertifiedBy(before, await certifiedBy(), 'inForce');

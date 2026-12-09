@@ -95,7 +95,9 @@ async function uploadBlob(repo, data) {
   return digest;
 }
 
-export async function pushImage(repo, tag, markerContent = 'v1') {
+// An image of one layer and a config naming `architecture` (the node's, amd64,
+// unless a fixture needs an image the node cannot run).
+export async function pushImage(repo, tag, markerContent = 'v1', { architecture = 'amd64' } = {}) {
   const gzippedLayer = buildLayerTar(markerContent);
   const layerDigest = await uploadBlob(repo, gzippedLayer);
 
@@ -103,7 +105,7 @@ export async function pushImage(repo, tag, markerContent = 'v1') {
   const diffId = `sha256:${sha256(uncompressedLayer)}`;
 
   const configObj = {
-    architecture: 'amd64',
+    architecture,
     os: 'linux',
     config: { Entrypoint: ['/bin/pause'] },
     rootfs: { type: 'layers', diff_ids: [diffId] },
@@ -587,6 +589,41 @@ export async function pushBusybox(repo, tag = 'v1', markerContent = 'busybox', {
   );
 
   return manifestRes.headers['docker-content-digest'];
+}
+
+const OCI_INDEX = 'application/vnd.oci.image.index.v1+json';
+
+// The image a tag names, published again under a new digest: an OCI index around
+// the platform manifests the tag names now, with a creation annotation of its own,
+// as a registry holds an image re-pushed under a fresh index. Config and layers
+// are the ones already there, so it is the same image. Returns the index digest.
+export async function republishImage(repo, tag) {
+  const current = await registryClient.get(`/v2/${repo}/manifests/${tag}`, {
+    headers: { Accept: MANIFEST_MEDIA_TYPES },
+    responseType: 'arraybuffer',
+    validateStatus: (s) => s === 200,
+  });
+  const bytes = Buffer.from(current.data);
+  const named = JSON.parse(bytes.toString('utf8'));
+  const manifests = Array.isArray(named.manifests)
+    ? named.manifests
+    : [{
+      mediaType: named.mediaType,
+      digest: current.headers['docker-content-digest'],
+      size: bytes.length,
+      platform: { architecture: 'amd64', os: 'linux' },
+    }];
+  const index = {
+    schemaVersion: 2,
+    mediaType: OCI_INDEX,
+    manifests,
+    annotations: { 'org.opencontainers.image.created': `${new Date().toISOString()}-${crypto.randomBytes(4).toString('hex')}` },
+  };
+  const put = await registryClient.put(`/v2/${repo}/manifests/${tag}`, JSON.stringify(index), {
+    headers: { 'Content-Type': OCI_INDEX },
+    validateStatus: (s) => s === 201,
+  });
+  return put.headers['docker-content-digest'];
 }
 
 export async function pushUpdatedImage(repo, tag) {

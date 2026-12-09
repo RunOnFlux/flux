@@ -4,13 +4,13 @@ import { createTestEnv } from '../framework/test-env.js';
 import { nodeKey } from '../framework/keys.js';
 import { buildAppSpec, registerAndConfirm } from '../framework/app-helper.js';
 import { pushImage, pushUpdatedImage } from '../framework/registry-helper.js';
-import { getContainerImageDigest } from '../framework/container.js';
+import { containerRunsImage } from '../framework/container.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { startTicker, advanceBlock, advanceBlocks } from '../framework/daemon-control.js';
 import {
   waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
   waitForAppInstalled, waitForAppSpecStored,
-  waitForImageUpdateRedeploy, waitForImageUpdateRedeployComplete,
+  waitForImageUpdateRedeployed,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -110,7 +110,7 @@ describe('Non-enterprise image update redeploy', function () {
 
     const newDigest = await pushUpdatedImage(appName, 'v1');
 
-    await waitForImageUpdateRedeployComplete(
+    await waitForImageUpdateRedeployed(
       env.clients[installedNodeIndex], appName, 120000,
     );
 
@@ -119,10 +119,10 @@ describe('Non-enterprise image update redeploy', function () {
     expect(updatedApp, 'app not found after redeploy').to.exist;
     expect(updatedApp.height, 'height lost after redeploy').to.equal(originalHeight);
 
-    const runningDigest = await getContainerImageDigest(
-      env.clients[installedNodeIndex].container, appName, appName,
+    const runsPushed = await containerRunsImage(
+      env.clients[installedNodeIndex].container, appName, appName, `${REGISTRY_REPO_HOST}/${appName}@${newDigest}`,
     );
-    expect(runningDigest, 'running image digest should match pushed').to.equal(newDigest);
+    expect(runsPushed, 'the container runs the pushed image').to.equal(true);
   });
 
   it('should survive expiry check after redeploy', async function () {
@@ -207,7 +207,7 @@ describe('Enterprise image update redeploy', function () {
 
     const newDigest = await pushUpdatedImage(appName, 'v1');
 
-    await waitForImageUpdateRedeployComplete(
+    await waitForImageUpdateRedeployed(
       env.clients[installedNodeIndex], appName, 120000,
     );
 
@@ -217,10 +217,10 @@ describe('Enterprise image update redeploy', function () {
     expect(updatedApp.height, 'height lost after redeploy').to.equal(originalHeight);
     expect(updatedApp.enterprise, 'enterprise field lost').to.be.a('string').that.is.not.empty;
 
-    const runningDigest = await getContainerImageDigest(
-      env.clients[installedNodeIndex].container, appName, appName,
+    const runsPushed = await containerRunsImage(
+      env.clients[installedNodeIndex].container, appName, appName, `${REGISTRY_REPO_HOST}/${appName}@${newDigest}`,
     );
-    expect(runningDigest, 'running image digest should match pushed').to.equal(newDigest);
+    expect(runsPushed, 'the container runs the pushed image').to.equal(true);
   });
 
   it('should survive expiry check after redeploy', async function () {

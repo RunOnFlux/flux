@@ -102,6 +102,8 @@ let evacuating = false;
 // being enforced, which is the one transition that really is a reversal.
 let enforcing = false;
 let observedWindowMs = 0;
+// The staging last published as residential:staging, what /flux/info reports.
+let publishedStaging = null;
 // The network verdict behind the most recent isResidential(), carried into the
 // decision event so a consumer can tell the three nulls apart.
 let lastVerdict = { classification: null, source: null };
@@ -725,6 +727,11 @@ function nextDelay(decided, streak) {
 async function enforceResidentialPolicy(deps) {
   lastDecision = null;
   const decided = await runResidentialPolicy(deps);
+  const staging = getDosStaging();
+  if (staging !== publishedStaging) {
+    publishedStaging = staging;
+    fluxEventBus.publish('residential:staging', { staging });
+  }
   return { decided, decision: lastDecision };
 }
 

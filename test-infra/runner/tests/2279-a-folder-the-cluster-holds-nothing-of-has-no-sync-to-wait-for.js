@@ -21,8 +21,11 @@ import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { waitFor } from '../framework/wait.js';
+import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { dbClient } from '../framework/db-client.js';
+import { loadSharedConfig, PON_SPEED_MULTIPLIER } from '../framework/coupled-knobs.js';
 import { isDaemonUp, getFolderConfig, getFolderStatus } from '../framework/syncthing-real.js';
-import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
+import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -98,14 +101,30 @@ describe('a folder the cluster holds nothing of has no sync to wait for', functi
 
   it('a surplus copy of an app that wrote nothing leaves', async function () {
     this.timeout(420000);
+    const marks = HOLDERS.map((i) => env.clients[i].getLastEventId());
     await installOnNodes(env, await buildSeedableApp({
       env, name: spareApp, instances: 2, compose: compose(spareApp),
     }), HOLDERS);
-    await waitFor(async () => (await env.clients[3].getAppLocations(spareApp)).data?.length === 3, {
-      timeout: 120000, interval: 3000, label: 'three locations for an app wanting two',
-    });
-    await waitFor(async () => (await env.clients[3].getAppLocations(spareApp)).data?.length === 2, {
-      timeout: 300000, interval: 5000, label: 'the surplus copy gone',
-    });
+    await stopTicker();
+    const eventsOf = (i, name, predicate) => env.clients[i].getEventBuffer()
+      .filter((e) => e.event === name && e.id > marks[i] && predicate(e.data));
+    // Three give-up passes: the first after the install can come before every
+    // holder has announced its copy.
+    const { removeFluxAppsPeriod } = loadSharedConfig().fluxapps;
+    let leaver;
+    await driveUntil(HOLDERS.map((i) => env.clients[i]), async () => {
+      leaver = HOLDERS.find((i) => eventsOf(i, 'app:removed', (d) => d.name === spareApp).length > 0);
+      return leaver !== undefined;
+    }, { blocks: 3 * removeFluxAppsPeriod * PON_SPEED_MULTIPLIER, label: 'a holder hands its surplus copy back' });
+
+    const gaveUp = eventsOf(leaver, 'giveUp:considered', (d) => d.appName === spareApp && d.giveUp && d.reason === 'SURPLUS');
+    expect(gaveUp, `node ${leaver} removed the app without giving it up as surplus`).to.have.lengthOf.at.least(1);
+    const stayed = HOLDERS.filter((i) => i !== leaver);
+    expect(await Promise.all(stayed.map((i) => running(i, spareApp))), 'the other copies keep running').to.deep.equal([true, true]);
+    const gone = getSubnetConfig().nodeIp(leaver + 1);
+    await waitFor(async () => {
+      const rows = await dbClient(4).getAppLocations(spareApp);
+      return rows.length === 2 && !rows.some((row) => row.ip.split(':')[0] === gone);
+    }, { timeout: 60000, interval: 1000, label: 'the other node holds the two copies left' });
   });
 });

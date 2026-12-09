@@ -40,6 +40,8 @@ function classifyVerificationError(error) {
         return { ttlMs: 3 * FluxCacheManager.oneHour, reason: 'Server error (5xx)' };
       case 'auth_unavailable':
         return { ttlMs: 2 * FluxCacheManager.oneHour, reason: 'Temporary service issue' };
+      case 'invalid_reply':
+        return { ttlMs: FluxCacheManager.oneHour, reason: 'The registry answered with something other than what was asked for' };
       // Permanent errors - longer cache
       case 'invalid_format':
       case 'unsupported_architecture':

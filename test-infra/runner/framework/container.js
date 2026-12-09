@@ -279,6 +279,23 @@ export async function getAppContainerId(container, appName, componentName) {
   return id === '' ? null : id;
 }
 
+// Where an app container's mount at `destination` comes from on the node; '' when
+// nothing is mounted there.
+export async function appMountSource(container, appName, componentName, destination) {
+  const { stdout } = await execInContainer(container,
+    `docker inspect --format '{{range .Mounts}}{{if eq .Destination "${destination}"}}{{.Source}}{{end}}{{end}}' ${appContainerName(appName, componentName)}`,
+  );
+  return stdout.trim();
+}
+
+// A version 3 app's one container, named for the app alone: its docker id, or null
+// when it is absent.
+export async function getLegacyAppContainerId(container, appName) {
+  const { stdout } = await execInContainer(container, `docker inspect --format '{{.Id}}' flux${appName} 2>/dev/null || echo ""`);
+  const id = stdout.trim();
+  return id === '' ? null : id;
+}
+
 // the actual exit code the reconciler reads from Docker (null if container absent)
 export async function getAppContainerExitCode(container, appName, componentName) {
   const { stdout } = await execInContainer(container,
@@ -382,13 +399,21 @@ export async function setNodeApiPort(container, apiPort, { upnp = true } = {}) {
   if (r.exitCode !== 0) throw new Error(`setNodeApiPort: could not set apiport ${apiPort} and upnp ${upnp}: ${r.output}`);
 }
 
-export async function getContainerImageDigest(container, appName, componentName) {
-  const containerName = `flux${componentName}_${appName}`;
-  const { stdout } = await execInContainer(container,
-    `docker image inspect $(docker inspect --format '{{.Image}}' ${containerName}) --format '{{index .RepoDigests 0}}'`,
+// Whether an app container runs the image a reference names, as the node's docker
+// sees it: the classic image store gives the container the image's config digest,
+// the containerd store the platform manifest it was created from, and an image
+// pulled by that manifest's digest has the manifest as its id.
+export async function containerRunsImage(container, appName, componentName, reference) {
+  const containerName = appContainerName(appName, componentName);
+  const ran = await execInContainer(container,
+    `docker inspect --format '{{.Image}} {{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.Digest}}{{end}}' ${containerName}`,
   );
-  const match = stdout.trim().match(/@(sha256:[a-f0-9]+)$/);
-  return match ? match[1] : null;
+  if (ran.exitCode !== 0) throw new Error(`containerRunsImage: ${containerName}: ${ran.output}`);
+  const [imageId, platformManifest] = ran.stdout.trim().split(/\s+/);
+  const named = await execInContainer(container, `docker image inspect --format '{{.Id}}' ${reference}`);
+  if (named.exitCode !== 0) return false;
+  const referenceId = named.stdout.trim();
+  return referenceId === imageId || (platformManifest !== undefined && referenceId === platformManifest);
 }
 
 // A graceful system shutdown of one node's FluxOS, as systemd performs it: the

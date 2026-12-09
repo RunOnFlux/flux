@@ -2,17 +2,22 @@
 process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 
 const sinon = require('sinon');
-const { globalState } = require('./fixtures/globalState');
 const { expect } = require('chai');
 const proxyquire = require('proxyquire').noCallThru();
 
-// Create all stubs upfront
+const ImageMatch = Object.freeze({ SAME: 'same', DIFFERENT: 'different', ABSENT: 'absent' });
+const SoftRedeployOutcome = Object.freeze({
+  REDEPLOYED: 'redeployed', UNCHANGED: 'unchanged', NOT_STARTED: 'notStarted', FAILED: 'failed',
+});
+
 const dockerServiceStub = {
   dockerListContainers: sinon.stub(),
   dockerListImages: sinon.stub(),
-  dockerContainerInspect: sinon.stub(),
   getDockerContainer: sinon.stub(),
+  appDockerImageRemove: sinon.stub(),
   getAppIdentifier: sinon.stub(),
+  containerImageMatch: sinon.stub(),
+  ImageMatch,
 };
 
 const appQueryServiceStub = {
@@ -21,7 +26,8 @@ const appQueryServiceStub = {
 };
 
 const advancedWorkflowsStub = {
-  softRedeploy: sinon.stub(),
+  softRedeployOntoTaggedImages: sinon.stub(),
+  SoftRedeployOutcome,
 };
 
 const registryCredentialHelperStub = {
@@ -32,10 +38,6 @@ const serviceHelperStub = {
   delay: sinon.stub().resolves(),
 };
 
-// The real module. tests/init.js resets it before every test, so the isolation a
-// hand-written object was buying is already there without the divergence.
-const globalStateStub = globalState;
-
 const logStub = {
   info: sinon.stub(),
   warn: sinon.stub(),
@@ -43,7 +45,6 @@ const logStub = {
   debug: sinon.stub(),
 };
 
-// Mock ImageVerifier class
 let mockVerifierParseError = false;
 let mockVerifierError = false;
 let mockVerifierErrorDetail = '';
@@ -66,7 +67,6 @@ class MockImageVerifier {
   }
 }
 
-// Load module with stubs using noCallThru
 const imageUpdateService = proxyquire('../../ZelBack/src/services/imageUpdateService', {
   '../lib/log': logStub,
   './dockerService': dockerServiceStub,
@@ -75,35 +75,19 @@ const imageUpdateService = proxyquire('../../ZelBack/src/services/imageUpdateSer
   './utils/registryCredentialHelper': registryCredentialHelperStub,
   './utils/imageVerifier': { ImageVerifier: MockImageVerifier },
   './serviceHelper': serviceHelperStub,
-  './utils/globalState': globalStateStub,
 });
 
 describe('imageUpdateService tests', () => {
   beforeEach(() => {
-    // Reset all stubs
-    dockerServiceStub.dockerListContainers.reset();
-    dockerServiceStub.dockerListImages.reset();
-    dockerServiceStub.dockerContainerInspect.reset();
-    dockerServiceStub.getDockerContainer.reset();
-    dockerServiceStub.getAppIdentifier.reset();
-
+    Object.values(dockerServiceStub).forEach((stub) => stub.reset?.());
     appQueryServiceStub.installedApps.reset();
     appQueryServiceStub.decryptEnterpriseApps.reset();
-    // Configure decryptEnterpriseApps to pass through apps unchanged by default
     appQueryServiceStub.decryptEnterpriseApps.callsFake(async (apps) => ({ readable: apps, unreadable: [], inPlace: apps }));
-
-    advancedWorkflowsStub.softRedeploy.reset();
-
+    advancedWorkflowsStub.softRedeployOntoTaggedImages.reset();
     registryCredentialHelperStub.getCredentials.reset();
-
     serviceHelperStub.delay.reset();
+    Object.values(logStub).forEach((stub) => stub.reset());
 
-    logStub.info.reset();
-    logStub.warn.reset();
-    logStub.error.reset();
-    logStub.debug.reset();
-
-    // Reset mock verifier state
     mockVerifierParseError = false;
     mockVerifierError = false;
     mockVerifierErrorDetail = '';
@@ -194,68 +178,6 @@ describe('imageUpdateService tests', () => {
     });
   });
 
-  describe('getLocalImageDigest tests', () => {
-    it('should return digest when container and image exist', async () => {
-      const containerInfo = { Image: 'sha256:imageId123' };
-      const images = [
-        {
-          Id: 'sha256:imageId123',
-          RepoDigests: ['nginx@sha256:abc123def456'],
-        },
-      ];
-
-      dockerServiceStub.dockerContainerInspect.resolves(containerInfo);
-      dockerServiceStub.dockerListImages.resolves(images);
-
-      const result = await imageUpdateService.getLocalImageDigest('fluxMyApp');
-
-      expect(result).to.equal('sha256:abc123def456');
-    });
-
-    it('should return null when container not found', async () => {
-      dockerServiceStub.dockerContainerInspect.rejects(new Error('Container not found'));
-
-      const result = await imageUpdateService.getLocalImageDigest('fluxMissingApp');
-
-      expect(result).to.equal(null);
-    });
-
-    it('should return null when container has no image', async () => {
-      dockerServiceStub.dockerContainerInspect.resolves({ Image: null });
-
-      const result = await imageUpdateService.getLocalImageDigest('fluxMyApp');
-
-      expect(result).to.equal(null);
-    });
-
-    it('should return null when image not found in local images', async () => {
-      const containerInfo = { Image: 'sha256:imageId123' };
-      const images = [
-        { Id: 'sha256:differentImage', RepoDigests: ['other@sha256:xyz'] },
-      ];
-
-      dockerServiceStub.dockerContainerInspect.resolves(containerInfo);
-      dockerServiceStub.dockerListImages.resolves(images);
-
-      const result = await imageUpdateService.getLocalImageDigest('fluxMyApp');
-
-      expect(result).to.equal(null);
-    });
-
-    it('should return null when RepoDigests is empty', async () => {
-      const containerInfo = { Image: 'sha256:imageId123' };
-      const images = [
-        { Id: 'sha256:imageId123', RepoDigests: [] },
-      ];
-
-      dockerServiceStub.dockerContainerInspect.resolves(containerInfo);
-      dockerServiceStub.dockerListImages.resolves(images);
-
-      const result = await imageUpdateService.getLocalImageDigest('fluxMyApp');
-
-      expect(result).to.equal(null);
-    });
-  });
 
   describe('getRemoteManifestDigest tests', () => {
     it('should return digest for public image without auth', async () => {
@@ -276,200 +198,211 @@ describe('imageUpdateService tests', () => {
     });
 
     it('should get credentials for authenticated repos', async () => {
-      registryCredentialHelperStub.getCredentials.resolves({
-        username: 'user',
-        password: 'pass',
-      });
+      registryCredentialHelperStub.getCredentials.resolves({ username: 'user', password: 'pass' });
       mockDigestToReturn = 'sha256:auth123';
 
-      const result = await imageUpdateService.getRemoteManifestDigest(
-        'private/image:v1',
-        'encrypted_auth',
-        7,
-        'privateApp',
-      );
+      const result = await imageUpdateService.getRemoteManifestDigest('private/image:v1', 'encrypted_auth', 7, 'privateApp');
 
       expect(result).to.deep.equal({ error: null, digest: 'sha256:auth123' });
-      sinon.assert.calledOnce(registryCredentialHelperStub.getCredentials);
-      sinon.assert.calledWith(
-        registryCredentialHelperStub.getCredentials,
-        'private/image:v1',
-        'encrypted_auth',
-        7,
-        'privateApp',
-      );
+      sinon.assert.calledOnceWithExactly(registryCredentialHelperStub.getCredentials, 'private/image:v1', 'encrypted_auth', 7, 'privateApp');
     });
 
     it('should return null when credentials fail', async () => {
       registryCredentialHelperStub.getCredentials.rejects(new Error('Decryption failed'));
 
-      const result = await imageUpdateService.getRemoteManifestDigest(
-        'private/image:v1',
-        'bad_auth',
-        7,
-        'privateApp',
-      );
+      const result = await imageUpdateService.getRemoteManifestDigest('private/image:v1', 'bad_auth', 7, 'privateApp');
 
       expect(result).to.deep.equal({ error: 'credentials_failed', digest: null });
+    });
+
+    it('reports a rate limit as one', async () => {
+      mockVerifierError = true;
+      mockVerifierErrorMeta = { errorType: 'rate_limit' };
+
+      const result = await imageUpdateService.getRemoteManifestDigest('nginx:latest', null, 4, 'testApp');
+
+      expect(result).to.deep.equal({ error: 'rate_limited', digest: null });
+    });
+  });
+
+  describe('digestReference tests', () => {
+    const digest = `sha256:${'a'.repeat(64)}`;
+
+    it('replaces the tag of a Docker Hub image', () => {
+      expect(imageUpdateService.digestReference('nginx:latest', digest)).to.equal(`nginx@${digest}`);
+    });
+
+    it('keeps a registry host with a port', () => {
+      expect(imageUpdateService.digestReference('fluxregistry:5000/team/app:v1', digest)).to.equal(`fluxregistry:5000/team/app@${digest}`);
+    });
+
+    it('takes an untagged repository as it is', () => {
+      expect(imageUpdateService.digestReference('fluxregistry:5000/team/app', digest)).to.equal(`fluxregistry:5000/team/app@${digest}`);
+    });
+
+    it('replaces a pinned digest', () => {
+      expect(imageUpdateService.digestReference(`runonflux/game@sha256:${'b'.repeat(64)}`, digest)).to.equal(`runonflux/game@${digest}`);
     });
   });
 
   describe('checkAppForUpdates tests', () => {
+    const remote = `sha256:${'d'.repeat(64)}`;
+
     beforeEach(() => {
       dockerServiceStub.getAppIdentifier.callsFake((name) => `flux${name}`);
+      mockDigestToReturn = remote;
     });
 
-    it('should detect update needed for v1-v3 app', async () => {
-      const appSpec = {
-        name: 'TestApp',
-        version: 3,
-        repotag: 'nginx:latest',
-        repoauth: null,
-      };
+    it('asks docker whether the container runs the image the tag\'s digest names', async () => {
+      dockerServiceStub.containerImageMatch.resolves(ImageMatch.SAME);
 
-      // Mock local digest - use valid hex for sha256
-      const localDigest = 'sha256:abc123def456abc123def456abc123def456abc123def456abc123def456abcd';
-      const remoteDigest = 'sha256:fed987cba654fed987cba654fed987cba654fed987cba654fed987cba654fedc';
+      await imageUpdateService.checkAppForUpdates({
+        name: 'TestApp', version: 3, repotag: 'nginx:latest', repoauth: null,
+      });
 
-      dockerServiceStub.dockerContainerInspect.resolves({ Image: 'sha256:local123' });
-      dockerServiceStub.dockerListImages.resolves([
-        { Id: 'sha256:local123', RepoDigests: [`nginx@${localDigest}`] },
-      ]);
+      sinon.assert.calledOnceWithExactly(dockerServiceStub.containerImageMatch, 'fluxTestApp', `nginx@${remote}`);
+    });
 
-      // Mock remote digest (different from local)
-      mockDigestToReturn = remoteDigest;
+    it('finds nothing to do when the container runs that image', async () => {
+      dockerServiceStub.containerImageMatch.resolves(ImageMatch.SAME);
 
-      const result = await imageUpdateService.checkAppForUpdates(appSpec);
+      const result = await imageUpdateService.checkAppForUpdates({
+        name: 'GameApp', version: 8, compose: [{ name: 'game', repotag: 'runonflux/game-server:latest', repoauth: null }],
+      });
+
+      expect(result).to.deep.equal({ needsUpdate: false, components: [], rateLimited: false });
+    });
+
+    it('finds an update when no local image has the digest', async () => {
+      dockerServiceStub.containerImageMatch.resolves(ImageMatch.ABSENT);
+
+      const result = await imageUpdateService.checkAppForUpdates({
+        name: 'TestApp', version: 3, repotag: 'nginx:latest', repoauth: null,
+      });
 
       expect(result.needsUpdate).to.equal(true);
-      expect(result.components).to.have.lengthOf(1);
-      expect(result.components[0].name).to.equal('TestApp');
-      expect(result.components[0].localDigest).to.equal(localDigest);
-      expect(result.components[0].remoteDigest).to.equal(remoteDigest);
+      expect(result.components).to.deep.equal([{ name: 'TestApp', repotag: 'nginx:latest', remoteDigest: remote }]);
     });
 
-    it('should not detect update when digests match for v1-v3 app', async () => {
-      const appSpec = {
-        name: 'TestApp',
-        version: 3,
-        repotag: 'nginx:latest',
-        repoauth: null,
-      };
+    it('finds an update when the digest names an image other than the one running', async () => {
+      dockerServiceStub.containerImageMatch.resolves(ImageMatch.DIFFERENT);
 
-      const sameDigest = 'sha256:abc123def456abc123def456abc123def456abc123def456abc123def456abcd';
+      const result = await imageUpdateService.checkAppForUpdates({
+        name: 'TestApp', version: 8, compose: [{ name: 'web', repotag: 'runonflux/game:latest', repoauth: null }],
+      });
 
-      dockerServiceStub.dockerContainerInspect.resolves({ Image: 'sha256:local123' });
-      dockerServiceStub.dockerListImages.resolves([
-        { Id: 'sha256:local123', RepoDigests: [`nginx@${sameDigest}`] },
-      ]);
-
-      mockDigestToReturn = sameDigest;
-
-      const result = await imageUpdateService.checkAppForUpdates(appSpec);
-
-      expect(result.needsUpdate).to.equal(false);
-      expect(result.components).to.have.lengthOf(0);
+      expect(result.components).to.deep.equal([{ name: 'web', repotag: 'runonflux/game:latest', remoteDigest: remote }]);
     });
 
-    it('should check all components for v4+ compose app', async () => {
-      const appSpec = {
+    it('checks every component of a composed app, each against its own container', async () => {
+      dockerServiceStub.containerImageMatch.withArgs('fluxweb_ComposedApp').resolves(ImageMatch.ABSENT);
+      dockerServiceStub.containerImageMatch.withArgs('fluxapi_ComposedApp').resolves(ImageMatch.SAME);
+
+      const result = await imageUpdateService.checkAppForUpdates({
         name: 'ComposedApp',
         version: 4,
         compose: [
           { name: 'web', repotag: 'nginx:latest', repoauth: null },
           { name: 'api', repotag: 'node:18', repoauth: null },
         ],
-      };
+      });
 
-      const webLocalDigest = 'sha256:111111111111111111111111111111111111111111111111111111111111aaaa';
-      const webRemoteDigest = 'sha256:222222222222222222222222222222222222222222222222222222222222bbbb';
-      const apiDigest = 'sha256:333333333333333333333333333333333333333333333333333333333333cccc';
+      expect(result.components.map((component) => component.name)).to.deep.equal(['web']);
+      sinon.assert.calledWith(dockerServiceStub.containerImageMatch, 'fluxapi_ComposedApp', `node@${remote}`);
+    });
 
-      // Mock local digests - both containers exist
-      dockerServiceStub.dockerContainerInspect
-        .onFirstCall().resolves({ Image: 'sha256:webImage' })
-        .onSecondCall().resolves({ Image: 'sha256:apiImage' });
+    it('skips a container docker cannot compare', async () => {
+      dockerServiceStub.containerImageMatch.rejects(new Error('Container fluxTestApp not found'));
 
-      dockerServiceStub.dockerListImages.resolves([
-        { Id: 'sha256:webImage', RepoDigests: [`nginx@${webLocalDigest}`] },
-        { Id: 'sha256:apiImage', RepoDigests: [`node@${apiDigest}`] },
-      ]);
+      const result = await imageUpdateService.checkAppForUpdates({
+        name: 'TestApp', version: 3, repotag: 'nginx:latest', repoauth: null,
+      });
 
-      // Mock remote digests - web has update (different), api stays same
-      mockDigestToReturn = webRemoteDigest;
+      expect(result.needsUpdate).to.equal(false);
+    });
 
-      const result = await imageUpdateService.checkAppForUpdates(appSpec);
+    it('asks docker nothing when the registry gives no digest', async () => {
+      mockDigestToReturn = null;
 
-      expect(result.needsUpdate).to.equal(true);
-      expect(result.components.length).to.be.at.least(1);
-      expect(result.components[0].name).to.equal('web');
+      const result = await imageUpdateService.checkAppForUpdates({
+        name: 'TestApp', version: 3, repotag: 'nginx:latest', repoauth: null,
+      });
+
+      expect(result.needsUpdate).to.equal(false);
+      sinon.assert.notCalled(dockerServiceStub.containerImageMatch);
+    });
+
+    it('ends at a rate limit', async () => {
+      mockVerifierError = true;
+      mockVerifierErrorMeta = { errorType: 'rate_limit' };
+
+      const result = await imageUpdateService.checkAppForUpdates({
+        name: 'ComposedApp', version: 4, compose: [{ name: 'web', repotag: 'nginx:latest' }, { name: 'api', repotag: 'node:18' }],
+      });
+
+      expect(result.rateLimited).to.equal(true);
+      sinon.assert.notCalled(dockerServiceStub.containerImageMatch);
     });
 
     it('should skip app with no compose array for v4+', async () => {
-      const appSpec = {
-        name: 'BrokenApp',
-        version: 4,
-        compose: null,
-      };
-
-      const result = await imageUpdateService.checkAppForUpdates(appSpec);
+      const result = await imageUpdateService.checkAppForUpdates({ name: 'BrokenApp', version: 4, compose: null });
 
       expect(result.needsUpdate).to.equal(false);
       sinon.assert.calledOnce(logStub.warn);
     });
-
-    it('should skip component when local digest cannot be retrieved', async () => {
-      const appSpec = {
-        name: 'TestApp',
-        version: 3,
-        repotag: 'nginx:latest',
-        repoauth: null,
-      };
-
-      dockerServiceStub.dockerContainerInspect.rejects(new Error('Container not found'));
-
-      const result = await imageUpdateService.checkAppForUpdates(appSpec);
-
-      expect(result.needsUpdate).to.equal(false);
-    });
   });
 
   describe('triggerAppUpdate tests', () => {
-    it('should call softRedeploy when no operation in progress', async () => {
-      const appSpec = { name: 'TestApp', version: 3 };
+    const appSpec = { name: 'TestApp', version: 3 };
 
-      advancedWorkflowsStub.softRedeploy.resolves(true);
+    it('redeploys onto the images the tags name', async () => {
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.REDEPLOYED);
 
       const result = await imageUpdateService.triggerAppUpdate(appSpec);
 
       expect(result).to.equal(true);
-      sinon.assert.calledOnce(advancedWorkflowsStub.softRedeploy);
-      sinon.assert.calledWith(advancedWorkflowsStub.softRedeploy, appSpec, null, { wait: false });
+      sinon.assert.calledOnceWithExactly(advancedWorkflowsStub.softRedeployOntoTaggedImages, appSpec.name);
+    });
+
+    it('counts nothing redeployed when the pulled images are the ones running', async () => {
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.UNCHANGED);
+
+      expect(await imageUpdateService.triggerAppUpdate(appSpec)).to.equal(false);
+    });
+
+    it('counts a redeploy whose teardown failed, which took the app down', async () => {
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.FAILED);
+
+      expect(await imageUpdateService.triggerAppUpdate(appSpec)).to.equal(true);
+    });
+
+    it('counts nothing redeployed when an image could not be had and the app was left as it was', async () => {
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.NOT_STARTED);
+
+      expect(await imageUpdateService.triggerAppUpdate(appSpec)).to.equal(false);
     });
 
     it('leaves an app another operation holds for the next check', async () => {
-      const appSpec = { name: 'TestApp', version: 3 };
-      advancedWorkflowsStub.softRedeploy.resolves(false);
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(null);
 
-      const result = await imageUpdateService.triggerAppUpdate(appSpec);
-
-      expect(result).to.equal(false);
-      sinon.assert.calledWith(advancedWorkflowsStub.softRedeploy, appSpec, null, { wait: false });
+      expect(await imageUpdateService.triggerAppUpdate(appSpec)).to.equal(false);
     });
 
-    it('should return false and log error when softRedeploy throws', async () => {
-      const appSpec = { name: 'TestApp', version: 3 };
-      advancedWorkflowsStub.softRedeploy.rejects(new Error('Redeploy failed'));
+    it('should return false and log error when the redeploy throws', async () => {
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.rejects(new Error('Redeploy failed'));
 
-      const result = await imageUpdateService.triggerAppUpdate(appSpec);
-
-      expect(result).to.equal(false);
+      expect(await imageUpdateService.triggerAppUpdate(appSpec)).to.equal(false);
       sinon.assert.calledOnce(logStub.error);
     });
   });
 
   describe('checkForImageUpdates tests', () => {
-    it('should process all installed apps', async () => {
+    beforeEach(() => {
+      dockerServiceStub.getAppIdentifier.callsFake((name) => `flux${name}`);
+      mockDigestToReturn = `sha256:${'e'.repeat(64)}`;
+    });
+
+    it('redeploys only the apps whose tag names another image', async () => {
       appQueryServiceStub.installedApps.resolves({
         status: 'success',
         data: [
@@ -477,31 +410,23 @@ describe('imageUpdateService tests', () => {
           { name: 'App2', version: 3, repotag: 'redis:latest' },
         ],
       });
-
-      dockerServiceStub.getAppIdentifier.callsFake((name) => `flux${name}`);
-      dockerServiceStub.dockerContainerInspect.resolves({ Image: 'sha256:img' });
-      dockerServiceStub.dockerListImages.resolves([
-        { Id: 'sha256:img', RepoDigests: ['repo@sha256:same'] },
-      ]);
-      mockDigestToReturn = 'sha256:same';
+      dockerServiceStub.containerImageMatch.withArgs('fluxApp1').resolves(ImageMatch.SAME);
+      dockerServiceStub.containerImageMatch.withArgs('fluxApp2').resolves(ImageMatch.ABSENT);
+      advancedWorkflowsStub.softRedeployOntoTaggedImages.resolves(SoftRedeployOutcome.REDEPLOYED);
 
       await imageUpdateService.checkForImageUpdates();
 
-      sinon.assert.calledOnce(appQueryServiceStub.installedApps);
-      sinon.assert.calledWith(logStub.info, sinon.match(/Checking 2 installed apps/));
+      sinon.assert.calledOnce(advancedWorkflowsStub.softRedeployOntoTaggedImages);
+      expect(advancedWorkflowsStub.softRedeployOntoTaggedImages.firstCall.args[0]).to.equal('App2');
     });
 
     it('should handle installedApps error gracefully', async () => {
-      appQueryServiceStub.installedApps.resolves({
-        status: 'error',
-        data: 'Database error',
-      });
+      appQueryServiceStub.installedApps.resolves({ status: 'error', data: 'Database error' });
 
       await imageUpdateService.checkForImageUpdates();
 
       sinon.assert.calledWith(logStub.warn, 'Could not get installed apps list');
     });
-
   });
 
   describe('startImageUpdateService and stopImageUpdateService tests', () => {

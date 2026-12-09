@@ -357,6 +357,119 @@ describe('dockerService tests', () => {
     });
   });
 
+  describe('containerImageMatch tests', () => {
+    // nginx:1.27-alpine as docker reports it: the index, its linux/amd64 manifest
+    // and that image's config digest, which is the image id on the classic store;
+    // the rest stand for any other manifest or image.
+    const INDEX = 'sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10';
+    const AMD64_MANIFEST = 'sha256:62223d644fa234c3a1cc785ee14242ec47a77364226f1c811d2f669f96dc2ac8';
+    const ARM64_MANIFEST = `sha256:${'a'.repeat(64)}`;
+    const CONFIG = 'sha256:6769dc3a703c719c1d2756bda113659be28ae16cf0da58dd5fd823d6b9a050ea';
+    const OTHER = `sha256:${'b'.repeat(64)}`;
+    const REPUBLISHED_INDEX = `sha256:${'c'.repeat(64)}`;
+
+    // classic: no manifest descriptor, the image id is the config digest
+    const classicContainer = { ...inspectResponse, Image: CONFIG, ImageManifestDescriptor: undefined };
+    // containerd: the image id is the index it was pulled by, and the descriptor
+    // names the platform manifest the container was created from
+    const containerdContainer = {
+      ...inspectResponse,
+      Image: INDEX,
+      ImageManifestDescriptor: {
+        mediaType: 'application/vnd.oci.image.manifest.v1+json', digest: AMD64_MANIFEST, size: 2575, platform: { architecture: 'amd64', os: 'linux' },
+      },
+    };
+    const manifestEntry = (id) => ({ ID: id, Kind: 'image', Available: true });
+
+    // every docker client shares the modem's prototype: the request docker receives
+    const modem = Object.getPrototypeOf(new Dockerode().modem);
+
+    function stubDocker(container, image) {
+      sinon.stub(Dockerode.prototype, 'listContainers').resolves([websiteContainer]);
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves(container);
+      return sinon.stub(modem, 'dial').callsFake((opts, callback) => {
+        if (image instanceof Error) callback(image);
+        else callback(null, image);
+      });
+    }
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('asks docker for the image the reference names, with its manifests', async () => {
+      const dial = stubDocker(classicContainer, { Id: CONFIG, Manifests: [] });
+
+      await dockerService.containerImageMatch('website', `nginx@${INDEX}`);
+
+      const [request] = dial.firstCall.args;
+      expect(request).to.include({ path: `/images/nginx@${INDEX}/json?`, method: 'GET' });
+      expect(request.options).to.deep.equal({ manifests: true });
+    });
+
+    it('the request carries the manifests query to docker', async () => {
+      const dial = stubDocker(classicContainer, { Id: CONFIG, Manifests: [] });
+
+      await dockerService.containerImageMatch('website', `nginx@${INDEX}`);
+
+      // docker-modem adds a request's options as its query only to a path that has one
+      const [request] = dial.firstCall.args;
+      const built = new Dockerode().modem.buildQuerystring(request.options);
+      expect(request.path.endsWith('?'), 'a path without "?" drops the query').to.equal(true);
+      expect(built).to.equal('manifests=true');
+    });
+
+    it('classic store: the same image id is the same image, under whichever digest it was found', async () => {
+      stubDocker(classicContainer, { Id: CONFIG, Manifests: [] });
+
+      expect(await dockerService.containerImageMatch('website', `nginx@${INDEX}`)).to.equal(dockerService.ImageMatch.SAME);
+    });
+
+    it('classic store: another image id is another image', async () => {
+      stubDocker(classicContainer, { Id: OTHER, Manifests: [] });
+
+      expect(await dockerService.containerImageMatch('website', 'nginx:1.27-alpine')).to.equal(dockerService.ImageMatch.DIFFERENT);
+    });
+
+    it('containerd store: an index republished around the platform manifest the container runs is the same image', async () => {
+      stubDocker(containerdContainer, { Id: REPUBLISHED_INDEX, Manifests: [manifestEntry(ARM64_MANIFEST), manifestEntry(AMD64_MANIFEST)] });
+
+      expect(await dockerService.containerImageMatch('website', `nginx@${REPUBLISHED_INDEX}`)).to.equal(dockerService.ImageMatch.SAME);
+    });
+
+    it('containerd store: the image pulled by the platform manifest itself is the same image', async () => {
+      stubDocker(containerdContainer, { Id: AMD64_MANIFEST, Manifests: [manifestEntry(AMD64_MANIFEST)] });
+
+      expect(await dockerService.containerImageMatch('website', `nginx@${AMD64_MANIFEST}`)).to.equal(dockerService.ImageMatch.SAME);
+    });
+
+    it('containerd store: an image whose manifests do not hold the platform manifest is another image', async () => {
+      stubDocker(containerdContainer, { Id: OTHER, Manifests: [manifestEntry(ARM64_MANIFEST)] });
+
+      expect(await dockerService.containerImageMatch('website', 'nginx:1.27-alpine')).to.equal(dockerService.ImageMatch.DIFFERENT);
+    });
+
+    it('no local image answering to the reference is absent', async () => {
+      stubDocker(containerdContainer, Object.assign(new Error('(HTTP code 404) no such image'), { statusCode: 404 }));
+
+      expect(await dockerService.containerImageMatch('website', `nginx@${OTHER}`)).to.equal(dockerService.ImageMatch.ABSENT);
+    });
+
+    it('a failure other than a missing image is thrown', async () => {
+      stubDocker(classicContainer, Object.assign(new Error('(HTTP code 500) server error'), { statusCode: 500 }));
+
+      await expect(dockerService.containerImageMatch('website', 'nginx:1.27-alpine')).to.eventually.be.rejectedWith('server error');
+    });
+
+    it('a container that is not there is thrown', async () => {
+      sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
+
+      const error = await dockerService.containerImageMatch('website', 'nginx:1.27-alpine').then(() => null, (e) => e);
+
+      expect(dockerService.isContainerNotFound(error)).to.equal(true);
+    });
+  });
+
   describe('isContainerNotFound tests', () => {
     it('recognises the lookup finding no container', async () => {
       sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
@@ -2451,6 +2564,17 @@ describe('dockerService tests', () => {
       const { requestLine, settled, ms } = await expireAndSettle(dockerService.imageExists('org/web:1'));
 
       expect(requestLine).to.match(/^GET \/images\/org\/web:1\/json/);
+      expect(settled).to.be.an('error');
+      expect(ms).to.equal(PROBE);
+    });
+
+    it('ends an image inspect with its manifests at the read deadline', async () => {
+      stubContainerListing();
+      sinon.stub(Dockerode.Container.prototype, 'inspect').resolves({ Image: 'sha256:running' });
+
+      const { requestLine, settled, ms } = await expireAndSettle(dockerService.containerImageMatch('website', 'org/web:1'));
+
+      expect(requestLine).to.match(/^GET \/images\/org\/web:1\/json\?manifests=true /);
       expect(settled).to.be.an('error');
       expect(ms).to.equal(PROBE);
     });

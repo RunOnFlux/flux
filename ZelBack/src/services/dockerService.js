@@ -3,6 +3,7 @@ const fs = require('fs').promises;
 const tar = require('tar');
 const Docker = require('dockerode');
 const path = require('path');
+const { promisify } = require('util');
 const serviceHelper = require('./serviceHelper');
 const nodeSigner = require('./utils/nodeSigner');
 const pgpService = require('./pgpService');
@@ -265,11 +266,15 @@ async function dockerListContainers(all, limit, size, filter) {
 /**
  * Returns a list of images on the server.
  *
+ * @param {object} [options]
+ * @param {boolean} [options.manifests] Also list the manifests each image holds
+ *   (`Manifests`, on the containerd image store).
  * @returns {array} images list
  */
-async function dockerListImages() {
-  const containers = await docker.listImages({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-  return containers;
+async function dockerListImages({ manifests = false } = {}) {
+  const options = { abortSignal: deadline(PROBE_TIMEOUT_MS) };
+  if (manifests) options.manifests = true;
+  return docker.listImages(options);
 }
 
 /**
@@ -362,6 +367,61 @@ async function dockerContainerInspect(idOrName, options = {}) {
   // a sized inspect walks the container's filesystem, which takes as long as the disk does
   const response = await dockerContainer.inspect(options.size ? options : { ...options, abortSignal: deadline(PROBE_TIMEOUT_MS) });
   return response;
+}
+
+/**
+ * How a container's image compares with the local image a reference names.
+ */
+const ImageMatch = Object.freeze({
+  SAME: 'same',
+  DIFFERENT: 'different',
+  // no local image answers to the reference
+  ABSENT: 'absent',
+});
+
+/**
+ * Inspects an image with the platform manifests it holds. dockerode's image
+ * inspect sends no query, so this asks docker's modem for the route itself.
+ * @param {string} reference
+ * @returns {Promise<object>} docker's image inspect, with `Manifests` on the containerd store
+ */
+async function inspectImageWithManifests(reference) {
+  const dial = promisify(docker.modem.dial.bind(docker.modem));
+  return dial({
+    path: `/images/${reference}/json?`,
+    method: 'GET',
+    options: { manifests: true },
+    abortSignal: deadline(PROBE_TIMEOUT_MS),
+    statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
+  });
+}
+
+/**
+ * Whether a container runs the image a reference names, read from docker alone.
+ *
+ * On the classic image store an image is its config digest, and the container's
+ * image id is that digest, so one image pulled under several registry digests is
+ * one image. On the containerd store an image is the manifest it was pulled by,
+ * so the same image under a new index is another image; the container records the
+ * platform manifest it was created from, and every image holding that platform
+ * image lists it among its manifests.
+ * @param {string} containerName
+ * @param {string} reference `repo:tag` or `repo@sha256:...`
+ * @returns {Promise<string>} One of ImageMatch.
+ */
+async function containerImageMatch(containerName, reference) {
+  const container = await dockerContainerInspect(containerName);
+  let image;
+  try {
+    image = await inspectImageWithManifests(reference);
+  } catch (error) {
+    if (error.statusCode === 404) return ImageMatch.ABSENT;
+    throw error;
+  }
+  const platformManifest = container.ImageManifestDescriptor?.digest;
+  if (!platformManifest) return image.Id === container.Image ? ImageMatch.SAME : ImageMatch.DIFFERENT;
+  const manifests = (image.Manifests ?? []).map((manifest) => manifest.ID);
+  return image.Id === platformManifest || manifests.includes(platformManifest) ? ImageMatch.SAME : ImageMatch.DIFFERENT;
 }
 
 /**
@@ -2533,6 +2593,8 @@ module.exports = {
   dockerContainerChanges,
   dockerContainerExec,
   dockerContainerInspect,
+  ImageMatch,
+  containerImageMatch,
   dockerContainerLogs,
   dockerContainerLogsPolling,
   dockerContainerStats,

@@ -1,5 +1,6 @@
 import { MongoClient } from 'mongodb';
 import { getSubnetConfig } from './subnet-config.js';
+import { harnessNow } from './harness-clock.js';
 
 const MONGO_URL = process.env.MONGO_URL || `mongodb://${getSubnetConfig().mongo}:27017`;
 
@@ -621,7 +622,7 @@ export function dbClient(nodeNum) {
 
     async seedAppLocation({ name, ip, hash, broadcastedAt, runningSince }) {
       const globalDb = await db('appsGlobal');
-      const ts = broadcastedAt ?? Date.now();
+      const ts = broadcastedAt ?? harnessNow();
       await globalDb.collection('zelappslocation').insertOne({
         name,
         ip,
@@ -706,7 +707,7 @@ export function dbClient(nodeNum) {
 
     async seedInstallingLocation({ name, ip, broadcastedAt }) {
       const globalDb = await db('appsGlobal');
-      const ts = broadcastedAt ?? Date.now();
+      const ts = broadcastedAt ?? harnessNow();
       await globalDb.collection('appsinstallinglocations').insertOne({
         name,
         ip,
@@ -717,7 +718,7 @@ export function dbClient(nodeNum) {
 
     async seedInstallingError({ name, hash, ip, error, broadcastedAt }) {
       const globalDb = await db('appsGlobal');
-      const ts = broadcastedAt ?? Date.now();
+      const ts = broadcastedAt ?? harnessNow();
       await globalDb.collection('appsInstallingErrorsLocations').insertOne({
         name,
         hash,
