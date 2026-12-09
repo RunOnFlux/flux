@@ -7,8 +7,11 @@
  * The node's address moves under it, as an ISP's renumbering does: every connection it
  * holds dies, and fresh connections from the new address work. Its health monitor
  * diagnoses that wave as an IP change once five established connections have dropped
- * inside a minute, on a node past its first two minutes with peers, so the node peers
- * with five stub peers beside the real nodes. The move is made just after an
+ * inside a minute, so the node peers with five stub peers beside the real nodes. The
+ * monitor takes its steady state, without which it diagnoses nothing, at a connection
+ * made two minutes or more after the node's first: a production node's peers come and
+ * go, and here a sixth stub peer, which no node dials, dials the node until the
+ * monitor has taken it. The move is made just after an
  * availability check, so the next timed one is a full interval (60 s here) away, and
  * the node is to ask for its public IP inside half of it.
  */
@@ -24,7 +27,9 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const SUBJECT = 1;
-const STUB_PEERS = [3, 4, 5, 6, 7];
+const STUB_PEERS = [3, 4, 5, 6, 7, 8];
+// The stub peer that dials the node once the others are in place.
+const LATE_PEER = 8;
 // The health monitor's wave: this many established connections dropped inside a minute.
 const WAVE = 5;
 // Half the harness's availabilityCheckIntervalMs.
@@ -44,14 +49,22 @@ describe('a node whose connections fall away together', function () {
   before(async function () {
     this.timeout(STEADY_WITHIN_MS + 600000);
     env = await createTestEnv({
-      hookCtx: this, nodes: 8, stubPeers: STUB_PEERS, confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
+      hookCtx: this,
+      nodes: 9,
+      stubPeers: STUB_PEERS,
+      stubPeeredWith: { [LATE_PEER]: [] },
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     });
     await bootAndPeer(env);
     oldIp = node().ip;
     movedIp = oldIp.replace(/\.\d+$/, '.240');
-    await waitFor(async () => (await health())?.inSteadyState === true, {
-      timeout: STEADY_WITHIN_MS, interval: 5000, label: 'the node\'s health monitor in its steady state',
-    });
+    const late = env.stubPeerClients.get(LATE_PEER);
+    await waitFor(async () => {
+      if ((await health())?.inSteadyState === true) return true;
+      await late.closeLinks();
+      await late.dialLinks([`${oldIp}:16127`]);
+      return false;
+    }, { timeout: STEADY_WITHIN_MS, interval: 10000, label: 'the node\'s health monitor in its steady state' });
     const peers = (await node().getPeers()).data ?? [];
     expect(peers.length, 'fixture: the node holds enough connections for a wave').to.be.at.least(WAVE);
   });
