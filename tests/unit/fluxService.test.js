@@ -103,10 +103,10 @@ const labFluxService = proxyquire(
 );
 
 // fluxd's published directories laid out on this machine, as fluxd keeps them:
-// a chain with its three databases and a debug log, owned by this test's user.
-async function fluxdLayout() {
+// a chain with its databases (by default all three) and a debug log, owned by this test's user.
+async function fluxdLayout(databases = ['determ_zelnodes', 'chainstate', 'blocks']) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-layout-'));
-  await Promise.all(['determ_zelnodes', 'chainstate', 'blocks'].map((db) => fs.mkdir(path.join(dir, 'chain', db), { recursive: true })));
+  await Promise.all(databases.map((db) => fs.mkdir(path.join(dir, 'chain', db), { recursive: true })));
   await fs.mkdir(path.join(dir, 'log'));
   await fs.writeFile(path.join(dir, 'log', 'debug.log'), 'fluxd started\nfluxd synced\n');
   const real = await fs.realpath(dir);
@@ -4323,6 +4323,52 @@ describe('fluxService tests', () => {
         await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, generateResponse());
 
         sinon.assert.calledOnceWithExactly(chainTar, layout.realChain, ['determ_zelnodes', 'chainstate', 'blocks'], process.getuid());
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('a chain whose fluxnode state is in its chainstate streams its chainstate and blocks', async () => {
+      delete process.env.FLUXOS_API_SOCKET;
+      const layout = await fluxdLayout(['chainstate', 'blocks']);
+      try {
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
+        const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
+        await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
+        readFluxdDirs.resolves(layout.published);
+        daemonServiceUtils.buildFluxdClient.rejects(
+          Object.assign(new Error('no RPC port'), { code: daemonServiceUtils.FLUXD_RPC_PORT_UNPUBLISHED }),
+        );
+        sinon.stub(serviceHelper, 'dirInfo').resolves({ count: 0, size: 0 });
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+        const chainTar = sinon.stub(fluxdFiles, 'chainTar').throws(new Error('stop here'));
+
+        await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, generateResponse());
+
+        sinon.assert.calledOnceWithExactly(chainTar, layout.realChain, ['chainstate', 'blocks'], process.getuid());
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    it('a determ_zelnodes that is not fluxd\'s own directory refuses the stream', async () => {
+      delete process.env.FLUXOS_API_SOCKET;
+      const layout = await fluxdLayout(['chainstate', 'blocks']);
+      try {
+        await fs.symlink(os.tmpdir(), path.join(layout.realChain, 'determ_zelnodes'));
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
+        const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
+        await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
+        readFluxdDirs.resolves(layout.published);
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+        const chainTar = sinon.stub(fluxdFiles, 'chainTar').throws(new Error('stop here'));
+        const res = generateResponse();
+
+        await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, res);
+
+        expect(res.statusMessage).to.equal('Unable to find chain');
+        sinon.assert.calledWithExactly(res.status, 500);
+        sinon.assert.notCalled(chainTar);
       } finally {
         await layout.remove();
       }

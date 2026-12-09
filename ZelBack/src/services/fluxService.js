@@ -2245,29 +2245,31 @@ async function streamChain(req, res) {
     // never followed: FluxOS may read what fluxd may not.
     const fluxdOwns = (stats) => owner === null || (!stats.isSymbolicLink() && stats.uid === owner);
 
-    // the order can matter when doing the stream live, the level db's can be volatile
-    const folders = [
-      'determ_zelnodes',
-      'chainstate',
-      'blocks',
-    ];
-
-    const folderPromises = folders.map(async (f) => {
+    // A chain is its blocks and chainstate. A fluxd that keeps the fluxnode state apart from
+    // the chainstate keeps it in determ_zelnodes beside them; one that keeps it in the
+    // chainstate has none, and a determ_zelnodes there is still streamed when fluxd's own.
+    // The order can matter when doing the stream live, the level db's can be volatile.
+    const folderState = async (f) => {
       try {
         const stats = owner === null ? await fs.stat(path.join(base, f)) : await fs.lstat(path.join(base, f));
-        return stats.isDirectory() && fluxdOwns(stats);
-      } catch {
-        return false;
+        return stats.isDirectory() && fluxdOwns(stats) ? 'present' : 'refused';
+      } catch (error) {
+        return error.code === 'ENOENT' ? 'absent' : 'refused';
       }
-    });
+    };
 
-    const foldersExist = await Promise.all(folderPromises);
-    const chainExists = foldersExist.every((x) => x);
+    const [nodeState, chainstate, blocks] = await Promise.all(
+      ['determ_zelnodes', 'chainstate', 'blocks'].map(folderState),
+    );
 
-    if (!chainExists) {
+    if (nodeState === 'refused' || chainstate !== 'present' || blocks !== 'present') {
       safeSetResponseStatus(res, 500, 'Unable to find chain');
       return;
     }
+
+    const folders = nodeState === 'present'
+      ? ['determ_zelnodes', 'chainstate', 'blocks']
+      : ['chainstate', 'blocks'];
 
     let fluxdRunning = null;
     let compress = false;
