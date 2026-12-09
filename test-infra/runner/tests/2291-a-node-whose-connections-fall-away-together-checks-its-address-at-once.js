@@ -7,10 +7,10 @@
  * The node's address moves under it, as an ISP's renumbering does: every connection it
  * holds dies, and fresh connections from the new address work. Its health monitor
  * diagnoses that wave as an IP change once five established connections have dropped
- * inside a minute, so the node peers with five stub peers beside the real nodes. The
+ * inside a minute, so the node peers with four stub peers beside the real nodes. The
  * monitor takes its steady state, without which it diagnoses nothing, at a connection
  * made two minutes or more after the node's first: a production node's peers come and
- * go, and here a sixth stub peer, which no node dials, dials the node until the
+ * go, and here a fifth stub peer, which no node dials, dials the node until the
  * monitor has taken it. The diagnosis then tells an IP change from a network loss by
  * connecting afresh to listed nodes the node holds no connection with, drawn from the
  * list at random; a production list is mostly such nodes, and here eight bystander
@@ -31,9 +31,9 @@ import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-kn
 
 const SUBJECT = 1;
 // The stub peer that dials the node once the others are in place.
-const LATE_PEER = 8;
-const BYSTANDERS = [9, 10, 11, 12, 13, 14, 15, 16];
-const STUB_PEERS = [3, 4, 5, 6, 7, LATE_PEER, ...BYSTANDERS];
+const LATE_PEER = 7;
+const BYSTANDERS = [8, 9, 10, 11, 12, 13, 14, 15];
+const STUB_PEERS = [3, 4, 5, 6, LATE_PEER, ...BYSTANDERS];
 // The health monitor's wave: this many established connections dropped inside a minute.
 const WAVE = 5;
 // Half the harness's availabilityCheckIntervalMs.
@@ -54,7 +54,7 @@ describe('a node whose connections fall away together', function () {
     this.timeout(STEADY_WITHIN_MS + 600000);
     env = await createTestEnv({
       hookCtx: this,
-      nodes: 17,
+      nodes: 16,
       stubPeers: STUB_PEERS,
       stubPeeredWith: Object.fromEntries([LATE_PEER, ...BYSTANDERS].map((i) => [i, []])),
       confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
