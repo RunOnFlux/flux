@@ -27,6 +27,7 @@ const primaryRole = require('../../ZelBack/src/services/appLifecycle/primaryRole
 const primaryRoleChanges = require('../../ZelBack/src/services/appLifecycle/primaryRoleChanges');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 const syncthingFolderStateMachine = require('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine');
+const emptyFolderProof = require('../../ZelBack/src/services/appMonitoring/emptyFolderProof');
 const { RECONNECT_GRACE_MS } = require('../../ZelBack/src/services/appMonitoring/peerFolderLiveness');
 const { PeerComponent } = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
@@ -5626,24 +5627,57 @@ describe('advancedWorkflows tests', () => {
       expect(said, 'and does not claim anything about the data').to.not.include('never synced');
     });
 
-    it('does not call an empty index "100% synced" while refusing it', async () => {
-      // Nothing in the global index means nothing to take a fraction of, so the
-      // percentage falls back to 100. Printing it says the copy is complete in
-      // the same message that refuses it for being incomplete.
+    describe('a folder whose sync index is empty', () => {
+      beforeEach(() => {
+        // Nothing in the global index means nothing to take a fraction of, so the
+        // percentage falls back to 100.
+        sinon.stub(stateMachine, 'probeFolderSyncCompletion').resolves({
+          status: {
+            isSynced: false, syncPercentage: 100, inSyncBytes: 0, globalBytes: 0,
+          },
+          reason: 'ok',
+        });
+      });
+
+      it('refuses it, without calling it "100% synced", while the other nodes cannot be shown empty', async () => {
+        sinon.stub(emptyFolderProof, 'emptyOnEveryNode').resolves({
+          code: emptyFolderProof.EmptyFolderCode.PEER_INDEX_BEHIND, reason: "device HUBI6P2's index is held to 1 of 4",
+        });
+        const res = makeRes();
+
+        const result = await advancedWorkflows.appendBackupTask(backupReq(), res);
+
+        expect(result).to.equal(false);
+        const said = res.write.getCalls().map((c) => c.args[0]).join(' ');
+        expect(said, 'never claims completeness while refusing').to.not.include('100.00% synced');
+        expect(said).to.include("nothing in the sync index yet - cannot confirm this copy holds the data (device HUBI6P2's index is held to 1 of 4)");
+        sinon.assert.notCalled(IOUtils.createTarGz);
+        sinon.assert.notCalled(appReconciler.holdStopped);
+      });
+
+      it('archives it once every node sharing it is shown to hold nothing either', async () => {
+        sinon.stub(emptyFolderProof, 'emptyOnEveryNode').resolves({
+          code: emptyFolderProof.EmptyFolderCode.EMPTY_EVERYWHERE, reason: 'empty on this node and 2 others',
+        });
+
+        const result = await advancedWorkflows.appendBackupTask(backupReq(), makeRes());
+
+        expect(result).to.equal(true);
+        sinon.assert.calledOnceWithExactly(emptyFolderProof.emptyOnEveryNode, folderId, appname);
+        sinon.assert.calledOnce(IOUtils.createTarGz);
+      });
+    });
+
+    it('asks no other node about a folder whose sync index holds data', async () => {
       sinon.stub(stateMachine, 'probeFolderSyncCompletion').resolves({
-        status: {
-          isSynced: false, syncPercentage: 100, inSyncBytes: 0, globalBytes: 0,
-        },
+        status: { isSynced: true, syncPercentage: 100, inSyncBytes: 1000, globalBytes: 1000 },
         reason: 'ok',
       });
-      const res = makeRes();
+      sinon.stub(emptyFolderProof, 'emptyOnEveryNode');
 
-      const result = await advancedWorkflows.appendBackupTask(backupReq(), res);
+      await advancedWorkflows.appendBackupTask(backupReq(), makeRes());
 
-      expect(result).to.equal(false);
-      const said = res.write.getCalls().map((c) => c.args[0]).join(' ');
-      expect(said, 'never claims completeness while refusing').to.not.include('100.00% synced');
-      expect(said).to.include('nothing in the sync index yet');
+      sinon.assert.notCalled(emptyFolderProof.emptyOnEveryNode);
     });
 
     it('refuses a copy that is still catching up', async () => {
