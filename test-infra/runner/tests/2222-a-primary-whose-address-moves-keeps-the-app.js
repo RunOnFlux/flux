@@ -15,7 +15,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
-import { peerDeathMs } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, peerDeathMs } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // The primary's public address moves. FDM names a primary by IP and goes on
@@ -73,7 +73,7 @@ describe('a primary whose address moves keeps the app', function () {
   before(async function () {
     this.timeout(900000);
     fleet = await placeSilentPrimaryApp({
-      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, peers: ADDRESS_MOVE_PEERS,
+      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, peers: ADDRESS_MOVE_PEERS, env: { confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS },
     });
     oldIp = client(B).ip;
     movedIp = oldIp.replace(/\.\d+$/, '.240');
