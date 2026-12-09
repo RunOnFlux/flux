@@ -32,6 +32,7 @@ const { peerManager } = require('./utils/peerState');
 const { RemovalOutcome } = require('./utils/removalOutcome');
 const { CLOSE_CODES, DIRECTION } = require('./utils/FluxPeerSocket');
 const networkStateService = require('./networkStateService');
+const { networkHealthMonitor, HEALTH_STATUS } = require('./utils/NetworkHealthMonitor');
 const fluxEventBus = require('./utils/fluxEventBus');
 const { blockWindowRule, holdEnded, inWindow } = require('./utils/blockWindowHolds');
 const nodeDosState = require('./nodeDosState');
@@ -2938,7 +2939,8 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
   if (resMyAvailability.data.status === 'error' || resMyAvailability.data.data.message.includes('not')) {
     log.error(`My Flux unavailability detected from: ${remoteIp}:${remotePort}`);
     // Asked Flux cannot reach me lets check if ip changed
-    if (retryNumber === 4 || nodeDosState.effectiveDosState() > 10) {
+    if (publicIpAskedFirst || retryNumber === 4 || nodeDosState.effectiveDosState() > 10) {
+      publicIpAskedFirst = false;
       log.info('Getting publicIp from fluxd or FluxBench');
       const benchIpResponse = await getPublicIp();
       if (benchIpResponse.status === 'warning') {
@@ -3175,6 +3177,10 @@ let syncthingListenerKnown = false;
 let availabilityScheduled = false;
 let availabilityTimer = null;
 let availabilityRunning = null;
+// Whether the next failing observer of an availability check has this node ask
+// fluxd or FluxBench for its public IP at once, rather than on the pass's fourth.
+let publicIpAskedFirst = false;
+let stopHealthEvents = null;
 
 /**
  * Whether asking a peer if it can reach this node can be answered yet: the node
@@ -3370,6 +3376,9 @@ function stopOwnStandingWatch() {
   offLocalSocketAddressChange(onOwnAddressChanged);
   localSocketAddressEvents.off('unresolved', askForPublicIpWhileUnknown);
   peerManager.off('peerConnected', onPeerConnected);
+  if (stopHealthEvents) stopHealthEvents();
+  stopHealthEvents = null;
+  publicIpAskedFirst = false;
   clearTimeout(availabilityTimer);
   clearTimeout(publicIpAskTimer);
   publicIpAskTimer = null;
@@ -3387,6 +3396,23 @@ function setSyncthingListenerKnown(value) {
 }
 
 /**
+ * The node's peer connections fell away together and the diagnosis of the wave
+ * found fresh connections working: the node's own address has most likely changed.
+ * Its availability is checked at once, and the first observer that cannot reach it
+ * has it ask for its public IP.
+ * @param {{status: string}} event A NetworkHealthMonitor diagnosis.
+ * @returns {void}
+ */
+function onNetworkHealthEvent(event) {
+  if (event?.status !== HEALTH_STATUS.IP_CHANGE) return;
+  log.warn('Peer connections lost together while new ones work: checking this node\'s address now');
+  publicIpAskedFirst = true;
+  availabilityScheduled = false;
+  clearTimeout(availabilityTimer);
+  requestAvailabilityCheck();
+}
+
+/**
  * Watches what decides whether this node stands on the network as itself: its
  * own address, the node list, and whether it can be reached. Starts once however
  * often it is called.
@@ -3398,6 +3424,7 @@ function startOwnStandingWatch() {
     onLocalSocketAddressChange(onOwnAddressChanged);
     localSocketAddressEvents.on('unresolved', askForPublicIpWhileUnknown);
     peerManager.on('peerConnected', onPeerConnected);
+    stopHealthEvents = networkHealthMonitor.onHealthEvent(onNetworkHealthEvent);
     readOwnAddress();
   }
   return stopOwnStandingWatch;
