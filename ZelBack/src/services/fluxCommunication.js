@@ -1447,13 +1447,14 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
       peerSocket.sendNak(messageHash, NAK_REASON.STALE);
     }
   } else if (verifyResult === VerifyResult.NODE_NOT_FOUND) {
+    // A refused move is held before its slot is given back, so no copy is judged between.
+    if (msgObj.data?.type === 'fluxipchanged') await holdRefusedMove(messageHash, msgObj);
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Originator's node is not in the deterministic list — stale list or node went offline.
     // The relay peer is not at fault. Drop the message, don't punish the relay.
     log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator ${signer} not found in node list`);
     fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, signer, relay: peerSocket.key });
-    if (msgObj.data?.type === 'fluxipchanged') await holdRefusedMove(messageHash, msgObj);
   } else if (verifyResult === VerifyResult.MISDATED) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
