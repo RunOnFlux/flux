@@ -1,0 +1,88 @@
+/*
+ * A node whose peer connections fall away together, while new ones work, checks its
+ * address at once: its availability is checked and the first observer that cannot
+ * reach it has it ask for its public IP, so it moves within seconds of its address
+ * changing, not at its next timed availability check.
+ *
+ * The node's address moves under it, as an ISP's renumbering does: every connection it
+ * holds dies, and fresh connections from the new address work. Its health monitor
+ * diagnoses that wave as an IP change once five established connections have dropped
+ * inside a minute, on a node past its first two minutes with peers, so the node peers
+ * with five stub peers beside the real nodes. The move is made just after an
+ * availability check, so the next timed one is a full interval (60 s here) away, and
+ * the node is to ask for its public IP inside half of it.
+ */
+import { describe, it, before, after } from 'mocha';
+import { expect } from 'chai';
+import { createTestEnv } from '../framework/test-env.js';
+import { bootAndPeer } from '../framework/reconciler-suite.js';
+import { moveNodeAddress } from '../framework/container.js';
+import { getJournal, setNodeAddress } from '../framework/daemon-control.js';
+import { dbClient } from '../framework/db-client.js';
+import { waitFor } from '../framework/wait.js';
+import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
+
+const SUBJECT = 1;
+const STUB_PEERS = [3, 4, 5, 6, 7];
+// The health monitor's wave: this many established connections dropped inside a minute.
+const WAVE = 5;
+// Half the harness's availabilityCheckIntervalMs.
+const ASKED_WITHIN_MS = 30000;
+const STEADY_WITHIN_MS = 240000;
+
+describe('a node whose connections fall away together', function () {
+  let env;
+  let movedAt;
+  let oldIp;
+  let movedIp;
+  dumpLogsOnFailure(() => env);
+
+  const node = () => env.clients[SUBJECT];
+  const health = async () => (await node().get('/flux/networkhealth')).data;
+
+  before(async function () {
+    this.timeout(STEADY_WITHIN_MS + 600000);
+    env = await createTestEnv({
+      hookCtx: this, nodes: 8, stubPeers: STUB_PEERS, confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
+    });
+    await bootAndPeer(env);
+    oldIp = node().ip;
+    movedIp = oldIp.replace(/\.\d+$/, '.240');
+    await waitFor(async () => (await health())?.inSteadyState === true, {
+      timeout: STEADY_WITHIN_MS, interval: 5000, label: 'the node\'s health monitor in its steady state',
+    });
+    const peers = (await node().getPeers()).data ?? [];
+    expect(peers.length, 'fixture: the node holds enough connections for a wave').to.be.at.least(WAVE);
+  });
+
+  after(async function () {
+    this.timeout(60000);
+    await env?.teardown();
+  });
+
+  it('asks for its public IP within seconds of its connections falling away', async function () {
+    this.timeout(STEADY_WITHIN_MS + 2 * ASKED_WITHIN_MS);
+    const mark = node().getLastEventId();
+    await node().waitForEvent('availability:checked', () => true, 120000, { afterId: mark });
+
+    await setNodeAddress(oldIp, movedIp, { scope: 'publicip' });
+    await moveNodeAddress(node().container, movedIp, oldIp);
+    movedAt = Date.now();
+    await node().followTo(movedIp);
+
+    await waitFor(async () => (await health())?.history?.some((event) => event.status === 'IP_CHANGE' && event.timestamp >= movedAt), {
+      timeout: ASKED_WITHIN_MS, interval: 2000, label: 'fixture: the wave diagnosed as an IP change',
+    });
+    await waitFor(async () => (await getJournal({ method: 'getpublicip', sourceIp: movedIp })).total > 0, {
+      timeout: Math.max(1, movedAt + ASKED_WITHIN_MS - Date.now()), interval: 1000, label: 'the node asks for its public IP',
+    });
+  });
+
+  it('holds its new address within seconds of asking', async function () {
+    this.timeout(2 * ASKED_WITHIN_MS);
+    await waitFor(async () => (await dbClient(SUBJECT + 1).ownAddressRecord())?.socketAddress === `${movedIp}:16127`, {
+      timeout: Math.max(1, movedAt + 2 * ASKED_WITHIN_MS - Date.now()), interval: 1000, label: 'the node holds the address it moved to',
+    });
+  });
+});
