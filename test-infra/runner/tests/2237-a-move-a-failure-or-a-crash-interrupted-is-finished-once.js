@@ -23,7 +23,7 @@ import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-kn
 // confirmation the daemon refuses is asked for again on a later pass; a node
 // that stops after recording the move and before acting on it finishes the
 // move once it is back. Either way the move is counted once and told with the
-// time it was recorded.
+// time its address switched, as the node recorded it.
 //
 // Node 0 has its confirmation refused once; node 1 is crashed between
 // recording its move and acting on it. Node 2 is a bystander that holds the
@@ -89,7 +89,7 @@ describe('a move a failure or a crash interrupted is finished once', function ()
     expect(record.socketAddress, `node ${i}'s recorded address`).to.equal(to);
     expect(record.ipChangeHeights, `node ${i}'s IP changes counted`).to.have.lengthOf(1);
     const held = await bystanderHolds(i, { from, to });
-    expect(held.data.broadcastedAt, `the time node ${i}'s move is told with`).to.equal(record.movedAt);
+    expect(held.data.broadcastedAt, `the time node ${i}'s move is told with`).to.equal(record.switchedAt);
     expect(await configuredIpOf(client(i).container), `node ${i}'s configured IP`).to.equal(to.split(':')[0]);
   }
 
