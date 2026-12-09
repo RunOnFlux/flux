@@ -16,6 +16,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A node's move of its own address is recorded once, before anything acts on
 // it, and finished by a reconcile that runs on each node list refresh. A
@@ -96,6 +97,7 @@ describe('a move a failure or a crash interrupted is finished once', function ()
     this.timeout(600000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 3,
       tickerAutostart: false,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1 } },

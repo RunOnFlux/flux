@@ -19,6 +19,7 @@ import { getJournal, holdConfirmation } from '../framework/daemon-control.js';
 import { listedAddressOf, moveProxiedApiPort, ownAddressOf } from '../framework/node-address.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const SUBJECT = 1;
 const OBSERVER = 2;
@@ -47,7 +48,7 @@ describe('a node that moves back before its confirmation is mined', function () 
   before(async function () {
     this.timeout(600000);
     env = await createTestEnv({
-      hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], fluxdConfirmationRules: true, confirmationIntervalBlocks: 600,
+      hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], fluxdConfirmationRules: true, confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     });
     await bootAndPeer(env);
     await waitListedAt(HOME_PORT, 'the chain lists the subject at its first port');

@@ -19,6 +19,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { listedAddressOf, moveProxiedApiPort, ownAddressOf } from '../framework/node-address.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const SUBJECT = 1;
 const OBSERVER = 2;
@@ -45,7 +46,7 @@ describe('a node whose api port moves away and back', function () {
     // Reconfirmed at production's cadence: a confirmation to another address is taken
     // five blocks after the node's last, so a fleet reconfirming every block takes none.
     env = await createTestEnv({
-      hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], confirmationIntervalBlocks: 600,
+      hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     });
     await bootAndPeer(env);
     await node(SUBJECT).waitForEvent('ownAddress:known', (d) => d.address === at(HOME_PORT), 120000);

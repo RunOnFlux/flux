@@ -17,6 +17,7 @@ import { getJournal, setDecidedAddress } from '../framework/daemon-control.js';
 import { listedAddressOf, moveProxiedApiPort, ownAddressOf } from '../framework/node-address.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const DECIDED = 1;
 const UNDECIDED = 2;
@@ -36,7 +37,7 @@ describe('a node whose fluxd decides its address and moves its port', function (
     // Reconfirmed at production's cadence: a confirmation to another address is taken
     // five blocks after the node's last, so a fleet reconfirming every block takes none.
     env = await createTestEnv({
-      hookCtx: this, nodes: 4, proxiedNodes: [DECIDED, UNDECIDED], confirmationIntervalBlocks: 600,
+      hookCtx: this, nodes: 4, proxiedNodes: [DECIDED, UNDECIDED], confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     });
     await setDecidedAddress(node(DECIDED).ip, node(DECIDED).ip);
     await bootAndPeer(env);
