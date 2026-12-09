@@ -3,6 +3,7 @@ const WebSocket = require('ws');
 const log = require('../../lib/log');
 const { CLOSE_CODES } = require('./FluxPeerSocket');
 const networkStateService = require('../networkStateService');
+const { normalizeSocketAddress } = require('./socketAddressUtils');
 
 // --- Constants ---
 
@@ -335,9 +336,10 @@ class NetworkHealthMonitor {
     }
     const candidates = [];
     for (let i = 0; i < PROBE_PEER_COUNT * 3 && candidates.length < PROBE_PEER_COUNT; i++) {
+      // A node at the default port is listed by its IP alone.
       // eslint-disable-next-line no-await-in-loop
-      const addr = await networkStateService.getRandomSocketAddress();
-      if (addr && !connected.has(addr)) {
+      const addr = normalizeSocketAddress(await networkStateService.getRandomSocketAddress());
+      if (addr && !connected.has(addr) && !candidates.includes(addr)) {
         candidates.push(addr);
       }
     }

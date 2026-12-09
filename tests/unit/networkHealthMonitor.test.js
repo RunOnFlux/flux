@@ -282,6 +282,37 @@ describe('NetworkHealthMonitor', () => {
     }).timeout(10000);
   });
 
+  describe('diagnose — IP_CHANGE', () => {
+    it('probes a node listed by its IP alone at the default port, and diagnoses an IP change when it answers', async () => {
+      const dialled = [];
+      // A connection that opens at once, as a node answering a fresh connection does.
+      class OpeningWebSocket {
+        constructor(url) {
+          dialled.push(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+
+        close() {} // eslint-disable-line class-methods-use-this
+      }
+      // eslint-disable-next-line global-require
+      const { NetworkHealthMonitor: Monitor } = require('proxyquire')('../../ZelBack/src/services/utils/NetworkHealthMonitor', { ws: Object.assign(OpeningWebSocket, { '@noCallThru': true }) });
+      const probing = new Monitor();
+      probing.setPeerManager(manager);
+      const ws = createMockWs();
+      ws.ping = sinon.stub(); // no pong
+      manager.add(ws, '44.0.0.1', '16127', { source: 'random' });
+      sinon.stub(networkStateService, 'getRandomSocketAddress').resolves('45.0.0.9');
+      const events = [];
+      probing.onHealthEvent((event) => events.push(event));
+
+      await probing.diagnose(5);
+
+      expect(dialled).to.deep.equal(['ws://45.0.0.9:16127/ws/flux']);
+      expect(events.map((event) => event.status)).to.deep.equal([HEALTH_STATUS.IP_CHANGE]);
+      probing.reset();
+    }).timeout(10000);
+  });
+
   describe('diagnose — DEGRADED', () => {
     it('should diagnose DEGRADED when some peers respond', async () => {
       // Peer 1 responds
