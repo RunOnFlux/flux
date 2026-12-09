@@ -363,6 +363,13 @@ export function assertSigtermOrdering(fluxapps) {
 // The daemon stub's block interval: test-env.js starts the stub with it.
 export const HARNESS_BLOCK_MS = 5000;
 
+// How often fluxd has a node confirm: 500 to 640 blocks after its last confirmation
+// (FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3, _EXPIRATION_HEIGHT_V4). A fleet in which a node
+// changes its address runs on it: fluxd takes a confirmation to another address only 5
+// blocks after the node's last, and FluxOS asks for one only then, so on the stub's
+// default of a confirmation every block no node FluxOS confirms ever moves.
+export const PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS = 600;
+
 /**
  * The node list refreshes on every block: its least time between fetches is under
  * the block interval, as production's 25 s is under its 30 s block. A floor at or

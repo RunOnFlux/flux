@@ -15,7 +15,7 @@ import { deliverAppByBlock } from '../framework/app-delivery.js';
 import { advanceBlock, startTicker, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
@@ -69,6 +69,7 @@ const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:16127`)
 async function fleetRunningTheApp(hookCtx, appName, { fluxapps = {}, copy = {} } = {}) {
   const env = await createTestEnv({
     hookCtx,
+    confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     nodes: 4,
     deferredNodes: 1,
     collateralOf: { [COPY + 1]: LISTED + 1 },
