@@ -433,16 +433,28 @@ export async function setRegistryFault(repo, fault = {}) {
   if (!res.ok) throw new Error(`setRegistryFault: ${JSON.stringify(res)}`);
 }
 
-/** Passes every request under REGISTRY_FAULTS_HOST to the registry again. */
+/**
+ * Makes the registry under REGISTRY_FAULTS_HOST ask for a login for one repository:
+ * a request without its token is answered 401 with a Bearer challenge whose realm
+ * hands the token to anyone, as a public registry answers an anonymous client.
+ * Stays until clearRegistryFaults.
+ * @param {string} repo Repository path, as it follows the host in a repotag.
+ */
+export async function setRegistryLogin(repo) {
+  const res = await post('/registry-logins', { repo });
+  if (!res.ok) throw new Error(`setRegistryLogin: ${JSON.stringify(res)}`);
+}
+
+/** Passes every request under REGISTRY_FAULTS_HOST to the registry again, with no login. */
 export async function clearRegistryFaults() {
   const res = await fetch(`${CONTROL}/registry-faults`, { method: 'DELETE' });
   if (!res.ok) throw new Error(`clearRegistryFaults: ${res.status}`);
 }
 
 /**
- * The faults set, and every request served under REGISTRY_FAULTS_HOST, oldest first:
- * { at, method, path, from, faulted }.
- * @returns {Promise<{faults: object[], requests: object[]}>}
+ * The faults and logins set, and every request served under REGISTRY_FAULTS_HOST,
+ * oldest first: { at, method, path, from, faulted, challenged }.
+ * @returns {Promise<{faults: object[], logins: string[], requests: object[]}>}
  */
 export async function registryFaultState() {
   const res = await fetch(`${CONTROL}/registry-faults`);
