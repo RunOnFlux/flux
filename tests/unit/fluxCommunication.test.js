@@ -4113,18 +4113,25 @@ describe('fluxCommunication tests', () => {
         sinon.assert.calledOnce(drop);
       });
 
-      it('records a move as its address switches, and carries every row reported at the old address until then', async () => {
+      it('records a move as its address switches once, at the time it is given, which carries the rows reported before it', async () => {
         sinon.stub(registryManager, 'addressMovesFrom').resolves(new Map());
-        const before = Date.now();
 
         await fluxCommunication.recordOwnAddressMoveAtSwitch(OLD, NEW, AT);
 
         sinon.assert.calledOnce(storeEvent);
-        sinon.assert.calledTwice(storeMove);
-        expect(storeMove.firstCall.args[0].broadcastedAt, 'the move').to.equal(AT);
-        expect(storeMove.secondCall.args[0]).to.include({ oldIP: OLD, newIP: NEW });
-        expect(storeMove.secondCall.args[0].broadcastedAt, 'the rows until the switch').to.be.at.least(before);
+        sinon.assert.calledOnceWithExactly(storeMove, {
+          type: 'fluxipchanged', version: 1, oldIP: OLD, newIP: NEW, broadcastedAt: AT,
+        });
         sinon.assert.notCalled(drop);
+      });
+
+      it('records nothing again when the switch is repeated for a move it recorded', async () => {
+        sinon.stub(registryManager, 'addressMovesFrom').resolves(new Map([[OLD, { to: NEW, at: AT, signer: '04own' }]]));
+
+        await fluxCommunication.recordOwnAddressMoveAtSwitch(OLD, NEW, AT);
+
+        sinon.assert.notCalled(storeEvent);
+        sinon.assert.notCalled(storeMove);
       });
 
       it('announces a move recorded as its address switched, recording it no second time', async () => {
