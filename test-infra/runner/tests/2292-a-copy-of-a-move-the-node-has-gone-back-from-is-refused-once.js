@@ -98,6 +98,9 @@ describe('a copy of a move the node has gone back from', function () {
     const stubIp = env.stubPeerClients.get(STUB).ip;
     await observer.waitForEvent('peers:added', (d) => d.ip === stubIp, 120000);
 
+    // verifications of a version 1 broadcast that ended refused, its signer not listed
+    const refusedVerifications = () => observer.getDecisionCount('broadcast:verified', 'v1', 'nodeNotFound');
+    const verifiedBefore = await refusedVerifications();
     const mark = observer.getLastEventId();
     const refusedHere = (d) => d.type === 'fluxipchanged';
     for (let i = 0; i < COPIES; i += 1) {
@@ -106,8 +109,6 @@ describe('a copy of a move the node has gone back from', function () {
     }
     const refused = await observer.waitForEvent('network:originatorNotListed', refusedHere, 60000, { afterId: mark });
     await assertNoEvent(observer, 'network:originatorNotListed', refusedHere, 15000, { afterId: refused.id });
-    const dropped = Object.values((await observer.getTestCounters())?.['gossip:refusedMoveCopy'] ?? {})
-      .flatMap((byPeer) => Object.values(byPeer)).reduce((sum, n) => sum + n, 0);
-    expect(dropped, 'copies dropped unverified').to.equal(COPIES - 1);
+    expect(await refusedVerifications() - verifiedBefore, 'copies verified').to.equal(1);
   });
 });
