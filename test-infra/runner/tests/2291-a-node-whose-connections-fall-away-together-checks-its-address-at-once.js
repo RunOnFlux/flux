@@ -88,9 +88,13 @@ describe('a node whose connections fall away together', function () {
     movedAt = Date.now();
     await node().followTo(movedIp);
 
-    await waitFor(async () => (await health())?.history?.some((event) => event.status === 'IP_CHANGE' && event.timestamp >= movedAt), {
-      timeout: ASKED_WITHIN_MS, interval: 2000, label: 'fixture: the wave diagnosed as an IP change',
-    });
+    await waitFor(async () => {
+      const since = ((await health())?.history ?? []).filter((event) => event.timestamp >= movedAt);
+      if (since.some((event) => event.status === 'IP_CHANGE')) return true;
+      // a wave diagnosed otherwise: the reason the wait fails, evidence included
+      if (since.length) throw new Error(`diagnosed ${JSON.stringify(since.at(-1))}`);
+      return false;
+    }, { timeout: ASKED_WITHIN_MS, interval: 2000, label: 'fixture: the wave diagnosed as an IP change' });
     await waitFor(async () => (await getJournal({ method: 'getpublicip', sourceIp: movedIp })).total > 0, {
       timeout: Math.max(1, movedAt + ASKED_WITHIN_MS - Date.now()), interval: 1000, label: 'the node asks for its public IP',
     });
