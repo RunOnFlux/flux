@@ -323,11 +323,15 @@ function reportedAddressOf(node) {
   return listedAddressFor(node.ip.split(':')[0]) ?? node.ip;
 }
 
-// The address benchmark tells the node it has. Moves under `benchmark` and `all`.
+// The address benchmark tells the node it has. Moves under `benchmark` and `all`. A
+// `benchmarkPort` is the port benchmark still reports while the node's confirmation
+// carries another: FluxBench reads FluxOS's port at each countersign, and its report
+// lags it.
 function benchmarkAddressOf(node) {
   if (!node) return null;
   const o = overrideFor(node);
-  return o && (o.scope === 'all' || o.scope === 'benchmark') ? o.reported : node.ip;
+  if (!o || (o.scope !== 'all' && o.scope !== 'benchmark')) return node.ip;
+  return o.benchmarkPort ? `${o.reported.split(':')[0]}:${o.benchmarkPort}` : o.reported;
 }
 
 // What benchmark's public-IP probe answers, which moves under either scope.
@@ -1426,7 +1430,7 @@ control.post('/node-address/:ip', (req, res) => {
   const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === key);
   if (!node) return res.status(404).json({ error: `no node in the list at ${key}` });
 
-  const { reported, scope = 'all' } = req.body || {};
+  const { reported, scope = 'all', benchmarkPort = null } = req.body || {};
   if (!reported) {
     // Benchmark is back at once; a move the chain made is undone the way it
     // was made, by a confirmation the next block mines.
@@ -1442,6 +1446,9 @@ control.post('/node-address/:ip', (req, res) => {
   }
   if (!['all', 'benchmark', 'publicip'].includes(scope)) {
     return res.status(400).json({ error: `scope must be 'all', 'benchmark' or 'publicip', got '${scope}'` });
+  }
+  if (benchmarkPort !== null && (scope !== 'benchmark' || !Number.isInteger(benchmarkPort))) {
+    return res.status(400).json({ error: `benchmarkPort is a port under scope 'benchmark', got ${benchmarkPort} under '${scope}'` });
   }
 
   // A bare address keeps the node's own port. The api port is what its peers reach
@@ -1459,13 +1466,17 @@ control.post('/node-address/:ip', (req, res) => {
     if (reportedAddresses.get(key)?.scope !== 'all') reportAddress(key, { reported: full, scope: 'benchmark', ...keepListed });
     pendingConfirmations.set(key, full);
   } else {
-    reportAddress(key, { reported: full, scope, ...keepListed });
+    reportAddress(key, {
+      reported: full, scope, ...keepListed, ...(benchmarkPort ? { benchmarkPort } : {}),
+    });
     // A fluxd that decides the node's address confirms a changed one itself, from its
     // decided IP and the port FluxOS publishes: mined in the next block.
     const decided = decidedAddresses.get(key)?.address;
     if (decided && scope === 'benchmark') pendingConfirmations.set(key, `${decided.split(':')[0]}:${full.split(':')[1] ?? realPort ?? 16127}`);
   }
-  return res.json({ node: key, reported: full, scope });
+  return res.json({
+    node: key, reported: full, scope, benchmarkPort,
+  });
 });
 
 control.post('/queue-app-tx', (req, res) => {

@@ -11,6 +11,9 @@
  *
  * The daemon stub stands in for fluxd: a confirmation carries the port the proxy
  * serves, as fluxd reads it from FluxOS's port file, and is mined in the next block.
+ * On the first move FluxBench still reports the port the node left, as its report lags
+ * the port it countersigns: a node that took its port from that report would stay at
+ * 16127, the port it is already listed at, and never move.
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
@@ -43,8 +46,6 @@ describe('a node whose api port moves away and back', function () {
 
   before(async function () {
     this.timeout(600000);
-    // Reconfirmed at production's cadence: a confirmation to another address is taken
-    // five blocks after the node's last, so a fleet reconfirming every block takes none.
     env = await createTestEnv({
       hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     });
@@ -58,10 +59,10 @@ describe('a node whose api port moves away and back', function () {
     await env?.teardown();
   });
 
-  it('moves with its port, and the chain lists it at the new one', async function () {
+  it('moves with its port while FluxBench still reports the one it left, and the chain lists it at the new one', async function () {
     this.timeout(360000);
 
-    await moveProxiedApiPort(env, SUBJECT, AWAY_PORT);
+    await moveProxiedApiPort(env, SUBJECT, AWAY_PORT, { benchmarkPort: HOME_PORT });
 
     await waitHoldsAt(AWAY_PORT, 'the subject holds the port it moved to');
     await waitListedAt(AWAY_PORT, 'the chain lists the subject at the port it moved to');
