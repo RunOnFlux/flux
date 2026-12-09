@@ -11,7 +11,7 @@ import { dbClient } from '../framework/db-client.js';
 import { socketAddr } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
-import { peerDeathMs } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, peerDeathMs } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // The primary's public address moves, the network catches up with it, and then
@@ -49,7 +49,7 @@ describe('a primary that moved and then died is taken over', function () {
   before(async function () {
     this.timeout(900000);
     fleet = await placeSilentPrimaryApp({
-      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, peers: ADDRESS_MOVE_PEERS,
+      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, peers: ADDRESS_MOVE_PEERS, env: { confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS },
     });
     oldIp = client(B).ip;
     movedIp = oldIp.replace(/\.\d+$/, '.240');
