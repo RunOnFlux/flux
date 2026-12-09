@@ -3,6 +3,7 @@ const serviceHelper = require('./serviceHelper');
 const verificationHelper = require('./verificationHelper');
 const networkStateService = require('./networkStateService');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
+const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 const certificateMemory = require('./utils/certificateMemory');
 const certifiedSignature = require('./utils/certifiedSignature');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
@@ -246,6 +247,38 @@ async function listedSignerVerdict(addresses, signer) {
   return SIGNER_AT_NEW_ADDRESS_ONLY;
 }
 
+/**
+ * The collateral of a move's signer, as the address record keys it: the one a
+ * version 2 move names, or that of the node the list shows with a version 1 move's
+ * key at either address the move names.
+ * @param {{oldIP: string, newIP: string}} payload The move.
+ * @param {string|{from: string}} signer As isSigner takes it.
+ * @returns {Promise<string|null>} Null when no such node is listed.
+ */
+async function moveSignerCollateral(payload, signer) {
+  if (typeof signer !== 'string') return signer.from;
+  // eslint-disable-next-line no-restricted-syntax
+  for (const address of [payload.newIP, payload.oldIP]) {
+    // eslint-disable-next-line no-await-in-loop
+    const node = await networkStateService.getFluxnodeBySocketAddress(address);
+    if (node && isSigner(node, signer)) return fluxnodeAddressRecord.collateralOf(node.txhash, node.outidx);
+  }
+  return null;
+}
+
+/**
+ * A move's proof once its signature holds, as checkSignerListed's `proveAt` asks.
+ * @param {?{oldIP: string, newIP: string, broadcastedAt?: number}} proveAt
+ * @param {string|{from: string}} signer
+ * @returns {Promise<{result: string, reason?: string}>}
+ */
+function proveMove(proveAt, signer) {
+  if (!proveAt) return { result: VerifyResult.OK };
+  if (proveAt.broadcastedAt === undefined) return chainMoveVerdict(proveAt.oldIP, proveAt.newIP, signer);
+  // eslint-disable-next-line no-use-before-define
+  return moveCurrentVerdict(proveAt.oldIP, proveAt.newIP, proveAt.broadcastedAt, signer);
+}
+
 // How long a move waits for the explorer to record the block that moved its
 // node. The explorer polls fluxd every explorerPollIntervalMs (5 s), so one block
 // time without that block is an explorer not keeping up.
@@ -282,6 +315,42 @@ async function chainMoveVerdict(oldIP, newIP, signer) {
   }
   if (!moved) {
     return { result: VerifyResult.NODE_NOT_FOUND, reason: `The chain has not moved the node listed at ${newIP} from ${oldIP}` };
+  }
+  return { result: VerifyResult.OK };
+}
+
+/**
+ * Whether a move from `oldIP`, signed by the node listed at `oldIP`, is current: the
+ * chain has not confirmed the node at `oldIP` since the move was made, which it does
+ * when the node went back. The move's confirmation is then on its way.
+ *
+ *   the record, at the node's last confirmation           verdict
+ *   at oldIP, confirmed there after the move was made     NODE_NOT_FOUND
+ *   anything else                                         OK
+ *   has not reached it, or cannot be read                 UNREADABLE
+ * @param {string} oldIP
+ * @param {string} newIP
+ * @param {number} broadcastedAt When the move was made (ms).
+ * @param {string|{from: string}} signer The move's signer, as isSigner takes it.
+ * @returns {Promise<{result: string, reason?: string}>}
+ */
+async function moveCurrentVerdict(oldIP, newIP, broadcastedAt, signer) {
+  const node = await networkStateService.getFluxnodeBySocketAddress(oldIP);
+  if (!node || !isSigner(node, signer)) {
+    return { result: VerifyResult.NODE_NOT_FOUND, reason: `No node signed by ${signer.from ?? signer} is listed at ${oldIP}, which a move to ${newIP} names` };
+  }
+  let confirmation;
+  try {
+    if (!await fluxnodeAddressRecord.whenRecorded(Number(node.last_confirmed_height), RECORD_WAIT_MS)) {
+      return { result: VerifyResult.UNREADABLE, reason: `The explorer has not recorded block ${node.last_confirmed_height}, which confirmed the node at ${oldIP}` };
+    }
+    confirmation = await fluxnodeAddressRecord.lastConfirmation(fluxnodeAddressRecord.collateralOf(node.txhash, node.outidx));
+  } catch (error) {
+    return { result: VerifyResult.UNREADABLE, reason: `The fluxnode address record cannot be read for the move from ${oldIP} to ${newIP}: ${error.message}` };
+  }
+  if (confirmation && socketAddressesMatch(confirmation.ip, oldIP) && Number.isFinite(confirmation.time)
+    && confirmation.time * 1000 > broadcastedAt + BROADCAST_CLOCK_SKEW_MS) {
+    return { result: VerifyResult.NODE_NOT_FOUND, reason: `The chain confirmed the node at ${oldIP} in block ${confirmation.height}, after its move to ${newIP} was made: the move is out of date` };
   }
   return { result: VerifyResult.OK };
 }
@@ -326,7 +395,11 @@ async function broadcastTarget(payload, pubKey, byKey = () => networkStateServic
  * @param {object} payload The broadcast's data.
  * @param {string|{from: string}} signer As isSigner takes it.
  * @param {Map|null} [found] The signer's node(s), where it is found without an address.
- * @returns {Promise<{refused: {result: string, reason?: string}}|{proveAt: ?{oldIP: string, newIP: string}}>}
+ * @returns {Promise<{refused: {result: string, reason?: string}}|{proveAt: ?{oldIP: string, newIP: string, broadcastedAt?: number}}>}
+ *   `proveAt` a move still to be proved once its signature holds: by the chain's change
+ *   of address when its signer is listed at its new address only (chainMoveVerdict),
+ *   by the node's last confirmation when at its old one (moveCurrentVerdict, with the
+ *   move's `broadcastedAt`).
  */
 async function checkSignerListed(payload, signer, found) {
   const named = signer.from ?? signer;
@@ -342,7 +415,9 @@ async function checkSignerListed(payload, signer, found) {
   if (listed === VerifyResult.PUBKEY_MISMATCH) {
     return { refused: { result: listed, reason: `Sender ${named} does not match node at ${target}` } };
   }
-  return { proveAt: listed === SIGNER_AT_NEW_ADDRESS_ONLY ? { oldIP: payload.oldIP, newIP: payload.newIP } : null };
+  if (listed === SIGNER_AT_NEW_ADDRESS_ONLY) return { proveAt: { oldIP: payload.oldIP, newIP: payload.newIP } };
+  if (payload.type === 'fluxipchanged') return { proveAt: { oldIP: payload.oldIP, newIP: payload.newIP, broadcastedAt: payload.broadcastedAt } };
+  return { proveAt: null };
 }
 
 /**
@@ -523,7 +598,7 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
     } else if (misdated) {
       verdicts[index] = { result: VerifyResult.MISDATED, reason: misdated };
     } else {
-      verdicts[index] = proveAt ? await chainMoveVerdict(proveAt.oldIP, proveAt.newIP, signer) : { result: VerifyResult.OK };
+      verdicts[index] = await proveMove(proveAt, signer);
     }
   }));
   verdicts.forEach((verdict, i) => fluxEventBus.count('broadcast:verified', `v${broadcasts[i]?.version === 2 ? 2 : 1}`, verdict.result));
@@ -649,6 +724,7 @@ async function verifyOriginalFluxBroadcast(data, currentTimeStamp) {
 }
 
 module.exports = {
+  moveSignerCollateral,
   BROADCAST_CLOCK_SKEW_MS,
   collateralAt,
   VerifyResult,
