@@ -391,6 +391,45 @@ describe('fluxNetworkHelper own address tests', () => {
       sinon.assert.callOrder(recordedAtSwitch, moved);
     });
 
+    it('stamps the move with its switch, and tells the network the move it recorded, at that time', async () => {
+      configure('198.51.100.135');
+      await holding('198.51.100.135:16127');
+      let recordedAt;
+      recordedAtSwitch.callsFake(async () => { recordedAt = Date.now(); });
+
+      await fluxNetworkHelper.handleOwnAddress('198.51.100.136:16127');
+
+      const { movedAt, switchedAt } = await records.findOne({ _id: 'own' });
+      expect(switchedAt, 'switched after the move was decided').to.be.at.least(movedAt);
+      expect(switchedAt, 'stamped before it is recorded').to.be.at.most(recordedAt);
+      sinon.assert.calledOnceWithExactly(recordedAtSwitch, '198.51.100.135:16127', '198.51.100.136:16127', switchedAt);
+      sinon.assert.calledOnceWithExactly(moved, '198.51.100.135:16127', '198.51.100.136:16127', switchedAt);
+    });
+
+    it('takes the move\'s time from its record when a previous process stamped the switch', async () => {
+      configure('198.51.100.138');
+      await holding('198.51.100.137:16127');
+      const switchedAt = Date.now() - 60000;
+      // what a process that stamped the switch and stopped before telling the network leaves
+      await records.updateOne({ _id: 'own' }, {
+        $set: {
+          socketAddress: '198.51.100.138:16127',
+          movedFrom: '198.51.100.137:16127',
+          movedAt: switchedAt - 5000,
+          switchedAt,
+          ipChanged: true,
+          announce: true,
+          announcedAt: null,
+          settledAt: null,
+        },
+      });
+
+      await fluxNetworkHelper.handleOwnAddress('198.51.100.138:16127');
+
+      sinon.assert.calledOnceWithExactly(recordedAtSwitch, '198.51.100.137:16127', '198.51.100.138:16127', switchedAt);
+      sinon.assert.calledOnceWithExactly(moved, '198.51.100.137:16127', '198.51.100.138:16127', switchedAt);
+    });
+
     it('switches once per move: a later pass of it carries no rows at the address it left', async () => {
       configure('198.51.100.141');
       await holding('198.51.100.141:16127');

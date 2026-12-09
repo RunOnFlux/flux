@@ -62,17 +62,18 @@ function setOnAddressChanged(callback) {
   onAddressChanged = callback;
 }
 
-// Called with this node's old and new socket address and when it moved, to
-// record its own move as its peers record it - the signed move, and its location
-// rows carried to the new address - before its address switches. serviceManager
-// wires it to fluxCommunication; a seam for the same reason as onAddressChanged.
+// Called with this node's old and new socket address and the move's time, the
+// moment its address switches, to record its own move as its peers record it -
+// the signed move, and its location rows carried to the new address - before its
+// address switches. serviceManager wires it to fluxCommunication; a seam for the
+// same reason as onAddressChanged.
 let onOwnAddressRecorded = null;
 function setOnOwnAddressRecorded(callback) {
   onOwnAddressRecorded = callback;
 }
 
-// Called with the same, once the apps the move cannot keep are removed, to tell
-// the network of the move. serviceManager wires it to fluxCommunication, which
+// Called with the same, the move's time included, once the apps the move cannot
+// keep are removed, to tell the network of the move. serviceManager wires it to fluxCommunication, which
 // owns telling the network; a seam for the same reason as onAddressChanged.
 let onOwnAddressMoved = null;
 function setOnOwnAddressMoved(callback) {
@@ -1983,17 +1984,25 @@ async function adjustExternalIp(previous, current, { announceMove = true } = {})
  * so nothing reads the new address beside rows still at the old one. Holds the
  * announcement cycle while it does, so an announcement takes this node's address
  * and its report time on one side of the switch.
+ *
+ * The move's time is the switch's (`switchedAt`, kept in the record before the move
+ * is recorded, so a switch repeated after a restart records the same move): every
+ * row this node reported at the old address was reported before it, and every peer
+ * carries what this node carries.
  * @returns {Promise<void>}
  */
 async function switchToOwnMove() {
   const record = await ownAddressRecord();
   if (!record?.socketAddress || !record.movedAt || record.movedAt === switchedMoveAt) return;
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.OWN_ADDRESS_BEFORE_SWITCH, record.socketAddress);
   const cycle = globalState.announceCycle;
   await cycle.enable();
   await ownAddressSwitch.enable();
   try {
+    const switchedAt = record.switchedAt ?? Date.now();
+    if (record.switchedAt !== switchedAt) await updateOwnAddressRecord({ switchedAt });
     if (record.movedFrom && record.announce && onOwnAddressRecorded) {
-      await onOwnAddressRecorded(record.movedFrom, record.socketAddress, record.movedAt);
+      await onOwnAddressRecorded(record.movedFrom, record.socketAddress, switchedAt);
     }
     noteOwnAddress(record.socketAddress);
     setLocalSocketAddress(record.socketAddress);
@@ -2210,6 +2219,7 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
         socketAddress: currentSocket,
         movedFrom: previousSocket,
         movedAt,
+        switchedAt: null,
         ipChanged,
         announce,
         ipChangeHeights,
@@ -2309,7 +2319,7 @@ async function reconcileMoveSteps(record) {
   // so a pass that told it and stopped before writing announcedAt repeats
   // nothing.
   if (announce && onOwnAddressMoved && record.announcedAt !== movedAt) {
-    await onOwnAddressMoved(from, to, movedAt);
+    await onOwnAddressMoved(from, to, (await ownAddressRecord()).switchedAt);
     await updateOwnAddressRecord({ announcedAt: movedAt });
   }
   if (!reportedMoveTo) setOwnMoveInProgress(false);
