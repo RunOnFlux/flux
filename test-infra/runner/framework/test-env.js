@@ -998,7 +998,7 @@ function keyNumber(sharedKeys, num) {
 // and one that is not fails the first authentication with its reason. A node not
 // yet ready answers with a failure, which the route's cache never keeps, so each
 // poll of it asks afresh.
-function nodeReadyWaitStrategy(nodeIp) {
+function nodeReadyWaitStrategy(nodeIp, apiPort = 16127) {
   const validate = async (res) => {
     if (!res.ok) return false;
     const health = await res.json().catch(() => null);
@@ -1006,7 +1006,7 @@ function nodeReadyWaitStrategy(nodeIp) {
     const checks = health?.status === 'success' ? health.data : health?.data?.checks;
     return checks?.db === 'ok';
   };
-  return new HttpPollWaitStrategy(`http://${nodeIp}:16127/flux/health`, { validate });
+  return new HttpPollWaitStrategy(`http://${nodeIp}:${apiPort}/flux/health`, { validate });
 }
 
 // What can be wrong with a node's own syncthing, for createTestEnv's syncthingFaults.
@@ -1152,6 +1152,9 @@ export async function createTestEnv({
   // FluxOS serves on its socket and follows the API port the proxy publishes, which
   // node-address.js moveProxiedApiPort moves.
   proxiedNodes = [],
+  // A node's API port in its userconfig.js, by node index, for a node that serves on
+  // another port than 16127 from its first start; FluxOS reads such a node as UPnP.
+  apiPorts = {},
   // Nodes created with FluxOS not started, by node index: the container boots and
   // FluxOS starts at env.releaseNode(index).
   fluxosHeldNodes = [],
@@ -1215,6 +1218,10 @@ export async function createTestEnv({
   for (const index of proxiedNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: proxiedNodes names node ${index}, outside a fleet of ${nodes}`);
     if (legacyNodes.includes(index) || pm2Nodes[index] !== undefined) throw new Error(`createTestEnv: proxiedNodes names node ${index}, which is not an Arcane node`);
+  }
+  for (const [index, port] of Object.entries(apiPorts)) {
+    if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) >= nodes) throw new Error(`createTestEnv: apiPorts names node ${index}, outside a fleet of ${nodes}`);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error(`createTestEnv: apiPorts gives node ${index} port ${port}`);
   }
   for (const index of Object.keys(zmqTopics).map(Number)) {
     if (!credentialNodes.includes(index)) throw new Error(`createTestEnv: zmqTopics names node ${index}, which reads its flux.conf fixture: only a credentialNodes node asks fluxd for its topics`);
@@ -1494,7 +1501,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, zmqTopics, proxiedNodes, fluxdConfirmationRules);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, zmqTopics, proxiedNodes, fluxdConfirmationRules, apiPorts);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1532,7 +1539,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, zmqTopics = {}, proxiedNodes = [], fluxdConfirmationRules = false) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, zmqTopics = {}, proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1946,7 +1953,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       FLUX_NODE_IP: nodeIp,
       FLUX_CONFIGURED_IP: configuredIp[i + 1] ?? nodeIp,
       FLUX_ADMIN_ZELID: nodeManifest.zelid,
-      FLUX_API_PORT: '16127',
+      FLUX_API_PORT: String(apiPorts[i] ?? 16127),
       FLUX_SYNCTHING_HOST: SYNCTHING_IP,
       FLUX_SYNCTHING_PORT: '8384',
       NODE_EXTRA_CA_CERTS: '/usr/local/share/ca-certificates/test-registry.crt',
@@ -2154,7 +2161,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       .withEnvironment(nodeEnv)
       .withWaitStrategy((fluxosHeldNodes.includes(i)
         ? Wait.forLogMessage('[entrypoint] setup complete, handing off to systemd as pid 1')
-        : nodeReadyWaitStrategy(nodeIp)).withStartupTimeout(120000));
+        : nodeReadyWaitStrategy(nodeIp, apiPorts[i])).withStartupTimeout(120000));
     builder.withStopSignal('SIGRTMIN+3');
     if (nodeAppArmor()) builder.withAppArmorProfile(nodeAppArmor());
 
@@ -2254,6 +2261,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       continue;
     }
     const client = nodeClient(n.num);
+    if (apiPorts[n.num - 1]) await client.followTo(n.ip, apiPorts[n.num - 1]);
     client.container = n.container;
     markBuild(client, n);
     clients.push(client);
@@ -2365,6 +2373,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       started.push(container);
       fluxNodes[index].container = container;
       const client = nodeClient(fluxNodes[index].num);
+      if (apiPorts[index]) await client.followTo(fluxNodes[index].ip, apiPorts[index]);
       client.container = container;
       markBuild(client, fluxNodes[index]);
       await client.connectEventStream();
@@ -2487,7 +2496,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       // here on is what the re-attached stream has to carry.
       const sinceSeconds = Math.floor(Date.now() / 1000);
       const saved = container.waitStrategy;
-      container.waitStrategy = nodeReadyWaitStrategy(fluxNodes[index].ip);
+      container.waitStrategy = nodeReadyWaitStrategy(fluxNodes[index].ip, apiPorts[index]);
       try {
         await container.restart({ timeout });
       } finally {
