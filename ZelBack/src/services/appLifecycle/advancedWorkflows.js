@@ -3515,6 +3515,30 @@ const HANDED_BACK = new Set([
   GiveUpReason.EVACUATION, GiveUpReason.MISPLACED, GiveUpReason.OUTGROWN, GiveUpReason.UNSUITED,
 ]);
 
+const UnrunnableImage = Object.freeze({
+  SAME: 'unchanged',
+  CHANGED: 'republished',
+  UNKNOWN: 'unknown',
+});
+
+/**
+ * Whether a tag still names the build this node found it cannot run. Asks the
+ * registry for the tag's digest only, the request the image update check makes.
+ * @param {string} appName
+ * @param {{image: {repotag: string, digest: string|null}|null, repoauth: string|null, version: number}} unrunnable
+ * @returns {Promise<string>} An UnrunnableImage: UNKNOWN when no digest was
+ *   recorded or the registry gave none.
+ */
+async function unrunnableImageNow(appName, unrunnable) {
+  const { image } = unrunnable;
+  if (!image?.digest) return UnrunnableImage.UNKNOWN;
+  // eslint-disable-next-line global-require
+  const imageUpdateService = require('../imageUpdateService');
+  const remote = await imageUpdateService.getRemoteManifestDigest(image.repotag, unrunnable.repoauth, unrunnable.version, appName);
+  if (remote.error || !remote.digest) return UnrunnableImage.UNKNOWN;
+  return remote.digest === image.digest ? UnrunnableImage.SAME : UnrunnableImage.CHANGED;
+}
+
 /**
  * Whether this node should give up an app, and why.
  *
@@ -3846,15 +3870,18 @@ async function checkAndRemoveApplicationInstance({
     // disk does not fit, counted without the app's own share. UNSUITED: one that
     // asks for a kind of node this one is not. A node that cannot read what it
     // has, holds or is, or the specification, is neither.
+    // UNRUNNABLE: the image an UNSUITED verdict rests on when it rests on this
+    // node's finding that it cannot run an image, with what asking the registry
+    // about that image again takes.
     const readUnfit = async (appName, spec) => {
       const installed = appsInstalled.find((app) => app.name === appName);
-      if (!installed || installed.hash === spec.hash) return { outgrown: null, unsuited: null };
+      if (!installed || installed.hash === spec.hash) return { outgrown: null, unsuited: null, unrunnable: null };
       let registered;
       try {
         registered = await checkAndDecryptAppSpecs(spec);
       } catch (error) {
         log.warn(`Give-up-an-app pass: the registered specification of ${appName} could not be read: ${error.message}`);
-        return { outgrown: null, unsuited: null };
+        return { outgrown: null, unsuited: null, unrunnable: null };
       }
       const outgrown = await hwRequirements.hwShortfall(registered, { replacing: appName }).catch((error) => {
         log.warn(`Give-up-an-app pass: whether ${appName} fits at its registered specification could not be read: ${error.message}`);
@@ -3864,13 +3891,24 @@ async function checkAndRemoveApplicationInstance({
         log.warn(`Give-up-an-app pass: whether this node is the kind of node ${appName} asks for could not be read: ${error.message}`);
         return null;
       });
-      return { outgrown, unsuited: unsuited ?? unrunnableSpecifications.reasonFor(appName, spec.hash) };
+      if (unsuited !== null) return { outgrown, unsuited, unrunnable: null };
+      const reason = unrunnableSpecifications.reasonFor(appName, spec.hash);
+      if (reason === null) return { outgrown, unsuited: null, unrunnable: null };
+      const image = unrunnableSpecifications.imageFor(appName, spec.hash);
+      const component = registered.compose?.find((each) => each.name === image?.component) ?? registered;
+      return {
+        outgrown,
+        unsuited: reason,
+        unrunnable: {
+          hash: spec.hash, image, repoauth: component.repoauth || null, version: registered.version,
+        },
+      };
     };
     const readPlacement = async (appName) => {
       try {
         const spec = await registryManager.getApplicationGlobalSpecifications(appName);
         if (!spec) return {
-          misplaced: null, outgrown: null, unsuited: null, unread: true,
+          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
         };
         const geo = await hwRequirements.appGeolocationVerdict(spec);
         const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
@@ -3882,7 +3920,7 @@ async function checkAndRemoveApplicationInstance({
       } catch (error) {
         log.warn(`Give-up-an-app pass: geolocation of ${appName} unreadable: ${error.message}`);
         return {
-          misplaced: null, outgrown: null, unsuited: null, unread: true,
+          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
         };
       }
     };
@@ -3924,7 +3962,9 @@ async function checkAndRemoveApplicationInstance({
       // eslint-disable-next-line no-await-in-loop
       const runningAppList = await registryManager.appLocation(installedApp.name);
       // eslint-disable-next-line no-await-in-loop
-      const { misplaced, outgrown, unsuited } = await placementOf(installedApp.name);
+      const {
+        misplaced, outgrown, unsuited, unrunnable,
+      } = await placementOf(installedApp.name);
       const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
       const stoodDownHere = [...standingDown.keys()].some((identifier) => standDownOwner(identifier) === installedApp.name);
       if ((leaving || stoodDownHere) && own === null) {
@@ -4023,6 +4063,22 @@ async function checkAndRemoveApplicationInstance({
       // app is left to a later turn.
       // eslint-disable-next-line no-inner-declarations, no-loop-func
       async function handBack(op) {
+        // A finding that this node cannot run an image is about the build its tag
+        // named then. Handed back on it only while the tag still names that build:
+        // a tag republished since is the update pass's to check in full.
+        if (decision.reason === GiveUpReason.UNSUITED && unrunnable) {
+          const now = await unrunnableImageNow(installedApp.name, unrunnable);
+          fluxEventBus.publish('giveUp:unrunnableImage', {
+            appName: installedApp.name, repotag: unrunnable.image?.repotag ?? null, digest: unrunnable.image?.digest ?? null, now,
+          });
+          if (now === UnrunnableImage.CHANGED) {
+            unrunnableSpecifications.forgetDigest(installedApp.name, unrunnable.hash, unrunnable.image.digest);
+          }
+          if (now !== UnrunnableImage.SAME) {
+            log.info(`${installedApp.name} not handed back: the image it was found unrunnable for is ${now}`);
+            return NOT_ACTED;
+          }
+        }
         const askSafety = (handedBack) => evacuationSafety.canSafelyRemoveApp(installedApp.name, {
           appLocation: registryManager.appLocation,
           getApplicationGlobalSpecifications: registryManager.getApplicationGlobalSpecifications,
@@ -4248,15 +4304,20 @@ async function mayReplace(appSpecifications, { newVolume, images }, op) {
     decline(error.message);
     return false;
   }
+  let checking = null;
   try {
     // eslint-disable-next-line no-restricted-syntax
     for (const { specs, isComponent } of images) {
+      checking = specs;
       // eslint-disable-next-line no-await-in-loop
       await appInstaller.verifyAndPullImage(specs, appSpecifications.name, isComponent, null, appSpecifications, { signal: op.signal });
     }
   } catch (error) {
     const unrunnable = error instanceof appInstaller.ImageUnsupportedError;
-    if (unrunnable) unrunnableSpecifications.record(appSpecifications.name, appSpecifications.hash, error.message);
+    if (unrunnable) {
+      const image = error.image && { ...error.image, component: checking.name };
+      unrunnableSpecifications.record(appSpecifications.name, appSpecifications.hash, error.message, image);
+    }
     decline(error.message, unrunnable);
     return false;
   }

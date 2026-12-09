@@ -733,6 +733,40 @@ describe('imageVerifier tests', () => {
       expect(() => verifier.throwIfError()).to.not.throw();
       expect(verifier.supported).to.equal(false);
     });
+
+    it('keeps the digest the registry gave for the tag, not for the manifests it names', async () => {
+      const clock = sinon.useFakeTimers();
+      const amd64Sha = 'sha256:d4990507327f4d08aaf57d9c7e2e0250260e9f6ef7fa0e0bfe822c37ad2e1b2f';
+      const arm64Sha = 'sha256:dcc6b4356cc567e868a96085402ecc10555a3d2a5b4a7d5e86172b21fe2a7890';
+      axiosGetStub.callsFake(async (url) => {
+        if (url === 'megachips/ipshow/manifests/web') {
+          return { data: registryResponses.ociIndex, headers: { 'docker-content-digest': 'sha256:tagdigest' } };
+        }
+        if (url === `megachips/ipshow/manifests/${amd64Sha}`) {
+          return { data: registryResponses.ociManifestAmd64, headers: { 'docker-content-digest': amd64Sha } };
+        }
+        if (url === `megachips/ipshow/manifests/${arm64Sha}`) {
+          return { data: registryResponses.ociManifestArm64, headers: { 'docker-content-digest': arm64Sha } };
+        }
+        return { data: null };
+      });
+
+      const verifier = new ImageVerifier('megachips/ipshow:web', { architecture: 'mips64' });
+      const promise = verifier.verifyImage();
+      await clock.tickAsync(2000);
+      await promise;
+
+      expect(verifier.tagDigest).to.equal('sha256:tagdigest');
+    });
+
+    it('has no digest for the tag when the registry gives none', async () => {
+      axiosGetStub.callsFake(async () => ({ data: '' }));
+
+      const verifier = new ImageVerifier('megachips/ipshow:web', { architecture: 'amd64', architectureSet: ['amd64', 'arm64'] });
+      await verifier.verifyImage();
+
+      expect(verifier.tagDigest).to.equal(null);
+    });
   });
 
   describe('errorMeta tests', () => {

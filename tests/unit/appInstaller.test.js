@@ -303,6 +303,16 @@ describe('appInstaller tests', () => {
       expect(refused.message).to.equal('Architecture amd64 not supported by org/web:1');
     });
 
+    it('names the image it refused by its tag and the digest the registry gave for it', async () => {
+      verifier({
+        supported: false, evaluated: true, supportedArchitectures: ['arm64'], tagDigest: 'sha256:found',
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused.image).to.deep.equal({ repotag: 'org/web:1', digest: 'sha256:found' });
+    });
+
     it('refuses an image whose index has no build for any architecture FluxOS runs on as one this node cannot run', async () => {
       verifier({
         errorMeta: { errorType: 'unsupported_architecture' },

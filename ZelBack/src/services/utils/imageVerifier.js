@@ -54,6 +54,8 @@ class ImageVerifier {
 
   #supportedArchitectures = [];
 
+  #tagDigest = null;
+
   authConfigured = false;
 
   authVerified = false;
@@ -149,6 +151,15 @@ class ImageVerifier {
    */
   get supportedArchitectures() {
     return this.#supportedArchitectures;
+  }
+
+  /**
+   * The digest the registry gave for the tag's manifest when verifyImage fetched
+   * it (Docker-Content-Digest), or null when it gave none.
+   * @returns {string|null}
+   */
+  get tagDigest() {
+    return this.#tagDigest;
   }
 
   #createAxiosInstance() {
@@ -547,10 +558,11 @@ class ImageVerifier {
       ? `${this.namespace}/${this.repository}/manifests/${digest}`
       : `${this.repository}/manifests/${digest}`;
 
-    const { data: imageManifest } = await this.#axiosInstance
+    const { data: imageManifest, headers } = await this.#axiosInstance
       .get(manifestEndpoint)
       .catch((error) => this.#handleAxiosError(manifestEndpoint, error));
 
+    if (digest === this.tag) this.#tagDigest = headers?.['docker-content-digest'] || null;
     return imageManifest;
   }
 

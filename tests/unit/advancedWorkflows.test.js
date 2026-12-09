@@ -11,6 +11,7 @@ const { installInFlight } = require('./fixtures/installInFlight');
 const axios = require('axios');
 const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
+const imageUpdateService = require('../../ZelBack/src/services/imageUpdateService');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
@@ -8251,10 +8252,14 @@ describe('advancedWorkflows tests', () => {
 
       it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
-        appInstaller.verifyAndPullImage.withArgs(sinon.match({ name: 'db' })).rejects(new appInstaller.ImageUnsupportedError('Architecture amd64 not supported by nginx:1.0'));
+        appInstaller.verifyAndPullImage.withArgs(sinon.match({ name: 'db' })).rejects(new appInstaller.ImageUnsupportedError(
+          'Architecture amd64 not supported by nginx:1.0',
+          { repotag: 'nginx:1.0', digest: 'sha256:found' },
+        ));
 
         await advancedWorkflows.reinstallOldApplications();
 
+        expect(unrunnableSpecifications.imageFor('myapp', 'newhash')).to.deep.equal({ component: 'db', repotag: 'nginx:1.0', digest: 'sha256:found' });
         sinon.assert.calledOnceWithMatch(appInstaller.verifyAndPullImage, sinon.match({ name: 'db' }), 'myapp', true, null, sinon.match({ hash: 'newhash' }));
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
@@ -10208,21 +10213,87 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
 
     describe('a registered specification this node found it cannot run', () => {
+      const REASON = 'Architecture amd64 not supported by org/web:2';
+      const FOUND = 'sha256:found';
+      const image = (digest = FOUND) => ({ component: 'web', repotag: 'org/web:2', digest });
+      let tagNow;
+
+      beforeEach(() => {
+        unsuited.resolves(null);
+        registryManager.getApplicationGlobalSpecifications.resolves({
+          name: 'appone',
+          version: 8,
+          instances: 3,
+          hash: 'registeredhash',
+          compose: [
+            { name: 'db', repotag: 'org/db:1', repoauth: '' },
+            { name: 'web', repotag: 'org/web:2', repoauth: 'webuser:webpass' },
+          ],
+        });
+        tagNow = sinon.stub(imageUpdateService, 'getRemoteManifestDigest').resolves({ error: null, digest: FOUND });
+      });
       afterEach(() => unrunnableSpecifications.clear());
 
-      it('removes the app in a turn it owns', async () => {
-        unsuited.resolves(null);
-        unrunnableSpecifications.record('appone', 'registeredhash', 'Architecture amd64 not supported by org/web:2');
+      it('removes the app in a turn it owns while the tag names the build it found', async () => {
+        unrunnableSpecifications.record('appone', 'registeredhash', REASON, image());
 
         await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
 
+        sinon.assert.calledOnceWithExactly(tagNow, 'org/web:2', 'webuser:webpass', 8, 'appone');
         sinon.assert.calledOnce(appUninstaller.removeAppLocally);
         expect(appUninstaller.removeAppLocally.firstCall.args[0]).to.equal('appone');
       });
 
+      it('keeps the app, and forgets the finding, once the tag names another build', async () => {
+        unrunnableSpecifications.record('appone', 'registeredhash', REASON, image());
+        tagNow.resolves({ error: null, digest: 'sha256:republished' });
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+        expect(unrunnableSpecifications.reasonFor('appone', 'registeredhash')).to.equal(null);
+      });
+
+      it('keeps the app, and the finding, when the registry gives no digest', async () => {
+        unrunnableSpecifications.record('appone', 'registeredhash', REASON, image());
+        tagNow.resolves({ error: 'rate_limited', digest: null });
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+        expect(unrunnableSpecifications.reasonFor('appone', 'registeredhash')).to.equal(REASON);
+      });
+
+      it('keeps the app when no digest was recorded for the build it found, without asking the registry', async () => {
+        unrunnableSpecifications.record('appone', 'registeredhash', REASON, image(null));
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+        sinon.assert.notCalled(tagNow);
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      });
+
+      it('asks the registry only in a turn it owns', async () => {
+        unrunnableSpecifications.record('appone', 'registeredhash', REASON, image());
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(turnOwnedBy('key-b'), 2 * PASS_S));
+
+        sinon.assert.notCalled(tagNow);
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      });
+
+      it('does not ask the registry when the app leaves for another kind of node', async () => {
+        unsuited.resolves(UNSUITED);
+        unrunnableSpecifications.record('appone', 'registeredhash', REASON, image());
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+        sinon.assert.notCalled(tagNow);
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      });
+
       it('does not move the app once another specification is the registered one', async () => {
-        unsuited.resolves(null);
-        unrunnableSpecifications.record('appone', 'olderhash', 'Architecture amd64 not supported by org/web:2');
+        unrunnableSpecifications.record('appone', 'olderhash', REASON, image());
 
         await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
 

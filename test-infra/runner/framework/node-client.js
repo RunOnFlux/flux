@@ -445,6 +445,8 @@ export function nodeClient(nodeNum) {
         'giveUp:passEnded',
         'giveUp:turn',
         'giveUp:decisionStale',
+        // a hand-back on an image this node cannot run, and whether its tag still names that build
+        'giveUp:unrunnableImage',
         'giveUp:standDownReleased',
         'residential:decided',
         'residential:staging',

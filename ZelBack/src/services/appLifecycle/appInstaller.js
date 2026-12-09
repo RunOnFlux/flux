@@ -118,11 +118,19 @@ async function setupApplicationPorts(appSpecifications, appName, isComponent, re
 /**
  * An image this node cannot run at any time: it has no build for the node's
  * architecture. A registry that does not answer is not one.
+ *
+ * Carries the tag and the digest the registry gave for it, so the finding can be
+ * told apart from one about a build later published under the same tag.
  */
 class ImageUnsupportedError extends Error {
-  constructor(message) {
+  /**
+   * @param {string} message
+   * @param {{repotag: string, digest: string|null}} [image] The image found unrunnable.
+   */
+  constructor(message, image = null) {
     super(message);
     this.name = 'ImageUnsupportedError';
+    this.image = image;
   }
 }
 
@@ -185,8 +193,9 @@ async function verifyImage(appSpecifications, appName, fullAppSpecs) {
   }
 
   await imgVerifier.verifyImage();
+  const image = { repotag, digest: imgVerifier.tagDigest };
   if (imgVerifier.errorMeta?.errorType === 'unsupported_architecture') {
-    throw new ImageUnsupportedError(imgVerifier.errorDetail);
+    throw new ImageUnsupportedError(imgVerifier.errorDetail, image);
   }
   imgVerifier.throwIfError();
 
@@ -196,9 +205,9 @@ async function verifyImage(appSpecifications, appName, fullAppSpecs) {
       throw new Error(`The registry answered for ${appSpecifications.repotag} with no manifest`);
     }
     if (!imgVerifier.supportedArchitectures.length) {
-      throw new ImageUnsupportedError(`${appSpecifications.repotag} declares no architecture`);
+      throw new ImageUnsupportedError(`${appSpecifications.repotag} declares no architecture`, image);
     }
-    throw new ImageUnsupportedError(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`);
+    throw new ImageUnsupportedError(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`, image);
   }
 
   // if dockerhub, this is now registry-1.docker.io instead of hub.docker.com
