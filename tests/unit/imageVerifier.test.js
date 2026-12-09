@@ -1122,12 +1122,14 @@ describe('imageVerifier tests', () => {
     });
 
     it('fetches the tag manifest after a login with a GET for its bytes', async () => {
+      const manifest = withConfig(registryResponses.ociManifestAmd64, amd64Config);
       getStub.onFirstCall().rejects(unauthorized('Bearer realm="https://auth.example.com/token",service="registry.example.com",scope="repository:team/app:pull"'));
-      getStub.onSecondCall().resolves({ data: manifestBytes(registryResponses.dockerManifestV2), headers: { 'docker-content-digest': digest } });
+      getStub.onSecondCall().resolves({ data: manifestBytes(manifest), headers: { 'docker-content-digest': digest } });
+      getStub.onThirdCall().resolves({ data: amd64Config.bytes, headers: {} });
 
-      const verifier = new ImageVerifier('registry.example.com/team/app:v1');
-      await verifier.verifyImage();
+      const verifier = new ImageVerifier('registry.example.com/team/app:v1', { architecture: 'amd64', architectureSet: ['amd64', 'arm64'] });
 
+      expect(await verifier.verifyImage()).to.equal(true);
       expect(getStub.secondCall.args).to.deep.equal(['team/app/manifests/v1', { responseType: 'arraybuffer' }]);
       expect(headStub.called).to.equal(false);
       expect(verifier.tagDigest).to.equal(digest);
