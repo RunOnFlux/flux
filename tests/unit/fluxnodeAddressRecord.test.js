@@ -77,6 +77,32 @@ describe('fluxnodeAddressRecord', () => {
     expect(await fluxnodeAddressRecord.movedBetween(idOf(B), '203.0.113.1:16127', '203.0.113.2:16127')).to.equal(false);
   });
 
+  it('keeps the time of the block that last confirmed a node, and answers where and when that was', async () => {
+    await fluxnodeAddressRecord.recordBlock({
+      height: base, confirmations: 1, time: 1796000000, tx: [confirmation(A, '203.0.113.1:16127')],
+    });
+    await fluxnodeAddressRecord.recordBlock({
+      height: base + 5, confirmations: 1, time: 1796000150, tx: [confirmation(A, '203.0.113.2:16127')],
+    });
+
+    expect(await fluxnodeAddressRecord.lastConfirmation(idOf(A))).to.deep.equal({ ip: '203.0.113.2:16127', height: base + 5, time: 1796000150 });
+    expect(await fluxnodeAddressRecord.lastConfirmation(idOf(B))).to.equal(null);
+  });
+
+  it('tells its listeners the collaterals each block it records confirmed', async () => {
+    const told = [];
+    const stop = fluxnodeAddressRecord.onConfirmed((collaterals) => told.push(collaterals));
+    try {
+      await block(base, [confirmation(A, '203.0.113.1:16127'), confirmation(B, '203.0.113.9:16127')]);
+      await block(base + 1, []);
+    } finally {
+      stop();
+    }
+    await block(base + 2, [confirmation(A, '203.0.113.1:16127')]);
+
+    expect(told).to.deep.equal([[idOf(A), idOf(B)]]);
+  });
+
   it('records a block processed again once', async () => {
     await block(base, [confirmation(A, '203.0.113.1:16127')]);
     await block(base + 10, [confirmation(A, '203.0.113.2:16127')]);
