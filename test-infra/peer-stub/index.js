@@ -769,9 +769,9 @@ wsServer.listen(WS_PORT, () => {
 // exactly as it did: acquiring connections a suite did not ask for would change
 // peer counts under fleets that were written against the old behaviour.
 function askToBeDialled() {
-  const ask = (ip) => {
+  const ask = (target) => {
     const req = http.get(
-      `http://${ip}:${WS_PORT}/flux/addoutgoingpeer/${NODE_IP}:${WS_PORT}`,
+      `http://${target}/flux/addoutgoingpeer/${NODE_IP}:${WS_PORT}`,
       { timeout: 5000 },
       (res) => { res.resume(); },
     );
