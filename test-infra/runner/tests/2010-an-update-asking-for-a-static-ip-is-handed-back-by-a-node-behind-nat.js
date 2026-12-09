@@ -47,6 +47,7 @@ import {
 } from '../framework/residential-fleet.js';
 import { allowFromNow } from '../framework/time-budget.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const NODES = 3;
 // zero-based
@@ -222,6 +223,7 @@ describe('2010: a node behind NAT whose address just moved hands back an app who
     env = await createTestEnv({
       hookCtx: this,
       nodes: NODES,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       tickerAutostart: false,
       networkShapes: { [BEHIND_NAT]: 'private-egress' },
       configOverrides: {

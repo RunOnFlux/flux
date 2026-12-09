@@ -6,7 +6,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { crashFluxos, moveNodeAddress, releaseFluxos } from '../framework/container.js';
 import {
-  advanceBlock, clearDaemonBehind, clearNodeAddress, clearRpcFailures, failRpc, setDaemonBehind, setHeight, setNodeAddress, stopTicker,
+  advanceBlock, clearDaemonBehind, clearNodeAddress, clearRpcFailures, driveUntil, failRpc, setDaemonBehind, setHeight, setNodeAddress, stopTicker,
 } from '../framework/daemon-control.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
@@ -14,8 +14,9 @@ import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
+import { listedAddressOf } from '../framework/node-address.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // The limit on IP changes counts the changes inside a window of blocks, so it
@@ -127,6 +128,7 @@ describe('a node whose daemon is behind the tip judges its IP changes once it is
     this.timeout(900000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 3,
       tickerAutostart: false,
       // The node's app must survive its restart, which the harness does not compress.
@@ -196,8 +198,13 @@ describe('a node whose daemon is behind the tip judges its IP changes once it is
     });
     await expectNotJudgedThroughout(BEHIND, 'after the restart, its daemon still behind');
 
+    // Its daemon synced, the node asks for its new address to be confirmed once fluxd
+    // takes one, five blocks after its last confirmation: the chain moves on until it
+    // lists the node there, as production's does.
     await clearDaemonBehind(listed[BEHIND]);
-    await advanceBlock();
+    await driveUntil(client(BEHIND), async () => (await listedAddressOf(client(RESYNCING), `${base}.241`)) === socketOf(`${base}.241`), {
+      blocks: 12, label: 'the chain lists the node at its new address',
+    });
     await waitFor(() => heldForIpChanges(BEHIND), { timeout: 120000, interval: 2000, label: 'out of service once its daemon is synced' });
     await waitFor(async () => !(await runsTheApp(BEHIND)), { timeout: 300000, interval: 5000, label: 'its apps removed' });
     const { ipChangeHeights, ipChangeHold } = await record(BEHIND);

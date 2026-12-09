@@ -1,0 +1,129 @@
+const { expect } = require('chai');
+const sinon = require('sinon');
+const proxyquire = require('proxyquire');
+
+const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
+
+describe('daemonSubscriptionService tests', () => {
+  let published;
+  let created;
+  let service;
+
+  function load() {
+    created = [];
+    return proxyquire('../../ZelBack/src/services/daemonService/daemonSubscriptionService', {
+      '../utils/fluxdSubscriber': {
+        createFluxdSubscriber: (options) => {
+          const subscriber = {
+            options, start: sinon.spy(), stop: sinon.spy(), subscribedTopics: () => [...options.topics],
+          };
+          created.push(subscriber);
+          return subscriber;
+        },
+      },
+    });
+  }
+
+  beforeEach(() => {
+    published = new Map();
+    sinon.stub(daemonServiceUtils, 'getConfigValue').callsFake((key) => published.get(key));
+    service = load();
+  });
+
+  afterEach(() => {
+    service.stop();
+    sinon.restore();
+  });
+
+  it('takes a topic as published when fluxd names an address for it', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+
+    expect(service.isTopicAvailable('hashblock')).to.equal(true);
+    expect(service.isTopicAvailable('hashblockheight')).to.equal(false);
+  });
+
+  it('subscribes only the topics a consumer asked for and fluxd publishes', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.subscribe('hashblockheight', { onMessage: () => {} });
+
+    expect(service.start()).to.deep.equal(['hashblock']);
+    expect(created).to.have.length(1);
+    expect(created[0].options.endpoint).to.equal('tcp://127.0.0.1:16123');
+    expect(created[0].options.topics).to.deep.equal(['hashblock']);
+    sinon.assert.calledOnce(created[0].start);
+  });
+
+  it('opens one socket per address fluxd publishes on', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    published.set('zmqpubhashblockheight', 'tcp://127.0.0.1:16124');
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.subscribe('hashblockheight', { onMessage: () => {} });
+
+    service.start();
+
+    expect(created.map(({ options }) => [options.endpoint, options.topics])).to.deep.equal([
+      ['tcp://127.0.0.1:16123', ['hashblock']],
+      ['tcp://127.0.0.1:16124', ['hashblockheight']],
+    ]);
+  });
+
+  it('opens no socket when fluxd publishes none of the topics asked for', () => {
+    service.subscribe('hashblock', { onMessage: () => {} });
+
+    expect(service.start()).to.deep.equal([]);
+    expect(created).to.have.length(0);
+  });
+
+  it('hands each message to the consumers of its topic', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    const onMessage = sinon.spy();
+    service.subscribe('hashblock', { onMessage });
+    service.start();
+
+    created[0].options.onMessage('hashblock', { hash: 'ab' }, 7);
+
+    sinon.assert.calledOnceWithExactly(onMessage, { hash: 'ab' }, 7);
+  });
+
+  it('asks the consumers of a topic to read again after a gap in it', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    const onResync = sinon.spy();
+    service.subscribe('hashblock', { onMessage: () => {}, onResync });
+    service.start();
+
+    created[0].options.onGap('hashblock', 3);
+
+    sinon.assert.calledOnceWithExactly(onResync, service.RESYNC_REASONS.messageGap);
+  });
+
+  it('asks every consumer on a socket to read again when it reconnects, not when it first connects', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    const onResync = sinon.spy();
+    service.subscribe('hashblock', { onMessage: () => {}, onResync });
+    service.start();
+
+    created[0].options.onConnect({ reconnected: false });
+    sinon.assert.notCalled(onResync);
+    created[0].options.onConnect({ reconnected: true });
+
+    sinon.assert.calledOnceWithExactly(onResync, service.RESYNC_REASONS.reconnected);
+  });
+
+  it('refuses a topic it has no decoder for, and a consumer with no message handler', () => {
+    expect(() => service.subscribe('rawtx', { onMessage: () => {} })).to.throw('Unknown topic rawtx');
+    expect(() => service.subscribe('hashblock', {})).to.throw('Topic hashblock needs an onMessage handler');
+  });
+
+  it('closes every socket on stop, and opens them again on the next start', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.start();
+
+    service.stop();
+    sinon.assert.calledOnce(created[0].stop);
+    service.start();
+
+    expect(created).to.have.length(2);
+  });
+});

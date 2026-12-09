@@ -92,28 +92,37 @@ async function fluxDaemonBlockchainInfo() {
   }
 }
 
+// Whether fluxd answered the last read of its height; null before the first.
+let daemonReachable = null;
+
 /**
- * To call the flux daemon blockchain info function at set intervals.
+ * Reads fluxd's height and headers now, and tells the height listeners.
+ * @returns {Promise<void>}
  */
-async function daemonBlockchainInfoService() {
-  let reachable = null;
-  async function pollAndEmit() {
-    const succeeded = await fluxDaemonBlockchainInfo();
-    if (reachable !== succeeded) {
-      const recovered = reachable === false;
-      reachable = succeeded;
-      fluxEventBus.publish(succeeded ? 'daemon:recovered' : 'daemon:unreachable', {});
-      if (recovered) {
-        recoveredListeners.forEach((listener) => {
-          Promise.resolve().then(() => listener()).catch((error) => log.error(error));
-        });
-      }
+async function refreshDaemonHeight() {
+  const succeeded = await fluxDaemonBlockchainInfo();
+  if (daemonReachable !== succeeded) {
+    const recovered = daemonReachable === false;
+    daemonReachable = succeeded;
+    fluxEventBus.publish(succeeded ? 'daemon:recovered' : 'daemon:unreachable', {});
+    if (recovered) {
+      recoveredListeners.forEach((listener) => {
+        Promise.resolve().then(() => listener()).catch((error) => log.error(error));
+      });
     }
   }
-  await pollAndEmit();
+}
+
+/**
+ * Reads fluxd's height now and every daemonInfoIntervalMs. A block fluxd announces
+ * is read when it is announced (blockNotifications); this keeps the headers current
+ * and covers a fluxd that announces nothing.
+ */
+async function daemonBlockchainInfoService() {
+  await refreshDaemonHeight();
   function scheduleNext() {
     setTimeout(async () => {
-      await pollAndEmit();
+      await refreshDaemonHeight();
       scheduleNext();
     }, config.fluxapps.daemonInfoIntervalMs ?? 30000);
   }
@@ -214,6 +223,7 @@ module.exports = {
   onDaemonRecovered,
   getIdentityUpgrade,
   getChainId,
+  refreshDaemonHeight,
 
   // exports for testing purposes
   fluxDaemonBlockchainInfo,

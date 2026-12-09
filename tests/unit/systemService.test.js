@@ -1258,23 +1258,37 @@ describe('system Services tests', () => {
   });
 
   describe('enableFluxdZmq tests', () => {
-    let statStub;
+    const endpoint = 'tcp://127.0.0.1:16123';
+    const wanted = [
+      'zmqpubhashblock',
+      'zmqpubhashblockheight',
+      'zmqpubchainreorg',
+      'zmqpubfluxnodestatus',
+      'zmqpubfluxnodelistdelta',
+    ];
+    const dropped = ['zmqpubhashtx', 'zmqpubrawblock', 'zmqpubrawtx', 'zmqpubsequence'];
+    let fluxConf;
     let errorSpy;
-    let infoSpy;
     let configBackupStub;
     let configWriteStub;
+    let readConfigStub;
     let runCommandStub;
-    let writeStub;
+
+    function holding(keys, at = endpoint) {
+      return new Map(keys.map((key) => [key, at]));
+    }
 
     beforeEach(async () => {
-      writeStub = sinon.stub(fs, 'writeFile').resolves();
+      fluxConf = holding(['zmqpubhashtx', 'zmqpubhashblock', 'zmqpubrawblock', 'zmqpubrawtx', 'zmqpubsequence']);
       errorSpy = sinon.spy(log, 'error');
-      infoSpy = sinon.spy(log, 'info');
-      statStub = sinon.stub(fs, 'stat').resolves({ found: true });
 
       sinon.stub(fs, 'rm').resolves();
       sinon.stub(daemonServiceUtils, 'getFluxdDir').returns('/home/testuser/.flux');
       sinon.stub(daemonServiceUtils, 'getFluxdConfigPath').returns('/home/testuser/.flux/flux.conf');
+      sinon.stub(daemonServiceUtils, 'getConfigValue').callsFake((key) => fluxConf.get(key));
+      sinon.stub(daemonServiceUtils, 'setConfigValue').callsFake((key, value) => { fluxConf.set(key, value); });
+      sinon.stub(daemonServiceUtils, 'deleteConfigValue').callsFake((key) => { fluxConf.delete(key); });
+      readConfigStub = sinon.stub(daemonServiceUtils, 'readDaemonConfig').resolves();
 
       configWriteStub = sinon.stub(daemonServiceUtils, 'writeFluxdConfig').resolves();
       configBackupStub = sinon.stub(daemonServiceUtils, 'createBackupFluxdConfig').resolves();
@@ -1285,25 +1299,51 @@ describe('system Services tests', () => {
       sinon.restore();
     });
 
-    it('should return true if zmq has already been enabled', async () => {
-      const result = await systemService.enableFluxdZmq('tcp://127.0.0.1:16126');
+    it('leaves fluxd alone when flux.conf publishes the topics on the endpoint and nothing else', async () => {
+      fluxConf = holding(wanted);
 
-      sinon.assert.calledWithExactly(statStub, '/home/testuser/.flux/.zmqEnabled');
+      const result = await systemService.enableFluxdZmq(endpoint);
+
       expect(result).to.equal(true);
+      sinon.assert.notCalled(configWriteStub);
+      sinon.assert.notCalled(runCommandStub);
+    });
+
+    it('publishes the topics and drops the others on a node holding the earlier set', async () => {
+      const result = await systemService.enableFluxdZmq(endpoint);
+
+      expect(result).to.equal(true);
+      expect(Object.fromEntries(fluxConf)).to.deep.equal(Object.fromEntries(holding(wanted)));
+      sinon.assert.calledWithExactly(configWriteStub);
+      sinon.assert.calledWithExactly(runCommandStub, 'systemctl', { runAsRoot: true, params: ['restart', 'zelcash.service'] });
+    });
+
+    it('rewrites a node that publishes the topics on another endpoint', async () => {
+      fluxConf = holding(wanted, 'tcp://127.0.0.1:28332');
+
+      const result = await systemService.enableFluxdZmq(endpoint);
+
+      expect(result).to.equal(true);
+      expect(Object.fromEntries(fluxConf)).to.deep.equal(Object.fromEntries(holding(wanted)));
+    });
+
+    it('rewrites a node that publishes the topics and one of the dropped ones', async () => {
+      fluxConf = holding([...wanted, dropped[0]]);
+
+      const result = await systemService.enableFluxdZmq(endpoint);
+
+      expect(result).to.equal(true);
+      expect(fluxConf.has(dropped[0])).to.equal(false);
+      sinon.assert.calledWithExactly(configWriteStub);
     });
 
     it('should return false if endpoint is not a string', async () => {
-      // for .zmqEnabled file
-      statStub.resolves(false);
-
       const result = await systemService.enableFluxdZmq({ badendpoint: true });
 
       expect(result).to.equal(false);
     });
 
     it('should return false and log error if url string is unparseable', async () => {
-      statStub.resolves(false);
-
       const result = await systemService.enableFluxdZmq('notaurl');
 
       expect(result).to.equal(false);
@@ -1311,99 +1351,64 @@ describe('system Services tests', () => {
     });
 
     it('should return false if there is an error getting flux-cli blockcount', async () => {
-      statStub.resolves(false);
       runCommandStub.resolves({ error: 'Test: not running' });
 
-      const result = await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
+      const result = await systemService.enableFluxdZmq(endpoint);
 
       expect(result).to.equal(false);
       sinon.assert.calledOnceWithExactly(errorSpy, 'Error getting blockcount via flux-cli to validate new zmq config, skipping');
     });
 
     it('should return false if there is an error getting systemd zelcash status', async () => {
-      statStub.resolves(false);
-
       runCommandStub.callsFake(async (cmd) => {
         if (cmd === 'flux-cli') return { error: null };
         return { error: 'Zelcash.service does not exist (test error)' };
       });
 
-      const result = await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
+      const result = await systemService.enableFluxdZmq(endpoint);
 
       expect(result).to.equal(false);
       sinon.assert.calledOnceWithExactly(errorSpy, 'Unable to get Fluxd status via systemd, skipping config update');
     });
 
     it('should write a fluxd config backupfile if flux-cli returns no error', async () => {
-      statStub.resolves(false);
-      runCommandStub.resolves({ error: null });
-
-      await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
+      await systemService.enableFluxdZmq(endpoint);
 
       sinon.assert.calledOnceWithExactly(configBackupStub, 'flux.conf.bak');
     });
 
-    it('should write to the main fluxd config file if flux-cli returns no error', async () => {
-      statStub.resolves(false);
-      runCommandStub.resolves({ error: null });
-
-      await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
-
-      sinon.assert.calledWithExactly(configWriteStub);
-    });
-
-    it('should return if there is a parsing error on new config file', async () => {
+    it('reads flux.conf back when fluxd cannot parse the new file', async () => {
       runCommandStub.callsFake(async (cmd, opts) => {
         const { params } = opts;
-        if (params.length && params[0].startsWith('-conf')) {
-          console.log('about to throw');
-          return { error: new Error('test: not working') };
-        }
+        if (params.length && params[0].startsWith('-conf')) return { error: new Error('test: not working') };
         return { error: null };
       });
 
-      statStub.resolves(false);
-
-      const result = await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
+      const result = await systemService.enableFluxdZmq(endpoint);
 
       expect(result).to.equal(false);
       sinon.assert.calledOnceWithExactly(errorSpy, 'Parsing error on new zmq fluxd config file... skipping');
+      sinon.assert.calledOnce(readConfigStub);
+      sinon.assert.calledOnceWithExactly(configWriteStub, 'flux.conf.new');
     });
 
-    it('should restart the zelcash service on successful parse of new service', async () => {
-      statStub.resolves(false);
-
-      const result = await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
-
-      expect(result).to.equal(true);
-      sinon.assert.calledOnceWithExactly(infoSpy, 'ZMQ pub/sub enabled');
-      sinon.assert.calledWithExactly(runCommandStub, 'systemctl', { runAsRoot: true, params: ['restart', 'zelcash.service'] });
-    });
-
-    it('should revert config and reset if there is a problem starting fluxd', async () => {
+    it('puts flux.conf back, reads it and restarts fluxd when fluxd does not restart on the new file', async () => {
       runCommandStub.callsFake(async (cmd, opts) => {
-        if (cmd === 'systemctl' && opts.params[0] === 'restart') return { error: 'broken' };
+        if (cmd === 'systemctl' && opts.params[0] === 'restart' && runCommandStub.getCalls()
+          .filter((call) => call.args[0] === 'systemctl' && call.args[1].params[0] === 'restart').length === 1) {
+          return { error: 'broken' };
+        }
         return { error: null };
       });
-
       const renameStub = sinon.stub(fs, 'rename').resolves();
 
-      statStub.resolves(false);
-
-      const result = await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
+      const result = await systemService.enableFluxdZmq(endpoint);
 
       expect(result).to.equal(false);
       sinon.assert.calledOnceWithExactly(renameStub, '/home/testuser/.flux/flux.conf.bak', '/home/testuser/.flux/flux.conf');
+      sinon.assert.calledOnce(readConfigStub);
+      sinon.assert.callOrder(renameStub, readConfigStub);
       sinon.assert.calledOnceWithExactly(errorSpy, 'Error restarting zelcash.service after config update');
-    });
-
-    it('should write lockfile if everything installed and restarted peroperly', async () => {
-      statStub.resolves(false);
-
-      const result = await systemService.enableFluxdZmq('tcp://1.2.3.4:3333');
-
-      expect(result).to.equal(true);
-      sinon.assert.calledOnceWithExactly(writeStub, '/home/testuser/.flux/.zmqEnabled', '');
     });
   });
 

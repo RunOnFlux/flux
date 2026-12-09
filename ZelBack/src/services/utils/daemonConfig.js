@@ -191,6 +191,14 @@ class DaemonConfig {
     this.#lines.splice(last + 1, 0, { key, value });
   }
 
+  /**
+   * Removes every line that sets a key.
+   * @param {string} key
+   */
+  delete(key) {
+    this.#lines = this.#lines.filter((line) => line.key !== key);
+  }
+
   async write(options = {}) {
     const fileName = options.fileName || null;
 

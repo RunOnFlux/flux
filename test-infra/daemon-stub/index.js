@@ -3,6 +3,7 @@ const express = require('express');
 const secp256k1 = require('secp256k1');
 const fs = require('fs');
 const path = require('path');
+const zmq = require('zeromq');
 
 const app = express();
 app.use(express.json());
@@ -322,11 +323,15 @@ function reportedAddressOf(node) {
   return listedAddressFor(node.ip.split(':')[0]) ?? node.ip;
 }
 
-// The address benchmark tells the node it has. Moves under `benchmark` and `all`.
+// The address benchmark tells the node it has. Moves under `benchmark` and `all`. A
+// `benchmarkPort` is the port benchmark still reports while the node's confirmation
+// carries another: FluxBench reads FluxOS's port at each countersign, and its report
+// lags it.
 function benchmarkAddressOf(node) {
   if (!node) return null;
   const o = overrideFor(node);
-  return o && (o.scope === 'all' || o.scope === 'benchmark') ? o.reported : node.ip;
+  if (!o || (o.scope !== 'all' && o.scope !== 'benchmark')) return node.ip;
+  return o.benchmarkPort ? `${o.reported.split(':')[0]}:${o.benchmarkPort}` : o.reported;
 }
 
 // What benchmark's public-IP probe answers, which moves under either scope.
@@ -481,7 +486,7 @@ const rpcHandlers = {
 
   getzmqnotifications: (params, sourceIp) => {
     if (releasedFluxdNodes.has(sourceIp.replace('::ffff:', ''))) throw rpcError(-32601, 'Method not found');
-    return [];
+    return zmqNotificationsFor(sourceIp);
   },
 
   getinfo: () => ({
@@ -596,7 +601,7 @@ const rpcHandlers = {
   },
 
   getmempoolinfo: () => ({ size: 0, bytes: 0, usage: 0 }),
-  getrawmempool: () => mempool,
+  getrawmempool: () => [...mempool, ...pooledConfirmationTxids.values()],
 
   viewdeterministiczelnodelist: (params, sourceIp) => publishedNodeList(sourceIp),
   viewdeterministicfluxnodelist: (params, sourceIp) => publishedNodeList(sourceIp),
@@ -685,18 +690,29 @@ const rpcHandlers = {
   },
 
   // A confirmation carries the address fluxbench measured for the node, and the
-  // next block mines it: the node's list entry and status move there then.
+  // next block mines it: the node's list entry and status move there then. It is
+  // answered as fluxd answers, with its txid, and held in the mempool until mined.
+  // Under FLUXD_CONFIRMATION_RULES it is refused as fluxd's mempool refuses one:
+  // while the node has one pooled, to another address under
+  // CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
+  // CONFIRM_SAME_ADDRESS_BLOCKS.
   createconfirmationtransaction: (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
-    if (node) {
-      const o = overrideFor(node);
-      const realIp = node.ip.split(':')[0];
-      const aliased = aliasedOwnAddress(sourceIp, node);
-      pendingConfirmations.set(realIp, aliased ?? (o ? o.reported : node.ip));
-      if (aliased) confirmationsFromAliases.add(realIp);
-      else confirmationsFromAliases.delete(realIp);
+    if (!node) return { status: 'Fail to send', txid: '', raw: '' };
+    const o = overrideFor(node);
+    const realIp = node.ip.split(':')[0];
+    const aliased = aliasedOwnAddress(sourceIp, node);
+    const address = aliased ?? (o ? o.reported : node.ip);
+    const txid = `stubconfirm${currentHeight + 1}${node.txhash}`;
+    if (FLUXD_CONFIRMATION_RULES && confirmationRefusal(node, address)) {
+      console.log(`Confirmation of ${address} for ${realIp} refused: ${confirmationRefusal(node, address)}`);
+      return { status: 'Fail to send', txid, raw: 'stub-confirmation-tx-hex' };
     }
-    return { hex: 'stub-confirmation-tx-hex' };
+    pendingConfirmations.set(realIp, address);
+    pooledConfirmationTxids.set(realIp, txid);
+    if (aliased) confirmationsFromAliases.add(realIp);
+    else confirmationsFromAliases.delete(realIp);
+    return { status: 'Successfully Sent', txid, raw: 'stub-confirmation-tx-hex' };
   },
 
   getaddressbalance: () => ({ balance: 0, received: 0 }),
@@ -941,8 +957,33 @@ benchd.use(express.json());
 benchd.post('/', (req, res) => { handleRpc(benchHandlers, req, res).catch((err) => { console.error('benchd rpc:', err); }); });
 benchd.listen(BENCHD_PORT, () => console.log(`Fluxbenchd stub listening on port ${BENCHD_PORT}`));
 
-// Confirmations sent since the last block: real ip -> the address each carries.
+// Confirmations sent since the last block: real ip -> the address each carries, and
+// the txid each is pooled under until mined.
 const pendingConfirmations = new Map();
+const pooledConfirmationTxids = new Map();
+// real ip -> blocks a node's pooled confirmation stays unmined (/confirmation-hold)
+const confirmationHolds = new Map();
+// fluxd's mempool rules for a confirmation, applied when FLUXD_CONFIRMATION_RULES is set:
+// FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1 and the same-address reconfirm floor.
+const FLUXD_CONFIRMATION_RULES = process.env.FLUXD_CONFIRMATION_RULES === 'true';
+const CONFIRM_ADDRESS_CHANGE_BLOCKS = 5;
+const CONFIRM_SAME_ADDRESS_BLOCKS = 500;
+
+/**
+ * Why fluxd's mempool would refuse a confirmation of `address` for `node` now, or null.
+ * @param {object} node The node's list entry.
+ * @param {string} address
+ * @returns {string|null}
+ */
+function confirmationRefusal(node, address) {
+  const realIp = node.ip.split(':')[0];
+  if (pendingConfirmations.has(realIp)) return 'the node has a confirmation pooled';
+  const listed = listedAddressFor(realIp) ?? node.ip;
+  const since = currentHeight - (lastConfirmedHeights.get(realIp) ?? 0);
+  if (address !== listed && since < CONFIRM_ADDRESS_CHANGE_BLOCKS) return `another address ${since} blocks after its last confirmation`;
+  if (address === listed && since <= CONFIRM_SAME_ADDRESS_BLOCKS) return `the listed address ${since} blocks after its last confirmation`;
+  return null;
+}
 // Real ips of listed nodes whose pending confirmation another machine on the same
 // collateral sent.
 const confirmationsFromAliases = new Set();
@@ -1007,6 +1048,18 @@ function fluxnodeTxsAt(height) {
 // IP-change confirmation does on chain; one carrying the address it already
 // has moves an entry an earlier one moved back.
 function mineConfirmations() {
+  // A held confirmation stays pooled through this block.
+  const held = new Map();
+  confirmationHolds.forEach((blocks, realIp) => {
+    if (!pendingConfirmations.has(realIp)) return;
+    if (blocks <= 0) {
+      confirmationHolds.delete(realIp);
+      return;
+    }
+    held.set(realIp, pendingConfirmations.get(realIp));
+    pendingConfirmations.delete(realIp);
+    confirmationHolds.set(realIp, blocks - 1);
+  });
   // eslint-disable-next-line no-restricted-syntax
   for (const [realIp, address] of pendingConfirmations) {
     const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === realIp);
@@ -1037,6 +1090,8 @@ function mineConfirmations() {
     || currentHeight >= (confirmationDue.get(realIpOf(node)) ?? scheduledFrom(node, currentHeight)));
   pendingConfirmations.clear();
   confirmationsFromAliases.clear();
+  confirming.forEach((node) => pooledConfirmationTxids.delete(realIpOf(node)));
+  held.forEach((address, realIp) => pendingConfirmations.set(realIp, address));
   fluxnodeTxsByHeight.set(currentHeight, confirming.map((node) => {
     lastConfirmedHeights.set(realIpOf(node), currentHeight);
     confirmationDue.set(realIpOf(node), currentHeight + intervalOf(node));
@@ -1083,6 +1138,7 @@ function tickBlock() {
     });
     console.log(`Block ${currentHeight}: ${txs.length} app tx(s)`);
   }
+  announceBlock(currentHeight);
 }
 
 function startTicker() {
@@ -1104,6 +1160,84 @@ if (TICKER_AUTOSTART) {
   startTicker();
 } else {
   console.log('Block ticker paused (TICKER_AUTOSTART=false). POST /ticker/start to begin.');
+}
+
+// -- ZMQ publisher --
+//
+// One PUB socket, as fluxd binds one, carrying hashblock and hashblockheight for
+// every block this stub makes. A message is three frames: topic, payload, and a
+// little-endian uint32 sequence counted per topic from zero, which a publisher
+// restart sets back to zero as a fluxd restart does.
+//
+// getzmqnotifications tells a node the topics in zmqTopicsByNode for its address,
+// at ZMQ_ENDPOINT; a node with none set is told of none, as a fluxd without zmqpub
+// settings answers, and keeps to polling.
+
+const ZMQ_PORT = Number(process.env.ZMQ_PORT) || 16123;
+const ZMQ_ENDPOINT = process.env.ZMQ_ENDPOINT || `tcp://127.0.0.1:${ZMQ_PORT}`;
+const ZMQ_TOPICS = ['hashblock', 'hashblockheight'];
+
+let publisher = null;
+const nextSequence = new Map();
+const zmqTopicsByNode = new Map();
+// Sends are chained so a node reads blocks in the order they were made.
+let sendChain = Promise.resolve();
+
+function sequenceFrame(seq) {
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(seq, 0);
+  return buf;
+}
+
+// The 32 bytes a block's hash is published as: the stub's hashes are labels, not hex.
+function hashBytes(height) {
+  return crypto.createHash('sha256').update(hashAt(height)).digest();
+}
+
+function publish(topic, payload) {
+  if (!publisher) return;
+  const seq = nextSequence.get(topic) ?? 0;
+  nextSequence.set(topic, seq + 1);
+  const frames = [Buffer.from(topic, 'utf8'), payload, sequenceFrame(seq)];
+  sendChain = sendChain
+    .then(() => publisher.send(frames))
+    .catch((e) => console.error(`ZMQ publish of ${topic} seq ${seq} failed: ${e.message}`));
+}
+
+function announceBlock(height) {
+  const hash = hashBytes(height);
+  const heightFrame = Buffer.alloc(4);
+  heightFrame.writeUInt32LE(height, 0);
+  publish('hashblock', hash);
+  publish('hashblockheight', Buffer.concat([hash, heightFrame]));
+}
+
+async function bindPublisher() {
+  publisher = new zmq.Publisher();
+  // A port closed a moment ago can still be held; rebinding retries for two seconds.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await publisher.bind(`tcp://0.0.0.0:${ZMQ_PORT}`);
+      console.log(`ZMQ publisher bound on ${ZMQ_PORT}, announced as ${ZMQ_ENDPOINT}`);
+      return;
+    } catch (e) {
+      if (attempt === 19) throw e;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 100); });
+    }
+  }
+}
+
+bindPublisher().catch((e) => {
+  console.error(`ZMQ publisher failed to bind: ${e.message}`);
+  process.exit(1);
+});
+
+function zmqNotificationsFor(sourceIp) {
+  const node = sourceIp ? nodeBySourceIp(sourceIp) : null;
+  const topics = node ? zmqTopicsByNode.get(node.ip.split(':')[0]) ?? [] : [];
+  return topics.map((topic) => ({ type: `pub${topic}`, address: ZMQ_ENDPOINT, hwm: 1000 }));
 }
 
 // -- Test harness control API --
@@ -1197,6 +1331,7 @@ control.post('/advance-block', (req, res) => {
     });
     console.log(`Block ${currentHeight}: ${txs.length} app tx(s) (manual advance)`);
   }
+  announceBlock(currentHeight);
   res.json({ currentHeight });
 });
 
@@ -1272,12 +1407,30 @@ control.post('/benchmark-unresolved/:ip', (req, res) => {
   return res.json({ node: key, unresolved });
 });
 
+// A node's pooled confirmation, and the next one it sends, stays unmined for { blocks }.
+control.post('/confirmation-hold/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const blocks = Number((req.body || {}).blocks);
+  if (!Number.isInteger(blocks) || blocks < 0) return res.status(400).json({ error: 'blocks must be a whole number' });
+  confirmationHolds.set(key, blocks);
+  return res.json({ node: key, blocks });
+});
+
+// A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
+control.post('/confirmation-drop/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const dropped = pendingConfirmations.delete(key);
+  pooledConfirmationTxids.delete(key);
+  confirmationHolds.delete(key);
+  return res.json({ node: key, dropped });
+});
+
 control.post('/node-address/:ip', (req, res) => {
   const key = String(req.params.ip).split(':')[0];
   const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === key);
   if (!node) return res.status(404).json({ error: `no node in the list at ${key}` });
 
-  const { reported, scope = 'all' } = req.body || {};
+  const { reported, scope = 'all', benchmarkPort = null } = req.body || {};
   if (!reported) {
     // Benchmark is back at once; a move the chain made is undone the way it
     // was made, by a confirmation the next block mines.
@@ -1293,6 +1446,9 @@ control.post('/node-address/:ip', (req, res) => {
   }
   if (!['all', 'benchmark', 'publicip'].includes(scope)) {
     return res.status(400).json({ error: `scope must be 'all', 'benchmark' or 'publicip', got '${scope}'` });
+  }
+  if (benchmarkPort !== null && (scope !== 'benchmark' || !Number.isInteger(benchmarkPort))) {
+    return res.status(400).json({ error: `benchmarkPort is a port under scope 'benchmark', got ${benchmarkPort} under '${scope}'` });
   }
 
   // A bare address keeps the node's own port. The api port is what its peers reach
@@ -1310,9 +1466,17 @@ control.post('/node-address/:ip', (req, res) => {
     if (reportedAddresses.get(key)?.scope !== 'all') reportAddress(key, { reported: full, scope: 'benchmark', ...keepListed });
     pendingConfirmations.set(key, full);
   } else {
-    reportAddress(key, { reported: full, scope, ...keepListed });
+    reportAddress(key, {
+      reported: full, scope, ...keepListed, ...(benchmarkPort ? { benchmarkPort } : {}),
+    });
+    // A fluxd that decides the node's address confirms a changed one itself, from its
+    // decided IP and the port FluxOS publishes: mined in the next block.
+    const decided = decidedAddresses.get(key)?.address;
+    if (decided && scope === 'benchmark') pendingConfirmations.set(key, `${decided.split(':')[0]}:${full.split(':')[1] ?? realPort ?? 16127}`);
   }
-  return res.json({ node: key, reported: full, scope });
+  return res.json({
+    node: key, reported: full, scope, benchmarkPort,
+  });
 });
 
 control.post('/queue-app-tx', (req, res) => {
@@ -1803,6 +1967,8 @@ control.post('/reset', (req, res) => {
   reportedAddresses.clear();
   formerReportedAddresses.clear();
   pendingConfirmations.clear();
+  pooledConfirmationTxids.clear();
+  confirmationHolds.clear();
   confirmationsFromAliases.clear();
   confirmationIntervals.clear();
   confirmationDue.clear();
@@ -1842,6 +2008,39 @@ control.get('/journal', (req, res) => {
 control.delete('/journal', (req, res) => {
   requestJournal.length = 0;
   res.json({ cleared: true });
+});
+
+// The topics getzmqnotifications tells the node at `ip` this fluxd publishes:
+// { topics }, a subset of ZMQ_TOPICS. An empty list is a fluxd that publishes none.
+control.post('/zmq-topics/:ip', (req, res) => {
+  const topics = req.body?.topics ?? [];
+  if (!Array.isArray(topics) || topics.some((topic) => !ZMQ_TOPICS.includes(topic))) {
+    return res.status(400).json({ error: `topics must be a list of ${ZMQ_TOPICS.join(', ')}` });
+  }
+  zmqTopicsByNode.set(req.params.ip, [...topics]);
+  return res.json({ ip: req.params.ip, topics });
+});
+
+// The next `count` messages of `topic` are counted and not sent, as a publisher
+// whose queue overflowed drops them: a subscriber sees the gap in the sequence.
+control.post('/zmq/drop', (req, res) => {
+  const { topic, count = 1 } = req.body || {};
+  if (!ZMQ_TOPICS.includes(topic)) return res.status(400).json({ error: `topic must be one of ${ZMQ_TOPICS.join(', ')}` });
+  nextSequence.set(topic, (nextSequence.get(topic) ?? 0) + Number(count));
+  return res.json({ topic, nextSequence: nextSequence.get(topic) });
+});
+
+// Closes and binds the publisher again, its sequences from zero: a fluxd restart
+// as a subscriber sees one.
+control.post('/zmq/restart', async (req, res) => {
+  const closing = publisher;
+  publisher = null;
+  await sendChain.catch(() => {});
+  closing?.close();
+  nextSequence.clear();
+  sendChain = Promise.resolve();
+  await bindPublisher();
+  res.json({ restarted: true });
 });
 
 control.listen(CONTROL_PORT, () => console.log(`Control API listening on port ${CONTROL_PORT}`));
