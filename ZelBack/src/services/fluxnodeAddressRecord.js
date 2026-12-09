@@ -36,6 +36,9 @@ const collection = () => daemonDatabase().collection(RECORD_COLLECTION);
 
 let recordedHeight = 0;
 const waiters = new Set();
+// Told, for each block recorded as the explorer processes it, the collaterals the
+// block confirmed.
+const confirmationListeners = new Set();
 
 /**
  * A node's collateral as the record keys it.
@@ -90,20 +93,25 @@ function confirmationsIn(block) {
 }
 
 /**
- * A node's record once a block at `height` confirms it at `ip`.
- * @param {{ip: string, height: number, firstHeight: number, changes: object[]}|undefined} before
+ * A node's record once a block at `height`, made at `time`, confirms it at `ip`.
+ * @param {{ip: string, height: number, time?: number, firstHeight: number, changes: object[]}|undefined} before
  *   Its record before the block, undefined when it has none.
  * @param {string} ip
  * @param {number} height
- * @returns {{ip: string, height: number, firstHeight: number, changes: object[]}}
+ * @param {number} [time] The block's time (s).
+ * @returns {{ip: string, height: number, time?: number, firstHeight: number, changes: object[]}}
  */
-function confirmedAt(before, ip, height) {
-  if (!before) return { ip, height, firstHeight: height, changes: [] };
-  if (before.ip === ip) return { ...before, height };
+function confirmedAt(before, ip, height, time) {
+  const at = Number.isFinite(time) ? { time } : {};
+  if (!before) return {
+    ip, height, ...at, firstHeight: height, changes: [],
+  };
+  if (before.ip === ip) return { ...before, height, ...at };
   return {
     ...before,
     ip,
     height,
+    ...at,
     changes: [
       ...before.changes.filter((change) => change.height > height - CONFIRMATION_EXPIRY_BLOCKS),
       { from: before.ip, to: ip, height },
@@ -135,7 +143,7 @@ async function writeBlock(block, records) {
     const held = new Map((await records.find({ _id: { $in: [...confirmed.keys()] } }).toArray())
       .map(({ _id, ...record }) => [_id, record]));
     await records.bulkWrite([...confirmed].map(([_id, ip]) => ({
-      replaceOne: { filter: { _id }, replacement: confirmedAt(held.get(_id), ip, block.height), upsert: true },
+      replaceOne: { filter: { _id }, replacement: confirmedAt(held.get(_id), ip, block.height, block.time), upsert: true },
     })), { ordered: true });
   }
   await records.deleteMany({ height: { $lt: keptFrom(block.height) } });
@@ -154,8 +162,34 @@ async function writeBlock(block, records) {
  * @returns {Promise<void>}
  */
 async function recordBlock(block) {
-  if (await writeBlock(block, collection())) noteRecorded(block.height);
-  else if (recordedHeight > 0) await drop(dbHelper.onMaintenanceClient(daemonDatabase()));
+  if (await writeBlock(block, collection())) {
+    noteRecorded(block.height);
+    const confirmed = [...confirmationsIn(block).keys()];
+    if (confirmed.length) confirmationListeners.forEach((listener) => listener(confirmed));
+  } else if (recordedHeight > 0) await drop(dbHelper.onMaintenanceClient(daemonDatabase()));
+}
+
+/**
+ * Tells `listener`, for each block recorded as the explorer processes it, the
+ * collaterals the block confirmed.
+ * @param {function(string[]): void} listener
+ * @returns {function(): void} Stops telling it.
+ */
+function onConfirmed(listener) {
+  confirmationListeners.add(listener);
+  return () => confirmationListeners.delete(listener);
+}
+
+/**
+ * Where and when the chain last confirmed the node with `collateral`: its address,
+ * the block's height and the block's time (s), absent for a confirmation recorded
+ * without one.
+ * @param {string} collateral From collateralOf.
+ * @returns {Promise<{ip: string, height: number, time?: number}|null>} Rejects when
+ *   the record cannot be read.
+ */
+async function lastConfirmation(collateral) {
+  return collection().findOne({ _id: collateral }, { projection: { _id: 0, ip: 1, height: 1, time: 1 } });
 }
 
 /**
@@ -301,7 +335,7 @@ async function rebuild(height, fetchBlock, database) {
     // eslint-disable-next-line no-await-in-loop
     const block = await fetchBlock(blockHeight);
     if (block.confirmations <= RECORD_BLOCKS) {
-      confirmationsIn(block).forEach((ip, collateral) => built.set(collateral, confirmedAt(built.get(collateral), ip, block.height)));
+      confirmationsIn(block).forEach((ip, collateral) => built.set(collateral, confirmedAt(built.get(collateral), ip, block.height, block.time)));
       built.forEach((record, collateral) => {
         if (record.height < keptFrom(block.height)) built.delete(collateral);
       });
@@ -345,6 +379,8 @@ module.exports = {
   highestRecorded,
   movedBetween,
   movedAwayFrom,
+  lastConfirmation,
+  onConfirmed,
   restoreToHeight,
   drop,
   isBuilt,

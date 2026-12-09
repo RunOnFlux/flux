@@ -780,6 +780,95 @@ describe('fluxCommunication tests', () => {
     });
   });
 
+  describe('a refused move', () => {
+    // eslint-disable-next-line global-require
+    const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
+    const peerSocket = {
+      ip: '127.0.0.8',
+      port: '16127',
+      key: '127.0.0.8:16127',
+      direction: 'outgoing',
+      badMessageTimestamps: [],
+      close: () => {},
+      sendNak: () => {},
+    };
+    const COLLATERAL_ID = `${'ab'.repeat(32)}:2`;
+    let verify;
+    // the address record telling which nodes a block confirmed
+    let confirmed;
+
+    beforeEach(() => {
+      cacheManager.announcementSeen.clear();
+      verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.NODE_NOT_FOUND);
+      sinon.stub(fluxCommunicationUtils, 'moveSignerCollateral').resolves(COLLATERAL_ID);
+      confirmed = null;
+      sinon.stub(fluxnodeAddressRecord, 'onConfirmed').callsFake((listener) => {
+        confirmed = listener;
+        return () => { confirmed = null; };
+      });
+    });
+
+    afterEach(() => {
+      // the block that confirms the signer leaves no move of this test held
+      confirmed?.([COLLATERAL_ID]);
+      sinon.restore();
+    });
+
+    const copy = (broadcastedAt) => ({
+      version: 1,
+      pubKey: '0400',
+      timestamp: Date.now(),
+      signature: 'sig',
+      data: {
+        type: 'fluxipchanged', version: 1, oldIP: '203.0.113.7:16127', newIP: '203.0.113.8:16127', broadcastedAt,
+      },
+    });
+
+    it('is verified once: its copies are dropped while its node is not confirmed again', async () => {
+      const at = Date.now();
+
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      expect(verify.callCount).to.equal(1);
+    });
+
+    it('is judged again once the chain confirms its node, and no longer listened for', async () => {
+      const at = Date.now();
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      confirmed([`${'cd'.repeat(32)}:0`]);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      expect(verify.callCount, 'another node confirmed').to.equal(1);
+
+      confirmed([COLLATERAL_ID]);
+      expect(confirmed, 'listening').to.equal(null);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      expect(verify.callCount).to.equal(2);
+    });
+
+    it('is judged again once it is too old to be applied', async () => {
+      const at = Date.now() - messageStore.IP_CHANGED_VALIDITY_MS + 50;
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await new Promise((resolve) => { setTimeout(resolve, 100); });
+
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      expect(verify.callCount).to.equal(2);
+    });
+
+    it('holds nothing for a move whose signer no address it names lists', async () => {
+      fluxCommunicationUtils.moveSignerCollateral.resolves(null);
+      const at = Date.now();
+
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+
+      expect(verify.callCount).to.equal(2);
+    });
+  });
+
   describe('the flood filter cannot be talked out of deduplicating', () => {
     // The dispatcher is not exported - the transport installs it on the peer manager as
     // it loads, which is the same object production calls.
@@ -3278,6 +3367,11 @@ describe('fluxCommunication tests', () => {
       expireStub = sinon.stub(messageStore, 'expireLocationsForSigterm').resolves();
       removeStub = sinon.stub(messageStore, 'removeLocationForAppRemoved').resolves();
       sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({ collection: () => ({}) }) });
+      // the chain has recorded the senders' last confirmations, none of them after a move
+      // eslint-disable-next-line global-require
+      const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
+      sinon.stub(fluxnodeAddressRecord, 'whenRecorded').resolves(true);
+      sinon.stub(fluxnodeAddressRecord, 'lastConfirmation').resolves(null);
     });
 
     afterEach(() => {
