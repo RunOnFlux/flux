@@ -159,7 +159,7 @@ describe('a node the chain moved keeps its rows until its move is heard', functi
     await waitFor(async () => { told = await moveHeldBy(MOVER, oldSocket, newSocket); return Boolean(told); }, {
       timeout: 120000, interval: 2000, label: 'the node records and tells its move',
     });
-    expect(told.data.broadcastedAt, 'fixture: the move the node tells is the one it recorded').to.equal(recorded.movedAt);
+    expect(told.data.broadcastedAt, 'fixture: the move the node tells is the one it recorded').to.equal(recorded.switchedAt);
 
     // eslint-disable-next-line no-restricted-syntax
     for (const j of peers) {
@@ -168,7 +168,7 @@ describe('a node the chain moved keeps its rows until its move is heard', functi
       await waitFor(async () => { held = await moveHeldBy(j, oldSocket, newSocket); return Boolean(held); }, {
         timeout: 180000, interval: 3000, label: `node ${j} holds the move`,
       });
-      expect(held.data.broadcastedAt, `the time node ${j} holds for the move`).to.equal(recorded.movedAt);
+      expect(held.data.broadcastedAt, `the time node ${j} holds for the move`).to.equal(recorded.switchedAt);
       // eslint-disable-next-line no-await-in-loop
       await waitFor(async () => (await rowsAt(j, oldSocket)).length === 0 && (await rowsAt(j, newSocket)).length === 1, {
         timeout: 180000, interval: 3000, label: `node ${j} holds the app at the new address only`,
