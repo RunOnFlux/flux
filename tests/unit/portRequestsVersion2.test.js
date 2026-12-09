@@ -17,6 +17,8 @@ const verificationHelper = require('../../ZelBack/src/services/verificationHelpe
 const { default: cacheManager } = require('../../ZelBack/src/services/utils/cacheManager');
 const certificateMemory = require('../../ZelBack/src/services/utils/certificateMemory');
 const { senderTo, signedRequestTo } = require('../../ZelBack/src/services/utils/nodeSigner');
+const { NodeForm, nodeCallerOfBody } = require('../../ZelBack/src/services/nodeRequests/nodeRequest');
+const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const { nodeWithRuntimeKey, CHAIN_ID } = require('./runtimeKeyTestDouble');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
@@ -178,7 +180,7 @@ describe('the sibling ports ask, version 2', () => {
       const [url, request] = post.firstCall.args;
       expect(url).to.equal('http://10.0.0.4:16127/flux/keepupnpportsopen');
       expect(request).to.include({
-        version: 2, from: us.collateral, to: observer.collateral, timestamp: NOW / 1000,
+        version: 2, from: us.collateral, to: observer.collateral, target: observer.ip, timestamp: NOW,
       });
       expect(request.ports).to.include(31000);
       expect(await takenBy(observer, request)).to.equal(true);
@@ -196,11 +198,16 @@ describe('the sibling ports ask, version 2', () => {
     });
   });
 
+  // The router identifies the node an ask comes from (nodeRequest) before the answer is
+  // made; the route takes the addressed form and the one in ms.
   describe('answering', () => {
     const resStub = () => ({ json: sinon.stub() });
+    const FORMS = [NodeForm.ADDRESSED, NodeForm.MILLISECONDS];
     const askFrom = async (node) => {
       const sender = await senderTo(signerOf(node), us.ip);
-      const ask = { ...sender, asking: 'portsInUse', timestamp: NOW };
+      const ask = {
+        ...sender, asking: 'portsInUse', target: us.ip, timestamp: NOW,
+      };
       return { ...ask, signature: node.sign(JSON.stringify(ask)) };
     };
 
@@ -210,12 +217,16 @@ describe('the sibling ports ask, version 2', () => {
 
     beforeEach(() => {
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
+      sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves(us.ip);
     });
 
     it('answers a sibling\'s ask made for this node, and names that sibling in the answer', async () => {
       const res = resStub();
+      const body = await askFrom(siblingA);
+      const nodeCaller = await nodeCallerOfBody(body, FORMS);
+      expect(nodeCaller).to.include({ collateral: siblingA.collateral });
 
-      await portManager.portsInUseApi({ body: await askFrom(siblingA) }, res);
+      await portManager.portsInUseApi({ body, nodeCaller, admittedAs: Privilege.FLUX_NODE }, res);
 
       const { status, data } = res.json.firstCall.args[0];
       expect(status).to.equal('success');
@@ -226,27 +237,20 @@ describe('the sibling ports ask, version 2', () => {
       expect(await fluxNetworkHelper.verifySignedFluxnodeMessage(data, { socketAddress: us.ip })).to.equal(true);
     });
 
-    it('refuses an ask made for another node', async () => {
+    it('takes an ask made for another node as no node\'s', async () => {
       const ask = await askFrom(siblingA);
       self = siblingB;
-      portManager = proxyquire('../../ZelBack/src/services/appNetwork/portManager', {
-        '../utils/nodeSigner': { nodeSigner: async () => signerOf(self), senderTo, signedRequestTo },
-      });
-      const res = resStub();
 
-      await portManager.portsInUseApi({ body: ask }, res);
-
-      expect(res.json.firstCall.args[0].status).to.equal('error');
+      expect(await nodeCallerOfBody(ask, FORMS)).to.equal(null);
     });
 
-    it('refuses an ask that names no node it is for', async () => {
+    it('takes an ask that names no node it is for as no node\'s', async () => {
       const { sender } = signerOf(siblingA);
-      const ask = { ...sender, asking: 'portsInUse', timestamp: NOW };
-      const res = resStub();
+      const ask = {
+        ...sender, asking: 'portsInUse', target: us.ip, timestamp: NOW,
+      };
 
-      await portManager.portsInUseApi({ body: { ...ask, signature: siblingA.sign(JSON.stringify(ask)) } }, res);
-
-      expect(res.json.firstCall.args[0].status).to.equal('error');
+      expect(await nodeCallerOfBody({ ...ask, signature: siblingA.sign(JSON.stringify(ask)) }, FORMS)).to.equal(null);
     });
 
     it('names nobody when it answers on privilege a body that only claims a collateral', async () => {
