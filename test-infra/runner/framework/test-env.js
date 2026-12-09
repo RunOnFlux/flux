@@ -2406,7 +2406,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     // node `from`'s disk: its databases, and its volume, which holds its apps'
     // data, their volume images and docker's data root with the apps' containers
     // and images. The volume is copied with `from` paused, so the copy is one
-    // moment of it, as a disk snapshot is.
+    // moment of it, as a disk snapshot is. The copy starts with a sync: a pause
+    // stops the node's processes, not the kernel writing back the app volumes
+    // loop-mounted inside it, and sync(2) writes back every filesystem on the host.
     async cloneNodeDisk(from, to) {
       if (!deferredBuilders.has(to)) throw new Error(`cloneNodeDisk: node ${to} is not a deferred node yet to start`);
       await dbClient(to + 1).cloneFrom(from + 1, clients[from]);
@@ -2414,7 +2416,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       const source = dockerode.getContainer(clients[from].container.getId());
       const copy = await dockerode.createContainer({
         Image: image('flux-e2e-fluxos-01'),
-        Entrypoint: ['bash', '-c', 'set -o pipefail; tar --xattrs --xattrs-include="*" --acls -S -C /from -cpf - . | tar --xattrs --xattrs-include="*" --acls -C /to -xpf -'],
+        Entrypoint: ['bash', '-c', 'sync && set -o pipefail; tar --xattrs --xattrs-include="*" --acls -S -C /from -cpf - . | tar --xattrs --xattrs-include="*" --acls -C /to -xpf -'],
         HostConfig: { Binds: [`${volumeNames[from]}:/from:ro`, `${volumeNames[to]}:/to`] },
         Labels: runLabels(),
       });
