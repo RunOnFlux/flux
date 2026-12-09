@@ -27,8 +27,9 @@ import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-kn
 
 const SUBJECT = 1;
 const WITNESS = 2;
-const LATE_OBSERVER = 3;
-const STUB = 4;
+const STUB = 3;
+// deferred: the fleet's last node
+const LATE_OBSERVER = 4;
 const HOME_PORT = 16127;
 const AWAY_PORT = 16197;
 // fluxCommunicationUtils' BROADCAST_CLOCK_SKEW_MS, and a margin past it.
