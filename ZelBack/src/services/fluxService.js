@@ -2138,6 +2138,36 @@ async function streamChainPreparation(req, res) {
   }
 }
 
+// fluxd's exit status when no earlier release follows the chain's best block
+// (past the draw, the state root or identity): there is no earlier form to write.
+const EXPORT_REFUSED = 3;
+
+/**
+ * The fluxnode state of the stopped fluxd, written by fluxd as the determ_zelnodes
+ * an earlier release reads (`-exportlegacynodedb`), into a new directory. fluxd
+ * leaves its own data directory as it is.
+ * @returns {Promise<string|null>} the directory holding determ_zelnodes; null when
+ *   fluxd refuses because no earlier release follows the chain.
+ * @throws {Error} on any other failure: the caller sends no chain an earlier
+ *   release would read without its fluxnode state.
+ */
+async function exportLegacyNodeState() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'flux-node-state-'));
+  const dataDir = daemonServiceUtils.fluxdDataDir();
+  const { error, stderr } = await serviceHelper.runCommand('fluxd', {
+    params: [`-datadir=${dataDir}`, `-conf=${path.join(dataDir, 'flux.conf')}`, `-exportlegacynodedb=${dir}`],
+    timeout: 120_000,
+    logError: false,
+  });
+  if (!error) return dir;
+  await fs.rm(dir, { recursive: true, force: true });
+  if (error.code === EXPORT_REFUSED) {
+    log.info(`Stream chain carries no determ_zelnodes: ${String(stderr).trim()}`);
+    return null;
+  }
+  throw new Error(`fluxd could not write its fluxnode state for an earlier release: ${error.message}`);
+}
+
 /**
  * Streams the blockchain via http at breakneck speeds.
  *
@@ -2202,6 +2232,7 @@ async function streamChain(req, res) {
   }
 
   let monitorTimer = null;
+  let nodeStateDir = null;
 
   try {
     lock = true;
@@ -2246,9 +2277,10 @@ async function streamChain(req, res) {
     const fluxdOwns = (stats) => owner === null || (!stats.isSymbolicLink() && stats.uid === owner);
 
     // A chain is its blocks and chainstate. A fluxd that keeps the fluxnode state apart from
-    // the chainstate keeps it in determ_zelnodes beside them; one that keeps it in the
-    // chainstate has none, and a determ_zelnodes there is still streamed when fluxd's own.
-    // The order can matter when doing the stream live, the level db's can be volatile.
+    // the chainstate keeps it in determ_zelnodes beside them, streamed as it is; one that
+    // keeps it in the chainstate has none, and the stream carries the determ_zelnodes fluxd
+    // writes for an earlier release (exportLegacyNodeState), which a later release sets
+    // aside. The order can matter when doing the stream live, the level db's can be volatile.
     const folderState = async (f) => {
       try {
         const stats = owner === null ? await fs.stat(path.join(base, f)) : await fs.lstat(path.join(base, f));
@@ -2287,6 +2319,15 @@ async function streamChain(req, res) {
       return;
     }
 
+    // Without determ_zelnodes the fluxnode state is in the chainstate, which an earlier
+    // release does not read and does not refuse: it runs with an empty node list. Such a
+    // chain goes out only with the determ_zelnodes fluxd writes for it, which needs fluxd
+    // stopped.
+    if (!safe && nodeState === 'absent') {
+      safeSetResponseStatus(res, 422, 'This chain keeps its fluxnode state in its chainstate: it streams in safe mode only.');
+      return;
+    }
+
     if (safe) {
       // we have to build the client here so that we can avoid the cache. We should have an option for he
       // blockChainRpcs thing to skip cache. A fluxd that publishes no RPC port is not running.
@@ -2306,9 +2347,15 @@ async function streamChain(req, res) {
       return;
     }
 
-    const infoPromises = folders.map(
-      (f) => serviceHelper.dirInfo(path.join(base, f), { padFiles: 512 }),
-    );
+    if (nodeState === 'absent') {
+      nodeStateDir = await exportLegacyNodeState();
+      if (nodeStateDir) folders.unshift({ name: 'determ_zelnodes', base: nodeStateDir });
+    }
+
+    const infoPromises = folders.map((f) => serviceHelper.dirInfo(
+      typeof f === 'string' ? path.join(base, f) : path.join(f.base, f.name),
+      { padFiles: 512 },
+    ));
     const info = await Promise.all(infoPromises).catch(() => [{ count: 0, size: 0 }]);
 
     const { count, size } = info.reduce((prev, current) => (
@@ -2378,6 +2425,7 @@ async function streamChain(req, res) {
     if (!res.headersSent) safeSetResponseStatus(res, 500, 'Unable to stream the chain');
   } finally {
     clearTimeout(monitorTimer);
+    if (nodeStateDir) await fs.rm(nodeStateDir, { recursive: true, force: true }).catch(() => {});
     // start services
     if (daemonStartRequired) {
       daemonStartRequired = false;
