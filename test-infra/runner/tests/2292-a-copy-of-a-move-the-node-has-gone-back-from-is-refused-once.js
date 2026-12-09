@@ -11,7 +11,9 @@
  * filter holds nothing of it, and lists the subject at 16127. A stub peer then sends it
  * the move three times, each a copy signed afresh with the subject's key, as relays carry
  * a copy inside its relay window. A move judged by the list alone (signer listed at the
- * address it left) would be accepted.
+ * address it left) would be accepted. The fleet keeps production's location lifetime,
+ * which is how long a move is applied and its refusal held: the harness's compressed one
+ * is shorter than the subject takes to move away and back.
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
@@ -23,7 +25,7 @@ import { nodeKey } from '../framework/keys.js';
 import { signBtcMessage } from '../auth.js';
 import { waitFor, assertNoEvent } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 
 const SUBJECT = 1;
 const WITNESS = 2;
@@ -64,6 +66,7 @@ describe('a copy of a move the node has gone back from', function () {
       stubPeers: [STUB],
       proxiedNodes: [SUBJECT],
       confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
+      configOverrides: { fluxapps: { ...PRODUCTION_LOCATION_EXPIRIES } },
     });
     await bootAndPeer(env);
     await waitFor(() => listedAt(WITNESS, HOME_PORT), { timeout: 120000, interval: 2000, label: 'the subject listed at its first port' });
