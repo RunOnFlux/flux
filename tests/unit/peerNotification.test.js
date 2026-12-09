@@ -773,15 +773,13 @@ describe('peerNotification tests', () => {
       sinon.assert.calledOnce(sendToAllStub);
     });
 
-    it('announces a move on its third list update after capability returns, and once', async () => {
+    it('announces a move on its first list update after capability returns, and once', async () => {
       await started();
       ownMoveChanged(true);
       ownMoveChanged(false);
       capabilityChanged(false);
 
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
 
@@ -806,25 +804,23 @@ describe('peerNotification tests', () => {
       sinon.assert.notCalled(sendToAllStub);
 
       capabilityChanged(true);
-      listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
+      listUpdated();
+      await settle();
+      sinon.assert.calledOnce(sendToAllStub);
     });
 
     it('starts the count again when capability goes and returns', async () => {
       await started();
       ownMoveChanged(true);
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
       capabilityChanged(false);
       listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
 
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
       listUpdated();
@@ -844,8 +840,8 @@ describe('peerNotification tests', () => {
       ownMoveChanged(true);
       capabilityChanged(false);
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
+      await settle();
+      sinon.assert.notCalled(announceKeptRemovalsStub);
       listUpdated();
       await settle();
       sinon.assert.calledOnce(announceKeptRemovalsStub);
