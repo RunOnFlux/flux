@@ -6,6 +6,9 @@
 // FluxOS's own rules are what make the switch worth having: each firewalled node
 // must end up with a rule only FluxOS writes, so a firewall that came up but that
 // FluxOS never saw as active fails here.
+//
+// The Arcane node boots with FluxOS held, so its firewall is read as the ISO leaves
+// it before FluxOS changes it: the ISO limits SSH on port 22, and FluxOS allows it.
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
@@ -32,6 +35,7 @@ describe('2501 firewalled nodes', function suite() {
   this.timeout(600000);
 
   let env;
+  let arcaneBaseline;
   dumpLogsOnFailure(() => env);
 
   async function ufwStatus(index) {
@@ -70,7 +74,10 @@ describe('2501 firewalled nodes', function suite() {
       firewall: [LEGACY, ARCANE],
       tickerAutostart: false,
       syncedNodes: [0, 1, 2],
+      fluxosHeldNodes: [ARCANE],
     });
+    arcaneBaseline = await ufwStatus(ARCANE);
+    await env.releaseNode(ARCANE);
   });
 
   afterTeardown(async () => {
@@ -87,11 +94,19 @@ describe('2501 firewalled nodes', function suite() {
   });
 
   it('boots an Arcane node with the ISO\'s firewall', async () => {
-    const status = await ufwStatus(ARCANE);
+    const status = arcaneBaseline;
     expect(status).to.match(/^Status: active$/m);
     expect(status).to.match(/^Default: deny \(incoming\), allow \(outgoing\), deny \(routed\)$/m);
     expect(status).to.match(/^22\/tcp \(OpenSSH\)\s+LIMIT IN\s+Anywhere\s*$/m);
     expect(status, 'the legacy installer\'s port range is not the ISO\'s').to.not.match(/16100:16199/);
+  });
+
+  it('allows SSH on port 22 of the Arcane node, where the ISO limits it', async () => {
+    await firewallAdjusted(ARCANE);
+    const status = await ufwStatus(ARCANE);
+    expect(status).to.match(/^22\/tcp \(OpenSSH\)\s+ALLOW IN\s+Anywhere\s*$/m);
+    expect(status).to.match(/^22\/tcp \(OpenSSH \(v6\)\)\s+ALLOW IN\s+Anywhere \(v6\)\s*$/m);
+    expect(status.split('\n').filter((line) => /OpenSSH/.test(line) && /LIMIT/.test(line)), 'OpenSSH limits left').to.deep.equal([]);
   });
 
   it('lets FluxOS add its own rules on both', async () => {
