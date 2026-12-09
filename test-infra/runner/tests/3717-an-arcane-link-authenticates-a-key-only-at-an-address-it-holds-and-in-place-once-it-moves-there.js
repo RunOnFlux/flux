@@ -40,6 +40,7 @@ import { dbClient } from '../framework/db-client.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const REAL = [0, 1, 2, 3];
 const SHARED = 4;
@@ -164,6 +165,7 @@ describe('an Arcane link authenticates a key only at an address it holds, and in
     this.timeout(600000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 6,
       stubPeers: [SHARED, UNLISTED],
       arcaneStubPeers: [SHARED, UNLISTED],

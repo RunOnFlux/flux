@@ -15,6 +15,7 @@ import { dbClient } from '../framework/db-client.js';
 import { evictedEvent } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A node that ran an app moves, and the chain lists it at the new address before
 // its peers hear the move. Each peer finds nothing listed at the address it left,
@@ -57,6 +58,7 @@ describe('a node the chain moved keeps its rows until its move is heard', functi
     this.timeout(900000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 4,
       tickerAutostart: false,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S } },
