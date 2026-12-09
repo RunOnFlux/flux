@@ -192,6 +192,8 @@ export function nodeClient(nodeNum) {
 
       for (const name of [
         'block:processed',
+        // what a backup found of a folder whose sync index holds nothing
+        'backup:emptyFolder',
         'masterSlave:started',
         'masterSlave:operatorStartSettled',
         'stream:gap',
