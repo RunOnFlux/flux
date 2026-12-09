@@ -2220,7 +2220,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
         // Every stub asks, for the nodes it is declared a peer of. It repeats
         // on an interval, so a node held back at boot is asked once it starts.
         DIAL_TARGETS: (stubPeerings.get(stubIdx) ?? [])
-          .map((i) => subnet.nodeIp(i + 1))
+          .map((i) => `${subnet.nodeIp(i + 1)}:${apiPorts[i] ?? 16127}`)
           .join(','),
       })
       .withWaitStrategy(new HttpPollWaitStrategy(`http://${nodeIp}:16128/health`))
