@@ -154,8 +154,9 @@ class ImageVerifier {
   }
 
   /**
-   * The digest the registry gave for the tag's manifest when verifyImage fetched
-   * it (Docker-Content-Digest), or null when it gave none.
+   * The digest of the tag's manifest as verifyImage fetched it: the registry's
+   * Docker-Content-Digest, or the sha256 of the manifest's bytes when it sends
+   * none. Null when there was no manifest.
    * @returns {string|null}
    */
   get tagDigest() {
@@ -558,12 +559,40 @@ class ImageVerifier {
       ? `${this.namespace}/${this.repository}/manifests/${digest}`
       : `${this.repository}/manifests/${digest}`;
 
-    const { data: imageManifest, headers } = await this.#axiosInstance
+    if (digest === this.tag) return this.#fetchTagManifest(manifestEndpoint);
+
+    const { data: imageManifest } = await this.#axiosInstance
       .get(manifestEndpoint)
       .catch((error) => this.#handleAxiosError(manifestEndpoint, error));
 
-    if (digest === this.tag) this.#tagDigest = headers?.['docker-content-digest'] || null;
     return imageManifest;
+  }
+
+  /**
+   * The tag's manifest, fetched as bytes so its digest is known whether or not
+   * the registry sends one: a manifest's digest is the hash of its bytes, which is
+   * what Docker-Content-Digest carries, and a registry may leave that header off a
+   * GET (AWS ECR Public sends it on a HEAD only).
+   * @param {string} manifestEndpoint
+   * @returns {Promise<object|string|null>} The manifest, parsed when it is JSON.
+   */
+  async #fetchTagManifest(manifestEndpoint) {
+    const request = { responseType: 'arraybuffer' };
+    const { data, headers } = await this.#axiosInstance
+      .get(manifestEndpoint, request)
+      .catch((error) => this.#handleAxiosError(manifestEndpoint, error, request));
+    if (data === null || data === undefined) return null;
+
+    const body = Buffer.from(data);
+    if (!this.error && body.length) {
+      this.#tagDigest = headers?.['docker-content-digest'] || `sha256:${crypto.createHash('sha256').update(body).digest('hex')}`;
+    }
+    const text = body.toString('utf8');
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      return text;
+    }
   }
 
   /**

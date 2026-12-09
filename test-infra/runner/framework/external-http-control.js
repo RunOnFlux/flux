@@ -416,8 +416,9 @@ export async function upnpGatewayState(ip) {
 /**
  * Has the registry under REGISTRY_FAULTS_HOST answer a GET of `on` for `repo` - and for
  * `reference`, a tag or digest, when one is given - with `status` and `body` instead
- * of the registry's answer. Every other request it serves is passed to the registry.
- * Faults stay until clearRegistryFaults.
+ * of the registry's answer, or, with `withoutHeaders`, with the registry's answer less
+ * those headers. Every other request it serves, a HEAD included, is passed to the
+ * registry. Faults stay until clearRegistryFaults.
  * @param {string} repo Repository path, as it follows the host in a repotag.
  * @param {object} [fault]
  * @param {string|null} [fault.reference]
@@ -425,6 +426,7 @@ export async function upnpGatewayState(ip) {
  * @param {number} [fault.status] - 200 by default
  * @param {string} [fault.body] - empty by default
  * @param {string} [fault.contentType]
+ * @param {string[]} [fault.withoutHeaders] - such as ['Docker-Content-Digest']
  */
 export async function setRegistryFault(repo, fault = {}) {
   const res = await post('/registry-faults', { repo, ...fault });

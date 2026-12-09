@@ -13,6 +13,8 @@ const configBlob = (body) => {
 };
 const withConfig = (manifest, blob) => ({ ...manifest, config: { ...manifest.config, digest: blob.digest } });
 const amd64Config = configBlob(registryResponses.imageConfigAmd64);
+// A manifest as a registry serves it for a tag: bytes.
+const manifestBytes = (manifest) => Buffer.from(JSON.stringify(manifest));
 
 // stub out axiosGet, axiosInstance
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -402,7 +404,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: withConfig(registryResponses.distributionManifestAmd64, amd64Config) };
+          return { data: manifestBytes(withConfig(registryResponses.distributionManifestAmd64, amd64Config)) };
         }
         if (url === `megachips/ipshow/blobs/${amd64Config.digest}`) {
           return { data: amd64Config.bytes };
@@ -425,7 +427,7 @@ describe('imageVerifier tests', () => {
         const repotag = 'megachips/ipshow:web';
         axiosGetStub.callsFake(async (url) => {
           if (url === 'megachips/ipshow/manifests/web') {
-            return { data: withConfig(registryResponses.distributionManifestAmd64, amd64Config) };
+            return { data: manifestBytes(withConfig(registryResponses.distributionManifestAmd64, amd64Config)) };
           }
           if (url === `megachips/ipshow/blobs/${amd64Config.digest}`) {
             return { data: Buffer.from(reply) };
@@ -448,7 +450,7 @@ describe('imageVerifier tests', () => {
       const notJson = configBlob('not json');
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: withConfig(registryResponses.distributionManifestAmd64, notJson) };
+          return { data: manifestBytes(withConfig(registryResponses.distributionManifestAmd64, notJson)) };
         }
         if (url === `megachips/ipshow/blobs/${notJson.digest}`) {
           return { data: notJson.bytes };
@@ -467,7 +469,7 @@ describe('imageVerifier tests', () => {
       const arm64Config = configBlob({ ...registryResponses.imageConfigAmd64, architecture: 'arm64' });
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: withConfig(registryResponses.distributionManifestAmd64, arm64Config) };
+          return { data: manifestBytes(withConfig(registryResponses.distributionManifestAmd64, arm64Config)) };
         }
         if (url === `megachips/ipshow/blobs/${arm64Config.digest}`) {
           return { data: arm64Config.bytes };
@@ -488,7 +490,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.distributionManifestListUnsupported };
+          return { data: manifestBytes(registryResponses.distributionManifestListUnsupported) };
         }
 
         return { data: null };
@@ -506,7 +508,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: withConfig(registryResponses.oversizeDistributionManifestAmd64, amd64Config) };
+          return { data: manifestBytes(withConfig(registryResponses.oversizeDistributionManifestAmd64, amd64Config)) };
         }
         if (url === `megachips/ipshow/blobs/${amd64Config.digest}`) {
           return { data: amd64Config.bytes };
@@ -527,7 +529,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: withConfig(registryResponses.ociManifestAmd64, amd64Config) };
+          return { data: manifestBytes(withConfig(registryResponses.ociManifestAmd64, amd64Config)) };
         }
         if (url === `megachips/ipshow/blobs/${amd64Config.digest}`) {
           return { data: amd64Config.bytes };
@@ -548,7 +550,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.ociIndexUnsupported };
+          return { data: manifestBytes(registryResponses.ociIndexUnsupported) };
         }
 
         return { data: null };
@@ -566,7 +568,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: withConfig(registryResponses.oversizeOciManifestAmd64, amd64Config) };
+          return { data: manifestBytes(withConfig(registryResponses.oversizeOciManifestAmd64, amd64Config)) };
         }
         if (url === `megachips/ipshow/blobs/${amd64Config.digest}`) {
           return { data: amd64Config.bytes };
@@ -592,7 +594,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.distributionManifestList };
+          return { data: manifestBytes(registryResponses.distributionManifestList) };
         }
 
         if (url === `megachips/ipshow/manifests/${amd64Sha}`) {
@@ -631,7 +633,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.ociIndex };
+          return { data: manifestBytes(registryResponses.ociIndex) };
         }
 
         if (url === `megachips/ipshow/manifests/${amd64Sha}`) {
@@ -670,7 +672,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.ociIndex };
+          return { data: manifestBytes(registryResponses.ociIndex) };
         }
 
         if (url === `megachips/ipshow/manifests/${amd64Sha}`) {
@@ -707,7 +709,7 @@ describe('imageVerifier tests', () => {
 
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.ociIndex };
+          return { data: manifestBytes(registryResponses.ociIndex) };
         }
 
         if (url === `megachips/ipshow/manifests/${amd64Sha}`) {
@@ -740,7 +742,7 @@ describe('imageVerifier tests', () => {
       const arm64Sha = 'sha256:dcc6b4356cc567e868a96085402ecc10555a3d2a5b4a7d5e86172b21fe2a7890';
       axiosGetStub.callsFake(async (url) => {
         if (url === 'megachips/ipshow/manifests/web') {
-          return { data: registryResponses.ociIndex, headers: { 'docker-content-digest': 'sha256:tagdigest' } };
+          return { data: manifestBytes(registryResponses.ociIndex), headers: { 'docker-content-digest': 'sha256:tagdigest' } };
         }
         if (url === `megachips/ipshow/manifests/${amd64Sha}`) {
           return { data: registryResponses.ociManifestAmd64, headers: { 'docker-content-digest': amd64Sha } };
@@ -759,7 +761,27 @@ describe('imageVerifier tests', () => {
       expect(verifier.tagDigest).to.equal('sha256:tagdigest');
     });
 
-    it('has no digest for the tag when the registry gives none', async () => {
+    it('takes the tag\'s digest from the manifest\'s bytes when the registry sends none with it', async () => {
+      const clock = sinon.useFakeTimers();
+      const amd64Sha = 'sha256:d4990507327f4d08aaf57d9c7e2e0250260e9f6ef7fa0e0bfe822c37ad2e1b2f';
+      const arm64Sha = 'sha256:dcc6b4356cc567e868a96085402ecc10555a3d2a5b4a7d5e86172b21fe2a7890';
+      const served = manifestBytes(registryResponses.ociIndex);
+      axiosGetStub.callsFake(async (url) => {
+        if (url === 'megachips/ipshow/manifests/web') return { data: served, headers: {} };
+        if (url === `megachips/ipshow/manifests/${amd64Sha}`) return { data: registryResponses.ociManifestAmd64 };
+        if (url === `megachips/ipshow/manifests/${arm64Sha}`) return { data: registryResponses.ociManifestArm64 };
+        return { data: null };
+      });
+
+      const verifier = new ImageVerifier('megachips/ipshow:web', { architecture: 'mips64' });
+      const promise = verifier.verifyImage();
+      await clock.tickAsync(2000);
+      await promise;
+
+      expect(verifier.tagDigest).to.equal(`sha256:${crypto.createHash('sha256').update(served).digest('hex')}`);
+    });
+
+    it('has no digest for the tag when the registry gives no manifest', async () => {
       axiosGetStub.callsFake(async () => ({ data: '' }));
 
       const verifier = new ImageVerifier('megachips/ipshow:web', { architecture: 'amd64', architectureSet: ['amd64', 'arm64'] });
@@ -982,7 +1004,7 @@ describe('imageVerifier tests', () => {
       };
 
       axiosInstanceStub.returns({
-        get: sinon.stub().callsFake(async (url) => ({ data: url.includes('/blobs/') ? amd64Config.bytes : oversizedManifest })),
+        get: sinon.stub().callsFake(async (url) => ({ data: url.includes('/blobs/') ? amd64Config.bytes : manifestBytes(oversizedManifest) })),
         interceptors: { request: { use: sinon.stub() } },
       });
 
@@ -1009,7 +1031,7 @@ describe('imageVerifier tests', () => {
       };
 
       axiosInstanceStub.returns({
-        get: sinon.stub().resolves({ data: arm64OnlyIndex }),
+        get: sinon.stub().resolves({ data: manifestBytes(arm64OnlyIndex) }),
         interceptors: { request: { use: sinon.stub() } },
       });
 

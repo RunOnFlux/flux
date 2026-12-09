@@ -1168,10 +1168,12 @@ storage.get('/:name', (req, res) => {
 const control = express();
 control.use(express.json());
 
-// Registry faults, each { repo, reference, on, status, body, contentType }: a GET of
-// `on` ('manifests' or 'blobs') for `repo`, and `reference` (a tag or digest) when it
-// names one, is answered with status (200) and body ('') instead of the registry's
-// answer. Every request the name serves is recorded, faulted or passed on.
+// Registry faults, each { repo, reference, on, status, body, contentType, withoutHeaders }:
+// a GET of `on` ('manifests' or 'blobs') for `repo`, and `reference` (a tag or digest)
+// when it names one, is answered with status (200) and body ('') instead of the
+// registry's answer; or, with withoutHeaders, passed to the registry and answered with
+// its answer less those headers. Every request the name serves is recorded, faulted or
+// passed on.
 const registryFaults = [];
 const registryRequests = [];
 const REGISTRY_REQUESTS_KEPT = 2000;
@@ -1190,7 +1192,7 @@ function serveRegistry(req, res) {
     at: new Date().toISOString(), method: req.method, path: req.url, from: req.socket.remoteAddress?.replace(/^::ffff:/, ''), faulted: Boolean(fault),
   });
   if (registryRequests.length > REGISTRY_REQUESTS_KEPT) registryRequests.shift();
-  if (fault) {
+  if (fault && !fault.withoutHeaders) {
     const body = Buffer.from(fault.body ?? '');
     res.writeHead(fault.status ?? 200, {
       'Content-Type': fault.contentType ?? 'application/vnd.docker.distribution.manifest.v2+json',
@@ -1206,7 +1208,10 @@ function serveRegistry(req, res) {
     headers: { ...req.headers, host: target.host },
     ca: fs.readFileSync(`${STORAGE_TLS_DIR}/ca.pem`),
   }, (answer) => {
-    res.writeHead(answer.statusCode, answer.headers);
+    const headers = { ...answer.headers };
+    // eslint-disable-next-line no-restricted-syntax
+    for (const name of fault?.withoutHeaders ?? []) delete headers[name.toLowerCase()];
+    res.writeHead(answer.statusCode, headers);
     answer.pipe(res);
   });
   upstream.on('error', (error) => {
@@ -1218,14 +1223,14 @@ function serveRegistry(req, res) {
 
 control.post('/registry-faults', (req, res) => {
   const {
-    repo, reference = null, on = 'manifests', status = 200, body = '', contentType,
+    repo, reference = null, on = 'manifests', status = 200, body = '', contentType, withoutHeaders = null,
   } = req.body || {};
-  if (!repo || !['manifests', 'blobs'].includes(on)) {
-    res.status(400).json({ error: 'repo, and on as manifests or blobs' });
+  if (!repo || !['manifests', 'blobs'].includes(on) || (withoutHeaders !== null && !Array.isArray(withoutHeaders))) {
+    res.status(400).json({ error: 'repo, on as manifests or blobs, and withoutHeaders as a list when given' });
     return;
   }
   registryFaults.push({
-    repo, reference, on, status, body, contentType,
+    repo, reference, on, status, body, contentType, withoutHeaders,
   });
   res.json({ ok: true, faults: registryFaults });
 });
