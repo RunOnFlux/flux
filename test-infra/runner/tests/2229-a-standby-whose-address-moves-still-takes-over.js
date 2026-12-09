@@ -13,7 +13,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
-import { peerDeathMs } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, peerDeathMs } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // The standby's public address moves. The primary goes on running the app and
@@ -47,7 +47,11 @@ describe('a standby whose address moves still takes over', function () {
   before(async function () {
     this.timeout(900000);
     fleet = await placeSilentPrimaryApp({
-      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, peers: ADDRESS_MOVE_PEERS,
+      hookCtx: this,
+      appName,
+      sigtermExpiryS: SIGTERM_EXPIRY_S,
+      peers: ADDRESS_MOVE_PEERS,
+      env: { confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS },
     });
     oldIp = client(A).ip;
     movedIp = oldIp.replace(/\.\d+$/, '.240');
