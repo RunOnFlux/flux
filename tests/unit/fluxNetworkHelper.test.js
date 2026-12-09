@@ -5087,10 +5087,12 @@ describe('fluxNetworkHelper tests', () => {
 
     it('gives node the capability on a legacy node', async () => {
       const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+      const infoSpy = sinon.spy(log, 'info');
 
       await fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
 
       sinon.assert.calledOnceWithMatch(run, "sudo setcap 'cap_net_bind_service=+ep' `which node`");
+      sinon.assert.calledWith(infoSpy, 'Node allowed to bind privileged ports');
     });
 
     it('sets no file capability on ArcaneOS', async () => {
@@ -5102,10 +5104,12 @@ describe('fluxNetworkHelper tests', () => {
         delete process.env.FLUXOS_PATH;
       }
       const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+      const infoSpy = sinon.spy(log, 'info');
 
       await arcaneHelper.allowNodeToBindPrivilegedPorts();
 
       sinon.assert.notCalled(run);
+      sinon.assert.neverCalledWith(infoSpy, 'Node allowed to bind privileged ports');
     });
   });
 });

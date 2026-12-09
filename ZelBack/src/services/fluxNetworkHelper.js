@@ -4040,6 +4040,7 @@ async function allowNodeToBindPrivilegedPorts() {
     const cmdAsync = util.promisify(nodecmd.run);
     const exec = "sudo setcap 'cap_net_bind_service=+ep' `which node`";
     await cmdAsync(exec);
+    log.info('Node allowed to bind privileged ports');
   } catch (error) {
     log.error(error);
   }
