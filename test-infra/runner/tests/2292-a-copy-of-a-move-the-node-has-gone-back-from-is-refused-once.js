@@ -10,8 +10,8 @@
  * peer allows. An observer started only then has never seen the move, so its duplicate
  * filter holds nothing of it, and lists the subject at 16127. A stub peer then sends it
  * the move three times, each a copy signed afresh with the subject's key, as relays carry
- * a copy inside its relay window. A move judged by the list alone (signer listed at the
- * address it left) would be accepted. The fleet keeps production's location lifetime,
+ * a copy inside its relay window: the first, and once it is refused the other two. A move
+ * judged by the list alone (signer listed at the address it left) would be accepted. The fleet keeps production's location lifetime,
  * which is how long a move is applied and its refusal held: the harness's compressed one
  * is shorter than the subject takes to move away and back.
  */
@@ -101,17 +101,22 @@ describe('a copy of a move the node has gone back from', function () {
     const stubIp = env.stubPeerClients.get(STUB).ip;
     await observer.waitForEvent('peers:added', (d) => d.ip === stubIp, 120000);
 
-    // verifications of a version 1 broadcast that ended refused, its signer not listed
-    const refusedVerifications = () => observer.getDecisionCount('broadcast:verified', 'v1', 'nodeNotFound');
-    const verifiedBefore = await refusedVerifications();
     const mark = observer.getLastEventId();
     const refusedHere = (d) => d.type === 'fluxipchanged';
-    for (let i = 0; i < COPIES; i += 1) {
-      // eslint-disable-next-line no-await-in-loop
-      await env.stubPeerClients.get(STUB).sendRaw([await copyOfMove(moved)]);
-    }
+    const send = async () => env.stubPeerClients.get(STUB).sendRaw([await copyOfMove(moved)]);
+    // copies the node dropped as a move it refused, unverified
+    const heldCopies = async () => Object.values((await observer.getTestCounters())?.['gossip:refusedMoveCopy'] ?? {})
+      .flatMap((byPeer) => Object.values(byPeer)).reduce((sum, n) => sum + n, 0);
+
+    await send();
     const refused = await observer.waitForEvent('network:originatorNotListed', refusedHere, 60000, { afterId: mark });
+    for (let i = 1; i < COPIES; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await send();
+    }
+    await waitFor(async () => (await heldCopies()) === COPIES - 1, {
+      timeout: 30000, interval: 1000, label: 'the later copies dropped as a move refused',
+    });
     await assertNoEvent(observer, 'network:originatorNotListed', refusedHere, 15000, { afterId: refused.id });
-    expect(await refusedVerifications() - verifiedBefore, 'copies verified').to.equal(1);
   });
 });
