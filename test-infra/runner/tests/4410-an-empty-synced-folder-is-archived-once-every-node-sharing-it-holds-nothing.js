@@ -131,7 +131,7 @@ describe('an empty synced folder is archived once every node sharing it holds no
 
     expect(body).to.not.match(/Refusing/i);
     const decided = await client(SUBJECT).waitForEvent('backup:emptyFolder', (e) => e.folderId === folder, 60000, { afterId: mark });
-    expect(decided.code).to.equal('EMPTY_EVERYWHERE');
+    expect(decided.data.code).to.equal('EMPTY_EVERYWHERE');
     await waitFor(() => archiveExists(), { timeout: 120000, interval: 2000, label: 'archive written' });
   });
 
@@ -154,7 +154,7 @@ describe('an empty synced folder is archived once every node sharing it holds no
       expect(body).to.match(/Refusing to back up an incomplete copy/i);
       expect(body).to.match(/nothing in the sync index yet/i);
       const decided = await client(SUBJECT).waitForEvent('backup:emptyFolder', (e) => e.folderId === folder, 60000, { afterId: mark });
-      expect(decided.code).to.equal('PEER_NOT_CONNECTED');
+      expect(decided.data.code).to.equal('PEER_NOT_CONNECTED');
       expect(await archiveExists(), 'an archive was written anyway').to.equal(false);
     } finally {
       await unblockTraffic(client(SUBJECT).container, others, SYNCTHING_PORT);
