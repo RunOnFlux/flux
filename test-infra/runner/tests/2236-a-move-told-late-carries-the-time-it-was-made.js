@@ -14,6 +14,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A node moves, and its peers hear the move at once. A node that joins later is
 // told the move then, from a copy signed again once the move is
@@ -61,6 +62,7 @@ describe('a move told late carries the time it was made', function () {
       nodes: 4,
       deferredNodes: 1,
       tickerAutostart: false,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S } },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
