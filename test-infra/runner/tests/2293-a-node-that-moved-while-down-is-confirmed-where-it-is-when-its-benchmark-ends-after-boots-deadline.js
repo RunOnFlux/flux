@@ -9,12 +9,20 @@
  * benchmark is held running until boot's deadline is decided, as a real one runs
  * for minutes after a machine starts, so the confirmation can be signed only if
  * boot did not hold the node out of service for the database it could not build.
+ *
+ * A node no peer hears builds its database anyway once its app sync's fallback
+ * has run out, which lifts the hold. Production's fallback is 25 times boot's
+ * deadline (125 minutes against 300 s); the moved node starts with that ratio
+ * (150 fallback minutes of the harness's 5 s blocks, 1500 s, against a 60 s
+ * deadline), so a node held for its database is still held when the wait for
+ * its listing ends.
  */
 import {
   describe, it, before, after,
 } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { restoreStartConfig } from '../framework/container.js';
 import { clearBenchmarksRunning, clearNodeAddress, setBenchmarkRunning } from '../framework/daemon-control.js';
 import { moveNodeWhileDown } from '../framework/node-address.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
@@ -22,6 +30,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const BOOT_DEADLINE_MS = 60000;
+const FALLBACK_MINUTES = 150;
 const LISTED_MS = 8 * 60 * 1000;
 
 describe('a moved node whose benchmark ends after boot\'s deadline', function () {
@@ -51,6 +60,7 @@ describe('a moved node whose benchmark ends after boot\'s deadline', function ()
   after(async function () {
     this.timeout(60000);
     await clearBenchmarksRunning().catch(() => {});
+    if (env) await restoreStartConfig(client(subject).container).catch(() => {});
     if (from) await clearNodeAddress(from).catch(() => {});
     await env?.teardown();
   });
@@ -61,7 +71,10 @@ describe('a moved node whose benchmark ends after boot\'s deadline', function ()
     const pubkey = (await nodeList()).find((node) => socketOf(node.ip) === socketOf(client(subject).ip)).pubkey;
     const mark = client(subject).getLastEventId();
     await setBenchmarkRunning(client(subject).ip, true);
-    ({ from } = await moveNodeWhileDown(env, subject, to, { forgetOwnAddress: true }));
+    ({ from } = await moveNodeWhileDown(env, subject, to, {
+      forgetOwnAddress: true,
+      configAtStart: { fluxapps: { appSyncFallbackMinutes: FALLBACK_MINUTES } },
+    }));
 
     await client(subject).waitForEvent('boot:deadline', () => true, BOOT_DEADLINE_MS + 120000, { afterId: mark });
     expect(await listedAt(pubkey), 'where the chain lists it while its benchmark runs').to.equal(socketOf(from));
