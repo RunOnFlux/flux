@@ -94,6 +94,9 @@ const rpcMethodFailures = new Map();
 // and what every suite that does not care about this should see: a node reading
 // systemsecure=true is never a residential-DOS target.
 const nonArcaneNodes = new Map();
+// Listed ips of nodes whose benchmark has not finished: fluxbench reports it
+// running and signs no confirmation for them.
+const benchmarksRunning = new Set();
 // What stands in for the key behind fluxbench's encryptmessage on every Arcane node.
 const STUB_NODE_AUTH_KEY = 'harness-node-auth';
 const requestJournal = [];
@@ -695,11 +698,12 @@ const rpcHandlers = {
   // A confirmation carries the address fluxbench measured for the node, and the
   // next block mines it: the node's list entry and status move there then. It is
   // answered as fluxd answers, with its txid, and held in the mempool until mined.
-  // fluxbench signs it only for a node FluxOS calls fit; for one it does not, fluxd
-  // answers RPC_VERIFY_ERROR. Under FLUXD_CONFIRMATION_RULES it is refused as
-  // fluxd's mempool refuses one: while the node has one pooled, to another address
-  // under CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
-  // CONFIRM_SAME_ADDRESS_BLOCKS.
+  // Under FLUXD_CONFIRMATION_RULES it is refused as fluxd's mempool refuses one:
+  // while the node has one pooled, to another address under
+  // CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
+  // CONFIRM_SAME_ADDRESS_BLOCKS. fluxbench signs it only once its benchmark has
+  // finished and passed, and a benchmark does not pass while the node's FluxOS
+  // refuses its login phrase, as it does out of service.
   createconfirmationtransaction: async (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
     if (!node) return { status: 'Fail to send', txid: '', raw: '' };
@@ -707,10 +711,9 @@ const rpcHandlers = {
     const realIp = node.ip.split(':')[0];
     const aliased = aliasedOwnAddress(sourceIp, node);
     const address = aliased ?? (o ? o.reported : node.ip);
-    const unfit = await fluxosRefusesNode(sourceIp, address);
-    if (unfit) {
-      console.log(`Confirmation for ${node.ip} not signed: FluxOS answered ${unfit}`);
-      throw Object.assign(new Error(`Benchmark failed to sign new confirmation transaction: ${unfit}\n`), { rpcCode: RPC_VERIFY_ERROR });
+    const benchmark = await benchmarkVerdict(node, sourceIp, address);
+    if (benchmark !== 'complete') {
+      throw rpcError(-25, `Benchmark failed to sign new confirmation transaction: Benchmarking hasn't completed, please wait until benchmarking has completed. Current status : ${benchmark}\n`);
     }
     confirmationsSent += 1;
     const txid = `stubconfirm${currentHeight + 1}n${confirmationsSent}${node.txhash}`;
@@ -790,11 +793,14 @@ const benchHandlers = {
     };
   },
 
-  getstatus: () => ({
-    status: 'online',
-    benchmarking: 'complete',
-    flux: true,
-  }),
+  getstatus: (params, sourceIp) => {
+    const node = nodeBySourceIp(sourceIp);
+    return {
+      status: 'online',
+      benchmarking: node && benchmarksRunning.has(node.ip.split(':')[0]) ? 'running' : 'complete',
+      flux: true,
+    };
+  },
 
   getpublicip: (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
@@ -854,6 +860,27 @@ const benchHandlers = {
   help: () => 'Flux benchmark stub',
   stop: () => 'Flux benchmark stopping (stub)',
 };
+
+// What fluxbench's status is for `node` when it is asked to sign `address`: running
+// while its benchmark has not finished, failed_flux when the node's FluxOS does not
+// give it a login phrase, complete otherwise. FluxOS is asked where the request came
+// from, at FluxOS's port as fluxbench reads it to countersign: the port of `address`.
+async function benchmarkVerdict(node, sourceIp, address) {
+  if (benchmarksRunning.has(node.ip.split(':')[0])) return 'running';
+  const port = String(address).split(':')[1] || '16127';
+  const host = sourceIp.replace('::ffff:', '');
+  let refusal;
+  try {
+    const response = await fetch(`http://${host}:${port}/id/loginphrase`, { signal: AbortSignal.timeout(15000) });
+    const body = await response.json();
+    if (body?.status === 'success') return 'complete';
+    refusal = body?.data?.message ?? JSON.stringify(body);
+  } catch (error) {
+    refusal = error.message;
+  }
+  console.log(`Confirmation for ${node.ip} not signed: FluxOS answered ${refusal}`);
+  return 'failed_flux';
+}
 
 // One JSON-RPC request's response object.
 async function answerRpc(handlers, request, sourceIp, port) {
@@ -971,30 +998,6 @@ benchd.listen(BENCHD_PORT, () => console.log(`Fluxbenchd stub listening on port 
 // the txid each is pooled under until mined.
 const pendingConfirmations = new Map();
 const pooledConfirmationTxids = new Map();
-// fluxd's code for a confirmation fluxbench did not sign.
-const RPC_VERIFY_ERROR = -25;
-
-/**
- * Why FluxOS on the node calls it unfit, as fluxbench asks before it signs (6.3.1
- * and 6.4.0 ask /id/loginphrase, which runs FluxOS's fitness check), or null when
- * it calls it fit. fluxbench asks at FluxOS's port as it reads it to countersign,
- * which is the port of the address it signs.
- * @param {string} sourceIp Where the node's request came from.
- * @param {string} address The address the confirmation carries.
- * @returns {Promise<string|null>}
- */
-async function fluxosRefusesNode(sourceIp, address) {
-  const ip = sourceIp.replace('::ffff:', '');
-  const port = String(address).split(':')[1] || 16127;
-  try {
-    const response = await fetch(`http://${ip}:${port}/id/loginphrase`, { signal: AbortSignal.timeout(10000) });
-    const body = await response.json();
-    return body?.status === 'success' ? null : (body?.data?.message ?? JSON.stringify(body));
-  } catch (error) {
-    return error.message;
-  }
-}
-
 // real ip -> the second its pooled confirmation was signed in
 const pooledConfirmationSeconds = new Map();
 const signedSecond = () => Math.floor(Date.now() / 1000);
@@ -1324,6 +1327,7 @@ control.get('/state', (req, res) => {
     statusOverrides: nodeStatusOverrides.size,
     rpcFailures: rpcFailures.size,
     nonArcaneNodes: [...nonArcaneNodes.keys()],
+    benchmarksRunning: [...benchmarksRunning],
   });
 });
 
@@ -1734,6 +1738,23 @@ control.post('/system-secure/:ip', (req, res) => {
 
 control.delete('/system-secure', (req, res) => {
   nonArcaneNodes.clear();
+  res.json({ cleared: true });
+});
+
+// -- Benchmark progress control --
+
+control.post('/benchmark-running/:ip', (req, res) => {
+  const { running } = req.body;
+  if (typeof running !== 'boolean') {
+    return res.status(400).json({ error: 'running must be a boolean' });
+  }
+  if (running) benchmarksRunning.add(req.params.ip);
+  else benchmarksRunning.delete(req.params.ip);
+  return res.json({ ip: req.params.ip, running });
+});
+
+control.delete('/benchmark-running', (req, res) => {
+  benchmarksRunning.clear();
   res.json({ cleared: true });
 });
 
