@@ -32,10 +32,8 @@ const settings = () => config.fluxapps.volumeOperations;
 /**
  * Labels every executor container carries.
  *
- * `role` is what keeps these out of the app sweeps: forceAppRemovals derives an
- * app name from a container name and hands it to removeAppLocally, so a
- * container it does not recognise produces a plausible-looking wrong name. The
- * label answers the question directly instead.
+ * `role` keeps these out of the app sweeps: forceAppRemovals removes only
+ * application containers (dockerService.isAppContainer).
  */
 const EXECUTOR_LABELS = { 'runonflux.role': 'fileop' };
 
