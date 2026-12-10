@@ -929,10 +929,8 @@ async function createContainer(options) {
  *
  * The `runonflux.role` label is authoritative when present: FluxOS runs
  * containers for its own purposes too, and those must stay invisible to
- * anything that reclaims apps. `forceAppRemovals` derives an app name from a
- * container name by slicing a prefix and splitting on the underscore, so a
- * container that is not shaped `flux<component>_<app>` yields a
- * plausible-looking wrong name which is then handed to removeAppLocally.
+ * anything that reclaims apps: `forceAppRemovals` removes every application
+ * container whose app this node does not hold.
  *
  * The name-prefix test remains for containers created before the labels shipped
  * and not recreated since.
@@ -946,6 +944,36 @@ function isAppContainer(container) {
 
   const name = (container.Names && container.Names[0]) || '';
   return name.slice(1, 4) === 'zel' || name.slice(1, 5) === 'flux';
+}
+
+/**
+ * The app an application container belongs to: its `runonflux.app` label, else
+ * the app part of its name (`flux<component>_<app>`, or `flux<app>` for an app
+ * of one container).
+ *
+ * @param {object} container - a container summary from dockerListContainers
+ * @returns {string}
+ */
+function appNameOfContainer(container) {
+  const label = container.Labels && container.Labels['runonflux.app'];
+  if (label) return label;
+  const identifier = getBaseAppName(((container.Names && container.Names[0]) || '').replace(/^\//, ''));
+  return identifier.split('_')[1] || identifier;
+}
+
+/**
+ * The host ports a container is created to publish, read from its inspect. A
+ * container that never started holds them on no socket and still names them.
+ *
+ * @param {object} info - dockerContainerInspect's answer
+ * @returns {number[]} each port once, ascending
+ */
+function publishedHostPorts(info) {
+  const bindings = Object.values((info.HostConfig && info.HostConfig.PortBindings) || {}).flat();
+  const ports = bindings
+    .map((binding) => Number(binding && binding.HostPort))
+    .filter((port) => Number.isInteger(port) && port > 0);
+  return [...new Set(ports)].sort((a, b) => a - b);
 }
 
 /**
@@ -2628,6 +2656,8 @@ module.exports = {
   getAppContainerNames,
   getAppContainerObjects,
   isAppContainer,
+  appNameOfContainer,
+  publishedHostPorts,
   isFluxOwnedContainer,
   createContainer,
   getAppNameByContainerIp,

@@ -4878,15 +4878,11 @@ async function forceAppRemovals() {
   try {
     log.info('Executing forceAppRemovals.');
 
-    // Import services to match original business logic where everything was in the same file
     // eslint-disable-next-line global-require
     const appQueryService = require('../appQuery/appQueryService');
     // eslint-disable-next-line global-require
-    const registryManager = require('../appDatabase/registryManager');
-    // eslint-disable-next-line global-require
     const appUninstaller = require('./appUninstaller');
 
-    // Get current node's IP for checking app locations
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
     if (!localSocketAddr) {
       log.warn('Unable to get node IP, skipping forceAppRemovals');
@@ -4900,72 +4896,30 @@ async function forceAppRemovals() {
       log.warn('Unable to read the apps docker runs and the installed apps, skipping forceAppRemovals');
       return;
     }
-    const dockerApps = dockerAppsReported.data;
-    const appsInstalled = installedAppsRes.data;
-    const dockerAppsNames = dockerApps.map((app) => {
-      if (app.Names[0].startsWith('/zel')) {
-        return app.Names[0].slice(4);
-      }
-      return app.Names[0].slice(5);
-    });
-    const dockerAppsTrueNames = [];
-    dockerAppsNames.forEach((appName) => {
-      const name = appName.split('_')[1] || appName;
-      dockerAppsTrueNames.push(name);
-    });
+    const installed = new Set(installedAppsRes.data.map((app) => app.name));
+    const orphans = [...new Set(dockerAppsReported.data.map((container) => dockerService.appNameOfContainer(container)))]
+      .filter((appName) => appName !== 'watchtower' && !installed.has(appName));
 
-    // array of unique main app names
-    let dockerAppsTrueNameB = [...new Set(dockerAppsTrueNames)];
-    dockerAppsTrueNameB = dockerAppsTrueNameB.filter((appName) => appName !== 'watchtower');
-
-    // Connect to database for checking app locations
-    const dbopen = dbHelper.databaseConnection();
-    const database = dbopen.db(config.database.appsglobal.database);
+    const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
 
     // eslint-disable-next-line no-restricted-syntax
-    for (const dApp of dockerAppsTrueNameB) {
-      // check if app is in installedApps
-      const appInstalledExists = appsInstalled.find((app) => app.name === dApp);
-      if (!appInstalledExists) {
-        // Check if this app is registered in locations for this node's IP
-        let shouldBroadcast = false;
-        try {
-          const locationQuery = { name: dApp, ip: localSocketAddr };
-          const locationProjection = { projection: { _id: 0 } };
-          // eslint-disable-next-line no-await-in-loop
-          const appLocation = await dbHelper.findOneInDatabase(database, globalAppsLocations, locationQuery, locationProjection);
-          if (appLocation) {
-            shouldBroadcast = true;
-            log.info(`${dApp} found in locations for this IP (${localSocketAddr}), will broadcast removal`);
-          } else {
-            log.info(`${dApp} not found in locations for this IP (${localSocketAddr}), skipping broadcast`);
-          }
-        } catch (locationError) {
-          // A removal of a row that does not exist changes nothing on a peer.
-          shouldBroadcast = true;
-          log.error(`Error checking app location for ${dApp}, will broadcast removal: ${locationError.message}`);
-        }
-
+    for (const appName of orphans) {
+      // The network is told only when it lists this node for the app.
+      let announce = false;
+      try {
         // eslint-disable-next-line no-await-in-loop
-        const appDetails = await registryManager.getApplicationGlobalSpecifications(dApp);
-        if (appDetails) {
-          // it is global app
-          // do removal
-          log.warn(`${dApp} does not exist in installed app. Forcing removal.`);
-          log.warn(`REMOVAL REASON: Orphan app cleanup - ${dApp} running in Docker but not in installed apps database (forceAppRemovals)`);
-          // eslint-disable-next-line no-await-in-loop
-          await appUninstaller.removeAppLocally(dApp, null, true, true, shouldBroadcast).catch((error) => log.error(error)); // remove entire app, only broadcast if in locations
-          // eslint-disable-next-line no-await-in-loop
-          await serviceHelper.delay(3 * 60 * 1000); // 3 mins
-        } else {
-          log.warn(`${dApp} does not exist in installed apps and global application specifications are missing. Forcing removal.`);
-          log.warn(`REMOVAL REASON: Orphan app cleanup - ${dApp} running in Docker but missing from both installed apps DB and global specs (forceAppRemovals)`);
-          // eslint-disable-next-line no-await-in-loop
-          await appUninstaller.removeAppLocally(dApp, null, true, true, shouldBroadcast).catch((error) => log.error(error)); // remove entire app, only broadcast if in locations
-          // eslint-disable-next-line no-await-in-loop
-          await serviceHelper.delay(3 * 60 * 1000); // 3 mins
-        }
+        announce = Boolean(await dbHelper.findOneInDatabase(database, globalAppsLocations, { name: appName, ip: localSocketAddr }, { projection: { _id: 0 } }));
+      } catch (locationError) {
+        // A removal of a row that does not exist changes nothing on a peer.
+        announce = true;
+        log.error(`Error checking app location for ${appName}, will broadcast removal: ${locationError.message}`);
       }
+
+      log.warn(`REMOVAL REASON: Orphan app cleanup - ${appName} has containers on this node and is not installed (forceAppRemovals)`);
+      // eslint-disable-next-line no-await-in-loop
+      const outcome = await appUninstaller.removeOrphanApp(appName, { announce })
+        .catch((error) => log.error(`Orphan ${appName} was not removed: ${error.message}`));
+      log.info(`forceAppRemovals - ${appName}: ${outcome}`);
     }
   } catch (error) {
     log.error(error);

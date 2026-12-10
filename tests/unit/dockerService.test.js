@@ -149,6 +149,44 @@ describe('dockerService tests', () => {
     });
   });
 
+  describe('appNameOfContainer', () => {
+    it('names the app by its label', () => {
+      expect(dockerService.appNameOfContainer({
+        Names: ['/fluxweb_othername'], Labels: { 'runonflux.role': 'app', 'runonflux.app': 'codeserver1762' },
+      })).to.equal('codeserver1762');
+    });
+
+    it('names the app of an unlabelled component container by its name', () => {
+      expect(dockerService.appNameOfContainer({ Names: ['/fluxweb_myapp'] })).to.equal('myapp');
+      expect(dockerService.appNameOfContainer({ Names: ['/zelweb_myapp'], Labels: {} })).to.equal('myapp');
+    });
+
+    it('names an unlabelled app of one container by its name', () => {
+      expect(dockerService.appNameOfContainer({ Names: ['/fluxmyapp'] })).to.equal('myapp');
+      expect(dockerService.appNameOfContainer({ Names: ['/zelmyapp'] })).to.equal('myapp');
+    });
+  });
+
+  describe('publishedHostPorts', () => {
+    it('reads each host port a container is created to publish, once, ascending', () => {
+      expect(dockerService.publishedHostPorts({
+        HostConfig: {
+          PortBindings: {
+            '31001/tcp': [{ HostPort: '31001' }],
+            '31001/udp': [{ HostPort: '31001' }],
+            '30000/tcp': [{ HostIp: '', HostPort: '30000' }],
+          },
+        },
+      })).to.deep.equal([30000, 31001]);
+    });
+
+    it('reads none from a container that publishes none', () => {
+      expect(dockerService.publishedHostPorts({ HostConfig: { PortBindings: {} } })).to.deep.equal([]);
+      expect(dockerService.publishedHostPorts({ HostConfig: {} })).to.deep.equal([]);
+      expect(dockerService.publishedHostPorts({ HostConfig: { PortBindings: { '80/tcp': [{ HostPort: '' }] } } })).to.deep.equal([]);
+    });
+  });
+
   describe('isFluxOwnedContainer tests', () => {
     it('claims a container FluxOS runs for itself, whatever docker named it', () => {
       // The distinction from isAppContainer, and the reason both exist: this
