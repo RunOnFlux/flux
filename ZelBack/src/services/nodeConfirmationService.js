@@ -7,12 +7,15 @@ const { peerManager } = require('./utils/FluxPeerManager');
 const fluxEventBus = require('./utils/fluxEventBus');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
+const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 const log = require('../lib/log');
 
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
 const DAEMON_EXPIRED_MS = config.confirmation.daemonExpiredMs;
 
 let daemonConfirmed = null;
+// The address fluxd lists this node's collateral at while it confirms it.
+let confirmedAt = null;
 let daemonStale = false;
 let messageCapable = false;
 let started = false;
@@ -25,6 +28,7 @@ const confirmationListeners = [];
 const daemonStaleListeners = [];
 const messageCapabilityListeners = [];
 const expiredListeners = [];
+const notConfirmedHereWaiters = [];
 
 // The status getfluxnodestatus gives while fluxd loads its chain.
 const LOADING_CHAIN = 'LOADING_CHAIN';
@@ -70,16 +74,31 @@ function onConfirmationChange(callback) {
 }
 
 /**
- * Resolves once fluxd reports this node not confirmed, at once where it has.
- * @returns {Promise<void>}
+ * Whether fluxd confirms this node's collateral at an address that is not this
+ * node's own: the network lists it where this node is not, and it is heard nowhere
+ * until a confirmation from this address moves the listing here.
+ * @returns {boolean}
  */
-function whenNotConfirmed() {
-  if (daemonConfirmed === false) return Promise.resolve();
-  return new Promise((resolve) => {
-    onConfirmationChange((confirmed) => { if (!confirmed) resolve(); });
-  });
+function confirmedElsewhere() {
+  const own = fluxNetworkHelper.getKnownLocalSocketAddress();
+  return daemonConfirmed === true && own !== null && confirmedAt !== null && !socketAddressesMatch(confirmedAt, own);
 }
 
+/**
+ * Resolves once fluxd does not confirm this node at its own address: it reports
+ * the node not confirmed, or confirmed at another address. At once where it
+ * already does not.
+ * @returns {Promise<void>}
+ */
+function whenNotConfirmedHere() {
+  if (daemonConfirmed === false || confirmedElsewhere()) return Promise.resolve();
+  return new Promise((resolve) => { notConfirmedHereWaiters.push(resolve); });
+}
+
+function settleNotConfirmedHere() {
+  if (daemonConfirmed !== false && !confirmedElsewhere()) return;
+  notConfirmedHereWaiters.splice(0).forEach((resolve) => resolve());
+}
 
 function onDaemonStale(callback) {
   daemonStaleListeners.push(callback);
@@ -126,7 +145,10 @@ async function poll() {
       daemonStale = false;
       // A fluxd still loading its chain names its collateral, not yet whether the
       // chain confirms the node: the confirmation stays as it was.
-      if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
+      if (response.data?.status !== LOADING_CHAIN) {
+        daemonConfirmed = response.data?.status === 'CONFIRMED';
+        confirmedAt = daemonConfirmed ? response.data?.ip || null : null;
+      }
       const prevDaemonStatus = daemonStatus;
       daemonStatus = response.data?.status ?? null;
       if (daemonStatus === EXPIRED && prevDaemonStatus !== EXPIRED) {
@@ -177,6 +199,8 @@ async function poll() {
       announceConfirmation(daemonConfirmed);
     }
   }
+
+  settleNotConfirmedHere();
 
   if (!daemonConfirmed) {
     // eslint-disable-next-line no-use-before-define
@@ -245,6 +269,16 @@ function setMessageCapable(capable, reason) {
   }
 }
 
+/**
+ * The node has an address, or a new one: whether it can be heard, and whether
+ * fluxd confirms it here, are asked again.
+ * @returns {void}
+ */
+function ownAddressLearned() {
+  recheckMessageCapability();
+  settleNotConfirmedHere();
+}
+
 function scheduleNext() {
   setTimeout(async () => {
     await poll();
@@ -255,8 +289,8 @@ function scheduleNext() {
 async function start() {
   if (started) return;
   started = true;
-  fluxNetworkHelper.onLocalSocketAddressKnown(recheckMessageCapability);
-  fluxNetworkHelper.onLocalSocketAddressChange(recheckMessageCapability);
+  fluxNetworkHelper.onLocalSocketAddressKnown(ownAddressLearned);
+  fluxNetworkHelper.onLocalSocketAddressChange(ownAddressLearned);
   fluxNetworkHelper.onLocalSocketAddressUnresolved(recheckWhileCapable);
   fluxNetworkHelper.onOwnMoveUnderwayChange(recheckMessageCapability);
   networkStateService.onUpdated(recheckMessageCapability);
@@ -277,7 +311,7 @@ module.exports = {
   waitForConfirmed,
   waitForConfirmationStatus,
   onConfirmationChange,
-  whenNotConfirmed,
+  whenNotConfirmedHere,
   onDaemonStale,
   onNodeExpired,
   onMessageCapabilityChange,
