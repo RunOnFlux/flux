@@ -8,7 +8,8 @@ import { buildSeedableApp, buildSeedableUpdate, nodeOutpoint } from '../framewor
 import { deliverApp } from '../framework/app-delivery.js';
 import { fluxTeamKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
-import { waitFor, waitForBootSettled, waitForAppRemoved } from '../framework/wait.js';
+import { waitFor, waitForBootSettled } from '../framework/wait.js';
+import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -256,17 +257,20 @@ describe('a pinned app runs where its spec says', function () {
   });
 
   // An owner re-pointing `nodes` at other machines reaches a node that already holds the
-  // app. A redeploy is an uninstall followed by an install, and the pin is read by the
-  // installer - so on the far side of the teardown the app has no containers, no local
-  // row, and peers still holding a location record for it. Nothing reconciles an app with
-  // no row, so it stays gone and the network stays wrong about where it is.
+  // app as an update, which the node's update pass applies. The pin is asked before
+  // anything comes down: a node it no longer names hands the app back and tells its
+  // peers, rather than tearing it down and only then finding the installer refuses it.
   //
   // The two halves are asserted separately because they fail separately: the app leaving
   // is the node obeying the pin, and the peers being TOLD is the difference between a
   // hand-back and a silent loss.
-  describe('a redeploy the pin forbids hands the app back', function () {
+  //
+  // DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks (suite 85), so the
+  // drive is budgeted at three passes.
+  describe('an update the pin forbids hands the app back', function () {
     it('removes it and withdraws the location its peers hold', async function () {
-      this.timeout(600000);
+      // a backstop: the drive below is budgeted in blocks (suite 85)
+      this.timeout(1500000);
       const app = await buildSeedableApp({
         env,
         name: `repin${Date.now()}`,
@@ -289,7 +293,7 @@ describe('a pinned app runs where its spec says', function () {
 
       // Read from a PEER, not from the holder: the claim is about what the rest of the
       // fleet believes, and the holder's own row would be true either way. Asserted
-      // before the redeploy so the withdrawal below is a change and not an empty table.
+      // before the update so the withdrawal below is a change and not an empty table.
       const witness = env.clients[PINNED_INDEX];
       const holderIp = subnet.nodeIp(UNNAMED_INDEX + 1);
       const holdsLocation = async () => {
@@ -302,30 +306,19 @@ describe('a pinned app runs where its spec says', function () {
         label: 'a peer to hold a location for the node that will lose the app',
       });
 
-      // The pin now names someone else. redeployAPI reads the GLOBAL specification, so
-      // this is the spec the redeploy is judged against.
+      // The pin now names someone else.
       const repinned = await buildSeedableUpdate(app, (spec) => {
         spec.nodes = [nodeOutpoint(PINNED_INDEX)];
       });
       expect(repinned.hash, 'a re-pin that hashes the same is not a change').to.not.equal(app.hash);
+      const mark = holder.getLastEventId();
       await deliverApp(env, repinned, env.clients.map((_, i) => i));
 
-      // READ AS AN EVENT, NOT FROM /apps/installedapps - that endpoint is served through
-      // apicache for 30 seconds, and the wait above populated it with a list containing this
-      // app. Asked again straight after the redeploy it answers from that cache, so the
-      // assertion would be measuring the wait's own poll rather than the removal.
-      //
-      // Anchored, because waitForEvent answers from the buffer: without a mark it could be
-      // satisfied by an app:removed this suite's earlier tests produced.
-      const mark = holder.getLastEventId();
-      const body = await holder.redeployApp(app.spec.name, auth.zelidauth);
-
-      // The refusal the installer raises is what a teardown-first redeploy ends on, so
-      // its absence is what says the pin was read BEFORE anything came down.
-      expect(body, 'the app was torn down and only then found to be unbuildable here')
-        .to.not.include('not allowed to run on this node');
-
-      await waitForAppRemoved(holder, app.spec.name, 120000, { afterId: mark });
+      // driveUntil is the only thing that advances the chain from here (suite 85).
+      await stopTicker();
+      const removed = async () => holder.getEventBuffer()
+        .some((e) => e.id > mark && e.event === 'app:removed' && e.data.name === app.spec.name);
+      await driveUntil(holder, removed, { blocks: 108, label: 'the update pass hands the app back' });
 
       await waitFor(async () => !(await holdsLocation()), {
         timeout: 300000,

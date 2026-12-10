@@ -15,7 +15,10 @@ describe('registryManager listedNodeMovedTo tests', () => {
   const C = '203.0.113.171:16127';
   const OWN_KEY = '02ownkey';
   const OTHER_KEY = '02otherkey';
-  const listed = { ip: A, pubkey: OWN_KEY };
+  const OWN_TX = 'aa'.repeat(32);
+  const listed = {
+    ip: A, pubkey: OWN_KEY, txhash: OWN_TX, outidx: '0',
+  };
   let events;
 
   async function move(oldIp, newIp, broadcastedAt, pubKey) {
@@ -26,6 +29,19 @@ describe('registryManager listedNodeMovedTo tests', () => {
       message,
       envelope: {
         version: 1, timestamp: broadcastedAt, pubKey, signature: 'SIG',
+      },
+    });
+  }
+
+  // Signed in version 2: under the node's collateral, with its certificate.
+  async function moveV2(oldIp, newIp, broadcastedAt, from) {
+    const message = {
+      type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
+    };
+    await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, {
+      message,
+      envelope: {
+        version: 2, timestamp: broadcastedAt, from, cert: 'CERT', signature: 'SIG',
       },
     });
   }
@@ -45,6 +61,18 @@ describe('registryManager listedNodeMovedTo tests', () => {
     await move(A, B, Date.now() - 60000, OWN_KEY);
 
     expect(await registryManager.listedNodeMovedTo(B, [listed])).to.equal(listed);
+  });
+
+  it('finds the listed node at the address its own version 2 move leads to', async () => {
+    await moveV2(A, B, Date.now() - 60000, `${OWN_TX}:0`);
+
+    expect(await registryManager.listedNodeMovedTo(B, [listed])).to.equal(listed);
+  });
+
+  it('does not follow a version 2 move another collateral signed', async () => {
+    await moveV2(A, B, Date.now() - 60000, `${'bb'.repeat(32)}:0`);
+
+    expect(await registryManager.listedNodeMovedTo(B, [listed])).to.equal(null);
   });
 
   it('does not follow a move another key signed', async () => {

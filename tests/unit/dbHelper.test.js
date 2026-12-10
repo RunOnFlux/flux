@@ -2,9 +2,11 @@ const { expect } = require('chai');
 const config = require('config');
 const { ObjectId, MongoClient } = require('mongodb');
 const sinon = require('sinon');
+const apicache = require('apicache');
 
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 
 const mongoUrl = `mongodb://${config.database.url}:${config.database.port}/`;
 
@@ -881,6 +883,19 @@ describe('dbHelper tests', () => {
       await hashes.deleteMany({});
       await tracker.deleteMany({});
       await hashes.insertMany([{ hash: 'first', value: 5 }, { hash: 'later', value: 7 }]);
+    });
+
+    it('empties the cached registry answers once when it repairs a message, and not when none is broken', async () => {
+      const clear = sinon.stub(apicache, 'clear');
+      await messages.insertMany([{ hash: 'first', valueSat: NaN }, { hash: 'later', valueSat: NaN }]);
+
+      await dbHelper.repairNanInAppsMessagesDb({ force: true });
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
+
+      clear.resetHistory();
+      await dbHelper.repairNanInAppsMessagesDb({ force: true });
+      sinon.assert.notCalled(clear);
+      clear.restore();
     });
 
     it('repairs once, and later calls do not scan again unless forced', async () => {

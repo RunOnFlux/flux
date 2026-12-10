@@ -8,8 +8,9 @@
  * with a flux.conf that lacks the key. The app is pinned to it, so the removal can
  * only be this node's.
  *
- * The daemon is the harness's stub, which answers the address index whatever
- * flux.conf says: what is under test is FluxOS's reading of flux.conf, not fluxd.
+ * The node's fluxd is a release with no getindexinfo, so FluxOS takes the index
+ * from flux.conf. The stub answers the address index whatever flux.conf says:
+ * what is under test is FluxOS's reading of flux.conf, not fluxd.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -19,6 +20,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { removeFluxdConfKey } from '../framework/fluxd-conf.js';
+import { runReleasedFluxd } from '../framework/daemon-control.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -70,13 +72,14 @@ describe('a node whose fluxd keeps no address index is held out of service', fun
   it('holds the node out of service from its next start, and its API says why', async function () {
     this.timeout(300000);
     mark = held.getLastEventId();
+    await runReleasedFluxd(held.ip);
     await removeFluxdConfKey(held.container, 'insightexplorer');
 
     await env.restartNode(HELD);
 
     await held.waitForEvent('dos:changed', (d) => d.dosState === 100 && d.dosMessage === UNINDEXED, 120000, { afterId: mark });
     await waitFor(async () => {
-      const state = await held.get(`/flux/dosstate?_=${Date.now()}`);
+      const state = await held.getDOSState();
       return state?.data?.dosState === 100 && state.data.dosMessage === UNINDEXED;
     }, { timeout: 60000, interval: 2000, label: 'the API reports the node out of service for its fluxd' });
   });
@@ -85,7 +88,7 @@ describe('a node whose fluxd keeps no address index is held out of service', fun
     this.timeout(300000);
     await held.waitForEvent('app:removed', (d) => d.name === name, 240000, { afterId: mark });
     await waitFor(async () => {
-      const installed = await held.get(`/apps/installedapps?_=${Date.now()}`);
+      const installed = await held.installedApps();
       return installed?.status === 'success' && !installed.data.some((app) => app.name === name);
     }, { timeout: 60000, interval: 2000, label: 'the app is no longer installed on the held node' });
   });

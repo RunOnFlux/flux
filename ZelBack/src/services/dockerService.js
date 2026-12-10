@@ -3,8 +3,9 @@ const fs = require('fs').promises;
 const tar = require('tar');
 const Docker = require('dockerode');
 const path = require('path');
+const { promisify } = require('util');
 const serviceHelper = require('./serviceHelper');
-const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
+const nodeSigner = require('./utils/nodeSigner');
 const pgpService = require('./pgpService');
 const deviceHelper = require('./deviceHelper');
 const generalService = require('./generalService');
@@ -265,11 +266,15 @@ async function dockerListContainers(all, limit, size, filter) {
 /**
  * Returns a list of images on the server.
  *
+ * @param {object} [options]
+ * @param {boolean} [options.manifests] Also list the manifests each image holds
+ *   (`Manifests`, on the containerd image store).
  * @returns {array} images list
  */
-async function dockerListImages() {
-  const containers = await docker.listImages({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-  return containers;
+async function dockerListImages({ manifests = false } = {}) {
+  const options = { abortSignal: deadline(PROBE_TIMEOUT_MS) };
+  if (manifests) options.manifests = true;
+  return docker.listImages(options);
 }
 
 /**
@@ -362,6 +367,61 @@ async function dockerContainerInspect(idOrName, options = {}) {
   // a sized inspect walks the container's filesystem, which takes as long as the disk does
   const response = await dockerContainer.inspect(options.size ? options : { ...options, abortSignal: deadline(PROBE_TIMEOUT_MS) });
   return response;
+}
+
+/**
+ * How a container's image compares with the local image a reference names.
+ */
+const ImageMatch = Object.freeze({
+  SAME: 'same',
+  DIFFERENT: 'different',
+  // no local image answers to the reference
+  ABSENT: 'absent',
+});
+
+/**
+ * Inspects an image with the platform manifests it holds. dockerode's image
+ * inspect sends no query, so this asks docker's modem for the route itself.
+ * @param {string} reference
+ * @returns {Promise<object>} docker's image inspect, with `Manifests` on the containerd store
+ */
+async function inspectImageWithManifests(reference) {
+  const dial = promisify(docker.modem.dial.bind(docker.modem));
+  return dial({
+    path: `/images/${reference}/json?`,
+    method: 'GET',
+    options: { manifests: true },
+    abortSignal: deadline(PROBE_TIMEOUT_MS),
+    statusCodes: { 200: true, 404: 'no such image', 500: 'server error' },
+  });
+}
+
+/**
+ * Whether a container runs the image a reference names, read from docker alone.
+ *
+ * On the classic image store an image is its config digest, and the container's
+ * image id is that digest, so one image pulled under several registry digests is
+ * one image. On the containerd store an image is the manifest it was pulled by,
+ * so the same image under a new index is another image; the container records the
+ * platform manifest it was created from, and every image holding that platform
+ * image lists it among its manifests.
+ * @param {string} containerName
+ * @param {string} reference `repo:tag` or `repo@sha256:...`
+ * @returns {Promise<string>} One of ImageMatch.
+ */
+async function containerImageMatch(containerName, reference) {
+  const container = await dockerContainerInspect(containerName);
+  let image;
+  try {
+    image = await inspectImageWithManifests(reference);
+  } catch (error) {
+    if (error.statusCode === 404) return ImageMatch.ABSENT;
+    throw error;
+  }
+  const platformManifest = container.ImageManifestDescriptor?.digest;
+  if (!platformManifest) return image.Id === container.Image ? ImageMatch.SAME : ImageMatch.DIFFERENT;
+  const manifests = (image.Manifests ?? []).map((manifest) => manifest.ID);
+  return image.Id === platformManifest || manifests.includes(platformManifest) ? ImageMatch.SAME : ImageMatch.DIFFERENT;
 }
 
 /**
@@ -580,28 +640,6 @@ async function dockerContainerLogs(idOrName, lines) {
 }
 
 /**
- * How many of `lines` docker will hand back again when asked from `ms`, so that
- * many can be skipped next time.
- *
- * Everything stamped at or after `ms` comes back, and so does anything earlier
- * that sits after the first such line in the file - docker stops filtering on
- * `since` once it has found its starting point, which is what makes an
- * out-of-order line reappear. Counting from the first line at or after `ms` to
- * the end of what was delivered is exactly that set.
- *
- * `ms` is the NEWEST timestamp delivered, so the first line at or after it may
- * sit anywhere in the block, and everything from there on was delivered.
- *
- * @param {string[]} lines - timestamped lines, in docker's order
- * @param {number} ms
- * @returns {number}
- */
-function countFrom(lines, ms) {
-  const start = lines.findIndex((line) => Math.floor(Date.parse(line.split(' ')[0])) >= ms);
-  return start === -1 ? 0 : lines.length - start;
-}
-
-/**
  * How much of a log payload is decoded before the event loop is released.
  *
  * Roughly one socket read, so the work between yields is the size the streaming
@@ -611,58 +649,25 @@ function countFrom(lines, ms) {
  */
 const LOG_DECODE_CHUNK_BYTES = 65536;
 
-/**
- * The whole of a container's log, as `appDockerCreate` configures the daemon to
- * keep it. Named here rather than written into the create call, because a read
- * has to be sized against what a log can hold and the two must be the same fact.
- */
+/** The whole of a container's log, as `appDockerCreate` configures the daemon to keep it. */
 const LOG_MAX_FILES = 4;
 const LOG_MAX_FILE_MB = 5;
 
 /**
- * The most lines that log can hold. The smallest thing docker can return is one
- * frame carrying an empty message: its 8-byte header, an RFC3339Nano timestamp,
- * the space before the message and the newline after it.
- */
-const MIN_LOG_LINE_BYTES = 8 + 30 + 1 + 1;
-const MAX_RETAINED_LINES = Math.ceil(
-  (LOG_MAX_FILES * LOG_MAX_FILE_MB * 1024 * 1024) / MIN_LOG_LINE_BYTES,
-);
-
-/**
- * The lines a reader has not seen yet, and the position it has reached.
+ * A container's log read once: the last `lineCount` lines, or every line, or those
+ * from `since` on. A reader that resumes reads by position from its feed
+ * (utils/logFeed); this read has no position.
  *
  * A poll, not a subscription: docker is asked for what it has and closes the
- * connection itself, so the read costs what the read costs. `follow: true` was
- * asked for instead, which never closes - the only way out was a 1500ms timer,
- * so every poll took 1500ms to answer whether one line was waiting or none.
- *
- * `since` is inclusive and millisecond-resolved, so a reader is always handed
- * back lines it already holds. `position.count` says how many of them, and they
- * are dropped here rather than by the reader - the overlap is the proof there is
- * no gap between two polls, and dropping it exactly is what the count is for.
- *
- * `tail` is not a companion to a position: docker applies it AFTER `since`, so
- * `tail: 100` over a burst of 500 answers a reader asking for everything since T
- * with the last 100 and no indication the rest existed.
- *
- * A positioned read is ONE read, and it always carries a `tail`. That bound is
- * what keeps the cost flat: a read with `since` and no `tail` has no index to
- * seek with, so docker decodes forward from the oldest file and this function
- * then walks every frame of it. Measured on a live node against a 5MB log,
- * 97,510 lines: 1099ms to fetch and 349ms of BLOCKING decode, against 104ms and
- * 1ms for the bounded read - and the event loop is the whole node, so those
- * 349ms answer no peer and no other request. `position.ms` is a value the caller
- * supplies, so a millisecond older than the log takes that path on every poll.
+ * connection itself. `follow: true` never closes - the only way out was a 1500ms
+ * timer, so every poll took 1500ms to answer whether one line was waiting or none.
  *
  * @param {string} idOrName
- * @param {{position: {ms: number, count: number}|null, lineCount: number|'all', maxLines: number}} options
- * @returns {Promise<{lines: string[], position: {ms: number, count: number}|null, rolledOver: boolean, truncated: boolean, skipped: boolean}>}
+ * @param {{since: number|null, lineCount: number|'all'}} options `since` in ms.
+ * @returns {Promise<{lines: string[], truncated: boolean}>}
  */
 async function dockerContainerLogsPolling(idOrName, options = {}) {
-  const {
-    position = null, since = null, lineCount = 'all', maxLines = 5000,
-  } = options;
+  const { since = null, lineCount = 'all' } = options;
 
   const dockerContainer = await getDockerContainerByIdOrName(idOrName);
 
@@ -673,48 +678,8 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
     timestamps: true,
     abortSignal: deadline(REQUEST_TIMEOUT_MS),
   };
-
-  // A `since` timestamp is a FILTER; a position is a receipt for lines the reader
-  // already holds. Only the second one earns the behaviour below - dropping the
-  // line limit, capping, and reporting rolled-over - because only the second one
-  // is a reader walking forward who will come back for the rest. Treating a
-  // typed-in date as a position removed its line limit and answered it with a
-  // data-loss warning for a line it never claimed to have.
-  if (since !== null) {
-    logOptions.since = since / 1000;
-    if (lineCount && lineCount !== 'all') logOptions.tail = lineCount;
-  } else if (position) {
-    logOptions.since = position.ms / 1000;
-    // `since` on its own has no index to seek with: docker reads from the start
-    // of the oldest file and decodes forward until it finds the first matching
-    // line, so it re-reads the whole retained log on every poll and gets slower
-    // as that log grows - 74ms at 3.5MB, 273ms at 14MB, measured. With `tail`
-    // present it opens at the END and works backwards applying `since` as it
-    // goes, which answers byte-for-byte the same in ~4ms and stays flat however
-    // big the log is.
-    //
-    // `tail` bounds the window over the FILE and `since` is applied to that
-    // window afterwards - measured on a live daemon 2026-09-07: asked for the
-    // last 1884 lines at-or-after a timestamp, it answered 1883, having dropped
-    // a leading line stamped before it. So the window has to hold the overlap
-    // this reader already acknowledged as well as the page it is owed, or the
-    // filter trims the front of the window and `count` - a place in the sequence
-    // docker returns - is measured from a different first line than the one it
-    // was taken from. That loses the lines in between with nothing to report it:
-    // the answer comes back shorter than a page, which reads as "the whole set
-    // fitted".
-    //
-    // Capped at what the log can hold, because `position.count` is a value the
-    // caller writes and this is the bound that keeps the read cheap: uncapped, a
-    // crafted position sizes the window itself and asks for the whole retained
-    // log. Capped by the page instead it would be too SMALL - `count` grows past
-    // a page whenever a burst lands inside one millisecond - and a window that
-    // does not cover the overlap answers a reader with nothing, forever, and
-    // says nothing about it.
-    logOptions.tail = Math.min(maxLines + 1 + position.count, MAX_RETAINED_LINES);
-  } else if (lineCount && lineCount !== 'all') {
-    logOptions.tail = lineCount;
-  }
+  if (since !== null) logOptions.since = since / 1000;
+  if (lineCount && lineCount !== 'all') logOptions.tail = lineCount;
 
   const payload = await dockerContainer.logs(logOptions);
 
@@ -724,17 +689,14 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
   // Decoded a slice at a time with the event loop released between slices, and
   // through the decoder the follow stream already uses - it carries a partial
   // frame AND a partial line across a boundary, which is what makes an
-  // arbitrary slice safe to hand it. What this replaced walked every frame in
-  // one synchronous pass and then joined every body into a single string.
+  // arbitrary slice safe to hand it.
   //
-  // Measured on a node against an 8.47MB log, 163,417 lines: that pass held the
-  // event loop for 40ms on a clean heap and 564ms on a warm one, against a
-  // 0.3ms idle baseline - and the event loop is the whole node, so those
-  // milliseconds answer no peer and no other request. This holds it for 0.4ms.
-  // Peak RSS halves as well, because the joined 8MB string is never built. The
-  // answer is identical line for line; only who else gets to run changes.
+  // Measured on a node against an 8.47MB log, 163,417 lines: one synchronous pass
+  // held the event loop for 40ms on a clean heap and 564ms on a warm one, against
+  // a 0.3ms idle baseline - and the event loop is the whole node. This holds it
+  // for 0.4ms.
   const decoder = new LogFrameDecoder({ timestamped: true });
-  let lines = [];
+  const lines = [];
   for (let at = 0; at < payload.length; at += LOG_DECODE_CHUNK_BYTES) {
     const decoded = decoder.push(payload.subarray(at, Math.min(at + LOG_DECODE_CHUNK_BYTES, payload.length)));
     // Appended rather than spread: a slice can finish tens of thousands of
@@ -744,103 +706,13 @@ async function dockerContainerLogsPolling(idOrName, options = {}) {
     // eslint-disable-next-line no-await-in-loop
     await new Promise((resolve) => { setImmediate(resolve); });
   }
+  // What the read ends inside is the start of a line still being written, or one
+  // the container ended without a newline: the read hands it over as it stands.
   const held = decoder.flush();
   for (let i = 0; i < held.length; i += 1) lines.push(held[i]);
 
-  // The window came back full, so more is waiting than this read can see. The
-  // reader is moved to the end of the log rather than walked to it: seeing past
-  // the window means a read with no `tail`, which is the unbounded decode the
-  // docblock measures, and a reader writing faster than a page per poll would
-  // pay it on every poll forever without ever arriving.
-  //
-  // Moving them is also the answer they want. A viewer more than a page behind
-  // is asking to see what is happening now, which is what `docker logs`,
-  // kubectl and journalctl all answer by default. What it must not do is stay
-  // silent about the gap, so `skipped` says it outright.
-  //
-  // Counted in lines, which is why it sits after the decode: `tail` bounds the
-  // read in lines and a frame is a write, so docker splitting a write larger
-  // than its buffer put several frames behind one line. Counting those declared
-  // an overflow that had not happened - which reported a gap the reader never
-  // had and, because an overflow skips the overlap drop below, handed back the
-  // lines it had just acknowledged. The decode below the old count ran
-  // unconditionally, so reading the bodies never cost anything to avoid.
-  // Against the NEW lines, not the window: the window is a page plus the
-  // overlap, so comparing its whole length would call a reader that is up to
-  // date more than a page behind and resync it.
-  const skipped = position !== null && lines.length - position.count > maxLines;
-
-  // The line asked from is absent, so docker rotated it away between polls and
-  // what sat between it and the oldest line here is gone. Reporting it is the
-  // only honest answer: nothing can recover those lines, and a reader that is
-  // not told sees a silent gap it has no way to notice.
-  let rolledOver = false;
-  if (position && !skipped) {
-    const firstMs = lines.length ? Date.parse(lines[0].split(' ')[0]) : position.ms;
-    if (firstMs > position.ms) {
-      rolledOver = true;
-    } else {
-      lines = lines.slice(position.count);
-    }
-  }
-
-  // A resync keeps the NEWEST of the window: the reader is being moved to where
-  // the log is now, and the lines below are the ones `skipped` accounts for.
-  if (skipped) lines = lines.slice(-maxLines);
-
-  // There is no "more is waiting" answer, because the window read and the page
-  // returned are the same size: a positioned reader is either answered
-  // completely or resynced. A reader up to a page behind gets all of it in this
-  // one response, which is better than being handed it a page at a time, and
-  // past that there is nothing to page towards - the lines it would walk are the
-  // ones `skipped` accounts for.
-  //
-  // `truncated` is a different question and a live one: what lies BEHIND a line
-  // limit, which is the answer this endpoint has always given a caller that
-  // asked for the last N lines and got N. Nothing can walk backwards to fetch
-  // the rest, so a positioned reader is never told it - the only thing it could
-  // do about it is a poll that returns nothing. A caller without a position is
-  // not capped at all: "all logs" is a download, not a page, and the retention
-  // config already bounds what a container can hold.
-  const truncated = position === null && lineCount !== 'all' && lines.length >= lineCount;
-
-  // The position is the last line handed over, never the newest line seen: a
-  // reader that is behind must come back for the rest, and it comes back from
-  // where it actually got to.
-  //
-  // `count` is how many lines have been delivered FROM THE FRONT of what docker
-  // returns for `ms` - a place in that sequence, not a property of a timestamp.
-  // The distinction is the whole correctness of the skip. A container writing to
-  // stdout and stderr has two writers that each stamp a line before it is
-  // serialised into the file, so the file is NOT in timestamp order: measured on
-  // a real daemon, 3,304 backwards steps in 40,000 lines. Counting "lines whose
-  // millisecond equals the last one's" therefore missed the already-delivered
-  // lines stamped just before `ms`, the skip came up short, and the tail of each
-  // page was delivered twice. Counting position in the returned sequence is
-  // exact whatever order docker returns, because it counts the same sequence
-  // docker returns again.
-  let nextPosition = position;
-  if (lines.length) {
-    // The NEWEST timestamp delivered, not the last line's. Out of order they are
-    // different, and only the newest is monotonic: taking the last line's would
-    // drag the window backwards and re-read everything after it.
-    const carried = position && !rolledOver && !skipped ? position : null;
-    const newestMs = lines.reduce(
-      (max, line) => Math.max(max, Math.floor(Date.parse(line.split(' ')[0]))),
-      carried ? carried.ms : 0,
-    );
-    // When nothing newer arrived, the line docker will start from is one an
-    // earlier page already delivered, so that page's count still applies and
-    // this page's lines are added to it. When something newer did arrive, the
-    // starting line is in this page and the count is measured from there.
-    nextPosition = carried && newestMs === carried.ms
-      ? { ms: newestMs, count: carried.count + lines.length }
-      : { ms: newestMs, count: countFrom(lines, newestMs) };
-  }
-
-  return {
-    lines, position: nextPosition, rolledOver, truncated, skipped,
-  };
+  // What lies BEHIND a line limit: the last N lines asked for and N returned.
+  return { lines, truncated: lineCount !== 'all' && lines.length >= lineCount };
 }
 
 async function obtainPayloadFromStorage(url, appName) {
@@ -851,21 +723,21 @@ async function obtainPayloadFromStorage(url, appName) {
   }
 
   try {
-    // do a signed request in headers
-    // we want to be able to fetch even from unsecure storages that may not have all the auths
-    // and so this is only basic auth where timestamp is important
-    // server should verify valid signature based on publicKey that server can get from
-    // deterministic node list of ip address that did this request
-    const version = 1;
-    const timestamp = Date.now();
-    const message = version + url + timestamp;
-    const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(message);
+    // Signed as this node, over the signing version, the link and the time. Flux
+    // Storage takes it from the node the node list shows at the request's source
+    // IP: in version 1 signed by that node's key; in version 2 by the runtime key
+    // fluxd certified for the collateral named (`flux-from`, `flux-cert`).
+    const signer = await nodeSigner.nodeSigner();
+    if (!signer) throw new Error('This node cannot sign the request as itself');
+    const message = signer.version + url + Date.now();
+    const signature = await signer.sign(message);
     if (!signature) throw new Error('This node cannot sign the request as itself');
     const axiosConfig = {
       headers: {
         'flux-message': message,
         'flux-signature': signature,
         'flux-app': appName,
+        ...(signer.version === 2 ? { 'flux-from': signer.from, 'flux-cert': signer.cert } : {}),
       },
       timeout: 20000,
       // The host is the whole of the check, so a redirect off it would put the
@@ -2721,6 +2593,8 @@ module.exports = {
   dockerContainerChanges,
   dockerContainerExec,
   dockerContainerInspect,
+  ImageMatch,
+  containerImageMatch,
   dockerContainerLogs,
   dockerContainerLogsPolling,
   dockerContainerStats,

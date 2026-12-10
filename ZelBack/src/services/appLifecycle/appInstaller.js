@@ -27,6 +27,7 @@ const { startAppMonitoring } = require('../appManagement/appInspector');
 const imageVerifier = require('../utils/imageVerifier');
 const registryCredentialHelper = require('../utils/registryCredentialHelper');
 const upnpService = require('../upnpService');
+const upnpd = require('../upnpd');
 const portReconciler = require('../portReconciler');
 const portClaims = require('../appNetwork/portClaims');
 const globalState = require('../utils/globalState');
@@ -90,62 +91,60 @@ async function setupApplicationPorts(appSpecifications, appName, isComponent, re
   if (locked) log.warn(`Ports of ${appName} not opened in the firewall: ufw is locked by another ufw command`);
   failed.forEach(({ rule, error }) => log.warn(`Port of ${appName} not opened in the firewall: ufw ${rule}: ${error}`));
 
-  if (appSpecifications.ports) {
-    const isUPNP = upnpService.isUPNP();
+  // The ports are the node's apps' whether or not it maps through UPnP; only a UPnP node maps them now.
+  const isUPNP = upnpService.isUPNP();
+  if (isUPNP && appPorts.length) log.info('Custom port specified, mapping ports');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const port of appPorts) {
     if (isUPNP) {
-      log.info('Custom port specified, mapping ports');
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of appSpecifications.ports) {
-        // eslint-disable-next-line no-await-in-loop
-        const portResponse = await portReconciler.want(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
-        if (portResponse.mapped) {
-          const portStatus = {
-            status: `Port ${port} mapped OK`,
-          };
-          log.info(portStatus);
-          if (res) {
-            res.write(serviceHelper.ensureString(portStatus));
-            if (res.flush) res.flush();
-          }
-        } else {
-          throw new Error(`Error: Port ${port} FAILed to map. ${portResponse.reason}`);
-        }
+      // eslint-disable-next-line no-await-in-loop
+      const portResponse = await portReconciler.want(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
+      if (!portResponse.mapped) throw new Error(`Error: Port ${port} FAILed to map. ${portResponse.reason}`);
+      const portStatus = {
+        status: `Port ${port} mapped OK`,
+      };
+      log.info(portStatus);
+      if (res) {
+        res.write(serviceHelper.ensureString(portStatus));
+        if (res.flush) res.flush();
       }
-    }
-  } else if (appSpecifications.port) {
-    // v1 compatibility
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      log.info('Custom port specified, mapping ports');
-      const portResponse = await portReconciler.want(serviceHelper.ensureNumber(appSpecifications.port), `Flux_App_${appName}`);
-      if (portResponse.mapped) {
-        const portStatus = {
-          status: `Port ${appSpecifications.port} mapped OK`,
-        };
-        log.info(portStatus);
-        if (res) {
-          res.write(serviceHelper.ensureString(portStatus));
-          if (res.flush) res.flush();
-        }
-      } else {
-        throw new Error(`Error: Port ${appSpecifications.port} FAILed to map. ${portResponse.reason}`);
-      }
+    } else {
+      // eslint-disable-next-line no-await-in-loop
+      await portReconciler.declare(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
     }
   }
 }
 
 /**
- * Verify and pull Docker image for application/component
+ * An image this node cannot run at any time: it has no build for the node's
+ * architecture. A registry that does not answer is not one.
+ *
+ * Carries the tag and the digest the registry gave for it, so the finding can be
+ * told apart from one about a build later published under the same tag.
+ */
+class ImageUnsupportedError extends Error {
+  /**
+   * @param {string} message
+   * @param {{repotag: string, digest: string|null}} [image] The image found unrunnable.
+   */
+  constructor(message, image = null) {
+    super(message);
+    this.name = 'ImageUnsupportedError';
+    this.image = image;
+  }
+}
+
+/**
+ * Checks that an application's or component's image may run on this node and
+ * can be had, without pulling it.
  * @param {object} appSpecifications - App or component specifications
  * @param {string} appName - Application name
- * @param {boolean} isComponent - Whether this is a component
- * @param {object} res - Response object for streaming
  * @param {object} fullAppSpecs - Full app specifications
- * @param {object} [options]
- * @param {AbortSignal} [options.signal] - Ends the pull when aborted
- * @returns {Promise<void>}
+ * @returns {Promise<{provider: string, authToken: (string|null)}>} What a pull of the image needs.
+ * @throws {ImageUnsupportedError} When the image has no build for this node's architecture,
+ *   or declares no architecture.
  */
-async function verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal = null } = {}) {
+async function verifyImage(appSpecifications, appName, fullAppSpecs) {
   // check image and its architecture
   const architecture = await systemArchitecture();
   if (!supportedArchitectures.includes(architecture)) {
@@ -171,8 +170,6 @@ async function verifyAndPullImage(appSpecifications, appName, isComponent, res, 
     { maxImageSize: config.fluxapps.maxImageSize, architecture, architectureSet: supportedArchitectures },
   );
 
-  const pullConfig = { repoTag: repotag };
-
   let authToken = null;
 
   if (repoauth) {
@@ -193,18 +190,45 @@ async function verifyAndPullImage(appSpecifications, appName, isComponent, res, 
 
     // dockerService still expects string format - convert only for that
     authToken = `${credentials.username}:${credentials.password}`;
-    pullConfig.authToken = authToken;
   }
 
   await imgVerifier.verifyImage();
+  const image = { repotag, digest: imgVerifier.tagDigest };
+  if (imgVerifier.errorMeta?.errorType === 'unsupported_architecture') {
+    throw new ImageUnsupportedError(imgVerifier.errorDetail, image);
+  }
   imgVerifier.throwIfError();
 
   if (!imgVerifier.supported) {
-    throw new Error(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`);
+    // A registry that answered with no manifest said nothing about the image.
+    if (!imgVerifier.evaluated) {
+      throw new Error(`The registry answered for ${appSpecifications.repotag} with no manifest`);
+    }
+    if (!imgVerifier.supportedArchitectures.length) {
+      throw new ImageUnsupportedError(`${appSpecifications.repotag} declares no architecture`, image);
+    }
+    throw new ImageUnsupportedError(`Architecture ${architecture} not supported by ${appSpecifications.repotag}`, image);
   }
 
   // if dockerhub, this is now registry-1.docker.io instead of hub.docker.com
-  pullConfig.provider = imgVerifier.provider;
+  return { provider: imgVerifier.provider, authToken };
+}
+
+/**
+ * Verify and pull Docker image for application/component
+ * @param {object} appSpecifications - App or component specifications
+ * @param {string} appName - Application name
+ * @param {boolean} isComponent - Whether this is a component
+ * @param {object} res - Response object for streaming
+ * @param {object} fullAppSpecs - Full app specifications
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal] - Ends the pull when aborted
+ * @returns {Promise<void>}
+ */
+async function verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal = null } = {}) {
+  const { provider, authToken } = await verifyImage(appSpecifications, appName, fullAppSpecs);
+  const pullConfig = { repoTag: appSpecifications.repotag, provider };
+  if (authToken) pullConfig.authToken = authToken;
 
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.INSTALL_BEFORE_PULL, appName);
   if (signal) pullConfig.signal = signal;
@@ -317,9 +341,11 @@ async function ensureAppDockerNetwork(appName, res) {
  * @param {object} [options.parent] The operation this install is a step of.
  * @param {function(): void} [options.onRecorded] Called once the node records the app as
  *   installed (its row and its placement), before any container is made.
+ * @param {boolean} [options.imagePulled] The caller has verified and pulled the image
+ *   of what is installed already.
  * @returns {Promise<string>} One of InstallOutcome.
  */
-async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage = false, { parent = null, onRecorded = null } = {}) {
+async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage = false, { parent = null, onRecorded = null, imagePulled = false } = {}) {
   // cpu, ram, hdd were assigned to correct tiered specs.
   // get applications specifics from app messages database
   // check if hash is in blockchain
@@ -514,6 +540,8 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
     }
 
     const specificationsToInstall = isComponent ? appComponent : appSpecifications;
+    // whether each container was started here, in install order
+    const started = [];
 
     try {
       // Validate database entry exists before creating Docker containers (atomic transaction check)
@@ -540,11 +568,11 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
           appComponentSpecs.ram = appComponentSpecs[ramTier] || appComponentSpecs.ram;
           appComponentSpecs.hdd = appComponentSpecs[hddTier] || appComponentSpecs.hdd;
           // eslint-disable-next-line no-await-in-loop, no-use-before-define
-          await installApplicationHard(appComponentSpecs, appName, isComponent, res, appSpecifications, { signal: parent?.signal });
+          started.push(await installApplicationHard(appComponentSpecs, appName, isComponent, res, appSpecifications, { signal: parent?.signal, imagePulled }));
         }
       } else {
         // eslint-disable-next-line no-use-before-define
-        await installApplicationHard(specificationsToInstall, appName, isComponent, res, appSpecifications, { signal: parent?.signal });
+        started.push(await installApplicationHard(specificationsToInstall, appName, isComponent, res, appSpecifications, { signal: parent?.signal, imagePulled }));
       }
     } catch (error) {
       // An install a removal stopped is that removal's to take down and tell.
@@ -586,8 +614,11 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
       await appNetworkLinker.reconnectLinkedApps(appName);
     }
 
-    // all done message
-    const successStatus = messageHelper.createSuccessMessage(`Flux App ${appName} successfully installed and launched`);
+    // "launched" only when every container was started here; the lines above say
+    // what starts the others
+    const successStatus = messageHelper.createSuccessMessage(started.every(Boolean)
+      ? `Flux App ${appName} successfully installed and launched`
+      : `Flux App ${appName} successfully installed`);
     log.info(successStatus);
     if (res) {
       // Written, not closed. Every caller here is mid-stream on a response its
@@ -679,17 +710,23 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
  * @param {function(): void} [options.onRecorded] Called once the node records the app as
  *   installed, before any container is made; never called for an install that ends
  *   before that, nor for a component.
+ * @param {boolean} [options.imagePulled] The caller has verified and pulled the image
+ *   of what is installed already.
  * @returns {Promise<string>} One of InstallOutcome. The install is sent to the
  *   app's manager; refused there, it is BUSY.
  */
-async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage = false, { parent = null, wait = true, onRecorded = null } = {}) {
+async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage = false, {
+  parent = null, wait = true, onRecorded = null, imagePulled = false,
+} = {}) {
   await fluxosTrial.settled();
+  // whether the install maps its ports is the node's UPnP state, which flux-upnpd gives as it starts
+  await upnpd.whenUpnpKnown();
   // Published for every outcome but INSTALLED, which has app:installed of its own.
   const announce = (outcome) => {
     if (outcome === InstallOutcome.INSTALLED) return;
     fluxEventBus.publish('app:installOutcome', { name: appSpecs?.name, outcome });
   };
-  const attempt = (op) => attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage, { parent: op, onRecorded });
+  const attempt = (op) => attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemovalMessage, { parent: op, onRecorded, imagePulled });
   let outcome;
   try {
     outcome = appSpecs?.name
@@ -715,6 +752,23 @@ async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMess
 }
 
 /**
+ * Says that a container was created and not started, and what starts it. A `g:`
+ * component is started by the primary election, an `r:` component once its folder
+ * has synced, and a container created with `start: false` by the reconciler.
+ * @param {object} res - Response stream, or null
+ * @param {string} what - 'component <name> of Flux App <app>' or 'Flux App <app>'
+ * @param {string} startedBy
+ */
+function tellNotStarted(res, what, startedBy) {
+  const notStarted = { status: `${what} is created and not started here: ${startedBy}` };
+  log.info(notStarted);
+  if (res) {
+    res.write(serviceHelper.ensureString(notStarted));
+    if (res.flush) res.flush();
+  }
+}
+
+/**
  * Install application (hard installation with Docker)
  * @param {object} appSpecifications - App specifications or component specifications
  * @param {string} appName - Application name
@@ -724,9 +778,11 @@ async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMess
  * @param {object} [options]
  * @param {AbortSignal} [options.signal] - The operation's: the install stops at its
  *   next step, and its pull at once, when it aborts
- * @returns {Promise<void>} Installation result
+ * @param {boolean} [options.imagePulled] - The caller has verified and pulled the
+ *   image already.
+ * @returns {Promise<boolean>} Whether it started the container.
  */
-async function installApplicationHard(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal = null } = {}) {
+async function installApplicationHard(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal = null, imagePulled = false } = {}) {
   // Verify the apps this app must be networked with (networkWith token) are
   // installed locally and owned by the same owner. Enforced here too — not just
   // in registerAppLocally — so direct callers that bypass it (container health
@@ -739,7 +795,7 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
 
   // Verify and pull Docker image
   operationRegistry.throwIfPreempted(signal);
-  await verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal });
+  if (!imagePulled) await verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal });
 
   // Dynamic require to avoid circular dependency
   // eslint-disable-next-line global-require
@@ -783,7 +839,7 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   operationRegistry.throwIfPreempted(signal);
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
-  await appsRuntimeState.clearRemovedByFluxOs(isComponent ? `${appSpecifications.name}_${appName}` : appName);
+  await appsRuntimeState.recordContainerCreated(isComponent ? `${appSpecifications.name}_${appName}` : appName);
 
   // Attach this component to the private network of every app it is linked with
   // so it can reach their components by docker DNS name.
@@ -791,28 +847,34 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   await appNetworkLinker.connectComponentToLinkedApps(componentContainerName, fullAppSpecs);
 
   operationRegistry.throwIfPreempted(signal);
-  const startStatus = {
-    status: isComponent ? `Starting component ${appSpecifications.name} of Flux App ${appName}...` : `Starting Flux App ${appName}...`,
-  };
+  const what = isComponent ? `component ${appSpecifications.name} of Flux App ${appName}` : `Flux App ${appName}`;
+  if (appSpecifications.containerData.includes('g:')) {
+    tellNotStarted(res, what, 'the primary election starts it');
+    return false;
+  }
+  if (appSpecifications.containerData.includes('r:')) {
+    tellNotStarted(res, what, 'it starts once its folder has synced');
+    return false;
+  }
+  const startStatus = { status: `Starting ${what}...` };
   log.info(startStatus);
   if (res) {
     res.write(serviceHelper.ensureString(startStatus));
     if (res.flush) res.flush();
   }
-  if (!appSpecifications.containerData.includes('r:') && !appSpecifications.containerData.includes('g:')) {
-    const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
-    const app = await dockerService.appDockerStart(identifier);
-    if (!app) {
-      throw new Error(`Failed to start ${identifier} container`);
-    }
-    startAppMonitoring(identifier);
-    const appResponse = messageHelper.createDataMessage(app);
-    log.info(appResponse);
-    if (res) {
-      res.write(serviceHelper.ensureString(appResponse));
-      if (res.flush) res.flush();
-    }
+  const identifier = isComponent ? `${appSpecifications.name}_${appName}` : appName;
+  const app = await dockerService.appDockerStart(identifier);
+  if (!app) {
+    throw new Error(`Failed to start ${identifier} container`);
   }
+  startAppMonitoring(identifier);
+  const appResponse = messageHelper.createDataMessage(app);
+  log.info(appResponse);
+  if (res) {
+    res.write(serviceHelper.ensureString(appResponse));
+    if (res.flush) res.flush();
+  }
+  return true;
 }
 
 /**
@@ -827,9 +889,11 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
  *   it, for a caller whose next reconcile pass starts it.
  * @param {AbortSignal} [options.signal] - The operation's: the install stops at its
  *   next step, and its pull at once, when it aborts
- * @returns {Promise<void>} Return statement is only used here to interrupt the function and nothing is returned.
+ * @param {boolean} [options.imagePulled] - The caller has verified and pulled the
+ *   image already.
+ * @returns {Promise<boolean>} Whether it started the container.
  */
-async function installApplicationSoft(appSpecifications, appName, isComponent, res, fullAppSpecs, { start = true, signal = null } = {}) {
+async function installApplicationSoft(appSpecifications, appName, isComponent, res, fullAppSpecs, { start = true, signal = null, imagePulled = false } = {}) {
   // Verify the apps this app must be networked with (networkWith token) are
   // installed locally and owned by the same owner, so no caller creates a
   // container without its network links satisfied.
@@ -838,9 +902,8 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   // Setup firewall and UPnP ports (fail fast before downloading images)
   await setupApplicationPorts(appSpecifications, appName, isComponent, res);
 
-  // Verify and pull Docker image
   operationRegistry.throwIfPreempted(signal);
-  await verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal });
+  if (!imagePulled) await verifyAndPullImage(appSpecifications, appName, isComponent, res, fullAppSpecs, { signal });
   operationRegistry.throwIfPreempted(signal);
 
   const createApp = {
@@ -874,50 +937,53 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   await volumeService.ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs);
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
-  await appsRuntimeState.clearRemovedByFluxOs(identifier);
+  await appsRuntimeState.recordContainerCreated(identifier);
 
   // Attach this component to the private network of every app it is linked with
   // so it can reach their components by docker DNS name.
   const componentContainerName = dockerService.getAppIdentifier(identifier);
   await appNetworkLinker.connectComponentToLinkedApps(componentContainerName, fullAppSpecs);
 
-  const startStatus = {
-    status: isComponent ? `Starting component ${appSpecifications.name} of Flux App ${appName}...` : `Starting Flux App ${appName}...`,
-  };
-  log.info(startStatus);
-  if (res) {
-    res.write(serviceHelper.ensureString(startStatus));
-    if (res.flush) res.flush();
+  const what = isComponent ? `component ${appSpecifications.name} of Flux App ${appName}` : `Flux App ${appName}`;
+  if (appSpecifications.containerData.includes('g:')) {
+    tellNotStarted(res, what, 'the primary election starts it');
+    return false;
   }
-  const startedHere = start && !appSpecifications.containerData.includes('g:');
+  if (!start) {
+    tellNotStarted(res, what, 'the reconciler starts it');
+    return false;
+  }
   const componentId = isComponent ? `${appSpecifications.name}_${appName}` : appName;
   // A soft install keeps the volume, and with it a restore that did not finish
   // on it: such a component is not started here, and the reconciler keeps it
   // stopped until the record is cleared. An unread record holds it too.
-  const restoreHolds = startedHere
-    && await appsRuntimeState.isRestoreUnfinished(componentId).catch(() => true);
-  if (restoreHolds) {
+  if (await appsRuntimeState.isRestoreUnfinished(componentId).catch(() => true)) {
     const held = { status: `${componentId} is not started: a restore of its data did not finish` };
     log.warn(held);
     if (res) {
       res.write(serviceHelper.ensureString(held));
       if (res.flush) res.flush();
     }
+    return false;
   }
-  if (startedHere && !restoreHolds) {
-    const identifier = componentId;
-    const app = await dockerService.appDockerStart(identifier);
-    if (!app) {
-      throw new Error(`Failed to start ${identifier} container`);
-    }
-    startAppMonitoring(identifier);
-    const appResponse = messageHelper.createDataMessage(app);
-    log.info(appResponse);
-    if (res) {
-      res.write(serviceHelper.ensureString(appResponse));
-      if (res.flush) res.flush();
-    }
+  const startStatus = { status: `Starting ${what}...` };
+  log.info(startStatus);
+  if (res) {
+    res.write(serviceHelper.ensureString(startStatus));
+    if (res.flush) res.flush();
   }
+  const app = await dockerService.appDockerStart(componentId);
+  if (!app) {
+    throw new Error(`Failed to start ${componentId} container`);
+  }
+  startAppMonitoring(componentId);
+  const appResponse = messageHelper.createDataMessage(app);
+  log.info(appResponse);
+  if (res) {
+    res.write(serviceHelper.ensureString(appResponse));
+    if (res.flush) res.flush();
+  }
+  return true;
 }
 
 /**
@@ -1280,6 +1346,9 @@ module.exports = {
   ensureAppDockerNetwork,
   installApplicationHard,
   installApplicationSoft,
+  verifyImage,
+  ImageUnsupportedError,
+  verifyAndPullImage,
   installAppLocally,
   checkAppRequirements,
   testAppInstall,

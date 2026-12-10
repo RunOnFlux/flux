@@ -51,7 +51,7 @@ describe('a move told late carries the time it was made', function () {
   const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:${API_PORT}`);
   const moveHeldBy = async (i, oldSocket, newSocket) => (await dbClient(i + 1).getAppStateEvents({ ip: oldSocket, type: 'ipchanged' }))
     .find((event) => event.data?.newIP === newSocket);
-  const listedAt = async (address) => ((await client(PEERS[0]).get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`)).data ?? [])
+  const listedAt = async (address) => (await client(PEERS[0]).getNodeList())
     .some((node) => socketOf(node.ip) === address);
 
   before(async function () {

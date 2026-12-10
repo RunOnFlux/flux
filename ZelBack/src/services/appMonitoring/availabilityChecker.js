@@ -19,7 +19,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
 const { extractIp, extractPort } = require('../utils/socketAddressUtils');
-const { nodeSigner } = require('../utils/nodeSigner');
+const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
 /**
  * Ends a pass's port test: closes its test servers, removes its firewall rules
@@ -60,6 +60,7 @@ async function handleTestShutdown(testingPort, testHttpServer, isArcane, options
       await portReconciler
         .release(testingPort, 'Flux_Test_App', { holder: options.holder })
         .catch((e) => log.error(e));
+      fluxEventBus.publish('availability:testReleased', { port: testingPort });
     }
 
     // close() stops listening before it returns; the callback waits only for
@@ -552,20 +553,18 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       port: String(localPort),
       appname: 'appPortsTest',
       ports: [dosState.testingPort],
-      pubKey: signer.pubKey,
       // Read the port back rather than merely reach it, over this pass's protocols.
       echo: true,
       protocols,
     };
 
-    const signature = signer.sign(JSON.stringify(data));
-    if (!signature) throw new Error('checkMyAppsAvailability - the port test could not be signed');
-    data.signature = signature;
+    const request = await signedRequestTo(signer, remoteSocketAddress, data);
+    if (!request) throw new Error('checkMyAppsAvailability - the port test could not be signed');
 
     if (udpTestServer) udpTestServer.allow(remoteIp);
 
     const resMyAppAvailability = await axios
-      .post(`http://${remoteIp}:${remotePort}/flux/checkappavailability`, JSON.stringify(data), axiosConfig)
+      .post(`http://${remoteIp}:${remotePort}/flux/checkappavailability`, JSON.stringify(request), axiosConfig)
       .catch(() => {
         log.error(`checkMyAppsAvailability - ${remoteSocketAddress} for app availability is not reachable`);
         // eslint-disable-next-line no-param-reassign

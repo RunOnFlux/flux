@@ -18,7 +18,10 @@ import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
-import { pendingMessage, pendingVerdict } from '../framework/unpaid-messages.js';
+import {
+  pendingMessage, pendingVerdict, currentTagHeight, freshClientTag, admittingSignature,
+} from '../framework/unpaid-messages.js';
+import { nodeKey } from '../framework/keys.js';
 import { advanceBlock } from '../framework/daemon-control.js';
 import { waitFor, waitForDaemonReady } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -51,10 +54,17 @@ describe('an event over the per-message limit in a sync answer is left out', fun
     });
     canary = await buildSeedableApp({ env, name: `e2esynckept${stamp}`, instances: 1 });
     oversized = await buildSeedableApp({ env, name: `e2esyncpadded${stamp}`, instances: 1 });
+    // A reply rebuilt from storage carries its admitting node's signature, here the stub's own.
+    const clientTagHeight = await currentTagHeight();
+    const admittedByStub = async (app) => {
+      const admitted = { clientTag: freshClientTag(), clientTagHeight };
+      const origin = await admittingSignature(pendingMessage(app, admitted), nodeKey(ANSWERING + 1));
+      return pendingMessage(app, { ...admitted, origin });
+    };
     await env.stubPeerClients.get(ANSWERING).answerSyncWith({
       fluxapptempsync: [
-        pendingMessage(canary),
-        { ...pendingMessage(oversized), padding: 'x'.repeat(GOSSIP_MESSAGE_MAX_BYTES) },
+        await admittedByStub(canary),
+        { ...await admittedByStub(oversized), padding: 'x'.repeat(GOSSIP_MESSAGE_MAX_BYTES) },
       ],
     });
 

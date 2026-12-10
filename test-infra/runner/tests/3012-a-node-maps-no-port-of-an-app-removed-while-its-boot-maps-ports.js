@@ -7,7 +7,9 @@
  * other - releases the app's ports, so its mapping is never asked for.
  *
  * The boot's mappings are held after its ports are wanted and before any is mapped
- * (boot:afterPortsDeclared) while the app's term runs out, once the boot has settled its apps
+ * (boot:afterPortsDeclared) while the app's term runs out. The node holds that point from the
+ * start of every FluxOS process (testCheckpointsHeldAtStart), so the hold is in place however
+ * fast the boot reaches it, once the boot has settled its apps
  * and takes a removal; the router then sees no mapping of the app's port. An app whose term has
  * run out is placed nowhere again, so a mapping of its port can only be the boot's. The node's database must be ready for the boot to reach its apps, so the node is
  * one of a peered fleet: the middle of three.
@@ -46,12 +48,19 @@ describe('a node maps no port of an app removed while its boot maps the installe
 
   before(async function () {
     this.timeout(600000);
-    env = await createTestEnv({ hookCtx: this, nodes: 3, configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1 } } });
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: 3,
+      configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1 } },
+      nodeConfigOverrides: { [SUBJECT]: { testCheckpointsHeldAtStart: [DECLARED] } },
+    });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     client = env.clients[SUBJECT];
     nodeIp = subnet.nodeIp(SUBJECT + 1);
     await enableUpnpGateway(nodeIp);
     await giveNodeApiPort(env, SUBJECT, API_PORT);
+    // this process's boot has no app's port to map
+    await client.releaseCheckpoint(DECLARED);
 
     await pushBusybox('e2eupnpbootgone', 'v1', 'busybox', {
       entrypoint: ['/bin/busybox', 'nc', '-lk', '-p', String(LISTEN_PORT), '-e', '/bin/busybox', 'echo', 'ok'],
@@ -89,13 +98,12 @@ describe('a node maps no port of an app removed while its boot maps the installe
 
   it('asks the router for no mapping of the port of an app removed while its boot is held', async function () {
     this.timeout(480000);
+    const mark = client.getLastEventId();
     await crashFluxos(client.container, { hold: true });
     await enableUpnpGateway(nodeIp);
 
     await releaseFluxos(client.container, { apiPort: API_PORT });
-    const mark = client.getLastEventId();
     let removedAt = null;
-    await client.holdCheckpoint(DECLARED, 'boot');
     try {
       await client.waitForEvent('checkpoint:held', (d) => d.name === DECLARED, 240000, { afterId: mark });
       // a removal is taken once the boot has settled its apps; the mappings wait on the hold
@@ -105,7 +113,7 @@ describe('a node maps no port of an app removed while its boot maps the installe
       // An installed app's port is mapped until it is removed; from here no mapping of it is wanted.
       removedAt = Date.now();
     } finally {
-      await client.releaseCheckpoint(DECLARED, 'boot');
+      await client.releaseCheckpoint(DECLARED);
     }
 
     // the boot's mappings, then a refresh cycle (30 s in the harness)

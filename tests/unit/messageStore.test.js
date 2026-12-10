@@ -1,6 +1,8 @@
 const { expect } = require('chai');
 const { specHash } = require('./fixtures/specHash');
 const sinon = require('sinon');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 const proxyquire = require('proxyquire').noCallThru();
 const fluxService = require('../../ZelBack/src/services/fluxService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
@@ -38,6 +40,7 @@ describe('messageStore tests', () => {
       findOneInDatabase: sinon.stub(),
       insertOneToDatabase: sinon.stub(),
       updateOneInDatabase: sinon.stub(),
+      replaceOneInDatabase: sinon.stub(),
       updateInDatabase: sinon.stub(),
       removeDocumentsFromCollection: sinon.stub(),
       findOneAndDeleteInDatabase: sinon.stub(),
@@ -320,7 +323,7 @@ describe('messageStore tests', () => {
           else process.env.FLUXOS_PATH = before;
         });
 
-        it('refuses a tagged unpaid message that did not arrive over an authenticated link, and says why', async () => {
+        it('refuses an unpaid message that did not arrive over an authenticated link, and says why', async () => {
           dbHelperStub.findOneInDatabase.resolves(null);
           const onRefusal = sinon.stub();
 
@@ -333,13 +336,13 @@ describe('messageStore tests', () => {
           expect(event()).to.include({ hash: specHash('hash123'), taken: false, reason: 'it did not arrive over an authenticated Arcane link' });
         });
 
-        it('leaves an untagged unpaid message from any link to the allowances, which the version floor decides', async () => {
+        it('refuses an untagged unpaid message that did not arrive over an authenticated link', async () => {
           dbHelperStub.findOneInDatabase.resolves(null);
 
           const result = await messageStore.storeAppTemporaryMessage(pending);
 
-          expect(result).to.equal(true);
-          sinon.assert.calledOnce(unpaidAdmissionStub.admitUnpaid);
+          expect(result).to.equal(false);
+          sinon.assert.notCalled(unpaidAdmissionStub.admitUnpaid);
         });
 
         it('admits an unpaid message that arrived over an authenticated link', async () => {
@@ -773,10 +776,13 @@ describe('messageStore tests', () => {
       dbHelperStub.databaseConnection.returns(mockDb);
       dbHelperStub.insertOneToDatabase.resolves({ acknowledged: true });
 
+      const clear = sinon.stub(apicache, 'clear');
+
       const result = await messageStore.storeAppPermanentMessage(message);
 
       expect(result).to.be.true;
       expect(dbHelperStub.insertOneToDatabase.calledOnce).to.be.true;
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
     });
   });
 
@@ -1527,7 +1533,7 @@ describe('messageStore tests', () => {
     // covered above; these two paths had no coverage at all.
     beforeEach(() => {
       dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('database') });
-      dbHelperStub.updateOneInDatabase.resolves({});
+      dbHelperStub.replaceOneInDatabase.resolves({});
     });
 
     function installingBroadcast(ageMs) {
@@ -1545,20 +1551,20 @@ describe('messageStore tests', () => {
     it('stores an installing claim broadcast inside the window', () => {
       messageStore.storeSignedAppInstallingBroadcast(installingBroadcast(60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.calledOnce).to.equal(true);
+      expect(dbHelperStub.replaceOneInDatabase.calledOnce).to.equal(true);
     });
 
     it('refuses an installing claim broadcast older than the window', () => {
       // INSTALLING_EXPIRY_MS is stubbed at 15 minutes above.
       messageStore.storeSignedAppInstallingBroadcast(installingBroadcast(16 * 60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.called).to.equal(false);
+      expect(dbHelperStub.replaceOneInDatabase.called).to.equal(false);
     });
 
     it('stores an install-error broadcast inside the window', () => {
       messageStore.storeSignedAppInstallingErrorBroadcast(installingBroadcast(60 * 60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.calledOnce).to.equal(true);
+      expect(dbHelperStub.replaceOneInDatabase.calledOnce).to.equal(true);
     });
 
     [
@@ -1571,7 +1577,7 @@ describe('messageStore tests', () => {
 
         messageStore.storeSignedAppInstallingErrorBroadcast(broadcast);
 
-        expect(dbHelperStub.updateOneInDatabase.called).to.equal(stored);
+        expect(dbHelperStub.replaceOneInDatabase.called).to.equal(stored);
       });
     });
 
@@ -1579,7 +1585,7 @@ describe('messageStore tests', () => {
       // INSTALLING_ERRORS_EXPIRY_MS is stubbed at 24 hours above.
       messageStore.storeSignedAppInstallingErrorBroadcast(installingBroadcast(25 * 60 * 60 * 1000));
 
-      expect(dbHelperStub.updateOneInDatabase.called).to.equal(false);
+      expect(dbHelperStub.replaceOneInDatabase.called).to.equal(false);
     });
 
     it('expires the stored record at the sender\'s clock, not the receiver\'s', () => {
@@ -1596,8 +1602,8 @@ describe('messageStore tests', () => {
         },
       });
 
-      const { $set } = dbHelperStub.updateOneInDatabase.firstCall.args[3];
-      expect($set.expireAt.getTime()).to.equal(broadcastedAt + (15 * 60 * 1000));
+      const row = dbHelperStub.replaceOneInDatabase.firstCall.args[3];
+      expect(row.expireAt.getTime()).to.equal(broadcastedAt + (15 * 60 * 1000));
     });
   });
 
@@ -1671,7 +1677,7 @@ describe('messageStore tests', () => {
     });
 
     it('rejects a signed claim it could not record', async () => {
-      dbHelperStub.updateOneInDatabase.rejects(new Error('connection timed out'));
+      dbHelperStub.replaceOneInDatabase.rejects(new Error('connection timed out'));
       const broadcast = {
         version: 1, timestamp: now(), pubKey: 'k', signature: 's',
         data: {

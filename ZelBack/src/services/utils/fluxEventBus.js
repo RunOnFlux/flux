@@ -39,6 +39,9 @@ const RING_BUFFER_SIZE = 1024;
 const Checkpoint = Object.freeze({
   // A node is becoming the primary of a g: component: committed, not yet running.
   MASTERSLAVE_BEFORE_START: 'masterSlave:beforeStart',
+  // A node's announcement cycle has waited for boot's decision, the placements
+  // and its address, and has not yet taken the cycle lock a removal waits on.
+  APPS_BEFORE_ANNOUNCEMENT_CYCLE: 'apps:beforeAnnouncementCycle',
   // A node has recorded its running announcement where the state sync serves it
   // from, and has not yet sent it.
   APPS_BEFORE_ANNOUNCEMENT_SENT: 'apps:beforeAnnouncementSent',
@@ -54,6 +57,9 @@ const Checkpoint = Object.freeze({
   // checked that no controller opinion was written since it read the verdict.
   // Keyed by the component identifier.
   RECONCILER_BEFORE_START: 'reconciler:beforeStart',
+  // A reconcile pass is about to restart a component its restart was requested
+  // for. Keyed by the component identifier.
+  RECONCILER_BEFORE_RESTART: 'reconciler:beforeRestart',
   // A reconcile pass has found a component's container missing and has not yet
   // recreated it. Keyed by the component identifier.
   RECONCILER_BEFORE_RECREATE: 'reconciler:beforeRecreate',
@@ -115,6 +121,24 @@ const Checkpoint = Object.freeze({
   // An install has its app's image verified and has not started pulling it.
   // Keyed by the app name.
   INSTALL_BEFORE_PULL: 'install:beforePull',
+  // A redeploy has taken its app's containers, or its component's, down and has
+  // not yet created them again. Keyed by the app's name.
+  REDEPLOY_AFTER_TEARDOWN: 'redeploy:afterTeardown',
+  // An in-place update has taken down the components it drops or replaces and
+  // has not yet written the app's new row. Keyed by the app's name.
+  UPDATE_AFTER_TEARDOWN: 'update:afterTeardown',
+  // An update pass has read the installed apps and not yet handed this app's
+  // update to the app's manager. Keyed by the app's name.
+  REINSTALL_BEFORE_UPDATE: 'reinstall:beforeUpdate',
+  // A volume's image is allocated under its build name and not yet formatted.
+  // Keyed by the app's name.
+  VOLUME_BEFORE_FORMAT: 'volume:beforeFormat',
+  // A volume's image is built and not yet moved to its own name. Keyed by the
+  // app's name.
+  VOLUME_BEFORE_COMMIT: 'volume:beforeCommit',
+  // A volume's image is under its own name and recorded, and not yet mounted.
+  // Keyed by the app's name.
+  VOLUME_BEFORE_MOUNT: 'volume:beforeMount',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',
@@ -176,6 +200,9 @@ const Checkpoint = Object.freeze({
   // This node finds an address with location rows the node list does not hold,
   // and has not yet evicted it. Keyed by the address.
   LOCATIONS_BEFORE_EVICTION: 'locations:beforeEviction',
+  // Boot is about to read this node's location record of an app it found stopped,
+  // on its first read or a read again. Keyed by app name.
+  BOOT_BEFORE_LOCATION_READ: 'boot:beforeLocationRead',
   // Boot has read the location record of an app it held unconfirmed, and has not
   // yet released the app or acted on the answer. Keyed by app name.
   BOOT_BEFORE_LOCATION_DECISION: 'boot:beforeLocationDecision',

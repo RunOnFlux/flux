@@ -59,7 +59,7 @@ describe('volumeService tests', () => {
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([]), listAllMounts: sinon.stub().resolves([]) };
     // Nothing recorded unless a test says so: that is a node that has never
     // created a volume through this code, which is every legacy install.
-    appsRuntimeStateStub = { getVolumeImage: sinon.stub().resolves(null), setVolumeImage: sinon.stub().resolves() };
+    appsRuntimeStateStub = { getVolumeImage: sinon.stub().resolves(null), setVolumeImage: sinon.stub().resolves(), isVolumeOwed: sinon.stub().resolves(false) };
     tamperStub = { recordEvent: sinon.stub().resolves() };
     logStub = {
       info: sinon.stub(), warn: sinon.stub(), error: sinon.stub(), debug: sinon.stub(),
@@ -105,6 +105,32 @@ describe('volumeService tests', () => {
   const mountinfoWith = (...paths) => paths
     .map((p, i) => `${400 + i} 29 7:${i} / ${p} rw,relatime shared:${i} - ext4 /dev/loop${i} rw`)
     .join('\n');
+
+  describe('removeUnfinishedVolume', () => {
+    const row = (target) => ({
+      source: '/dev/sdb1', target, fstype: 'ext4', sizeBytes: 1e12, usedBytes: 0, availableBytes: 1e12,
+    });
+
+    it('removes the build name and prepared contents on every disk a volume can be built on, and nothing under the image\'s own name', async () => {
+      deviceHelperStub.listMountedFilesystems.resolves([row('/dat')]);
+
+      await volumeService.removeUnfinishedVolume('fluxdb_app');
+
+      const removed = callsFor('rm').flatMap((c) => c.args[1].params).filter((param) => param !== '-rf');
+      const expected = [APP_VOLUMES, LEGACY_APP_VOLUMES, '/dat'].flatMap((dir) => [
+        `${dir}/fluxdb_appFLUXFSVOL.partial`, `${dir}/fluxdb_appFLUXFSVOL.contents`]);
+      expect(removed).to.have.members(expected);
+    });
+
+    it('still clears the appvolumes locations when the mount table cannot be read', async () => {
+      deviceHelperStub.listMountedFilesystems.rejects(new Error('findmnt failed'));
+
+      await volumeService.removeUnfinishedVolume('fluxdb_app');
+
+      const removed = callsFor('rm').flatMap((c) => c.args[1].params);
+      expect(removed).to.include(`${APP_VOLUMES}/fluxdb_appFLUXFSVOL.partial`);
+    });
+  });
 
   describe('isPathMounted tests', () => {
     it('should return true when mountinfo lists the path as a mount point', async () => {
@@ -1273,6 +1299,59 @@ describe('volumeService tests', () => {
       expect(callsFor('mount')).to.have.lengthOf(0);
     });
 
+    it('reports a missing volume FluxOS owes the component as owed', async () => {
+      appsRuntimeStateStub.isVolumeOwed.resolves(true);
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'volume_owed' });
+      expect(callsFor('mount')).to.have.lengthOf(0);
+    });
+
+    it('does not call a missing volume missing when whether it is owed cannot be read', async () => {
+      appsRuntimeStateStub.isVolumeOwed.rejects(new Error('MongoNetworkError'));
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'record_unreadable' });
+    });
+
+    it('reports an image FluxOS deleted as its own, not as missing', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'volume_removed_by_fluxos' });
+      expect(callsFor('mount')).to.have.lengthOf(0);
+    });
+
+    it('does not call an image FluxOS deleted its own while the search was incomplete', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').rejects(Object.assign(new Error('EIO'), { code: 'EIO' }));
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'candidate_path_unreadable' });
+    });
+
     it('should treat a lost mount race as success when the dir turns out mounted', async () => {
       let mountpointCalls = 0;
       dispatchRunCommand({
@@ -1473,6 +1552,62 @@ describe('volumeService tests', () => {
 
       expect(result.reason).to.include('volume_incomplete_install');
       expect(result.reason).to.not.include('mount_failed');
+    });
+
+    // FluxOS marks the record before it deletes the image, so an image at the
+    // path afterwards is one the delete did not take or one FluxOS was making
+    // in its place: the stamp the record held claims nothing about it.
+    it('reports an incomplete install when an image FluxOS deleted is replaced by one with no filesystem', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1', removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        mount: async () => ({ error: new Error('bad superblock'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: Object.assign(new Error('exit 2'), { code: 2 }), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+      fsStub.promises.readdir.resolves([]);
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result.reason).to.include('volume_incomplete_install');
+    });
+
+    it('reports an owed volume whose image holds no filesystem as owed, whatever the record stamped', async () => {
+      appsRuntimeStateStub.isVolumeOwed.resolves(true);
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1' });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        mount: async () => ({ error: new Error('bad superblock'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: Object.assign(new Error('exit 2'), { code: 2 }), stdout: '', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+      fsStub.promises.readdir.resolves([]);
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result).to.deep.equal({ mounted: false, reason: 'volume_owed' });
+    });
+
+    it('mounts and records an image at the path of one FluxOS deleted, whatever its stamp', async () => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: '/dat/fluxapp1FLUXFSVOL', fsUuid: 'ours-1', removedByFluxOs: true });
+      dispatchRunCommand({
+        mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+        blkid: async () => ({ error: null, stdout: 'made-in-its-place\n', stderr: '' }),
+      });
+      fsStub.promises.access.rejects(enoent());
+      fsStub.promises.access.withArgs('/dev/loop-control').resolves();
+      fsStub.promises.access.withArgs('/dat/fluxapp1FLUXFSVOL').resolves();
+      fsStub.promises.readdir.resolves([]);
+
+      const result = await volumeService.ensureAppVolumeMounted('app1');
+
+      expect(result.mounted).to.be.true;
+      expect(result.imageMoved).to.not.equal(true);
+      sinon.assert.calledWith(appsRuntimeStateStub.setVolumeImage, 'fluxapp1', '/dat/fluxapp1FLUXFSVOL', 'made-in-its-place');
     });
   });
 

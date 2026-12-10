@@ -315,6 +315,17 @@ async function getFluxnodeBySocketAddress(socketAddress) {
   return node;
 }
 
+/**
+ * The listed node with this collateral.
+ * @param {string} collateral `<txhash>:<outidx>`
+ * @returns {Promise<Fluxnode | null>}
+ */
+async function getFluxnodeByCollateral(collateral) {
+  if (!stateManager) return null;
+
+  return stateManager.search(collateral, 'collateral');
+}
+
 async function main() {
   start();
 
@@ -327,12 +338,17 @@ async function main() {
   }, 5_000);
 }
 
+// The node list as this node holds it now, each entry as the daemon lists it - harness-only,
+// see fluxEventBus.js.
+fluxEventBus.snapshot('networkState', () => ({ nodes: stateManager ? stateManager.state() : null }));
+
 if (require.main === module) {
   main();
 }
 
 module.exports = {
   getFluxnodeBySocketAddress,
+  getFluxnodeByCollateral,
   getFluxnodesByPubkey,
   highestConfirmedHeight,
   getRandomSocketAddress,

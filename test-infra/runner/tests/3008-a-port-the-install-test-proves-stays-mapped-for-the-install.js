@@ -77,6 +77,8 @@ describe('a port the install test proves stays mapped for the install', function
       nodes: 3,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1, ...PORT_TEST } },
     });
+    // Peered first, as a node always is: a node rejoins its peers when it restarts.
+    await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     // the first boot writes userconfig.js (its identity); a node with an api port
     // in it verifies UPnP when it starts
     const subject = env.clients[SUBJECT];

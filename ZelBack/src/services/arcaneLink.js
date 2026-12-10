@@ -40,12 +40,13 @@ const crypto = require('node:crypto');
 const config = require('config');
 const log = require('../lib/log');
 const benchmarkService = require('./benchmarkService');
-const fluxNetworkHelper = require('./fluxNetworkHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
 const networkStateService = require('./networkStateService');
 const { peerManager } = require('./utils/peerState');
 const { normalizeSocketAddress } = require('./utils/socketAddressUtils');
 const { sendSignedMessage } = require('./fluxCommunicationMessagesSender');
+const { signerName } = require('./utils/fluxBroadcastHelper');
+const { nodeSigner } = require('./utils/nodeSigner');
 const peerCodec = require('./utils/peerCodec');
 const linkCrypto = require('./utils/linkCrypto');
 
@@ -86,7 +87,7 @@ const handshakesByIp = new Map();
 let nodeAuthCallsInFlight = 0;
 const nodeAuthCallQueue = [];
 
-// Moves this node has taken, by the normalized address moved to: { pubKey,
+// Moves this node has taken, by the normalized address moved to: { signer,
 // validTill }. Each is a verified move of a listed node, kept for as long as
 // the move itself is valid.
 const movesTaken = new Map();
@@ -111,18 +112,18 @@ function admitHandshake(ip, now) {
 }
 
 /**
- * Whether `pubKey` is listed at the peer's socket address, or has been taken
- * as moved there.
+ * Whether the node `signer` names is listed at the peer's socket address, or has
+ * been taken as moved there.
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peer
- * @param {string} pubKey
+ * @param {string} signer What the peer's frames sign under (utils/fluxBroadcastHelper.js `signerName`).
  * @returns {Promise<boolean>}
  */
-async function listedHere(peer, pubKey) {
+async function listedHere(peer, signer) {
   const address = normalizeSocketAddress(peer.key);
   const node = await networkStateService.getFluxnodeBySocketAddress(address);
-  if (node?.pubkey === pubKey) return true;
+  if (node && signer === (signer.includes(':') ? `${node.txhash}:${Number(node.outidx)}` : node.pubkey)) return true;
   const move = movesTaken.get(address);
-  return Boolean(move && move.pubKey === pubKey && move.validTill > Date.now());
+  return Boolean(move && move.signer === signer && move.validTill > Date.now());
 }
 
 function backOff(ip, now) {
@@ -205,8 +206,8 @@ function peerGaveUp(peer, link) {
 }
 
 function checkConfirm(peer, link) {
-  const { mac, pubKey } = link.peerConfirm;
-  if (pubKey !== link.peerPubKey) {
+  const { mac, signer } = link.peerConfirm;
+  if (signer !== link.peerSigner) {
     fail(peer, link, FAILURE.KEY_CHANGED);
     return;
   }
@@ -225,7 +226,7 @@ function checkConfirm(peer, link) {
 }
 
 async function deriveKeys(peer, link) {
-  if (!await listedHere(peer, link.peerPubKey)) {
+  if (!await listedHere(peer, link.peerSigner)) {
     fail(peer, link, FAILURE.NOT_LISTED_HERE);
     return;
   }
@@ -259,10 +260,10 @@ function openLink(peer, ownAddress) {
   const link = {
     localNonce: crypto.randomBytes(32).toString('hex'),
     localIp: ownAddress.split(':')[0],
-    localPubKey: null,
+    localSigner: null,
     peerIp: peer.ip,
     peerNonce: null,
-    peerPubKey: null,
+    peerSigner: null,
     peerConfirm: null,
     sendKey: null,
     recvKey: null,
@@ -279,8 +280,9 @@ function openLink(peer, ownAddress) {
   const settled = new Promise((resolve) => { link.settle = resolve; });
   peer.link = link;
   link.ready = (async () => {
-    link.localPubKey = await fluxNetworkHelper.getFluxNodePublicKey();
-    if (!link.localPubKey) {
+    const signer = await nodeSigner();
+    link.localSigner = signer ? signerName(signer) : null;
+    if (!link.localSigner) {
       fail(peer, link, FAILURE.NO_KEY);
       return;
     }
@@ -341,26 +343,26 @@ async function relinkListed(address) {
     && (!address || normalizeSocketAddress(peer.key) === address));
   await Promise.all(due.map(async (peer) => {
     const { link } = peer;
-    if (!await listedHere(peer, link.peerPubKey)) return;
+    if (!await listedHere(peer, link.peerSigner)) return;
     if (mayRestart(peer)) restartLink(peer);
   }));
 }
 
 /**
- * A move this node has taken: the node listed with `pubKey` is now at `newIP`.
+ * A move this node has taken: the node `signer` names is now at `newIP`.
  * Its links refused there for want of a listing are handshaken again.
  * @param {string} newIP The socket address moved to.
- * @param {string} pubKey The move's verified signer.
+ * @param {string} signer The move's verified signer (utils/fluxBroadcastHelper.js `signerName`).
  * @param {number} validTill When the move stops being valid (ms).
  * @returns {Promise<void>}
  */
-async function noteMoveTaken(newIP, pubKey, validTill) {
+async function noteMoveTaken(newIP, signer, validTill) {
   if (!isArcane) return;
   const now = Date.now();
   movesTaken.forEach((move, address) => { if (move.validTill <= now) movesTaken.delete(address); });
   const address = normalizeSocketAddress(newIP);
   if (!address || validTill <= now) return;
-  movesTaken.set(address, { pubKey, validTill });
+  movesTaken.set(address, { signer, validTill });
   await relinkListed(address);
 }
 
@@ -385,7 +387,7 @@ async function handleNonce(msg, peer) {
   }
   const nonce = msg.data?.nonce;
   link.peerNonce = typeof nonce === 'string' ? nonce : '';
-  link.peerPubKey = msg.pubKey;
+  link.peerSigner = signerName(msg);
   if (!linkCrypto.isHex32(link.peerNonce)) {
     fail(peer, link, FAILURE.MALFORMED);
     return;
@@ -411,11 +413,11 @@ function handleConfirm(msg, peer) {
   const { link } = peer;
   if (!link || link.failed || !link.peerNonce) return;
   if (msg.data?.mac === null) {
-    if (msg.pubKey === link.peerPubKey && msg.data.nonce === link.localNonce) peerGaveUp(peer, link);
+    if (signerName(msg) === link.peerSigner && msg.data.nonce === link.localNonce) peerGaveUp(peer, link);
     return;
   }
   if (link.peerConfirm) return;
-  link.peerConfirm = { mac: msg.data?.mac, pubKey: msg.pubKey };
+  link.peerConfirm = { mac: msg.data?.mac, signer: signerName(msg) };
   if (link.recvKey) checkConfirm(peer, link);
 }
 

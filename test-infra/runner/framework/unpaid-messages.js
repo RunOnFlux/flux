@@ -12,6 +12,7 @@ import { dbClient } from './db-client.js';
 import { signBtcMessage } from '../auth.js';
 import { getState, advanceBlocks } from './daemon-control.js';
 import { waitFor, waitForBlockProcessed } from './wait.js';
+import { harnessNow } from './harness-clock.js';
 
 // ZelBack/src/services/utils/clientTag.js: the salt is the block at the newest
 // multiple of TAG_EPOCH_BLOCKS at least TAG_DEPTH_BLOCKS below the tip.
@@ -66,6 +67,30 @@ export function pendingMessage(app, fields = {}) {
 }
 
 /**
+ * The unpaid message of an app under a client tag of its own at the current tag
+ * height, as every release the network allows admits one.
+ * @param {object} app
+ * @param {object} [fields]
+ * @returns {Promise<object>}
+ */
+export async function taggedMessage(app, fields = {}) {
+  return unpaidMessage(app.permanentMessage, fields);
+}
+
+/**
+ * A signed app message as an Arcane node relays it unpaid: under a client tag of
+ * its own at the current tag height.
+ * @param {object} message A message as app-helper's buildAppMessage builds it.
+ * @param {object} [fields]
+ * @returns {Promise<object>}
+ */
+export async function unpaidMessage(message, fields = {}) {
+  return pendingMessage({ permanentMessage: message }, {
+    clientTag: freshClientTag(), clientTagHeight: await currentTagHeight(), ...fields,
+  });
+}
+
+/**
  * A broadcast frame over `data`, signed with `key` as a node signs one.
  * @param {object} data
  * @param {{pubkey: string, privkey: string}} key
@@ -73,7 +98,7 @@ export function pendingMessage(app, fields = {}) {
  */
 export async function signedFrame(data, key) {
   const version = 1;
-  const timestamp = Date.now();
+  const timestamp = harnessNow();
   const signature = await signBtcMessage(`${version}${JSON.stringify(data)}${timestamp}`, key.privkey);
   return {
     version, timestamp, pubKey: key.pubkey, signature, data,

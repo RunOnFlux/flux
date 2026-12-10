@@ -127,6 +127,8 @@ describe('a node that keeps going out of service is held out longer each time', 
       nodeConfigOverrides: { [SUBJECT]: { fluxapps: { appsPortCheck: APPS_PORT_CHECK } } },
     });
     nodeIp = subnet.nodeIp(SUBJECT + 1);
+    // Peered first, as a node always is: a node rejoins its peers when it restarts.
+    await bootAndPeer(env);
     // the first boot writes userconfig.js; a node with an api port in it
     // verifies UPnP when it starts
     await waitForBootSettled(node());

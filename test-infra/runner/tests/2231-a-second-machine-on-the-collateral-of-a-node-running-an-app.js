@@ -128,8 +128,8 @@ async function fleetRunningTheApp(hookCtx, appName, { fluxapps = {}, copy = {} }
  * @returns {Promise<string|null>}
  */
 async function collateralAt(env) {
-  const list = await env.clients[BYSTANDER].get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`);
-  return (list.data || []).map((node) => socketOf(node.ip)).find((ip) => ip === listedAt(LISTED) || ip === listedAt(COPY)) ?? null;
+  const list = await env.clients[BYSTANDER].getNodeList();
+  return list.map((node) => socketOf(node.ip)).find((ip) => ip === listedAt(LISTED) || ip === listedAt(COPY)) ?? null;
 }
 
 async function isUp(env, appName, i) {

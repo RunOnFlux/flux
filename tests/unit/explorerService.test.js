@@ -26,6 +26,7 @@ const { networks, configWith } = require('./fixtures/networkConfig');
 
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised');
+const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -776,6 +777,16 @@ describe('explorerService tests', () => {
           sinon.assert.notCalled(dbHelper.insertManyToDatabase);
         });
 
+        it('counts the payment it writes as a change to what an unpaid allowance counts', async () => {
+          const changed = sinon.spy(pendingStoreChanges, 'changed');
+          chain[base + 1] = paymentBlock(base + 1, 'a101', 'a100', 'paymentA');
+
+          await explorerService.processBlock(base + 1, true);
+
+          sinon.assert.calledOnce(changed);
+          sinon.assert.callOrder(dbHelper.replaceOneInDatabase, changed);
+        });
+
         it('is not written again after a reorganisation replaces its block', async () => {
           chain[base] = blockAt(base, 'a100', 'a099');
           chain[base + 1] = paymentBlock(base + 1, 'a101', 'a100', 'paymentA');
@@ -1016,9 +1027,13 @@ describe('explorerService tests', () => {
       sinon.stub(dbHelper, 'ensureIndexes').resolves();
       const dropped = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
 
+      const changed = sinon.spy(pendingStoreChanges, 'changed');
+
       await explorerService.resetExplorerCollections();
 
       sinon.assert.calledOnce(dropped);
+      sinon.assert.calledOnce(changed);
+      sinon.assert.callOrder(dbHelper.dropCollection.withArgs(sinon.match.object, 'zelappshashes'), changed);
       expect(dropped.firstCall.args[0].client).to.equal(dbHelper.maintenanceConnection());
     });
   });
@@ -1108,6 +1123,16 @@ describe('explorerService tests', () => {
 
     it('should throw if height was not passed', async () => {
       await expect(explorerService.restoreDatabaseToBlockheightState(undefined)).to.eventually.be.rejectedWith('No valid blockheight for restoring provided');
+    });
+
+    it('counts the payments it removes as a change to what an unpaid allowance counts', async () => {
+      removeDocumentsFromCollectionStub.returns(true);
+      const changed = sinon.spy(pendingStoreChanges, 'changed');
+
+      await explorerService.restoreDatabaseToBlockheightState(100000);
+
+      sinon.assert.calledOnce(changed);
+      sinon.assert.callOrder(removeDocumentsFromCollectionStub.withArgs(sinon.match.object, 'zelappshashes'), changed);
     });
 
     it('takes height 0 as a height', async () => {
@@ -1572,6 +1597,37 @@ describe('explorerService tests', () => {
 
       sinon.assert.notCalled(executeCallStub);
       expect(step.next).to.deep.equal(Step.block(config.fluxapps.epochstart));
+    });
+
+    // What waits for the explorer (the app database's readiness) learns it is at the tip
+    // from blocksProcessed, so an explorer that starts there says so without a new block.
+    it('says once that it is at the tip when it starts there with no block to process', async () => {
+      findInDatabaseStub.returns({ generalScannedHeight: 200000 });
+      sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+      sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+      fakeDatabase(sinon.fake.returns({
+        collection: sinon.fake.returns({
+          createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+          find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+        }),
+      }));
+      getBlockCountStub.returns({ status: 'success', data: 200000 });
+      daemonServiceMiscRpcs.isDaemonSynced.returns({ data: { synced: true, height: 200000 } });
+      const processed = sinon.spy();
+      explorerService.getBlockEmitter().on('blocksProcessed', processed);
+      try {
+        const started = await runStep(Step.init(false, false));
+        expect(started.next).to.deep.equal(Step.poll());
+        sinon.assert.notCalled(processed);
+
+        const polled = await runStep(Step.poll());
+        await runStep(Step.poll());
+
+        expect(polled.next).to.deep.equal(Step.poll());
+        sinon.assert.calledOnceWithExactly(processed, 200000);
+      } finally {
+        explorerService.getBlockEmitter().off('blocksProcessed', processed);
+      }
     });
 
     describe('the fluxnode address record', () => {
@@ -2575,6 +2631,16 @@ describe('explorerService tests', () => {
 
       expect(outcome, 'the block moved on with a payment unrecorded').to.be.instanceOf(MongoNetworkTimeoutError);
       sinon.assert.calledTwice(upsert);
+    });
+
+    it('counts the payments it records as a change to what an unpaid allowance counts', async () => {
+      const insert = sinon.stub(dbHelper, 'insertManyToDatabase').resolves();
+      const changed = sinon.spy(pendingStoreChanges, 'changed');
+
+      await explorerService.insertTransactions([{ hash: 'a', height: 1 }], {});
+
+      sinon.assert.calledOnce(changed);
+      sinon.assert.callOrder(insert, changed);
     });
   });
 

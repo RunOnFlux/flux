@@ -10,6 +10,7 @@ import { expect } from 'chai';
 import { nodeKey } from './keys.js';
 import { signBtcMessage } from '../auth.js';
 import { execInContainer } from './container.js';
+import { harnessNow } from './harness-clock.js';
 
 /**
  * @param {number} signedBy 1-based node number whose key signs.
@@ -20,7 +21,7 @@ import { execInContainer } from './container.js';
 export async function signedNodeBody(signedBy, target, fields = {}) {
   const body = {
     target,
-    timestamp: Date.now(),
+    timestamp: harnessNow(),
     pubKey: nodeKey(signedBy).pubkey,
     challenge: crypto.randomBytes(16).toString('hex'),
     ...fields,

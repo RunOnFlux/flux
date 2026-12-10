@@ -264,9 +264,12 @@ fi
 # Trust test registry CA for dockerd (Node.js uses NODE_EXTRA_CA_CERTS directly).
 # The registry is reached by a stable network alias (fluxregistry), not an IP, so
 # this path is base-independent — dockerd pulls fluxregistry:5000/... under any subnet.
+# fluxregistryfaults is the same registry through the external HTTP stub.
 if [ -f /usr/local/share/ca-certificates/test-registry.crt ]; then
-  mkdir -p "/etc/docker/certs.d/fluxregistry:5000"
-  cp /usr/local/share/ca-certificates/test-registry.crt "/etc/docker/certs.d/fluxregistry:5000/ca.crt"
+  for registry in fluxregistry:5000 fluxregistryfaults:5000; do
+    mkdir -p "/etc/docker/certs.d/${registry}"
+    cp /usr/local/share/ca-certificates/test-registry.crt "/etc/docker/certs.d/${registry}/ca.crt"
+  done
 fi
 
 # Write boot_id for test harness control.
@@ -288,9 +291,9 @@ fi
 rm -f /usr/sbin/policy-rc.d
 
 # A node whose unit passes the node key as a credential, as the node image's unit
-# does: FluxOS takes the key from the credential and reaches fluxd with the cookie
-# and port in fluxd's run files (flux-harness-fluxd.service), never reading
-# flux.conf. FLUX_E2E_NODE_KEY_FROM is the flux.conf fixture the key comes from,
+# does, and has no flux.conf: FluxOS reaches fluxd with the cookie and port fluxd
+# publishes in its run files (flux-harness-fluxd.service).
+# FLUX_E2E_NODE_KEY_FROM is the flux.conf fixture the key comes from,
 # FLUX_E2E_FLUXD_LOGIN the cookie, FLUX_E2E_FLUXD_RPCPORT the port fluxd publishes.
 # None of them reaches FluxOS's environment.
 if [ -n "$FLUX_E2E_FLUXD_LOGIN" ]; then
@@ -302,7 +305,7 @@ if [ -n "$FLUX_E2E_FLUXD_LOGIN" ]; then
     exit 3
   fi
   printf '%s' "$FLUX_E2E_FLUXD_LOGIN" > /etc/flux-harness/fluxd/rpc.cookie
-  printf '{"address":"%s","pid":1,"rpcport":%s}\n' "$FLUX_NODE_IP" "$FLUX_E2E_FLUXD_RPCPORT" > /etc/flux-harness/fluxd/fluxd.json
+  printf '{"address":"%s","pid":1,"rpcport":%s,"dirs":{"rpccookie":"/run/fluxd/rpc.cookie"}}\n' "$FLUX_NODE_IP" "$FLUX_E2E_FLUXD_RPCPORT" > /etc/flux-harness/fluxd/fluxd.json
   mkdir -p /etc/systemd/system/fluxos.service.d
   printf '[Service]\nLoadCredential=node-key:/etc/flux-harness/node-key\n' > /etc/systemd/system/fluxos.service.d/credential.conf
   unset FLUX_E2E_FLUXD_LOGIN FLUX_E2E_NODE_KEY_FROM FLUX_E2E_FLUXD_RPCPORT
@@ -375,6 +378,22 @@ fi
 if [ "$FLUX_SYNCTHING_MODE" = "binary" ]; then
   ln -sf /etc/systemd/system/flux-syncthing-metrics.service /etc/systemd/system/multi-user.target.wants/flux-syncthing-metrics.service
 fi
+# A node whose ports flux-upnpd maps (createTestEnv upnpdNodes) runs the real flux-upnpd, the
+# pin's build, under its own units, as configd leaves it on an ArcaneOS node: its config names
+# the node's identity and API port. Its default route (above) is the fleet's router.
+if [ -n "$FLUXUPNPD_CONNECTION" ]; then
+  getent group flux-upnpd >/dev/null || groupadd -r flux-upnpd
+  getent passwd flux-upnpd >/dev/null || useradd -r -g flux-upnpd -d /nonexistent -s /usr/sbin/nologin flux-upnpd
+  install -D -m 0755 /opt/upnpd-dist/flux-upnpd /usr/libexec/flux/flux-upnpd
+  install -m 0644 /opt/upnpd-dist/flux-upnpd.service /opt/upnpd-dist/flux-upnpd.socket /etc/systemd/system/
+  install -D -m 0644 /opt/upnpd-dist/flux-upnpd.conf /usr/lib/tmpfiles.d/flux-upnpd.conf
+  mkdir -p /flux/config
+  printf 'port = %s\n[identity]\ntxId = "%s"\noutputId = %s\n' \
+    "${FLUX_API_PORT:-16127}" "${FLUX_UPNPD_IDENTITY%%:*}" "${FLUX_UPNPD_IDENTITY##*:}" > /flux/config/flux-upnpd.toml
+  mkdir -p /etc/systemd/system/sockets.target.wants
+  ln -sf /etc/systemd/system/flux-upnpd.socket /etc/systemd/system/sockets.target.wants/flux-upnpd.socket
+  ln -sf /etc/systemd/system/flux-upnpd.service /etc/systemd/system/multi-user.target.wants/flux-upnpd.service
+fi
 
 # Container hygiene: kernel modules cannot be loaded here, and a tmpfs
 # over /tmp would shadow the harness's /tmp/flux-boot-config bind mount.
@@ -399,13 +418,24 @@ ln -sf /dev/null /etc/systemd/system/containerd.service
 ln -sf /dev/null /etc/systemd/system/docker.service
 ln -sf /dev/null /etc/systemd/system/docker.socket
 
-# The data-root, in the file the dockerd unit reads its configuration from.
+# The data-root and the image store, in the file the dockerd unit reads its
+# configuration from. A fresh data root takes the containerd store unless the
+# node is declared on the classic one, which nodes installed before Docker 29 run.
 mkdir -p /etc/docker
-cat > /etc/docker/daemon.json <<EOF
+if [ "$FLUX_E2E_DOCKER_STORE" = "classic" ]; then
+  cat > /etc/docker/daemon.json <<EOF
+{
+  "data-root": "/mnt/appdata/docker",
+  "features": { "containerd-snapshotter": false }
+}
+EOF
+else
+  cat > /etc/docker/daemon.json <<EOF
 {
   "data-root": "/mnt/appdata/docker"
 }
 EOF
+fi
 
 # The handoff marker. Everything above runs as PID 1's shell, whose output IS the
 # container's stdout; after it, the units' lines reach that stdout only through the
@@ -435,4 +465,8 @@ echo "[entrypoint] setup complete, handing off to systemd as pid 1"
 # /dev/console, and a container without a TTY has none, so a systemd that dies before
 # journald is completely mute. The fallback only fires when the journal is
 # unavailable, so a healthy boot writes nothing to kmsg.
-exec /lib/systemd/systemd --log-target=journal-or-kmsg
+#
+# The harness clock (runner/framework/harness-clock.js) reaches the units through
+# /etc/fluxos-harness.env above, never PID 1: systemd runs on the wall clock.
+exec env -u LD_PRELOAD -u FAKETIME_TIMESTAMP_FILE -u FAKETIME_CACHE_DURATION -u DONT_FAKE_MONOTONIC \
+  /lib/systemd/systemd --log-target=journal-or-kmsg

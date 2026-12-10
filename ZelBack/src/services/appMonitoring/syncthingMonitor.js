@@ -87,7 +87,9 @@ async function verifyAppFolderMountWithRepair(appId, appFolder, sending, unsynce
   let mountSafety = await verify(appId, appFolder, unsyncedSubdirs);
   if (!mountSafety.isSafe && !mountSafety.isMounted) {
     const mountAttempt = await volumeService.ensureAppVolumeMounted(appId);
-    if (mountAttempt.reason === 'volume_file_missing') return { ...mountSafety, volumeFileMissing: true };
+    if (['volume_file_missing', 'volume_removed_by_fluxos', 'volume_owed'].includes(mountAttempt.reason)) {
+      return { ...mountSafety, volumeFileMissing: true };
+    }
     if (mountAttempt.mounted) {
       // This pass replaces the record when it mounts from somewhere other than
       // where the record puts it, so a later one cannot re-derive the fact -

@@ -27,6 +27,7 @@ const log = require('./ZelBack/src/lib/log');
 
 const serviceHelper = require('./ZelBack/src/services/serviceHelper');
 const upnpService = require('./ZelBack/src/services/upnpService');
+const upnpd = require('./ZelBack/src/services/upnpd');
 const dnsLookup = require('./ZelBack/src/services/utils/dnsLookup');
 const requestHistoryStore = require('./ZelBack/src/services/utils/requestHistory');
 const globalState = require('./ZelBack/src/services/utils/globalState');
@@ -51,7 +52,6 @@ const verifyPool = require('./ZelBack/src/services/utils/verifyPool');
 const portFile = require('./ZelBack/src/services/utils/portFile');
 const apiSocket = require('./ZelBack/src/services/utils/apiSocket');
 const publicPorts = require('./ZelBack/src/services/utils/publicPorts');
-const fluxdCredentials = require('./ZelBack/src/services/daemonService/fluxdCredentials');
 
 const apiPort = globalThis.userconfig.initial.apiport || config.server.apiport;
 const apiPortHttps = +apiPort + 1;
@@ -153,6 +153,10 @@ async function logErrorAndExit(msg, options = {}) {
 async function loadUpnpIfRequired() {
   try {
     await upnpService.declareUpnpIfUnset();
+    if (upnpd.connection()) {
+      upnpService.followUpnpd();
+      return;
+    }
     if (!upnpService.isUPNP()) return;
     // The first attempt is awaited, so a router that answers has the node's own
     // ports mapped before it listens; one that does not is asked again until it
@@ -179,14 +183,6 @@ async function initiate() {
   if (!config.server.allowedPorts.includes(+apiPort)) {
     await logErrorAndExit(`Flux port ${apiPort} is not supported. Shutting down.`, { exitCode: systemdNotify.EXIT_CONFIG });
   }
-  // The node key credential decides how FluxOS reaches fluxd; one that exists but
-  // cannot be used stops FluxOS before it serves anything.
-  try {
-    await fluxdCredentials.loadNodeKey();
-  } catch (error) {
-    await logErrorAndExit(`${error.message}. Shutting down.`, { exitCode: systemdNotify.EXIT_CONFIG });
-  }
-
   process.on('uncaughtException', (err) => {
     const dnsErrors = ['ENOTFOUND', 'EAI_AGAIN', 'ESERVFAIL'];
     if (dnsErrors.includes(err.code) && err.hostname) {

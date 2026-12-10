@@ -100,7 +100,10 @@ async function everyItemIsALostDelete(folderId, primary, localSocketAddr, names)
     primary,
     '/apps/folderrecords',
     peerIdentityService.AnswerPurpose.FOLDER_RECORDS,
-    async (challenge) => (await signedPeerRequest(primary, challenge, { folder: folderId, items: names, from: localSocketAddr })) ?? {},
+    // A version 2 request's `from` is its signer's collateral, so the address goes as `asker`.
+    async (challenge) => (await signedPeerRequest(primary, challenge, (version) => ({
+      folder: folderId, items: names, [version === 2 ? 'asker' : 'from']: localSocketAddr,
+    }))) ?? {},
     { timeout: ASK_TIMEOUT_MS },
   );
   if (asked.verdict !== peerIdentityService.IdentityVerdict.VERIFIED || asked.answer?.folder !== folderId) {

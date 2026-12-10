@@ -7,17 +7,21 @@ import { deliverToFleet } from './app-delivery.js';
 import { pushTestApp } from './registry-helper.js';
 import { buildSeedableApp } from './seed-helper.js';
 import { getSubnetConfig, REGISTRY_REPO_HOST } from './subnet-config.js';
-import { advanceBlock, startTicker, setSystemSecure } from './daemon-control.js';
+import {
+  advanceBlock, driveUntil, startTicker, stopTicker, setSystemSecure,
+} from './daemon-control.js';
 import {
   waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
   waitForPeerThreshold, waitFor,
 } from './wait.js';
 import { retireApp, waitForLocationTable } from './reconciler-suite.js';
+import { listAppContainers } from './container.js';
 import {
-  derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PRODUCTION_LOCATION_EXPIRIES,
+  derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PON_SPEED_MULTIPLIER, PRODUCTION_LOCATION_EXPIRIES,
 } from './coupled-knobs.js';
-import { keysOf, nextOwnedTurn, untilOwnedTurnEndsMs } from './handback-turns.js';
+import { turnHoldersOf, nextOwnedTurn, untilOwnedTurnEndsMs } from './handback-turns.js';
+import { advanceHarnessClock, harnessNow } from './harness-clock.js';
 
 export const subnet = getSubnetConfig();
 
@@ -36,6 +40,9 @@ export const subnet = getSubnetConfig();
 // measurably did not - the other node evaluated twice more before
 // network:appremoved arrived and both holders left.
 export const PASS_PERIOD_BLOCKS = 2;
+// The give-up pass runs every PASS_PERIOD_BLOCKS times PON_SPEED_MULTIPLIER blocks on a
+// chain past the PoN fork, which every harness chain is.
+export const GIVE_UP_PERIOD_BLOCKS = PASS_PERIOD_BLOCKS * PON_SPEED_MULTIPLIER;
 const SHARED_POLL_MS = loadSharedConfig().fluxapps.explorerPollIntervalMs;
 const PACING_FLEET = { removeFluxAppsPeriod: PASS_PERIOD_BLOCKS, explorerPollIntervalMs: SHARED_POLL_MS };
 export const PASS_MS = giveUpPassMs(PACING_FLEET, harnessBlockCostMs(PACING_FLEET));
@@ -63,23 +70,82 @@ export function fleetNodes(env) {
  * the gap, so a wait on a departure takes this as its only budget.
  * @param {number[]} nodes 1-based nodes that are evacuating.
  * @param {number} nodeCount The fleet's size; every node holds the app.
+ * @param {object} [env] The fleet's env, for one whose nodes share keys.
  * @returns {number} Milliseconds.
  */
-export function departureWaitMs(nodes, nodeCount) {
+export function departureWaitMs(nodes, nodeCount, env) {
   const all = Array.from({ length: nodeCount }, (_, i) => i + 1);
   const { handbackTurnMs, residentialEvacuationIntervalMs } = RESIDENTIAL_PACING;
   const first = nextOwnedTurn({
-    holders: keysOf(all),
-    owners: keysOf(nodes),
+    holders: turnHoldersOf(all, env),
+    owners: turnHoldersOf(nodes, env),
     turnMs: handbackTurnMs,
     fromMs: Date.now() + residentialEvacuationIntervalMs,
   });
   return untilOwnedTurnEndsMs({
-    holders: keysOf(all),
-    owners: keysOf(nodes),
+    holders: turnHoldersOf(all, env),
+    owners: turnHoldersOf(nodes, env),
     turnMs: handbackTurnMs,
     fromMs: first.startMs + handbackTurnMs,
   }) + (2 * PASS_MS);
+}
+
+/**
+ * Moves the suite's clock to the start of the next handback turn one of `nodes`
+ * owns, once a departure interval from now has passed, so the passes of that
+ * whole turn are still to come. The fleet runs on the harness clock
+ * (createTestEnv({ harnessClock: true })), and every fleet node holds the app.
+ * @param {object} env
+ * @param {number[]} nodes 1-based nodes that are leaving.
+ * @returns {Promise<{turn: number, owner: {collateral: string, key: string}, startMs: number}>}
+ */
+export async function toOwnedTurn(env, nodes) {
+  const { handbackTurnMs, residentialEvacuationIntervalMs } = RESIDENTIAL_PACING;
+  const holders = turnHoldersOf(fleetNodes(env), env);
+  const owners = turnHoldersOf(nodes, env);
+  let next = nextOwnedTurn({
+    holders, owners, turnMs: handbackTurnMs, fromMs: harnessNow() + residentialEvacuationIntervalMs,
+  });
+  if (next.startMs < harnessNow()) {
+    next = nextOwnedTurn({
+      holders, owners, turnMs: handbackTurnMs, fromMs: next.startMs + handbackTurnMs,
+    });
+  }
+  await advanceHarnessClock(Math.max(1, Math.ceil((next.startMs - harnessNow()) / 1000)), { nodes: env.clients });
+  return next;
+}
+
+/** Blocks to drive through one handback turn: the give-up passes it holds, and one more. */
+export const TURN_BLOCKS = (Math.ceil(RESIDENTIAL_PACING.handbackTurnMs / PASS_MS) + 1) * PASS_PERIOD_BLOCKS * PON_SPEED_MULTIPLIER;
+
+/**
+ * Drives the chain through the next `turns` handback turns one of `nodes` owns,
+ * moving the suite's clock to each, until `condition` holds. The ticker is
+ * stopped: the give-up pass runs on a block the node processed as the tip.
+ * @param {object} env
+ * @param {number[]} nodes 1-based nodes whose turns are driven.
+ * @param {Function} condition Async predicate.
+ * @param {object} [opts]
+ * @param {number} [opts.turns] Owned turns to drive before giving up.
+ * @param {string} [opts.label] What the caller waits for, for the error.
+ * @returns {Promise<void>}
+ */
+export async function driveOwnedTurns(env, nodes, condition, { turns = 1, label } = {}) {
+  await stopTicker();
+  const clients = nodes.map((node) => env.clients[node - 1]);
+  for (let turn = 1; ; turn += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    if (await condition()) return;
+    // eslint-disable-next-line no-await-in-loop
+    await toOwnedTurn(env, nodes);
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await driveUntil(clients, condition, { blocks: TURN_BLOCKS, label: `${label} (owned turn ${turn} of ${turns})` });
+      return;
+    } catch (error) {
+      if (turn >= turns) throw error;
+    }
+  }
 }
 
 export const RESIDENTIAL_GEO = {
@@ -172,7 +238,7 @@ export async function retireSeededApps(env) {
 
 /** Refuse a fixture whose node holds anything besides `appName`. */
 export async function expectHoldsOnly(env, node, appName) {
-  const installed = await env.clients[node - 1].get(`/apps/installedapps?_=${Date.now()}`);
+  const installed = await env.clients[node - 1].installedApps();
   const names = installed.data.map((a) => a.name);
   if (names.length !== 1 || names[0] !== appName) {
     throw new Error(`fixture: node ${node} holds ${JSON.stringify(names)}, not ${appName} alone`);
@@ -187,7 +253,7 @@ export async function expectHoldsOnly(env, node, appName) {
  */
 export async function whenGone(env, nodeIndex, appName, timeout) {
   await waitFor(async () => {
-    const installed = await env.clients[nodeIndex - 1].get('/apps/installedapps');
+    const installed = await env.clients[nodeIndex - 1].installedApps();
     return !installed.data.map((a) => a.name).includes(appName);
   }, { timeout, label: `node ${nodeIndex} hands ${appName} back` });
   return Date.now();
@@ -213,19 +279,14 @@ export async function elapseSettleWindow(nodeIndex) {
 }
 
 /**
- * The component names a node is running, read through a path that THROWS on an
- * unreadable answer rather than returning an empty list.
- *
- * The client returns the PARSED BODY, so the list is at res.data. An "X is
- * absent" assertion over a list that comes back empty whenever the read fails
- * cannot fail at all - which is exactly how the stand-down assertion passed
- * while the node was still writing.
+ * The names of the containers running on a node, read from its docker now.
+ * Throws when docker cannot be read, so an "X is absent" assertion cannot pass
+ * on an empty answer.
  */
 export async function runningComponents(env, nodeIndex) {
-  const res = await env.clients[nodeIndex - 1].get('/apps/listrunningapps');
-  const list = res?.status === 'success' ? res.data : null;
-  if (!Array.isArray(list)) throw new Error(`listrunningapps unreadable: ${JSON.stringify(res)?.slice(0, 200)}`);
-  return list.flatMap((a) => a.Names || []).map((n) => n.replace(/^\//, ''));
+  return (await listAppContainers(env.clients[nodeIndex - 1].container))
+    .filter((container) => container.status?.startsWith('Up'))
+    .map((container) => container.name);
 }
 
 // Node 1 is the node under test: on a residential connection from the moment
@@ -267,11 +328,13 @@ export const SECOND_TARGET = 3;
  * @param {object} hookCtx The before() hook's context.
  * @param {object} [opts]
  * @param {number} [opts.nodes] Fleet size.
+ * @param {boolean} [opts.harnessClock] Run the fleet on the harness clock (toOwnedTurn).
  */
-export async function bootResidentialFleet(hookCtx, { nodes = 5 } = {}) {
+export async function bootResidentialFleet(hookCtx, { nodes = 5, harnessClock = false } = {}) {
   const geolocation = { [TARGET]: RESIDENTIAL_GEO, [TABLE_DECIDED]: NEUTRAL_GEO, [VETOING]: HOSTING_GEO };
   const env = await createTestEnv({
     hookCtx,
+    harnessClock,
     nodes,
     tickerAutostart: false,
     // Seeded through createTestEnv, not POSTed afterwards: a node looks its

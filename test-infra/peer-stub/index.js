@@ -53,6 +53,8 @@ const SYNC_REQUEST_RESPONSES = Object.freeze({
 });
 
 const messages = new Map();
+// The nodes a loaded message is served to, by hash; a message not named here is served to every node.
+const servedOnlyTo = new Map();
 // Events this peer answers each sync request type with, by response type.
 let syncAnswers = {};
 let syncAnswersSent = 0;
@@ -72,6 +74,7 @@ let policyAsksAnswered = 0;
 // only way a suite can see the difference.
 let policyAnnouncementsReceived = 0;
 let unverifiableResponsesSent = 0;
+// Each fluxapprequest: { timestamp, from (the asking node's address), hashes, served }.
 const requestLog = [];
 
 // What this peer answers when a node asks what it is holding, and when it was
@@ -239,15 +242,21 @@ async function nodeAuthEncrypt(text) {
   return JSON.parse(result).message;
 }
 
+// The name a node's link frame signs under, as linkCrypto.transcript takes it:
+// its collateral in version 2, its public key in version 1.
+function signerName(msg) {
+  return msg.version === 2 ? msg.from : msg.pubKey;
+}
+
 // A link's handshake state before any nonce, for this stub's end of `ws`.
 function freshLink(peerIp) {
   return {
     localNonce: crypto.randomBytes(32).toString('hex'),
-    localPubKey: PUBLIC_KEY,
+    localSigner: PUBLIC_KEY,
     localIp: NODE_IP,
     peerIp,
     peerNonce: null,
-    peerPubKey: null,
+    peerSigner: null,
     peerConfirm: null,
     sendKey: null,
     recvKey: null,
@@ -278,7 +287,7 @@ async function handleLinkNonce(ws, msg) {
     return;
   }
   link.peerNonce = msg.data.nonce;
-  link.peerPubKey = msg.pubKey;
+  link.peerSigner = signerName(msg);
   linkLog(link, 'nonce received');
   await sendLinkFrame(ws, { type: linkCrypto.NONCE_TYPE, version: 1, nonce: link.localNonce });
   const secret = await nodeAuthEncrypt(linkCrypto.transcript(link));
@@ -309,12 +318,12 @@ function handleLinkConfirm(ws, msg) {
     linkLog(link, 'confirm held until the keys are derived');
     return;
   }
-  if (msg.pubKey === link.peerPubKey && linkCrypto.confirmVerifies(link.recvKey, msg.data.mac)) {
+  if (signerName(msg) === link.peerSigner && linkCrypto.confirmVerifies(link.recvKey, msg.data.mac)) {
     link.authenticated = true;
     linksAuthenticated += 1;
     linkLog(link, 'authenticated');
   } else {
-    linkLog(link, `confirm refused (${msg.pubKey === link.peerPubKey ? 'its MAC does not verify' : 'signed by another key'})`);
+    linkLog(link, `confirm refused (${signerName(msg) === link.peerSigner ? 'its MAC does not verify' : 'signed by another key'})`);
   }
 }
 
@@ -346,7 +355,7 @@ async function answerSyncRequest(ws, rawData) {
   }
 }
 
-async function handleMessage(ws, received) {
+async function handleMessage(ws, received, peerIp) {
   let rawData = received;
   // A frame under a link MAC is taken only when the MAC is the node's and its
   // number is past the last taken.
@@ -411,7 +420,7 @@ async function handleMessage(ws, received) {
     let served = 0;
     for (const hash of hashes) {
       const stored = messages.get(hash);
-      if (stored) {
+      if (stored && (!servedOnlyTo.has(hash) || servedOnlyTo.get(hash).includes(peerIp))) {
         const response = await serialiseAndSignBroadcast(stored);
         sendTo(ws, response);
         messagesServed++;
@@ -419,7 +428,9 @@ async function handleMessage(ws, received) {
       }
     }
 
-    requestLog.push({ timestamp: Date.now(), hashes, served });
+    requestLog.push({
+      timestamp: Date.now(), from: peerIp, hashes, served,
+    });
   } catch (e) {
     console.error('Error handling message:', e.message);
   }
@@ -482,7 +493,7 @@ function adoptConnection(ws, peerIp, capabilitiesHeader) {
     const link = links.get(ws);
     if (link) linkLog(link, `closed ${code} (${link.authenticated ? 'authenticated' : 'not authenticated'})`);
   });
-  ws.on('message', (data) => handleMessage(ws, data));
+  ws.on('message', (data) => handleMessage(ws, data, peerIp));
   ws.on('error', () => {});
 }
 
@@ -1044,6 +1055,8 @@ const controlServer = http.createServer(async (req, res) => {
         signature: msg.signature,
         arcaneSender: msg.arcaneSender ?? true,
       });
+      if (Array.isArray(msg.servedOnlyTo)) servedOnlyTo.set(msg.hash, msg.servedOnlyTo);
+      else servedOnlyTo.delete(msg.hash);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', hash: msg.hash }));
       return;

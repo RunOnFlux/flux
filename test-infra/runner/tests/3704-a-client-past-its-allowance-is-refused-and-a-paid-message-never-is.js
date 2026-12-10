@@ -1,12 +1,6 @@
 /*
- * An unpaid app message without a client tag is taken without a count, and a
+ * An unpaid app message for a client past its allowance is refused, and a
  * message whose payment is on chain is never refused.
- *
- * A message without a tag is one admitted, or rebuilt from storage, by a release
- * that does not tag. The stub peer sends such messages as an old node would:
- * more of them than the operator allowance, every one taken, because counting
- * them would let anyone submitting through old nodes use up an allowance every
- * other client of those nodes shares.
  *
  * The allowances are live in this fleet: the stub admits two messages for one
  * client, the client allowance, and its third for that client is refused. Then an
@@ -17,6 +11,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { queueAppTx } from '../framework/daemon-control.js';
@@ -34,7 +29,7 @@ const OBSERVER = 1;
 const CLIENT_TAG_CAP = 2;
 const ORIGIN_KEY_CAP = 3;
 
-describe('an untagged unpaid message is taken uncapped, and a paid message is never refused', function () {
+describe('a client past its allowance is refused, and a paid message never is', function () {
   let env;
   let stub;
   const stamp = Date.now();
@@ -45,10 +40,10 @@ describe('an untagged unpaid message is taken uncapped, and a paid message is ne
   let appCount = 0;
   const unpaidApp = () => {
     appCount += 1;
-    return buildSeedableApp({ env, name: `e2euntagged${appCount}x${stamp}`, instances: 1 });
+    return buildSeedableApp({ env, name: `e2eallowance${appCount}x${stamp}`, instances: 1 });
   };
 
-  const send = async (fields = {}) => {
+  const send = async (fields) => {
     const app = await unpaidApp();
     const mark = env.clients[OBSERVER].getLastEventId();
     await stub.broadcast(pendingMessage(app, fields));
@@ -80,17 +75,6 @@ describe('an untagged unpaid message is taken uncapped, and a paid message is ne
     await env?.teardown();
   });
 
-  it('takes untagged messages past the operator allowance, every one', async function () {
-    this.timeout(240000);
-    for (let i = 0; i <= ORIGIN_KEY_CAP; i += 1) {
-      // eslint-disable-next-line no-await-in-loop
-      const { app, decision } = await send();
-      expect(decision, `message ${i}: ${JSON.stringify(decision)}`).to.include({ taken: true, clientTag: null, originKey: null });
-      // eslint-disable-next-line no-await-in-loop
-      await heldByObserver(app, `untagged message ${i} held by the observer`);
-    }
-  });
-
   it('refuses a tagged message once its client has used its allowance', async function () {
     this.timeout(120000);
     const clientTagHeight = await currentTagHeight();
@@ -117,8 +101,7 @@ describe('an untagged unpaid message is taken uncapped, and a paid message is ne
     await stub.broadcast(pendingMessage(app, { clientTag: fullClient, clientTagHeight: await currentTagHeight() }));
 
     await waitFor(async () => {
-      const promoted = await Promise.all(REAL.map((i) => env.clients[i].get(`/apps/permanentmessages/${app.hash}?_=${Date.now()}`)
-        .then((r) => r.status === 'success' && r.data?.length > 0).catch(() => false)));
+      const promoted = await Promise.all(REAL.map((i) => dbClient(i + 1).holdsPermanentMessage(app.hash)));
       return promoted.every(Boolean);
     }, { timeout: 180000, interval: 3000, label: 'the paid message promoted on every node' });
     await Promise.all(REAL.map((i) => assertNoEvent(env.clients[i], 'appmessage:admission', (d) => d.hash === app.hash, 0, { afterId: marks[i] })));

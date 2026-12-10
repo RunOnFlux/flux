@@ -1,5 +1,15 @@
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getSubnetConfig } from './subnet-config.js';
 import { loadSharedConfig } from './coupled-knobs.js';
+import { nodeKey } from './keys.js';
+
+const deterministicList = JSON.parse(readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'fixtures', 'deterministic-list.json'),
+  'utf-8',
+));
 
 const CONTROL = process.env.DAEMON_CONTROL || `http://${getSubnetConfig().daemon}:18232`;
 
@@ -350,6 +360,31 @@ export async function setNodeList(nodes) {
   return post('/set-node-list', { nodes });
 }
 
+// List fixture node `num` at its fleet address under its own key and collateral,
+// as the chain lists a node the fleet does not run. Not part of the restore/reset
+// baseline: removeFromNodeList takes it out again.
+export async function addFixtureNodeToList(num) {
+  const listed = deterministicList[num - 1];
+  return post('/node-list/add', { ...listed, ip: getSubnetConfig().nodeIp(num), pubkey: nodeKey(num).pubkey });
+}
+
+/**
+ * List another node of the same operator at fleet node `num`'s address, in place
+ * of the node listed there: its signing key, a collateral of its own, active
+ * since `activeSinceMs`. FluxOS at that address is then that node.
+ * @param {number} num 1-based fleet node.
+ * @param {{activeSinceMs?: number}} [options]
+ * @returns {Promise<string>} The new node's collateral, txhash:outidx.
+ */
+export async function listAnotherNodeAt(num, { activeSinceMs = Date.now() } = {}) {
+  const txhash = randomBytes(32).toString('hex');
+  const listed = await post(`/node-list/replace/${getSubnetConfig().nodeIp(num)}`, {
+    txhash, activesince: Math.floor(activeSinceMs / 1000),
+  });
+  if (listed.txhash !== txhash) throw new Error(`listAnotherNodeAt(${num}): ${JSON.stringify(listed)}`);
+  return `${txhash}:0`;
+}
+
 export async function removeFromNodeList(ip) {
   return post(`/node-list/remove/${ip}`);
 }
@@ -363,6 +398,68 @@ export async function resetNodeList() {
 }
 
 // -- Node tier --
+
+/**
+ * The nodes at `ips` have a fluxd that certifies FluxOS's runtime key
+ * (`certifyruntimekey`), as fluxd does from the identity release.
+ * @param {string[]} ips
+ */
+export async function setCertifying(ips) {
+  return post('/certifying', { ips });
+}
+
+/**
+ * The node at `ip`'s owner sets new keys: `privkey` (hex) is listed as the node's
+ * pending node key from the current height, and fluxd certifies under it beside
+ * the key in force.
+ * @param {string} ip
+ * @param {string} privkey
+ * @returns {Promise<{ip: string, pending_node_pubkey: string, since: number}>}
+ */
+export async function setPendingNodeKey(ip, privkey) {
+  return post(`/node-key/${ip}/pending`, { privkey });
+}
+
+/**
+ * The node at `ip`'s pending node key comes into force: the list shows it.
+ * @param {string} ip
+ * @returns {Promise<{ip: string, node_pubkey: string, height: number}>}
+ */
+export async function bringNodeKeyIntoForce(ip) {
+  return post(`/node-key/${ip}/in-force`);
+}
+
+/**
+ * The certificates the node at `ip`'s fluxd gives last `seconds`; null restores fluxd's seven days.
+ * @param {string} ip
+ * @param {number|null} seconds
+ * @returns {Promise<{ip: string, seconds: number}>}
+ */
+export async function setCertificateLife(ip, seconds) {
+  return post(`/certificate-life/${ip}`, { seconds });
+}
+
+/**
+ * The node at `ip`'s fluxd refuses to certify, as one whose key store will not sign does, or
+ * certifies again.
+ * @param {string} ip
+ * @param {boolean} refused
+ * @returns {Promise<{ip: string, refused: boolean}>}
+ */
+export async function setCertifyRefused(ip, refused) {
+  return post(`/certify-refused/${ip}`, { refused });
+}
+
+/**
+ * The node at `ip`'s key is replaced with no pending phase, as a fluxd whose key
+ * change wait is 0 does: the list shows `privkey`'s public key from now on.
+ * @param {string} ip
+ * @param {string} privkey
+ * @returns {Promise<{ip: string, node_pubkey: string, height: number}>}
+ */
+export async function replaceNodeKey(ip, privkey) {
+  return post(`/node-key/${ip}/replace`, { privkey });
+}
 
 export async function setNodeTier(ip, tier) {
   return post(`/node-tier/${ip}`, { tier });
@@ -383,6 +480,16 @@ export async function clearSystemSecure() {
 }
 
 // -- RPC failure --
+
+/**
+ * Make one node's fluxd a release with neither getindexinfo nor
+ * getzmqnotifications, until the stub is reset. Its FluxOS reads both from
+ * flux.conf from its next start.
+ * @param {string} ip Node's fleet IP, without a port.
+ */
+export async function runReleasedFluxd(ip) {
+  return assertControlled(await post(`/released-fluxd/${ip}`), 'runReleasedFluxd');
+}
 
 export async function enableRpcFailure(ip) {
   return post(`/rpc-fail/${ip}`);
@@ -413,6 +520,26 @@ export async function failRpc(ip, method, { times = 1 } = {}) {
 }
 
 /** Answer every method for one node as usual again. */
+/**
+ * Have fluxbench refuse to unwrap an app's key, as it does a key it cannot
+ * unwrap: every spec of the app, or only the spec whose encrypted blob is
+ * `blob`, on every node or only on `ip`.
+ * @param {object} refusal
+ * @param {string} refusal.appName
+ * @param {string} [refusal.blob] One spec's enterprise blob (base64).
+ * @param {string} [refusal.ip] A node's fleet IP, without a port.
+ */
+export async function refuseDecryption({ appName, blob = null, ip = null }) {
+  const key = blob === null ? null : Buffer.from(blob, 'base64').subarray(0, 256).toString('base64');
+  return post('/decrypt-refuse', { appName, key, ip });
+}
+
+/** Unwrap every key again. */
+export async function clearDecryptionRefusals() {
+  const res = await fetch(`${CONTROL}/decrypt-refuse`, { method: 'DELETE' });
+  return res.json();
+}
+
 export async function clearRpcFailures(ip) {
   return del(`/rpc-fail-method/${ip}`);
 }

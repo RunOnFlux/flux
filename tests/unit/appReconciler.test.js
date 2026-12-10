@@ -90,7 +90,7 @@ describe('appReconciler tests', () => {
         clearNetworkHeal: sinon.stub().resolves(),
         // durable "FluxOS took this container down" record
         isRemovedByFluxOs: sinon.stub().resolves(false),
-        clearRemovedByFluxOs: sinon.stub().resolves(),
+        recordContainerCreated: sinon.stub().resolves(),
       },
       appQueryService: {
         decryptEnterpriseApps: sinon.stub().callsFake(async (arr) => ({ readable: arr, unreadable: [], inPlace: arr })),
@@ -201,6 +201,21 @@ describe('appReconciler tests', () => {
       expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: false, reason: 'startAwaitsElection' });
       stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, startRequested: false, force: false });
       expect(await appReconciler.desiredRunState('www_App')).to.deep.include({ desired: false, reason: 'operatorStopped' });
+    });
+
+    it('decides from the container state its caller has just read, without inspecting it again', async () => {
+      const verdict = await appReconciler.desiredRunState('www_App', { reachable: true, exists: true, running: true, exitCode: null });
+
+      expect(verdict).to.deep.include({ desired: true, reason: 'running' });
+      sinon.assert.notCalled(stubs.dockerService.dockerContainerInspect);
+    });
+
+    it("reports docker's health-check verdict, and null for an image without one", async () => {
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running', Health: { Status: 'starting' } } });
+      expect((await appReconciler.dockerActual('www_App')).health).to.equal('starting');
+
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: true, Status: 'running' } });
+      expect((await appReconciler.dockerActual('www_App')).health).to.equal(null);
     });
 
     // The sampler runs on its own interval against a container id. Left on after
@@ -641,6 +656,39 @@ describe('appReconciler tests', () => {
       expect(volumeEvents[0].args[0]).to.equal('App');
     });
 
+    it('installs a component on the volume FluxOS owes it, recording nothing', async () => {
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]);
+
+      await appReconciler.reconcile('www_App');
+
+      sinon.assert.calledOnceWithMatch(stubs.containerHealthMonitor.recreateMissingContainers, 'www_App');
+      sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+    });
+
+    it('installs nothing over a container that is there when a volume is owed', async () => {
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_owed' });
+      stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
+
+      await appReconciler.reconcile('www_App');
+
+      // the canary: the pass reached the volume
+      sinon.assert.calledWith(stubs.volumeService.ensureAppVolumeMounted, 'www_App');
+      sinon.assert.notCalled(stubs.containerHealthMonitor.recreateMissingContainers);
+      sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+    });
+
+    it('records nothing and starts nothing for an image FluxOS deleted', async () => {
+      stubs.volumeService.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_removed_by_fluxos' });
+      await appReconciler.reconcile('www_App');
+      // the canary: the pass reached the volume
+      sinon.assert.calledWith(stubs.volumeService.ensureAppVolumeMounted, 'www_App');
+      sinon.assert.notCalled(stubs.appTamperingDetectionService.recordEvent);
+      sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+    });
+
     // The stamp exists to catch exactly this, and a substitution found while
     // the volume is unmounted otherwise scored nothing until the node next
     // booted - the boot sweep being the only thing that recorded it.
@@ -833,12 +881,22 @@ describe('appReconciler tests', () => {
       // finds nothing -> getDockerContainerByIdOrName throws `Container <name>
       // not found`. The handling below is message-agnostic (it probes the
       // container list), but the fixture should still be what production emits.
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ containerCreated: true });
       stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
       stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
       await appReconciler.reconcile('www_App');
       expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'container_vanished')).to.be.true;
       expect(stubs.containerHealthMonitor.recreateMissingContainers.calledOnceWith('www_App')).to.be.true;
       expect(stubs.dockerService.appDockerStart.called).to.be.false;
+    });
+
+    it('creates a component that has had no container here without calling it tampering', async () => {
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({});
+      stubs.dockerService.dockerContainerInspect.rejects(new Error('Container www_App not found'));
+      stubs.dockerService.dockerListContainers.resolves([]); // probe: docker is up
+      await appReconciler.reconcile('www_App');
+      expect(stubs.appTamperingDetectionService.recordEvent.calledWithMatch('App', 'container_vanished')).to.be.false;
+      expect(stubs.containerHealthMonitor.recreateMissingContainers.calledOnceWith('www_App')).to.be.true;
     });
 
     // A recreate spans an image pull, during which the desired state can change: the
@@ -882,17 +940,17 @@ describe('appReconciler tests', () => {
     it('leaves a container docker is still removing, and its removal record, for a later pass', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'removing', ExitCode: 0 } });
       await appReconciler.reconcile('www_App');
-      sinon.assert.notCalled(stubs.appsRuntimeState.clearRemovedByFluxOs);
+      sinon.assert.notCalled(stubs.appsRuntimeState.recordContainerCreated);
       sinon.assert.notCalled(stubs.appsRuntimeState.clearNetworkHeal);
       sinon.assert.notCalled(stubs.dockerService.appDockerStart);
       const deferred = stubs.log.info.getCalls().some((c) => /docker is removing www_App/.test(c.args[0]));
       expect(deferred, 'the pass was not deferred').to.equal(true);
     });
 
-    it('clears the removal record once the container exists', async () => {
+    it('records the container once it exists', async () => {
       stubs.dockerService.dockerContainerInspect.resolves({ State: { Running: false, Status: 'exited', ExitCode: 0 } });
       await appReconciler.reconcile('www_App');
-      sinon.assert.calledWith(stubs.appsRuntimeState.clearRemovedByFluxOs, 'www_App');
+      sinon.assert.calledWith(stubs.appsRuntimeState.recordContainerCreated, 'www_App');
     });
 
     it('does not remove the app when the recreate fails on a database read, and retries', async () => {
@@ -1744,71 +1802,6 @@ describe('appReconciler tests', () => {
     });
   });
 
-  // The boot-drain gate: the first apprunning broadcast must not race the boot
-  // reconciles (a too-early snapshot misses apps whose rows then expire on the
-  // sigterm TTL). waitForBootDrainSettled() resolves once every boot-held
-  // component has completed ONE reconcile pass (started, backoff-deferred,
-  // awaiting-controller, or failed loudly) - NOT "all containers running" - and
-  // is capped so a wedged reconcile cannot suppress network presence forever.
-  describe('boot drain gate', () => {
-    const flush = async () => {
-      await new Promise((resolve) => { setImmediate(resolve); });
-      await new Promise((resolve) => { setImmediate(resolve); });
-    };
-
-    it('opens only after every boot-held reconcile completes one pass', async () => {
-      stubs.globalState.bootContainerStateSettled = false;
-      let openBootGate;
-      stubs.globalState.waitForBootContainerStateSettled = () => new Promise((resolve) => { openBootGate = resolve; });
-      let finishInspect;
-      stubs.dockerService.dockerContainerInspect = sinon.stub().callsFake(() => new Promise((resolve) => {
-        finishInspect = () => resolve({ State: { Running: false, Status: 'exited', ExitCode: 1 } });
-      }));
-
-      appReconciler.enqueue('www_App'); // held in bootPending
-      const startPromise = appReconciler.start();
-      let drainSettled = false;
-      appReconciler.waitForBootDrainSettled().then(() => { drainSettled = true; });
-
-      stubs.globalState.bootContainerStateSettled = true;
-      openBootGate();
-      await startPromise;
-      await flush();
-      expect(drainSettled, 'gate must hold while a boot reconcile is still in flight').to.be.false;
-
-      finishInspect(); // the held reconcile completes its pass (start path runs on stubs)
-      await flush();
-      expect(drainSettled, 'gate opens once the drained reconciles complete one pass').to.be.true;
-    });
-
-    it('opens after the cap even if a boot reconcile wedges', async () => {
-      const clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
-      try {
-        stubs.globalState.bootContainerStateSettled = false;
-        let openBootGate;
-        stubs.globalState.waitForBootContainerStateSettled = () => new Promise((resolve) => { openBootGate = resolve; });
-        stubs.dockerService.dockerContainerInspect = sinon.stub().callsFake(() => new Promise(() => {})); // wedged forever
-
-        appReconciler.enqueue('www_App');
-        const startPromise = appReconciler.start();
-        let drainSettled = false;
-        appReconciler.waitForBootDrainSettled().then(() => { drainSettled = true; });
-
-        stubs.globalState.bootContainerStateSettled = true;
-        openBootGate();
-        await startPromise;
-        await flush();
-        expect(drainSettled).to.be.false;
-
-        clock.tick(2 * 60 * 1000 + 1); // the cap (~2min) fires
-        await flush();
-        expect(drainSettled, 'the cap must open the gate despite a wedged reconcile').to.be.true;
-      } finally {
-        clock.restore();
-      }
-    });
-  });
-
   describe('workqueue', () => {
     it('enqueue runs a reconcile once the boot gate is open', async () => {
       // startAppMonitoring is the last step of a start-path reconcile
@@ -1817,6 +1810,18 @@ describe('appReconciler tests', () => {
       appReconciler.enqueue('www_App');
       await done.promise;
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
+    });
+
+    it('does not start a component whose app a removal took over while the pass ran', async () => {
+      sinon.stub(fluxEventBus, 'checkpoint').callsFake(async (name) => {
+        if (name === fluxEventBus.Checkpoint.RECONCILER_BEFORE_START) stubs.globalState.departingApps.enter('App');
+      });
+      try {
+        await appReconciler.enqueue('www_App');
+        sinon.assert.notCalled(stubs.dockerService.appDockerStart);
+      } finally {
+        stubs.globalState.departingApps.leave('App');
+      }
     });
 
     it('holds enqueues until boot settles, then drains them on start()', async () => {
@@ -2244,6 +2249,7 @@ describe('appReconciler tests', () => {
 
     it('a container that vanished on its own (no heal flag) still takes the vanished path', async () => {
       stubs.appsRuntimeState.isNetworkHealRemoval.resolves(false);
+      stubs.appsRuntimeState.getState.withArgs('www_App').resolves({ containerCreated: true });
       stubs.dockerService.dockerContainerInspect.rejects(new Error('no such container'));
       stubs.dockerService.dockerListContainers.resolves([]);
 
@@ -2777,6 +2783,79 @@ describe('appReconciler tests', () => {
   // A desire to run is never written behind the operator's stop lock: written
   // after the stop cleared the desire, it would start the component the moment
   // the lock lifted by any route, with no election pass.
+  // A restart still under way starts the container a redeploy is taking down, and
+  // the redeploy's removal is refused for a running container.
+  describe('an operation that takes an app\'s components down waits for the passes acting on them', () => {
+    function blockDockerInspect() {
+      let release;
+      stubs.dockerService.dockerContainerInspect = sinon.stub().returns(new Promise((resolve) => {
+        release = () => resolve({ State: { Running: true, Status: 'running', ExitCode: 0 } });
+      }));
+      return () => release();
+    }
+    const settles = (promise) => {
+      const state = { settled: false };
+      promise.then(() => { state.settled = true; }, () => { state.settled = true; });
+      return state;
+    };
+
+    it('holds an install, a redeploy and a removal until a pass on the app\'s component ends', async () => {
+      const releaseInspect = blockDockerInspect();
+      appReconciler.enqueue('www_App');
+      await new Promise(setImmediate);
+
+      const waits = ['install', 'redeploy', 'remove'].map((type) => settles(appReconciler.passesActingOn('App', type)));
+      await new Promise(setImmediate);
+      expect(waits.map((w) => w.settled), 'ran while a pass acts on the component').to.deep.equal([false, false, false]);
+
+      releaseInspect();
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      expect(waits.map((w) => w.settled)).to.deep.equal([true, true, true]);
+    });
+
+    it('does not hold an operation that leaves the components up, a rebuild, or another app\'s operation', async () => {
+      blockDockerInspect();
+      appReconciler.enqueue('www_App');
+      await new Promise(setImmediate);
+
+      await appReconciler.passesActingOn('App', 'backup');
+      await appReconciler.passesActingOn('App', 'control');
+      await appReconciler.passesActingOn('App', 'rebuild');
+      await appReconciler.passesActingOn('Other', 'redeploy');
+    });
+
+    it('holds a redeploy that takes the app while a pass is in flight, once the reconciler runs', async () => {
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
+      const releaseInspect = blockDockerInspect();
+      appReconciler.enqueue('www_App');
+      await new Promise(setImmediate);
+
+      let ran = false;
+      const redeploy = operationRegistry.submit('App', 'redeploy', async () => { ran = true; });
+      await new Promise(setImmediate);
+      expect(operationRegistry.get('App')?.type, 'canary: the redeploy did not take the app').to.equal('redeploy');
+      expect(ran, 'the redeploy ran while a pass acts on the component').to.equal(false);
+
+      releaseInspect();
+      await redeploy;
+      expect(ran).to.equal(true);
+    });
+
+    it('lets operations run without waiting once the reconciler is stopped', async () => {
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
+      appReconciler.stop();
+      blockDockerInspect();
+      appReconciler.enqueue('www_App');
+
+      let ran = false;
+      await operationRegistry.submit('App', 'redeploy', async () => { ran = true; });
+      expect(ran).to.equal(true);
+    });
+  });
+
   describe('setRunningUnlessOperatorStopped', () => {
     it('commits an unlocked component to running', async () => {
       expect(await appReconciler.setRunningUnlessOperatorStopped('www_App', 'test')).to.equal(appReconciler.RunRequest.WRITTEN);

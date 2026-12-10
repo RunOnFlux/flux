@@ -21,6 +21,7 @@ const portReconciler = require('../portReconciler');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const messageStore = require('../appMessaging/messageStore');
+const { envelopeOf } = require('../utils/fluxBroadcastHelper');
 const nodeConfirmationService = require('../nodeConfirmationService');
 const { availableApps } = require('../appDatabase/registryManager');
 const { checkAndDecryptAppSpecs } = require('../utils/enterpriseHelper');
@@ -33,7 +34,6 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const appSlice = require('./appSlice');
 const { Privilege, authOf } = require('../utils/privileges');
 const { RemovalOutcome } = require('../utils/removalOutcome');
-const appRemovedMessage = require('../utils/appRemovedMessage');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
 
 /**
@@ -118,11 +118,8 @@ async function sendRemoval(message) {
   try {
     const signed = await fluxCommunicationMessagesSender.signBroadcast(message);
     if (!signed) return false;
-    const {
-      version, timestamp, pubKey, signature,
-    } = signed.message;
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPREMOVED, {
-      message, envelope: { version, timestamp, pubKey, signature },
+      message, envelope: envelopeOf(signed.message),
     });
     await messageStore.storeAppRemovedMessage(message);
     await fluxCommunicationMessagesSender.sendToAll(signed.serialised);
@@ -134,32 +131,19 @@ async function sendRemoval(message) {
 }
 
 /**
- * Sends this node's fluxappremoved for these apps, from `ip`: one message naming
- * them all once the network reads that (appRemovedMessage), one each until then.
- * A node holds at most maxAppsPerNode apps, so one message names them all.
+ * Sends this node's fluxappremoved for these apps, from `ip`, as one message
+ * naming them all. A node holds at most maxAppsPerNode apps, so one message names
+ * them all.
  * @param {string[]} appNames
  * @param {string} ip This node's socket address now.
  * @returns {Promise<string[]>} The apps whose removal was not sent.
  */
 async function sendRemovals(appNames, ip) {
-  if (appRemovedMessage.namesSeveralApps()) {
-    log.info(`Broadcasting appremoved message for ${appNames.join(', ')} to the network`);
-    const sent = await sendRemoval({
-      type: 'fluxappremoved', version: 2, apps: appNames, ip, broadcastedAt: Date.now(),
-    });
-    return sent ? [] : [...appNames];
-  }
-  const unsent = [];
-  // eslint-disable-next-line no-restricted-syntax
-  for (const appName of appNames) {
-    log.info(`Broadcasting appremoved message for ${appName} to the network`);
-    // eslint-disable-next-line no-await-in-loop
-    const sent = await sendRemoval({
-      type: 'fluxappremoved', version: 1, appName, ip, broadcastedAt: Date.now(),
-    });
-    if (!sent) unsent.push(appName);
-  }
-  return unsent;
+  log.info(`Broadcasting appremoved message for ${appNames.join(', ')} to the network`);
+  const sent = await sendRemoval({
+    type: 'fluxappremoved', version: 2, apps: appNames, ip, broadcastedAt: Date.now(),
+  });
+  return sent ? [] : [...appNames];
 }
 
 /**
@@ -292,7 +276,7 @@ async function announceAsked() {
  * Tells the network this node no longer holds the app (fluxappremoved), and drops it
  * from the running apps cache. For an app whose removal from this node is complete or
  * committed. Removals asked to be announced while others are being sent are told
- * together in one message once the network reads that (appRemovedMessage).
+ * together in one message.
  * @param {string} appName
  * @returns {Promise<void>} Settles once the message naming the app is sent or kept.
  */
@@ -562,6 +546,33 @@ async function cleanupVolumePath(volumepath, entityName, res, conclusive = true)
 }
 
 /**
+ * Finds the image a hard uninstall deletes and records it as FluxOS's to delete
+ * (appsRuntimeState.setVolumeImageRemovedByFluxOs) before the mount, the mount
+ * directory or the image goes: a FluxOS restart part way through leaves an
+ * absence the record says FluxOS made, which is never read as tampering. The
+ * image is discovered deterministically; the crontab (legacy remount mechanism)
+ * is only cleaned up, never relied on - a missing entry used to orphan the image
+ * on disk. Rejects when the record cannot be written, with the volume untouched.
+ * @param {string} appId - Docker app identifier
+ * @param {object} res - Response object for streaming
+ * @param {boolean} owesVolume - The component is to have a new volume: recorded as
+ *   owed in the same write, or on its own when the search finds no image to
+ *   delete, including when a disk or mount-table fault hid it.
+ * @returns {Promise<{volumePath: string|null, conclusive: boolean}>}
+ */
+async function volumeToRemove(appId, res, owesVolume) {
+  const discovered = await volumeService.getVolumeFilePath(appId);
+  const crontabVolume = await cleanupCrontab(appId, res);
+  const volumePath = discovered.path ?? crontabVolume;
+  if (volumePath) {
+    await appsRuntimeState.setVolumeImageRemovedByFluxOs(appId, volumePath, { owed: owesVolume });
+  } else if (owesVolume) {
+    await appsRuntimeState.setVolumeOwed(appId);
+  }
+  return { volumePath, conclusive: discovered.conclusive };
+}
+
+/**
  * Hard uninstall a component (complete removal including data)
  * @param {string} appName - Parent application name
  * @param {string} appId - Component ID
@@ -569,10 +580,12 @@ async function cleanupVolumePath(volumepath, entityName, res, conclusive = true)
  * @param {object} res - Response object for streaming
  * @param {function} stopAppMonitoring - Function to stop monitoring
  * @param {boolean} force - Use aggressive removal (kill + force remove) for stuck containers
+ * @param {{owesVolume?: boolean}} [options] owesVolume: it is taken down to be
+ *   installed on a new volume, which FluxOS then owes it (volumeToRemove).
  * @returns {Promise<void>}
  */
 // eslint-disable-next-line no-shadow
-async function hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring, force = false) {
+async function hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
   const componentName = componentSpecifications.name;
 
   // Stop monitoring and container
@@ -624,8 +637,10 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   }
 
   let containerRemoved = false;
+  let removedImage = null;
   if (force) {
-    await removeContainer(appId, { force: true }).then(() => {
+    await removeContainer(appId, { force: true }).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Force remove failed for ${appId}: ${error.message}`);
@@ -636,7 +651,8 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
       }
     });
   } else {
-    await removeContainer(appId).then(() => {
+    await removeContainer(appId).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Container remove failed for ${appId}: ${error.message}`);
@@ -666,20 +682,17 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(componentSpecifications, appName, res, `component ${componentName}`);
 
+  const volume = await volumeToRemove(appId, res, owesVolume);
+
   // Unmount volume
   await unmountVolume(appId, `component ${componentName}`, res);
 
   // Clean up data
   await cleanupAppData(appId, `component ${componentName}`, res);
 
-  // The backing image is discovered deterministically; the crontab (legacy
-  // remount mechanism) is only cleaned up, never relied on - a missing entry
-  // used to orphan the image on disk.
-  const discovered = await volumeService.getVolumeFilePath(appId);
-  const crontabVolume = await cleanupCrontab(appId, res);
-
   // Clean up volume path
-  await cleanupVolumePath(discovered.path ?? crontabVolume, `component ${componentName}`, res, discovered.conclusive);
+  await cleanupVolumePath(volume.volumePath, `component ${componentName}`, res, volume.conclusive);
+  await volumeService.removeUnfinishedVolume(appId);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
@@ -689,7 +702,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
       if (res.flush) res.flush();
     }
 
-    await imageReaper.reclaimImages([componentSpecifications.repotag], { report: reportTo(res) });
+    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
     log.info(`Flux App component ${componentName} image operations done`);
     if (res) {
@@ -708,6 +721,20 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
 }
 
 /**
+ * Drops what this node holds about a component its app's row no longer names:
+ * its runtime record and the reconciler's state for it. Rejects when the record
+ * cannot be removed.
+ * @param {string} appName - Parent application name
+ * @param {string} componentName - The component's name
+ * @returns {Promise<void>}
+ */
+async function forgetComponent(appName, componentName) {
+  const identifier = `${componentName}_${appName}`;
+  await appsRuntimeState.remove(identifier);
+  if (onComponentRemoved) onComponentRemoved(identifier);
+}
+
+/**
  * Hard uninstall an application (complete removal including data)
  * @param {string} appName - Application name
  * @param {string} appId - Application ID
@@ -715,11 +742,13 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
  * @param {object} res - Response object for streaming
  * @param {function} stopAppMonitoring - Function to stop monitoring
  * @param {boolean} force - Use aggressive removal (kill + force remove) for stuck containers
+ * @param {{owesVolume?: boolean}} [options] owesVolume: it is taken down to be
+ *   installed on a new volume, which FluxOS then owes it (volumeToRemove).
  * @returns {Promise<void>}
  // eslint-disable-next-line no-shadow
  */
 // eslint-disable-next-line no-shadow
-async function hardUninstallApplication(appName, appId, appSpecifications, res, stopAppMonitoring, force = false) {
+async function hardUninstallApplication(appName, appId, appSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
   // Stop monitoring and container
   log.info(`Stopping Flux App ${appName}...`);
   if (res) {
@@ -768,8 +797,10 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   }
 
   let containerRemoved = false;
+  let removedImage = null;
   if (force) {
-    await removeContainer(appId, { force: true }).then(() => {
+    await removeContainer(appId, { force: true }).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Force remove failed for ${appId}: ${error.message}`);
@@ -780,7 +811,8 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
       }
     });
   } else {
-    await removeContainer(appId).then(() => {
+    await removeContainer(appId).then((imageId) => {
+      removedImage = imageId;
       containerRemoved = true;
     }).catch((error) => {
       log.error(`Container remove failed for ${appId}: ${error.message}`);
@@ -810,20 +842,17 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   // eslint-disable-next-line no-use-before-define
   await cleanupPorts(appSpecifications, appName, res, appName);
 
+  const volume = await volumeToRemove(appId, res, owesVolume);
+
   // Unmount volume
   await unmountVolume(appId, appName, res);
 
   // Clean up data
   await cleanupAppData(appId, appName, res);
 
-  // The backing image is discovered deterministically; the crontab (legacy
-  // remount mechanism) is only cleaned up, never relied on - a missing entry
-  // used to orphan the image on disk.
-  const discovered = await volumeService.getVolumeFilePath(appId);
-  const crontabVolume = await cleanupCrontab(appId, res);
-
   // Clean up volume path
-  await cleanupVolumePath(discovered.path ?? crontabVolume, appName, res, discovered.conclusive);
+  await cleanupVolumePath(volume.volumePath, appName, res, volume.conclusive);
+  await volumeService.removeUnfinishedVolume(appId);
 
   // Remove image (only if container was successfully removed)
   if (containerRemoved) {
@@ -833,7 +862,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
       if (res.flush) res.flush();
     }
 
-    await imageReaper.reclaimImages([appSpecifications.repotag], { report: reportTo(res) });
+    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
     log.info(`Flux App ${appName} image operations done`);
     if (res) {
@@ -872,21 +901,14 @@ async function cleanupPorts(appSpecifications, appName, res, entityName) {
   const appPorts = appSpecifications.ports ?? (appSpecifications.port ? [appSpecifications.port] : []);
   await fluxNetworkHelper.deleteAppPortRules(appPorts.map((port) => serviceHelper.ensureNumber(port)));
 
-  if (appSpecifications.ports) {
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of appSpecifications.ports) {
-        // eslint-disable-next-line no-await-in-loop
-        await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
-      }
-    }
-  } else if (appSpecifications.port) {
-    // v1 compatibility
-    const isUPNP = upnpService.isUPNP();
-    if (isUPNP) {
-      await portReconciler.release(serviceHelper.ensureNumber(appSpecifications.port), `Flux_App_${appName}`);
-    }
+  // The ports stop being the node's apps' whether or not it maps through UPnP; only a UPnP node unmaps them.
+  const isUPNP = upnpService.isUPNP();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const port of appPorts) {
+    // eslint-disable-next-line no-await-in-loop
+    if (isUPNP) await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
+    // eslint-disable-next-line no-await-in-loop
+    else await portReconciler.forget(serviceHelper.ensureNumber(port));
   }
 
   const portStatus2 = {
@@ -909,13 +931,32 @@ async function cleanupPorts(appSpecifications, appName, res, entityName) {
  * @param {string} appId
  * @param {object} [options]
  * @param {boolean} [options.force] Removes a running container.
- * @returns {Promise<void>}
+ * @returns {Promise<(string|null)>} The id of the image the container ran, or null when it could not be read.
  */
 async function removeContainer(appId, { force = false } = {}) {
   await appsRuntimeState.setRemovedByFluxOs(appId, true);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.CONTAINER_BEFORE_REMOVE, appId);
+  const imageId = await imageIdOf(appId);
   if (force) await dockerService.appDockerForceRemove(appId);
   else await dockerService.appDockerRemove(appId);
+  return imageId;
+}
+
+/**
+ * The id of the image a container runs, or null when it cannot be read. With
+ * none, the image is left to the image reaper's pass.
+ * @param {string} appId
+ * @returns {Promise<(string|null)>}
+ */
+async function imageIdOf(appId) {
+  try {
+    return (await dockerService.dockerContainerInspect(appId)).Image || null;
+  } catch (error) {
+    if (!dockerService.isContainerNotFound(error)) {
+      log.warn(`${appId}: the image its container runs could not be read, so it is left to the image reaper's pass: ${error.message}`);
+    }
+    return null;
+  }
 }
 
 /**
@@ -923,14 +964,15 @@ async function removeContainer(appId, { force = false } = {}) {
  * already removed: a redeploy stopped part way leaves its app with no container,
  * and the next one must not fail on it.
  * @param {string} appId
- * @returns {Promise<void>}
+ * @returns {Promise<(string|null)>} The id of the image the container ran; null when there was none or it could not be read.
  */
 async function removeContainerUnlessGone(appId) {
   try {
-    await removeContainer(appId);
+    return await removeContainer(appId);
   } catch (error) {
     if (!dockerService.isContainerNotFound(error)) throw error;
     log.info(`Container ${appId} is not there; nothing to remove`);
+    return null;
   }
 }
 
@@ -982,7 +1024,7 @@ async function softUninstallComponent(appName, appId, componentSpecifications, r
     if (res.flush) res.flush();
   }
 
-  await removeContainerUnlessGone(appId);
+  const removedImage = await removeContainerUnlessGone(appId);
 
   log.info(`Flux App component ${componentName} container removed`);
   if (res) {
@@ -997,7 +1039,7 @@ async function softUninstallComponent(appName, appId, componentSpecifications, r
     if (res.flush) res.flush();
   }
 
-  await imageReaper.reclaimImages([componentSpecifications.repotag], { report: reportTo(res) });
+  await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
   log.info(`Flux App component ${componentName} image operations done`);
   if (res) {
@@ -1061,7 +1103,7 @@ async function softUninstallApplication(appName, appId, appSpecifications, res, 
     if (res.flush) res.flush();
   }
 
-  await removeContainerUnlessGone(appId);
+  const removedImage = await removeContainerUnlessGone(appId);
 
   log.info(`Flux App ${appName} container removed`);
   if (res) {
@@ -1076,7 +1118,7 @@ async function softUninstallApplication(appName, appId, appSpecifications, res, 
     if (res.flush) res.flush();
   }
 
-  await imageReaper.reclaimImages([appSpecifications.repotag], { report: reportTo(res) });
+  await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
 
   log.info(`Flux App ${appName} image operations done`);
   if (res) {
@@ -1115,12 +1157,10 @@ const removalsInFlight = new Map();
  * @param {boolean} endResponse - Whether to end response
  * @param {boolean} sendMessage - Whether to send message to network
  * @param {object} [options]
- * @param {object} [options.specifications] - The specification to remove the app by,
- *   used as given in place of the stored one
  * @param {object} [options.parent] - The operation this removal is a step of
  * @returns {Promise<string>} One of RemovalOutcome.
  */
-async function removeAppLocally(app, res, force = false, endResponse = true, sendMessage = false, { specifications = null, parent = null } = {}) {
+async function removeAppLocally(app, res, force = false, endResponse = true, sendMessage = false, { parent = null } = {}) {
   await fluxosTrial.settled();
   // Normalise to the bare identifier this function reasons about: a caller may
   // pass the flux-prefixed docker name (e.g. the syncthing flow), which would
@@ -1133,7 +1173,7 @@ async function removeAppLocally(app, res, force = false, endResponse = true, sen
   const callerLine = stack.split('\n')[2]?.trim();
   log.warn(`APP REMOVAL TRIGGERED: ${app} | force=${force} | sendMessage=${sendMessage} | caller: ${callerLine}`);
 
-  if (!app) return removeAppHolding(app, res, endResponse, sendMessage, { specifications, force });
+  if (!app) return removeAppHolding(app, res, endResponse, sendMessage, { force });
 
   const appName = app.includes('_') ? app.split('_')[1] : app;
   let inFlight = parent ? null : removalsInFlight.get(app);
@@ -1145,7 +1185,7 @@ async function removeAppLocally(app, res, force = false, endResponse = true, sen
   let ran = false;
   const removal = operationRegistry.submit(appName, 'remove', () => {
     ran = true;
-    return removeAppHolding(app, res, endResponse, sendMessage, { specifications, force, inFlight });
+    return removeAppHolding(app, res, endResponse, sendMessage, { force, inFlight });
   }, {
     owner: callerLine,
     target: app,
@@ -1205,12 +1245,11 @@ async function removeAppLocally(app, res, force = false, endResponse = true, sen
  * @param {boolean} endResponse - Whether to end response
  * @param {boolean} sendMessage - Whether to send message to network
  * @param {object} options
- * @param {object} [options.specifications] - As removeAppLocally's
  * @param {boolean} options.force - Force removal
  * @param {{announced: boolean}} [options.inFlight] - Told when the network is told
  * @returns {Promise<string>} One of RemovalOutcome.
  */
-async function removeAppHolding(app, res, endResponse, sendMessage, { specifications = null, force = false, inFlight = null }) {
+async function removeAppHolding(app, res, endResponse, sendMessage, { force = false, inFlight = null }) {
   // Names what this call marked as departing, and nothing else.
   let departingName = null;
   // Set once a teardown has begun: a failure from there on leaves the app part
@@ -1241,8 +1280,7 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { specificat
 
     const appsQuery = { name: appName };
     const appsProjection = {};
-    let appSpecifications = specifications
-      ?? await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
+    let appSpecifications = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
     if (!appSpecifications) {
       if (!force) {
         throw new AppNotFoundError();
@@ -1275,11 +1313,9 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { specificat
 
     let appId = dockerService.getAppIdentifier(app); // get app or app component identifier
 
-    if (!specifications) {
-      // do this temporarily - otherwise we have to move a bunch of functions around
-      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-      appSpecifications = specificationFormatter(appSpecifications);
-    }
+    // do this temporarily - otherwise we have to move a bunch of functions around
+    appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+    appSpecifications = specificationFormatter(appSpecifications);
 
     // Told before the teardown, which can take as long as deleting the volume: a
     // holder that counts this copy while it is being deleted could hand its own back
@@ -1296,7 +1332,7 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { specificat
     if (appSpecifications.version >= 4 && !isComponent) {
       // it is a composed application
       // eslint-disable-next-line no-restricted-syntax
-      for (const appComposedComponent of appSpecifications.compose.reverse()) {
+      for (const appComposedComponent of [...appSpecifications.compose].reverse()) {
         appId = dockerService.getAppIdentifier(`${appComposedComponent.name}_${appSpecifications.name}`);
         const appComponentSpecifications = appComposedComponent;
         // eslint-disable-next-line no-await-in-loop
@@ -1415,9 +1451,10 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { specificat
       } catch (error) {
         log.warn(`removeAppLocally - the placement record of ${appName} was not removed: ${error.message}`);
       }
-      // Nor is there an app left for boot's location check to decide: an install
-      // of the same name from here on is a new app.
+      // Nor is there an app left for boot to decide or keep: an install of the
+      // same name from here on is a new app.
       globalState.unconfirmedApps.delete(appName);
+      globalState.keptApps.delete(appName);
       const databaseStatus2 = {
         status: 'Database cleaned',
       };
@@ -1553,6 +1590,7 @@ module.exports = {
   announceKeptRemovals,
   finishRemoval,
   hardUninstallComponent,
+  forgetComponent,
   hardUninstallApplication,
   softUninstallComponent,
   softUninstallApplication,

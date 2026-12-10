@@ -14,6 +14,7 @@ const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const spawnerControl = require('../../ZelBack/src/services/utils/spawnerControl');
 const { GeoVerdict, GeoSource } = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+const messageHelper = require('../../ZelBack/src/services/messageHelper');
 
 // what portReconciler.want answers for a port mapped, and for one the router refused
 const MAPPED = {
@@ -109,11 +110,12 @@ describe('appInstaller tests', () => {
       verifyPrivilege: sinon.stub(),
     };
 
+    // the messages the installer writes are the real ones; a test overrides one where it needs to
     messageHelperStub = {
-      createDataMessage: sinon.stub(),
-      createErrorMessage: sinon.stub(),
-      createSuccessMessage: sinon.stub(),
-      createWarningMessage: sinon.stub(),
+      createDataMessage: sinon.stub().callsFake(messageHelper.createDataMessage),
+      createErrorMessage: sinon.stub().callsFake(messageHelper.createErrorMessage),
+      createSuccessMessage: sinon.stub().callsFake(messageHelper.createSuccessMessage),
+      createWarningMessage: sinon.stub().callsFake(messageHelper.createWarningMessage),
       errUnauthorizedMessage: sinon.stub(),
     };
 
@@ -269,6 +271,92 @@ describe('appInstaller tests', () => {
     sinon.restore();
   });
 
+  describe('verifyImage', () => {
+    const component = { name: 'web', repotag: 'org/web:1' };
+    const app = { name: 'testapp', version: 8, compose: [component] };
+    const verifier = (fields) => baseStubs['../utils/imageVerifier'].ImageVerifier.returns({
+      addCredentials: sinon.stub(),
+      verifyImage: sinon.stub().resolves(),
+      throwIfError: sinon.stub(),
+      supported: true,
+      provider: 'docker.io',
+      errorMeta: null,
+      errorDetail: '',
+      ...fields,
+    });
+
+    it('answers what a pull of the image needs, and pulls nothing', async () => {
+      verifier({});
+
+      const pulled = await appInstaller.verifyImage(component, 'testapp', app);
+
+      expect(pulled).to.deep.equal({ provider: 'docker.io', authToken: null });
+      sinon.assert.notCalled(baseStubs['../dockerService'].pullImage);
+    });
+
+    it('refuses an image with no build for this node\'s architecture as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: true, supportedArchitectures: ['arm64'] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('Architecture amd64 not supported by org/web:1');
+    });
+
+    it('names the image it refused by its tag and the digest the registry gave for it', async () => {
+      verifier({
+        supported: false, evaluated: true, supportedArchitectures: ['arm64'], tagDigest: 'sha256:found',
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused.image).to.deep.equal({ repotag: 'org/web:1', digest: 'sha256:found' });
+    });
+
+    it('refuses an image whose index has no build for any architecture FluxOS runs on as one this node cannot run', async () => {
+      verifier({
+        errorMeta: { errorType: 'unsupported_architecture' },
+        errorDetail: 'Docker image: org/web:1 does not have a valid architecture',
+        throwIfError: sinon.stub().throws(new Error('Docker image: org/web:1 does not have a valid architecture')),
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+
+    it('refuses an image that declares no architecture as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: true, supportedArchitectures: [] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('org/web:1 declares no architecture');
+    });
+
+    it('refuses an image the registry answered with no manifest for as a failure, not as one this node cannot run', async () => {
+      verifier({ supported: false, evaluated: false, supportedArchitectures: [] });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(Error);
+      expect(refused).to.not.be.instanceOf(appInstaller.ImageUnsupportedError);
+      expect(refused.message).to.equal('The registry answered for org/web:1 with no manifest');
+    });
+
+    it('refuses an image the registry did not answer for as a failure, not as one this node cannot run', async () => {
+      verifier({
+        errorMeta: { errorType: 'rate_limit' },
+        throwIfError: sinon.stub().throws(new Error('Too many requests')),
+      });
+
+      const refused = await appInstaller.verifyImage(component, 'testapp', app).catch((error) => error);
+
+      expect(refused).to.be.instanceOf(Error);
+      expect(refused).to.not.be.instanceOf(appInstaller.ImageUnsupportedError);
+    });
+  });
+
   // An install onto an EXISTING volume: the soft redeploy an update takes whenever hdd
   // is unchanged. Volume creation is what seeds .stignore and this path never reaches
   // it, so a directory the spec newly declares ml: is created here with nothing keeping
@@ -276,11 +364,11 @@ describe('appInstaller tests', () => {
   // default with a ten second delay, so it indexes the directory while the container is
   // writing into it. An ignore does not withdraw what already replicated.
   describe('a local directory is covered before it exists', () => {
-    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), clearRemovedByFluxOs = sinon.stub().resolves()) => proxyquire(
+    const softInstaller = (volumeService, ignorePolicy, isRestoreUnfinished = sinon.stub().resolves(false), recordContainerCreated = sinon.stub().resolves()) => proxyquire(
       '../../ZelBack/src/services/appLifecycle/appInstaller',
       {
         ...baseStubs,
-        '../appManagement/appsRuntimeState': { isRestoreUnfinished, clearRemovedByFluxOs },
+        '../appManagement/appsRuntimeState': { isRestoreUnfinished, recordContainerCreated },
         // The real derivation, because the folder asked about has to be the
         // component-qualified one that syncthing knows this volume by.
         '../dockerService': { ...baseStubs['../dockerService'], getAppIdentifier: (name) => `flux${name}` },
@@ -326,9 +414,52 @@ describe('appInstaller tests', () => {
       });
     });
 
+    // The stream says what started; a container left for something else to start says
+    // what that is, and the install returns whether it started one.
+    describe('what a soft install says it started', () => {
+      const written = (res) => res.write.args.map(([chunk]) => (typeof chunk === 'string' ? chunk : JSON.stringify(chunk))).join('\n');
+      const install = async (containerData, options, isRestoreUnfinished) => {
+        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, isRestoreUnfinished);
+        baseStubs['../dockerService'].appDockerStart.resetHistory();
+        const spec = {
+          name: 'web', repotag: 'a/b:1', containerData, ports: [], domains: [], environmentParameters: [], commands: [],
+        };
+        const res = { write: sinon.stub(), flush: sinon.stub() };
+        const started = await installer.installApplicationSoft(spec, 'myapp', true, res, { name: 'myapp', compose: [spec] }, options);
+        return { started, said: written(res) };
+      };
+
+      it('starts a component and says so', async () => {
+        const { started, said } = await install('s:/data', { start: true });
+        expect(started).to.equal(true);
+        expect(said).to.include('Starting component web of Flux App myapp...');
+      });
+
+      it('leaves a g: component to the primary election, and says so', async () => {
+        const { started, said } = await install('g:/data', { start: true });
+        expect(started).to.equal(false);
+        expect(said).to.include('component web of Flux App myapp is created and not started here: the primary election starts it');
+        expect(said).to.not.include('Starting component');
+      });
+
+      it('leaves a container created with start false to the reconciler, and says so', async () => {
+        const { started, said } = await install('s:/data', { start: false });
+        expect(started).to.equal(false);
+        expect(said).to.include('is created and not started here: the reconciler starts it');
+        expect(said).to.not.include('Starting component');
+      });
+
+      it('holds a component an unfinished restore holds, and says only that', async () => {
+        const { started, said } = await install('s:/data', { start: true }, sinon.stub().resolves(true));
+        expect(started).to.equal(false);
+        expect(said).to.include('web_myapp is not started: a restore of its data did not finish');
+        expect(said).to.not.include('Starting component');
+      });
+    });
+
     it('clears the record of a removal once the container is created', async () => {
-      const clearRemovedByFluxOs = sinon.stub().resolves();
-      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, undefined, clearRemovedByFluxOs);
+      const recordContainerCreated = sinon.stub().resolves();
+      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() }, undefined, recordContainerCreated);
       const { appDockerCreate } = baseStubs['../dockerService'];
       appDockerCreate.resetHistory();
       const spec = {
@@ -337,8 +468,8 @@ describe('appInstaller tests', () => {
 
       await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: false });
 
-      sinon.assert.calledOnceWithExactly(clearRemovedByFluxOs, 'web_myapp');
-      sinon.assert.callOrder(appDockerCreate, clearRemovedByFluxOs);
+      sinon.assert.calledOnceWithExactly(recordContainerCreated, 'web_myapp');
+      sinon.assert.callOrder(appDockerCreate, recordContainerCreated);
     });
 
     // A soft install keeps the volume, and with it a restore that did not finish on it.
@@ -1976,6 +2107,61 @@ describe('appInstaller tests', () => {
       });
     };
 
+    describe('what a hard install says it started', () => {
+      const written = (res) => res.write.args.map(([chunk]) => chunk).join('\n');
+      const install = async (containerData) => {
+        const dockerService = makeDockerServiceStub();
+        const spec = { ...appSpec, containerData };
+        const res = { write: sinon.stub(), flush: sinon.stub() };
+        const started = await buildSucceedingInstaller(dockerService).installApplicationHard(spec, 'testapp', false, res, spec);
+        return { started, said: written(res), dockerService };
+      };
+
+      it('starts a container and says so', async () => {
+        const { started, said, dockerService } = await install('/config');
+        expect(started).to.equal(true);
+        expect(said).to.include('Starting Flux App testapp...');
+        sinon.assert.calledOnceWithExactly(dockerService.appDockerStart, 'testapp');
+      });
+
+      it('leaves a g: container to the primary election, and says so', async () => {
+        const { started, said, dockerService } = await install('g:/config');
+        expect(started).to.equal(false);
+        expect(said).to.include('Flux App testapp is created and not started here: the primary election starts it');
+        expect(said).to.not.include('Starting');
+        sinon.assert.notCalled(dockerService.appDockerStart);
+      });
+
+      it('leaves an r: container to its synced folder, and says so', async () => {
+        const { started, said, dockerService } = await install('r:/config');
+        expect(started).to.equal(false);
+        expect(said).to.include('Flux App testapp is created and not started here: it starts once its folder has synced');
+        expect(said).to.not.include('Starting');
+        sinon.assert.notCalled(dockerService.appDockerStart);
+      });
+    });
+
+    describe('the line an install closes with', () => {
+      const closingLine = async (spec) => {
+        const res = { write: sinon.stub(), end: sinon.stub() };
+        const result = await buildSucceedingInstaller().registerAppLocally(spec, false, res);
+        expect(result).to.equal(InstallOutcome.INSTALLED);
+        const closing = res.write.args.map(([chunk]) => chunk).filter((chunk) => chunk.includes('successfully installed'));
+        expect(closing).to.have.lengthOf(1);
+        return closing[0];
+      };
+
+      it('says launched when every container was started here', async () => {
+        expect(await closingLine(appSpec)).to.include('Flux App testapp successfully installed and launched');
+      });
+
+      it('does not say launched when a container was left for something else to start', async () => {
+        const said = await closingLine({ ...appSpec, containerData: 'g:/config' });
+        expect(said).to.include('Flux App testapp successfully installed');
+        expect(said).to.not.include('launched');
+      });
+    });
+
     describe('the caller told the app is recorded', () => {
       it('is told once the app\'s row and placement are written, before any container is made', async () => {
         const dockerService = makeDockerServiceStub();
@@ -2135,7 +2321,7 @@ describe('appInstaller tests', () => {
         allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
       };
       upnpStub = { isUPNP: sinon.stub().returns(true) };
-      reconcilerStub = { want: sinon.stub().resolves(MAPPED) };
+      reconcilerStub = { want: sinon.stub().resolves(MAPPED), declare: sinon.stub().resolves() };
       logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
       appInstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
@@ -2166,6 +2352,25 @@ describe('appInstaller tests', () => {
       expect(firewallStub.allowPort.called).to.be.false;
       expect(firewallStub.allowAppPorts.args).to.deep.equal([[[31000]]]);
       expect(reconcilerStub.want.calledWith(31000, 'Flux_App_myapp')).to.be.true;
+    });
+
+    it('records the app\'s ports without mapping them on a node that is not UPnP', async () => {
+      upnpStub.isUPNP.returns(false);
+
+      await appInstallerPorts.setupApplicationPorts({ ports: [31000, 31001] }, 'myapp', false, null);
+
+      expect(firewallStub.allowAppPorts.args).to.deep.equal([[[31000, 31001]]]);
+      expect(reconcilerStub.declare.args).to.deep.equal([[31000, 'Flux_App_myapp'], [31001, 'Flux_App_myapp']]);
+      sinon.assert.notCalled(reconcilerStub.want);
+    });
+
+    it('records a v1 app\'s port without mapping it on a node that is not UPnP', async () => {
+      upnpStub.isUPNP.returns(false);
+
+      await appInstallerPorts.setupApplicationPorts({ port: 31000 }, 'myapp', false, null);
+
+      expect(reconcilerStub.declare.args).to.deep.equal([[31000, 'Flux_App_myapp']]);
+      sinon.assert.notCalled(reconcilerStub.want);
     });
 
     it('installs on with a warning when a port cannot be opened in the firewall', async () => {

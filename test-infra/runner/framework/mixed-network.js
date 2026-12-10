@@ -2,9 +2,11 @@
 // whatever its mix (suites 3709-3711).
 //
 // Twelve real nodes on the deterministic ring (each holds the four on either
-// side) and two stub peers, both peered only with the observer: an Arcane stub,
-// which relays over links it authenticates, and a plain stub, which relays as an
-// older-release node does, over a link that never authenticates. Discovery runs
+// side) and two stub peers of the observer: an Arcane stub, which relays over
+// links it authenticates, and a plain stub, which relays as an older-release node
+// does, over a link that never authenticates. The observer dials the Arcane stub;
+// the plain stub dials the observer, so it is a peer the observer's hash sync asks
+// (peerPlainStub). Discovery runs
 // with its random peers turned off, so the ring and the pass that holds
 // authenticated links are the only ways a node gains peers. Every Arcane node
 // admits at a quorum of 3 and holds 3 authenticated links.
@@ -19,6 +21,8 @@ import {
   currentTagHeight, freshClientTag, pendingMessage, admissionOf, pendingMessageOn,
 } from './unpaid-messages.js';
 import { waitFor } from './wait.js';
+import { askablePeers } from './stub-peer-helper.js';
+import { dbClient } from './db-client.js';
 
 export const REAL = Array.from({ length: 12 }, (_, i) => i);
 export const ARCANE_STUB = 12;
@@ -36,7 +40,7 @@ export function mixedFleet({ legacy, observer, ipGroups = {} }) {
     legacyNodes: legacy,
     stubPeers: [ARCANE_STUB, PLAIN_STUB],
     arcaneStubPeers: [ARCANE_STUB],
-    stubPeeredWith: { [ARCANE_STUB]: [observer], [PLAIN_STUB]: [observer] },
+    stubPeeredWith: { [ARCANE_STUB]: [observer], [PLAIN_STUB]: [] },
     ipGroups,
     configOverrides: {
       fdmAddresses: [getSubnetConfig().gateway],
@@ -78,12 +82,26 @@ export function mixedNetworkChecks(getEnv, { legacy, observer }) {
     return { status: response.status, body: await response.json() };
   };
 
+  // The plain stub dials the observer until the observer holds it as a peer its
+  // hash sync asks: a node does not ask a peer it dialled at the peer's request.
+  const peerPlainStub = async () => {
+    const env = getEnv();
+    const stubKey = `${getSubnetConfig().nodeIp(PLAIN_STUB + 1)}:16127`;
+    await waitFor(async () => {
+      if ((await askablePeers(env.clients[observer])).includes(stubKey)) return true;
+      await env.stubPeerClients.get(PLAIN_STUB).dialLinks([`${getSubnetConfig().nodeIp(observer + 1)}:16127`]);
+      return false;
+    }, { timeout: 120000, interval: 5000, label: 'the observer holds the plain stub as a peer its hash sync asks' });
+  };
+
   const stubs = () => ({
     arcaneStub: getEnv().stubPeerClients.get(ARCANE_STUB),
     plainStub: getEnv().stubPeerClients.get(PLAIN_STUB),
   });
 
   return {
+    peerPlainStub,
+
     async doorAdmitsOnlyOnArcaneNodes() {
       const answers = await Promise.all(REAL.map(async (index) => ({ index, ...(await registerThrough(index)) })));
       answers.forEach(({ index, status, body }) => {
@@ -126,14 +144,17 @@ export function mixedNetworkChecks(getEnv, { legacy, observer }) {
       const env = getEnv();
       const { plainStub } = stubs();
       const app = await buildSeedableApp({ env, name: name('paid'), instances: 1 });
-      // only the plain stub can hand it over when the payment sends the observer asking
-      await plainStub.loadMessage(app.permanentMessage);
+      const observerIp = getSubnetConfig().nodeIp(observer + 1);
+      // The plain stub hands it to the observer alone, so no other node holds it before the observer does.
+      await plainStub.loadMessage(app.permanentMessage, { servedOnlyTo: [observerIp] });
       await queueAppTx(app.hash);
       await advanceBlock();
-      await waitFor(async () => {
-        const response = await env.clients[observer].get(`/apps/permanentmessages/${app.hash}?_=${Date.now()}`);
-        return response.status === 'success' && response.data?.length > 0;
-      }, { timeout: 120000, interval: 2000, label: 'the observer holds the paid message the plain stub served' });
+      await waitFor(() => dbClient(observer + 1).holdsPermanentMessage(app.hash), {
+        timeout: 120000, interval: 2000, label: 'the observer holds the paid message the plain stub served',
+      });
+      const { requestLog } = await plainStub.getStats();
+      const served = requestLog.filter((r) => r.from === observerIp && r.hashes.includes(app.hash) && r.served > 0);
+      expect(served, `the plain stub served the observer: ${JSON.stringify(requestLog)}`).to.not.be.empty;
     },
 
     async unpaidMessageThroughLegacyOnlyIsStoredNowhere() {

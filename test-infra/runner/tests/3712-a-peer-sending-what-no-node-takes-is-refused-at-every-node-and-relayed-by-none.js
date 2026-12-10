@@ -28,7 +28,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
-import { pendingMessage, pendingMessageOn, pendingVerdict } from '../framework/unpaid-messages.js';
+import { taggedMessage, pendingMessageOn, pendingVerdict } from '../framework/unpaid-messages.js';
 import { waitFor, waitForFirstEvent } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import limits from '../framework/message-limits.cjs';
@@ -90,7 +90,7 @@ describe('a peer sending what no node takes is refused at every node and relayed
   it('drops a broadcast over the per-message limit unhandled, and takes the same message within it', async function () {
     this.timeout(300000);
     const app = await buildSeedableApp({ env, name: name('frame'), instances: 1 });
-    const message = pendingMessage(app);
+    const message = await taggedMessage(app);
     const marks = marksOf(REACHED);
 
     await stub.broadcast({ ...message, padding: 'x'.repeat(GOSSIP_MESSAGE_MAX_BYTES) });
@@ -151,7 +151,7 @@ describe('a peer sending what no node takes is refused at every node and relayed
     });
 
     let marks = marksOf(REACHED);
-    await stub.broadcast(pendingMessage(over));
+    await stub.broadcast(await taggedMessage(over));
     for (const i of REACHED) {
       // eslint-disable-next-line no-await-in-loop
       const verdict = await pendingVerdict(env.clients[i], over.hash, refusedFor(over.hash), {
@@ -162,7 +162,7 @@ describe('a peer sending what no node takes is refused at every node and relayed
     }
 
     marks = marksOf(REACHED);
-    await stub.broadcast(pendingMessage(exact));
+    await stub.broadcast(await taggedMessage(exact));
     // The legacy node keeps it without decrypting; ENTRY gets past the length
     // and refuses it only at the decrypt, as the string is no ciphertext.
     const legacy = await pendingVerdict(env.clients[LEGACY], exact.hash, refusedFor(exact.hash), {
@@ -195,7 +195,7 @@ describe('a peer sending what no node takes is refused at every node and relayed
   it('drops a frame its link has already carried, and takes the next', async function () {
     this.timeout(300000);
     const first = await buildSeedableApp({ env, name: name('replay'), instances: 1 });
-    await stub.broadcast(pendingMessage(first));
+    await stub.broadcast(await taggedMessage(first));
     await waitFor(() => storedOn(ENTRY, first.hash), { timeout: 120000, interval: 2000, label: 'ENTRY stored the message the stub sent over its link' });
 
     const mark = env.clients[ENTRY].getLastEventId();
@@ -206,7 +206,7 @@ describe('a peer sending what no node takes is refused at every node and relayed
     expect(replayed.data.reason).to.equal('linkMac');
 
     const next = await buildSeedableApp({ env, name: name('replay'), instances: 1 });
-    await stub.broadcast(pendingMessage(next));
+    await stub.broadcast(await taggedMessage(next));
     await waitFor(() => storedOn(ENTRY, next.hash), { timeout: 120000, interval: 2000, label: 'ENTRY stored the next message the stub sent over its link' });
   });
 
@@ -217,7 +217,7 @@ describe('a peer sending what no node takes is refused at every node and relayed
     const mark = env.clients[ENTRY].getLastEventId();
     const sentAt = Date.now();
 
-    await stub.broadcast({ ...pendingMessage(app), padding: 'x'.repeat(PEER_FRAME_MAX_BYTES) });
+    await stub.broadcast({ ...await taggedMessage(app), padding: 'x'.repeat(PEER_FRAME_MAX_BYTES) });
 
     const dropped = await env.clients[ENTRY].waitForEvent(
       'peers:frameDropped',
@@ -231,6 +231,6 @@ describe('a peer sending what no node takes is refused at every node and relayed
     const entryIp = getSubnetConfig().nodeIp(ENTRY + 1);
     const codes = closes.filter((c) => c.ip === entryIp && c.at >= sentAt).map((c) => c.code);
     expect(codes, JSON.stringify(closes)).to.have.length(1);
-    expect(codes[0], 'closed as an invalid message, inbound or outbound').to.be.oneOf([4016, 4017]);
+    expect(codes[0], 'closed as a message too big to take').to.equal(1009);
   });
 });

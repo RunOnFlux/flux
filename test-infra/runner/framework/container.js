@@ -279,6 +279,23 @@ export async function getAppContainerId(container, appName, componentName) {
   return id === '' ? null : id;
 }
 
+// Where an app container's mount at `destination` comes from on the node; '' when
+// nothing is mounted there.
+export async function appMountSource(container, appName, componentName, destination) {
+  const { stdout } = await execInContainer(container,
+    `docker inspect --format '{{range .Mounts}}{{if eq .Destination "${destination}"}}{{.Source}}{{end}}{{end}}' ${appContainerName(appName, componentName)}`,
+  );
+  return stdout.trim();
+}
+
+// A version 3 app's one container, named for the app alone: its docker id, or null
+// when it is absent.
+export async function getLegacyAppContainerId(container, appName) {
+  const { stdout } = await execInContainer(container, `docker inspect --format '{{.Id}}' flux${appName} 2>/dev/null || echo ""`);
+  const id = stdout.trim();
+  return id === '' ? null : id;
+}
+
 // the actual exit code the reconciler reads from Docker (null if container absent)
 export async function getAppContainerExitCode(container, appName, componentName) {
   const { stdout } = await execInContainer(container,
@@ -382,13 +399,21 @@ export async function setNodeApiPort(container, apiPort, { upnp = true } = {}) {
   if (r.exitCode !== 0) throw new Error(`setNodeApiPort: could not set apiport ${apiPort} and upnp ${upnp}: ${r.output}`);
 }
 
-export async function getContainerImageDigest(container, appName, componentName) {
-  const containerName = `flux${componentName}_${appName}`;
-  const { stdout } = await execInContainer(container,
-    `docker image inspect $(docker inspect --format '{{.Image}}' ${containerName}) --format '{{index .RepoDigests 0}}'`,
+// Whether an app container runs the image a reference names, as the node's docker
+// sees it: the classic image store gives the container the image's config digest,
+// the containerd store the platform manifest it was created from, and an image
+// pulled by that manifest's digest has the manifest as its id.
+export async function containerRunsImage(container, appName, componentName, reference) {
+  const containerName = appContainerName(appName, componentName);
+  const ran = await execInContainer(container,
+    `docker inspect --format '{{.Image}} {{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.Digest}}{{end}}' ${containerName}`,
   );
-  const match = stdout.trim().match(/@(sha256:[a-f0-9]+)$/);
-  return match ? match[1] : null;
+  if (ran.exitCode !== 0) throw new Error(`containerRunsImage: ${containerName}: ${ran.output}`);
+  const [imageId, platformManifest] = ran.stdout.trim().split(/\s+/);
+  const named = await execInContainer(container, `docker image inspect --format '{{.Id}}' ${reference}`);
+  if (named.exitCode !== 0) return false;
+  const referenceId = named.stdout.trim();
+  return referenceId === imageId || (platformManifest !== undefined && referenceId === platformManifest);
 }
 
 // A graceful system shutdown of one node's FluxOS, as systemd performs it: the
@@ -549,6 +574,40 @@ export async function signalFluxos(container, signal, { hold = false, exitTimeou
 // A crash of one node's FluxOS: the process is killed outright, with no
 // shutdown handling at all. `hold` keeps the node down afterwards, as a machine
 // that lost power stays down; releaseFluxos brings it back.
+const NODE_CONFIG = '/flux/ZelBack/config/local.js';
+const NODE_CONFIG_BEFORE_PATCH = `${NODE_CONFIG}.before-start-patch`;
+
+/**
+ * Merges `patch` into the node's config for FluxOS's next start: written while FluxOS is
+ * held stopped (crashFluxos with hold), read at its start. Plain objects merge, anything
+ * else replaces. restoreStartConfig puts the config back.
+ * @param {object} container
+ * @param {object} patch e.g. { testCheckpointsHeldAtStart: [...], system: { bootDeadlineMs } }
+ */
+export async function patchConfigAtNextStart(container, patch) {
+  const r = await execInContainer(container, `cp -p ${NODE_CONFIG} ${NODE_CONFIG_BEFORE_PATCH} && node -e '
+    const fs = require("fs");
+    const isPlain = (v) => v && typeof v === "object" && !Array.isArray(v);
+    const merge = (a, b) => {
+      const out = { ...a };
+      for (const [k, v] of Object.entries(b)) out[k] = isPlain(v) && isPlain(a[k]) ? merge(a[k], v) : v;
+      return out;
+    };
+    const config = merge(require("${NODE_CONFIG}"), ${JSON.stringify(patch)});
+    fs.writeFileSync("${NODE_CONFIG}", \`module.exports = \${JSON.stringify(config, null, 2)};\n\`);
+  '`);
+  if (r.exitCode !== 0) throw new Error(`patchConfigAtNextStart: ${r.output}`);
+}
+
+/**
+ * Puts back the config patchConfigAtNextStart changed; it takes effect at FluxOS's next
+ * start. Nothing to do when it changed nothing.
+ * @param {object} container
+ */
+export async function restoreStartConfig(container) {
+  await execInContainer(container, `test -f ${NODE_CONFIG_BEFORE_PATCH} && mv ${NODE_CONFIG_BEFORE_PATCH} ${NODE_CONFIG}; true`);
+}
+
 export async function crashFluxos(container, options = {}) {
   return signalFluxos(container, 'KILL', options);
 }

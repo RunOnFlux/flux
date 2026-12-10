@@ -17,9 +17,9 @@ module.exports = {
   system: {
     bootIdPath: '/proc/sys/kernel/random/boot_id',
     heartbeatIntervalMs: 30000,
-    bootSyncTimeoutMs: 300000,
-    bootDaemonTimeoutMs: 300000,
-    bootAppsReconcileTimeoutMs: 300000,
+    // Boot's one deadline from FluxOS's start (services/utils/bootDeadline.js): the
+    // shutdown grace (fluxapps.sigtermExpiryS) less the time a machine takes to come back.
+    bootDeadlineMs: 300000,
   },
   peers: {
     wsPingIntervalMs: 15000,
@@ -194,6 +194,9 @@ module.exports = {
     // How long one turn on the router may run (portReconciler.onRouter): a turn
     // is a few requests, each answered in milliseconds by nearly every router.
     turnLimitMs: 60 * 1000,
+    // Where flux-upnpd maps the node's ports: an app whose port it has reported
+    // failing to map for this long is removed (portManager.removeAppsWithFailingPorts).
+    failingAppRemovalMs: 30 * 60 * 1000,
   },
   benchmark: {
     host: '127.0.0.1',
@@ -210,7 +213,16 @@ module.exports = {
     zmqport: 16123,
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
-  minimumFluxOSAllowedVersion: '8.22.0',
+  minimumFluxOSAllowedVersion: net.minimumFluxOSAllowedVersion,
+  // The first release that reads a message signed by a runtime key (version 2:
+  // the sender's collateral and fluxd's certificate in place of a public key).
+  // Once minimumFluxOSAllowedVersion is at least this, a node whose fluxd
+  // certifies its runtime key signs in that form (services/utils/nodeSigner.js).
+  // Raise a network's floor to this release before fluxd's node identity
+  // activates on it: each node reads the floor from its own release, so raising
+  // it while the identity is active splits the network between nodes that sign
+  // only version 2 and nodes that drop it.
+  runtimeKeySignsFrom: '8.26.0',
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in
@@ -225,7 +237,7 @@ module.exports = {
   // $group or $sort past the memory limit spills to disk rather than failing,
   // which the registry rebuild and the duplicate merges at boot rely on; the
   // patch level is the oldest 6.0 release the fleet runs in numbers.
-  minimumMongoDbAllowedVersion: '6.0.27',
+  minimumMongoDbAllowedVersion: '8.0.20',
   fluxTeamFluxID: net.fluxTeamFluxID,
   fluxSupportTeamFluxID: net.fluxSupportTeamFluxID,
   deterministicNodesStart: 558000,
@@ -593,9 +605,7 @@ module.exports = {
     // late means this node is behind. hashFetchesMax is how many messages are
     // fetched at once. A peer's connection ends at hashFetchMissesToDisconnect
     // misses within hashFetchMissWindowMs, while it has missed more than
-    // hashFetchMissesPerServed for each message it served there, once
-    // minimumFluxOSAllowedVersion is at least hashFetchDisconnectFrom, the first
-    // release that fetches from one peer.
+    // hashFetchMissesPerServed for each message it served there.
     hashFetchRttMultiplier: 3,
     hashFetchBaseMs: 100,
     hashFetchDefaultMs: 500,
@@ -605,19 +615,9 @@ module.exports = {
     hashFetchMissesToDisconnect: 20,
     hashFetchMissesPerServed: 10,
     hashFetchMissWindowMs: 600000,
-    hashFetchDisconnectFrom: '8.24.0',
     // A connection between two Arcane nodes joins the peer set when its link
     // handshake settles, or unauthenticated at this deadline.
     linkHandshakeDeadlineMs: 10000,
-    // The first release that tags every unpaid app message it admits. Once
-    // minimumFluxOSAllowedVersion is at least this, an unpaid message without a
-    // client tag is refused; below it one is taken from any peer, uncounted
-    // (services/appMessaging/unpaidAdmission.js).
-    untaggedRefusedFrom: '8.24.0',
-    // The first release that reads a fluxappremoved naming several apps. Once
-    // minimumFluxOSAllowedVersion is at least this, the removals a node announces
-    // while one is being sent go out in one message (utils/appRemovedMessage.js).
-    appRemovedListFrom: '8.25.0',
     // Admitting an unpaid app message (services/appMessaging/admissionQuorum.js).
     // Only an ArcaneOS node admits one, only while it holds admissionQuorum
     // authenticated links on distinct IPs, and answers success only once peers on
@@ -699,8 +699,6 @@ module.exports = {
     // image change, a log read. Past it the request is cancelled and fails; docker may
     // still complete it.
     dockerRequestTimeoutMs: 120000,
-    // between a node's removals of its own apps when it goes out of service (nodeStatusMonitor)
-    nodeMonitorRemovalDelayMs: 5000,
     // events per message of an answer to a peer's state sync
     syncAnswerBatchSize: 2000,
     // bytes of events per message of an answer to a peer's state sync. At least
@@ -710,17 +708,10 @@ module.exports = {
     // answer. The largest app message the validator allows is under 3 MB
     // (tests/unit/gossipMessageSize.test.js).
     gossipMessageMaxBytes: 8 * 1024 * 1024,
-    // the largest frame a node takes from a peer: a sync answer of
-    // syncAnswerBatchBytes of events, a separator per event and its envelope. A
-    // frame over it closes the connection before it is parsed
-    // (utils/FluxPeerSocket.js), but for a sync answer owed by a release that
-    // batches by count alone.
+    // the largest websocket message a node takes, from a peer or a browser: a
+    // sync answer of syncAnswerBatchBytes of events, a separator per event and
+    // its envelope. ws closes the connection on one over it before it is parsed.
     peerFrameMaxBytes: (8 * 1024 * 1024) + (64 * 1024),
-    // the largest websocket message a peer socket takes, ws's default. Once
-    // minimumFluxOSAllowedVersion is at least 8.24.0, the first release that
-    // batches sync answers by bytes, every peer is held to peerFrameMaxBytes:
-    // this falls to that value and FluxPeerSocket's exception goes.
-    wsMaxPayloadBytes: 100 * 1024 * 1024,
     // Residential-node staging. The placement hold is immediate and is not
     // tunable; these pace only the part that moves customer data.
     residentialCheckIntervalMs: 6 * 60 * 60 * 1000, // re-evaluate the verdict

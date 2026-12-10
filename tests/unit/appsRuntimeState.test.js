@@ -1020,6 +1020,101 @@ describe('appsRuntimeState tests', () => {
     });
   });
 
+  describe('a volume FluxOS owes a component', () => {
+    it('is owed once recorded, and not before', async () => {
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+      await appsRuntimeState.setVolumeOwed('fluxwww_App');
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(true);
+    });
+
+    it('is no longer owed once an image is recorded for the component', async () => {
+      await appsRuntimeState.setVolumeOwed('www_App');
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+    });
+
+    it('a read failure rejects rather than answering "not owed"', async () => {
+      readFails = true;
+      const outcome = await appsRuntimeState.isVolumeOwed('www_App').then(() => null, (error) => error);
+      expect(outcome, 'an unread record answered false').to.be.an('error');
+    });
+
+    it('rejects when the mark cannot be written', async () => {
+      const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
+        '../../lib/log': logStub,
+        '../dbHelper': {
+          databaseConnection: () => ({ db: () => ({}) }),
+          findOneInDatabase: async () => null,
+          updateOneInDatabase: async () => { throw new Error('db unavailable'); },
+          removeDocumentsFromCollection: async () => {},
+        },
+        '../dockerService': { getBaseAppName: (id) => id },
+      });
+      const outcome = await failing.setVolumeOwed('www_App').then(() => null, (error) => error);
+      expect(outcome, 'an install nothing records as owed would go ahead').to.be.an('error');
+    });
+  });
+
+  describe('an image FluxOS deletes', () => {
+    it('is read back with the path it was deleted from and no stamp', async () => {
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('fluxwww_App', '/dat/fluxwww_AppFLUXFSVOL');
+
+      expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: null, removedByFluxOs: true,
+      });
+    });
+
+    it('is recorded for a component that had no image record', async () => {
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL');
+
+      expect((await appsRuntimeState.getVolumeImage('www_App')).removedByFluxOs).to.equal(true);
+    });
+
+    it('records the volume owed with it when asked', async () => {
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-1');
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('fluxwww_App', '/dat/fluxwww_AppFLUXFSVOL', { owed: true });
+
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(true);
+      expect((await appsRuntimeState.getVolumeImage('www_App')).removedByFluxOs).to.equal(true);
+    });
+
+    it('does not record the volume owed unless asked', async () => {
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL');
+
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+    });
+
+    it('ends, with the volume no longer owed, when an image is recorded for the component again', async () => {
+      await appsRuntimeState.setVolumeImageRemovedByFluxOs('www_App', '/dat/fluxwww_AppFLUXFSVOL', { owed: true });
+      expect(await appsRuntimeState.isVolumeOwed('www_App'), 'fixture: owed').to.equal(true);
+      await appsRuntimeState.setVolumeImage('www_App', '/dat/fluxwww_AppFLUXFSVOL', 'u-2');
+
+      expect(await appsRuntimeState.getVolumeImage('www_App')).to.deep.equal({
+        path: '/dat/fluxwww_AppFLUXFSVOL', fsUuid: 'u-2', removedByFluxOs: false,
+      });
+      expect(await appsRuntimeState.isVolumeOwed('www_App')).to.equal(false);
+    });
+
+    it('rejects when the mark cannot be written', async () => {
+      const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
+        '../../lib/log': logStub,
+        '../dbHelper': {
+          databaseConnection: () => ({ db: () => ({}) }),
+          findOneInDatabase: async () => null,
+          updateOneInDatabase: async () => { throw new Error('db unavailable'); },
+          removeDocumentsFromCollection: async () => {},
+        },
+        '../dockerService': { getBaseAppName: (id) => id },
+      });
+
+      let thrown = null;
+      await failing.setVolumeImageRemovedByFluxOs('www_App', '/dat/x').catch((e) => { thrown = e; });
+
+      expect(thrown, 'a delete the record does not cover would go ahead').to.be.an('error');
+    });
+  });
+
   describe('removedByFluxOs (FluxOS took the container down)', () => {
     it('persists the record and reads it back', async () => {
       await appsRuntimeState.setRemovedByFluxOs('fluxwww_App', true);
@@ -1030,10 +1125,11 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.isRemovedByFluxOs('nope_App')).to.be.false;
     });
 
-    it('clears the record', async () => {
+    it('records a container once it exists, and ends the removal record', async () => {
       await appsRuntimeState.setRemovedByFluxOs('www_App', true);
-      await appsRuntimeState.clearRemovedByFluxOs('www_App');
+      await appsRuntimeState.recordContainerCreated('www_App');
       expect(await appsRuntimeState.isRemovedByFluxOs('www_App')).to.be.false;
+      expect((await appsRuntimeState.getState('www_App')).containerCreated).to.be.true;
     });
 
     it('a read failure rejects rather than answering "not FluxOS"', async () => {
@@ -1054,7 +1150,7 @@ describe('appsRuntimeState tests', () => {
       expect(thrown, 'an unread record answered false').to.be.an('error');
     });
 
-    it('a clear that fails is logged, not thrown', async () => {
+    it('a record that fails is logged, not thrown', async () => {
       const failing = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
         '../../lib/log': logStub,
         '../dbHelper': {
@@ -1066,9 +1162,9 @@ describe('appsRuntimeState tests', () => {
         '../dockerService': { getBaseAppName: (id) => id },
       });
 
-      await failing.clearRemovedByFluxOs('www_App');
+      await failing.recordContainerCreated('www_App');
 
-      sinon.assert.calledWithMatch(logStub.error, /removal record of www_App was not cleared/);
+      sinon.assert.calledWithMatch(logStub.error, /that the container of www_App exists was not recorded/);
     });
 
     it('survives a process restart', async () => {
@@ -1319,6 +1415,35 @@ describe('appsRuntimeState tests', () => {
       const merged = upserts[0].set;
       expect(merged.volumeImagePath).to.equal('/mnt/old.img');
       expect(merged.volumeFsUuid, 'the stamp came from a twin that named another image').to.equal('u-old');
+    });
+
+    it('carries a volume owed through the merge', async () => {
+      docs = [
+        { identifier: 'www_App', volumeOwed: true, updatedAt: 1000 },
+        { identifier: 'www_App', operatorStopped: true, updatedAt: 9000 },
+      ];
+
+      await prepState.prepareCollection();
+
+      expect(upserts[0].set.volumeOwed, 'the component would wait on its volume forever').to.equal(true);
+    });
+
+    it('takes the deletion mark with the image it is about', async () => {
+      docs = [
+        {
+          identifier: 'www_App', volumeImagePath: '/mnt/old.img', volumeFsUuid: null, volumeImageRemovedByFluxOs: true, updatedAt: 1000,
+        },
+        // a mark with no path beside it describes no image
+        {
+          identifier: 'www_App', volumeImageRemovedByFluxOs: false, updatedAt: 9000,
+        },
+      ];
+
+      await prepState.prepareCollection();
+
+      const merged = upserts[0].set;
+      expect(merged.volumeImagePath).to.equal('/mnt/old.img');
+      expect(merged.volumeImageRemovedByFluxOs, 'an image FluxOS deleted would read as tampering').to.equal(true);
     });
 
     it('keeps a stamped image over a later twin that names none', async () => {

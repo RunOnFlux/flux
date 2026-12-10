@@ -3,6 +3,7 @@ import { controlFetch } from './control-fetch.js';
 import { EventSource } from 'eventsource';
 import { getSubnetConfig } from './subnet-config.js';
 import { infraDeathError, offInfraDeath, onInfraDeath } from './infra-death.js';
+import { dbClient } from './db-client.js';
 
 export function nodeClient(nodeNum) {
   // Not constants: a node's address can change, and a client bound to where the
@@ -199,6 +200,14 @@ export function nodeClient(nodeNum) {
         // answer once its location record could be read
         'boot:appUnconfirmed',
         'boot:appConfirmed',
+        // an app boot kept whose location record lapsed before this node announced it
+        'boot:keptAppLapsed',
+        'boot:removalPastDeadline',
+        // this node's address, learned and lost
+        'ownAddress:known',
+        'ownAddress:lost',
+        // what an announcement names, and the installed apps it leaves out
+        'app:snapshot',
         'confirmation:changed',
         'daemon:polled',
         'daemon:rpcAvailable',
@@ -257,8 +266,10 @@ export function nodeClient(nodeNum) {
         'fileoperation:imageAcquired',
         'fileoperation:imageDiscarded',
         'imageUpdate:checked',
-        'imageUpdate:redeployTriggered',
-        'imageUpdate:redeployComplete',
+        'imageUpdate:imageUnchanged',
+        'imageUpdate:redeployed',
+        'imageUpdate:redeployNotStarted',
+        'imageUpdate:redeployFailed',
         // The port test's own findings. Not deferrals - the spawner publishes
         // those - but the evidence behind them: which port, and which peers read
         // it. Nothing existing carries that.
@@ -276,6 +287,7 @@ export function nodeClient(nodeNum) {
         'peers:thresholdReached',
         // An Arcane link's handshake, by connection: authenticated, or failed and why
         'peers:linkAuthenticated',
+        'runtimeKey:certified',
         'peers:linkFailed',
         // A node taken out of service for losing its peer set, and given back.
         // dos:changed alone cannot carry this: it fires for every DOS owner, so
@@ -319,11 +331,18 @@ export function nodeClient(nodeNum) {
         'availability:checked',
         // what an availability pass's test mapping came to: { port, mapped, reason }
         'availability:testMapping',
+        // a pass has released its test port: { port }
+        'availability:testReleased',
         // Whether startup verified UPnP on the node's router, and whether that router
         // restarts a lease when a mapping is added again: what the node's own mappings
         // are made with follows from the two.
         'upnp:verified',
         'upnp:leaseRenewal',
+        // an app removed because flux-upnpd reported its port failing for the removal window
+        'upnp:failingAppRemoved',
+        'upnp:changed',
+        // the set of ports flux-upnpd took (PUT /desired): { ports }
+        'upnpd:desiredSent',
         'collision:judged',
         'network:originatorNotListed',
         'syncthing:namesVisible',
@@ -357,6 +376,8 @@ export function nodeClient(nodeNum) {
         'spawner:installFailed',
         // an update the node cannot take, left undone with the app as it is
         'app:updateDeclined',
+        // an update applied in place: the components it added, dropped and replaced
+        'app:updated',
         // a pass of the image reaper, and what it removed, kept and left
         'images:reaped',
         // an attempt stopped by lost readiness, a move, or an install of its app from another route
@@ -424,8 +445,11 @@ export function nodeClient(nodeNum) {
         'giveUp:passEnded',
         'giveUp:turn',
         'giveUp:decisionStale',
+        // a hand-back on an image this node cannot run, and whether its tag still names that build
+        'giveUp:unrunnableImage',
         'giveUp:standDownReleased',
         'residential:decided',
+        'residential:staging',
         // spawner:noCandidates USED to be published here and was not subscribed:
         // it fires on every pass of a fleet whose apps are all at their instance
         // count, roughly every 240ms per node, and subscribing shrank the
@@ -581,6 +605,9 @@ export function nodeClient(nodeNum) {
     get url() { return url; },
     followTo,
     num: nodeNum,
+    // The apps this node holds, answered as /apps/installedapps answers, from its
+    // own table: the route is cached.
+    installedApps: async () => ({ status: 'success', data: await dbClient(nodeNum).localApps() }),
     get,
     getAuthed,
     post,
@@ -622,7 +649,10 @@ export function nodeClient(nodeNum) {
     getExplorerHeight: () => get('/explorer/scannedheight'),
     isExplorerSynced: () => get('/explorer/issynced'),
     getFluxInfo: () => get('/flux/info'),
-    getDOSState: () => get(`/flux/dosstate?_=${Date.now()}`),
+    // What /flux/dosstate answers, read now rather than from the route's cache.
+    getDOSState: async () => ({ status: 'success', data: await getTestState('dos') }),
+    // The node list as this node holds it now, each entry as the daemon lists it.
+    getNodeList: async () => (await getTestState('networkState')).nodes ?? [],
     setDOSState: (dosState, dosMessage, zelidauth) =>
       post('/flux/dosstate', { dosState, dosMessage }, { zelidauth }),
     getAppLocations: (name) => get(`/apps/location/${name}`),
@@ -664,11 +694,10 @@ export function nodeClient(nodeNum) {
     // An owner's start, stop or restart of an app on THIS node - `action` is appstart,
     // appstop or apprestart - answered as { status, headers, data }.
     appControl: (action, appname, zelidauth) => request('GET', `/apps/${action}/${appname}`, { headers: { zelidauth } }),
-    // Redeploy the WHOLE app on this node, reading the spec from the global table
-    // rather than from what is installed - so a spec seeded since the install is
-    // what the redeploy is judged against. Body is drained as text for the same
-    // reason as redeployComponent. force=true is the hard redeploy, which destroys
-    // the app's data on this node.
+    // Redeploy the WHOLE app on this node, at the specification it has installed.
+    // Body is drained as text for the same reason as redeployComponent, and ends
+    // when the redeploy does. force=true is the hard redeploy, which destroys the
+    // app's data on this node.
     redeployApp: async (appname, zelidauth, { force = false } = {}) => {
       const res = await controlFetch(
         `${url}/apps/redeploy/${appname}/${force}/false`,

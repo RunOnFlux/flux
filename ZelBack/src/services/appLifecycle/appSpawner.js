@@ -81,6 +81,7 @@ const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../utils/appSyncEvents')
 const fluxEventBus = require('../utils/fluxEventBus');
 const outboundPathService = require('../outboundPathService');
 const spawnerControl = require('../utils/spawnerControl');
+const upnpd = require('../upnpd');
 
 let appsCountAvailableToInstallOnMyNode = 0;
 
@@ -171,6 +172,13 @@ async function trySpawningGlobalApplication() {
     log.info('Network policy not yet obtained. Global applications will not be installed');
     fluxEventBus.publish('spawner:blocked', { reason: 'policy_not_ready' });
     return installDelay;
+  }
+  // The port test and the install map through the router only on a node that maps through
+  // UPnP, which flux-upnpd says as it starts: until then neither can be done right.
+  if (!upnpd.upnpKnown()) {
+    log.info('Not yet known whether this node maps its ports through UPnP. Global applications wait for it');
+    fluxEventBus.publish('spawner:blocked', { reason: 'upnp_unknown' });
+    await upnpd.whenUpnpKnown();
   }
   const isEnterprise = enterpriseNetwork.getCachedEnterpriseIdentity();
   if (isEnterprise === null) {

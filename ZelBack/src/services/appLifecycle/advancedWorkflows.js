@@ -14,6 +14,7 @@ const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('../daemonService/daemonServiceUtils');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
+const networkStateService = require('../networkStateService');
 const {
   extractIp, extractPort, socketAddressesMatch, ipsMatch,
 } = require('../utils/socketAddressUtils');
@@ -22,11 +23,11 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/addressMoveEvents');
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
+const imageReaper = require('./imageReaper');
 const generalService = require('../generalService');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const hwRequirements = require('../appRequirements/hwRequirements');
-// eslint-disable-next-line no-unused-vars
-const upnpService = require('../upnpService');
+const upnpd = require('../upnpd');
 const {
   localAppsInformation,
   globalAppsInformation,
@@ -50,6 +51,7 @@ const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
+const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
@@ -272,58 +274,6 @@ async function getInstalledAppsFromDb(options = {}) {
       error.code,
     );
   }
-}
-
-/**
- * Ensures that v8+ specs have a compose array.
- * @param {object} appSpecification - App specification.
- * @param {string} context - Calling context.
- */
-function assertV8ComposeArray(appSpecification, context) {
-  if (appSpecification.version >= 8 && !Array.isArray(appSpecification.compose)) {
-    throw new Error(`${context}: Invalid compose for v${appSpecification.version} app ${appSpecification.name}`);
-  }
-}
-
-/**
- * Resolves installed app specs for v8 component structure comparison.
- * @param {object} appSpecifications - New app specifications.
- * @param {object} installedApp - Installed app from local DB.
- * @param {string} context - Calling context.
- * @returns {object|null} Comparable installed app or null.
- */
-function resolveInstalledAppForStructureComparison(appSpecifications, installedApp, context) {
-  if (!installedApp || appSpecifications.version < 8 || installedApp.version < 8) {
-    return null;
-  }
-
-  assertV8ComposeArray(appSpecifications, context);
-
-  // Enterprise app specs cannot be decrypted on non-arcane nodes. Skip comparison there.
-  if ((appSpecifications.enterprise || installedApp.enterprise) && !isArcane) {
-    log.warn(`${context}: Skipping component structure comparison for enterprise app ${appSpecifications.name} on non-arcane node.`);
-    return null;
-  }
-
-  assertV8ComposeArray(installedApp, context);
-  return installedApp;
-}
-
-/**
- * Checks if v8 component structure changed (count or names).
- * @param {object} appSpecifications - New app specifications.
- * @param {object} installedApp - Installed app specifications.
- * @returns {boolean} True when structure changed.
- */
-function hasV8ComponentStructureChange(appSpecifications, installedApp) {
-  const componentCountChanged = appSpecifications.compose.length !== installedApp.compose.length;
-  const oldNames = new Set(installedApp.compose.map((component) => component && component.name).filter(Boolean));
-  const componentNamesChanged = !appSpecifications.compose
-    .map((component) => component && component.name)
-    .filter(Boolean)
-    .every((name) => oldNames.has(name));
-
-  return componentCountChanged || componentNamesChanged;
 }
 
 /**
@@ -606,6 +556,76 @@ async function checkAndRemoveEnterpriseAppsOnNonArcane() {
 // These are now managed through the globalState module
 
 /**
+ * Prepares in a folder what a component's new volume holds: appdata, the
+ * directories and files its other mounts name, every one of them open to any
+ * container user, and for a synced component syncthing's folder marker and the
+ * ignore file its first scan reads.
+ * @param {object} appSpecifications - The component's specification.
+ * @param {string} contentsDir - The folder, which must not exist.
+ * @param {object} res - Response object for streaming
+ * @returns {Promise<void>}
+ */
+async function stageVolumeContents(appSpecifications, contentsDir, res) {
+  const tell = (status) => {
+    log.info({ status });
+    if (res) {
+      res.write(serviceHelper.ensureString({ status }));
+      if (res.flush) res.flush();
+    }
+  };
+  tell('Making application data directories and files...');
+  // eslint-disable-next-line global-require
+  const mountParser = require('../utils/mountParser');
+  const parsedMounts = mountParser.parseContainerData(appSpecifications.containerData);
+  const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
+
+  await execAsRoot('mkdir', ['-p', path.join(contentsDir, 'appdata')]);
+  await execAsRoot('chmod', ['777', contentsDir, path.join(contentsDir, 'appdata')]);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const pathInfo of requiredPaths) {
+    if (pathInfo.name !== 'appdata') {
+      const localPath = path.join(contentsDir, pathInfo.name);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot(pathInfo.isFile ? 'touch' : 'mkdir', pathInfo.isFile ? [localPath] : ['-p', localPath]);
+      // eslint-disable-next-line no-await-in-loop
+      await execAsRoot('chmod', ['777', localPath]);
+    }
+  }
+
+  // Syncthing is configured once for the whole volume, from the primary mount's flags.
+  const primaryFlags = mountParser.getPrimaryFlags(parsedMounts);
+  if (primaryFlags.includes('r') || primaryFlags.includes('g') || primaryFlags.includes('s')) {
+    // The marker is inside the volume, never on the bare mountpoint: it is
+    // syncthing's guard against syncing an unmounted folder.
+    await execAsRoot('mkdir', ['-p', path.join(contentsDir, SYNCTHING_FOLDER_MARKER)]);
+    // Present before the folder is ever handed to syncthing, because its first
+    // scan indexes whatever it finds: an ml: directory populated before the
+    // first converge pass would be replicated once, and unwinding that costs a
+    // db/revert.
+    const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts));
+    await fs.promises.writeFile(path.join(contentsDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
+  }
+  tell('Application data directories and files created');
+}
+
+/**
+ * Opens a volume image's top folder to any container user, as its other
+ * folders are. mke2fs leaves it at its own default whatever the folder it was
+ * filled from.
+ * @param {string} imageFile - The image, not mounted.
+ * @returns {Promise<void>}
+ * @throws when the folder is not open afterwards.
+ */
+async function openVolumeRoot(imageFile) {
+  // debugfs answers 0 whether or not its request took, so the mode is read back.
+  await execAsRoot('debugfs', ['-w', '-R', 'set_inode_field / mode 040777', imageFile]);
+  const stat = await serviceHelper.runCommand('debugfs', { runAsRoot: true, params: ['-R', 'stat /', imageFile], logError: false });
+  if (!/Mode:\s+0?777\b/.test(String(stat.stdout || ''))) {
+    throw new Error(`The top folder of ${imageFile} could not be opened to container users`);
+  }
+}
+
+/**
  * Create app volume with space checking
  * @param {object} appSpecifications - App specifications
  * @param {string} appName - Application name
@@ -685,6 +705,13 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     if (res.flush) res.flush();
   }
 
+  // The image is built whole under its build name, its contents prepared in a
+  // folder beside it and written in as it is formatted, and moved to its own
+  // name once finished: an image under its own name is always a finished one.
+  // Until it is moved and recorded the volume is owed, so a build that stops
+  // anywhere short of that is made again.
+  let unfinishedFile = null;
+  let contentsDir = null;
   try {
     const allocateSpace = {
       status: 'Allocating space...',
@@ -702,6 +729,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       await execAsRoot('mkdir', ['-p', appVolumesPath]);
       volumeFile = path.join(appVolumesPath, `${appId}FLUXFSVOL`);
     }
+    unfinishedFile = volumeService.unfinishedImagePath(volumeFile);
+    contentsDir = volumeService.stagedContentsPath(volumeFile);
 
     // A volume being created is by definition not synced, so any surviving
     // receiveOnlySyncthingAppsCache entry for this component describes a dead
@@ -720,7 +749,18 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // replaced and can win the election for a volume that is about to be empty.
     folderStates.recreated(appId);
     globalState.seedMarks.delete(appId);
-    await execAsRoot('fallocate', ['-l', `${appSpecifications.hdd}G`, volumeFile]);
+    // An owed volume holds no data: an image under its name - one moved into
+    // place and not yet recorded - is FluxOS's own, and is made again.
+    if (await appsRuntimeState.isVolumeOwed(appId)) {
+      const leftover = await volumeService.getVolumeFilePath(appId);
+      if (leftover.path && !(await volumeService.isPathMounted(path.join(appsFolder, appId)))) {
+        await execAsRoot('rm', ['-f', leftover.path]);
+      }
+    }
+    await appsRuntimeState.setVolumeOwed(appId);
+    await volumeService.removeUnfinishedVolume(appId);
+    await execAsRoot('rm', ['-rf', unfinishedFile, contentsDir]);
+    await execAsRoot('fallocate', ['-l', `${appSpecifications.hdd}G`, unfinishedFile]);
     const allocateSpace2 = {
       status: 'Space allocated',
     };
@@ -729,6 +769,8 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(allocateSpace2));
       if (res.flush) res.flush();
     }
+
+    await stageVolumeContents(appSpecifications, contentsDir, res);
 
     const makeFilesystem = {
       status: 'Creating filesystem...',
@@ -743,10 +785,10 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
     // image up instead of searching the disks for a filename, and what lets it
     // tell this image from a file somebody else left under the same name.
     const volumeFsUuid = crypto.randomUUID();
-    await execAsRoot('mke2fs', ['-t', 'ext4', '-U', volumeFsUuid, volumeFile]);
-    await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
-    // an unfinished restore describes the data on the volume this one replaces
-    if (await appsRuntimeState.isRestoreUnfinished(appId)) await appsRuntimeState.setRestoreUnfinished(appId, false);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_FORMAT, appName);
+    await execAsRoot('mke2fs', ['-t', 'ext4', '-U', volumeFsUuid, '-d', contentsDir, unfinishedFile]);
+    await openVolumeRoot(unfinishedFile);
+    await execAsRoot('rm', ['-rf', contentsDir]);
     const makeFilesystem2 = {
       status: 'Filesystem created',
     };
@@ -755,6 +797,13 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(makeFilesystem2));
       if (res.flush) res.flush();
     }
+
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_COMMIT, appName);
+    await execAsRoot('mv', ['-f', unfinishedFile, volumeFile]);
+    unfinishedFile = null;
+    await volumeService.recordNewVolumeImage(appId, volumeFile, volumeFsUuid);
+    // an unfinished restore describes the data on the volume this one replaces
+    if (await appsRuntimeState.isRestoreUnfinished(appId)) await appsRuntimeState.setRestoreUnfinished(appId, false);
 
     const makeDirectory = {
       status: 'Making directory...',
@@ -796,6 +845,7 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       res.write(serviceHelper.ensureString(mountingStatus));
       if (res.flush) res.flush();
     }
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.VOLUME_BEFORE_MOUNT, appName);
     const mounted = await serviceHelper.runCommand('mount', {
       runAsRoot: true, hostMountNamespace: true, params: ['-o', APP_VOLUME_MOUNT_OPTIONS, volumeFile, appDir],
     });
@@ -810,238 +860,18 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
       if (res.flush) res.flush();
     }
 
-    // Create the appdata directory first (required for all apps)
-    const makeAppDataDir = {
-      status: 'Creating appdata directory...',
-    };
-    log.info(makeAppDataDir);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeAppDataDir));
-      if (res.flush) res.flush();
-    }
-    await execAsRoot('mkdir', ['-p', path.join(appDir, 'appdata')]);
-    const makeAppDataDir2 = {
-      status: 'Appdata directory created',
-    };
-    log.info(makeAppDataDir2);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeAppDataDir2));
-      if (res.flush) res.flush();
-    }
-
-    const makeDirectoryB = {
-      status: 'Making application data directories and files...',
-    };
-    log.info(makeDirectoryB);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectoryB));
-      if (res.flush) res.flush();
-    }
-
-    // Parse containerData to get all required local paths
-    // eslint-disable-next-line global-require
-    const mountParser = require('../utils/mountParser');
-    let parsedMounts;
-    try {
-      parsedMounts = mountParser.parseContainerData(appSpecifications.containerData);
-    } catch (error) {
-      log.error(`Failed to parse containerData: ${error.message}`);
-      throw error;
-    }
-
-    const requiredPaths = mountParser.getRequiredLocalPaths(parsedMounts);
-    log.info(`Creating ${requiredPaths.length} local path(s) for ${appId}`);
-
-    // Create all required directories and files (appdata and additional mounts at same level)
-    // eslint-disable-next-line no-restricted-syntax
-    for (const pathInfo of requiredPaths) {
-      // Skip appdata itself as it's already created above
-      if (pathInfo.name === 'appdata') {
-        continue; // eslint-disable-line no-continue
-      }
-
-      if (pathInfo.isFile) {
-        // For file mounts, create file directly with 777 permissions
-        // This allows any container user to write to the file
-        // File will be bind-mounted directly to the container
-
-        const createFileStatus = {
-          status: `Creating file mount: ${pathInfo.name}...`,
-        };
-        log.info(createFileStatus);
-        if (res) {
-          res.write(serviceHelper.ensureString(createFileStatus));
-          if (res.flush) res.flush();
-        }
-
-        // Create file directly at same level as appdata with 777 permissions
-        const filePath = path.join(appDir, pathInfo.name);
-        // eslint-disable-next-line no-await-in-loop
-        await execAsRoot('touch', [filePath]);
-        // eslint-disable-next-line no-await-in-loop
-        await execAsRoot('chmod', ['777', filePath]);
-
-        log.info(`File mount created with 777 permissions: ${pathInfo.name}`);
-
-        const createFileStatus2 = {
-          status: `File mount created: ${pathInfo.name}`,
-        };
-        log.info(createFileStatus2);
-        if (res) {
-          res.write(serviceHelper.ensureString(createFileStatus2));
-          if (res.flush) res.flush();
-        }
-      } else {
-        // Create a directory at same level as appdata
-        const createDirStatus = {
-          status: `Creating directory: ${pathInfo.name}...`,
-        };
-        log.info(createDirStatus);
-        if (res) {
-          res.write(serviceHelper.ensureString(createDirStatus));
-          if (res.flush) res.flush();
-        }
-        // eslint-disable-next-line no-await-in-loop
-        await execAsRoot('mkdir', ['-p', path.join(appDir, pathInfo.name)]);
-        const createDirStatus2 = {
-          status: `Directory created: ${pathInfo.name}`,
-        };
-        log.info(createDirStatus2);
-        if (res) {
-          res.write(serviceHelper.ensureString(createDirStatus2));
-          if (res.flush) res.flush();
-        }
-      }
-    }
-
-    const makeDirectoryB2 = {
-      status: 'Application data directories and files created',
-    };
-    log.info(makeDirectoryB2);
-    if (res) {
-      res.write(serviceHelper.ensureString(makeDirectoryB2));
-      if (res.flush) res.flush();
-    }
-
-    const permissionsDirectory = {
-      status: 'Adjusting permissions...',
-    };
-    log.info(permissionsDirectory);
-    if (res) {
-      res.write(serviceHelper.ensureString(permissionsDirectory));
-      if (res.flush) res.flush();
-    }
-    await execAsRoot('chmod', ['777', appDir]);
-    await execAsRoot('chmod', ['777', path.join(appDir, 'appdata')]);
-
-    // Set permissions for all created paths (appdata and additional mounts at same level)
-    // eslint-disable-next-line no-restricted-syntax
-    for (const pathInfo of requiredPaths) {
-      // Skip appdata itself as it's already handled above
-      if (pathInfo.name === 'appdata') {
-        continue; // eslint-disable-line no-continue
-      }
-      // eslint-disable-next-line no-await-in-loop
-      await execAsRoot('chmod', ['777', path.join(appDir, pathInfo.name)]);
-    }
-    const permissionsDirectory2 = {
-      status: 'Permissions adjusted',
-    };
-    log.info(permissionsDirectory2);
-    if (res) {
-      res.write(serviceHelper.ensureString(permissionsDirectory2));
-      if (res.flush) res.flush();
-    }
-
-    // Check if primary mount has syncthing flags (r:, g:, or s:)
-    // Syncthing is configured ONCE for the entire appdata folder based on primary mount flags only
-    const primaryFlags = mountParser.getPrimaryFlags(parsedMounts);
-    const hasSyncthingFlag = primaryFlags.includes('r') || primaryFlags.includes('g') || primaryFlags.includes('s');
-
-    if (hasSyncthingFlag) {
-      const stFolderCreation = {
-        status: 'Creating .stfolder for syncthing...',
-      };
-      log.info(stFolderCreation);
-      if (res) {
-        res.write(serviceHelper.ensureString(stFolderCreation));
-        if (res.flush) res.flush();
-      }
-      // Create .stfolder in parent directory for syncthing (not inside appdata).
-      // The marker lives INSIDE the mounted volume, never on the bare
-      // mountpoint - it is syncthing's own guard against syncing an unmounted
-      // dir, and the immutable bare mountpoint guarantees it can never be
-      // recreated there.
-      await execAsRoot('mkdir', ['-p', path.join(appDir, SYNCTHING_FOLDER_MARKER)]);
-      const stFolderCreation2 = {
-        status: '.stfolder created',
-      };
-      log.info(stFolderCreation2);
-      if (res) {
-        res.write(serviceHelper.ensureString(stFolderCreation2));
-        if (res.flush) res.flush();
-      }
-
-      // Create .stignore with the FluxOS policy lines - what keeps backup and
-      // an operation's staging off the network - plus the directories this spec
-      // declared local with ml: (in parent directory; the app dir is 777 by now
-      // so no elevation is needed).
-      //
-      // Written HERE, before the folder is ever handed to syncthing, because the
-      // first scan indexes whatever it finds: an ml: directory populated between
-      // registration and the first converge pass would be replicated once before
-      // any later ignore could stop it, and unwinding that costs a db/revert.
-      const ignoreLines = syncthingIgnoreLines(mountParser.unsyncedSubdirsOf(parsedMounts));
-      await fs.promises.writeFile(path.join(appDir, SYNCTHING_IGNORE_FILE), `${ignoreLines.join('\n')}\n`);
-      const stiFileCreation = {
-        status: '.stignore created',
-      };
-      log.info(stiFileCreation);
-      if (res) {
-        res.write(serviceHelper.ensureString(stiFileCreation));
-        if (res.flush) res.flush();
-      }
-    }
-
     // No @reboot crontab entry: remounting after reboot is owned by FluxOS
     // itself (startup mount pass + reconciler), which re-asserts the mount as
     // desired state instead of depending on an unreconciled crontab line.
     const message = messageHelper.createSuccessMessage('Flux App volume creation completed.');
     return message;
   } catch (error) {
-    clearInterval(global.allocationInterval);
-    clearInterval(global.verificationInterval);
-    // delete allocation, then uninstall as cron may not have been set
-    const cleaningRemoval = {
-      status: 'ERROR OCCURED: Pre-removal cleaning...',
-    };
-    log.info(cleaningRemoval);
-    if (res) {
-      res.write(serviceHelper.ensureString(cleaningRemoval));
-      if (res.flush) res.flush();
-    }
-    const appDir = path.join(appsFolder, appId);
-    // Unmount the volume if it's mounted (failure = was not mounted, fine)
-    const unmount = await serviceHelper.runCommand('umount', {
-      runAsRoot: true, hostMountNamespace: true, params: [appDir], logError: false,
-    });
-    if (unmount.error) {
-      log.warn('Volume not mounted or already unmounted during cleanup');
-    }
-    const volumeFile = useThisVolume.mount === '/'
-      ? path.join(appVolumesPath, `${appId}FLUXFSVOL`)
-      : path.join(useThisVolume.mount, `${appId}FLUXFSVOL`);
-    await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', volumeFile] });
-    // clear the immutable flag set before mounting, or the removal fails
-    await serviceHelper.runCommand('chattr', { runAsRoot: true, params: ['-i', appDir], logError: false });
-    await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', appDir] });
-    const aloocationRemoval2 = {
-      status: 'Pre-removal cleaning completed. Forcing removal.',
-    };
-    log.info(aloocationRemoval2);
-    if (res) {
-      res.write(serviceHelper.ensureString(aloocationRemoval2));
-      if (res.flush) res.flush();
+    // Only what was not finished is removed. A volume moved to its own name is
+    // the component's, and the reconciler mounts it.
+    const unfinished = [unfinishedFile, contentsDir].filter(Boolean);
+    if (unfinished.length) {
+      const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', ...unfinished], logError: false });
+      if (removed.error) log.warn(`createAppVolume - ${appId}'s unfinished volume could not be removed: ${removed.error.message}`);
     }
     throw error;
   }
@@ -1057,12 +887,16 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
  * @param {number} tier The node's tier, which picks each component's resources.
  * @param {object} [res] A response stream the caller holds.
  * @param {AbortSignal} [signal] The holding operation's signal.
- * @returns {Promise<void>}
+ * @param {object} [options]
+ * @param {boolean} [options.imagesPulled] Every image is verified and on the node
+ *   already, so none is pulled again.
+ * @returns {Promise<boolean>} Whether it started every container it created.
  */
-async function createContainersSoft(specificationsToInstall, appName, isComponent, appSpecifications, tier, res, signal) {
+async function createContainersSoft(specificationsToInstall, appName, isComponent, appSpecifications, tier, res, signal, { imagesPulled = false } = {}) {
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
   if (specificationsToInstall.version >= 4) { // version is undefined for component
+    const started = [];
     // eslint-disable-next-line no-restricted-syntax
     for (const appComponentSpecs of specificationsToInstall.compose) {
       const hddTier = `hdd${tier}`;
@@ -1072,11 +906,11 @@ async function createContainersSoft(specificationsToInstall, appName, isComponen
       appComponentSpecs.ram = appComponentSpecs[ramTier] || appComponentSpecs.ram;
       appComponentSpecs.hdd = appComponentSpecs[hddTier] || appComponentSpecs.hdd;
       // eslint-disable-next-line no-await-in-loop
-      await appInstaller.installApplicationSoft(appComponentSpecs, appName, true, res, appSpecifications, { signal });
+      started.push(await appInstaller.installApplicationSoft(appComponentSpecs, appName, true, res, appSpecifications, { signal, imagePulled: imagesPulled }));
     }
-    return;
+    return started.every(Boolean);
   }
-  await appInstaller.installApplicationSoft(specificationsToInstall, appName, isComponent, res, appSpecifications, { signal });
+  return appInstaller.installApplicationSoft(specificationsToInstall, appName, isComponent, res, appSpecifications, { signal, imagePulled: imagesPulled });
 }
 
 /**
@@ -1107,9 +941,10 @@ async function handToReconciler(appSpecs, componentName = null) {
  * @param {object} res Response.
  * @param {object} [options]
  * @param {object} [options.parent] The operation this install is a step of.
+ * @param {boolean} [options.imagePulled] The caller has verified and pulled the image already.
  * @returns {Promise<string>} One of InstallOutcome.
  */
-async function softInstallComponent(appSpecs, componentSpecs, res, { parent = null } = {}) {
+async function softInstallComponent(appSpecs, componentSpecs, res, { parent = null, imagePulled = false } = {}) {
   await fluxosTrial.settled();
   const tell = (message) => {
     if (res) {
@@ -1151,9 +986,12 @@ async function softInstallComponent(appSpecs, componentSpecs, res, { parent = nu
     component.cpu = component[`cpu${tier}`] || component.cpu;
     component.ram = component[`ram${tier}`] || component.ram;
     component.hdd = component[`hdd${tier}`] || component.hdd;
-    await createContainersSoft(component, appSpecs.name, true, appSpecs, tier, res, parent?.signal);
+    const started = await createContainersSoft(component, appSpecs.name, true, appSpecs, tier, res, parent?.signal, { imagesPulled: imagePulled });
 
-    const successStatus = messageHelper.createSuccessMessage(`Flux App component ${fullComponentName} successfully installed and launched`);
+    // "launched" only when its container was started here; the line above says what starts it otherwise
+    const successStatus = messageHelper.createSuccessMessage(started
+      ? `Flux App component ${fullComponentName} successfully installed and launched`
+      : `Flux App component ${fullComponentName} successfully installed`);
     log.info(successStatus);
     // Written, not closed: every caller is mid-stream on a response its own
     // endpoint opened.
@@ -1189,7 +1027,7 @@ async function softUninstallComposedApp(appSpecifications, appName, res) {
 
   // Uninstall all components in reverse order
   // eslint-disable-next-line no-restricted-syntax
-  for (const appComposedComponent of appSpecifications.compose.reverse()) {
+  for (const appComposedComponent of [...appSpecifications.compose].reverse()) {
     const appId = dockerService.getAppIdentifier(`${appComposedComponent.name}_${appSpecifications.name}`);
     // eslint-disable-next-line no-await-in-loop
     await appUninstaller.softUninstallComponent(appName, appId, appComposedComponent, res, stopAppMonitoring);
@@ -1319,7 +1157,9 @@ async function reserveForRedeploy(appSpecs) {
 /**
  * Sends a redeploy of the app to its manager: it runs now when the app is free,
  * or once the operation holding the app ends; a removal stops it at its next
- * step. A refused or stopped redeploy is told to the caller and ends here.
+ * step. A refused or stopped redeploy is told to the caller and ends here. Once
+ * it no longer holds the app, the images its containers ran when it began go to
+ * the image reaper, which removes those nothing wants.
  * @param {string} appName
  * @param {object} res - Response object, told while the redeploy waits
  * @param {function(object): Promise<*>} redeploy - The redeploy, given its operation
@@ -1337,8 +1177,13 @@ async function redeployingApp(appName, res, redeploy, { parent = null, wait = tr
       if (res.flush) res.flush();
     }
   };
+  let replaced = [];
+  async function replacing(op) {
+    replaced = await imageIdsOf(appName);
+    return redeploy(op);
+  }
   try {
-    await operationRegistry.submit(appName, 'redeploy', redeploy, {
+    await operationRegistry.submit(appName, 'redeploy', replacing, {
       parent,
       wait,
       owner: 'redeploy',
@@ -1358,21 +1203,179 @@ async function redeployingApp(appName, res, redeploy, { parent = null, wait = tr
       return false;
     }
     throw error;
+  } finally {
+    // a step of another operation leaves this to the operation it is a step of
+    if (!parent && replaced.length) {
+      await imageReaper.reclaimImages(replaced, { cause: 'redeploy', report: (message) => log.info(`imageReaper - ${message}`) })
+        .catch((error) => log.error(`imageReaper - ${error.message}`));
+    }
   }
 }
 
 /**
- * Soft redeploy: the app's containers replaced in place, at appSpecs, on the
- * volumes they have. The app stays installed throughout: its row describes it at
- * every step, and holds appSpecs once the old containers are down.
- * @param {object} appSpecs - App specifications
- * @param {object} res - Response object
+ * The ids of the images the app's containers run.
+ * @param {string} appName
+ * @returns {Promise<string[]>}
  */
-async function softRedeploy(appSpecs, res, { parent = null, wait = true } = {}) {
-  return redeployingApp(appSpecs.name, res, (op) => softRedeployApp(appSpecs, res, op), { parent, wait });
+async function imageIdsOf(appName) {
+  const containers = await dockerService.getAppContainerObjects(appName).catch((error) => {
+    log.warn(`${appName}: its containers could not be listed, so the images a redeploy replaces are left to the image reaper's pass: ${error.message}`);
+    return [];
+  });
+  return [...new Set(containers.map((container) => container.ImageID).filter(Boolean))];
 }
 
-async function softRedeployApp(appSpecs, res, op) {
+/**
+ * What a soft redeploy did.
+ */
+const SoftRedeployOutcome = Object.freeze({
+  REDEPLOYED: 'redeployed',
+  // every component already runs the image its tag names; nothing was taken down
+  UNCHANGED: 'unchanged',
+  // the app is as it was: not this node's to rebuild now, or a step before the
+  // teardown failed
+  NOT_STARTED: 'notStarted',
+  // a step after the teardown failed; the reconciler converges the app from its row
+  FAILED: 'failed',
+});
+
+/**
+ * The app's containers as the installer takes them: one per compose entry, or the
+ * app itself below version 4.
+ * @param {object} appSpecs
+ * @returns {Array<{specs: object, isComponent: boolean, containerName: string}>}
+ */
+function containersOf(appSpecs) {
+  if (appSpecs.version >= 4) {
+    return appSpecs.compose.map((component) => ({
+      specs: component,
+      isComponent: true,
+      containerName: dockerService.getAppIdentifier(`${component.name}_${appSpecs.name}`),
+    }));
+  }
+  return [{ specs: appSpecs, isComponent: false, containerName: dockerService.getAppIdentifier(appSpecs.name) }];
+}
+
+/**
+ * Verifies and pulls every image the app's specification names.
+ * @param {object} appSpecs
+ * @param {object} [res]
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<void>}
+ */
+async function pullAppImages(appSpecs, res, signal) {
+  // eslint-disable-next-line global-require
+  const appInstaller = require('./appInstaller');
+  // eslint-disable-next-line no-restricted-syntax
+  for (const { specs, isComponent } of containersOf(appSpecs)) {
+    operationRegistry.throwIfPreempted(signal);
+    // eslint-disable-next-line no-await-in-loop
+    await appInstaller.verifyAndPullImage(specs, appSpecs.name, isComponent, res, appSpecs, { signal });
+  }
+}
+
+/**
+ * Whether every container of the app runs the image its tag names on this node.
+ * A container docker does not have is not running it. Rejects when docker does
+ * not say, so nothing is taken down on a comparison that was never made.
+ * @param {object} appSpecs
+ * @returns {Promise<boolean>}
+ */
+async function runsTaggedImages(appSpecs) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const { specs, containerName } of containersOf(appSpecs)) {
+    let match;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      match = await dockerService.containerImageMatch(containerName, specs.repotag);
+    } catch (error) {
+      if (!dockerService.isContainerNotFound(error)) {
+        throw new Error(`${containerName} could not be compared with ${specs.repotag}: ${error.message}`);
+      }
+      match = null;
+    }
+    if (match !== dockerService.ImageMatch.SAME) return false;
+  }
+  return true;
+}
+
+/**
+ * The app's installed specification, decrypted, or null when this node does not
+ * hold the app. Its hash and height are the row's: a redeploy that writes the row
+ * writes them back. For this node's own use only: it is never answered to a
+ * caller, and an enterprise app's row is written without its secrets.
+ * @param {string} appName
+ * @returns {Promise<object|null>}
+ */
+async function installedSpecification(appName) {
+  const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const stored = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!stored) return null;
+  const decrypted = await checkAndDecryptAppSpecs(stored);
+  // the decrypted blob carries its fields as the owner's client sent them
+  if (!(decrypted.version >= 8 && decrypted.enterprise)) return decrypted;
+  const { hash, height } = decrypted;
+  return { ...specificationFormatter(decrypted), hash, height };
+}
+
+/**
+ * Runs a redeploy of the app as it is installed: its installed specification is
+ * read once the redeploy holds the app. A redeploy never changes the app's
+ * specification; an update does that.
+ * @param {string} appName
+ * @param {object} res - Response object
+ * @param {function(object, object): Promise<*>} redeploy - Given the installed specification and the operation
+ * @param {object} options - As redeployingApp takes them
+ * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
+ */
+function redeployingInstalledApp(appName, res, redeploy, options) {
+  return redeployingApp(appName, res, async (op) => {
+    const appSpecs = await installedSpecification(appName);
+    if (!appSpecs) throw new Error(`Flux App ${appName} is not installed on this node`);
+    return redeploy(appSpecs, op);
+  }, options);
+}
+
+/**
+ * Soft redeploy: the app's containers replaced in place, at its installed
+ * specification, on the volumes they have. The app stays installed throughout.
+ * @param {string} appName
+ * @param {object} res - Response object
+ * @param {object} [options]
+ * @param {object} [options.parent] - The operation this redeploy is a step of
+ * @param {boolean} [options.wait] - As redeployingApp takes it
+ * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
+ */
+async function softRedeploy(appName, res, { parent = null, wait = true } = {}) {
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => softRedeployApp(appSpecs, res, op), { parent, wait });
+}
+
+/**
+ * A soft redeploy onto the images the app's tags name now: the app is taken down
+ * only when one of them is not the image its container runs. Refused while
+ * another operation holds the app.
+ * @param {string} appName
+ * @returns {Promise<string|null>} One of SoftRedeployOutcome, or null when refused or stopped.
+ */
+async function softRedeployOntoTaggedImages(appName) {
+  let outcome = null;
+  async function redeploy(appSpecs, op) {
+    outcome = await softRedeployApp(appSpecs, null, op, { onlyIfImagesChanged: true });
+  }
+  if (!await redeployingInstalledApp(appName, null, redeploy, { wait: false })) return null;
+  return outcome;
+}
+
+/**
+ * @param {object} appSpecs The app's installed specification, decrypted.
+ * @param {object} [res]
+ * @param {object} op The redeploy operation holding the app.
+ * @param {object} [options]
+ * @param {boolean} [options.onlyIfImagesChanged] Leave the app running when every
+ *   container already runs the image its tag names once the images are pulled.
+ * @returns {Promise<string>} One of SoftRedeployOutcome.
+ */
+async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false } = {}) {
   const tell = (message) => {
     if (res) {
       res.write(serviceHelper.ensureString(message));
@@ -1384,75 +1387,46 @@ async function softRedeployApp(appSpecs, res, op) {
   // left is the reconciler's to converge from that row.
   let tornDown = false;
   try {
-    if (!await mayTearDownToRebuild(appSpecs, res, op)) return;
+    if (!await mayTearDownToRebuild(appSpecs, res, op)) return SoftRedeployOutcome.NOT_STARTED;
     await reserveForRedeploy(appSpecs);
 
-    // Check if component structure changed for version 8+ apps.
-    if (appSpecs.version >= 8) {
-      const installedAppsRes = await getInstalledAppsFromDb({ decryptApps: true });
-      if (installedAppsRes.status === 'success') {
-        const installedApp = installedAppsRes.data.find((app) => app.name === appSpecs.name);
-        const installedAppForComparison = resolveInstalledAppForStructureComparison(
-          appSpecs,
-          installedApp,
-          'softRedeploy',
-        );
-
-        if (installedAppForComparison && hasV8ComponentStructureChange(appSpecs, installedAppForComparison)) {
-          log.warn(`Soft redeploy requested for ${appSpecs.name}, but component structure changed.`);
-          log.warn(`Component count: ${installedAppForComparison.compose.length} -> ${appSpecs.compose.length}`);
-          log.warn('Automatically escalating to hard redeploy for component structure safety.');
-          const escalationMessage = messageHelper.createWarningMessage(
-            `Component structure changed for v${appSpecs.version} app. Escalating to hard redeploy for safety.`,
-          );
-          if (res) {
-            res.write(serviceHelper.ensureString(escalationMessage));
-            if (res.flush) res.flush();
-          }
-          // Call hardRedeploy instead
-          // eslint-disable-next-line no-use-before-define
-          await hardRedeploy(appSpecs, res, { parent: op });
-          return;
-        }
-      }
-    }
     log.info('Starting softRedeploy');
     await fluxosTrial.settled();
     const tier = await generalService.nodeTier();
-    const dbopen = dbHelper.databaseConnection();
-    const appsDatabase = dbopen.db(config.database.appslocal.database);
-    const appsQuery = { name: appSpecs.name };
-    const stored = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, appsQuery, {});
-    if (!stored) throw new Error(`Flux App ${appSpecs.name} not found`);
-    const installed = specificationFormatter(await checkAndDecryptAppSpecs(stored));
 
     // eslint-disable-next-line global-require
     const appInstaller = require('./appInstaller');
     await appInstaller.checkAppRequirements(appSpecs, false, false, false, { replacing: appSpecs.name });
     await appNetworkLinker.checkAppNetworkRequirements(appSpecs);
 
-    // The app is replaced in place: its containers come down and go up again
-    // around one write of its row, which never stops describing it.
+    // Every image is on the node before the app comes down: one that cannot be
+    // had leaves the app as it was, and the app is down only to be swapped.
+    await pullAppImages(appSpecs, res, op.signal);
+    if (onlyIfImagesChanged && await runsTaggedImages(appSpecs)) {
+      log.info(`${appSpecs.name} already runs the images its tags name; nothing redeployed`);
+      return SoftRedeployOutcome.UNCHANGED;
+    }
+
+    // The app is replaced in place: its containers come down and go up again,
+    // and its row describes it throughout.
     tornDown = true;
-    if (installed.version >= 4) {
-      await softUninstallComposedApp(installed, appSpecs.name, res);
+    if (appSpecs.version >= 4) {
+      await softUninstallComposedApp(appSpecs, appSpecs.name, res);
     } else {
-      await softUninstallSimpleApp(installed, appSpecs.name, dockerService.getAppIdentifier(appSpecs.name), res);
+      await softUninstallSimpleApp(appSpecs, appSpecs.name, dockerService.getAppIdentifier(appSpecs.name), res);
     }
     const appRedeployResponse = messageHelper.createSuccessMessage('Application softly removed. Awaiting installation...');
     log.info(appRedeployResponse);
     tell(appRedeployResponse);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appSpecs.name);
 
-    await dbHelper.replaceOneInDatabase(appsDatabase, localAppsInformation, appsQuery, withoutEnterpriseSecrets([appSpecs])[0]);
-    // a folder the new specification adds has not been looked at; one it keeps
-    // keeps its state
-    folderStates.installed(appSpecs);
     await appInstaller.ensureAppDockerNetwork(appSpecs.name, res);
-    await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal);
+    await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal, { imagesPulled: true });
     await appNetworkLinker.reconnectLinkedApps(appSpecs.name);
 
     log.info('Application softly redeployed');
     fluxEventBus.publish('app:softRedeployed', { name: appSpecs.name, outcome: InstallOutcome.INSTALLED });
+    return SoftRedeployOutcome.REDEPLOYED;
   } catch (error) {
     log.info('Error on softRedeploy');
     log.error(error);
@@ -1463,7 +1437,7 @@ async function softRedeployApp(appSpecs, res, op) {
       );
       log.warn(notStarted);
       tell(notStarted);
-      return;
+      return SoftRedeployOutcome.NOT_STARTED;
     }
     // Never removed for it: the row describes the app, and the reconciler
     // recreates from it what the redeploy did not, or removes the app by its own
@@ -1476,15 +1450,22 @@ async function softRedeployApp(appSpecs, res, op) {
     fluxEventBus.publish('app:softRedeployed', { name: appSpecs.name, outcome: InstallOutcome.FAILED });
     const componentIds = await appReconciler.componentIdsOf([appSpecs]).catch(() => []);
     componentIds.forEach((identifier) => appReconciler.enqueue(identifier));
+    return SoftRedeployOutcome.FAILED;
   }
 }
+
 /**
- * Hard redeploy - removes and reinstalls app locally (hard)
- * @param {object} appSpecs - App specifications
+ * Hard redeploy: the app removed and installed again, at its installed
+ * specification, on new volumes.
+ * @param {string} appName
  * @param {object} res - Response object
+ * @param {object} [options]
+ * @param {object} [options.parent] - The operation this redeploy is a step of
+ * @param {boolean} [options.wait] - As redeployingApp takes it
+ * @returns {Promise<boolean>} Whether the redeploy ran; false when refused or stopped.
  */
-async function hardRedeploy(appSpecs, res, { parent = null, wait = true } = {}) {
-  return redeployingApp(appSpecs.name, res, (op) => hardRedeployApp(appSpecs, res, op), { parent, wait });
+async function hardRedeploy(appName, res, { parent = null, wait = true } = {}) {
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => hardRedeployApp(appSpecs, res, op), { parent, wait });
 }
 
 async function hardRedeployApp(appSpecs, res, op) {
@@ -1494,9 +1475,9 @@ async function hardRedeployApp(appSpecs, res, op) {
     log.warn(`REMOVAL REASON: Hard redeploy initiated - ${appSpecs.name} being removed as part of hard redeploy process (hardRedeploy)`);
     const outcome = await appRebuild.rebuildApp(appSpecs, res, { parent: op });
     if (outcome !== InstallOutcome.INSTALLED) {
-      const notReinstalled = messageHelper.createErrorMessage(
-        `Application ${appSpecs.name} was not reinstalled (${outcome})`,
-      );
+      const notReinstalled = messageHelper.createErrorMessage(outcome === InstallOutcome.DEFERRED
+        ? `Application ${appSpecs.name} was not redeployed: the node is not ready to install yet, and the app is left as it is. Try again shortly.`
+        : `Application ${appSpecs.name} was not reinstalled (${outcome})`);
       log.warn(notReinstalled);
       if (res) {
         res.write(serviceHelper.ensureString(notReinstalled));
@@ -1527,28 +1508,18 @@ async function hardRedeployApp(appSpecs, res, op) {
  * @param {object} res - Response object
  */
 async function softRedeployComponent(appName, componentName, res) {
-  return redeployingApp(appName, res, (op) => softRedeployOneComponent(appName, componentName, res, op));
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => softRedeployOneComponent(appSpecs, componentName, res, op));
 }
 
-async function softRedeployOneComponent(appName, componentName, res, op) {
+async function softRedeployOneComponent(appSpecifications, componentName, res, op) {
   // eslint-disable-next-line global-require
   const appUninstaller = require('./appUninstaller');
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
+  const appName = appSpecifications.name;
 
   try {
     log.info(`Starting soft redeploy of component ${componentName} from app ${appName}`);
-
-    // Get app specifications
-    let appSpecifications = await getStrictApplicationSpecifications(appName);
-    if (!appSpecifications) {
-      throw new Error(`Application ${appName} not found`);
-    }
-
-    // Decrypt enterprise apps before accessing compose
-    if (appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-    }
 
     // Asked of the whole app, and answered by handing back the whole app: a spec
     // pinned to other nodes does not belong here one component at a time.
@@ -1572,6 +1543,9 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
 
     // Checked before the component comes down: one this node cannot take keeps running.
     await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name });
+    // Its image is on the node before it comes down: one that cannot be had leaves
+    // it running, and it is down only to be swapped.
+    await appInstaller.verifyAndPullImage(componentSpec, appName, true, res, appSpecifications, { signal: op.signal });
 
     // Whether softUninstallComponent ran to completion. False means the removal
     // did not FINISH, which is not the same as "it never started" - and it is the
@@ -1598,6 +1572,7 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
       // sampling a container that was gone.
       await appUninstaller.softUninstallComponent(appName, componentAppId, componentSpec, res, stopAppMonitoring);
       componentRemoved = true;
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} softly removed. Awaiting installation...`);
       log.info(appRedeployResponse);
@@ -1610,7 +1585,7 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
 
       // Register component
       log.warn(`Continuing Soft Redeployment of component ${fullComponentName}...`);
-      const outcome = await softInstallComponent(appSpecifications, componentSpec, res, { parent: op });
+      const outcome = await softInstallComponent(appSpecifications, componentSpec, res, { parent: op, imagePulled: true });
       if (outcome !== InstallOutcome.INSTALLED) {
         // The component is down and the app's row describes it: the reconciler
         // recreates it, and nothing is removed.
@@ -1676,27 +1651,32 @@ async function softRedeployOneComponent(appName, componentName, res, op) {
  * @param {object} res - Response object
  */
 async function hardRedeployComponent(appName, componentName, res) {
-  return redeployingApp(appName, res, (op) => hardRedeployOneComponent(appName, componentName, res, op));
+  return redeployingInstalledApp(appName, res, (appSpecs, op) => hardRedeployOneComponent(appSpecs, componentName, res, op));
 }
 
-async function hardRedeployOneComponent(appName, componentName, res, op) {
+async function hardRedeployOneComponent(appSpecifications, componentName, res, op) {
   // eslint-disable-next-line global-require
   const appUninstaller = require('./appUninstaller');
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
+  const appName = appSpecifications.name;
+
+  // Removed and installed again, and every install waits until the node knows whether it maps its
+  // ports through UPnP: until then the component is left running.
+  if (!upnpd.upnpKnown()) {
+    const notReady = messageHelper.createErrorMessage(
+      `Component ${componentName}_${appName} was not redeployed: the node is not ready to install yet, and the component is left as it is. Try again shortly.`,
+    );
+    log.warn(notReady);
+    if (res) {
+      res.write(serviceHelper.ensureString(notReady));
+      if (res.flush) res.flush();
+    }
+    return;
+  }
 
   try {
     log.info(`Starting hard redeploy of component ${componentName} from app ${appName}`);
-
-    // Get app specifications
-    let appSpecifications = await getStrictApplicationSpecifications(appName);
-    if (!appSpecifications) {
-      throw new Error(`Application ${appName} not found`);
-    }
-
-    if (appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-    }
 
     // Asked of the whole app, and answered by handing back the whole app: a spec
     // pinned to other nodes does not belong here one component at a time.
@@ -1720,6 +1700,9 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
     // Checked before the component and its data come down: one this node cannot
     // take keeps running on its data.
     await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name });
+    // Its image is on the node before it and its data come down: one that cannot be
+    // had leaves it running on its data.
+    await appInstaller.verifyAndPullImage(componentSpec, appName, true, res, appSpecifications, { signal: op.signal });
 
     // Same decision as the soft path: whether hardUninstallComponent finished is
     // the only thing the forced, network-broadcast uninstall below is decided on.
@@ -1729,8 +1712,10 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
       log.warn(`Beginning Hard Redeployment of component ${fullComponentName}...`);
       log.warn(`REMOVAL REASON: Hard redeploy initiated - ${fullComponentName} being removed as part of hard redeploy process (hardRedeployComponent)`);
 
-      // same contract as the soft path above: bare app name, real docker id
-      await appUninstaller.hardUninstallComponent(appName, dockerService.getAppIdentifier(fullComponentName), componentSpec, res, stopAppMonitoring, false);
+      // same contract as the soft path above: bare app name, real docker id. Owed
+      // a new volume: a reinstall that does not finish leaves it to the
+      // reconciler, which installs it on one.
+      await appUninstaller.hardUninstallComponent(appName, dockerService.getAppIdentifier(fullComponentName), componentSpec, res, stopAppMonitoring, false, { owesVolume: true });
       componentRemoved = true;
 
       const appRedeployResponse = messageHelper.createSuccessMessage(`Component ${fullComponentName} removed. Awaiting installation...`);
@@ -1742,9 +1727,10 @@ async function hardRedeployOneComponent(appName, componentName, res, op) {
 
       await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
 
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
       // Register component
       log.warn(`Continuing Hard Redeployment of component ${fullComponentName}...`);
-      const outcome = await appInstaller.registerAppLocally(appSpecifications, componentSpec, res, false, { parent: op });
+      const outcome = await appInstaller.registerAppLocally(appSpecifications, componentSpec, res, false, { parent: op, imagePulled: true });
       if (outcome !== InstallOutcome.INSTALLED) {
         // A component that did not come back is the reconciler's, from the app's
         // row.
@@ -1878,14 +1864,10 @@ async function redeployComponentAPI(req, res) {
  * @returns {Promise<void>}
  */
 async function redeployHere(appname, force) {
-  const specifications = await registryManagerModule.getApplicationSpecifications(appname);
-  if (!specifications) {
-    throw new Error('Application not found');
-  }
   if (force) {
-    await hardRedeploy(specifications, null);
+    await hardRedeploy(appname, null);
   } else {
-    await softRedeploy(specifications, null);
+    await softRedeploy(appname, null);
   }
 }
 
@@ -1936,20 +1918,12 @@ async function redeployAPI(req, res) {
       return;
     }
 
-    // Dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const registryManager = require('../appDatabase/registryManager');
-    const specifications = await registryManager.getApplicationSpecifications(appname);
-    if (!specifications) {
-      throw new Error('Application not found');
-    }
-
     res.setHeader('Content-Type', 'application/json');
 
     if (force) {
-      await hardRedeploy(specifications, res);
+      await hardRedeploy(appname, res);
     } else {
-      await softRedeploy(specifications, res);
+      await softRedeploy(appname, res);
     }
   } catch (error) {
     log.error(error);
@@ -3541,6 +3515,30 @@ const HANDED_BACK = new Set([
   GiveUpReason.EVACUATION, GiveUpReason.MISPLACED, GiveUpReason.OUTGROWN, GiveUpReason.UNSUITED,
 ]);
 
+const UnrunnableImage = Object.freeze({
+  SAME: 'unchanged',
+  CHANGED: 'republished',
+  UNKNOWN: 'unknown',
+});
+
+/**
+ * Whether a tag still names the build this node found it cannot run. Asks the
+ * registry for the tag's digest only, the request the image update check makes.
+ * @param {string} appName
+ * @param {{image: {repotag: string, digest: string|null}|null, repoauth: string|null, version: number}} unrunnable
+ * @returns {Promise<string>} An UnrunnableImage: UNKNOWN when no digest was
+ *   recorded or the registry gave none.
+ */
+async function unrunnableImageNow(appName, unrunnable) {
+  const { image } = unrunnable;
+  if (!image?.digest) return UnrunnableImage.UNKNOWN;
+  // eslint-disable-next-line global-require
+  const imageUpdateService = require('../imageUpdateService');
+  const remote = await imageUpdateService.getRemoteManifestDigest(image.repotag, unrunnable.repoauth, unrunnable.version, appName);
+  if (remote.error || !remote.digest) return UnrunnableImage.UNKNOWN;
+  return remote.digest === image.digest ? UnrunnableImage.SAME : UnrunnableImage.CHANGED;
+}
+
 /**
  * Whether this node should give up an app, and why.
  *
@@ -3567,9 +3565,10 @@ const HANDED_BACK = new Set([
  * @param {object} [deps.liveness] Peer folder liveness, for judging a silent peer.
  * @param {object} [deps.turn] What the evacuation turn is judged on: see
  *   residentialNodeDosService.mayEvacuateApp.
- * @param {Array<{key: string, expireAt: Date}>} deps.turn.holders The app's
- *   holders by their signed announcements.
- * @param {string} deps.turn.ownKey This node's signing key.
+ * @param {Array<{collateral: string, key: string, expireAt: Date}>} deps.turn.holders
+ *   The app's holders by their signed announcements.
+ * @param {{collateral: string, key: string}} deps.turn.own This node's collateral
+ *   and signing key.
  * @param {{timeMs: number, previousTimeMs: number}} deps.turn.pass
  * @param {object|null} [deps.misplaced] The app's geolocation verdict when it
  *   is a FAIL on the location table's word, otherwise null.
@@ -3670,7 +3669,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   }
 
   if (residentialNodeDosService.isEvacuating()) {
-    const verdict = residentialNodeDosService.mayEvacuateApp(deps.turn.holders, deps.turn.ownKey, minInstances, deps.turn.pass);
+    const verdict = residentialNodeDosService.mayEvacuateApp(deps.turn.holders, deps.turn.own, minInstances, deps.turn.pass);
     if (verdict.ok) {
       return {
         giveUp: true,
@@ -3692,7 +3691,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   if (deps.misplaced) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
-      deps.turn.ownKey,
+      deps.turn.own,
       minInstances,
       deps.turn.pass,
       residentialNodeDosService.TURN_MS,
@@ -3714,7 +3713,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   if (deps.outgrown) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
-      deps.turn.ownKey,
+      deps.turn.own,
       minInstances,
       deps.turn.pass,
       residentialNodeDosService.TURN_MS,
@@ -3735,7 +3734,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   if (deps.unsuited) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
-      deps.turn.ownKey,
+      deps.turn.own,
       minInstances,
       deps.turn.pass,
       residentialNodeDosService.TURN_MS,
@@ -3857,6 +3856,7 @@ async function checkAndRemoveApplicationInstance({
     for (const name of giveUpRefusals.keys()) {
       if (!heldNames.has(name)) giveUpRefusals.delete(name);
     }
+    unrunnableSpecifications.keepOnly(heldNames);
     const evacuating = residentialNodeDosService.isEvacuating();
     // The GLOBAL spec, the same authority the safety gate reads: an owner's
     // geolocation change this node has not yet reinstalled from must not move
@@ -3870,15 +3870,18 @@ async function checkAndRemoveApplicationInstance({
     // disk does not fit, counted without the app's own share. UNSUITED: one that
     // asks for a kind of node this one is not. A node that cannot read what it
     // has, holds or is, or the specification, is neither.
+    // UNRUNNABLE: the image an UNSUITED verdict rests on when it rests on this
+    // node's finding that it cannot run an image, with what asking the registry
+    // about that image again takes.
     const readUnfit = async (appName, spec) => {
       const installed = appsInstalled.find((app) => app.name === appName);
-      if (!installed || installed.hash === spec.hash) return { outgrown: null, unsuited: null };
+      if (!installed || installed.hash === spec.hash) return { outgrown: null, unsuited: null, unrunnable: null };
       let registered;
       try {
         registered = await checkAndDecryptAppSpecs(spec);
       } catch (error) {
         log.warn(`Give-up-an-app pass: the registered specification of ${appName} could not be read: ${error.message}`);
-        return { outgrown: null, unsuited: null };
+        return { outgrown: null, unsuited: null, unrunnable: null };
       }
       const outgrown = await hwRequirements.hwShortfall(registered, { replacing: appName }).catch((error) => {
         log.warn(`Give-up-an-app pass: whether ${appName} fits at its registered specification could not be read: ${error.message}`);
@@ -3888,13 +3891,24 @@ async function checkAndRemoveApplicationInstance({
         log.warn(`Give-up-an-app pass: whether this node is the kind of node ${appName} asks for could not be read: ${error.message}`);
         return null;
       });
-      return { outgrown, unsuited };
+      if (unsuited !== null) return { outgrown, unsuited, unrunnable: null };
+      const reason = unrunnableSpecifications.reasonFor(appName, spec.hash);
+      if (reason === null) return { outgrown, unsuited: null, unrunnable: null };
+      const image = unrunnableSpecifications.imageFor(appName, spec.hash);
+      const component = registered.compose?.find((each) => each.name === image?.component) ?? registered;
+      return {
+        outgrown,
+        unsuited: reason,
+        unrunnable: {
+          hash: spec.hash, image, repoauth: component.repoauth || null, version: registered.version,
+        },
+      };
     };
     const readPlacement = async (appName) => {
       try {
         const spec = await registryManager.getApplicationGlobalSpecifications(appName);
         if (!spec) return {
-          misplaced: null, outgrown: null, unsuited: null, unread: true,
+          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
         };
         const geo = await hwRequirements.appGeolocationVerdict(spec);
         const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
@@ -3906,7 +3920,7 @@ async function checkAndRemoveApplicationInstance({
       } catch (error) {
         log.warn(`Give-up-an-app pass: geolocation of ${appName} unreadable: ${error.message}`);
         return {
-          misplaced: null, outgrown: null, unsuited: null, unread: true,
+          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
         };
       }
     };
@@ -3941,28 +3955,35 @@ async function checkAndRemoveApplicationInstance({
     const pass = { timeMs: time * 1000, previousTimeMs: previousTime * 1000 };
     const currentTurn = residentialNodeDosService.turnOf(pass.timeMs);
     // Read once, and only by a pass that has an app to hand back.
-    let ownKey = null;
+    let own = null;
 
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled) {
       // eslint-disable-next-line no-await-in-loop
       const runningAppList = await registryManager.appLocation(installedApp.name);
       // eslint-disable-next-line no-await-in-loop
-      const { misplaced, outgrown, unsuited } = await placementOf(installedApp.name);
+      const {
+        misplaced, outgrown, unsuited, unrunnable,
+      } = await placementOf(installedApp.name);
       const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
       const stoodDownHere = [...standingDown.keys()].some((identifier) => standDownOwner(identifier) === installedApp.name);
-      if ((leaving || stoodDownHere) && ownKey === null) {
+      if ((leaving || stoodDownHere) && own === null) {
         // eslint-disable-next-line no-await-in-loop
-        ownKey = await fluxNetworkHelper.getFluxNodePublicKey();
+        const [collateral, key] = await Promise.all([
+          generalService.obtainNodeCollateralInformation().catch(() => null),
+          fluxNetworkHelper.getFluxNodePublicKey(),
+        ]);
+        own = { collateral: collateralOutpoint(collateral), key };
       }
-      // eslint-disable-next-line no-await-in-loop
-      const holders = leaving || stoodDownHere ? await registryManager.signedHoldersOf(installedApp.name, pass.timeMs) : [];
+      const holders = leaving || stoodDownHere
+        // eslint-disable-next-line no-await-in-loop
+        ? await registryManager.signedHoldersOf(installedApp.name, pass.timeMs, networkStateService.getFluxnodeBySocketAddress)
+        : [];
       // A stood-down component that has owned a whole turn since, without the
       // app leaving, is released. A component stopped here and running nowhere
       // is a worse state than the one the stand-down exists to fix, so the node
       // gives up leaving and stands for election again rather than holding a
       // stopped app indefinitely.
-      const holderKeys = holders.map((holder) => holder.key);
       if (leaving) {
         // What this node judged the turn on, so nodes judging one pass can be
         // compared.
@@ -3971,14 +3992,14 @@ async function checkAndRemoveApplicationInstance({
           dueHeight: Math.floor(height / period) * period,
           turn: currentTurn,
           previousTurn: residentialNodeDosService.turnOf(pass.previousTimeMs),
-          owner: residentialNodeDosService.turnOwner(holderKeys, currentTurn),
-          holders: holderKeys,
+          owner: holders.find((holder) => residentialNodeDosService.ownsTurn(holders, holder, currentTurn))?.collateral ?? null,
+          holders: holders.map((holder) => holder.collateral),
         });
       }
       // eslint-disable-next-line no-restricted-syntax
       for (const [identifier, stoodDownTurn] of standingDown) {
         if (standDownOwner(identifier) === installedApp.name
-          && residentialNodeDosService.ownedTurnSince(holderKeys, ownKey, stoodDownTurn, currentTurn)) {
+          && residentialNodeDosService.ownedTurnSince(holders, own, stoodDownTurn, currentTurn)) {
           standingDown.delete(identifier);
           log.warn(`${identifier} stood down and owned a turn since without being able to leave; standing for election again`);
           fluxEventBus.publish('giveUp:standDownReleased', { identifier, reason: 'OWNED_TURN_PASSED' });
@@ -3988,7 +4009,7 @@ async function checkAndRemoveApplicationInstance({
       const decision = await reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, {
         isComponentRunningLocally,
         liveness,
-        turn: { holders, ownKey, pass },
+        turn: { holders, own, pass },
         misplaced,
         outgrown,
         unsuited,
@@ -4042,6 +4063,22 @@ async function checkAndRemoveApplicationInstance({
       // app is left to a later turn.
       // eslint-disable-next-line no-inner-declarations, no-loop-func
       async function handBack(op) {
+        // A finding that this node cannot run an image is about the build its tag
+        // named then. Handed back on it only while the tag still names that build:
+        // a tag republished since is the update pass's to check in full.
+        if (decision.reason === GiveUpReason.UNSUITED && unrunnable) {
+          const now = await unrunnableImageNow(installedApp.name, unrunnable);
+          fluxEventBus.publish('giveUp:unrunnableImage', {
+            appName: installedApp.name, repotag: unrunnable.image?.repotag ?? null, digest: unrunnable.image?.digest ?? null, now,
+          });
+          if (now === UnrunnableImage.CHANGED) {
+            unrunnableSpecifications.forgetDigest(installedApp.name, unrunnable.hash, unrunnable.image.digest);
+          }
+          if (now !== UnrunnableImage.SAME) {
+            log.info(`${installedApp.name} not handed back: the image it was found unrunnable for is ${now}`);
+            return NOT_ACTED;
+          }
+        }
         const askSafety = (handedBack) => evacuationSafety.canSafelyRemoveApp(installedApp.name, {
           appLocation: registryManager.appLocation,
           getApplicationGlobalSpecifications: registryManager.getApplicationGlobalSpecifications,
@@ -4229,6 +4266,65 @@ async function checkAndRemoveApplicationInstance({
  * @param {object} op The redeploy.
  * @returns {Promise<void>}
  */
+/**
+ * What an update checks before it takes anything of the app down. Until each
+ * passes the app runs as it is, and a later pass updates it:
+ * - an update that installs onto a new volume waits until the node knows whether
+ *   it maps its ports through UPnP, which every install does;
+ * - a node that cannot take the new specification declines it;
+ * - every image the update installs is pulled here, while the app runs, for the
+ *   installs to use. One the registry does not answer for, or that cannot be
+ *   pulled, declines the update; one with no build for this node's architecture
+ *   marks the specification as one this node cannot run, which the give-up pass
+ *   hands back. Every image runnable here clears that mark.
+ * A declined update is published as app:updateDeclined.
+ * @param {object} appSpecifications The new specification.
+ * @param {object} what
+ * @param {boolean} what.newVolume Whether anything is installed onto a new volume.
+ * @param {Array<{specs: object, isComponent: boolean}>} what.images What the update installs.
+ * @param {object} op The update's operation.
+ * @returns {Promise<boolean>} Whether the update goes on.
+ */
+async function mayReplace(appSpecifications, { newVolume, images }, op) {
+  // eslint-disable-next-line global-require
+  const appInstaller = require('./appInstaller');
+  const decline = (reason, unrunnable = false) => {
+    log.warn(`Application ${appSpecifications.name} was not updated: ${reason}. It keeps running as it is.`);
+    fluxEventBus.publish('app:updateDeclined', {
+      name: appSpecifications.name, hash: appSpecifications.hash, reason, unrunnable,
+    });
+  };
+  if (newVolume && !upnpd.upnpKnown()) {
+    log.warn(`Application ${appSpecifications.name} is not updated yet: the node does not yet know whether it maps its ports through UPnP. It keeps running as it is.`);
+    return false;
+  }
+  try {
+    await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name }); // entire app
+  } catch (error) {
+    decline(error.message);
+    return false;
+  }
+  let checking = null;
+  try {
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { specs, isComponent } of images) {
+      checking = specs;
+      // eslint-disable-next-line no-await-in-loop
+      await appInstaller.verifyAndPullImage(specs, appSpecifications.name, isComponent, null, appSpecifications, { signal: op.signal });
+    }
+  } catch (error) {
+    const unrunnable = error instanceof appInstaller.ImageUnsupportedError;
+    if (unrunnable) {
+      const image = error.image && { ...error.image, component: checking.name };
+      unrunnableSpecifications.record(appSpecifications.name, appSpecifications.hash, error.message, image);
+    }
+    decline(error.message, unrunnable);
+    return false;
+  }
+  unrunnableSpecifications.forget(appSpecifications.name, appSpecifications.hash);
+  return true;
+}
+
 async function reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op) {
   // The new spec decides whether this node keeps the app at all, and it is
   // asked before any of the three redeploy branches below takes anything
@@ -4353,7 +4449,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // A version 3 app has no components and a version 4 one has, so nothing of the
     // old one carries over: the app is rebuilt from nothing.
     const outcome = await appRebuild.rebuildApp(appSpecifications, null, { parent: op });
-    log.warn(`Application ${appSpecifications.name} upgraded to v${appSpecifications.version}: ${outcome}`);
+    log.warn(`Application ${appSpecifications.name} upgrade to v${appSpecifications.version}: ${outcome}`);
   } else if (appSpecifications.version <= 3) {
     if (appSpecifications.tiered) {
       const hddTier = `hdd${tier}`;
@@ -4380,6 +4476,9 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // this mid-redeploy is owed the specification the containers are being
     // built from, and a redeploy that does not complete is the reconciler's,
     // which rebuilds what the row describes.
+    const newVolume = appSpecifications.hdd !== installedApp.hdd;
+    if (!await mayReplace(appSpecifications, { newVolume, images: [{ specs: appSpecifications, isComponent: false }] }, op)) return;
+
     await dbHelper.updateOneInDatabase(
       dbHelper.databaseConnection().db(config.database.appslocal.database),
       localAppsInformation,
@@ -4388,17 +4487,18 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       { upsert: true },
     );
 
-    if (appSpecifications.hdd === installedApp.hdd) {
+    if (!newVolume) {
       log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
       // soft redeployment
       await appUninstaller.softUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring);
-      await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal });
+      await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
     } else {
       log.warn(`Beginning Hard Redeployment of ${appSpecifications.name}...`);
       log.warn(`REMOVAL REASON: Hard redeployment - ${appSpecifications.name} HDD changed from ${installedApp.hdd} to ${appSpecifications.hdd}`);
-      // hard redeployment
-      await appUninstaller.hardUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring);
-      await appInstaller.installApplicationHard(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal });
+      // Owed a new volume: whatever becomes of the update, the reconciler installs
+      // it again on one.
+      await appUninstaller.hardUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring, false, { owesVolume: true });
+      await appInstaller.installApplicationHard(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
     }
   } else {
     // composed application
@@ -4408,35 +4508,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const appUninstaller = require('./appUninstaller');
     // eslint-disable-next-line global-require
     const appInstaller = require('./appInstaller');
-
-    // Check if component structure changed (count or names) for version 8+ apps.
-    const installedAppForComparison = resolveInstalledAppForStructureComparison(
-      appSpecifications,
-      installedApp,
-      'reinstallOldApplications',
-    );
-    const hasComponentStructureChange = Boolean(
-      installedAppForComparison && hasV8ComponentStructureChange(appSpecifications, installedAppForComparison),
-    );
-
-    // For version 8+ apps with component structure changes, force full hard redeploy
-    if (appSpecifications.version >= 8 && hasComponentStructureChange) {
-      log.warn(`Application ${appSpecifications.name} (v${appSpecifications.version}) has component structure changes.`);
-      log.warn(`Component count: ${installedAppForComparison.compose.length} -> ${appSpecifications.compose.length}`);
-      log.warn('Performing full hard redeploy to handle component changes...');
-      log.warn(`REMOVAL REASON: Component structure change (v8+) - ${appSpecifications.name} component count/names changed`);
-
-      // A hard redeploy: removed and installed again as a whole. One that does
-      // not bring the app back tells the network.
-      const outcome = await appRebuild.rebuildApp(appSpecifications, null, { parent: op });
-      if (outcome === InstallOutcome.INSTALLED) {
-        log.info(`Application ${appSpecifications.name} redeployed with new component structure`);
-      } else {
-        log.error(`Application ${appSpecifications.name} was not redeployed for a component structure change (${outcome}).`);
-      }
-
-      return;
-    }
 
     // Each tiered component takes this node's tier's figures: the check below and
     // the components built further down are both made from them.
@@ -4449,51 +4520,97 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       });
     });
 
-    // Checked before anything is torn down: an update this node cannot take
-    // leaves the app running as it is.
-    try {
-      await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name }); // entire app
-    } catch (error) {
-      log.warn(`Application ${appSpecifications.name} was not updated: ${error.message}. It keeps running as it is.`);
-      fluxEventBus.publish('app:updateDeclined', { name: appSpecifications.name, hash: appSpecifications.hash, reason: error.message });
-      return;
-    }
+    // The components by name: one only the new specification has is added, one only
+    // the installed one has is dropped.
+    const installedComponentNamed = (name) => installedApp.compose.find((component) => component.name === name);
+    const dropped = installedApp.compose.filter((component) => !appSpecifications.compose.some((c) => c.name === component.name));
+    const added = appSpecifications.compose.filter((component) => !installedComponentNamed(component.name));
+
+    // A mount naming another component by its position (0:, c:N, cf:N) is bound to
+    // the component at that position when the container is created. A component whose
+    // own specification is unchanged is built again when the update puts another
+    // component at a position it mounts, or gives the one there a new volume.
+    const newVolume = new Set(appSpecifications.compose
+      .filter((component) => !installedComponentNamed(component.name) || component.hdd !== installedComponentNamed(component.name).hdd)
+      .map((component) => component.name));
+    const mountsChanged = (component) => {
+      let mounts;
+      try {
+        mounts = mountParser.parseContainerData(component.containerData).allMounts;
+      } catch {
+        return false;
+      }
+      return mounts.some(({ componentIndex }) => Number.isInteger(componentIndex)
+        && (installedApp.compose[componentIndex]?.name !== appSpecifications.compose[componentIndex]?.name
+          || newVolume.has(appSpecifications.compose[componentIndex]?.name)));
+    };
+    const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
+      && !mountsChanged(appComponent);
+
+    // A component that is added, or whose disk changes, is installed with a new volume.
+    const rebuildsComponent = appSpecifications.compose.some((component) => {
+      const installed = installedComponentNamed(component.name);
+      return !installed || component.hdd !== installed.hdd;
+    });
+    const changedImages = appSpecifications.compose
+      .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))
+      .map((component) => ({ specs: component, isComponent: true }));
+    if (!await mayReplace(appSpecifications, { newVolume: rebuildsComponent, images: changedImages }, op)) return;
 
     try {
-      const reversedCompose = [...appSpecifications.compose].reverse();
+      // The installed components come down in reverse order: one the update drops
+      // goes with its data, one whose disk changes with its volume, any other
+      // changed one keeps its volume. An unchanged one stays up.
       // eslint-disable-next-line no-restricted-syntax
-      for (const appComponent of reversedCompose) {
-        const installedComponent = installedApp.compose.find((component) => component.name === appComponent.name);
+      for (const installedComponent of [...installedApp.compose].reverse()) {
+        const appComponent = appSpecifications.compose.find((component) => component.name === installedComponent.name);
+        const appId = dockerService.getAppIdentifier(`${installedComponent.name}_${appSpecifications.name}`);
 
-        if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
+        if (!appComponent) {
+          log.warn(`REMOVAL REASON: Component dropped by an update - ${installedComponent.name}_${appSpecifications.name}`);
+          // eslint-disable-next-line no-await-in-loop
+          await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
+          log.warn(`Application component ${installedComponent.name}_${appSpecifications.name} removed: the update drops it.`);
+        } else if (unchanged(installedComponent, appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
+          // eslint-disable-next-line no-continue
+          continue;
         } else if (appComponent.hdd === installedComponent.hdd) {
           log.warn(`Beginning Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
-          // soft redeployment
-          const appId = dockerService.getAppIdentifier(`${appComponent.name}_${appSpecifications.name}`);
           // Bare app name: the callee joins it with the component's own
           // name for the monitoring key and for cleanupPorts. The installed
           // component, not the new one: the uninstall removes its image and
           // closes its ports.
+          // eslint-disable-next-line no-await-in-loop
           await appUninstaller.softUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} softly removed. Awaiting installation...`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
         } else {
           log.warn(`Beginning Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           log.warn(`REMOVAL REASON: Hard redeployment (component) - ${appComponent.name}_${appSpecifications.name} HDD changed from ${installedComponent.hdd} to ${appComponent.hdd}`);
-          // hard redeployment
-          const appId = dockerService.getAppIdentifier(`${appComponent.name}_${appSpecifications.name}`);
-          // same contract as the soft branch above
-          await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
+          // Owed a new volume: whatever becomes of the update, the reconciler
+          // installs it again on one.
+          // eslint-disable-next-line no-await-in-loop
+          await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring, false, { owesVolume: true });
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} removed. Awaiting installation...`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
         }
+        // eslint-disable-next-line no-await-in-loop
+        await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
       }
       // connect to mongodb
       const dbopen = dbHelper.databaseConnection();
       const appsDatabase = dbopen.db(config.database.appslocal.database);
       const appsQuery = { name: appSpecifications.name };
       log.warn(`Compositions of application ${appSpecifications.name} uninstalled. Continuing with installation...`);
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.UPDATE_AFTER_TEARDOWN, appSpecifications.name);
+
+      // A component the row names that is to have a new volume is owed one from
+      // before the row names it: an install that does not finish leaves it to the
+      // reconciler, which installs it.
+      // eslint-disable-next-line no-restricted-syntax
+      for (const name of newVolume) {
+        // eslint-disable-next-line no-await-in-loop
+        await appsRuntimeState.setVolumeOwed(`${name}_${appSpecifications.name}`);
+      }
 
       // The app's row becomes the new specification in one write, before any
       // container is created: until it lands the row still holds the old one,
@@ -4511,6 +4628,14 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
       await dbHelper.replaceOneInDatabase(appsDatabase, localAppsInformation, appsQuery, dbSpecs, { upsert: true });
       log.info(`Database entry of ${appSpecifications.name} replaced with its new specification BEFORE component Docker container creation (composed redeployment path)`);
+      // What this node holds about a dropped component goes once the row no longer
+      // names it: until then its runtime record is what says FluxOS removed the
+      // volume the row describes.
+      // eslint-disable-next-line no-restricted-syntax
+      for (const component of dropped) {
+        // eslint-disable-next-line no-await-in-loop
+        await appUninstaller.forgetComponent(appSpecifications.name, component.name);
+      }
 
       let allComponentsBack = true;
       const replaced = [];
@@ -4519,13 +4644,23 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       for (const appComponent of appSpecifications.compose) {
         const installedComponent = installedApp.compose.find((component) => component.name === appComponent.name);
 
-        if (JSON.stringify(installedComponent) === JSON.stringify(appComponent)) {
+        if (!installedComponent) {
+          log.warn(`Installing component ${appComponent.name}_${appSpecifications.name}: the update adds it.`);
+          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
+          // With a volume of its own, as an install makes one.
+          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op, imagePulled: true }); // component
+          if (outcome !== InstallOutcome.INSTALLED) {
+            log.error(`Component ${appComponent.name}_${appSpecifications.name} was not installed (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler creates what is missing.`);
+            allComponentsBack = false;
+            break;
+          }
+        } else if (unchanged(installedComponent, appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
         } else if (appComponent.hdd === installedComponent.hdd) {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // install the app
-          const outcome = await softInstallComponent(appSpecifications, appComponent, undefined, { parent: op }); // component
+          const outcome = await softInstallComponent(appSpecifications, appComponent, undefined, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
             log.error(`Component ${appComponent.name}_${appSpecifications.name} was not reinstalled (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler recreates what is missing.`);
             allComponentsBack = false;
@@ -4536,7 +4671,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           log.warn(`Continuing Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // install the app
-          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op }); // component
+          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
             log.error(`Component ${appComponent.name}_${appSpecifications.name} was not reinstalled (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler recreates what is missing.`);
             allComponentsBack = false;
@@ -4553,6 +4688,13 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         // eslint-disable-next-line no-use-before-define
         await appDockerRestart(appSpecifications.name);
         announceComponentsRedeployed(appSpecifications.name, replaced);
+        fluxEventBus.publish('app:updated', {
+          name: appSpecifications.name,
+          hash: appSpecifications.hash,
+          added: added.map((component) => component.name),
+          dropped: dropped.map((component) => component.name),
+          replaced: replaced.map(({ component }) => component),
+        });
       }
     } catch (error) {
       log.error(error);
@@ -4573,15 +4715,67 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 }
 
 /**
- * Check for outdated app versions and reinstall them with newer specifications
- * @returns {Promise<void>} Completion status
+ * Brings one installed app to the specification the registry lists, as the operation
+ * holding the app: its row and its registered specification are read here, where
+ * nothing else changes them, and an app already at the listed specification, or no
+ * longer installed, is left as it is. An app whose installed or registered
+ * specification cannot be decrypted is left as it is, and the update declined.
+ * @param {string} appName
+ * @param {Set<string>} rewrittenWithoutRedeploy Collects the apps whose row is
+ *   rewritten without a redeploy.
+ * @param {object} op The operation holding the app.
+ * @returns {Promise<void>}
  */
-async function reinstallOldApplications() {
-  // One pass at a time. It is started fire-and-forget from the block scanner, so
-  // a pass that outlives the gap between blocks would otherwise run again on top
-  // of itself. Skipped rather than queued: the scanner runs this again on a later
-  // block, and the app is still obsolete then. Released in a finally, so no return
-  // or throw inside the body can leave it held.
+async function updateApp(appName, rewrittenWithoutRedeploy, op) {
+  const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const [row] = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!row) return;
+  let appSpecifications = await getStrictApplicationSpecifications(appName);
+  if (!appSpecifications || appSpecifications.hash === row.hash) return;
+  const decline = (reason) => {
+    log.warn(`Application ${appName} was not updated: ${reason}. It keeps running as it is.`);
+    fluxEventBus.publish('app:updateDeclined', {
+      name: appName, hash: appSpecifications.hash, reason, unrunnable: false,
+    });
+  };
+
+  // An update acts on the installed components, so only an app whose row could be
+  // read is updated: an enterprise row that did not decrypt names none.
+  // eslint-disable-next-line global-require
+  const appQueryService = require('../appQuery/appQueryService');
+  const { readable: [installedApp] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
+  if (!installedApp) {
+    decline('its installed specification could not be decrypted');
+    return;
+  }
+  if (appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
+    try {
+      appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
+    } catch (error) {
+      decline(`its registered specification could not be decrypted (${error.message})`);
+      return;
+    }
+  }
+  log.warn(`Application ${appName} version is obsolete.`);
+  await reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op);
+}
+
+/**
+ * Brings every installed app whose specification changed to the specification the
+ * registry lists. Each app's update is sent to its app's manager and the pass goes
+ * on to the next app: one app's update never holds another's. An app another
+ * operation holds is refused and left for a later pass, which finds it again while
+ * it is still out of date.
+ * @param {object} [pass]
+ * @param {number} [pass.height] The block the pass is due on, as reinstall:passEnded reports it.
+ * @returns {Promise<void>} Settles once every update this pass started has ended.
+ */
+async function reinstallOldApplications({ height = null } = {}) {
+  // One pass through the apps at a time. It is started fire-and-forget from the
+  // block scanner, so a pass still going through them would otherwise run again on
+  // top of itself. Skipped rather than queued: the scanner runs this again on a
+  // later block, and the app is still obsolete then. Released once the pass has
+  // gone through the apps, on every exit.
   if (reinstallPassLock.locked) {
     log.info('reinstallOldApplications - a reinstall pass is already running, leaving this block to it');
     return;
@@ -4589,10 +4783,12 @@ async function reinstallOldApplications() {
   reinstallPassLock.register();
 
   // Applications whose local record this pass rewrote without redeploying them. Swept
-  // after the pass, never inside it - see the branch that fills this.
+  // once the pass's updates have ended, never inside one - see the branch that fills this.
   const rewrittenWithoutRedeploy = new Set();
+  const updates = [];
 
-  try {
+  // Sends each out-of-date app's update, without waiting for it, to `updates`.
+  async function sendUpdates() {
     const synced = await generalService.checkSynced();
     if (synced !== true) {
       log.info('Checking application status paused. Not yet synced');
@@ -4607,14 +4803,14 @@ async function reinstallOldApplications() {
       log.info('reinstallOldApplications - network policy not obtained, leaving obsolete apps alone');
       return;
     }
-    // first get installed apps
-    const installedAppsRes = await getInstalledAppsFromDb({ decryptApps: true });
+    const installedAppsRes = await getInstalledAppsFromDb();
     if (installedAppsRes.status !== 'success') {
       throw new Error('Failed to get installed Apps');
     }
-    const appsInstalled = installedAppsRes.data;
+    // What is read here only picks the apps to ask about: each app's manager reads
+    // its app again once it holds it, and decides there (updateApp).
     // eslint-disable-next-line no-restricted-syntax
-    for (const installedApp of appsInstalled) {
+    for (const installedApp of installedAppsRes.data) {
       // An app whose removal is pending is not rebuilt: that removal would take
       // the rebuilt app too. A later pass finds it again if it is still installed.
       if (globalState.departingApps.has(installedApp.name)) {
@@ -4622,58 +4818,55 @@ async function reinstallOldApplications() {
         // eslint-disable-next-line no-continue
         continue;
       }
-      // get current app specifications for the app name
-      // if match found. Check if hash found.
-      // if same, do nothing. if different remove and install.
-
       // eslint-disable-next-line no-await-in-loop
-      let appSpecifications = await getStrictApplicationSpecifications(installedApp.name);
-
-      if (appSpecifications && appSpecifications.version >= 8 && appSpecifications.enterprise && isArcane) {
-        // eslint-disable-next-line no-await-in-loop
-        appSpecifications = await checkAndDecryptAppSpecs(appSpecifications);
-      }
+      const listed = await getStrictApplicationSpecifications(installedApp.name);
+      // eslint-disable-next-line no-continue
+      if (!listed || listed.hash === installedApp.hash) continue;
 
       const randomNumber = Math.floor((Math.random() * config.fluxapps.redeploy.probability)); // 50%
-      if (appSpecifications && appSpecifications.hash !== installedApp.hash) {
+      if (randomNumber === 0) {
+        const appName = installedApp.name;
         // eslint-disable-next-line no-await-in-loop
-        log.warn(`Application ${installedApp.name} version is obsolete.`);
-        if (randomNumber === 0) {
-          // An app another operation holds is refused and left for a later pass,
-          // which finds it again while it is still out of date: the pass never
-          // waits on one app.
-          // eslint-disable-next-line no-await-in-loop
-          await operationRegistry.submit(
-            installedApp.name,
-            'redeploy',
-            (op) => reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op),
-            { owner: 'reinstallOldApplications', wait: false },
-          ).catch((error) => {
-            if (!(error instanceof operationRegistry.OperationRefusedError)
-              && !(error instanceof operationRegistry.OperationPreemptedError)) throw error;
-            log.info(`reinstallOldApplications - ${installedApp.name}: ${error.message}`);
-          });
-        }
+        await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REINSTALL_BEFORE_UPDATE, appName);
+        updates.push(operationRegistry.submit(
+          appName,
+          'redeploy',
+          (op) => updateApp(appName, rewrittenWithoutRedeploy, op),
+          { owner: 'reinstallOldApplications', wait: false },
+        ).catch((error) => {
+          if (error instanceof operationRegistry.OperationRefusedError
+            || error instanceof operationRegistry.OperationPreemptedError) {
+            log.info(`reinstallOldApplications - ${appName}: ${error.message}`);
+            return;
+          }
+          log.error(error);
+        }));
       }
     }
+  }
+
+  try {
+    await sendUpdates();
   } catch (error) {
     log.error(error);
   } finally {
     reinstallPassLock.disable();
-    fluxEventBus.publish('reinstall:passEnded', {});
-    // Asked once this pass is over, so the sweep judges what the pass left installed.
-    //
-    // One request for the whole set: a scoped request coalesces into a full pass once
-    // another is in flight, so asking per application buys nothing.
-    //
-    // Not awaited: a pass spaces its removals over minutes and nothing here depends on
-    // it. A node that has no confirmed policy yet does not block on one either - the
-    // pass holds these applications and asks again.
-    if (rewrittenWithoutRedeploy.size) {
-      // eslint-disable-next-line global-require
-      const imageManager = require('../appSecurity/imageManager');
-      imageManager.requestComplianceSweep(rewrittenWithoutRedeploy);
-    }
+  }
+
+  await Promise.all(updates);
+  fluxEventBus.publish('reinstall:passEnded', { height });
+  // Asked once this pass's updates have ended, so the sweep judges what they left installed.
+  //
+  // One request for the whole set: a scoped request coalesces into a full pass once
+  // another is in flight, so asking per application buys nothing.
+  //
+  // Not awaited: a pass spaces its removals over minutes and nothing here depends on
+  // it. A node that has no confirmed policy yet does not block on one either - the
+  // pass holds these applications and asks again.
+  if (rewrittenWithoutRedeploy.size) {
+    // eslint-disable-next-line global-require
+    const imageManager = require('../appSecurity/imageManager');
+    imageManager.requestComplianceSweep(rewrittenWithoutRedeploy);
   }
 }
 
@@ -5703,6 +5896,8 @@ module.exports = {
   hardRedeploy,
   mayTearDownToRebuild,
   softRedeploy,
+  softRedeployOntoTaggedImages,
+  SoftRedeployOutcome,
   softRedeployComponent,
   hardRedeployComponent,
   redeployAPI,

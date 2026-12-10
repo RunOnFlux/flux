@@ -20,6 +20,8 @@ const dbHelper = require('./dbHelper');
 const messageHelper = require('./messageHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
+const ownCollateral = require('./utils/ownCollateral');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('./benchmarkService');
@@ -651,12 +653,34 @@ async function checkFluxAvailability(req, res) {
  * we dialled one address, and what comes back has to be from the node that lives
  * there rather than a signature made by, or relayed from, somewhere else.
  *
- * @param {object} processedBody The parsed body, carrying pubKey and signature
- * @param {{socketAddress?: string}} [options] The address the signer must hold
+ * A body is in one of two forms. Version 1 carries `pubKey`, a listed node's
+ * key, and is signed by it. Version 2 carries `version: 2`, `from` (its node's
+ * collateral) and `cert`, and is signed by the runtime key the certificate
+ * names: the node is the one listed with that collateral, and `socketAddress`
+ * binds it to the address the list shows for that node. A body is checked as it
+ * arrives, so the certificate's expiry is held against this node's clock.
+ *
+ * A version 2 body says who it is for: `to`, the recipient's collateral, under
+ * the signature. One for another node is refused, and `addressed` refuses one
+ * that names nobody: a request, which is otherwise good at every node.
+ *
+ * @param {object} processedBody The parsed body, carrying its signer and signature
+ * @param {{socketAddress?: string, addressed?: boolean}} [options] The address
+ *   the signer must hold; whether a version 2 body must be for this node
  * @returns {Promise<boolean>} True when a listed Fluxnode signed this body
  */
 async function verifySignedFluxnodeMessage(processedBody, options = {}) {
-  if (!processedBody || !processedBody.pubKey || !processedBody.signature) return false;
+  if (!processedBody || !processedBody.signature) return false;
+
+  if (processedBody.version === 2 && processedBody.cert && !processedBody.pubKey) {
+    if ((processedBody.to !== undefined || options.addressed) && !ownCollateral.isFor(processedBody.to)) return false;
+    const body = { ...processedBody };
+    delete body.signature;
+    const atAddress = (node) => !options.socketAddress || socketAddressesMatch(node.ip, options.socketAddress);
+    return await fluxCommunicationUtils.certifiedSigner(processedBody, JSON.stringify(body), Date.now(), atAddress) !== null;
+  }
+
+  if (!processedBody.pubKey) return false;
 
   const { pubKey, signature } = processedBody;
 
@@ -752,7 +776,7 @@ async function checkAppAvailability(req, res) {
       const ipPort = processedBody.port;
 
       // pubkey of the message has to be on the list
-      const verified = await verifySignedFluxnodeMessage(processedBody);
+      const verified = await verifySignedFluxnodeMessage(processedBody, { addressed: true });
       if (!verified && authorized !== true) {
         throw new Error('Unable to verify request authenticity');
       }
@@ -967,7 +991,7 @@ async function keepUPNPPortsOpen(req, res) {
     }
 
     // pubkey of the message has to be on the list
-    const verified = await verifySignedFluxnodeMessage(processedBody);
+    const verified = await verifySignedFluxnodeMessage(processedBody, { addressed: true });
     if (!verified && authorized !== true) {
       res.status(401).end();
       throw new Error('Unable to verify request authenticity');
@@ -1036,7 +1060,11 @@ function setLocalSocketAddress(value) {
     lastKnownSocketAddress = localSocketAddress;
     localSocketAddressEvents.emit('change', localSocketAddress);
   }
-  if (localSocketAddress && !wasKnown) localSocketAddressEvents.emit('known', localSocketAddress);
+  if (localSocketAddress && !wasKnown) {
+    localSocketAddressEvents.emit('known', localSocketAddress);
+    fluxEventBus.publish('ownAddress:known', { address: localSocketAddress });
+  }
+  if (!localSocketAddress && wasKnown) fluxEventBus.publish('ownAddress:lost', {});
 }
 
 /**
@@ -1362,12 +1390,19 @@ async function getFluxNodePrivateKey(privatekey) {
 }
 
 /**
- * To get FluxNode public key.
- * @param {string} privatekey Private key.
- * @returns {string} Public key.
+ * The public half of `privatekey`, or else of this node's key: fluxd's where fluxd
+ * keeps it (daemonNodeKey), flux.conf's where it does not.
+ * @param {string} [privatekey] Private key.
+ * @returns {Promise<string|null>} Null until fluxd's status is read, and while a
+ *   fluxd that keeps the key cannot sign with it.
  */
 async function getFluxNodePublicKey(privatekey) {
   try {
+    if (!privatekey) {
+      const reported = daemonNodeKey.get();
+      if (!reported) return null;
+      if (reported.heldByFluxd) return reported.pubKey;
+    }
     const pkWIF = await getFluxNodePrivateKey(privatekey);
     const { privateKey, compressed } = decodeWIF(pkWIF);
     const pubKey = privKeyToPubKey(privateKey, compressed);
@@ -2206,10 +2241,7 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
 async function confirmOwnAddress(record) {
   const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
   const listed = status?.status === 'success' ? status.data?.ip : null;
-  if (listed && socketAddressesMatch(listed, record.socketAddress)) {
-    await publicPorts.setConfirmedApiPort(extractPort(record.socketAddress));
-    return true;
-  }
+  if (listed && socketAddressesMatch(listed, record.socketAddress)) return true;
   if (record.confirmationAcceptedAt === record.movedAt) return false;
   const result = await daemonServiceFluxnodeRpcs.createConfirmationTransaction();
   if (result?.status === 'success' && result.data?.status !== 'Fail to send') {
@@ -2242,9 +2274,6 @@ async function confirmOwnAddress(record) {
  */
 async function reconcileOwnMove() {
   const record = await ownAddressRecord();
-  if (record?.socketAddress && (!record.movedFrom || record.settledAt === record.movedAt)) {
-    await publicPorts.setConfirmedApiPort(extractPort(record.socketAddress));
-  }
   if (!record?.movedFrom || !record.movedAt || record.settledAt === record.movedAt) {
     await spawnerControl.setMoveDue(false);
     return;
@@ -2521,47 +2550,18 @@ async function handleOwnAddressPass(current) {
 }
 
 /**
- * The ports behind one API port: the UI's, the API's, HTTPS and syncthing's.
- * @param {number} apiPort
- * @returns {number[]}
- */
-function portsOfApiPort(apiPort) {
-  return [apiPort - 1, apiPort, apiPort + 1, apiPort + 2];
-}
-
-/**
- * What a change of the proxy's ports does to the firewall.
- * @param {{apiPort: number, alsoServing: number[]}} ports
- * @param {{apiPort: number, alsoServing: number[]}|null} previous
- * @returns {{open: number[], close: number[]}}
- */
-function firewallChanges({ apiPort, alsoServing }, previous) {
-  const served = [apiPort, ...alsoServing].flatMap(portsOfApiPort);
-  const before = previous ? [previous.apiPort, ...previous.alsoServing].flatMap(portsOfApiPort) : [];
-  return {
-    open: served.filter((port) => !before.includes(port)),
-    close: before.filter((port) => !served.includes(port)),
-  };
-}
-
-/**
- * Follows the ports the proxy serves. Each one served is open in the firewall, a port kept through
- * a move included, and a port no longer served is closed. A new API port drops the peers this node
- * dialled, so they meet it at the new port, and reports the new address, which runs the
- * own-address move.
- * @param {{apiPort: number, alsoServing: number[]}} ports
- * @param {{apiPort: number, alsoServing: number[]}|null} previous - the ports before this change,
- *   null at the first
+ * Follows the ports the proxy serves, whose firewall configd keeps. A new API port ends what the
+ * availability check concluded about reaching the node, which it judged at the port the node no
+ * longer serves; drops the peers this node dialled, so they meet it at the new port; and reports
+ * the new address, which runs the own-address move.
+ * @param {{apiPort: number}} ports
+ * @param {{apiPort: number}|null} previous - the ports before this change, null at the first
  * @returns {Promise<void>}
  */
-async function followPublicPorts({ apiPort, alsoServing }, previous) {
-  if (await ufw.isFirewallActive()) {
-    const { open, close } = firewallChanges({ apiPort, alsoServing }, previous);
-    await Promise.all(open.map((port) => allowPort(port)));
-    await Promise.all(close.map((port) => deleteAllowPortRule(port)));
-  }
+async function followPublicPorts({ apiPort }, previous) {
   if (apiPort === previous?.apiPort) return;
   log.info(`own address - the proxy now serves the API on ${apiPort}`);
+  releaseUnreachable();
   peerManager.dropOutboundConnections();
   const known = getKnownLocalSocketAddress();
   if (known) reportLocalSocketAddress(`${extractIp(known)}:${apiPort}`);
@@ -4142,7 +4142,6 @@ module.exports = {
   hasPublicIpOnInterface,
   denyPort,
   deleteAllowPortRule,
-  firewallChanges,
   allowAppPorts,
   allowTestPort,
   deleteAppPortRules,
@@ -4165,6 +4164,7 @@ module.exports = {
   leaveConfiguredAddress,
   ownAddressRecord,
   startOwnAddressWatch,
+  followPublicPorts,
   startIpChangeHoldWatch,
   setSyncthingListenerKnown,
   enforceIpChangeHold,

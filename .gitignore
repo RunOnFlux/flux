@@ -404,3 +404,5 @@ ZelBack/config/local.js
 ZelBack/config/local-*.js
 # static busybox for app containers a suite needs tools inside (built via test-infra/busybox-fixture/build.sh)
 test-infra/busybox-fixture/busybox
+# flux-upnpd and routersim built for the harness (test-infra/flux-upnpd/build.sh; pin names the commit)
+test-infra/flux-upnpd/dist/

@@ -2,7 +2,9 @@
  * A peer that sends a message the database cannot store costs the node fetching in bulk only that
  * message: the fetch goes on, and the message comes from a peer that sends a copy it can store.
  *
- * The serving nodes hold 600 messages but two, Y and X, the last two. The peer stub serves all 600,
+ * The serving nodes hold the first 598 messages and know nothing of the last two, Y and X, so they
+ * never go looking for them: a peer that dials the joiner to ask for a message becomes one more
+ * peer its bulk fetch may choose. The peer stub serves all 600,
  * with two copies the database cannot store: one of Y nesting objects 250 deep just before the real
  * Y, and one of X holding a field name with a null character just before the real X. The database
  * refuses a document nested that deep together with every document written beside it, so the
@@ -23,6 +25,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { waitFor, waitForOrchestratorState } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
+import { askablePeers } from '../framework/stub-peer-helper.js';
 import { loadSharedConfig } from '../framework/coupled-knobs.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
@@ -61,14 +64,6 @@ describe('a peer that sends a message the database cannot store costs only that 
   let bulkFetched;
   let stubAsks;
 
-  // The peers of the joiner a bulk fetch may ask, as ip:port.
-  async function askablePeers(client) {
-    const peers = await client.getTestState('peers');
-    return [...(peers.outbound ?? []), ...(peers.inbound ?? [])]
-      .filter((peer) => !peer.handshaking && peer.source !== 'deterministic')
-      .map((peer) => `${peer.ip}:${peer.port}`);
-  }
-
   before(async function () {
     this.timeout(1800000);
     env = await createTestEnv({
@@ -81,7 +76,7 @@ describe('a peer that sends a message the database cannot store costs only that 
       env, name: `e2eUnstorable${Date.now()}x`, apps: 10, updates: 59, height: env.initialHeight - 2000,
     });
     const [y, x] = log.slice(-2);
-    await seedMessageLog({ log, servers: PEERS, withheld: new Set([y.hash, x.hash]) });
+    await seedMessageLog({ log: log.slice(0, -2), servers: PEERS });
     const tooDeep = { ...y.permanentMessage, note: nested(NESTED_LEVELS) };
     const unstorable = { ...x.permanentMessage, 'note\u0000': 'a field name no database stores' };
     const stub = env.stubPeerClients.get(STUB);

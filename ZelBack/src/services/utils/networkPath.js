@@ -49,16 +49,16 @@ function validPath(path) {
 /**
  * A message as sent to `toAddress`, its path extended by this node's hop.
  * @param {object} message The broadcast.
- * @param {function(string): ?string} sign This node's signature over a text.
+ * @param {function(string): Promise<?string>} sign This node's signature over a text.
  * @param {string} toAddress
  * @param {number} [now]
- * @returns {string} The frame.
+ * @returns {Promise<string>} The frame.
  */
-function framed(message, sign, toAddress, now = Date.now()) {
+async function framed(message, sign, toAddress, now = Date.now()) {
   const path = validPath(message.networkPath);
   if (path.length >= MAX_HOPS) return JSON.stringify({ ...message, networkPath: path });
   const previous = path.length ? path[path.length - 1][1] : hash(message.data);
-  const signature = sign(hopText(previous, now, toAddress));
+  const signature = await sign(hopText(previous, now, toAddress));
   if (!signature) return JSON.stringify({ ...message, networkPath: path });
   return JSON.stringify({ ...message, networkPath: [...path, [now - message.timestamp, signature]] });
 }

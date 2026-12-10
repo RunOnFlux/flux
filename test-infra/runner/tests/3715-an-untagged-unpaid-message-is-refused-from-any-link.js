@@ -1,12 +1,7 @@
 /*
- * Once the network's version floor is the first release that tags every unpaid
- * message it admits, an unpaid message without a client tag is refused by every
- * node, from any link.
+ * An unpaid message without a client tag is refused by every node, from any link.
  *
- * The harness's nodes run the release under test, so the floor cannot be raised
- * past it; the fleet declares the first release that tags to be the floor
- * itself (fluxapps.untaggedRefusedFrom), which is the state a raised floor
- * leaves. Two Arcane nodes and a legacy one; an Arcane stub peer whose links
+ * Two Arcane nodes and a legacy one; an Arcane stub peer whose links
  * authenticate and a plain one whose links do not. An untagged message from
  * either is refused by every node. The canary is a tagged message over the
  * Arcane stub's authenticated links, which both Arcane nodes take.
@@ -34,14 +29,12 @@ const LEGACY = 2;
 const REAL = [...ARCANE, LEGACY];
 const ARCANE_STUB = 3;
 const PLAIN_STUB = 4;
-// minimumFluxOSAllowedVersion in ZelBack/config/default.js.
-const FLOOR = '8.18.0';
 const QUORUM = 10;
 // Node 0's inbound arc wraps onto the stubs, which dial nothing, so it is short
 // of the inbound floor the door checks before the quorum.
 const ENTRY = 1;
 
-describe('once the version floor is a release that tags, an untagged unpaid message is refused', function () {
+describe('an untagged unpaid message is refused from any link', function () {
   let env;
   let arcaneStub;
   let plainStub;
@@ -71,7 +64,7 @@ describe('once the version floor is a release that tags, an untagged unpaid mess
       legacyNodes: [LEGACY],
       stubPeers: [ARCANE_STUB, PLAIN_STUB],
       arcaneStubPeers: [ARCANE_STUB],
-      configOverrides: { fluxapps: { untaggedRefusedFrom: FLOOR, admissionQuorum: QUORUM } },
+      configOverrides: { fluxapps: { admissionQuorum: QUORUM } },
     });
     await bootAndPeer(env);
     arcaneStub = env.stubPeerClients.get(ARCANE_STUB);
@@ -99,7 +92,7 @@ describe('once the version floor is a release that tags, an untagged unpaid mess
       const decisions = await decisionsOn(stubOf());
 
       decisions.forEach((decision, at) => {
-        expect(decision, `node ${REAL[at]}: ${JSON.stringify(decision)}`).to.include({ taken: false, reason: 'it carries no client tag' });
+        expect(decision, `node ${REAL[at]}: ${JSON.stringify(decision)}`).to.include({ taken: false });
       });
     });
   }

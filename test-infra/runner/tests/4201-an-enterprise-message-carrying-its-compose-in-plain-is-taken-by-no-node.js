@@ -6,6 +6,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { buildAppSpec, buildAppMessage, registerApp } from '../framework/app-helper.js';
 import { buildEnterpriseBlob } from '../framework/enterprise-helper.js';
+import { unpaidMessage } from '../framework/unpaid-messages.js';
 import { appOwnerKey, nodeKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
@@ -54,13 +55,18 @@ describe('an enterprise message carrying its compose in plain is taken by no nod
       nodes: REAL_NODES + 1,
       legacyNodes: [LEGACY],
       stubPeers: [STUB_INDEX],
+      arcaneStubPeers: [STUB_INDEX],
       tickerAutostart: false,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1 } },
     });
     stub = env.stubPeerClients.get(STUB_INDEX);
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     expect(await stub.connectedNodes(), 'fixture: the stub reaches every node').to.equal(REAL_NODES);
-    const attested = await Promise.all(realNodes.map(async (i) => (await env.clients[i].request('GET', `/flux/isarcaneos?_=${Date.now()}`)).data?.data));
+    // An Arcane node takes an unpaid message only over an authenticated Arcane link.
+    await waitFor(async () => (await stub.getStats()).linksAuthenticatedOpen >= 1, {
+      timeout: 120000, interval: 2000, label: 'the stub\'s link with the Arcane node authenticated',
+    });
+    const attested = await Promise.all(realNodes.map(async (i) => (await env.clients[i].request('GET', `/flux/isarcaneos`)).data?.data));
     expect(attested, 'fixture: only the Arcane node reports itself attested').to.deep.equal([true, false]);
 
     await waitFor(async () => {
@@ -81,8 +87,8 @@ describe('an enterprise message carrying its compose in plain is taken by no nod
     this.timeout(120000);
     const afterIds = marks();
 
-    await stub.broadcast(plainMessage);
-    await stub.broadcast(canaryMessage);
+    await stub.broadcast(await unpaidMessage(plainMessage));
+    await stub.broadcast(await unpaidMessage(canaryMessage));
 
     await Promise.all(realNodes.map(async (i) => {
       const client = env.clients[i];

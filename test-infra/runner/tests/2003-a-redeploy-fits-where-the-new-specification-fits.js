@@ -47,7 +47,7 @@ describe('a redeploy keeps the app on a node with room for its new specification
   // after the redeploy would be handed the answer from before it. The unique
   // parameter makes each read a fresh one.
   async function localSpec(client) {
-    const res = await client.get(`/apps/installedapps?_=${Date.now()}`);
+    const res = await client.installedApps();
     if (res.status !== 'success') return null;
     return (res.data ?? []).find((a) => a.name === appName) ?? null;
   }

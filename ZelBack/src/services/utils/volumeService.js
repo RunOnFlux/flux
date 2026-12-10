@@ -784,6 +784,52 @@ async function getComponentAppIdsFromVolumeFiles(appName) {
   return { appIds: [...appIds], conclusive };
 }
 
+// A volume is built whole beside the name it is used under and moved there
+// once finished, so an image under its own name is always a finished one.
+// These name the image while it is built and the folder its contents are
+// prepared in.
+const UNFINISHED_IMAGE_SUFFIX = '.partial';
+const STAGED_CONTENTS_SUFFIX = '.contents';
+
+function unfinishedImagePath(volumeFile) {
+  return `${volumeFile}${UNFINISHED_IMAGE_SUFFIX}`;
+}
+
+function stagedContentsPath(volumeFile) {
+  return `${volumeFile}${STAGED_CONTENTS_SUFFIX}`;
+}
+
+/**
+ * Deletes what an unfinished build of a component's volume left, on every disk
+ * a volume can be built on. Nothing under the image's own name is touched.
+ * @param {string} appId Docker app id.
+ * @returns {Promise<void>}
+ */
+async function removeUnfinishedVolume(appId) {
+  const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
+  try {
+    (await eligibleHostMounts()).forEach((mount) => dirs.add(mount.target));
+  } catch (error) {
+    log.warn(`removeUnfinishedVolume - findmnt failed (${error.message}), so only the appvolumes locations are cleared for ${appId}`);
+  }
+  const volumeFiles = [...dirs].map((dir) => path.join(dir, `${appId}FLUXFSVOL`));
+  const paths = volumeFiles.flatMap((volumeFile) => [unfinishedImagePath(volumeFile), stagedContentsPath(volumeFile)]);
+  const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', ...paths], logError: false });
+  if (removed.error) log.warn(`removeUnfinishedVolume - ${appId}'s unfinished volume could not be removed: ${removed.error.message}`);
+}
+
+/**
+ * Whether FluxOS owes the component a new volume, or null when that cannot be read.
+ * @param {string} appId Docker app id.
+ * @returns {Promise<boolean|null>}
+ */
+async function volumeOwed(appId) {
+  return appsRuntimeState.isVolumeOwed(appId).catch((error) => {
+    log.warn(`ensureAppVolumeMounted - whether a volume is owed to ${appId} could not be read (${error.message})`);
+    return null;
+  });
+}
+
 /**
  * Ensures an app component's data volume is loop-mounted at its app dir - the
  * level-based desired state FluxOS itself owns (a rw mount replays a dirty
@@ -845,7 +891,14 @@ async function ensureAppVolumeMounted(identifier) {
 
   const discovered = await getVolumeFilePath(appId);
   if (!discovered.path) {
-    return { mounted: false, reason: discovered.conclusive ? 'volume_file_missing' : discovered.blocked };
+    if (!discovered.conclusive) return { mounted: false, reason: discovered.blocked };
+    // FluxOS owes the component a new volume, or deleted it in a teardown a
+    // restart cut short: either way the absence is its own.
+    const owed = await volumeOwed(appId);
+    if (owed === null) return { mounted: false, reason: 'record_unreadable' };
+    if (owed) return { mounted: false, reason: 'volume_owed' };
+    if (discovered.recorded?.removedByFluxOs) return { mounted: false, reason: 'volume_removed_by_fluxos' };
+    return { mounted: false, reason: 'volume_file_missing' };
   }
   const volumeFile = discovered.path;
   // An image somewhere other than where the record puts it, and no way to tell
@@ -931,7 +984,9 @@ async function ensureAppVolumeMounted(identifier) {
   // the app's own mounted volume takes host-level write access, which can
   // manipulate mounts directly; the stamp defends against a container-level app
   // planting a file where the search looks, not against host root.
-  const stamped = discovered.recorded;
+  // A record FluxOS marked deleted claims no stamp: an image at its path now is
+  // one the delete did not take or one FluxOS was making in its place.
+  const stamped = discovered.recorded?.removedByFluxOs ? null : discovered.recorded;
   const atRecordedPath = Boolean(stamped) && stamped.path === volumeFile;
   if (atRecordedPath && stamped.fsUuid) {
     const found = await imageFsUuid(volumeFile);
@@ -983,12 +1038,17 @@ async function ensureAppVolumeMounted(identifier) {
     if (kind) {
       return { mounted: false, reason: `mount_host_refused: ${mountRes.error.message}` };
     }
-    // The image holds no filesystem. If this node recorded stamping one at this
+    // The image holds no filesystem. A volume FluxOS owes the component is one
+    // whose creation stopped between allocating the file and formatting it, and
+    // the reconciler makes it again. If this node recorded stamping one at this
     // path it has been overwritten, which is evidence about the volume. If it
     // never recorded one, the install died between allocating the file and
     // formatting it - the node's own unfinished work, not the operator's, so it
     // is not laid at the image. (A record that would not read returned above, so
     // no record here means there is none, not that it could not be asked for.)
+    const owed = await volumeOwed(appId);
+    if (owed === null) return { mounted: false, reason: 'record_unreadable' };
+    if (owed) return { mounted: false, reason: 'volume_owed' };
     if (stamped) {
       return { mounted: false, reason: `mount_failed: ${mountRes.error.message}` };
     }
@@ -1220,4 +1280,7 @@ module.exports = {
   recordVolumeImage,
   getComponentAppIdsFromVolumeFiles,
   ensureAppVolumeMounted,
+  unfinishedImagePath,
+  stagedContentsPath,
+  removeUnfinishedVolume,
 };

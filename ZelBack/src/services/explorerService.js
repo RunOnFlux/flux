@@ -26,6 +26,8 @@ const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
 const { Privilege, authOf } = require('./utils/privileges');
 const { BlockCadence } = require('./utils/blockCadence');
 const { FluxController } = require('./utils/fluxController');
+const { registryOperation } = require('./utils/registryCache');
+const pendingStoreChanges = require('./appMessaging/pendingStoreChanges');
 
 const appsHashesCollection = config.database.daemon.collections.appsHashes;
 const scannedHeightCollection = config.database.daemon.collections.scannedHeight;
@@ -45,6 +47,8 @@ let operationBlocked = false;
 // hash sync finds every payment without a message.
 let paymentsToRequest = [];
 let isSynced = false;
+// Whether this run of the block processor has said it is at the tip (blocksProcessed).
+let tipReported = false;
 // The last block the explorer processed: the explorer's records hold the chain up
 // to it, so the next block must name its hash as parent. Null when no block has
 // been processed since the scanned height was last set without a hash.
@@ -264,6 +268,7 @@ async function recordAppPayment(database, payment) {
   });
   if (held && !held.notOnChain && held.replaced === undefined) return false;
   await dbHelper.replaceOneInDatabase(database, appsHashesCollection, { hash }, payment, { upsert: true });
+  pendingStoreChanges.changed();
   if (held) log.info(`Explorer - payment of ${hash} at height ${height} takes the place of the record at txid ${held.txid} height ${held.height}`);
   return true;
 }
@@ -412,6 +417,7 @@ async function insertTransactions(transactions, database) {
         }
       }
     }
+    pendingStoreChanges.changed();
     if (unrecorded) throw unrecorded;
   }
 }
@@ -588,6 +594,7 @@ async function processBlock(blockHeight) {
     // passed is run once, on that last block.
     isSynced = !(blockDataVerbose.confirmations >= 2);
     if (isSynced) {
+      tipReported = true;
       blockEmitter.emit('blocksProcessed', scannedHeight);
 
       if (globalState.dbReady && blockDataVerbose.height >= config.fluxapps.epochstart) {
@@ -612,7 +619,7 @@ async function processBlock(blockHeight) {
           }
         }
         if (blockWorkDue('reinstallOldApplications', blockHeight, updateFluxAppsPeriod * speedMultiplier)) {
-          advancedWorkflows.reinstallOldApplications();
+          advancedWorkflows.reinstallOldApplications({ height: blockHeight });
           updateFluxAppsPeriod = Math.floor(Math.random() * 6 + 4);
         }
       }
@@ -665,30 +672,32 @@ async function processBlock(blockHeight) {
  * @returns {Promise<number>}
  */
 async function keepEarliestPayment(collection) {
-  const groups = await collection.aggregate([
-    { $addFields: { offChain: { $cond: [{ $eq: ['$notOnChain', true] }, 1, 0] } } },
-    { $sort: { offChain: 1, height: 1, txIndex: 1, _id: 1 } },
-    {
-      $group: {
-        _id: '$hash',
-        rows: {
-          $push: {
-            id: '$_id', txid: '$txid', height: '$height', value: '$value',
+  return registryOperation(async () => {
+    const groups = await collection.aggregate([
+      { $addFields: { offChain: { $cond: [{ $eq: ['$notOnChain', true] }, 1, 0] } } },
+      { $sort: { offChain: 1, height: 1, txIndex: 1, _id: 1 } },
+      {
+        $group: {
+          _id: '$hash',
+          rows: {
+            $push: {
+              id: '$_id', txid: '$txid', height: '$height', value: '$value',
+            },
           },
         },
       },
-    },
-    { $match: { 'rows.1': { $exists: true } } },
-  ]).toArray();
-  const toRemove = groups.flatMap((group) => group.rows.slice(1).map((row) => row.id));
-  if (!toRemove.length) return 0;
-  // the messages first: until the duplicates are gone, a failure here is found
-  // again by the next build of the unique index, which runs this again
-  await messageVerifier.moveStoredMessagesToPayments(groups.map(({ _id: hash, rows: [kept] }) => ({
-    hash, txid: kept.txid, height: kept.height, value: kept.value,
-  })));
-  await collection.deleteMany({ _id: { $in: toRemove } });
-  return toRemove.length;
+      { $match: { 'rows.1': { $exists: true } } },
+    ]).toArray();
+    const toRemove = groups.flatMap((group) => group.rows.slice(1).map((row) => row.id));
+    if (!toRemove.length) return 0;
+    // the messages first: until the duplicates are gone, a failure here is found
+    // again by the next build of the unique index, which runs this again
+    await messageVerifier.moveStoredMessagesToPayments(groups.map(({ _id: hash, rows: [kept] }) => ({
+      hash, txid: kept.txid, height: kept.height, value: kept.value,
+    })));
+    await collection.deleteMany({ _id: { $in: toRemove } });
+    return toRemove.length;
+  });
 }
 
 /**
@@ -742,6 +751,7 @@ async function resetExplorerCollections() {
       if (error.message !== 'ns not found') throw error;
     });
   }
+  pendingStoreChanges.changed();
   await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
   await prepareCollections();
   log.info('Preparation done');
@@ -765,6 +775,7 @@ async function restoreDatabaseToBlockheightState(height) {
 
   // restore appsHashes collection
   await dbHelper.removeDocumentsFromCollection(database, appsHashesCollection, { ...query, replaced: { $exists: false } });
+  pendingStoreChanges.changed();
   await fluxnodeAddressRecord.restoreToHeight(height, database);
   log.info('Rescanning Blockchain Parameters!');
   const databaseUpdates = dbHelper.onMaintenanceClient(dbopen.db(config.database.chainparams.database));
@@ -1196,6 +1207,13 @@ async function pollForNewBlocks() {
 
     if (daemonHeight > scannedBlockHeight) return after(Step.block(scannedBlockHeight + 1));
 
+    // At the synced chain's tip with no block to process, as an explorer that starts
+    // at the tip is: said once, as a block processed at the tip says it.
+    if (!tipReported) {
+      tipReported = true;
+      isSynced = true;
+      blockEmitter.emit('blocksProcessed', scannedBlockHeight);
+    }
     return after(Step.poll(), POLL_INTERVAL_MS);
   } catch (error) {
     log.error(`Explorer poll error: ${error.message}`);
@@ -1256,6 +1274,7 @@ async function recoverAndRestart(restoreDatabase, deepRestore) {
  * @returns {Promise<{next: object, waitMs: number}>}
  */
 async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
+  tipReported = false;
   const syncWaitMs = untilDaemonSyncedMs();
   if (syncWaitMs) return after(Step.init(restoreDatabase, deepRestore), syncWaitMs);
   try {

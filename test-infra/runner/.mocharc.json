@@ -1,5 +1,5 @@
 {
   "timeout": 60000,
   "slow": 5000,
-  "require": ["./framework/http-client.js"]
+  "require": ["./framework/http-client.js", "./framework/test-timing.js"]
 }

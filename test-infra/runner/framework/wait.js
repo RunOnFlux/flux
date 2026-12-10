@@ -287,8 +287,21 @@ export async function waitForPeerThreshold(node, timeout = 120000, opts) {
   return node.waitForEvent('peers:thresholdReached', () => true, timeout, opts);
 }
 
+// A node that looks for no peers cannot sync its app state, so unless fluxd
+// itself is what boot lacks, it settles its boot only at boot's deadline, out of
+// service for its app database. A wait that ends there refuses, naming why: the
+// fleet is peered (bootAndPeer) before a boot is waited on. Asked only of a node
+// on the build under test: a release has neither the deadline nor the states read.
 export async function waitForBootSettled(node, timeout = 120000, opts) {
-  return node.waitForEvent('boot:settled', () => true, timeout, opts);
+  const settled = await node.waitForEvent('boot:settled', () => true, timeout, opts);
+  if (node.runsBuildUnderTest === false) return settled;
+  const [dos, discovery] = await Promise.all([node.getTestState('dos'), node.getTestState('discovery')]);
+  const reason = dos?.dosMessage ?? '';
+  if (discovery?.running !== true && reason.startsWith('boot did not meet ')
+    && reason.includes('the app database ready') && !reason.includes('fluxd')) {
+    throw new Error(`waitForBootSettled: ${node.url} looks for no peers, so its boot settled only at boot's deadline (${reason}): peer the fleet (bootAndPeer) before waiting on a boot`);
+  }
+  return settled;
 }
 
 // Boot anchor for log-asserting suites: the boot:settled EVENT is the
@@ -340,12 +353,9 @@ export async function waitForImageUpdateChecked(node, timeout = 60000, opts) {
   return node.waitForEvent('imageUpdate:checked', () => true, timeout, opts);
 }
 
-export async function waitForImageUpdateRedeploy(node, appName, timeout = 120000, opts) {
-  return node.waitForEvent('imageUpdate:redeployTriggered', (d) => d.appName === appName, timeout, opts);
-}
-
-export async function waitForImageUpdateRedeployComplete(node, appName, timeout = 120000) {
-  return node.waitForEvent('imageUpdate:redeployComplete', (d) => d.appName === appName, timeout);
+// The image update redeployed an app onto the images its tags name.
+export async function waitForImageUpdateRedeployed(node, appName, timeout = 120000, opts) {
+  return node.waitForEvent('imageUpdate:redeployed', (d) => d.appName === appName, timeout, opts);
 }
 
 /**
@@ -472,7 +482,7 @@ export async function electionDecisionCount(node, identifier, decision) {
 
 // --- reconciler (appReconciler) ---
 
-// action: 'started' | 'stopped' | 'backoff' | 'recreated' | 'recreateFailed' (omit to match any)
+// action: 'started' | 'stopped' | 'restarted' | 'backoff' | 'recreated' | 'recreateFailed' (omit to match any)
 export async function waitForReconcileActuated(node, identifier, action, timeout = 60000, opts) {
   return node.waitForEvent(
     'reconciler:actuated',

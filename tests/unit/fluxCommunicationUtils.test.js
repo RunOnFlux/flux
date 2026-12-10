@@ -437,6 +437,35 @@ describe('fluxCommunicationUtils tests', () => {
       expect(isValid).to.equal(VerifyResult.MALFORMED);
     });
 
+    // Version 1 names its signer by a node key, in either form the node list holds;
+    // anything else, a version 2 signer's `{from}` among them, is not one.
+    describe('a version 1 signer that is not a node key', () => {
+      const compressed = `02${'ab'.repeat(32)}`;
+      const running = {
+        type: 'fluxapprunning', version: 1, name: 'testapp', hash: 'ab'.repeat(32), ip: '1.2.3.4:16127', broadcastedAt: Date.now(), runningSince: Date.now(),
+      };
+      const sent = async (signerKey) => {
+        const timeStamp = Date.now();
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(`1${JSON.stringify(running)}${timeStamp}`, privKey);
+        return fluxCommunicationUtils.verifyFluxBroadcast({
+          version: 1, pubKey: signerKey, timestamp: timeStamp, data: running, signature,
+        }, fluxList);
+      };
+
+      it('is refused as malformed: a collateral shaped as a version 2 signer, a wrong prefix or a wrong length', async () => {
+        const collateral = `${'cd'.repeat(32)}:0`;
+        for (const signerKey of [{ from: collateral }, [pubKey], `05${'ab'.repeat(64)}`, `${compressed}00`, `03${'ab'.repeat(31)}`, `04${'zz'.repeat(64)}`]) {
+          // eslint-disable-next-line no-await-in-loop
+          expect(await sent(signerKey), JSON.stringify(signerKey)).to.equal(VerifyResult.MALFORMED);
+        }
+      });
+
+      it('is a node key in either form: compressed and uncompressed pass the shape', async () => {
+        expect(await sent(compressed)).to.not.equal(VerifyResult.MALFORMED);
+        expect(await sent(pubKey)).to.not.equal(VerifyResult.MALFORMED);
+      });
+    });
+
     it('should return false if version is not 1', async () => {
       const timeStamp = Date.now();
       const version = 2;
@@ -785,6 +814,98 @@ describe('fluxCommunicationUtils tests', () => {
       const isValid = await fluxCommunicationUtils.verifyFluxBroadcast(dataToSend);
 
       expect(isValid).to.equal(VerifyResult.MALFORMED);
+    });
+
+    [
+      ['a number', (ms) => ms],
+      ['a date string', (ms) => new Date(ms).toISOString()],
+    ].forEach(([form, dated]) => {
+      it(`should refuse, as misdated, a signed message whose broadcastedAt, ${form}, is past the clock skew ahead of now, its timestamp now`, async () => {
+        const nodeIp = '192.168.1.100:16127';
+        const data = {
+          type: 'fluxnodesigterm',
+          ip: nodeIp,
+          broadcastedAt: dated(Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS + 60000),
+          version: 1,
+        };
+        const timestamp = Date.now();
+        const version = 1;
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+        networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+        const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+          version, pubKey, timestamp, data, signature,
+        });
+
+        expect(isValid).to.equal(VerifyResult.MISDATED);
+      });
+    });
+
+    [
+      ['past the largest date', 8.64e15 + 1],
+      ['a string that names no date', 'soon'],
+    ].forEach(([form, broadcastedAt]) => {
+      it(`should refuse, as misdated, a signed message whose broadcastedAt is ${form}`, async () => {
+        const nodeIp = '192.168.1.100:16127';
+        const data = {
+          type: 'fluxnodesigterm',
+          ip: nodeIp,
+          broadcastedAt,
+          version: 1,
+        };
+        const timestamp = Date.now();
+        const version = 1;
+        const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+        networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+        const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+          version, pubKey, timestamp, data, signature,
+        });
+
+        expect(isValid).to.equal(VerifyResult.MISDATED);
+      });
+    });
+
+    // Misdated is the signer's refusal, kept from the relay; a date checked before the signature
+    // would let a relay forge one free of charge.
+    it('should refuse a misdated message whose signature fails as a bad signature', async () => {
+      const nodeIp = '192.168.1.100:16127';
+      const data = {
+        type: 'fluxnodesigterm',
+        ip: nodeIp,
+        broadcastedAt: Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS + 60000,
+        version: 1,
+      };
+      const timestamp = Date.now();
+      const version = 1;
+      const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(`${version}${JSON.stringify({ ...data, ip: '10.0.0.1:16127' })}${timestamp}`, privKey);
+      networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+      const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+        version, pubKey, timestamp, data, signature,
+      });
+
+      expect(isValid).to.equal(VerifyResult.BAD_SIGNATURE);
+    });
+
+    it('should take a message whose broadcastedAt is within the clock skew ahead of now', async () => {
+      const nodeIp = '192.168.1.100:16127';
+      const data = {
+        type: 'fluxnodesigterm',
+        ip: nodeIp,
+        broadcastedAt: Date.now() + fluxCommunicationUtils.BROADCAST_CLOCK_SKEW_MS - 60000,
+        version: 1,
+      };
+      const timestamp = Date.now();
+      const version = 1;
+      const signature = await fluxCommunicationMessagesSender.getFluxMessageSignature(version + JSON.stringify(data) + timestamp, privKey);
+      networkStateStub.withArgs(nodeIp).resolves({ ip: nodeIp, tier: 'CUMULUS', pubkey: pubKey });
+
+      const isValid = await fluxCommunicationUtils.verifyFluxBroadcast({
+        version, pubKey, timestamp, data, signature,
+      });
+
+      expect(isValid).to.equal(VerifyResult.OK);
     });
   });
 });

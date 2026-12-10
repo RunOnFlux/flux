@@ -9,6 +9,7 @@ const verificationHelper = require('../verificationHelper');
 const log = require('../../lib/log');
 const upnpService = require('../upnpService');
 const portReconciler = require('../portReconciler');
+const upnpd = require('../upnpd');
 const localRemovalQueue = require('../appLifecycle/localRemovalQueue');
 const serviceHelper = require('../serviceHelper');
 const publicPorts = require('../utils/publicPorts');
@@ -22,9 +23,14 @@ const appUtilities = require('../utils/appUtilities');
 const { Privilege, authOf } = require('../utils/privileges');
 const fluxCaching = require('../utils/cacheManager');
 const globalState = require('../utils/globalState');
+const { untilSucceeds } = require('../utils/untilSucceeds');
+
+// How often the ports of an installed application whose specification did not
+// read at boot are asked for again.
+const UNREADABLE_RETRY_MS = 15 * 1000;
 const fluxEventBus = require('../utils/fluxEventBus');
 const policyStore = require('../policyStore');
-const { nodeSigner } = require('../utils/nodeSigner');
+const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
 // Global cache for failed nodes
 const failedNodesTestPortsCache = new Map();
@@ -157,19 +163,26 @@ async function appsWithPorts(specs) {
  *   and the ports each holds
  */
 async function assignedPortsInstalledApps() {
-  const dbopen = dbHelper.databaseConnection();
-  const database = dbopen.db(config.database.appslocal.database);
-  const query = {};
-  const projection = { projection: { _id: 0 } };
-  const results = await dbHelper.findInDatabase(database, localAppsInformation, query, projection);
-
-  const { apps, unreadable } = await appsWithPorts(results);
+  const { apps, unreadable } = await module.exports.installedAppsWithPorts();
 
   if (unreadable.length) {
-    throw new Error(`Cannot list ports in use: ${unreadable.length} of ${results.length} application specifications could not be read`);
+    throw new Error(`Cannot list ports in use: ${unreadable.length} of ${apps.length + unreadable.length} application specifications could not be read`);
   }
 
   return apps;
+}
+
+/**
+ * The applications installed on this node, those whose specification reads with
+ * the ports each holds, and those whose specification does not.
+ * @returns {Promise<{apps: Array<{name: string, ports: number[]}>, unreadable: Array<object>}>}
+ *   Rejects only when the installed applications cannot be read at all.
+ */
+async function installedAppsWithPorts() {
+  const dbopen = dbHelper.databaseConnection();
+  const database = dbopen.db(config.database.appslocal.database);
+  const results = await dbHelper.findInDatabase(database, localAppsInformation, {}, { projection: { _id: 0 } });
+  return appsWithPorts(results);
 }
 
 /**
@@ -382,6 +395,103 @@ async function restoreAppsPortsPass() {
   }
 }
 
+// The timer of each app port flux-upnpd reports failing, by `port/protocol`.
+const failingTimers = new Map();
+// The failures that say an app's port is not working: the router refused the mapping, a host
+// outside the node's ring holds the port, or the lease flux-upnpd last wrote for it ran out with
+// the router not answering since.
+const APP_PORT_FAILURES = new Set(['refused', 'held', 'lapsed']);
+
+/**
+ * Whether a mapping's state says its app's port is not working, on a node that maps through UPnP.
+ * @param {{state: string, failure: string|null}|undefined} entry
+ * @returns {boolean}
+ */
+function appPortNotWorking(entry) {
+  return upnpd.upnpOn() === true && entry?.state === 'failing' && APP_PORT_FAILURES.has(entry.failure);
+}
+
+/**
+ * Queues the removal of the app whose port has been failing since `entry.sinceMs`, if the port
+ * is still an installed app's.
+ * @param {{port: number, protocol: string, failure: string, holder: string|null, reason: string|null, sinceMs: number}} entry
+ */
+function removeAppOfFailingPort(entry) {
+  failingTimers.delete(`${entry.port}/${entry.protocol}`);
+  const now = upnpd.mappingStates().find(({ port, protocol }) => port === entry.port && protocol === entry.protocol);
+  if (!appPortNotWorking(now)) return;
+  const app = portReconciler.desiredAppPorts().find(({ port }) => port === entry.port);
+  if (!app) return;
+  const name = app.description.slice(APP_DESCRIPTION_PREFIX.length);
+  const why = entry.failure === 'held' ? `held by ${entry.holder}` : entry.reason;
+  const minutes = Math.round((monotonicMs() - entry.sinceMs) / 60000);
+  log.warn(`REMOVAL REASON: UPNP port mapping failure - ${name}'s port ${entry.protocol.toUpperCase()} ${entry.port} has failed to map for ${minutes}m: ${entry.failure}${why ? ` (${why})` : ''} (portManager)`);
+  fluxEventBus.publish('upnp:failingAppRemoved', {
+    app: name, port: entry.port, protocol: entry.protocol, failure: entry.failure,
+  });
+  localRemovalQueue.queueRemovals([name]);
+}
+
+/**
+ * Times a mapping's state: one that says its app's port is not working removes the app once it
+ * has said so for config.upnp.failingAppRemovalMs; any other ends its timer.
+ * @param {{port: number, protocol: string, state: string, failure: string|null, sinceMs: number}} entry
+ */
+function timeMappingState(entry) {
+  const key = `${entry.port}/${entry.protocol}`;
+  clearTimeout(failingTimers.get(key));
+  failingTimers.delete(key);
+  if (!appPortNotWorking(entry)) return;
+  const waitMs = Math.max(0, entry.sinceMs + config.upnp.failingAppRemovalMs - monotonicMs());
+  failingTimers.set(key, setTimeout(() => removeAppOfFailingPort(entry), waitMs));
+}
+
+/**
+ * Ends every mapping's timer: nothing is known of them, or the node no longer maps through UPnP.
+ */
+function endMappingTimers() {
+  failingTimers.forEach((timer) => clearTimeout(timer));
+  failingTimers.clear();
+}
+
+/**
+ * Times every mapping's state again, from flux-upnpd's state on a new event stream or as UPnP
+ * comes on.
+ */
+function timeMappingStates() {
+  endMappingTimers();
+  upnpd.mappingStates().forEach(timeMappingState);
+}
+
+/**
+ * Where flux-upnpd maps the node's ports: removes an app once any of its ports has been known
+ * not to work (appPortNotWorking) for config.upnp.failingAppRemovalMs, from the state flux-upnpd
+ * gives each mapping and how long it has been in it. UPnP going off and a stream ending end every
+ * timer; the next state times them again. Follows flux-upnpd once boot has declared the installed apps'
+ * ports (upnpd.whenDesiredOpen), the set a failing port's app is found in; the returned function
+ * stops it.
+ * @returns {function(): void}
+ */
+function removeAppsWithFailingPorts() {
+  let stopped = false;
+  upnpd.whenDesiredOpen().then(() => {
+    if (stopped) return;
+    upnpd.events.on('states', timeMappingStates);
+    upnpd.events.on('mappingState', timeMappingState);
+    upnpd.events.on('upnp', timeMappingStates);
+    upnpd.events.on('ended', endMappingTimers);
+    timeMappingStates();
+  });
+  return () => {
+    stopped = true;
+    upnpd.events.off('states', timeMappingStates);
+    upnpd.events.off('mappingState', timeMappingState);
+    upnpd.events.off('upnp', timeMappingStates);
+    upnpd.events.off('ended', endMappingTimers);
+    endMappingTimers();
+  };
+}
+
 /**
  * Once per FluxOS start, removes the router's UPnP mappings to this node that
  * nothing here holds any more (see upnpService.removeStaleMappings).
@@ -406,9 +516,6 @@ async function removeStaleUpnpMappings() {
     const removed = await upnpService.removeStaleMappings(async () => {
       const configuredApiPort = globalThis.userconfig.initial.apiport || config.server.apiport;
       const held = [...upnpService.corePorts(listeningApiPort()), ...upnpService.corePorts(configuredApiPort)];
-      if (socketPath()) {
-        [publicPorts.getApiPort(), ...publicPorts.getAlsoServing()].forEach((port) => held.push(...upnpService.corePorts(port)));
-      }
       const installedApps = await assignedPortsInstalledApps();
       installedApps.forEach((app) => held.push(...app.ports));
       return held;
@@ -460,30 +567,78 @@ async function mapDeclaredPorts(declared) {
 }
 
 /**
- * Wants every installed app's ports mapped, once at boot: what the refresh
- * renews from then on (restoreAppsPortsSupport). Resolves once each port is
- * wanted; the mappings follow in the background (portReconciler.keep), each
- * only while its port is still wanted at its turn, so a removal that releases a
- * port meanwhile leaves it unmapped. An install wants its own ports, and a
- * removal releases them.
+ * Records every installed app's ports as the ports the node's apps want, once
+ * at boot, whether or not the node maps through UPnP: an install records its
+ * own ports and a removal forgets them, so the record is always the installed
+ * apps' ports.
+ *
+ * Where flux-upnpd maps the node's ports, it is given the whole set once every
+ * port is recorded (upnpd.openDesired); flux-upnpd maps them while UPnP is on.
+ * A table that cannot be read leaves it the set it was last given.
+ *
+ * Where FluxOS maps the router itself, a UPnP node maps them in the background
+ * (portReconciler.keep), each only while its port is still wanted at its turn,
+ * so a removal that releases a port meanwhile leaves it unmapped; the refresh
+ * renews them from then on (restoreAppsPortsSupport).
  * @returns {Promise<void>}
  */
+async function declareAppPorts(apps) {
+  const declared = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const application of apps) {
+    // eslint-disable-next-line no-restricted-syntax
+    for (const port of application.ports) {
+      const entry = { port: serviceHelper.ensureNumber(port), description: `${APP_DESCRIPTION_PREFIX}${application.name}` };
+      // eslint-disable-next-line no-await-in-loop
+      await portReconciler.declare(entry.port, entry.description);
+      declared.push(entry);
+    }
+  }
+  return declared;
+}
+
+/**
+ * Declares the ports of installed applications whose specification did not read
+ * at boot, each once it reads, asking again every UNREADABLE_RETRY_MS. An
+ * application no longer installed is let go.
+ * @param {string[]} names
+ * @returns {Promise<void>}
+ */
+async function declareOnceReadable(names) {
+  let pending = new Set(names);
+  while (pending.size) {
+    // eslint-disable-next-line no-await-in-loop
+    await serviceHelper.delay(UNREADABLE_RETRY_MS);
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const { apps, unreadable } = await module.exports.installedAppsWithPorts();
+      // eslint-disable-next-line no-await-in-loop
+      const declared = await declareAppPorts(apps.filter((app) => pending.has(app.name) && !globalState.departingApps.has(app.name)));
+      if (declared.length && !upnpd.connection() && upnpService.isUPNP()) mapDeclaredPorts(declared);
+      const stillUnreadable = new Set(unreadable.map((spec) => spec.name));
+      pending = new Set([...pending].filter((name) => stillUnreadable.has(name)));
+    } catch (error) {
+      log.error(`declareOnceReadable - ${error.message}`);
+    }
+  }
+}
+
 async function declareInstalledAppsPorts() {
   try {
-    if (!upnpService.isUPNP()) return;
-    const installedApps = await assignedPortsInstalledApps();
-    const declared = [];
-    // eslint-disable-next-line no-restricted-syntax
-    for (const application of installedApps) {
-      // eslint-disable-next-line no-restricted-syntax
-      for (const port of application.ports) {
-        const entry = { port: serviceHelper.ensureNumber(port), description: `${APP_DESCRIPTION_PREFIX}${application.name}` };
-        // eslint-disable-next-line no-await-in-loop
-        await portReconciler.declare(entry.port, entry.description);
-        declared.push(entry);
-      }
+    const throughUpnpd = Boolean(upnpd.connection());
+    // A boot step: held until the installed apps can be read. An application whose
+    // specification does not read (an enterprise one, before fluxbenchd can decrypt
+    // it) holds no boot: its ports are declared once it reads.
+    const { apps, unreadable } = await untilSucceeds('Reading the installed apps\' ports', () => module.exports.installedAppsWithPorts());
+    // an app being removed releases its own ports
+    const declared = await declareAppPorts(apps.filter((app) => !globalState.departingApps.has(app.name)));
+    if (throughUpnpd) await upnpd.openDesired();
+    else if (upnpService.isUPNP()) mapDeclaredPorts(declared);
+    if (unreadable.length) {
+      const names = unreadable.map((spec) => spec.name);
+      log.warn(`declareInstalledAppsPorts - the ports of ${names.join(', ')} are declared once their specifications read`);
+      declareOnceReadable(names);
     }
-    mapDeclaredPorts(declared);
   } catch (error) {
     log.error(`declareInstalledAppsPorts - ${error.message}`);
   }
@@ -595,7 +750,7 @@ async function portsInUseApi(req, res) {
     //
     // Not asked of an operator: they authenticate as themselves, and a person
     // asking by hand has no signature for anyone to capture.
-    const claimsSignature = Boolean(processedBody.pubKey && processedBody.signature);
+    const claimsSignature = Boolean((processedBody.pubKey || (processedBody.version === 2 && processedBody.from)) && processedBody.signature);
     const askedAt = claimsSignature ? Number(processedBody.timestamp) : null;
 
     if (claimsSignature) {
@@ -605,7 +760,7 @@ async function portsInUseApi(req, res) {
       }
     }
 
-    const signed = await fluxNetworkHelper.verifySignedFluxnodeMessage(processedBody);
+    const signed = await fluxNetworkHelper.verifySignedFluxnodeMessage(processedBody, { addressed: true });
     const authorized = signed
       ? true
       : await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
@@ -627,8 +782,12 @@ async function portsInUseApi(req, res) {
 
     // askedAt is the ASK's time signed back, not this answer's. It is what makes
     // the answer good for one question rather than for every later one.
-    const answer = { pubKey: signer.pubKey, ports, askedAt };
-    const signature = signer.sign(JSON.stringify(answer));
+    // For the node that asked, by its collateral, where its signature on the ask was checked.
+    const asker = signer.version === 2 && signed && processedBody.version === 2 ? { to: processedBody.from } : {};
+    const answer = {
+      ...signer.sender, ...asker, ports, askedAt,
+    };
+    const signature = await signer.sign(JSON.stringify(answer));
 
     // A key this node has is not a signature it produced. An unsigned answer is
     // discarded at the other end without a word; say what happened instead.
@@ -749,18 +908,18 @@ async function askSiblingsForHeldPort(appPorts, localSocketAddress) {
   // the network, for ever. It is also what binds the ANSWER to this question:
   // the sibling signs the time back, so a captured answer cannot be replayed
   // into a later ask either. One field, both directions.
-  const ask = { pubKey: signer.pubKey, asking: 'portsInUse', timestamp: Date.now() };
-  const signature = signer.sign(JSON.stringify(ask));
-
-  if (!signature) {
-    log.warn('siblingHoldingPort - could not sign the request; no sibling was asked');
-    return null;
-  }
-
-  const signedAsk = { ...ask, signature };
+  // Signed for each sibling: an ask names the node it is for.
+  const askedAt = Date.now();
 
   const answers = await Promise.all(siblings.map(async (address) => {
     try {
+      const ask = { asking: 'portsInUse', timestamp: askedAt };
+      const signedAsk = await signedRequestTo(signer, address, ask);
+      if (!signedAsk) {
+        log.warn(`siblingHoldingPort - could not sign the request; ${address} was not asked`);
+        return null;
+      }
+
       const response = await axios.post(
         `http://${extractIp(address)}:${extractPort(address)}/flux/portsinuse`,
         signedAsk,
@@ -1162,7 +1321,6 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
       port: localPort,
       appname: 'appPortsTest',
       ports: portsToTest,
-      pubKey: signer.pubKey,
       // Asks the peer to READ each port and hand back what it found. The token
       // it should find is deliberately not here: a peer that never learns it
       // cannot produce it without actually reaching us.
@@ -1171,10 +1329,6 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
       // is handed back.
       protocols: ['tcp', 'udp'],
     };
-    const stringData = JSON.stringify(data);
-    // eslint-disable-next-line no-await-in-loop
-    const signature = signer.sign(stringData);
-    data.signature = signature;
     // Every attempt does one of two things: it DECIDES, or it records what it
     // learned and asks somebody else. Running out - of attempts, of peers, of
     // anyone willing to answer - is resolved once, after the loop.
@@ -1244,7 +1398,12 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
 
       // first check against our IP address
       // eslint-disable-next-line no-await-in-loop
-      const resMyAppAvailability = await axios.post(`http://${askingIP}:${askingIpPort}/flux/checkappavailability`, JSON.stringify(data), axiosConfig).catch((error) => {
+      // A request that could not be signed for this peer is sent as it is, and
+      // refused there: the peer's refusal is read as any other.
+      // eslint-disable-next-line no-await-in-loop
+      const request = await signedRequestTo(signer, randomSocketAddress, data) ?? data;
+      // eslint-disable-next-line no-await-in-loop
+      const resMyAppAvailability = await axios.post(`http://${askingIP}:${askingIpPort}/flux/checkappavailability`, JSON.stringify(request), axiosConfig).catch((error) => {
         log.error(`${askingIP} for app availability is not reachable`);
         log.error(error);
       });
@@ -1604,19 +1763,16 @@ async function callOtherNodeToKeepUpnpPortsOpen() {
       ip: localIp,
       apiPort,
       ports,
-      pubKey: signer.pubKey,
       timestamp: Math.floor(Date.now() / 1000),
     };
-
-    const stringData = JSON.stringify(dataUPNP);
-    const signature = signer.sign(stringData);
-    dataUPNP.signature = signature;
+    const request = await signedRequestTo(signer, randomSocketAddress, dataUPNP);
+    if (!request) throw new Error('Unable to sign the UPnP request');
 
     const logMsg = `callOtherNodeToKeepUpnpPortsOpen - calling ${askingIP}:${askingIpPort} to test ports: ${ports}`;
     log.info(logMsg);
 
     const url = `http://${askingIP}:${askingIpPort}/flux/keepupnpportsopen`;
-    await axios.post(url, dataUPNP, axiosConfig).catch(() => {
+    await axios.post(url, request, axiosConfig).catch(() => {
       // callOtherNodeToKeepUpnpPortsOpen();
     });
   } catch (error) {
@@ -1629,12 +1785,15 @@ module.exports = {
   ensureAppUniquePorts,
   appsWithPorts,
   assignedPortsInstalledApps,
+  installedAppsWithPorts,
+  UNREADABLE_RETRY_MS,
   assignedPortsGlobalApps,
   ensureApplicationPortsNotUsed,
   restoreFluxPortsSupport,
   restoreAppsPortsSupport,
   restorePortsSupport,
   refreshPortsInSlot,
+  removeAppsWithFailingPorts,
   declareInstalledAppsPorts,
   removeStaleUpnpMappings,
   getAllUsedPorts,

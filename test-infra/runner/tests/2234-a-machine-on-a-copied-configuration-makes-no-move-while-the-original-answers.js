@@ -50,8 +50,8 @@ describe('a machine on a copied configuration makes no move while the original a
   // A list entry names its address bare when the port is the default.
   const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:16127`);
   const collateralAt = async () => {
-    const list = await client(BYSTANDER).get(`/daemon/viewdeterministiczelnodelist?_=${Date.now()}`);
-    return (list.data || []).map((node) => socketOf(node.ip))
+    const list = await client(BYSTANDER).getNodeList();
+    return list.map((node) => socketOf(node.ip))
       .find((ip) => ip === listedAddress(LISTED) || ip === listedAddress(COPY)) ?? null;
   };
   const movesHeld = async () => (await dbClient(BYSTANDER + 1).appStateEvents({ type: 'ipchanged' }))

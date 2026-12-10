@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const { tagHeightIsCurrent } = require('../../ZelBack/src/services/utils/clientTag');
 const realAllowances = require('../../ZelBack/src/services/utils/unpaidAllowances');
+const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 
 const TIP = 3081700;
 const TAG_HEIGHT = 3081600;
@@ -10,6 +11,11 @@ const TAG = 'a'.repeat(64);
 const OTHER_TAG = 'b'.repeat(64);
 const ENTRY_KEY = '04entry';
 const RELAY_KEY = '04relay';
+const ENTRY_COLLATERAL = `${'c'.repeat(64)}:1`;
+const ENTRY_SIBLING = `${'d'.repeat(64)}:0`;
+const ENTRY_PAYMENT = 't1EntryOperatorPaymentAddress';
+// 69 bytes in their one base64 spelling: the shape runtimeCertificate.parse takes.
+const CERT = Buffer.alloc(69, 7).toString('base64');
 
 const VerifyResult = Object.freeze({
   OK: 'ok', MALFORMED: 'malformed', BAD_SIGNATURE: 'badSignature', UNREADABLE: 'unreadable',
@@ -23,10 +29,11 @@ describe('unpaidAdmission tests', () => {
   let verifyBroadcasts;
   let clientTagFor;
   let getFluxNodePublicKey;
+  let ownSender;
+  let listed;
   let allowed;
   let submitterCap;
   let unpaidAdmission;
-  let floor = '8.22.0';
 
   // An app message in the order its admitting node signs it.
   const message = (fields = {}) => ({
@@ -44,6 +51,10 @@ describe('unpaidAdmission tests', () => {
     version: 1, timestamp: 1793351627000, pubKey, signature: `${pubKey}-sig`, ...fields,
   });
   const frameOf = (data, pubKey = ENTRY_KEY) => ({ ...originBy(pubKey), data });
+  // A version 2 origin: the admitting node named by its collateral, with its runtime key's certificate.
+  const originV2 = (fields = {}) => ({
+    version: 2, timestamp: 1793351627000, from: ENTRY_COLLATERAL, cert: CERT, signature: 'runtime-sig', ...fields,
+  });
 
   beforeEach(() => {
     process.env.FLUXOS_PATH = '/dat/usr/lib/fluxos';
@@ -56,25 +67,39 @@ describe('unpaidAdmission tests', () => {
       databaseConnection: sinon.stub().returns({ db: (name) => name }),
       findInDatabase: sinon.stub().callsFake(async (database, collection, query) => {
         if (collection === 'hashes') return query.hash.$in.filter((hash) => paid.has(hash)).map((hash) => ({ hash }));
-        if (collection === 'heldrows') return heldForChecking.get(JSON.stringify(query)) ?? [];
-        return held.get(JSON.stringify(query)) ?? [];
+        const rows = collection === 'heldrows' ? heldForChecking : held;
+        const [[field, value]] = Object.entries(query);
+        if (!value?.$in) return rows.get(JSON.stringify(query)) ?? [];
+        // a read of many values: each row carries the value it matched
+        return value.$in.flatMap((one) => (rows.get(JSON.stringify({ [field]: one })) ?? []).map((doc) => (field.startsWith('admission.')
+          ? { ...doc, admission: { [field.slice('admission.'.length)]: one } }
+          : { ...doc, [field]: one })));
       }),
     };
     verifyBroadcasts = sinon.stub().resolves([{ result: VerifyResult.OK }]);
     clientTagFor = sinon.stub().resolves({ clientTag: TAG, clientTagHeight: TAG_HEIGHT });
     getFluxNodePublicKey = sinon.stub().resolves(ENTRY_KEY);
+    // what this node signs under: version 1 by its node key, unless a test names a version 2 sender
+    ownSender = null;
+    // the node list, by collateral
+    listed = new Map([[ENTRY_COLLATERAL, { payment_address: ENTRY_PAYMENT }], [ENTRY_SIBLING, { payment_address: ENTRY_PAYMENT }]]);
     allowed = { clientTagCap: 3, originKeyCap: 5, largestClientCap: 3 };
     submitterCap = sinon.stub().returns(null);
     unpaidAdmission = proxyquire('../../ZelBack/src/services/appMessaging/unpaidAdmission', {
       config: {
         database: { appsglobal: { database: 'appsglobal', collections: { appsHeldMessages: 'heldrows' } }, daemon: { database: 'daemon' } },
-        minimumFluxOSAllowedVersion: floor,
-        fluxapps: { untaggedRefusedFrom: '8.24.0' },
       },
       '../utils/unpaidAllowances': { allowances: () => allowed, submitterCap },
       '../dbHelper': dbHelper,
       '../fluxCommunicationUtils': { verifyBroadcasts, VerifyResult },
-      '../fluxNetworkHelper': { getFluxNodePublicKey },
+      '../utils/nodeSigner': {
+        nodeSigner: async () => {
+          if (ownSender) return { sender: ownSender };
+          const pubKey = await getFluxNodePublicKey();
+          return pubKey ? { sender: { pubKey } } : null;
+        },
+      },
+      '../networkStateService': { getFluxnodeByCollateral: async (collateral) => listed.get(collateral) ?? null },
       '../utils/clientTag': { clientTagFor, tagHeightIsCurrent },
       '../utils/appConstants': { globalAppsTempMessages: 'temp', appsHashesCollection: 'hashes' },
     });
@@ -132,6 +157,43 @@ describe('unpaidAdmission tests', () => {
         clientTag: TAG, clientTagHeight: TAG_HEIGHT, origin: originBy(), originKey: ENTRY_KEY,
       });
       sinon.assert.notCalled(verifyBroadcasts);
+    });
+
+    it('takes a frame its admitting node signed in version 2, counted against the payment address the list shows for its collateral', async () => {
+      const data = tagged();
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(), data }, daemonHeight: TIP });
+
+      expect(admission.fields).to.deep.equal({
+        clientTag: TAG, clientTagHeight: TAG_HEIGHT, origin: originV2(), originKey: ENTRY_PAYMENT,
+      });
+    });
+
+    it('holds an operator\'s version 2 nodes to one allowance, through the payment address they share', async () => {
+      holding({ originKey: ENTRY_PAYMENT }, 5);
+      const data = tagged();
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2({ from: ENTRY_SIBLING }), data }, daemonHeight: TIP });
+
+      expect(admission).to.deep.equal({ refused: 'its admitting operator already has 5 unpaid app messages pending' });
+    });
+
+    it('refuses a version 2 frame from a collateral the node list does not show', async () => {
+      listed.delete(ENTRY_COLLATERAL);
+      const data = tagged();
+
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(), data }, daemonHeight: TIP });
+
+      expect(admission).to.deep.equal({ refused: 'the node list shows no node for its admitting collateral' });
+    });
+
+    it('refuses a version 2 frame without a collateral or a certificate in its one form', async () => {
+      const data = tagged();
+      const refusals = await Promise.all([
+        { from: 'c'.repeat(64) }, { cert: CERT.slice(4) }, { cert: undefined }, { pubKey: ENTRY_KEY, from: undefined },
+      ].map((fields) => unpaidAdmission.admitUnpaid(data, { frame: { ...originV2(fields), data }, daemonHeight: TIP })));
+
+      refusals.forEach((admission) => expect(admission).to.deep.equal({ refused: 'its admitting frame is malformed' }));
     });
 
     it('keeps the signature and nothing else of the frame', async () => {
@@ -245,10 +307,13 @@ describe('unpaidAdmission tests', () => {
       expect(admission).to.deep.equal({ refused: 'its arcaneSender is not a boolean' });
     });
 
-    it('takes a live untagged frame whatever else it carries, storing no origin', async () => {
-      const data = message({ padding: 'x'.repeat(64) });
+    it('takes a tagged message that carries no arcaneSender', async () => {
+      const data = tagged();
+      delete data.arcaneSender;
 
-      expect(await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP })).to.deep.equal({ fields: {} });
+      const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
+
+      expect(admission.refused).to.equal(undefined);
     });
 
     it('refuses a malformed tag and a tag height that is not current', async () => {
@@ -259,6 +324,129 @@ describe('unpaidAdmission tests', () => {
         .to.deep.equal({ refused: 'its client tag is malformed' });
       expect(await unpaidAdmission.admitUnpaid(stale, { frame: frameOf(stale), daemonHeight: TIP }))
         .to.deep.equal({ refused: `its client tag height ${TAG_HEIGHT - 240} is not current` });
+    });
+  });
+
+  describe('admitUnpaid: a run of admissions', () => {
+    const operatorReads = () => dbHelper.findInDatabase.getCalls()
+      .filter(({ args: [, collection, query] }) => collection === 'temp' && query.originKey?.$in?.includes(ENTRY_KEY)).length;
+    const admitInRun = (i, reads) => {
+      const data = tagged({ hash: `run${i}`, clientTag: String(i + 1).repeat(64) });
+      return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
+    };
+
+    it('reads an operator\'s stored messages once for the run', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, undefined, undefined]);
+      expect(operatorReads()).to.equal(1);
+    });
+
+    it('holds the run to the allowance by what it admitted', async () => {
+      holding({ originKey: ENTRY_KEY }, 3);
+      const reads = unpaidAdmission.storeReads();
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([
+        undefined, undefined, 'its admitting operator already has 5 unpaid app messages pending',
+      ]);
+    });
+
+    it('reads the store again once a place has left', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      const first = await admitInRun(0, reads);
+      first.release();
+      await admitInRun(1, reads);
+
+      expect(operatorReads()).to.equal(2);
+    });
+
+    it('reads every client of a run in one read', async () => {
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)]);
+
+      const admissions = [await admitInRun(0, reads), await admitInRun(1, reads), await admitInRun(2, reads)];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, undefined, undefined]);
+      const clientReads = dbHelper.findInDatabase.getCalls()
+        .filter(({ args: [, collection, query] }) => collection === 'temp' && 'clientTag' in query);
+      expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)] } }]);
+    });
+
+    it('reads every client of a run again in one read once a place has left', async () => {
+      const tags = ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64)];
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', tags);
+
+      const first = await admitInRun(0, reads);
+      first.release();
+      await admitInRun(1, reads);
+      await admitInRun(2, reads);
+
+      const clientReads = dbHelper.findInDatabase.getCalls()
+        .filter(({ args: [, collection, query] }) => collection === 'temp' && 'clientTag' in query);
+      expect(clientReads.map(({ args: [, , query] }) => query)).to.deep.equal([{ clientTag: { $in: tags } }, { clientTag: { $in: tags } }]);
+    });
+
+    it('holds each client of a run to its allowance by the run\'s read', async () => {
+      holding({ clientTag: '1'.repeat(64) }, 2);
+      keptForChecking({ clientTag: '1'.repeat(64) }, ['k0']);
+      paid.add('held1');
+      const reads = unpaidAdmission.storeReads();
+      await reads.prepare('clientTag', ['1'.repeat(64), '2'.repeat(64)]);
+
+      const sameClient = (hash) => {
+        const data = tagged({ hash, clientTag: '1'.repeat(64) });
+        return unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP, reads });
+      };
+
+      const admissions = [await sameClient('run0'), await sameClient('run1')];
+
+      expect(admissions.map((admission) => admission.refused)).to.deep.equal([undefined, 'its client already has 3 unpaid app messages pending']);
+    });
+
+    it('reads the store again once a payment or a removal is counted as a change', async () => {
+      const reads = unpaidAdmission.storeReads();
+
+      await admitInRun(0, reads);
+      pendingStoreChanges.changed();
+      await admitInRun(1, reads);
+
+      expect(operatorReads()).to.equal(2);
+    });
+
+    it('stops counting a stored message as it expires, part way through a run', async () => {
+      const clock = sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date'] });
+      held.set(JSON.stringify({ originKey: ENTRY_KEY }), [0, 1, 2, 3].map((i) => ({ hash: `stored${i}`, expireAt: new Date(Date.now() + 60_000) }))
+        .concat([{ hash: 'stored4', expireAt: new Date(Date.now() + 1_000) }]));
+      const reads = unpaidAdmission.storeReads();
+
+      const atCap = await admitInRun(0, reads);
+      clock.tick(1_001);
+      const afterExpiry = await admitInRun(1, reads);
+
+      expect(atCap).to.deep.equal({ refused: 'its admitting operator already has 5 unpaid app messages pending' });
+      expect(afterExpiry.refused).to.equal(undefined);
+      expect(operatorReads(), 'the expiry needed a read').to.equal(1);
+    });
+
+    it('does not count a stored message that has expired', async () => {
+      held.set(JSON.stringify({ originKey: ENTRY_KEY }), [0, 1, 2, 3, 4].map((i) => ({ hash: `stored${i}`, expireAt: new Date(Date.now() - (i === 0 ? 1 : -60_000)) })));
+
+      const admission = await admitInRun(0);
+
+      expect(admission.refused).to.equal(undefined);
+    });
+
+    it('reads the store for each message outside a run', async () => {
+      await admitInRun(0);
+      await admitInRun(1);
+
+      expect(operatorReads()).to.equal(2);
     });
   });
 
@@ -373,6 +561,15 @@ describe('unpaidAdmission tests', () => {
       expect(JSON.stringify(data)).to.equal(JSON.stringify(tagged()));
     });
 
+    it('checks a version 2 origin as the broadcast it is, and counts it against its node\'s payment address', async () => {
+      const reply = tagged({ origin: originV2() });
+
+      const admission = await unpaidAdmission.admitUnpaid(reply, { daemonHeight: TIP });
+
+      expect(admission.fields.originKey).to.equal(ENTRY_PAYMENT);
+      sinon.assert.calledOnceWithExactly(verifyBroadcasts, [{ ...originV2(), data: tagged() }]);
+    });
+
     it('takes a signature carried in a sync batch, which has no frame of its own', async () => {
       const admission = await unpaidAdmission.admitUnpaid(tagged({ origin: originBy() }), { daemonHeight: TIP });
 
@@ -419,57 +616,13 @@ describe('unpaidAdmission tests', () => {
   });
 
   describe('admitUnpaid: a message without a tag', () => {
-    it('takes it without counting anything, and stores nothing beside it', async () => {
-      // its frame may be an old node's rebuilt reply, which names whoever answered
-      const data = message();
-
-      const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data, RELAY_KEY), daemonHeight: TIP });
-
-      expect(admission).to.deep.equal({ fields: {} });
-      sinon.assert.notCalled(dbHelper.findInDatabase);
-    });
-
-    it('takes it from an operator that has used its allowance for tagged messages', async () => {
-      holding({ originKey: ENTRY_KEY }, 5);
+    it('refuses it, and reads nothing', async () => {
       const data = message();
 
       const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
 
-      expect(admission).to.deep.equal({ fields: {} });
-    });
-
-    describe('while the version floor is the last release that does not tag', () => {
-      before(() => { floor = '8.23.1'; });
-      after(() => { floor = '8.22.0'; });
-
-      it('takes it', async () => {
-        const data = message();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission).to.deep.equal({ fields: {} });
-      });
-    });
-
-    describe('once the version floor is the first release that tags', () => {
-      before(() => { floor = '8.24.0'; });
-      after(() => { floor = '8.22.0'; });
-
-      it('refuses it', async () => {
-        const data = message();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission).to.deep.equal({ refused: 'it carries no client tag' });
-      });
-
-      it('still takes a tagged message', async () => {
-        const data = tagged();
-
-        const admission = await unpaidAdmission.admitUnpaid(data, { frame: frameOf(data), daemonHeight: TIP });
-
-        expect(admission.fields.clientTag).to.equal(TAG);
-      });
+      expect(admission).to.deep.equal({ refused: 'it carries no client tag' });
+      sinon.assert.notCalled(dbHelper.findInDatabase);
     });
   });
 
@@ -662,6 +815,25 @@ describe('unpaidAdmission tests', () => {
       await unpaidAdmission.tagSubmission(client, TIP).then(
         () => expect.fail('should have refused'),
         (error) => expect(error.message).to.include('its client already has 3'),
+      );
+    });
+
+    it('refuses when this node can sign nothing, its certificate lapsed', async () => {
+      getFluxNodePublicKey.resolves(null);
+
+      await unpaidAdmission.tagSubmission(client, TIP).then(
+        () => expect.fail('should have refused'),
+        (error) => expect(error.message).to.equal('This node cannot sign an app message now'),
+      );
+    });
+
+    it('refuses when this node\'s operator has used its allowance, through the payment address of the collateral it signs under in version 2', async () => {
+      ownSender = { version: 2, from: ENTRY_COLLATERAL, cert: CERT };
+      holding({ originKey: ENTRY_PAYMENT }, 5);
+
+      await unpaidAdmission.tagSubmission(client, TIP).then(
+        () => expect.fail('should have refused'),
+        (error) => expect(error.message).to.include('its admitting operator already has 5'),
       );
     });
 

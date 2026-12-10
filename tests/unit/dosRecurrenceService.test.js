@@ -15,7 +15,7 @@ describe('dosRecurrenceService tests', () => {
 
   function load() {
     nodeDosState = proxyquire('../../ZelBack/src/services/nodeDosState', {
-      './utils/fluxEventBus': { publish: () => {} },
+      './utils/fluxEventBus': { publish: () => {}, snapshot: () => {} },
       '../lib/log': { error: () => {}, info: () => {}, warn: () => {} },
     });
     // Mongo's answers to a filtered upsert: a match replaces the record, no
@@ -264,10 +264,10 @@ describe('dosRecurrenceService tests', () => {
   });
 
   it('counts a failure a sticky owner holds the node out for', async () => {
-    const { UPNP_ROUTER } = nodeDosState.StickyDosOwner;
-    nodeDosState.setStickyDos(UPNP_ROUTER, 'router refuses the node');
+    const { BOOT } = nodeDosState.StickyDosOwner;
+    nodeDosState.setStickyDos(BOOT, 'boot did not meet fluxd ready within 300s of FluxOS\'s start');
     await service.settled();
-    nodeDosState.clearStickyDos(UPNP_ROUTER);
+    nodeDosState.clearStickyDos(BOOT);
     await service.settled();
 
     expect(stored.episodeHeights).to.deep.equal([1000]);

@@ -5,6 +5,8 @@
 
 const { expect } = require('chai');
 const sinon = require('sinon');
+const apicache = require('apicache');
+const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/registryCache');
 const config = require('config');
 
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
@@ -96,11 +98,14 @@ describe('a stored message follows this node\'s payment record', () => {
         ...message('MovedApp', 'movedhash', before).appSpecifications, hash: 'movedhash', height: HEIGHT,
       });
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: HEIGHT + 10 } });
+      const clear = sinon.stub(apicache, 'clear');
 
       await messageVerifier.alignStoredMessagesWithPayments([payment('movedhash', after)]);
 
       const rows = await globalDb.collection(appsInformation).find({ name: 'MovedApp' }).toArray();
       expect(rows.map((row) => [row.hash, row.height])).to.deep.equal([['movedhash', HEIGHT + 3]]);
+      // The message and its registry row are written by one operation, which empties the cached answers once.
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
     });
 
     it('leaves the registry row of an app whose message did not move', async () => {
@@ -133,7 +138,10 @@ describe('a stored message follows this node\'s payment record', () => {
       });
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: HEIGHT + 10 } });
 
+      const clear = sinon.stub(apicache, 'clear');
+
       expect(await messageVerifier.moveStoredMessagesToPayments([payment('movedhash', after)])).to.deep.equal(['MovedApp']);
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
 
       expect((await globalDb.collection(appsMessages).findOne({ hash: 'movedhash' })).height).to.equal(HEIGHT + 3);
       const row = await globalDb.collection(appsInformation).findOne({ name: 'MovedApp' });
@@ -151,8 +159,10 @@ describe('a stored message follows this node\'s payment record', () => {
       });
       await daemonDb.collection(appsHashes).insertOne(payment('promotedhash', remined));
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true, height: HEIGHT + 10 } });
+      const clear = sinon.stub(apicache, 'clear');
 
       expect(await messageVerifier.checkAndRequestApp('promotedhash', 'tx-remined', HEIGHT + 7, 100)).to.equal(true);
+      sinon.assert.calledOnceWithExactly(clear, REGISTRY_CACHE_GROUP);
 
       const stored = await globalDb.collection(appsMessages).findOne({ hash: 'promotedhash' });
       expect([stored.txid, stored.height]).to.deep.equal(['tx-remined', HEIGHT + 7]);

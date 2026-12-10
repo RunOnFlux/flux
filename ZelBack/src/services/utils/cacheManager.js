@@ -183,10 +183,6 @@ class FluxCacheManager {
       max: 6_000,
       ttl: FluxCacheManager.oneMinute,
     },
-    wsPeerCache: {
-      max: 100,
-      ttl: 15 * FluxCacheManager.oneMinute,
-    },
     // daemonServiceUtils
     daemonGenericCache: {
       max: 50,

@@ -94,7 +94,6 @@ loses the property, so the factor is pinned by a unit test.
 | `fluxapps.nodeMonitorDosRecoveryDelayMs` | 600000 | 10000 | 60.0x |
 | `fluxapps.nodeMonitorErrorRecoveryDelayMs` | 120000 | 5000 | 24.0x |
 | `fluxapps.nodeMonitorIntervalMs` | 1200000 | 10000 | 120.0x |
-| `fluxapps.nodeMonitorRemovalDelayMs` | 5000 | 1000 | 5.0x |
 | `fluxapps.portRestoreIntervalMs` | 600000 | 30000 | 20.0x |
 | `fluxapps.portTestBindDelayMs` | 5000 | 100 | 50.0x |
 | `fluxapps.portTestMaxAttempts` | 5 | 2 | 2.5x |
@@ -131,8 +130,7 @@ loses the property, so the factor is pinned by a unit test.
 | `upnp.cleanupCycleMs` | 600000 | 60000 | 10.0x |
 | `upnp.removalRetryFirstMs` | 30000 | 2000 | 15.0x |
 | `upnp.removalRetryMaxMs` | 60000 | 8000 | 7.5x |
-| `system.bootDaemonTimeoutMs` | 300000 | 30000 | 10.0x |
-| `system.bootSyncTimeoutMs` | 300000 | 30000 | 10.0x |
+| `system.bootDeadlineMs` | 300000 | 60000 | 5.0x |
 | `system.heartbeatIntervalMs` | 30000 | 10000 | 3.0x |
 
 ## Knobs with no reader - the harness value changes nothing

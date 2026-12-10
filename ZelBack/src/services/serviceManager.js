@@ -20,11 +20,11 @@ const appInstaller = require('./appLifecycle/appInstaller');
 const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
-const unregisteredEnterpriseCleanup = require('./appLifecycle/unregisteredEnterpriseCleanup');
 const localRemovalQueue = require('./appLifecycle/localRemovalQueue');
 const appController = require('./appManagement/appController');
 const monitoringOrchestrator = require('./appMonitoring/monitoringOrchestrator');
 const portManager = require('./appNetwork/portManager');
+const upnpd = require('./upnpd');
 const publicPorts = require('./utils/publicPorts');
 const { socketPath } = require('./utils/apiSocket');
 const appInspector = require('./appManagement/appInspector');
@@ -46,10 +46,12 @@ const fileOperationRecovery = require('./appSystem/fileOperationRecovery');
 const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
+const bootDeadline = require('./utils/bootDeadline');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
 const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
@@ -57,6 +59,7 @@ const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSend
 const appQueryService = require('./appQuery/appQueryService');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const runtimeKey = require('./daemonService/runtimeKey');
 const paymentPositions = require('./migrations/paymentPositions');
 const placements = require('./migrations/placements');
 const appMessageHashes = require('./migrations/appMessageHashes');
@@ -251,6 +254,7 @@ async function prepareDatabaseSchema() {
     // an app's holders by their signed announcements, and each holder's own events
     { key: { 'data.apps.name': 1 }, name: 'announcements by the apps they name', partialFilterExpression: { type: 'apprunning' } },
     { key: { 'envelope.pubKey': 1, type: 1 }, name: 'events by signing key' },
+    { key: { 'envelope.from': 1, type: 1 }, name: 'events by signing collateral' },
     // the events of a type at given addresses
     { key: { type: 1, ip: 1, expireAt: 1 }, name: 'events of a type at addresses, by expiry' },
     // the reports and removals of one app, by its name lowercased
@@ -304,24 +308,21 @@ async function prepareDatabaseSchema() {
  * it calls; the integration harness covers the sequence.
  */
 /**
- * On a UPnP node with a router address: its firewall rules for UPnP are written again every
- * hour, against an operator removing them on a legacy node, and from a minute after the start
- * other nodes are asked every 8 minutes to call its UPnP ports. A node that does not map
- * through UPnP runs neither.
- * @returns {boolean} whether the upkeep was started
+ * While the node maps through UPnP and has a router address, each read when the step is due:
+ * its firewall rules for UPnP are written again every hour, against an operator removing them on
+ * a legacy node, and from a minute after the start other nodes are asked every 8 minutes to call
+ * its UPnP ports.
  */
 function startRouterAddressUpkeep() {
-  if (!upnpService.isUPNP() || !userconfig.initial.routerIP) return false;
-  setInterval(() => {
-    upnpService.adjustFirewallForUPNP();
-  }, (60 * 60 * 1000) + 1000);
+  const whileUpnp = (step) => () => {
+    if (upnpService.isUPNP() && userconfig.initial.routerIP) step();
+  };
+  setInterval(whileUpnp(() => upnpService.adjustFirewallForUPNP()), (60 * 60 * 1000) + 1000);
+  const askPeers = whileUpnp(() => portManager.callOtherNodeToKeepUpnpPortsOpen());
   setTimeout(() => {
-    portManager.callOtherNodeToKeepUpnpPortsOpen();
-    setInterval(() => {
-      portManager.callOtherNodeToKeepUpnpPortsOpen();
-    }, 8 * 60 * 1000);
+    askPeers();
+    setInterval(askPeers, 8 * 60 * 1000);
   }, 1 * 60 * 1000);
-  return true;
 }
 
 async function startFluxFunctions() {
@@ -465,6 +466,22 @@ async function startFluxFunctions() {
     nodeStatusMonitor.initialize(appQueryService.installedApps, appUninstaller.removeAppLocally);
     // App startup manager owns all boot-time container lifecycle decisions:
     // Locations expired → remove all. Otherwise wait for daemon/DB, then reconcile.
+    // What boot needs by its deadline, beside fluxd naming this node's collateral.
+    // The router's ports only where FluxOS maps them itself (no flux-upnpd).
+    const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
+    bootDeadline.start([
+      { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
+      // Only a node fluxd confirms serves apps, and only one confirmed gets the peers the
+      // app database is built from.
+      {
+        name: 'the app database ready',
+        isMet: () => globalState.dbReady === true,
+        whenMet: () => Promise.race([globalState.waitForDbReady(), nodeConfirmationService.whenNotConfirmed()]),
+      },
+      { name: 'this node\'s address', isMet: () => fluxNetworkHelper.getKnownLocalSocketAddress() !== null, whenMet: () => fluxNetworkHelper.waitForLocalSocketAddress() },
+      ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
+      { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
+    ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
       log.error(`App startup manager error: ${error.message}`);
     });
@@ -480,10 +497,12 @@ async function startFluxFunctions() {
     syncthingService.startSyncthingSentinel();
     log.info('Syncthing service started');
 
-    // Wait for fluxd, and for what it reports about itself — manageAppsOnBoot
-    // (above) is fire-and-forget and gates on waitForDaemonReady() internally
-    // with a 5-min timeout. It must be running before daemonReady is set so its
-    // timeout/removal logic can trigger.
+    // Before the first read of fluxd's chain info, which says whether it
+    // certifies: the certificate is taken from that read.
+    runtimeKey.start();
+
+    // Wait for fluxd, and for what it reports about itself. manageAppsOnBoot
+    // (above) is not awaited: it waits for fluxd itself, within boot's deadline.
     await daemonServiceUtils.waitForFluxd();
     // awaited so isDaemonSynced cache is populated before hash sync reads it
     await daemonServiceMiscRpcs.daemonBlockchainInfoService();
@@ -751,12 +770,12 @@ async function startFluxFunctions() {
       // Best effort during boot — the reconciler starts monitoring per app as it settles.
       monitoringOrchestrator.startMonitoringOfApps(null).catch((error) => log.error(error));
     }, bootDelay(1 * 60 * 1000));
-    // Resolve this node's enterprise identity once, up front. The key comes off disk and
-    // policy arrives on an event, so this settles at boot rather than on a timer; the
+    // Resolve this node's enterprise identity once fluxd's status has said where its key
+    // is. Policy arrives on an event, so this settles at boot rather than on a timer; the
     // interval is the fallback for a config that cannot be read at all. Once cached, hot
     // paths (spawn loop) read it synchronously via getCachedEnterpriseIdentity() with no
     // network call and no throws.
-    enterpriseNetwork.scheduleIdentityResolution();
+    daemonNodeKey.onKnown(() => enterpriseNetwork.scheduleIdentityResolution());
 
     // Services that read from zelappsinformation wait for the orchestrator
     // to finish rebuilding it rather than guessing a setTimeout delay.
@@ -770,9 +789,7 @@ async function startFluxFunctions() {
       // keeping clear of the rebuild that just finished. Detached; placement
       // degrades to /16 arithmetic without a table.
       ipLocationSync.startSync().catch((err) => log.error(`ipLocationSync start error: ${err.message}`));
-      // One after the other: each removes with force, which takes and releases the removal hold.
-      unregisteredEnterpriseCleanup.removeUnregisteredEnterpriseApps()
-        .then(() => advancedWorkflows.checkAndRemoveEnterpriseAppsOnNonArcane());
+      advancedWorkflows.checkAndRemoveEnterpriseAppsOnNonArcane();
       // Detached. The sweep uninstalls apps, so it waits for policy this node has confirmed
       // is the network's, and everything below here starts whether or not that ever arrives.
       enterpriseNetwork.startOwnershipSweeps();
@@ -787,12 +804,18 @@ async function startFluxFunctions() {
       // read the local app table, so it waits on the same db the sweep beside it waits
       // on.
       imageManager.startComplianceSweeps(appQueryService.installedApps, appUninstaller.removeAppLocally);
-      // Detached: from the boot gate settling, once per cycle in this node's
-      // own refresh slot. Nothing waits on it.
-      portManager.refreshPortsInSlot();
-      // Detached: one pass per start, once the boot gate has settled and in
-      // this node's own slot. Nothing waits on it.
-      portManager.removeStaleUpnpMappings();
+      if (upnpd.connection()) {
+        // flux-upnpd keeps the mappings and removes stale ones, and configd
+        // the static ports' firewall: FluxOS removes an app whose ports fail.
+        portManager.removeAppsWithFailingPorts();
+      } else {
+        // Detached: from the boot gate settling, once per cycle in this node's
+        // own refresh slot. Nothing waits on it.
+        portManager.refreshPortsInSlot();
+        // Detached: one pass per start, once the boot gate has settled and in
+        // this node's own slot. Nothing waits on it.
+        portManager.removeStaleUpnpMappings();
+      }
     };
     startDbDependentServices();
     log.info('Starting setting Node Geolocation');

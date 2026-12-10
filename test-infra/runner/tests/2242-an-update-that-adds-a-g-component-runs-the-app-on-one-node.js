@@ -17,12 +17,12 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // A specification update gives a running app a second single-writer (g:)
 // component, on real syncthing daemons.
 //
-// A change to the components is a structure change: each holder removes the app
-// and installs it at the new specification, on its own reinstall pass. Between the
-// two passes one holder is at the new specification and the other still runs the
-// old one, and after both the app starts afresh. Through all of it no two nodes run
-// any g: component of the app at once (g-components.js), and once settled one node
-// runs both and the other runs neither.
+// Each holder applies the update in place, on its own update pass: the g: component
+// it has keeps its volume, and the added one is installed with a volume of its own.
+// Between the two passes one holder is at the new specification and the other still
+// runs the old one. Through all of it no two nodes run any g: component of the app at
+// once (g-components.js), and once settled one node runs both and the other runs
+// neither.
 //
 // DRIVEN BY BLOCKS: the reinstall pass fires on
 // `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0` (suite 85).

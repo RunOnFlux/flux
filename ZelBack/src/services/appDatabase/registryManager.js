@@ -35,11 +35,13 @@ const {
 const { Privilege, authOf } = require('../utils/privileges');
 const { appNameRegex } = require('../utils/appIdentity');
 const localRemovalQueue = require('../appLifecycle/localRemovalQueue');
+const { collateralOutpoint } = require('../utils/nodePinning');
 const {
-  extractIp, ipsMatch, normalizeSocketAddress,
+  DEFAULT_API_PORT, extractIp, extractPort, ipsMatch, normalizeSocketAddress,
 } = require('../utils/socketAddressUtils');
 const bodyLimit = require('../utils/bodyLimit');
 const { callerAddress } = require('../utils/apiSocket');
+const { registryOperation, registryWritten } = require('../utils/registryCache');
 
 // The most moves followed from one address. A node announces each move it makes,
 // so a real chain is one or two long; the bound only ends a chain that loops.
@@ -185,8 +187,30 @@ async function appLocation(appname) {
 // anything checks them, so only a version 1 move between two different
 // addresses counts.
 const MOVE_PROJECTION = Object.freeze({
-  _id: 0, ip: 1, broadcastedAt: 1, 'data.newIP': 1, 'data.version': 1, 'envelope.pubKey': 1,
+  _id: 0, ip: 1, broadcastedAt: 1, 'data.newIP': 1, 'data.version': 1, 'envelope.version': 1, 'envelope.pubKey': 1, 'envelope.from': 1,
 });
+
+/**
+ * What a stored event was signed under: its public key in version 1, its
+ * collateral in version 2 (utils/fluxBroadcastHelper.js `signerName`).
+ * @param {object} [envelope]
+ * @returns {string|null}
+ */
+function signerOfEnvelope(envelope) {
+  return (envelope?.version === 2 ? envelope.from : envelope?.pubKey) || null;
+}
+
+/**
+ * Whether `signer` (signerOfEnvelope) is the node the list shows: its key, or in
+ * version 2 its collateral.
+ * @param {string|null} signer
+ * @param {{pubkey: string, txhash: string, outidx: string|number}|null} node
+ * @returns {boolean}
+ */
+function signedByNode(signer, node) {
+  if (!signer || !node) return false;
+  return signer === node.pubkey || signer === `${node.txhash}:${Number(node.outidx)}`;
+}
 
 /**
  * Add a stored ipchanged event to `moves` when it is a move: version 1, between
@@ -200,7 +224,7 @@ function addMove(moves, event) {
   const to = typeof event.data?.newIP === 'string' ? normalizeSocketAddress(event.data.newIP) : null;
   const at = new Date(event.broadcastedAt).getTime();
   if (event.data?.version !== 1 || !from || !to || to === from || !Number.isFinite(at)) return null;
-  moves.set(from, { to, at, signer: event.envelope?.pubKey ?? null });
+  moves.set(from, { to, at, signer: signerOfEnvelope(event.envelope) });
   return to;
 }
 
@@ -297,8 +321,8 @@ async function currentAddressesOf(sayings) {
 /**
  * The listed node whose recorded moves end at `address`, or null: an address
  * it moved on from is no longer the node's. A node moves only itself, so every
- * move followed is one signed by the key the list holds for the node, and each
- * is newer than the one before it.
+ * move followed is one the node signed (signedByNode: its key, or in version 2 its
+ * collateral), and each is newer than the one before it.
  * @param {string} address A socket address.
  * @param {Array<{ip: string, pubkey: string}>} nodeList The deterministic list.
  * @returns {Promise<object|null>}
@@ -316,7 +340,7 @@ async function listedNodeMovedTo(address, nodeList) {
     let since = 0;
     for (let hop = 0; hop < MAX_ADDRESS_MOVES_FOLLOWED; hop += 1) {
       const move = moves.get(current);
-      if (!move || move.at <= since || move.signer !== node.pubkey) break;
+      if (!move || move.at <= since || !signedByNode(move.signer, node)) break;
       current = move.to;
       since = move.at;
     }
@@ -423,11 +447,42 @@ async function movesForView(addresses) {
 }
 
 /**
- * The holders of an app by their own signed word: each signing key whose newest
+ * When a listed node became active, epoch ms; 0 when the list does not say.
+ * @param {{activesince?: string|number}} node A node list entry.
+ * @returns {number}
+ */
+function activeSinceMs(node) {
+  const seconds = Number(node.activesince);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+}
+
+/**
+ * Every way an address can be stored: with its port, and without it when the
+ * port is the default.
+ * @param {string[]} addresses Socket addresses.
+ * @returns {string[]}
+ */
+function storedAddressForms(addresses) {
+  return [...new Set(addresses.flatMap((address) => {
+    const full = normalizeSocketAddress(address);
+    if (!full) return [];
+    return extractPort(full) === DEFAULT_API_PORT ? [full, extractIp(full)] : [full];
+  }))];
+}
+
+/**
+ * The holders of an app by their own signed word: each node whose newest
  * standing announcement names the app, and which has signed no removal of the
  * app and no SIGTERM since. A record stands while its expireAt is after
  * `atMs`, so nodes judging one instant count the same records whether or not
  * their own expiry sweep has run.
+ *
+ * A node is its collateral. An announcement speaks for the node at the address
+ * it was made from, or where that node's recorded moves made since lead, and
+ * counts only when the node list shows a node there under the key that signed
+ * it, and only when it was made after that node became active: one made before
+ * was made by another node of that key that held the address. One key signs for
+ * every node its operator runs, so it never stands for one node.
  *
  * Unsigned evictions are not read. They trim the location table, each node on
  * its own probe and any peer it syncs from, so the table can count an app's
@@ -435,14 +490,17 @@ async function movesForView(addresses) {
  * holder that signed it, or by time.
  * @param {string} appName Global app name.
  * @param {number} atMs The instant judged at, epoch ms.
- * @returns {Promise<Array<{key: string, ip: string, expireAt: Date}>>} One per
- *   signing key, its newest announcement's address and expiry.
+ * @param {function(string): Promise<object|null>} nodeAt The node the node list
+ *   shows at a socket address, or null.
+ * @returns {Promise<Array<{collateral: string, key: string, ip: string, expireAt: Date}>>}
+ *   One per node: its collateral as txhash:outidx, its signing key, the address
+ *   it holds and its newest announcement's expiry.
  */
-async function signedHoldersOf(appName, atMs) {
+async function signedHoldersOf(appName, atMs, nodeAt) {
   const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
   const standing = { $gt: new Date(atMs) };
   const projection = {
-    _id: 0, ip: 1, type: 1, dedupKey: 1, broadcastedAt: 1, expireAt: 1, 'data.apps.name': 1, 'data.appName': 1, 'envelope.pubKey': 1,
+    _id: 0, ip: 1, broadcastedAt: 1, expireAt: 1, 'data.apps.name': 1, 'envelope.version': 1, 'envelope.pubKey': 1, 'envelope.from': 1,
   };
   const naming = await dbHelper.findInDatabase(database, globalAppStateEvents, {
     type: 'apprunning',
@@ -450,17 +508,23 @@ async function signedHoldersOf(appName, atMs) {
     expireAt: standing,
     'data.apps.name': appName,
   }, { projection });
-  const keys = [...new Set(naming.map((event) => event.envelope?.pubKey).filter(Boolean))];
-  if (!keys.length) return [];
+  if (!naming.length) return [];
 
-  // A key's newest announcement decides: one made since, from any address,
-  // that no longer names the app means it no longer holds it.
+  // An announcement made since, at any address on the node's moves, that no
+  // longer names the app means it no longer holds it.
+  const moves = await addressMovesFrom(naming.map((event) => event.ip));
+  const addresses = new Set(naming.map((event) => event.ip));
+  moves.forEach((move, from) => {
+    addresses.add(from);
+    addresses.add(move.to);
+  });
+  const atAddresses = { ip: { $in: storedAddressForms([...addresses]) } };
   const [announcements, ends] = await Promise.all([
     dbHelper.findInDatabase(database, globalAppStateEvents, {
       type: 'apprunning',
-      expireAt: standing,
-      'envelope.pubKey': { $in: keys },
       dedupKey: 'v2',
+      expireAt: standing,
+      ...atAddresses,
     }, { projection }),
     dbHelper.findInDatabase(database, globalAppStateEvents, {
       $or: [
@@ -470,26 +534,40 @@ async function signedHoldersOf(appName, atMs) {
         { type: 'sigterm' },
       ],
       expireAt: standing,
-      'envelope.pubKey': { $in: keys },
-    }, { projection }),
+      ...atAddresses,
+    }, { projection: { _id: 0, ip: 1, broadcastedAt: 1 } }),
   ]);
+  const madeAt = (event) => new Date(event.broadcastedAt).getTime();
+  const heldAddress = (event) => followAddressMoves(event.ip, moves, madeAt(event));
+
   const newest = new Map();
   announcements.forEach((event) => {
-    const key = event.envelope.pubKey;
-    const held = newest.get(key);
-    if (!held || event.broadcastedAt > held.broadcastedAt) newest.set(key, event);
+    const address = heldAddress(event);
+    const held = newest.get(address);
+    if (!held || madeAt(event) > madeAt(held)) newest.set(address, event);
   });
   const endedAt = new Map();
   ends.forEach((event) => {
-    const key = event.envelope.pubKey;
-    if (!endedAt.has(key) || event.broadcastedAt > endedAt.get(key)) endedAt.set(key, event.broadcastedAt);
+    const address = heldAddress(event);
+    endedAt.set(address, Math.max(endedAt.get(address) ?? 0, madeAt(event)));
   });
 
+  const standingHolders = [...newest].filter(([address, event]) => (
+    (event.data?.apps ?? []).some((app) => app?.name === appName)
+    && !((endedAt.get(address) ?? 0) > madeAt(event))
+  ));
+  const listed = await Promise.all(standingHolders.map(([address]) => nodeAt(address)));
   const holders = [];
-  newest.forEach((event, key) => {
-    if (!(event.data?.apps ?? []).some((app) => app?.name === appName)) return;
-    if (endedAt.has(key) && endedAt.get(key) > event.broadcastedAt) return;
-    holders.push({ key, ip: event.ip, expireAt: event.expireAt });
+  standingHolders.forEach(([address, event], index) => {
+    const node = listed[index];
+    if (!signedByNode(signerOfEnvelope(event.envelope), node)) return;
+    if (madeAt(event) < activeSinceMs(node)) return;
+    holders.push({
+      collateral: collateralOutpoint({ txhash: node.txhash, txindex: Number(node.outidx) }),
+      key: node.pubkey,
+      ip: address,
+      expireAt: event.expireAt,
+    });
   });
   return holders;
 }
@@ -1634,130 +1712,133 @@ function registrationInformation(_req, res) {
  * @returns {Promise<void>} Completion status
  */
 async function expireGlobalApplications() {
-  // check if synced
-  try {
-    // get current height
-    const dbopen = dbHelper.databaseConnection();
-    const database = dbopen.db(config.database.daemon.database);
-    const query = { generalScannedHeight: { $gte: 0 } };
-    const projection = {
-      projection: {
-        _id: 0,
-        generalScannedHeight: 1,
-      },
-    };
-    const result = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
-    if (!result) {
-      throw new Error('Scanning not initiated');
-    }
-    const explorerHeight = serviceHelper.ensureNumber(result.generalScannedHeight);
-    // get all global applications specifications and evaluate expiration per app below
-    const databaseApps = dbopen.db(config.database.appsglobal.database);
-    const queryApps = {};
-    const projectionApps = {
-      projection: {
-        _id: 0, name: 1, hash: 1, expire: 1, height: 1,
-      },
-    };
-    // Read, decide and delete under the registry write lock: a promotion cannot store a renewal
-    // between the read and the delete, and a rebuild's rename cannot bring back an app deleted here.
-    const appNamesToExpire = await withRegistryWrite(async () => {
-      const results = await dbHelper.findInDatabase(databaseApps, globalAppsInformation, queryApps, projectionApps);
-      const appsToExpire = results.filter((appSpecs) => !appMessageChain.isInForce(appSpecs.height, appSpecs.expire, explorerHeight));
-      const expired = [];
-      // eslint-disable-next-line no-restricted-syntax
-      for (const app of appsToExpire) {
-        // Delete the spec that was read as expired, not whatever holds the name now.
-        // eslint-disable-next-line no-await-in-loop
-        const deleted = await dbHelper.findOneAndDeleteInDatabase(databaseApps, globalAppsInformation, { name: app.name, hash: app.hash }, projectionApps);
-        if (!deleted) {
-          log.info(`Application ${app.name} was updated while expiring, keeping it`);
-          // eslint-disable-next-line no-continue
-          continue;
-        }
-        log.info(`Expiring application ${app.name}`);
-        expired.push(app.name);
-
-        const queryDeleteAppErrors = { name: app.name };
-        // eslint-disable-next-line no-await-in-loop
-        await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsLocations, queryDeleteAppErrors);
-        // eslint-disable-next-line no-await-in-loop
-        await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsBroadcasts, { 'data.name': app.name });
-      }
-      return expired;
-    });
-
-    // get list of locally installed apps.
-    // Use dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const appQueryService = require('../appQuery/appQueryService');
-    const installedAppsRes = await appQueryService.installedApps();
-    if (installedAppsRes.status !== 'success') {
-      throw new Error('Failed to get installed Apps');
-    }
-    const appsInstalled = installedAppsRes.data;
-    // remove any installed app which height is lower (or not present) but is not infinite app
-    const appsToRemove = [];
-    const locallyExpired = [];
-    appsInstalled.forEach((app) => {
-      if (appNamesToExpire.includes(app.name)) {
-        appsToRemove.push(app);
-      } else if (!app.height) {
-        appsToRemove.push(app);
-      } else if (app.height === 0) {
-        // do nothing, forever lasting local app
-      } else if (!appMessageChain.isInForce(app.height, app.expire, explorerHeight)) {
-        locallyExpired.push(app);
-      }
-    });
-    // The installed record is only refreshed from a renewal or a transfer by
-    // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
-    // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
-    // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
-    // tenure only when that owner registered it after the installed term (a transfer is an
-    // update, never a registration); that is the case the install is removed for.
-    if (locallyExpired.length) {
-      const globalSpecs = await dbHelper.findInDatabase(
-        databaseApps,
-        globalAppsInformation,
-        { name: { $in: locallyExpired.map((app) => app.name) } },
-        {
-          projection: {
-            _id: 0, name: 1, owner: 1, expire: 1, height: 1,
-          },
+  return registryOperation(async () => {
+    // check if synced
+    try {
+      // get current height
+      const dbopen = dbHelper.databaseConnection();
+      const database = dbopen.db(config.database.daemon.database);
+      const query = { generalScannedHeight: { $gte: 0 } };
+      const projection = {
+        projection: {
+          _id: 0,
+          generalScannedHeight: 1,
         },
-      );
-      // eslint-disable-next-line no-restricted-syntax
-      for (const app of locallyExpired) {
-        const globalSpec = globalSpecs.find((spec) => spec.name === app.name);
-        const inForce = globalSpec && appMessageChain.isInForce(globalSpec.height, globalSpec.expire, explorerHeight);
-        const sameOwner = inForce && signatureVerifier.sameSigningIdentity(globalSpec.owner, app.owner);
-        const keep = sameOwner || (inForce && !appMessageChain.registeredByAnotherAfterTerm(
+      };
+      const result = await dbHelper.findOneInDatabase(database, scannedHeightCollection, query, projection);
+      if (!result) {
+        throw new Error('Scanning not initiated');
+      }
+      const explorerHeight = serviceHelper.ensureNumber(result.generalScannedHeight);
+      // get all global applications specifications and evaluate expiration per app below
+      const databaseApps = dbopen.db(config.database.appsglobal.database);
+      const queryApps = {};
+      const projectionApps = {
+        projection: {
+          _id: 0, name: 1, hash: 1, expire: 1, height: 1,
+        },
+      };
+      // Read, decide and delete under the registry write lock: a promotion cannot store a renewal
+      // between the read and the delete, and a rebuild's rename cannot bring back an app deleted here.
+      const appNamesToExpire = await withRegistryWrite(async () => {
+        const results = await dbHelper.findInDatabase(databaseApps, globalAppsInformation, queryApps, projectionApps);
+        const appsToExpire = results.filter((appSpecs) => !appMessageChain.isInForce(appSpecs.height, appSpecs.expire, explorerHeight));
+        const expired = [];
+        // eslint-disable-next-line no-restricted-syntax
+        for (const app of appsToExpire) {
+          // Delete the spec that was read as expired, not whatever holds the name now.
           // eslint-disable-next-line no-await-in-loop
-          await appMessagesThatCount(app.name),
-          app.height,
-          app.expire,
-          app.owner,
-          signatureVerifier.sameSigningIdentity,
-        ));
-        if (keep) {
-          log.info(`Application ${app.name} is expired locally but in force on the network, keeping it`);
-          fluxEventBus.count('expiry:installedApp', app.name, 'kept');
-        } else {
+          const deleted = await dbHelper.findOneAndDeleteInDatabase(databaseApps, globalAppsInformation, { name: app.name, hash: app.hash }, projectionApps);
+          if (!deleted) {
+            log.info(`Application ${app.name} was updated while expiring, keeping it`);
+            // eslint-disable-next-line no-continue
+            continue;
+          }
+          registryWritten();
+          log.info(`Expiring application ${app.name}`);
+          expired.push(app.name);
+
+          const queryDeleteAppErrors = { name: app.name };
+          // eslint-disable-next-line no-await-in-loop
+          await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsLocations, queryDeleteAppErrors);
+          // eslint-disable-next-line no-await-in-loop
+          await dbHelper.removeDocumentsFromCollection(databaseApps, globalAppsInstallingErrorsBroadcasts, { 'data.name': app.name });
+        }
+        return expired;
+      });
+
+      // get list of locally installed apps.
+      // Use dynamic require to avoid circular dependency
+      // eslint-disable-next-line global-require
+      const appQueryService = require('../appQuery/appQueryService');
+      const installedAppsRes = await appQueryService.installedApps();
+      if (installedAppsRes.status !== 'success') {
+        throw new Error('Failed to get installed Apps');
+      }
+      const appsInstalled = installedAppsRes.data;
+      // remove any installed app which height is lower (or not present) but is not infinite app
+      const appsToRemove = [];
+      const locallyExpired = [];
+      appsInstalled.forEach((app) => {
+        if (appNamesToExpire.includes(app.name)) {
           appsToRemove.push(app);
+        } else if (!app.height) {
+          appsToRemove.push(app);
+        } else if (app.height === 0) {
+          // do nothing, forever lasting local app
+        } else if (!appMessageChain.isInForce(app.height, app.expire, explorerHeight)) {
+          locallyExpired.push(app);
+        }
+      });
+      // The installed record is only refreshed from a renewal or a transfer by
+      // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
+      // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
+      // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
+      // tenure only when that owner registered it after the installed term (a transfer is an
+      // update, never a registration); that is the case the install is removed for.
+      if (locallyExpired.length) {
+        const globalSpecs = await dbHelper.findInDatabase(
+          databaseApps,
+          globalAppsInformation,
+          { name: { $in: locallyExpired.map((app) => app.name) } },
+          {
+            projection: {
+              _id: 0, name: 1, owner: 1, expire: 1, height: 1,
+            },
+          },
+        );
+        // eslint-disable-next-line no-restricted-syntax
+        for (const app of locallyExpired) {
+          const globalSpec = globalSpecs.find((spec) => spec.name === app.name);
+          const inForce = globalSpec && appMessageChain.isInForce(globalSpec.height, globalSpec.expire, explorerHeight);
+          const sameOwner = inForce && signatureVerifier.sameSigningIdentity(globalSpec.owner, app.owner);
+          const keep = sameOwner || (inForce && !appMessageChain.registeredByAnotherAfterTerm(
+            // eslint-disable-next-line no-await-in-loop
+            await appMessagesThatCount(app.name),
+            app.height,
+            app.expire,
+            app.owner,
+            signatureVerifier.sameSigningIdentity,
+          ));
+          if (keep) {
+            log.info(`Application ${app.name} is expired locally but in force on the network, keeping it`);
+            fluxEventBus.count('expiry:installedApp', app.name, 'kept');
+          } else {
+            appsToRemove.push(app);
+          }
         }
       }
+      const appsToRemoveNames = appsToRemove.map((app) => app.name);
+      appsToRemoveNames.forEach((appName) => {
+        log.warn(`Application ${appName} is expired, removing`);
+        log.warn(`REMOVAL REASON: App expired - ${appName} reached expiration date (registryManager)`);
+        fluxEventBus.count('expiry:installedApp', appName, 'removed');
+      });
+      localRemovalQueue.queueRemovals(appsToRemoveNames);
+    } catch (error) {
+      log.error(error);
     }
-    const appsToRemoveNames = appsToRemove.map((app) => app.name);
-    appsToRemoveNames.forEach((appName) => {
-      log.warn(`Application ${appName} is expired, removing`);
-      log.warn(`REMOVAL REASON: App expired - ${appName} reached expiration date (registryManager)`);
-      fluxEventBus.count('expiry:installedApp', appName, 'removed');
-    });
-    localRemovalQueue.queueRemovals(appsToRemoveNames);
-  } catch (error) {
-    log.error(error);
-  }
+  });
 }
 
 /**
@@ -1833,6 +1914,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     const held = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, { projection: { _id: 0, hash: 1, height: 1 } });
     if (held && held.hash === appSpecs.hash && held.height === appSpecs.height) return decide('alreadyHeld', governingHash, currentHeight);
     await dbHelper.replaceOneInDatabase(database, globalAppsInformation, { name: appSpecs.name }, appSpecs, { upsert: true });
+    registryWritten();
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });
@@ -2470,6 +2552,7 @@ module.exports = {
   appLocation,
   addressMovesFrom,
   addressMovesTo,
+  signedByNode,
   addressesMovedFromIp,
   currentAddressesOf,
   addressesLeadingTo,

@@ -31,13 +31,14 @@ const DETECTION_MS = 8 * 60 * 1000;
 // Election passes after the move in which the primary could stand down.
 const PASSES_WATCHED_MS = 3 * 60 * 1000;
 const TAKEOVER_MS = 6 * 60 * 1000;
-// A node that restarts on its new port has bootSyncTimeoutMs to sync its app
-// state before it removes every app it holds, and it cannot sync until its peers
-// take it at that port. Production gives it 300s; the shared harness fleet's 30s
-// would decide that race for the harness rather than for the product.
-const BOOT_SYNC_TIMEOUT_MS = 300000;
+// A node that restarts on its new port has bootDeadlineMs from its start to sync
+// its app state, or it is out of service and gives up every app it holds, and it
+// cannot sync until its peers take it at that port. Production gives it 300s; the
+// shared harness fleet's 60s would decide that race for the harness rather than for
+// the product.
+const BOOT_DEADLINE_MS = 300000;
 // Inside half of it, so a margin that shrinks fails here before it fails a node.
-const SYNCED_WITHIN_MS = BOOT_SYNC_TIMEOUT_MS / 2;
+const SYNCED_WITHIN_MS = BOOT_DEADLINE_MS / 2;
 
 describe('a primary whose api port changes keeps the app', function () {
   let fleet;
@@ -49,7 +50,7 @@ describe('a primary whose api port changes keeps the app', function () {
   before(async function () {
     this.timeout(900000);
     fleet = await placeSilentPrimaryApp({
-      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, system: { bootSyncTimeoutMs: BOOT_SYNC_TIMEOUT_MS },
+      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, system: { bootDeadlineMs: BOOT_DEADLINE_MS },
     });
     nodeIp = client(B).ip;
   });
@@ -76,7 +77,7 @@ describe('a primary whose api port changes keeps the app', function () {
     // Boot settles once the node has synced its app state at its new port - its
     // peers take it there once it has handled its move - or once the budget for
     // that has run out and it has removed every app it held.
-    await client(B).waitForEvent('boot:settled', () => true, BOOT_SYNC_TIMEOUT_MS + 60000);
+    await client(B).waitForEvent('boot:settled', () => true, BOOT_DEADLINE_MS + 60000);
     const settledMs = Date.now() - restartedAt;
     console.log(`# restart to boot settled: ${Math.round(settledMs / 1000)}s of the ${SYNCED_WITHIN_MS / 1000}s allowed`);
     expect(settledMs, 'from the restart to boot settled').to.be.below(SYNCED_WITHIN_MS);

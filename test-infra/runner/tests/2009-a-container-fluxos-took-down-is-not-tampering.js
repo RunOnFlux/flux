@@ -11,9 +11,9 @@
  * container_vanished. The tampering decision is made and written before the
  * recreate, so once the container is back the rows are final.
  *
- * Restart: an owner's soft redeploy of the component is held at install:beforePull,
- * after its container is removed and before the new one is created, and FluxOS is
- * restarted there.
+ * Restart: an owner's soft redeploy of the component is held at
+ * redeploy:afterTeardown, after its container is removed and before the new one is
+ * created, and FluxOS is restarted there.
  *
  * Late removal: an owner's soft redeploy of the app is held at
  * container:beforeRemove, with its container stopped and the removal recorded, and
@@ -28,6 +28,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
@@ -44,7 +45,7 @@ import { appOwnerKey } from '../framework/keys.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const BEFORE_PULL = 'install:beforePull';
+const AFTER_TEARDOWN = 'redeploy:afterTeardown';
 const BEFORE_REMOVE = 'container:beforeRemove';
 const HOLDER = 0;
 // how long FluxOS waits for one docker request before it gives up on it
@@ -63,12 +64,7 @@ describe('a container FluxOS took down is not tampering', function () {
   const container = async () => (await listAppContainers(holder.container, { all: true }))
     .find((c) => c.name === containerName) ?? null;
 
-  // The route is cached on its URL; the unique parameter makes each read a fresh one.
-  async function tamperingEvents() {
-    const res = await holder.get(`/apps/tamperingevents/${appName}?_=${Date.now()}`);
-    expect(res.status, `tamperingevents refused: ${JSON.stringify(res)}`).to.equal('success');
-    return res.data;
-  }
+  const tamperingEvents = () => dbClient(holder.num).tamperingEvents(appName);
 
   before(async function () {
     this.timeout(420000);
@@ -137,10 +133,10 @@ describe('a container FluxOS took down is not tampering', function () {
     expect(before, 'fixture: no container before the redeploy').to.be.a('string');
 
     const mark = holder.getLastEventId();
-    await holder.holdCheckpoint(BEFORE_PULL, appName);
+    await holder.holdCheckpoint(AFTER_TEARDOWN, appName);
     // FluxOS is killed while this request streams, so its end is a broken connection
     holder.redeployComponent(appName, component, auth.zelidauth).catch(() => {});
-    await holder.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_PULL && d.key === appName, 240000, { afterId: mark });
+    await holder.waitForEvent('checkpoint:held', (d) => d.name === AFTER_TEARDOWN && d.key === appName, 240000, { afterId: mark });
     expect(await container(), 'fixture: the redeploy held with its container still in place').to.equal(null);
 
     await restartFluxos(holder.container);

@@ -10,9 +10,11 @@ const messageVerifier = require('./appMessaging/messageVerifier');
 const admissionQuorum = require('./appMessaging/admissionQuorum');
 const verificationHelper = require('./verificationHelper');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const policyStore = require('./policyStore');
 const fluxCommunicationUtils = require('./fluxCommunicationUtils');
+const ownCollateral = require('./utils/ownCollateral');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const arcaneLink = require('./arcaneLink');
 const messageHelper = require('./messageHelper');
@@ -33,7 +35,7 @@ const {
 } = require('./utils/messageRoutes');
 
 const {
-  announcementSeen, announcementStore, announcementPeers, wsPeerCache,
+  announcementSeen, announcementStore, announcementPeers,
 } = cacheManager;
 // The hashes of app messages being handled from copies that cannot settle them (see
 // dispatchFluxMessage), each only while its copy is handled.
@@ -52,11 +54,12 @@ const {
 } = require('./utils/FluxPeerManager');
 const { NetworkStateManager } = require('./utils/networkStateManager');
 const { arrivedAuthenticated } = require('./utils/FluxPeerSocket');
-const { NAK_REASON, buildSyncSignatureMessage } = require('./utils/peerCodec');
+const { NAK_REASON, buildSyncSignatureMessage, buildSyncSignatureMessageV2 } = require('./utils/peerCodec');
 const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
 const networkPath = require('./utils/networkPath');
-const { signedBroadcast } = require('./utils/fluxBroadcastHelper');
+const { nodeSigner } = require('./utils/nodeSigner');
+const { envelopeOf, signedBroadcast, signerName } = require('./utils/fluxBroadcastHelper');
 const { wellFormed } = require('./utils/broadcastShape');
 const globalState = require('./utils/globalState');
 const verifyPool = require('./utils/verifyPool');
@@ -234,13 +237,14 @@ async function batchVerifyBroadcasts(broadcasts, label) {
   if (unreadable > 0) throw new Error(`${label} - ${unreadable} broadcasts could not be verified, the database did not answer`);
   const verified = broadcasts.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
   const signatureFailures = verdicts.filter(({ result }) => result === VerifyResult.BAD_SIGNATURE).length;
-  const nodeCheckFailures = broadcasts.length - verified.length - signatureFailures;
+  const misdated = verdicts.filter(({ result }) => result === VerifyResult.MISDATED).length;
+  const nodeCheckFailures = broadcasts.length - verified.length - signatureFailures - misdated;
 
   if (nodeCheckFailures > 0) {
     log.warn(`${label} - ${nodeCheckFailures} broadcasts failed node lookup`);
   }
 
-  log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts (${nodeCheckFailures} node lookup failures, ${signatureFailures} signature failures)`);
+  log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts (${nodeCheckFailures} node lookup failures, ${misdated} misdated, ${signatureFailures} signature failures)`);
   const taken = verified.filter((broadcast) => wellFormed(broadcast.data));
   if (taken.length < verified.length) log.warn(`${label} - ${verified.length - taken.length} verified broadcasts are not well formed`);
   return taken;
@@ -431,7 +435,7 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
       } else if (event.type === 'ipchanged') {
         await messageStore.storeAppStateEvent(event.type, { message: event.data, envelope: event.envelope });
         if (await messageStore.storeIPChangedMessage(event.data) === true) {
-          await arcaneLink.noteMoveTaken(event.data.newIP, event.envelope.pubKey, event.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
+          await arcaneLink.noteMoveTaken(event.data.newIP, signerName(event.envelope), event.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
         }
       }
     }
@@ -575,8 +579,9 @@ async function handleRequestMessageHash(messageHash, fromIP, port) {
       if (message) {
         const peer = peerManager.get(`${fromIP}:${port}`);
         if (peer) {
-          const privateKey = await fluxNetworkHelper.getFluxNodePrivateKey();
-          peer.send(networkPath.framed(message, (text) => verificationHelper.signMessage(text, privateKey), `${fromIP}:${port}`));
+          const signer = await nodeSigner();
+          const sign = signer ? signer.sign : async () => null;
+          peer.send(await networkPath.framed(message, sign, `${fromIP}:${port}`));
         }
       }
     }
@@ -698,11 +703,8 @@ async function recordOwnAddressMove(oldIp, newIp, broadcastedAt) {
     log.warn(`recordOwnAddressMove - this node cannot sign as itself; its move from ${oldIp} to ${newIp} is not recorded`);
     return;
   }
-  const {
-    version, timestamp, pubKey, signature,
-  } = JSON.parse(signed);
   await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, {
-    message: move, envelope: { version, timestamp, pubKey, signature },
+    message: move, envelope: envelopeOf(JSON.parse(signed)),
   });
   await messageStore.storeIPChangedMessage(move);
 }
@@ -721,6 +723,7 @@ const OWN_MOVE_RESIGN_MS = 120 * 1000;
 const pendingOwnMoves = [];
 let sendingOwnMoves = false;
 let recordedLoaded = true;
+let followingNodeKey = false;
 
 /**
  * Sign a move afresh: a new envelope timestamp over the same move.
@@ -764,20 +767,22 @@ function dropExpiredOwnMoves() {
 }
 
 /**
- * The moves this node signed to the address it holds now, read once per
- * process: a restart between noticing a move and the network hearing it would
- * otherwise leave the network without it. A move to this address that another
- * key signed is the previous holder's.
+ * The moves this node signed to the address it holds now, read once fluxd's
+ * status has said where the node key is, and again when that changes: a restart
+ * between noticing a move and the network hearing it would otherwise leave the
+ * network without it. A move to this address that another key signed is the
+ * previous holder's.
  */
 async function loadRecordedOwnMoves() {
   try {
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
-    const ownKey = await fluxNetworkHelper.getFluxNodePublicKey();
-    if (!ownKey) return;
+    // This node's moves were signed under its key in version 1, its collateral in version 2.
+    const own = [await fluxNetworkHelper.getFluxNodePublicKey(), ownCollateral.get()].filter(Boolean);
+    if (!own.length) return;
     const recorded = await registryManager.addressMovesTo(localSocketAddr);
     // eslint-disable-next-line no-restricted-syntax
     for (const [oldIp, { to, at, signer }] of recorded) {
-      if (signer === ownKey) addPendingOwnMove(oldIp, to, at);
+      if (own.includes(signer)) addPendingOwnMove(oldIp, to, at);
     }
     // Only a completed read counts: until then each connecting peer asks again.
     recordedLoaded = true;
@@ -791,7 +796,7 @@ async function loadRecordedOwnMoves() {
  * @param {string} peerKey
  */
 async function sendOwnMovesTo(peerKey) {
-  if (!recordedLoaded) await loadRecordedOwnMoves();
+  if (!recordedLoaded && daemonNodeKey.get() !== null) await loadRecordedOwnMoves();
   dropExpiredOwnMoves();
   const peer = peerManager.get(peerKey);
   if (!peer) return;
@@ -927,6 +932,14 @@ async function handleOwnAddressMove(oldIp, newIp, broadcastedAt) {
 function announceRecordedOwnMovesWhenConnected() {
   recordedLoaded = false;
   startSendingOwnMoves();
+  daemonNodeKey.onKnown(loadRecordedOwnMoves);
+  if (followingNodeKey) return;
+  followingNodeKey = true;
+  daemonNodeKey.onChange(() => {
+    recordedLoaded = false;
+    startSendingOwnMoves();
+    loadRecordedOwnMoves();
+  });
 }
 
 /**
@@ -938,14 +951,14 @@ function announceRecordedOwnMovesWhenConnected() {
 async function handleIPChangedMessage(message, fromIP, port) {
   try {
     noteOwnMoveHeardBack(hash(message.data));
-    const envelope = { version: message.version, timestamp: message.timestamp, pubKey: message.pubKey, signature: message.signature };
+    const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, { message: message.data, envelope });
     // storeIPChangedMessage answers true, false for a move too old to apply, or an
     // Error for one it refused - only true is a move worth passing on
     const rebroadcastToPeers = await messageStore.storeIPChangedMessage(message.data);
     if (rebroadcastToPeers === true) {
       fluxEventBus.publish('network:ipchanged', { oldIP: message.data.oldIP, newIP: message.data.newIP });
-      await arcaneLink.noteMoveTaken(message.data.newIP, message.pubKey, message.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
+      await arcaneLink.noteMoveTaken(message.data.newIP, signerName(message), message.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
     }
     const currentTimeStamp = Date.now();
     const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp, 240000);
@@ -967,7 +980,7 @@ async function handleAppRemovedMessage(message, fromIP, port) {
   try {
     // check if we have it any app running on that location and if yes, delete that information
     // rebroadcast message to the network if it's valid
-    const envelope = { version: message.version, timestamp: message.timestamp, pubKey: message.pubKey, signature: message.signature };
+    const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPREMOVED, { message: message.data, envelope });
     // storeAppRemovedMessage answers true, false for a removal too old to apply, or
     // an Error for one it refused - only true is a removal worth passing on
@@ -1013,7 +1026,7 @@ async function handleNodeSigtermMessage(message, fromIP, port) {
 
     log.info(`Found ${appsOnNode.length} apps for node ${ip}, updating expiration and rebroadcasting sigterm`);
 
-    const envelope = { version: message.version, timestamp: message.timestamp, pubKey: message.pubKey, signature: message.signature };
+    const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.SIGTERM, { message: message.data, envelope });
     fluxEventBus.publish('network:sigterm', { ip });
 
@@ -1087,14 +1100,14 @@ function noteBadMessage(peerSocket, verifyResult) {
 /**
  * What a peer has been asked for in the current hashFetchMissWindowMs.
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peerSocket
- * @returns {{startedAt: number, misses: number, served: number, reported: boolean}}
+ * @returns {{startedAt: number, misses: number, served: number}}
  */
 function fetchRecordOf(peerSocket) {
   const now = Date.now();
   const { fetchRecord } = peerSocket;
   if (now - fetchRecord.startedAt < config.fluxapps.hashFetchMissWindowMs) return fetchRecord;
   Object.assign(fetchRecord, {
-    startedAt: now, misses: 0, served: 0, reported: false,
+    startedAt: now, misses: 0, served: 0,
   });
   return fetchRecord;
 }
@@ -1103,43 +1116,51 @@ function fetchRecordOf(peerSocket) {
  * A peer announced a message, did not deliver it when asked, and another peer
  * did. A peer that delivers at all keeps its connection through a burst that
  * outruns it: one that announces and never delivers misses nearly everything.
- * Below hashFetchDisconnectFrom the connection stays, and the peer is logged once
- * in a window, as many times as it would have been disconnected.
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peerSocket
  */
 function noteFetchMiss(peerSocket) {
   const record = fetchRecordOf(peerSocket);
   record.misses += 1;
-  const { hashFetchMissesToDisconnect, hashFetchMissesPerServed, hashFetchDisconnectFrom } = config.fluxapps;
+  const { hashFetchMissesToDisconnect, hashFetchMissesPerServed } = config.fluxapps;
   if (record.misses < hashFetchMissesToDisconnect || record.misses <= hashFetchMissesPerServed * record.served) return;
-  const outcome = `${peerSocket.direction} peer ${peerSocket.key}: ${record.misses} announced messages not delivered, ${record.served} delivered`;
-  if (serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, hashFetchDisconnectFrom)) {
-    log.warn(`Disconnecting ${outcome}`);
-    peerSocket.close(peerSocket.closeCodes.badOrigin, 'announced messages it did not deliver');
-  } else if (!record.reported) {
-    record.reported = true;
-    log.warn(`Keeping ${outcome}`);
-  }
+  log.warn(`Disconnecting ${peerSocket.direction} peer ${peerSocket.key}: ${record.misses} announced messages not delivered, ${record.served} delivered`);
+  peerSocket.close(peerSocket.closeCodes.badOrigin, 'announced messages it did not deliver');
 }
 
 /**
- * Whether a link handshake frame may be handled: its peer is not blocked, it is
- * signed by a listed node, and it is inside the broadcast window.
+ * Whether a refused broadcast counts against the peer that sent it. Not where the
+ * refusal says nothing of that peer: this node's database not answering
+ * (UNREADABLE), version 2 before it is in force, a signer the list does not show
+ * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a version 2
+ * signature that does not verify while this node's fluxd is behind the chain. A
+ * version 2 certificate names no node key - it is recovered from the signature -
+ * so a key the list does not show yet reads as a bad signature; once fluxd is
+ * synced its list shows a new key before any node signs under it (runtimeKey
+ * KEY_CHANGE_SPREAD_BLOCKS).
+ * @param {string} verifyResult
+ * @param {number} version The broadcast's.
+ * @returns {boolean}
+ */
+function chargeable(verifyResult, version) {
+  const { VerifyResult } = fluxCommunicationUtils;
+  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
+  if (verifyResult === VerifyResult.BAD_SIGNATURE && version === 2) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
+  return true;
+}
+
+/**
+ * Whether a link handshake frame may be handled: it is signed by a listed node,
+ * and it is inside the broadcast window.
  * @param {object} msgObj
  * @param {import('./utils/FluxPeerSocket').FluxPeerSocket} peerSocket
  * @returns {Promise<boolean>}
  */
 async function verifyHandshakeFrame(msgObj, peerSocket) {
-  if (wsPeerCache.has(msgObj.pubKey)) {
-    log.info(`Closing ${peerSocket.direction} connection, peer is on blockedList`);
-    peerSocket.close(peerSocket.closeCodes.blocked, 'blocked list');
-    return false;
-  }
   const now = Date.now();
   const { VerifyResult } = fluxCommunicationUtils;
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj);
   if (verifyResult === VerifyResult.OK) return fluxCommunicationUtils.verifyTimestampInFluxBroadcast(msgObj, now) === true;
-  if (verifyResult !== VerifyResult.UNREADABLE && verifyResult !== VerifyResult.NODE_NOT_FOUND) noteBadMessage(peerSocket, verifyResult);
+  if (chargeable(verifyResult, msgObj.version)) noteBadMessage(peerSocket, verifyResult);
   return false;
 }
 
@@ -1183,9 +1204,11 @@ async function getNetworkPaths(req, res) {
 async function dispatchFluxMessage(msgObj, peerSocket) {
   const codes = peerSocket.closeCodes;
   const {
-    pubKey, timestamp, signature, version, data,
+    timestamp, signature, version, data,
     messageHashPresent, requestMessageHash,
   } = msgObj;
+  // Who signed it: a public key in version 1, a collateral with its certificate in version 2.
+  const signer = version === 2 && !msgObj.cert ? undefined : signerName(msgObj);
 
   if (messageHashPresent) {
     if (typeof messageHashPresent !== 'string' || messageHashPresent.length !== 40) {
@@ -1217,7 +1240,7 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     setImmediate(() => handleRequestMessageHash(requestMessageHash, peerSocket.ip, peerSocket.port));
     return;
   }
-  if (!pubKey || !timestamp || !signature || !version || !data) {
+  if (!signer || !timestamp || !signature || !version || !data) {
     try {
       log.info(`Invalid received from ${peerSocket.direction} peer ${peerSocket.key}. Closing connection`);
       peerSocket.close(codes.invalidMsg, 'Message not valid, disconnect');
@@ -1273,19 +1296,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     else unsettledInHand.delete(messageHash);
   };
 
-  // check blocked list
-  if (wsPeerCache.has(pubKey)) {
-    try {
-      log.info(`Closing ${peerSocket.direction} connection, peer is on blockedList`);
-      peerSocket.close(codes.blocked, 'blocked list');
-    } catch (e) {
-      log.error(e);
-    }
-    // Nothing here judged the message; the peer is what was refused.
-    releaseSlot();
-    if (claimedSlot) announcementFetch.rejected(messageHash);
-    return;
-  }
   const currentTimeStamp = Date.now();
   const { VerifyResult } = fluxCommunicationUtils;
   if (claimedSlot) announcementFetch.verifyingCopy(messageHash);
@@ -1348,8 +1358,23 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Originator's node is not in the deterministic list — stale list or node went offline.
     // The relay peer is not at fault. Drop the message, don't punish the relay.
-    log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator pubkey ${pubKey} not found in node list`);
-    fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, pubKey, relay: peerSocket.key });
+    log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator ${signer} not found in node list`);
+    fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, signer, relay: peerSocket.key });
+  } else if (verifyResult === VerifyResult.MISDATED) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    // Its node dated it, and signed the date: the relay passed it on as sent.
+    log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${signer}`);
+  } else if (verifyResult === VerifyResult.BAD_SIGNATURE && !chargeable(verifyResult, msgObj.version)) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    // This node's fluxd is behind the chain, so its list may not show the key yet.
+    log.warn(`Dropping a version 2 ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: its signature does not verify against this node's list, which is behind the chain`);
+  } else if (verifyResult === VerifyResult.VERSION_NOT_IN_FORCE) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    // Neither taken nor passed on; the relay may have taken it in good faith.
+    log.warn(`Dropping a version 2 ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: version 2 is not in force yet`);
   } else {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
@@ -1558,12 +1583,32 @@ announcementFetch.wire({
 });
 peerManager.on('peerDisconnected', (key) => announcementFetch.peerGone(key));
 peerManager.syncResponseDispatcher = dispatchSyncResponse;
+/**
+ * Whether a peer's sync request is signed by a listed node. A version 2 request must
+ * be for this node, by its collateral, and be signed by a runtime key the list's node
+ * key for its sender certified; a version 1 request by a key the list carries.
+ * @param {object} peer
+ * @param {object} decoded From peerCodec.decodeSignedSyncRequest.
+ * @returns {Promise<boolean>}
+ */
 async function verifySyncRequest(peer, decoded) {
   const { requestTimestamp, pubkey, signature, sinceTimestamp } = decoded;
   const now = Date.now();
   if (Math.abs(now - requestTimestamp) > 120_000) {
     log.warn(`Sync request from ${peer.key} rejected: timestamp too far (${now - requestTimestamp}ms)`);
     return false;
+  }
+  if (decoded.version === 2) {
+    if (!ownCollateral.isFor(decoded.to)) {
+      log.warn(`Sync request from ${peer.key} rejected: it is for ${decoded.to}, not this node`);
+      return false;
+    }
+    const text = buildSyncSignatureMessageV2(decoded.type, sinceTimestamp, requestTimestamp, decoded.from, decoded.to);
+    if (!await fluxCommunicationUtils.certifiedSigner(decoded, text)) {
+      log.warn(`Sync request from ${peer.key} rejected: not signed under a certificate of ${decoded.from}'s listed node key`);
+      return false;
+    }
+    return true;
   }
   const nodes = await networkStateService.getFluxnodesByPubkey(pubkey);
   if (!nodes) {
@@ -1897,7 +1942,7 @@ async function initiateAndHandleConnection(connection, source = PEER_SOURCE.RAND
     }
     const options = {
       handshakeTimeout: config.fluxapps.wsHandshakeTimeoutMs ?? 10000,
-      maxPayload: config.fluxapps.wsMaxPayloadBytes,
+      maxPayload: config.fluxapps.peerFrameMaxBytes,
       perMessageDeflate: {
         zlibDeflateOptions: {
         // See zlib defaults.
@@ -1980,7 +2025,7 @@ function openEphemeralConnection(connection) {
       }
       const options = {
         handshakeTimeout: config.fluxapps.wsHandshakeTimeoutMs ?? 10000,
-        maxPayload: config.fluxapps.wsMaxPayloadBytes,
+        maxPayload: config.fluxapps.peerFrameMaxBytes,
         headers: {
           'X-Flux-Capabilities': FLUX_CAPABILITIES.filter((capability) => capability !== arcaneLink.CAPABILITY).join(','),
           'X-Flux-Version': FLUX_VERSION,
@@ -2394,6 +2439,9 @@ function stopDiscovery() {
   arcaneReportTimer = null;
 }
 
+// Whether this node looks for peers - harness-only, see fluxEventBus.js.
+fluxEventBus.snapshot('discovery', () => ({ running: discoveryRunning }));
+
 async function startDiscoveryApi(req, res) {
   try {
     const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
@@ -2588,13 +2636,7 @@ async function fluxDiscovery() {
 }
 
 function initializeDiscovery() {
-  nodeConfirmationService.onConfirmationChange((confirmed) => {
-    if (!confirmed) {
-      log.info('fluxDiscovery - Confirmation lost, disconnecting all peers');
-      peerManager.disconnectAll();
-      return;
-    }
-
+  const open = () => {
     // Confirmed is not the same as ready to peer. Every message an inbound peer
     // sends is checked against the node list, so a peer that arrives before the
     // list does is refused however legitimate it is - there is nothing to
@@ -2608,10 +2650,25 @@ function initializeDiscovery() {
     networkStateService.onReady(() => {
       // The wait is not instant, and confirmation can be lost inside it. Without
       // this the callback would re-open the door straight after disconnectAll().
-      if (!nodeConfirmationService.isConfirmed()) return;
+      // A node that cannot name itself cannot tell a request for it from one for another.
+      if (!nodeConfirmationService.isConfirmed() || !ownCollateral.get()) return;
 
       peerManager.allowConnections();
     });
+  };
+  nodeConfirmationService.onConfirmationChange((confirmed) => {
+    if (!confirmed) {
+      log.info('fluxDiscovery - Confirmation lost, disconnecting all peers');
+      peerManager.disconnectAll();
+      return;
+    }
+    open();
+  });
+  // Every peer joined this node under its old collateral.
+  ownCollateral.onChange(() => {
+    log.info('fluxDiscovery - This node\'s collateral changed, disconnecting all peers');
+    peerManager.disconnectAll();
+    open();
   });
 }
 
@@ -2803,6 +2860,7 @@ function logSocketsEvery(intervalMs) {
 
 module.exports = {
   handleAppProposal,
+  verifySyncRequest,
   noteFetchMiss,
   getNetworkPaths,
   dispatchLinkMessage,

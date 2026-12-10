@@ -21,7 +21,7 @@ const fluxCommunication = require('../fluxCommunication');
 const syncthingService = require('../syncthingService');
 const globalState = require('../utils/globalState');
 const { extractIp, extractPort, socketAddressesMatch } = require('../utils/socketAddressUtils');
-const { nodeSigner } = require('../utils/nodeSigner');
+const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 const peerIdentityService = require('../peerIdentityService');
 const registryManager = require('../appDatabase/registryManager');
 const { SIGTERM_EXPIRY_MS } = require('../utils/appConstants');
@@ -34,6 +34,9 @@ const PROBE_TIMEOUT_MS = 10 * 1000;
 // to answer this yet. Distinguished from every other status because it is the one that
 // means "ask me again", and the caller blocks a promotion on it.
 const SERVICE_UNAVAILABLE = 503;
+// What a node answers once its boot has stopped waiting for fluxd to name it: out
+// of service, holding no app.
+const OUT_OF_SERVICE = 403;
 
 // What proportion of this node's peers must still be answering before it will
 // conclude that an unreachable holder is dead rather than that it is itself cut
@@ -60,18 +63,17 @@ const MIN_RESPONDING_PEER_FRACTION = 0.5;
  *
  * @param {string} socketAddr - the peer being asked
  * @param {string} challenge - this call's challenge
- * @param {object} [fields] - what the question carries, which the signature covers
- * @returns {Promise<object|null>}
+ * @param {object|function(number): object} [fields] - what the question carries, which the
+ *   signature covers; as a function, of the version it is signed in
+ * @returns {Promise<object|null>} Null when this node cannot sign, or signs in version 2
+ *   and the list shows no node at `socketAddr` to name as the recipient.
  */
 async function signedPeerRequest(socketAddr, challenge, fields = {}) {
   const signer = await nodeSigner();
   if (!signer) return null;
-  const body = {
-    target: socketAddr, timestamp: Date.now(), pubKey: signer.pubKey, challenge, ...fields,
-  };
-  const signature = signer.sign(JSON.stringify(body));
-  if (!signature) return null;
-  return { ...body, signature };
+  return signedRequestTo(signer, socketAddr, {
+    target: socketAddr, timestamp: Date.now(), challenge, ...(typeof fields === 'function' ? fields(signer.version) : fields),
+  });
 }
 
 /**
@@ -184,6 +186,11 @@ async function probePeer(socketAddr) {
   if (asked.status === SERVICE_UNAVAILABLE) {
     log.info(`peerFolderLiveness - ${ip} is up and not ready yet`);
     return notReady();
+  }
+  // Out of service: its boot removed every app it held.
+  if (asked.status === OUT_OF_SERVICE) {
+    log.info(`peerFolderLiveness - ${ip} is out of service and holds no folder`);
+    return readAnswer({ ready: true, folders: [] });
   }
   if (!asked.mayReadUnsigned) {
     log.info(`peerFolderLiveness - a reply from ${ip} does not prove it came from that node; nothing it holds is known`);

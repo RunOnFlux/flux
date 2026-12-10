@@ -89,7 +89,9 @@ const axiosMock = { get: sinon.stub(), post: sinon.stub() };
 // the open one on a laptop - and the suite silently covers a different path on each.
 // Pinned here, and `post` is answered by whatever a test told `get`, so every case
 // below still drives the outcome through the stub it configures.
-const nodeSignerMock = { nodeSigner: sinon.stub() };
+const { senderTo, signedRequestTo, version1Signer } = require('./nodeSignerTestDouble');
+
+const nodeSignerMock = { nodeSigner: sinon.stub(), senderTo, signedRequestTo };
 // this node's own connectivity - how it tells a dead peer from its own isolation
 const fluxCommunicationMock = { peerResponsiveness: sinon.stub() };
 
@@ -200,6 +202,8 @@ const appsRuntimeStateMock = {
   setRestoreUnfinished: sinon.stub().resolves(),
   unfinishedRestore: sinon.stub(),
   setRestoreScanned: sinon.stub().resolves(),
+  getVolumeImage: sinon.stub().resolves(null),
+  isVolumeOwed: sinon.stub().resolves(false),
 };
 
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
@@ -230,6 +234,10 @@ describe('syncthingFolderStateMachine tests', () => {
     appsRuntimeStateMock.unfinishedRestore.reset();
     appsRuntimeStateMock.setRestoreScanned.reset();
     appsRuntimeStateMock.setRestoreScanned.resolves();
+    appsRuntimeStateMock.getVolumeImage.reset();
+    appsRuntimeStateMock.getVolumeImage.resolves(null);
+    appsRuntimeStateMock.isVolumeOwed.reset();
+    appsRuntimeStateMock.isVolumeOwed.resolves(false);
     peerIdentityMock.reset();
     primaryRoleMock.holdAsStandby.resetHistory();
     peerComponentMock.componentStateOnPeers.reset();
@@ -293,7 +301,7 @@ describe('syncthingFolderStateMachine tests', () => {
     axiosMock.post.reset();
     axiosMock.post.callsFake((url, body, config) => axiosMock.get(url, config));
     nodeSignerMock.nodeSigner.reset();
-    nodeSignerMock.nodeSigner.resolves({ pubKey: 'PUB', sign: () => 'SIG' });
+    nodeSignerMock.nodeSigner.resolves(version1Signer('PUB', () => 'SIG'));
     // default: no peer holds a writable copy, so the promotion path is unchanged
     // for every test that is not about this probe
     axiosMock.get.resolves({ data: { data: { ready: true, folders: [] } } });
@@ -4640,6 +4648,37 @@ describe('syncthingFolderStateMachine tests', () => {
 
       expect(result.isSafe).to.be.false;
       expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.calledWith(appTamperingDetectionServiceMock.recordEvent, 'test-app', 'mount_vanished');
+    });
+
+    it('records nothing when the base directory went with a volume FluxOS is deleting', async () => {
+      fsMock.promises.stat.rejects(new Error('ENOENT'));
+      appsRuntimeStateMock.getVolumeImage.withArgs('test-app').resolves({ path: '/dat/test-appFLUXFSVOL', fsUuid: null, removedByFluxOs: true });
+
+      const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
+
+      expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
+    it('records nothing when the base directory is missing for a volume FluxOS owes', async () => {
+      fsMock.promises.stat.rejects(new Error('ENOENT'));
+      appsRuntimeStateMock.isVolumeOwed.withArgs('test-app').resolves(true);
+
+      const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
+
+      expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
+    });
+
+    it('records nothing when whether FluxOS is deleting the volume cannot be read', async () => {
+      fsMock.promises.stat.rejects(new Error('ENOENT'));
+      appsRuntimeStateMock.getVolumeImage.withArgs('test-app').rejects(new Error('MongoNetworkError'));
+
+      const result = await stateMachine.verifyFolderMountSafety('test-app', '/apps/test-app');
+
+      expect(result.reason).to.equal('base_directory_missing');
+      sinon.assert.notCalled(appTamperingDetectionServiceMock.recordEvent);
     });
   });
 

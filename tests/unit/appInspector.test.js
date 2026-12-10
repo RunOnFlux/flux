@@ -205,7 +205,7 @@ describe('appInspector tests', () => {
 
       const removeAppLocally = await overItsLimit(app, '/fluxweb_bigapp', [], softRedeploy);
 
-      sinon.assert.calledOnceWithExactly(softRedeploy, app, undefined, { wait: false });
+      sinon.assert.calledOnceWithExactly(softRedeploy, app.name, undefined, { wait: false });
       sinon.assert.notCalled(removeAppLocally);
     });
 

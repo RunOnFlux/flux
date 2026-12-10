@@ -102,7 +102,7 @@ export async function retireApp(env, app, { timeout = 120000 } = {}) {
   } finally {
     await startTicker();
   }
-  await waitFor(async () => (await Promise.all(env.clients.map((client) => client.get(`/apps/installedapps?_=${Date.now()}`))))
+  await waitFor(async () => (await Promise.all(env.clients.map((client) => client.installedApps())))
     .every((res) => !res.data.map((a) => a.name).includes(name)), {
     timeout, interval: 2000, label: `every node uninstalls ${name}`,
   });
@@ -311,6 +311,11 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
     await waitForBlockProcessed(client, (d) => d.height > env.initialHeight, 50000);
   }
   await env.startDiscovery();
+  // A node apart from the fleet (createTestEnv's nodeChains) boots and discovers
+  // with it but is never its peer, so the peering waits below leave it out and
+  // count its slot as one that gives no peer.
+  const apart = new Set(env.apartNodes ?? []);
+  const peering = env.clients.filter((client, index) => client && !apart.has(index));
   // Peering is a property of the fleet, not a literal. The ring's two halves are
   // disjoint only when dialers >= 2k+1 (peer-topology.js), and the fleet's own
   // config is derived to satisfy that, so outbound and inbound both settle at k.
@@ -323,7 +328,7 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   // that cannot exist, and the wait then times out on arithmetic rather than on
   // anything the fleet did. env.clients carries a hole for both, which is what
   // the filter above removes, so the difference IS the absent count.
-  const absent = env.clients.length - nodes.length;
+  const absent = env.clients.length - peering.length;
   const dialers = dialerCount(env.clients.length, absent);
   const ceiling = Math.max(dialers - 1, 1);
   const outboundTarget = minOutbound ?? Math.min(4, ceiling);
@@ -345,13 +350,13 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   // already true. The REST counts are the state itself.
   await waitFor(
     async () => {
-      const totals = await Promise.all(nodes.map(async (n) => {
+      const totals = await Promise.all(peering.map(async (n) => {
         const [outgoing, incoming] = await Promise.all([n.getPeers(), n.getIncomingPeers()]);
         return (outgoing.data?.length ?? 0) + (incoming.data?.length ?? 0);
       }));
       return totals.every((t) => t >= totalTarget);
     },
-    { timeout: 120000, interval: 2000, label: `>=${totalTarget} peers on each of ${nodes.length} nodes` },
+    { timeout: 120000, interval: 2000, label: `>=${totalTarget} peers on each of ${peering.length} nodes` },
   );
 
   // Between two Arcane nodes a connection joins the peer set only once its link
@@ -360,7 +365,7 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   // direction. Settled, every connection it holds is a peer.
   await waitFor(
     async () => {
-      const states = await Promise.all(nodes.map((n) => n.getTestState('peers')));
+      const states = await Promise.all(peering.map((n) => n.getTestState('peers')));
       return states.every(({ outbound, inbound }) => ![...outbound, ...inbound].some((peer) => peer.handshaking));
     },
     { timeout: 60000, interval: 500, label: 'no connection on any node still handshaking' },
@@ -373,9 +378,9 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   const unlistedNodes = env.unlistedNodes ?? [];
   const stubs = [...env.stubPeerClients.keys()];
   const ring = env.clients.map((_client, index) => index).filter((index) => !unlistedNodes.includes(index));
-  const unanswered = ring.filter((index) => !env.clients[index] && !stubs.includes(index));
+  const unanswered = ring.filter((index) => (!env.clients[index] || apart.has(index)) && !stubs.includes(index));
   const ringed = env.nodeConfigs
-    .filter((cfg) => env.clients[cfg.index] && ring.includes(cfg.index))
+    .filter((cfg) => env.clients[cfg.index] && !apart.has(cfg.index) && ring.includes(cfg.index))
     .map(({ index, minOutgoing, minIncoming }) => ({
       index,
       floors: ringPeerFloors(index, ring, {
@@ -408,7 +413,7 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   // no links, which links with nothing.
   const unlisted = new Set([...(env.unlistedNodes ?? []), ...(env.releaseImageNodes ?? [])]);
   const linkedStubs = (env.arcaneStubPeers ?? []).filter((index) => !unlisted.has(index));
-  const arcaneNodes = env.nodeConfigs.filter((cfg) => cfg.arcane && env.clients[cfg.index] && !unlisted.has(cfg.index));
+  const arcaneNodes = env.nodeConfigs.filter((cfg) => cfg.arcane && env.clients[cfg.index] && !unlisted.has(cfg.index) && !apart.has(cfg.index));
   const linkable = arcaneNodes.length - 1 + linkedStubs.length;
   const admitting = arcaneNodes.filter((cfg) => cfg.admissionQuorum > 0 && cfg.admissionQuorum <= linkable);
   await waitFor(
@@ -439,7 +444,7 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   // Waited with blocks flowing, which a registry may need to finish. A node on a release
   // image does not report it, and is not waited for.
   const releaseImage = new Set(env.releaseImageNodes ?? []);
-  await waitForRegistriesBuilt(env.clients.filter((client, index) => client && !releaseImage.has(index)));
+  await waitForRegistriesBuilt(env.clients.filter((client, index) => client && !releaseImage.has(index) && !apart.has(index)));
 }
 
 // The location table never gates boot: the fetch starts at DB-ready and a

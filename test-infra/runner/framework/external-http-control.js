@@ -412,3 +412,51 @@ export async function upnpGatewayState(ip) {
   const res = await fetch(`${CONTROL}/upnp-gateway/${ip}`);
   return res.json();
 }
+
+/**
+ * Has the registry under REGISTRY_FAULTS_HOST answer a GET of `on` for `repo` - and for
+ * `reference`, a tag or digest, when one is given - with `status` and `body` instead
+ * of the registry's answer, or, with `withoutHeaders`, with the registry's answer less
+ * those headers. Every other request it serves, a HEAD included, is passed to the
+ * registry. Faults stay until clearRegistryFaults.
+ * @param {string} repo Repository path, as it follows the host in a repotag.
+ * @param {object} [fault]
+ * @param {string|null} [fault.reference]
+ * @param {'manifests'|'blobs'} [fault.on]
+ * @param {number} [fault.status] - 200 by default
+ * @param {string} [fault.body] - empty by default
+ * @param {string} [fault.contentType]
+ * @param {string[]} [fault.withoutHeaders] - such as ['Docker-Content-Digest']
+ */
+export async function setRegistryFault(repo, fault = {}) {
+  const res = await post('/registry-faults', { repo, ...fault });
+  if (!res.ok) throw new Error(`setRegistryFault: ${JSON.stringify(res)}`);
+}
+
+/**
+ * Makes the registry under REGISTRY_FAULTS_HOST ask for a login for one repository:
+ * a request without its token is answered 401 with a Bearer challenge whose realm
+ * hands the token to anyone, as a public registry answers an anonymous client.
+ * Stays until clearRegistryFaults.
+ * @param {string} repo Repository path, as it follows the host in a repotag.
+ */
+export async function setRegistryLogin(repo) {
+  const res = await post('/registry-logins', { repo });
+  if (!res.ok) throw new Error(`setRegistryLogin: ${JSON.stringify(res)}`);
+}
+
+/** Passes every request under REGISTRY_FAULTS_HOST to the registry again, with no login. */
+export async function clearRegistryFaults() {
+  const res = await fetch(`${CONTROL}/registry-faults`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`clearRegistryFaults: ${res.status}`);
+}
+
+/**
+ * The faults and logins set, and every request served under REGISTRY_FAULTS_HOST,
+ * oldest first: { at, method, path, from, faulted, challenged }.
+ * @returns {Promise<{faults: object[], logins: string[], requests: object[]}>}
+ */
+export async function registryFaultState() {
+  const res = await fetch(`${CONTROL}/registry-faults`);
+  return res.json();
+}

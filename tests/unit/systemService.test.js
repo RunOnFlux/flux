@@ -1109,6 +1109,8 @@ describe('system Services tests', () => {
   });
   describe('ensureFluxdRunDirectory tests', () => {
     const RULE = '/etc/tmpfiles.d/fluxd.conf';
+    // FluxOS's own run directory, the account FluxOS runs as alone.
+    const FLUXOS_RUN_RULE = 'd /run/fluxos 0700 1003 1004 -\n';
     let runCommandStub;
     let readFileStub;
     let writeFileStub;
@@ -1118,6 +1120,9 @@ describe('system Services tests', () => {
       sinon.stub(daemonServiceUtils, 'ensureConfigLoaded').resolves();
       sinon.stub(daemonServiceUtils, 'getFluxdDir').returns('/home/operator/.flux');
       sinon.stub(fs, 'stat').resolves({ uid: 1001, gid: 1002 });
+      sinon.stub(process, 'getuid').returns(1003);
+      sinon.stub(process, 'getgid').returns(1004);
+      sinon.stub(process, 'env').value({ ...process.env, RUNTIME_DIRECTORY: '' });
       readFileStub = sinon.stub(fs, 'readFile').rejects(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       sinon.stub(fs, 'mkdtemp').resolves('/tmp/fluxd-tmpfiles-x');
       writeFileStub = sinon.stub(fs, 'writeFile').resolves();
@@ -1135,7 +1140,7 @@ describe('system Services tests', () => {
       expect(await systemService.ensureFluxdRunDirectory()).to.equal(true);
 
       sinon.assert.calledWithExactly(fs.stat, '/home/operator/.flux');
-      sinon.assert.calledOnceWithExactly(writeFileStub, '/tmp/fluxd-tmpfiles-x/fluxd.conf', 'd /run/fluxd 0755 1001 1002 -\n');
+      sinon.assert.calledOnceWithExactly(writeFileStub, '/tmp/fluxd-tmpfiles-x/fluxd.conf', `d /run/fluxd 0755 1001 1002 -\n${FLUXOS_RUN_RULE}`);
       expect(runCommandStub.args).to.deep.equal([
         ['install', { runAsRoot: true, params: ['-m', '0644', '-o', 'root', '-g', 'root', '/tmp/fluxd-tmpfiles-x/fluxd.conf', RULE] }],
         ['systemd-tmpfiles', { runAsRoot: true, params: ['--create', RULE] }],
@@ -1145,7 +1150,7 @@ describe('system Services tests', () => {
     });
 
     it('leaves a rule that is already right and applies it', async () => {
-      readFileStub.resolves('d /run/fluxd 0755 1001 1002 -\n');
+      readFileStub.resolves(`d /run/fluxd 0755 1001 1002 -\n${FLUXOS_RUN_RULE}`);
 
       expect(await systemService.ensureFluxdRunDirectory()).to.equal(true);
 
@@ -1156,11 +1161,11 @@ describe('system Services tests', () => {
     });
 
     it('rewrites the rule when the data directory has a new owner', async () => {
-      readFileStub.resolves('d /run/fluxd 0755 1000 1000 -\n');
+      readFileStub.resolves(`d /run/fluxd 0755 1000 1000 -\n${FLUXOS_RUN_RULE}`);
 
       expect(await systemService.ensureFluxdRunDirectory()).to.equal(true);
 
-      sinon.assert.calledOnceWithExactly(writeFileStub, '/tmp/fluxd-tmpfiles-x/fluxd.conf', 'd /run/fluxd 0755 1001 1002 -\n');
+      sinon.assert.calledOnceWithExactly(writeFileStub, '/tmp/fluxd-tmpfiles-x/fluxd.conf', `d /run/fluxd 0755 1001 1002 -\n${FLUXOS_RUN_RULE}`);
       expect(runCommandStub.args.map(([command]) => command)).to.deep.equal(['install', 'systemd-tmpfiles']);
     });
 
@@ -1175,7 +1180,7 @@ describe('system Services tests', () => {
     });
 
     it('reports a rule systemd-tmpfiles cannot apply', async () => {
-      readFileStub.resolves('d /run/fluxd 0755 1001 1002 -\n');
+      readFileStub.resolves(`d /run/fluxd 0755 1001 1002 -\n${FLUXOS_RUN_RULE}`);
       runCommandStub.resolves({ error: new Error('Failed to parse') });
 
       expect(await systemService.ensureFluxdRunDirectory()).to.equal(false);

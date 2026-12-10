@@ -8,6 +8,8 @@ const appInspector = require('../../ZelBack/src/services/appManagement/appInspec
 const appController = require('../../ZelBack/src/services/appManagement/appController');
 const monitoringOrchestrator = require('../../ZelBack/src/services/appMonitoring/monitoringOrchestrator');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
+const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
+const daemonServiceFluxnodeRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceFluxnodeRpcs');
 
 // Nothing else builds the routing table, so a route wired to the wrong handler, or a
 // middleware that was never mounted, reaches production unopposed. Build it against a
@@ -146,6 +148,34 @@ describe('routes tests', () => {
         const res = {};
 
         await route.handlers[route.handlers.length - 1](req, res);
+
+        sinon.assert.calledOnceWithExactly(stub, req, res);
+      });
+    });
+
+    ['/apps/newestspecifications/owner', '/apps/newestspecifications/app'].forEach((path) => {
+      it(`should route ${path} to the newest specifications of its apps`, async () => {
+        const stub = sinon.stub(messageVerifier, 'getNewestAppSpecifications').resolves();
+        const req = {};
+        const res = {};
+
+        await invoke(path, req, res);
+
+        sinon.assert.calledOnceWithExactly(stub, req, res);
+      });
+    });
+
+    [
+      ['/daemon/listfluxnodedelegates', 'listFluxNodeDelegates'],
+      ['/daemon/getidentitykey', 'getIdentityKey'],
+      ['/daemon/getidentitystate', 'getIdentityState'],
+    ].forEach(([path, handler]) => {
+      it(`should route ${path} to fluxd's ${handler}`, async () => {
+        const stub = sinon.stub(daemonServiceFluxnodeRpcs, handler).resolves();
+        const req = {};
+        const res = {};
+
+        await invoke(path, req, res);
 
         sinon.assert.calledOnceWithExactly(stub, req, res);
       });

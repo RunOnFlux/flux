@@ -44,6 +44,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
+import { dbClient } from '../framework/db-client.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
@@ -73,16 +74,8 @@ describe('a component redeploy replaces that component and leaves the app alone'
   let observer;
   let auth;
 
-  // Reads the tampering rows the DOS decision actually scores. The route carries
-  // `cache('30 seconds')` and apicache keys on the URL alone — it answers before
-  // the handler runs — so a repeated poll would keep being handed the first
-  // answer. The unique parameter is what makes each read a fresh one, the same
-  // way the framework's getDOSState does it.
-  async function tamperingEvents(client, name) {
-    const res = await client.get(`/apps/tamperingevents/${name}?_=${Date.now()}`);
-    expect(res.status, `tamperingevents refused: ${JSON.stringify(res)}`).to.equal('success');
-    return res.data;
-  }
+  // The tampering rows the DOS decision scores.
+  const tamperingEvents = (client, name) => dbClient(client.num).tamperingEvents(name);
 
   // By EXACT container name. getAppContainerStatus matches on a substring of the
   // app name, so with two components it answers about whichever docker lists

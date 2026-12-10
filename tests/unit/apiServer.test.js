@@ -17,11 +17,11 @@ const { PM2_KILL_TIMEOUT_MS } = require('../../ZelBack/src/services/fluxService'
 const serviceManager = require('../../ZelBack/src/services/serviceManager');
 const systemdNotify = require('../../ZelBack/src/services/utils/systemdNotify');
 const upnpService = require('../../ZelBack/src/services/upnpService');
+const upnpd = require('../../ZelBack/src/services/upnpd');
 const dnsLookup = require('../../ZelBack/src/services/utils/dnsLookup');
 const configManager = require('../../ZelBack/src/services/utils/configManager');
 const fluxServer = require('../../ZelBack/src/lib/fluxServer');
 const portFile = require('../../ZelBack/src/services/utils/portFile');
-const fluxdCredentials = require('../../ZelBack/src/services/daemonService/fluxdCredentials');
 
 /**
  * These tests isolate and test the SIGTERM handling logic from apiServer.js
@@ -848,6 +848,18 @@ describe('apiServer initiate readiness', () => {
     sinon.assert.calledTwice(listen);
   });
 
+  it('follows flux-upnpd where it maps the node\'s ports, and maps nothing itself, before it listens', async () => {
+    globalThis.userconfig.initial.upnp = true;
+    sinon.stub(upnpd, 'connection').returns('/run/flux-upnpd/api.sock');
+    sinon.stub(upnpService, 'followUpnpd').resolves();
+
+    await apiServer.initiate();
+
+    sinon.assert.calledOnce(upnpService.followUpnpd);
+    sinon.assert.notCalled(upnpService.startMapping);
+    sinon.assert.callOrder(upnpService.declareUpnpIfUnset, upnpService.followUpnpd, listen);
+  });
+
   it('listens, and stays up, when the router does not take its ports', async () => {
     globalThis.userconfig.initial.upnp = true;
     upnpService.startMapping.resolves(false);
@@ -877,18 +889,6 @@ describe('apiServer initiate readiness', () => {
 
     sinon.assert.notCalled(notifyReady);
     sinon.assert.notCalled(startFluxFunctions);
-  });
-
-  it('exits as a configuration error, before it listens, when the node-key credential cannot be used', async () => {
-    sinon.stub(fluxdCredentials, 'loadNodeKey').rejects(new Error('the node-key credential /run/credentials/fluxos.service/node-key is empty'));
-    sinon.stub(serviceHelper, 'delay').resolves();
-    const exit = sinon.stub(process, 'exit');
-
-    await apiServer.initiate();
-    await new Promise(setImmediate);
-
-    sinon.assert.calledWithExactly(exit, systemdNotify.EXIT_CONFIG);
-    sinon.assert.callOrder(exit, listen);
   });
 
   ['http', 'https'].forEach((mode, failing) => {

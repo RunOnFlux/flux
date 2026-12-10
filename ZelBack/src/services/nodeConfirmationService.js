@@ -5,12 +5,13 @@ const networkStateService = require('./networkStateService');
 const { AsyncGate } = require('./utils/asyncGate');
 const { peerManager } = require('./utils/FluxPeerManager');
 const fluxEventBus = require('./utils/fluxEventBus');
+const ownCollateral = require('./utils/ownCollateral');
+const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const log = require('../lib/log');
 
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
 const DAEMON_EXPIRED_MS = config.confirmation.daemonExpiredMs;
 
-let ourPubkey = null;
 let daemonConfirmed = null;
 let daemonStale = false;
 let messageCapable = false;
@@ -23,6 +24,20 @@ const confirmationStatusGate = new AsyncGate();
 const confirmationListeners = [];
 const daemonStaleListeners = [];
 const messageCapabilityListeners = [];
+
+// The status getfluxnodestatus gives while fluxd loads its chain.
+const LOADING_CHAIN = 'LOADING_CHAIN';
+
+/**
+ * Tells the confirmation listeners the node is confirmed or not.
+ * @param {boolean} confirmed
+ */
+function announceConfirmation(confirmed) {
+  fluxEventBus.publish('confirmation:changed', { confirmed });
+  for (const cb of confirmationListeners) {
+    try { cb(confirmed); } catch (e) { log.error(e); }
+  }
+}
 
 function isConfirmed() {
   return daemonConfirmed;
@@ -47,6 +62,18 @@ function waitForConfirmationStatus() {
 function onConfirmationChange(callback) {
   confirmationListeners.push(callback);
 }
+
+/**
+ * Resolves once fluxd reports this node not confirmed, at once where it has.
+ * @returns {Promise<void>}
+ */
+function whenNotConfirmed() {
+  if (daemonConfirmed === false) return Promise.resolve();
+  return new Promise((resolve) => {
+    onConfirmationChange((confirmed) => { if (!confirmed) resolve(); });
+  });
+}
+
 
 function onDaemonStale(callback) {
   daemonStaleListeners.push(callback);
@@ -84,7 +111,11 @@ async function poll() {
       rpcReachable = true;
       lastSuccessfulPoll = Date.now();
       daemonStale = false;
-      daemonConfirmed = response.data?.status === 'CONFIRMED';
+      // A fluxd still loading its chain names its collateral, not yet whether the
+      // chain confirms the node: the confirmation stays as it was.
+      if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
+      ownCollateral.set(ownCollateral.fromStatus(response.data));
+      daemonNodeKey.take(response.data);
     }
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value
@@ -109,10 +140,7 @@ async function poll() {
       daemonConfirmed = false;
       confirmedGate.close();
       log.warn('nodeConfirmationService - Daemon unreachable for full expiration window, confirmation lost');
-      fluxEventBus.publish('confirmation:changed', { confirmed: false });
-      for (const cb of confirmationListeners) {
-        try { cb(false); } catch (e) { log.error(e); }
-      }
+      announceConfirmation(false);
     }
   }
 
@@ -125,10 +153,7 @@ async function poll() {
     if (prevDaemonConfirmed !== daemonConfirmed) {
       const direction = daemonConfirmed ? 'gained' : 'lost';
       log.info(`nodeConfirmationService - Confirmation ${direction}`);
-      fluxEventBus.publish('confirmation:changed', { confirmed: daemonConfirmed });
-      for (const cb of confirmationListeners) {
-        try { cb(daemonConfirmed); } catch (e) { log.error(e); }
-      }
+      announceConfirmation(daemonConfirmed);
     }
   }
 
@@ -163,12 +188,10 @@ async function readMessageCapability() {
   const prevMessageCapable = messageCapable;
   let newMessageCapable = false;
   try {
-    if (!ourPubkey) {
-      ourPubkey = await fluxNetworkHelper.getFluxNodePublicKey();
-      if (!ourPubkey || typeof ourPubkey !== 'string') {
-        ourPubkey = null;
-      }
-    }
+    // Read at each check: the node key the chain records for a node changes when
+    // its owner binds or renews its keys, and the list then shows the new one.
+    const read = await fluxNetworkHelper.getFluxNodePublicKey();
+    const ourPubkey = read && typeof read === 'string' ? read : null;
 
     // ASKED FRESH, NOT OF THE CACHE. This is the only reader here that establishes
     // whether this node can still be heard: it can when the network lists it at its
@@ -216,6 +239,8 @@ async function start() {
   networkStateService.onUpdated(recheckMessageCapability);
   peerManager.on('peerThresholdReached', recheckMessageCapability);
   peerManager.on('peersBelowThreshold', recheckMessageCapability);
+  ownCollateral.onChange(recheckMessageCapability);
+  daemonNodeKey.onChange(recheckMessageCapability);
   await poll();
   confirmationStatusGate.open();
   scheduleNext();
@@ -229,6 +254,7 @@ module.exports = {
   waitForConfirmed,
   waitForConfirmationStatus,
   onConfirmationChange,
+  whenNotConfirmed,
   onDaemonStale,
   onMessageCapabilityChange,
   start,

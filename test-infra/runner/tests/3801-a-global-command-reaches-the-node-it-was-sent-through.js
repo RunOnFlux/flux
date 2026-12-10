@@ -99,7 +99,7 @@ describe('a global command reaches the node it was sent through', function () {
     // The fan-out sends to the locations the node holds, so the node must list
     // every holder, itself included, before a command is sent through it.
     await waitFor(async () => {
-      const res = await client(VIA).get(`/apps/location/${appName}?_=${Date.now()}`);
+      const res = await client(VIA).get(`/apps/location/${appName}`);
       const listed = (res?.data ?? []).map((row) => String(row.ip).split(':')[0]);
       return HOLDERS.every((i) => listed.includes(client(i).ip));
     }, { timeout: 180000, interval: 3000, label: `node ${VIA} lists every holder of ${appName}` });

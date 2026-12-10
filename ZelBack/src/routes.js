@@ -22,9 +22,11 @@ const {
   rejectQueryParameters,
   requireAppStateReady,
   requireBootSettled,
-  requireDatabase,
+  requireOwnIdentity,
+  requireOwnIdentityHoldingNothingWhenOut,
   requirePolicyReady,
   requireRegistryReady,
+  requireUpnpKnown,
 } = require('./services/utils/routeGuards');
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
@@ -69,6 +71,9 @@ const uplinkService = require('./services/uplinkService');
 const kernelService = require('./services/kernelService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 
+const { HEALTH_CACHE_GROUP } = nodeHealthService;
+const { REGISTRY_CACHE_GROUP } = require('./services/utils/registryCache');
+
 /**
  * Whether a permanent message lookup names no message hash. One that does reads a single message;
  * one that does not reads the whole log, or every message of an owner or an app name.
@@ -87,9 +92,13 @@ const permanentMessageQueryLimit = limitConcurrent(1, 'This node is already answ
 // caller is served one log at a time, so one caller cannot hold every place.
 const permanentMessageLogLimit = limitConcurrent(4, 'This node is already serving as many message logs as it allows', { perCaller: 1 });
 
+// What this node holds - containers, committed components, sending folders - as the
+// open /apps/heldcomponents answers it; null while it cannot say.
+const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.held ?? null;
+
 module.exports = (app) => {
   // GET PUBLIC methods
-  app.get('/daemon/help/:command?', cache('1 hour'), asyncRoute((req, res) => { // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
+  app.get('/daemon/help/:command?', cache('1 hour', { query: ['command'] }), asyncRoute((req, res) => { // accept both help/command and ?command=getinfo. If ommited, default help will be displayed. Other calls works in similar way
     return daemonServiceControlRpcs.help(req, res);
   }));
   app.get('/daemon/getinfo', asyncRoute((req, res) => {
@@ -101,17 +110,26 @@ module.exports = (app) => {
   app.get('/daemon/getzelnodestatus', cache('60 seconds'), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.getFluxNodeStatusApi(req, res);
   }));
-  app.get('/daemon/listfluxnodes/:filter?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/listfluxnodes/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
-  app.get('/daemon/listzelnodes/:filter?', cache('30 seconds'), asyncRoute((req, res) => { // DEPRECATED
+  app.get('/daemon/listzelnodes/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
-  app.get('/daemon/viewdeterministicfluxnodelist/:filter?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/viewdeterministicfluxnodelist/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
   }));
-  app.get('/daemon/viewdeterministiczelnodelist/:filter?', cache('30 seconds'), asyncRoute((req, res) => { // DEPRECATED
+  app.get('/daemon/viewdeterministiczelnodelist/:filter?', cache('30 seconds', { query: ['filter', 'limit'] }), asyncRoute((req, res) => { // DEPRECATED
     return daemonServiceNodeRpcs.listFluxNodes(req, res);
+  }));
+  app.get('/daemon/listfluxnodedelegates/:txid?/:index?', cache('30 seconds', { query: ['txid', 'index'] }), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.listFluxNodeDelegates(req, res);
+  }));
+  app.get('/daemon/getidentitykey/:txid?/:index?/:height?', cache('30 seconds', { query: ['txid', 'index', 'height'] }), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.getIdentityKey(req, res);
+  }));
+  app.get('/daemon/getidentitystate/:txid?/:index?', cache('30 seconds', { query: ['txid', 'index'] }), asyncRoute((req, res) => {
+    return daemonServiceNodeRpcs.getIdentityState(req, res);
   }));
   app.get('/daemon/getfluxnodecount', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceNodeRpcs.getFluxNodeCount(req, res);
@@ -131,7 +149,7 @@ module.exports = (app) => {
   app.get('/daemon/getbestblockhash', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBestBlockHash(req, res);
   }));
-  app.get('/daemon/getblock/:hashheight?/:verbosity?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblock/:hashheight?/:verbosity?', cache('30 seconds', { query: ['hashheight', 'verbosity'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlock(req, res);
   }));
   app.get('/daemon/getblockchaininfo', cache('30 seconds'), asyncRoute((req, res) => {
@@ -140,16 +158,16 @@ module.exports = (app) => {
   app.get('/daemon/getblockcount', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockCount(req, res);
   }));
-  app.get('/daemon/getblockdeltas/:hash?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockdeltas/:hash?', cache('30 seconds', { query: ['hash'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockDeltas(req, res);
   }));
-  app.get('/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?', cache('30 seconds', { query: ['high', 'logicalTimes', 'low', 'noOrphans'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockHashes(req, res);
   }));
-  app.get('/daemon/getblockhash/:index?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockhash/:index?', cache('30 seconds', { query: ['index'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockHash(req, res);
   }));
-  app.get('/daemon/getblockheader/:hash?/:verbose?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblockheader/:hash?/:verbose?', cache('30 seconds', { query: ['hash', 'verbose'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getBlockHeader(req, res);
   }));
   app.get('/daemon/getdifficulty', cache('30 seconds'), asyncRoute((req, res) => {
@@ -158,28 +176,28 @@ module.exports = (app) => {
   app.get('/daemon/getmempoolinfo', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getMempoolInfo(req, res);
   }));
-  app.get('/daemon/getrawmempool/:verbose?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getrawmempool/:verbose?', cache('30 seconds', { query: ['verbose'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getRawMemPool(req, res);
   }));
-  app.get('/daemon/gettxout/:txid?/:n?/:includemempool?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/gettxout/:txid?/:n?/:includemempool?', cache('30 seconds', { query: ['includemempool', 'n', 'txid'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getTxOut(req, res);
   }));
-  app.get('/daemon/gettxoutproof/:txids?/:blockhash?', cache('30 seconds'), asyncRoute((req, res) => { // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
+  app.get('/daemon/gettxoutproof/:txids?/:blockhash?', cache('30 seconds', { query: ['blockhash', 'txids'] }), asyncRoute((req, res) => { // comma separated list of txids. For example: /gettxoutproof/abc,efg,asd/blockhash
     return daemonServiceBlockchainRpcs.getTxOutProof(req, res);
   }));
   app.get('/daemon/gettxoutsetinfo', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getTxOutSetInfo(req, res);
   }));
-  app.get('/daemon/verifytxoutproof/:proof?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/verifytxoutproof/:proof?', cache('30 seconds', { query: ['proof'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.verifyTxOutProof(req, res);
   }));
-  app.get('/daemon/getspentinfo/:txid?/:index?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getspentinfo/:txid?/:index?', cache('30 seconds', { query: ['index', 'txid'] }), asyncRoute((req, res) => {
     return daemonServiceBlockchainRpcs.getSpentInfo(req, res);
   }));
-  app.get('/daemon/getblocksubsidy/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblocksubsidy/:height?', cache('30 seconds', { query: ['height'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getBlockSubsidy(req, res);
   }));
-  app.get('/daemon/getblocktemplate/:jsonrequestobject?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getblocktemplate/:jsonrequestobject?', cache('30 seconds', { query: ['jsonrequestobject'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getBlockTemplate(req, res);
   }));
   app.get('/daemon/getlocalsolps', cache('30 seconds'), asyncRoute((req, res) => {
@@ -188,10 +206,10 @@ module.exports = (app) => {
   app.get('/daemon/getmininginfo', cache('30 seconds'), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getMiningInfo(req, res);
   }));
-  app.get('/daemon/getnetworkhashps/:blocks?/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getnetworkhashps/:blocks?/:height?', cache('30 seconds', { query: ['blocks', 'height'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getNetworkHashPs(req, res);
   }));
-  app.get('/daemon/getnetworksolps/:blocks?/:height?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/getnetworksolps/:blocks?/:height?', cache('30 seconds', { query: ['blocks', 'height'] }), asyncRoute((req, res) => {
     return daemonServiceMiningRpcs.getNetworkSolPs(req, res);
   }));
   app.get('/daemon/getconnectioncount', cache('30 seconds'), asyncRoute((req, res) => {
@@ -215,10 +233,10 @@ module.exports = (app) => {
   app.get('/daemon/createrawtransaction/:transactions?/:addresses?/:locktime?/:expiryheight?', asyncRoute((req, res) => {
     return daemonServiceTransactionRpcs.createRawTransaction(req, res);
   }));
-  app.get('/daemon/decoderawtransaction/:hexstring?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/decoderawtransaction/:hexstring?', cache('30 seconds', { query: ['hexstring'] }), asyncRoute((req, res) => {
     return daemonServiceTransactionRpcs.decodeRawTransaction(req, res);
   }));
-  app.get('/daemon/decodescript/:hex?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/decodescript/:hex?', cache('30 seconds', { query: ['hex'] }), asyncRoute((req, res) => {
     return daemonServiceTransactionRpcs.decodeScript(req, res);
   }));
   app.get('/daemon/getrawtransaction/:txid?/:verbose?', asyncRoute((req, res) => {
@@ -245,19 +263,19 @@ module.exports = (app) => {
   app.get('/daemon/createmultisig/:n?/:keys?', asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.createMultiSig(req, res);
   }));
-  app.get('/daemon/estimatefee/:nblocks?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/estimatefee/:nblocks?', cache('30 seconds', { query: ['nblocks'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.estimateFee(req, res);
   }));
-  app.get('/daemon/estimatepriority/:nblocks?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/estimatepriority/:nblocks?', cache('30 seconds', { query: ['nblocks'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.estimatePriority(req, res);
   }));
   app.get('/daemon/validateaddress/:fluxaddress?', asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.validateAddress(req, res);
   }));
-  app.get('/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/verifymessage/:fluxaddress?/:signature?/:message?', cache('30 seconds', { query: ['fluxaddress', 'message', 'signature'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.verifyMessage(req, res);
   }));
-  app.get('/daemon/zvalidateaddress/:zaddr?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/daemon/zvalidateaddress/:zaddr?', cache('30 seconds', { query: ['zaddr'] }), asyncRoute((req, res) => {
     return daemonServiceUtilityRpcs.zValidateAddress(req, res);
   }));
   app.get('/daemon/getbenchmarks', cache('30 seconds'), asyncRoute((req, res) => {
@@ -283,7 +301,7 @@ module.exports = (app) => {
   app.get('/flux/nodetier', cache('30 seconds'), asyncRoute((req, res) => {
     return fluxService.getNodeTier(req, res);
   }));
-  app.get('/flux/info', requireDatabase, cache('60 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/info', cache('60 seconds'), asyncRoute((req, res) => {
     return fluxService.getFluxInfo(req, res);
   }));
   app.get('/flux/timezone', asyncRoute((req, res) => {
@@ -326,7 +344,8 @@ module.exports = (app) => {
   app.get('/flux/kadena', cache('30 seconds'), asyncRoute((req, res) => {
     return fluxService.getFluxKadena(req, res);
   }));
-  app.get('/flux/routerip', cache('1 day'), asyncRoute((req, res) => {
+  // Not cached: it reads one value from memory, and a cache would only answer a router IP since changed.
+  app.get('/flux/routerip', asyncRoute((req, res) => {
     return fluxService.getRouterIP(req, res);
   }));
   app.get('/flux/apiport', asyncRoute((req, res) => {
@@ -344,7 +363,7 @@ module.exports = (app) => {
   app.get('/flux/dosstate', cache('30 seconds'), asyncRoute((req, res) => {
     return fluxNetworkHelper.getDOSState(req, res);
   }));
-  app.get('/flux/health', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/health', rejectQueryParameters, cache('30 seconds', { group: HEALTH_CACHE_GROUP }), asyncRoute((req, res) => {
     return nodeHealthService.nodeHealth(req, res);
   }));
   app.post('/flux/dosstate', asyncRoute((req, res) => {
@@ -369,17 +388,18 @@ module.exports = (app) => {
   app.get('/flux/networkpaths', asyncRoute((req, res) => {
     return fluxCommunication.getNetworkPaths(req, res);
   }));
-  // Deprecated peer endpoints — kept for backward compatibility
-  app.get('/flux/connectedpeers', cache('30 seconds'), asyncRoute((req, res) => {
+  // Deprecated peer endpoints — kept for backward compatibility. Not cached: each
+  // reads the peers this node holds in memory.
+  app.get('/flux/connectedpeers', asyncRoute((req, res) => {
     return fluxCommunication.connectedPeers(req, res);
   }));
-  app.get('/flux/connectedpeersinfo', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/connectedpeersinfo', asyncRoute((req, res) => {
     return fluxCommunication.connectedPeersInfo(req, res);
   }));
-  app.get('/flux/incomingconnections', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/incomingconnections', asyncRoute((req, res) => {
     return fluxNetworkHelper.getIncomingConnections(req, res);
   }));
-  app.get('/flux/incomingconnectionsinfo', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/flux/incomingconnectionsinfo', asyncRoute((req, res) => {
     return fluxNetworkHelper.getIncomingConnectionsInfo(req, res);
   }));
   // Not cached: the answer is whether this node lists the address and reaches it
@@ -387,10 +407,10 @@ module.exports = (app) => {
   app.get('/flux/checkfluxavailability/:ip?/:port?', asyncRoute((req, res) => {
     return fluxNetworkHelper.checkFluxAvailability(req, res);
   }));
-  app.post('/flux/checkappavailability', asyncRoute((req, res) => {
+  app.post('/flux/checkappavailability', requireOwnIdentity, asyncRoute((req, res) => {
     return fluxNetworkHelper.checkAppAvailability(req, res);
   }));
-  app.post('/flux/keepupnpportsopen', asyncRoute((req, res) => {
+  app.post('/flux/keepupnpportsopen', requireOwnIdentity, asyncRoute((req, res) => {
     return fluxNetworkHelper.keepUPNPPortsOpen(req, res);
   }));
   // POST because the ask carries a signature, which makes it a body and not a
@@ -402,14 +422,14 @@ module.exports = (app) => {
   //
   // What this endpoint is for, who may call it and why it is signed is on
   // portsInUseApi, with the code that enforces it.
-  app.post('/flux/portsinuse', asyncRoute((req, res) => {
+  app.post('/flux/portsinuse', requireOwnIdentity, asyncRoute((req, res) => {
     return portManager.portsInUseApi(req, res);
   }));
   // Which node this is, signed over the caller's challenge. POST because the
   // challenge is a body, and uncached because every answer is to one challenge:
   // a cached one would be a recording, which is what the challenge exists to
   // refuse.
-  app.post('/flux/identity', asyncRoute((req, res) => {
+  app.post('/flux/identity', requireOwnIdentity, asyncRoute((req, res) => {
     return peerIdentityService.identityAnswerAPI(req, res);
   }));
   // Whether this node's calls to other nodes reach them. Served from the state
@@ -458,7 +478,7 @@ module.exports = (app) => {
   // the caller can show that the node it dialled is the node that answered. Not
   // cached here: each answer is for one call, and the handler bounds the docker
   // read behind it instead.
-  app.post('/apps/heldcomponents', asyncRoute((req, res) => {
+  app.post('/apps/heldcomponents', requireOwnIdentityHoldingNothingWhenOut(heldByThisNode), asyncRoute((req, res) => {
     return appQueryService.heldComponentsAnswer(req, res);
   }));
   // promotedfolders needs no cache: it is served from the set the syncthing monitor
@@ -474,12 +494,12 @@ module.exports = (app) => {
   // without it rather than refused, because a peer too old to sign is not doing anything
   // wrong. POST because a signature needs a body to be over. Signed back over the
   // challenge the body carries, as heldcomponents is.
-  app.post('/apps/promotedfolders', asyncRoute((req, res) => {
+  app.post('/apps/promotedfolders', requireOwnIdentityHoldingNothingWhenOut(heldByThisNode), asyncRoute((req, res) => {
     return appQueryService.promotedFolderHoldings(req, res);
   }));
   // Answers a node or the Flux team, on the terms of the holdings above, so it takes no
   // cache either.
-  app.post('/apps/folderrecords', asyncRoute((req, res) => {
+  app.post('/apps/folderrecords', requireOwnIdentity, asyncRoute((req, res) => {
     return appQueryService.folderRecords(req, res);
   }));
   app.get('/apps/listallapps', cache('30 seconds'), asyncRoute((req, res) => {
@@ -491,7 +511,7 @@ module.exports = (app) => {
   app.get('/apps/listappsimages', asyncRoute((req, res) => {
     return appInspector.listAppsImagesApi(req, res);
   }));
-  app.get('/apps/installedapps/:appname?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/installedapps/:appname?', cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return appQueryService.installedApps(req, res);
   }));
   app.get('/apps/availableapps', cache('30 seconds'), asyncRoute((req, res) => {
@@ -506,18 +526,27 @@ module.exports = (app) => {
   app.get('/apps/registrationinformation', cache('30 seconds'), asyncRoute((req, res) => {
     return registryManager.registrationInformation(req, res);
   }));
-  app.get('/apps/temporarymessages/:hash?', cache('5 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/temporarymessages/:hash?', cache('5 seconds', { query: ['hash'] }), asyncRoute((req, res) => {
     return messageVerifier.getAppsTemporaryMessages(req, res);
   }));
-  app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('2 minutes'), permanentMessageQueryLimit, asyncRoute((req, res) => {
+  app.get('/apps/permanentmessages/:hash?/:owner?/:appname?', cache('15 minutes', { query: ['appname', 'hash', 'owner'], group: REGISTRY_CACHE_GROUP }), permanentMessageQueryLimit, asyncRoute((req, res) => {
     return messageVerifier.getAppsPermanentMessages(req, res);
+  }));
+  // Each app's newest message, of an owner's apps or of one app: small, and keyed on the path alone.
+  // Public, as the messages are; answered once the registry is current, as an answer from an
+  // incomplete message store cannot be told from a complete one.
+  app.get('/apps/newestspecifications/owner/:owner', rejectQueryParameters, requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+    return messageVerifier.getNewestAppSpecifications(req, res);
+  }));
+  app.get('/apps/newestspecifications/app/:appname', rejectQueryParameters, requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+    return messageVerifier.getNewestAppSpecifications(req, res);
   }));
   // Streamed from the database as it is read, so it takes no cache: an entry would hold the whole
   // body in memory.
   app.get('/apps/permanentmessagesbyheight', permanentMessageLogLimit, asyncRoute((req, res) => {
     return permanentMessageLog.getPermanentMessagesByHeightAPI(req, res);
   }));
-  app.get('/apps/globalappsspecifications/:hash?/:owner?/:appname?', requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/globalappsspecifications/:hash?/:owner?/:appname?', requireRegistryReady, cache('15 minutes', { query: ['appname', 'hash', 'owner'], group: REGISTRY_CACHE_GROUP }), asyncRoute((req, res) => {
     return registryManager.getGlobalAppsSpecifications(req, res);
   }));
   app.get('/apps/latestspecificationversion', cache('5 minutes'), asyncRoute((req, res) => {
@@ -541,13 +570,13 @@ module.exports = (app) => {
   app.get('/apps/appcomponentnames/:appname?', requireRegistryReady, asyncRoute((req, res) => {
     return registryManager.getApplicationComponentNamesAPI(req, res);
   }));
-  app.get('/apps/appowner/:appname?', requireRegistryReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/appowner/:appname?', requireRegistryReady, cache('15 minutes', { query: ['appname'], group: REGISTRY_CACHE_GROUP }), asyncRoute((req, res) => {
     return registryManager.getApplicationOwnerAPI(req, res);
   }));
-  app.get('/apps/apporiginalowner/:appname?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/apporiginalowner/:appname?', cache('15 minutes', { query: ['appname'], group: REGISTRY_CACHE_GROUP }), asyncRoute((req, res) => {
     return appQueryService.getApplicationOriginalOwner(req, res);
   }));
-  app.get('/apps/messagescount/:appowner?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/messagescount/:appowner?', cache('30 seconds', { query: ['appowner'] }), asyncRoute((req, res) => {
     return appQueryService.getAppsMessagesCount(req, res);
   }));
   app.get('/apps/hashes', cache('30 seconds'), asyncRoute((req, res) => {
@@ -556,19 +585,19 @@ module.exports = (app) => {
   app.get('/apps/registrystatus', rejectQueryParameters, cache('10 seconds'), asyncRoute((req, res) => {
     return registryManager.getRegistryStatus(req, res);
   }));
-  app.get('/apps/location/:appname?', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/location/:appname?', requireAppStateReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getAppsLocation(req, res);
   }));
   app.get('/apps/locations', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
     return registryManager.getAppsLocations(req, res);
   }));
-  app.get('/apps/installinglocation/:appname?', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/installinglocation/:appname?', requireAppStateReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getAppInstallingLocation(req, res);
   }));
   app.get('/apps/installinglocations', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
     return appQueryService.getAppsInstallingLocations(req, res);
   }));
-  app.get('/apps/installingerrorslocation/:appname?', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/installingerrorslocation/:appname?', requireAppStateReady, cache('30 seconds', { query: ['appname'] }), asyncRoute((req, res) => {
     return registryManager.getAppInstallingErrorsLocation(req, res);
   }));
   app.get('/apps/installingerrorslocations', requireAppStateReady, cache('30 seconds'), asyncRoute((req, res) => {
@@ -604,7 +633,7 @@ module.exports = (app) => {
   app.get('/apps/getappspecsusdprice', cache('30 minutes'), asyncRoute((req, res) => {
     return deploymentInfoService.getAppSpecsUSDPrice(req, res);
   }));
-  app.get('/apps/tamperingevents/:appname?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/apps/tamperingevents/:appname?', cache('30 seconds', { query: ['appname', 'limit'] }), asyncRoute((req, res) => {
     return appTamperingDetectionService.getEvents(req, res);
   }));
 
@@ -618,13 +647,13 @@ module.exports = (app) => {
   //   explorerService.getAllAddresses(req, res);
   // });
 
-  app.get('/explorer/utxo/:address?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/explorer/utxo/:address?', cache('30 seconds', { query: ['address'] }), asyncRoute((req, res) => {
     return explorerService.getAddressUtxos(req, res);
   }));
-  app.get('/explorer/transactions/:address?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/explorer/transactions/:address?', cache('30 seconds', { query: ['address'] }), asyncRoute((req, res) => {
     return explorerService.getAddressTransactions(req, res);
   }));
-  app.get('/explorer/balance/:address?', cache('30 seconds'), asyncRoute((req, res) => {
+  app.get('/explorer/balance/:address?', cache('30 seconds', { query: ['address'] }), asyncRoute((req, res) => {
     return explorerService.getAddressBalance(req, res);
   }));
   app.get('/explorer/scannedheight', cache('30 seconds'), asyncRoute((req, res) => {
@@ -669,7 +698,7 @@ module.exports = (app) => {
   app.get('/benchmark/getstatus', cache('30 seconds'), asyncRoute((req, res) => {
     return benchmarkService.getStatus(req, res);
   }));
-  app.get('/benchmark/help/:command?', cache('1 hour'), asyncRoute((req, res) => {
+  app.get('/benchmark/help/:command?', cache('1 hour', { query: ['command'] }), asyncRoute((req, res) => {
     return benchmarkService.help(req, res);
   }));
   app.get('/benchmark/getbenchmarks', cache('30 seconds'), asyncRoute((req, res) => {
@@ -930,7 +959,7 @@ module.exports = (app) => {
   app.get('/flux/removepeer/:ip?', asyncRoute((req, res) => {
     return fluxCommunication.removePeer(req, res);
   }));
-  app.get('/flux/addoutgoingpeer/:ip?', asyncRoute((req, res) => {
+  app.get('/flux/addoutgoingpeer/:ip?', requireOwnIdentity, asyncRoute((req, res) => {
     return fluxCommunication.addOutgoingPeer(req, res);
   }));
   app.get('/flux/removeincomingpeer/:ip?', asyncRoute((req, res) => {
@@ -1008,7 +1037,7 @@ module.exports = (app) => {
   app.get('/apps/requestmessage/:hash', asyncRoute((req, res) => {
     return messageVerifier.requestAppMessageAPI(req, res);
   }));
-  // Whether each component of an app runs here, and why one does not.
+  // Whether each component of an app exists and runs here, why one does not, since when, and its health.
   app.get('/apps/componentstates/:appname?', asyncRoute((req, res) => {
     return appController.componentStates(req, res);
   }));
@@ -1062,10 +1091,10 @@ module.exports = (app) => {
   app.get('/apps/appremove/:appname?/:force?/:global?', alwaysRespond, requireBootSettled, asyncRoute((req, res) => {
     return appUninstaller.removeAppLocallyApi(req, res);
   }));
-  app.get('/apps/installapplocally/:appname?', requireBootSettled, requirePolicyReady, asyncRoute((req, res) => {
+  app.get('/apps/installapplocally/:appname?', requireBootSettled, requirePolicyReady, requireUpnpKnown, asyncRoute((req, res) => {
     return appInstaller.installAppLocally(req, res);
   }));
-  app.get('/apps/testappinstall/:appname?', refuseBannedCaller, requireBootSettled, requirePolicyReady, asyncRoute((req, res) => {
+  app.get('/apps/testappinstall/:appname?', refuseBannedCaller, requireBootSettled, requirePolicyReady, requireUpnpKnown, asyncRoute((req, res) => {
     return appInstaller.testAppInstall(req, res);
   }));
   app.get('/apps/createfluxnetwork', asyncRoute((req, res) => {
