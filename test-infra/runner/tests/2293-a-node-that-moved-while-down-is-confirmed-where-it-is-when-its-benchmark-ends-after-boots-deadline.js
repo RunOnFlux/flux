@@ -21,6 +21,7 @@ import {
   describe, it, before, after,
 } from 'mocha';
 import { expect } from 'chai';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 import { createTestEnv } from '../framework/test-env.js';
 import { restoreStartConfig } from '../framework/container.js';
 import { clearBenchmarksRunning, clearNodeAddress, setBenchmarkRunning } from '../framework/daemon-control.js';
@@ -51,6 +52,7 @@ describe('a moved node whose benchmark ends after boot\'s deadline', function ()
     this.timeout(600000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 3,
       configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS } },
     });
