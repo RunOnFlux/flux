@@ -15,6 +15,7 @@ const { isFluxStorageUrl, storageLinkOf } = require('./utils/fluxStorage');
 const log = require('../lib/log');
 const fluxEventBus = require('./utils/fluxEventBus');
 const cpuBurstHelper = require('./utils/cpuBurstHelper');
+const containerLabels = require('./utils/containerLabels');
 const LogFrameDecoder = require('./utils/logFrameDecoder');
 const appSlice = require('./appLifecycle/appSlice');
 const { requirePlainMountSources } = require('./utils/plainPaths');
@@ -921,7 +922,13 @@ const getContainerIP = async (containerName) => {
  * @returns {Promise<object>} dockerode container
  */
 async function createContainer(options) {
-  return docker.createContainer({ ...options, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+  const image = await inspectImage(options.Image);
+  const { labels, overridden } = containerLabels.forCreate(options.Labels || {}, image && image.Config && image.Config.Labels);
+  if (overridden.length) {
+    log.warn(`Image ${options.Image} sets ${overridden.join(', ')}, which only FluxOS writes; ${options.name || 'the container'} is created with FluxOS's own`);
+    fluxEventBus.publish('container:imageLabelsOverridden', { name: options.name || null, image: options.Image, labels: overridden });
+  }
+  return docker.createContainer({ ...options, Labels: labels, abortSignal: deadline(REQUEST_TIMEOUT_MS) });
 }
 
 /**
@@ -939,8 +946,8 @@ async function createContainer(options) {
  * @returns {boolean}
  */
 function isAppContainer(container) {
-  const role = container.Labels && container.Labels['runonflux.role'];
-  if (role) return role === 'app';
+  const role = containerLabels.roleOf(container);
+  if (role) return role === containerLabels.ROLE.APP;
 
   const name = (container.Names && container.Names[0]) || '';
   return name.slice(1, 4) === 'zel' || name.slice(1, 5) === 'flux';
@@ -955,7 +962,7 @@ function isAppContainer(container) {
  * @returns {string}
  */
 function appNameOfContainer(container) {
-  const label = container.Labels && container.Labels['runonflux.app'];
+  const label = containerLabels.appOf(container);
   if (label) return label;
   const identifier = getBaseAppName(((container.Names && container.Names[0]) || '').replace(/^\//, ''));
   return identifier.split('_')[1] || identifier;
@@ -994,40 +1001,10 @@ function publishedHostPorts(info) {
  * @returns {boolean}
  */
 function isFluxOwnedContainer(container) {
-  if (container.Labels && container.Labels['runonflux.role']) return true;
+  if (containerLabels.roleOf(container)) return true;
 
   const name = (container.Names && container.Names[0]) || '';
   return name.slice(1, 4) === 'zel' || name.slice(1, 5) === 'flux';
-}
-
-/**
- * The identity of a container, stamped as docker labels when it is created.
- *
- * The container NAME already encodes this (`flux<component>_<app>`), but a name
- * is a string every caller has to re-parse, and the parsers have drifted - some
- * slice a fixed prefix width, some split on the underscore, and a container
- * whose name does not fit that shape yields a plausible-looking wrong answer
- * rather than an error. A label is read back verbatim.
- *
- * `role` separates an application container from one FluxOS runs for its own
- * purposes, so a sweep that reclaims orphaned apps can select what it owns
- * instead of inferring it from a name prefix.
- *
- * @param {string} appName
- * @param {string} componentName - the component, or the app name for the
- *   single-component flat form which has no separate component
- * @param {string|null} owner - the app owner's id, when the caller has the
- *   full spec in scope
- * @returns {Object<string, string>}
- */
-function componentIdentityLabels(appName, componentName, owner) {
-  const labels = {
-    'runonflux.app': appName,
-    'runonflux.component': componentName,
-    'runonflux.role': 'app',
-  };
-  if (owner) labels['runonflux.owner'] = owner;
-  return labels;
 }
 
 /**
@@ -1349,19 +1326,14 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
   const burstEligible = appOwner
     && cpuBurstHelper.isEnterpriseOwner(appOwner)
     && cpuBurstHelper.isCpuBurstEnabled();
-  const burstLabels = burstEligible
-    ? {
-      'flux.burst.eligible': 'true',
-      'flux.burst.cores': String(appSpecifications.cpu),
-    }
-    : null;
-  const identityLabels = componentIdentityLabels(
-    appName,
-    isComponent ? appSpecifications.name : appName,
-    appOwner,
-  );
-  const containerLabels = {
-    ...identityLabels, ...(labels || {}), ...(burstLabels || {}),
+  const ownLabels = {
+    ...containerLabels.appLabels({
+      app: appName,
+      component: isComponent ? appSpecifications.name : appName,
+      owner: appOwner,
+      burstCores: burstEligible ? appSpecifications.cpu : null,
+    }),
+    ...(labels || {}),
   };
   if (burstEligible) {
     log.info(`CPU burst: marking ${identifier} as burst-eligible (cores=${appSpecifications.cpu})`);
@@ -1378,7 +1350,7 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
     Env: envParams,
     Tty: false,
     ExposedPorts: exposedPorts,
-    Labels: containerLabels,
+    Labels: ownLabels,
     HostConfig: {
       NanoCPUs: nanoCpus,
       Memory: Math.round(appSpecifications.ram * 1024 * 1024),
@@ -1436,7 +1408,7 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
 
   await expandStorageAndNodeEnv(options.Env, options.Cmd, appName, identifier);
 
-  const app = await docker.createContainer({ ...options, abortSignal: deadline(REQUEST_TIMEOUT_MS) }).catch((error) => {
+  const app = await createContainer(options).catch((error) => {
     log.error(error);
     throw error;
   });
@@ -1510,15 +1482,12 @@ async function appDockerStart(idOrName) {
     // without each caller having to know about burst.
     try {
       const containerInspect = await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) });
-      const dockerLabels = containerInspect.Config?.Labels || {};
-      if (dockerLabels['flux.burst.eligible'] === 'true') {
-        const cpuCores = parseFloat(dockerLabels['flux.burst.cores']);
+      const cpuCores = containerLabels.burstCoresOf(containerInspect);
+      if (cpuCores) {
         const pid = containerInspect.State?.Pid;
-        if (pid && cpuCores > 0) {
-          await cpuBurstHelper.applyBurst(pid, cpuCores, idOrName);
-        } else {
-          log.warn(`CPU burst: ${idOrName} marked eligible but pid/cores missing (pid=${pid}, cores=${cpuCores})`);
-        }
+        const applied = pid ? await cpuBurstHelper.applyBurst(pid, cpuCores, idOrName) : false;
+        if (!pid) log.warn(`CPU burst: ${idOrName} is eligible and has no pid`);
+        fluxEventBus.publish('container:burst', { name: getDockerName(idOrName), cores: cpuCores, applied });
       }
     } catch (burstError) {
       // Burst is best-effort — do not fail container start
@@ -2090,7 +2059,7 @@ function isFluxNetworkName(name) {
  * @returns {boolean}
  */
 function isFluxNetwork(network) {
-  return isFluxNetworkName(network.Name) || Boolean(network.Labels && network.Labels['runonflux.role']);
+  return isFluxNetworkName(network.Name) || Boolean(containerLabels.roleOf(network));
 }
 
 /**
@@ -2452,7 +2421,7 @@ async function getAppContainerNames(appName) {
 // and of anything the node operator left stopped on their own machine. A prune
 // keyed on it deletes all three. Removal of flux objects is scoped by OWNERSHIP
 // instead: appUninstaller for an app's containers and volumes, appNetwork for
-// its networks, and the identity labels stamped by componentIdentityLabels for
+// its networks, and the identity labels containerLabels writes for
 // everything else.
 
 /**
