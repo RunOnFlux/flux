@@ -245,6 +245,9 @@ export function nodeClient(nodeNum) {
         'image:pullStalled',
         'image:pullDownloading',
         'app:removed',
+        // an app with containers here and no install: the removal's decision, and what it took and left
+        'app:orphanFound',
+        'app:orphanRemoved',
         'app:rebuilt',
         'app:softRedeployed',
         // a test run: its containers started, its report, and the boot sweep of
