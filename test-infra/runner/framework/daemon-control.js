@@ -482,6 +482,20 @@ export async function clearSystemSecure() {
   return del('/system-secure');
 }
 
+/**
+ * Whether the benchmark of the node listed at `ip` is still running: while it is,
+ * fluxbench reports it running and signs no confirmation for the node.
+ * @param {string} ip The node's listed address; a port is ignored.
+ * @param {boolean} running
+ */
+export async function setBenchmarkRunning(ip, running) {
+  return post(`/benchmark-running/${String(ip).split(':')[0]}`, { running });
+}
+
+export async function clearBenchmarksRunning() {
+  return del('/benchmark-running');
+}
+
 // -- RPC failure --
 
 /**

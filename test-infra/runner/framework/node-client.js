@@ -196,6 +196,7 @@ export function nodeClient(nodeNum) {
         'masterSlave:operatorStartSettled',
         'stream:gap',
         'boot:settled',
+        'boot:deadline',
         // an app boot could not confirm this node still holds, held stopped; and the
         // answer once its location record could be read
         'boot:appUnconfirmed',

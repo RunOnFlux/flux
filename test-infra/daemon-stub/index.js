@@ -91,6 +91,9 @@ const rpcMethodFailures = new Map();
 // and what every suite that does not care about this should see: a node reading
 // systemsecure=true is never a residential-DOS target.
 const nonArcaneNodes = new Map();
+// Listed ips of nodes whose benchmark has not finished: fluxbench reports it
+// running and signs no confirmation for them.
+const benchmarksRunning = new Set();
 // What stands in for the key behind fluxbench's encryptmessage on every Arcane node.
 const STUB_NODE_AUTH_KEY = 'harness-node-auth';
 const requestJournal = [];
@@ -695,10 +698,16 @@ const rpcHandlers = {
   // Under FLUXD_CONFIRMATION_RULES it is refused as fluxd's mempool refuses one:
   // while the node has one pooled, to another address under
   // CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
-  // CONFIRM_SAME_ADDRESS_BLOCKS.
-  createconfirmationtransaction: (params, sourceIp) => {
+  // CONFIRM_SAME_ADDRESS_BLOCKS. fluxbench signs it only once its benchmark has
+  // finished and passed, and a benchmark does not pass while the node's FluxOS
+  // refuses its login phrase, as it does out of service.
+  createconfirmationtransaction: async (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
     if (!node) return { status: 'Fail to send', txid: '', raw: '' };
+    const benchmark = await benchmarkVerdict(node, sourceIp);
+    if (benchmark !== 'complete') {
+      throw rpcError(-25, `Benchmark failed to sign new confirmation transaction: Benchmarking hasn't completed, please wait until benchmarking has completed. Current status : ${benchmark}\n`);
+    }
     const o = overrideFor(node);
     const realIp = node.ip.split(':')[0];
     const aliased = aliasedOwnAddress(sourceIp, node);
@@ -779,11 +788,14 @@ const benchHandlers = {
     };
   },
 
-  getstatus: () => ({
-    status: 'online',
-    benchmarking: 'complete',
-    flux: true,
-  }),
+  getstatus: (params, sourceIp) => {
+    const node = nodeBySourceIp(sourceIp);
+    return {
+      status: 'online',
+      benchmarking: node && benchmarksRunning.has(node.ip.split(':')[0]) ? 'running' : 'complete',
+      flux: true,
+    };
+  },
 
   getpublicip: (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
@@ -844,6 +856,23 @@ const benchHandlers = {
   stop: () => 'Flux benchmark stopping (stub)',
 };
 
+// What fluxbench's status is for `node` when it is asked to sign: running while its
+// benchmark has not finished, failed_flux when the node's FluxOS does not give it a
+// login phrase, complete otherwise. FluxOS is asked where the request came from, at
+// the API port benchmark reports for the node.
+async function benchmarkVerdict(node, sourceIp) {
+  if (benchmarksRunning.has(node.ip.split(':')[0])) return 'running';
+  const port = String(benchmarkAddressOf(node)).split(':')[1] || '16127';
+  const host = sourceIp.replace('::ffff:', '');
+  try {
+    const response = await fetch(`http://${host}:${port}/id/loginphrase`, { signal: AbortSignal.timeout(15000) });
+    const body = await response.json();
+    return body?.status === 'success' ? 'complete' : 'failed_flux';
+  } catch {
+    return 'failed_flux';
+  }
+}
+
 // One JSON-RPC request's response object.
 async function answerRpc(handlers, request, sourceIp, port) {
   const { method, params, id } = request ?? {};
@@ -889,7 +918,7 @@ async function answerRpc(handlers, request, sourceIp, port) {
   }
 
   try {
-    const result = typeof handler === 'function' ? handler.call(handlers, params || [], sourceIp) : handler;
+    const result = typeof handler === 'function' ? await handler.call(handlers, params || [], sourceIp) : handler;
     return { body: { result, error: null, id } };
   } catch (e) {
     console.error(`RPC error for ${method} from ${sourceIp}:`, e.message);
@@ -1255,6 +1284,7 @@ control.get('/state', (req, res) => {
     statusOverrides: nodeStatusOverrides.size,
     rpcFailures: rpcFailures.size,
     nonArcaneNodes: [...nonArcaneNodes.keys()],
+    benchmarksRunning: [...benchmarksRunning],
   });
 });
 
@@ -1644,6 +1674,23 @@ control.post('/system-secure/:ip', (req, res) => {
 
 control.delete('/system-secure', (req, res) => {
   nonArcaneNodes.clear();
+  res.json({ cleared: true });
+});
+
+// -- Benchmark progress control --
+
+control.post('/benchmark-running/:ip', (req, res) => {
+  const { running } = req.body;
+  if (typeof running !== 'boolean') {
+    return res.status(400).json({ error: 'running must be a boolean' });
+  }
+  if (running) benchmarksRunning.add(req.params.ip);
+  else benchmarksRunning.delete(req.params.ip);
+  return res.json({ ip: req.params.ip, running });
+});
+
+control.delete('/benchmark-running', (req, res) => {
+  benchmarksRunning.clear();
   res.json({ cleared: true });
 });
 
