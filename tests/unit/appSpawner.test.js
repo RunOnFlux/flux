@@ -89,6 +89,10 @@ describe('appSpawner tests', () => {
       // re-stating its semantics in a stub is the defect class the parity
       // suite exists to prevent
       nodeLocationMatchesGeolocation: realPlacementFeasibility.nodeLocationMatchesGeolocation,
+      // the region count as the real module answers it with no table loaded:
+      // every copy is placed in the region
+      countInRegion: opts.countInRegion ?? ((addresses) => addresses.length),
+      inRegionTest: opts.inRegionTest ?? (() => () => true),
       specNamesThisNode: sinon.stub().resolves(opts.namesThisNode ?? false),
       // one computation carries both the share and the domain function it was
       // computed with - the spawner keys every domain through the latter
@@ -258,6 +262,9 @@ describe('appSpawner tests', () => {
       },
       '../appRequirements/hwRequirements': {
         checkAppRequirements: sinon.stub().resolves(),
+        geolocationAdmits: sinon.stub().resolves({
+          verdict: 'PASS', source: null, reason: null, outside: false,
+        }),
         totalAppHWRequirements: sinon.stub().returns({ cpu: 1, ram: 1000, hdd: 10 }),
         checkAppCpuBurstHeadroom: sinon.stub().resolves(),
       },
@@ -663,6 +670,85 @@ describe('appSpawner tests', () => {
         geoModule(['acEU_DE_Bavaria'], HESSE);
         await appSpawner.trySpawningGlobalApplication().catch(() => {});
         expect(infoLogged('selected to try to spawn')).to.be.true;
+      });
+    });
+
+    // An app whose copies leave by the count in its region (placementRule) is
+    // short while its region holds fewer than its instance count, whatever it
+    // holds outside it. A loose app short in all may be filled from outside.
+    describe('counting the copies an app\'s region holds', () => {
+      const GERMANY = { continentCode: 'EU', countryCode: 'DE', region: 'DE-HE' };
+      const FRANCE = { continentCode: 'EU', countryCode: 'FR', region: 'FR-IDF' };
+      const synced = [{ name: 'world', containerData: 'g:/data' }];
+      const threeCopies = ['10.0.0.1:16127', '10.0.0.2:16127', '10.0.0.3:16127'];
+
+      // A placement rule is read once per specification hash, so each case is a
+      // specification of its own.
+      let specs = 0;
+      function regionModule({ app, inRegion, here = GERMANY }) {
+        specs += 1;
+        buildModule({
+          aggregateResult: [makeApp({
+            enterprise: false, hash: `hash-region-${specs}`, geolocation: ['acEU_DE'], actual: threeCopies.length, locations: threeCopies, ...app,
+          })],
+          nodeGeoString: 'EU_DE_Hesse',
+          storeLookup: sinon.stub().resolves({ org: 'aabbccddeeff', block: null, ...here }),
+          countInRegion: () => inRegion,
+        });
+      }
+
+      it('takes an app with synced data whose region holds fewer than its instance count, though it has that many copies', async () => {
+        regionModule({ app: { compose: synced }, inRegion: 1 });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('selected to try to spawn')).to.be.true;
+      });
+
+      it('does not take it once its region holds the instance count', async () => {
+        regionModule({ app: { compose: synced }, inRegion: 3 });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('No installable application found') || infoLogged('No app currently to be processed')).to.be.true;
+      });
+
+      it('takes a keep app with no synced data the same way', async () => {
+        regionModule({ app: { compose: [{ name: 'www', containerData: '/data' }], description: 'geolocationMode:keep' }, inRegion: 1 });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('selected to try to spawn')).to.be.true;
+      });
+
+      it('does not take a strict app with no synced data that has its count in all, wherever its copies are', async () => {
+        regionModule({ app: { compose: [{ name: 'www', containerData: '/data' }] }, inRegion: 1 });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('selected to try to spawn')).to.be.false;
+      });
+
+      it('takes a loose app short in all on a node outside its region', async () => {
+        regionModule({
+          app: { compose: synced, description: 'geolocationMode:loose', actual: 2, locations: threeCopies.slice(0, 2) },
+          inRegion: 2,
+          here: FRANCE,
+        });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('selected to try to spawn')).to.be.true;
+      });
+
+      it('does not take a loose app on a node outside its region while it has its count in all', async () => {
+        regionModule({
+          app: { compose: synced, description: 'geolocationMode:loose' }, inRegion: 2, here: FRANCE,
+        });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('selected to try to spawn')).to.be.false;
+      });
+
+      it('does not take a keep app on a node outside its region, however short it is', async () => {
+        regionModule({
+          app: {
+            compose: synced, description: 'geolocationMode:keep', actual: 1, locations: threeCopies.slice(0, 1),
+          },
+          inRegion: 0,
+          here: FRANCE,
+        });
+        await appSpawner.trySpawningGlobalApplication().catch(() => {});
+        expect(infoLogged('selected to try to spawn')).to.be.false;
       });
     });
 
