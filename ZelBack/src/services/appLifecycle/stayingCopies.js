@@ -3,8 +3,8 @@
 // A copy that wants to leave marks itself leaving first (appsRuntimeState.setLeaving),
 // then counts here. A copy is counted when, at the time of the count:
 //
-// - this node's location table places it in the app's region (an address the table
-//   cannot place is not counted);
+// - when the count asks for copies in the region, this node's location table places
+//   it in the app's region (an address the table cannot place is not counted);
 // - it holds the app: for an app with synced data, this node's syncthing has it
 //   connected and holding every synced folder in full, and it has not announced its
 //   shutdown; for an app with none, it says it holds one of the app's components;
@@ -108,10 +108,11 @@ async function askCopy(address, appName, containerNames) {
  * @param {object} deps
  * @param {function(): Promise<Set<string>>} deps.shuttingDownDevices Devices that
  *   have announced their shutdown.
+ * @param {boolean} [deps.inRegion] Count only copies placed in the app's region.
  * @returns {Promise<{staying: string[], considered: number, reasons: object}>}
  *   `staying` the addresses counted; `reasons` how many were passed over, by why
  */
-async function stayingCopies(spec, localSocketAddr, { shuttingDownDevices }) {
+async function stayingCopies(spec, localSocketAddr, { shuttingDownDevices, inRegion = true }) {
   const reasons = {
     outsideRegion: 0, noDevice: 0, notHolding: 0, unproven: 0, leaving: 0,
   };
@@ -129,7 +130,7 @@ async function stayingCopies(spec, localSocketAddr, { shuttingDownDevices }) {
   for (const location of locations) {
     const address = normalizeSocketAddress(location.ip);
     // eslint-disable-next-line no-await-in-loop
-    if (!(await placedInRegion(address, spec.geolocation))) {
+    if (inRegion && !(await placedInRegion(address, spec.geolocation))) {
       reasons.outsideRegion += 1;
       // eslint-disable-next-line no-continue
       continue;
