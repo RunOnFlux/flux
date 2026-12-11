@@ -1891,6 +1891,38 @@ describe('appSpawner tests', () => {
       expect(second.logged('already holds 2 of its 2-instance share')).to.be.true;
     });
 
+    // A region-counting app's copies outside its region stay until copies inside
+    // it take their place, so they must not fill the share of a node inside it.
+    describe('an app whose copies are counted in its region', () => {
+      const outsideCopies = [{ ip: '192.168.50.50:16127' }, { ip: '192.168.60.60:16137' }];
+      let specs = 0;
+      async function regionAttempt(inRegion) {
+        specs += 1;
+        const hash = `region-share-${specs}`;
+        return runAttempt({
+          aggregateResult: [{
+            ...spawnableApp, hash, geolocation: ['acEU_DE'], compose: syncedSpec.compose,
+          }],
+          appSpec: { ...syncedSpec, hash, geolocation: ['acEU_DE'] },
+          appLocations: outsideCopies,
+          placementShare: { domainCount: 1, maxPerDomain: 2 },
+          inRegionTest: () => () => inRegion,
+        });
+      }
+
+      it('installs in a domain whose copies are all outside the region', async () => {
+        const { installStub, logged } = await regionAttempt(false);
+        expect(logged('instance share'), 'the copies outside the region held the share').to.be.false;
+        expect(installStub.called).to.be.true;
+      });
+
+      it('steps aside when the same copies are inside the region', async () => {
+        const { installStub, logged } = await regionAttempt(true);
+        expect(installStub.called).to.be.false;
+        expect(logged('already holds 2 of its 2-instance share')).to.be.true;
+      });
+    });
+
     it('installs anyway when the table resolves no candidates - this node is one', async () => {
       // A zero-candidate answer contradicts the local node, which reached this
       // check having passed its own geolocation filter. Refusing would strand

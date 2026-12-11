@@ -719,7 +719,8 @@ async function trySpawningGlobalApplication() {
     // The copies this install is counted against (placementRule): those its region
     // holds, for an app whose copies leave by the count in its region; every copy
     // otherwise, and for a loose app this node takes outside its region to fill a
-    // gap. The lists themselves stay whole for everything else that reads them.
+    // gap. The instance count and the domain share read these; a reader that
+    // needs every copy, such as syncthing reachability, reads the lists whole.
     const rule = await placementRule.placementRuleOf(appSpecifications);
     const admitted = await hwRequirements.geolocationAdmits(rule.readable);
     const inRegion = rule.regionCounting && !admitted.outside ? placementFeasibility.inRegionTest(rule.geolocation) : null;
@@ -884,8 +885,8 @@ async function trySpawningGlobalApplication() {
       // is contradicting the node's own location rather than proving the app
       // unplaceable, and refusing on that would strand the app everywhere.
       // Install-time geolocation checks remain authoritative.
-      const heldInMine = await placementFeasibility.countHeldInDomain(runningAppList, myDomain, placementDomainOf)
-        + await placementFeasibility.countHeldInDomain(installingAppList, myDomain, placementDomainOf);
+      const heldInMine = await placementFeasibility.countHeldInDomain(counted(runningAppList), myDomain, placementDomainOf)
+        + await placementFeasibility.countHeldInDomain(counted(installingAppList), myDomain, placementDomainOf);
       if (heldInMine >= placementShare.maxPerDomain) {
         // A deferral, not a refusal. The share is computed over every node the
         // geolocation admits, with no regard for whether those nodes have room
@@ -1255,7 +1256,7 @@ async function trySpawningGlobalApplication() {
       // for. Running instances consume the share outright; among simultaneous
       // installing claimants the earliest broadcasts win the remainder - the
       // generalisation of the old oldest-wins resolver to shares above one.
-      const runningInMine = await placementFeasibility.countHeldInDomain(runningAppList, myDomain, placementDomainOf);
+      const runningInMine = await placementFeasibility.countHeldInDomain(counted(runningAppList), myDomain, placementDomainOf);
       const remainingShare = placementShare.maxPerDomain - runningInMine;
       if (remainingShare <= 0) {
         log.info(`trySpawningGlobalApplication - Application ${appToRun} uses syncthing and fault domain ${myDomain} already runs ${runningInMine} of its ${placementShare.maxPerDomain}-instance share`);
@@ -1263,7 +1264,7 @@ async function trySpawningGlobalApplication() {
         globalState.trySpawningGlobalAppCache.delete(appHash);
         return shortDelayTime;
       }
-      const claimantsInMine = installingAppList
+      const claimantsInMine = counted(installingAppList)
         .filter((location) => placementDomainOf(location.ip) === myDomain)
         .sort(compareInstallingClaims);
       const myIndex = claimantsInMine.findIndex((location) => socketAddressesMatch(location.ip, localSocketAddr));
