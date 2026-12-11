@@ -2191,7 +2191,7 @@ describe('checkInstallingAppPortAvailable decides on every way of running out', 
 
       const result = await withPeers([UNREACHABLE]);
 
-      expect(result).to.deep.equal({ ok: false, reason: 'error' });
+      expect(result).to.deep.equal({ ok: false, reason: 'error', error: 'EADDRINUSE' });
     });
 
     it('tests nothing on a port another installation holds, and says which port', async () => {
