@@ -4031,12 +4031,12 @@ async function applyContainerEgressRules(bridges) {
 // Re-exported here for backward compatibility.
 
 /**
- * Allow Node to bind to privileged without sudo. Legacy only: on ArcaneOS the
- * fluxos unit grants the capability to FluxOS alone, and a file capability on
- * the image's node would be written to the overlay and hide later images' node.
+ * Lets FluxOS bind an app's port below 1024 for the app's port tests, on a legacy
+ * node, where it runs as the operator's account. On ArcaneOS FluxOS runs as root,
+ * which binds any port, and a file capability on the image's node would be written
+ * to the overlay and hide later images' node.
  */
 async function allowNodeToBindPrivilegedPorts() {
-  // Behind the front proxy FluxOS binds no port.
   if (isArcane || socketPath()) {
     fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'skipped' });
     return;
