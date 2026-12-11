@@ -1208,6 +1208,7 @@ async function trySpawningGlobalApplication() {
         appName: appSpecifications.name,
         reason: 'ports_not_available',
         portVerdict: portVerdict.reason,
+        ...(portVerdict.error && { portError: portVerdict.error }),
         delayMs: shortDelayTime,
       });
       return shortDelayTime;

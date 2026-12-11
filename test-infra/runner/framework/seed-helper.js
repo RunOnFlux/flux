@@ -443,7 +443,7 @@ export async function buildSeedableSyncthingApp({
  * registry-helper.pushTestApp(name).
  */
 export async function buildSeedableTestApp({
-  name, exitCode = 0, exitAfterS = null, exitAfterMs = null, logEveryMs = null, ...rest
+  name, exitCode = 0, exitAfterS = null, exitAfterMs = null, logEveryMs = null, ports = [], ...rest
 }) {
   const environmentParameters = [`EXIT_CODE=${exitCode}`];
   if (exitAfterS != null) environmentParameters.push(`EXIT_AFTER_S=${exitAfterS}`);
@@ -458,7 +458,8 @@ export async function buildSeedableTestApp({
     name,
     description: 'configurable exit test container',
     repotag: `${REGISTRY_REPO_HOST}/${name}:v1`,
-    ports: [],
+    // a host port the suite names, below the allocator's range; none, and one is allocated
+    ports,
     domains: [''],
     environmentParameters,
     commands: [],
