@@ -12,6 +12,7 @@ describe('appsRuntimeState keyed restart requests', () => {
   before(requireMongo);
 
   const ID = 'web_restartkeyapp';
+  const APP = 'restartkeyapp';
   let states;
   const generation = async () => (await appsRuntimeState.getState(ID))?.restartGeneration;
 
@@ -19,13 +20,13 @@ describe('appsRuntimeState keyed restart requests', () => {
     await dbHelper.initiateDB();
     states = dbHelper.databaseConnection().db(config.database.appslocal.database)
       .collection(config.database.appslocal.collections.appsRuntimeState);
-    await states.deleteMany({ identifier: ID });
-    // as boot creates it: one record per component
-    await states.createIndex({ identifier: 1 }, { unique: true, name: 'identifier_unique' });
+    await states.deleteMany({ name: APP });
+    // as boot creates it: one document per app
+    await appsRuntimeState.prepareCollection();
   });
 
   afterEach(async () => {
-    await states.deleteMany({ identifier: ID });
+    await states.deleteMany({ name: APP });
   });
 
   it('raises the generation once for a key, however often the key is asked', async () => {
@@ -42,11 +43,11 @@ describe('appsRuntimeState keyed restart requests', () => {
     ]);
 
     expect(await generation()).to.equal(1);
-    expect(await states.countDocuments({ identifier: ID })).to.equal(1);
+    expect(await states.countDocuments({ name: APP })).to.equal(1);
   });
 
   it('raises it again for another key, and for every request without one', async () => {
-    await states.insertOne({ identifier: ID, restartGeneration: 7, actuatedRestartGeneration: 7 });
+    await states.insertOne({ name: APP, components: { web: { identifier: ID, restart: { generation: 7, actuatedGeneration: 7 } } } });
 
     await appsRuntimeState.requestRestart(ID, { key: 'ownMove:3' });
     await appsRuntimeState.requestRestart(ID, { key: 'ownMove:4' });

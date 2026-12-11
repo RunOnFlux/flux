@@ -66,7 +66,6 @@ const { ensureStignoreCovers } = require('../appSystem/syncthingIgnorePolicy');
 const { findCommonArchitectures, getAppPorts } = require('../utils/appUtilities');
 const log = require('../../lib/log');
 const { localAppsInformation, INSTALL_ERROR_MAX_LENGTH } = require('../utils/appConstants');
-const appPlacements = require('../appManagement/appPlacements');
 const messageVerifier = require('../appMessaging/messageVerifier');
 const { availableApps, getApplicationGlobalSpecifications } = require('../appDatabase/registryManager');
 const hwRequirements = require('../appRequirements/hwRequirements');
@@ -548,7 +547,7 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
       // the app starts now. The write must succeed, like the insert above: an
       // install that went on without it would leave any earlier record of the
       // app standing, dated before this volume existed.
-      await appPlacements.recordPlacement(appSpecifications.name);
+      await appsRuntimeState.recordPlacement(appSpecifications.name);
       await onTaking(appSpecifications.name)
         .catch((error) => log.error(`registerAppLocally - ${appSpecifications.name}: the instructions given before this copy were not settled: ${error.message}`));
       onRecorded?.();

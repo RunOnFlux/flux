@@ -14,11 +14,11 @@ describe('what a node tells its peers it is doing for an app\'s update', () => {
     await dbHelper.initiateDB();
     collection = dbHelper.databaseConnection().db(config.database.appslocal.database)
       .collection(config.database.appslocal.collections.appsRuntimeState);
-    await collection.deleteMany({ identifier: { $regex: '^switch:intentapp' } });
+    await collection.deleteMany({ name: { $regex: '^intentapp' } });
   });
 
   afterEach(async () => {
-    await collection.deleteMany({ identifier: { $regex: '^switch:intentapp' } });
+    await collection.deleteMany({ name: { $regex: '^intentapp' } });
   });
 
   it('is nothing, and not down, for an app it has recorded nothing for', async () => {

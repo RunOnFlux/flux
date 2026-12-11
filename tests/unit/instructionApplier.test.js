@@ -7,7 +7,6 @@ const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsR
 const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
 const appliedInstructions = require('../../ZelBack/src/services/appInstructions/appliedInstructions');
 const appInstructions = require('../../ZelBack/src/services/appInstructions/appInstructions');
-const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
@@ -138,7 +137,7 @@ describe('instructionApplier', () => {
   // that tell the applier of what they replaced, as the real ones do (serviceManager's wiring).
   function onThisNode({ placedAt = 1000 } = {}) {
     const node = { done: { app: {}, components: {} }, placedAt, renews: () => true };
-    sinon.stub(appPlacements, 'placementsOf').callsFake(async () => new Map(node.placedAt === null ? [] : [['MyApp', new Date(node.placedAt)]]));
+    sinon.stub(appsRuntimeState, 'placementsOf').callsFake(async () => new Map(node.placedAt === null ? [] : [['MyApp', new Date(node.placedAt)]]));
     sinon.stub(appliedInstructions, 'appliedFor').callsFake(async () => structuredClone(node.done));
     appliedInstructions.markApplied.callsFake(async (name, registration, component, kind, date) => {
       const part = component === null ? node.done.app : (node.done.components[component] ??= {});

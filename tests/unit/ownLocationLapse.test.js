@@ -43,7 +43,7 @@ describe('ownLocationLapse tests', () => {
       '../utils/removalOutcome': { RemovalOutcome: { REMOVED: 'removed', NOT_INSTALLED: 'notInstalled' } },
       '../utils/appConstants': { RUNNING_EXPIRY_MS: EXPIRY_MS, LAPSE_MARGIN_MS: MARGIN_MS },
       '../appQuery/appQueryService': { installedApps },
-      '../appManagement/appPlacements': { placementsOf },
+      '../appManagement/appsRuntimeState': { placementsOf },
       './appUninstaller': appUninstallerStub,
     });
     ownLocationLapse.bootDecided();
