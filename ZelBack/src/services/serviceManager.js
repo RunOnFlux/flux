@@ -98,6 +98,7 @@ const cloudUIUpdateService = require('./cloudUIUpdateService');
 const appTamperingBlocklistService = require('./appTamperingBlocklistService');
 const residentialNodeDosService = require('./residentialNodeDosService');
 const peerSetStabilityService = require('./peerSetStabilityService');
+const cutoffFence = require('./appLifecycle/cutoffFence');
 const dosRecurrenceService = require('./dosRecurrenceService');
 const outboundPathService = require('./outboundPathService');
 const uplinkService = require('./uplinkService');
@@ -637,6 +638,15 @@ async function startFluxFunctions() {
     // Only a node the chain lists at the address it holds can lose it: one listed
     // elsewhere, or not at all, has no peers by design, and its loss is forgotten.
     peerManager.network.setGrace(ABSENCE_GRACE_MS, { whileOpen: [nodeConfirmationService.listedHere] });
+
+    // A g: primary that loses its peer set fences itself on the same edge, before
+    // a standby may count it free.
+    cutoffFence.start({
+      onPeerEvent: (event, cb) => peerManager.on(event, cb),
+      offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
+      isAboveThreshold: () => peerManager.isAboveThreshold(),
+      peerCount: () => peerManager.getNumberOfPeers(),
+    });
 
     // Whether this node's calls to other nodes reach them. Started beside the
     // peer-set watch because it draws its observer from the same network state,
