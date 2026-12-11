@@ -96,7 +96,7 @@
     "cors": "~2.8.5",
     "create-hash": "~1.2.0",
     "crontab": "~1.4.2",
-    "dockerode": "~4.0.7",
+    "dockerode": "~5.0.1",
     "express": "^4.21.2",
     "fast-xml-parser": "~5.12.1",
     "formidable": "~3.5.4",
