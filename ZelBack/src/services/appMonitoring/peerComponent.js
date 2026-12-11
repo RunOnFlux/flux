@@ -221,9 +221,10 @@ async function peerComponentState(peerSocketAddr, {
  * What a peer that did not reply at all can be shown to be doing with an app's
  * g: components: free only when this node's own syncthing has shown the peer's
  * connection gone for every one of their folders for silentPrimaryWaitMs, and
- * peers asked find nothing at its address. A folder still connected is a
- * component the peer may still be writing; one gone for less than the wait may
- * be on a primary that has not fenced yet; a peer others reach is running.
+ * no peer asked reaches it. A folder still connected is a component the peer may
+ * still be writing; one gone for less than the wait may be on a primary that has
+ * not fenced yet; a peer others reach is cut off from this node alone, and
+ * running. Peers that cannot be asked say nothing either way.
  * @param {string} peerSocketAddr The peer's socket address.
  * @param {object} ctx As peerComponentState.
  * @returns {Promise<string>} NOT_RUNNING or UNKNOWN.
@@ -249,13 +250,12 @@ async function silentPeerState(peerSocketAddr, {
     // alone leaves the peer reaching the rest of the network, and running.
     // eslint-disable-next-line global-require
     const fluxNetworkHelper = require('../fluxNetworkHelper');
-    const finding = await fluxNetworkHelper.peersFindAt(peerSocketAddr);
-    if (finding !== fluxNetworkHelper.PeerFinding.NOTHING) {
-      fluxEventBus.count('masterSlave:decision', identifier, finding === fluxNetworkHelper.PeerFinding.REACHED ? 'reachedByWitness' : 'witnessUnknown');
-      log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is gone from this node for app:${appName}, and other nodes ${finding === fluxNetworkHelper.PeerFinding.REACHED ? 'still reach it' : 'cannot say whether they reach it'} - will not start`);
+    if (await fluxNetworkHelper.peersFindAt(peerSocketAddr) === fluxNetworkHelper.PeerFinding.REACHED) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'reachedByWitness');
+      log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is gone from this node for app:${appName}, and other nodes still reach it - will not start`);
       return PeerComponent.UNKNOWN;
     }
-    log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent, this node's syncthing shows its connection for ${appIds.join(', ')} gone for ${Math.round(waited / 1000)}s, and other nodes find nothing there - the app is free there`);
+    log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent, this node's syncthing shows its connection for ${appIds.join(', ')} gone for ${Math.round(waited / 1000)}s, and no other node asked reaches it - the app is free there`);
     return PeerComponent.NOT_RUNNING;
   }
   goneSince.delete(key);
