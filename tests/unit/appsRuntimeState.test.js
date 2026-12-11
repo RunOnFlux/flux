@@ -3,84 +3,60 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 
+const config = require('config');
+const dbHelper = require('../../ZelBack/src/services/dbHelper');
+const { requireMongo, releaseMongo } = require('./dbTestHelper');
+
+const { FIELD_PATHS } = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+
+/**
+ * The app document a component identifier lives on, and its entry's key.
+ * @param {string} identifier
+ * @returns {{app: string, component: string}}
+ */
+function locateIn(identifier) {
+  const cut = identifier.indexOf('_');
+  return cut === -1 ? { app: identifier, component: identifier } : { app: identifier.slice(cut + 1), component: identifier.slice(0, cut) };
+}
+
 describe('appsRuntimeState tests', () => {
   let appsRuntimeState;
-  let store; // fake collection: identifier -> doc
+  let store; // the real collection, read and written per component identifier
   let logStub;
   let readFails;
   let removeFails;
+  let runtime;
 
-  beforeEach(() => {
-    store = new Map();
+  before(requireMongo);
+  after(releaseMongo);
+
+  beforeEach(async () => {
     readFails = false;
     removeFails = false;
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
+    runtime = dbHelper.databaseConnection().db(config.database.appslocal.database)
+      .collection(config.database.appslocal.collections.appsRuntimeState);
+    await runtime.deleteMany({});
 
+    // The real database, with a switch for a read that fails and a delete that
+    // fails.
     const dbHelperStub = {
-      databaseConnection: () => ({ db: () => ({}) }),
-      findOneInDatabase: async (_db, _coll, query) => {
+      ...dbHelper,
+      findOneInDatabase: async (...args) => {
         if (readFails) throw new Error('connection reset');
-        return store.get(query.identifier) || null;
+        return dbHelper.findOneInDatabase(...args);
       },
-      // The fake honors projections the way mongo does: a query that stops
-      // selecting a field loses that field here too. operatorHeldIdentifiers
-      // reads doc.identifier off an unauthenticated peer route, and a stub that
-      // ignores the projection serves the field regardless - the seam where a
-      // wrong projection answers [] to an election in production while every
-      // test stays green.
-      findInDatabase: async (_db, _coll, query = {}, options = {}) => {
-        // $or, $ne, $exists and $regex as mongo reads them: $ne matches a field that is
-        // absent, and $regex matches only a string.
-        const matches = (doc, clause) => Object.entries(clause).every(([field, value]) => {
-          if (field === '$or') return value.some((alternative) => matches(doc, alternative));
-          if (value && typeof value === 'object' && '$regex' in value) return typeof doc[field] === 'string' && new RegExp(value.$regex).test(doc[field]);
-          if (value && typeof value === 'object' && '$ne' in value) return doc[field] !== value.$ne;
-          if (value && typeof value === 'object' && '$exists' in value) return (field in doc) === value.$exists;
-          return doc[field] === value;
-        });
-        const docs = [...store.values()].filter((doc) => matches(doc, query));
-        const projection = options.projection || {};
-        const included = Object.entries(projection)
-          .filter(([field, mode]) => mode === 1 && field !== '_id')
-          .map(([field]) => field);
-        if (included.length) {
-          return docs.map((doc) => Object.fromEntries(
-            included.filter((field) => field in doc).map((field) => [field, doc[field]]),
-          ));
-        }
-        const excluded = Object.keys(projection).filter((field) => projection[field] === 0);
-        if (excluded.length) {
-          return docs.map((doc) => Object.fromEntries(
-            Object.entries(doc).filter(([field]) => !excluded.includes(field)),
-          ));
-        }
-        return docs;
+      findInDatabase: async (...args) => {
+        if (readFails) throw new Error('connection reset');
+        return dbHelper.findInDatabase(...args);
       },
-      // upsert and $max as mongo does them: without upsert a document the query
-      // does not match - missing, or differing in any field the query names - is
-      // left as it is, and $max keeps the larger of what is there and what is given.
-      updateOneInDatabase: async (_db, _coll, query, update, options = {}) => {
-        const found = store.get(query.identifier);
-        const matched = found && Object.entries(query).every(([field, value]) => found[field] === value);
-        if (!matched && options.upsert !== true) return { matchedCount: 0 };
-        const existing = found || {};
-        const next = { ...existing, ...update.$set };
-        Object.entries(update.$max || {}).forEach(([field, value]) => {
-          next[field] = existing[field] === undefined ? value : Math.max(existing[field], value);
-        });
-        // $inc as mongo does it: add to what is there, and CREATE the field at the
-        // increment when there is nothing - which is the whole reason a counter can
-        // be raised without reading it first. A fake that ignored $inc would let a
-        // read-then-write implementation pass these tests unchanged.
-        Object.entries(update.$inc || {}).forEach(([field, by]) => {
-          next[field] = (existing[field] || 0) + by;
-        });
-        store.set(query.identifier, next);
-        return { matchedCount: matched ? 1 : 0 };
+      updateOneInDatabase: async (db, coll, query, update, options) => {
+        if (removeFails && update && update.$unset) throw new Error('connection timed out');
+        return dbHelper.updateOneInDatabase(db, coll, query, update, options);
       },
-      removeDocumentsFromCollection: async (_db, _coll, query) => {
+      removeDocumentsFromCollection: async (...args) => {
         if (removeFails) throw new Error('connection timed out');
-        store.delete(query.identifier);
+        return dbHelper.removeDocumentsFromCollection(...args);
       },
     };
 
@@ -89,6 +65,21 @@ describe('appsRuntimeState tests', () => {
       '../dbHelper': dbHelperStub,
       '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, '') },
     });
+
+    store = {
+      // A component's flat fields as the module reads them, or undefined.
+      get: async (identifier) => (await appsRuntimeState.getState(identifier.replace(/^flux/, ''))) ?? undefined,
+      has: async (identifier) => Boolean(await appsRuntimeState.getState(identifier.replace(/^flux/, ''))),
+      // Writes a component's flat fields onto its app's document.
+      set: async (identifier, flat) => {
+        const { app, component } = locateIn(identifier);
+        const fields = { name: app, [`components.${component}.identifier`]: identifier };
+        Object.entries(flat).forEach(([field, value]) => {
+          if (FIELD_PATHS[field]) fields[`components.${component}.${FIELD_PATHS[field]}`] = value;
+        });
+        await runtime.updateOne({ name: app }, { $set: fields }, { upsert: true });
+      },
+    };
   });
 
   afterEach(() => sinon.restore());
@@ -104,13 +95,13 @@ describe('appsRuntimeState tests', () => {
     });
 
     it('raises an existing generation rather than restarting the count', async () => {
-      store.set('www_App', { identifier: 'www_App', restartGeneration: 7, actuatedRestartGeneration: 7 });
+      await store.set('www_App', { identifier: 'www_App', restartGeneration: 7, actuatedRestartGeneration: 7 });
       await appsRuntimeState.requestRestart('www_App');
       expect((await appsRuntimeState.getState('www_App')).restartGeneration).to.equal(8);
     });
 
     it('raises it correctly even when the state cannot be read', async () => {
-      store.set('www_App', { identifier: 'www_App', restartGeneration: 7, actuatedRestartGeneration: 7 });
+      await store.set('www_App', { identifier: 'www_App', restartGeneration: 7, actuatedRestartGeneration: 7 });
       readFails = true;
       await appsRuntimeState.requestRestart('www_App');
       readFails = false;
@@ -186,7 +177,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setRestoreUnfinished('www_App', false);
       await appsRuntimeState.setRestoreScanned('www_App', at);
       expect(await appsRuntimeState.unfinishedRestore('www_App')).to.equal(null);
-      expect(store.get('www_App').restoreScanned).to.equal(false);
+      expect((await store.get('www_App')).restoreScanned).to.equal(false);
     });
 
     it('rejects when the record\'s time cannot be read', async () => {
@@ -221,11 +212,11 @@ describe('appsRuntimeState tests', () => {
     it('clearing the lock (start) also clears the restart backoff history', async () => {
       await appsRuntimeState.recordRestart('www_App');
       await appsRuntimeState.recordRestart('www_App');
-      expect(store.get('www_App').restartHistory).to.have.lengthOf(2);
+      expect((await store.get('www_App')).restartHistory).to.have.lengthOf(2);
 
       await appsRuntimeState.setOperatorStopped('www_App', false);
       expect(await appsRuntimeState.operatorStoppedOrThrow('www_App')).to.be.false;
-      expect(store.get('www_App').restartHistory).to.deep.equal([]);
+      expect((await store.get('www_App')).restartHistory).to.deep.equal([]);
     });
  
     describe('whether the node was the primary when it was stopped', () => {
@@ -302,8 +293,8 @@ describe('appsRuntimeState tests', () => {
       });
 
       it('holds a lock taken before the lock recorded whether this node was the primary, until its start is asked for', async () => {
-        store.set('www_App', { identifier: 'www_App', operatorStopped: true });
-        store.set('db_App', { identifier: 'db_App', operatorStopped: true, operatorStartRequested: true });
+        await store.set('www_App', { identifier: 'www_App', operatorStopped: true });
+        await store.set('db_App', { identifier: 'db_App', operatorStopped: true, operatorStartRequested: true });
 
         const held = await appsRuntimeState.operatorHeldIdentifiers();
 
@@ -352,19 +343,19 @@ describe('appsRuntimeState tests', () => {
   describe('when the owner last changed the lock', () => {
     it('is kept from the time a change gives, and left as it is by a write that gives none', async () => {
       await appsRuntimeState.setOperatorStopped('www_App', true, { at: 100 });
-      expect(store.get('www_App').operatorChangedAt).to.equal(100);
+      expect((await store.get('www_App')).operatorChangedAt).to.equal(100);
       await appsRuntimeState.setOperatorStopped('www_App', false);
-      expect(store.get('www_App')).to.include({ operatorStopped: false, operatorChangedAt: 100 });
+      expect((await store.get('www_App'))).to.include({ operatorStopped: false, operatorChangedAt: 100 });
       await appsRuntimeState.setOperatorStopped('www_App', true, { at: 300 });
-      expect(store.get('www_App').operatorChangedAt).to.equal(300);
+      expect((await store.get('www_App')).operatorChangedAt).to.equal(300);
     });
 
     it('is the time the owner asked for a start the election decides, which the election\'s lift keeps', async () => {
       await appsRuntimeState.setOperatorStopped('www_App', true, { at: 100 });
       await appsRuntimeState.requestOperatorStart('www_App', { at: 200 });
-      expect(store.get('www_App').operatorChangedAt).to.equal(200);
+      expect((await store.get('www_App')).operatorChangedAt).to.equal(200);
       await appsRuntimeState.releaseOperatorStart('www_App');
-      expect(store.get('www_App')).to.include({ operatorStopped: false, operatorChangedAt: 200 });
+      expect((await store.get('www_App'))).to.include({ operatorStopped: false, operatorChangedAt: 200 });
     });
   });
 
@@ -386,7 +377,7 @@ describe('appsRuntimeState tests', () => {
 
       expect(await appsRuntimeState.requestOperatorStart('www_App')).to.be.false;
 
-      expect(store.get('www_App').operatorStartRequested).to.equal(undefined);
+      expect((await store.get('www_App')).operatorStartRequested).to.equal(undefined);
       expect((await appsRuntimeState.operatorStopState('www_App')).startRequested).to.be.false;
     });
 
@@ -400,7 +391,7 @@ describe('appsRuntimeState tests', () => {
       expect(await appsRuntimeState.operatorStopState('www_App')).to.deep.equal({
         stopped: false, startRequested: false, force: false, asPrimary: false,
       });
-      expect(store.get('www_App').restartHistory).to.deep.equal([]);
+      expect((await store.get('www_App')).restartHistory).to.deep.equal([]);
       expect(await appsRuntimeState.operatorHeldIdentifiers()).to.deep.equal([]);
     });
 
@@ -436,7 +427,7 @@ describe('appsRuntimeState tests', () => {
     // node downgraded while a start waited, then upgraded, holds a request with
     // no lock. There is nothing for the election to lift.
     it('reports no start request on an unlocked component that still carries one', async () => {
-      store.set('www_App', { identifier: 'www_App', operatorStopped: false, operatorStartRequested: true });
+      await store.set('www_App', { identifier: 'www_App', operatorStopped: false, operatorStartRequested: true });
 
       expect(await appsRuntimeState.operatorStopState('www_App')).to.deep.equal({
         stopped: false, startRequested: false, force: false, asPrimary: false,
@@ -484,13 +475,13 @@ describe('appsRuntimeState tests', () => {
     it('records no restart over a ladder it could not read', async () => {
       await appsRuntimeState.recordRestart('www_App');
       await appsRuntimeState.recordRestart('www_App');
-      const ladder = store.get('www_App').restartHistory;
+      const ladder = (await store.get('www_App')).restartHistory;
       readFails = true;
 
       await appsRuntimeState.recordRestart('www_App');
 
       readFails = false;
-      expect(store.get('www_App').restartHistory).to.deep.equal(ladder);
+      expect((await store.get('www_App')).restartHistory).to.deep.equal(ladder);
     });
   });
 
@@ -500,7 +491,7 @@ describe('appsRuntimeState tests', () => {
         // eslint-disable-next-line no-await-in-loop
         await appsRuntimeState.recordRestart('www_App');
       }
-      expect(store.get('www_App').restartHistory).to.have.lengthOf(appsRuntimeState.MAX_HISTORY);
+      expect((await store.get('www_App')).restartHistory).to.have.lengthOf(appsRuntimeState.MAX_HISTORY);
     });
 
     it('restartWaitMs is 0 with no history (restart immediately)', async () => {
@@ -508,7 +499,7 @@ describe('appsRuntimeState tests', () => {
     });
 
     it('returns the remaining ladder delay and counts down', async () => {
-      const clock = sinon.useFakeTimers();
+      const clock = sinon.useFakeTimers({ toFake: ['Date'] });
       await appsRuntimeState.recordRestart('www_App'); // history length 1 -> ladder[1] = 30s
       expect(await appsRuntimeState.restartWaitMs('www_App')).to.equal(30 * 1000);
       clock.tick(10 * 1000);
@@ -519,7 +510,7 @@ describe('appsRuntimeState tests', () => {
     });
 
     it('escalates up the ladder and caps at 30m', async () => {
-      const clock = sinon.useFakeTimers();
+      const clock = sinon.useFakeTimers({ toFake: ['Date'] });
       const ladder = appsRuntimeState.BACKOFF_DELAYS_MS;
       // record enough restarts to reach and exceed the cap, ticking past each wait
       for (let i = 1; i < ladder.length + 2; i += 1) {
@@ -546,12 +537,12 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setOperatorStopped(id, false);
       await appsRuntimeState.recordStopRequested(id, 2000);
       await appsRuntimeState.recordStopRequested(id, 1000);
-      expect(store.get(id).lastStopRequestedAt).to.equal(2000);
+      expect((await store.get(id)).lastStopRequestedAt).to.equal(2000);
     });
 
     it('writes no record for a component that has none', async () => {
       await appsRuntimeState.recordStopRequested(id, 2000);
-      expect(store.has(id), 'a stop during removal brought the record back').to.be.false;
+      expect((await store.has(id)), 'a stop during removal brought the record back').to.be.false;
     });
 
     it('reads a request made since the run began as a stop, and one before it as not', async () => {
@@ -574,8 +565,8 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordRestart(id, true);
       await appsRuntimeState.recordRestart(id, true);
       await appsRuntimeState.clearRestartLadder(id);
-      expect(store.get(id).restartHistory).to.deep.equal([]);
-      expect(store.get(id).autoRestartWindow).to.deep.equal([]);
+      expect((await store.get(id)).restartHistory).to.deep.equal([]);
+      expect((await store.get(id)).autoRestartWindow).to.deep.equal([]);
       expect(await appsRuntimeState.restartWaitMs(id)).to.equal(0);
     });
   });
@@ -591,7 +582,7 @@ describe('appsRuntimeState tests', () => {
     it('remove drops all runtime state for a component', async () => {
       await appsRuntimeState.setOperatorStopped('www_App', true);
       await appsRuntimeState.remove('www_App');
-      expect(store.has('www_App')).to.be.false;
+      expect((await store.has('www_App'))).to.be.false;
     });
 
     it('remove rejects when the delete fails, rather than leaving the stop lock in silence', async () => {
@@ -601,7 +592,7 @@ describe('appsRuntimeState tests', () => {
       const failure = await appsRuntimeState.remove('www_App').catch((err) => err);
 
       expect(failure).to.be.an('error');
-      expect(store.get('www_App').operatorStopped).to.be.true;
+      expect((await store.get('www_App')).operatorStopped).to.be.true;
     });
   });
 
@@ -617,7 +608,7 @@ describe('appsRuntimeState tests', () => {
     let clock;
 
     beforeEach(() => {
-      clock = sinon.useFakeTimers({ now: 1_000_000_000 });
+      clock = sinon.useFakeTimers({ now: 1_000_000_000, toFake: ['Date'] });
     });
 
     afterEach(() => clock.restore());
@@ -648,7 +639,7 @@ describe('appsRuntimeState tests', () => {
 
       // the cap rung must be reachable and sticky: 30m minus the 20s run
       expect(lastWait).to.equal(appsRuntimeState.BACKOFF_DELAYS_MS[appsRuntimeState.BACKOFF_DELAYS_MS.length - 1] - runMs);
-      expect(store.get('www_App').restartHistory.length).to.be.at.least(4);
+      expect((await store.get('www_App')).restartHistory.length).to.be.at.least(4);
     });
 
     it('holds the history when docker FinishedAt shows the run was short (die event lost)', async () => {
@@ -659,7 +650,7 @@ describe('appsRuntimeState tests', () => {
 
       await appsRuntimeState.restartWaitMs(id, startedAt + 5000); // docker: died 5s after start
 
-      expect(store.get('www_App').restartHistory).to.have.lengthOf(1); // not laundered
+      expect((await store.get('www_App')).restartHistory).to.have.lengthOf(1); // not laundered
     });
 
     it('resets at boot when FinishedAt shows the previous run was stable (deaths unrecorded while FluxOS was down)', async () => {
@@ -673,7 +664,7 @@ describe('appsRuntimeState tests', () => {
       const wait = await appsRuntimeState.restartWaitMs(id, startedAt + (2 * 24 * 60 * 60 * 1000));
 
       expect(wait).to.equal(0);
-      expect(store.get('www_App').restartHistory).to.deep.equal([]);
+      expect((await store.get('www_App')).restartHistory).to.deep.equal([]);
     });
 
     it('resets after a recorded stable run (die event present)', async () => {
@@ -685,7 +676,7 @@ describe('appsRuntimeState tests', () => {
       const wait = await appsRuntimeState.restartWaitMs(id);
 
       expect(wait).to.equal(0);
-      expect(store.get('www_App').restartHistory).to.deep.equal([]);
+      expect((await store.get('www_App')).restartHistory).to.deep.equal([]);
     });
 
     it('holds the history when there is no death evidence at all', async () => {
@@ -696,7 +687,7 @@ describe('appsRuntimeState tests', () => {
       const wait = await appsRuntimeState.restartWaitMs(id);
 
       expect(wait).to.equal(0); // the hour exceeds every rung - restart now
-      expect(store.get('www_App').restartHistory).to.have.lengthOf(1); // but no laundering
+      expect((await store.get('www_App')).restartHistory).to.have.lengthOf(1); // but no laundering
     });
   });
 
@@ -709,12 +700,12 @@ describe('appsRuntimeState tests', () => {
     // window is the backstop for everything the code hid.
     let clock;
 
-    beforeEach(() => { clock = sinon.useFakeTimers({ now: 1_000_000_000 }); });
+    beforeEach(() => { clock = sinon.useFakeTimers({ now: 1_000_000_000, toFake: ['Date'] }); });
     afterEach(() => clock.restore());
 
     it('restarts a clean exit immediately and leaves the ladder untouched', async () => {
       await appsRuntimeState.recordRestart('www_App', false);
-      expect(store.get('www_App').restartHistory, 'no ladder entry for a clean exit').to.be.undefined;
+      expect((await store.get('www_App')).restartHistory, 'no ladder entry for a clean exit').to.be.undefined;
       expect(await appsRuntimeState.restartWaitMs('www_App', null, false)).to.equal(0);
     });
 
@@ -731,7 +722,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.setOperatorStopped('www_App', false);
 
       expect(await appsRuntimeState.restartWaitMs('www_App'), 'the operator is not').to.equal(0);
-      expect(store.get('www_App').restartHistory, 'the ladder went with the lock').to.deep.equal([]);
+      expect((await store.get('www_App')).restartHistory, 'the ladder went with the lock').to.deep.equal([]);
     });
 
     // The shape nothing else drives: a rung longer than a stable run, served in
@@ -743,7 +734,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordRestart(id, true);
       await appsRuntimeState.recordRestart(id, true);
       await appsRuntimeState.recordRestart(id, true);
-      expect(store.get(id).restartHistory, 'three rungs to reach one longer than a stable run').to.have.lengthOf(3);
+      expect((await store.get(id)).restartHistory, 'three rungs to reach one longer than a stable run').to.have.lengthOf(3);
 
       const wait = await appsRuntimeState.restartWaitMs(id);
       expect(wait, 'the rung must outlast STABLE_RUN_MS, or this proves nothing').to.be.above(appsRuntimeState.STABLE_RUN_MS);
@@ -754,7 +745,7 @@ describe('appsRuntimeState tests', () => {
       clock.tick(2000);
       await appsRuntimeState.recordExit(id, 0);
 
-      expect(store.get(id).restartHistory, 'the ladder survived its own wait').to.have.lengthOf(4);
+      expect((await store.get(id)).restartHistory, 'the ladder survived its own wait').to.have.lengthOf(4);
       expect(await appsRuntimeState.restartWaitMs(id, Date.now()), 'and it climbs instead of starting over').to.be.above(0);
     });
 
@@ -767,7 +758,7 @@ describe('appsRuntimeState tests', () => {
         await appsRuntimeState.recordRestart(id, false);
         clock.tick(1000);
       }
-      expect(store.get(id).restartHistory, 'still no ladder entry while under the burst').to.be.undefined;
+      expect((await store.get(id)).restartHistory, 'still no ladder entry while under the burst').to.be.undefined;
 
       // The window is now full, so this restart is the one that carries the count
       // over - and it is counted, not held. restartWaitMs runs ahead of
@@ -777,7 +768,7 @@ describe('appsRuntimeState tests', () => {
       // the two calls would change it with nothing to object.
       expect(await appsRuntimeState.restartWaitMs(id, null, false), 'the restart that crosses the line is not itself held').to.equal(0);
       await appsRuntimeState.recordRestart(id, false);
-      expect(store.get(id).restartHistory, 'the trip is recorded as a crash would be').to.have.lengthOf(1);
+      expect((await store.get(id)).restartHistory, 'the trip is recorded as a crash would be').to.have.lengthOf(1);
       expect(await appsRuntimeState.restartWaitMs(id, null, false)).to.equal(appsRuntimeState.BACKOFF_DELAYS_MS[1]);
     });
 
@@ -790,7 +781,7 @@ describe('appsRuntimeState tests', () => {
         // eslint-disable-next-line no-await-in-loop
         await appsRuntimeState.recordRestart(id, false);
       }
-      expect(store.get(id).restartHistory).to.be.undefined;
+      expect((await store.get(id)).restartHistory).to.be.undefined;
     });
 
     // How far the ceiling reaches is window/count, NOT the window: the check runs
@@ -832,7 +823,7 @@ describe('appsRuntimeState tests', () => {
         // eslint-disable-next-line no-await-in-loop
         await appsRuntimeState.recordRestart('www_App', false);
       }
-      expect(store.get('www_App').autoRestartWindow).to.have.lengthOf(appsRuntimeState.RESTART_BURST_COUNT);
+      expect((await store.get('www_App')).autoRestartWindow).to.have.lengthOf(appsRuntimeState.RESTART_BURST_COUNT);
     });
 
     it('a deliberate start clears the burst window, not just the ladder', async () => {
@@ -841,7 +832,7 @@ describe('appsRuntimeState tests', () => {
         await appsRuntimeState.recordRestart('www_App', false);
       }
       await appsRuntimeState.setOperatorStopped('www_App', false);
-      expect(store.get('www_App').autoRestartWindow).to.deep.equal([]);
+      expect((await store.get('www_App')).autoRestartWindow).to.deep.equal([]);
       expect(await appsRuntimeState.restartWaitMs('www_App', null, false), 'starts from clean').to.equal(0);
     });
   });
@@ -853,7 +844,10 @@ describe('appsRuntimeState tests', () => {
         '../dbHelper': {},
         '../dockerService': { getBaseAppName: (id) => id },
         config: {
-          database: { appslocal: { database: 'localzelapps', collections: { appsRuntimeState: 'zelappsruntimestate' } } },
+          database: {
+            appslocal: { database: 'localzelapps', collections: { appsRuntimeState: 'zelappsruntimestate' } },
+            appsglobal: { database: 'globalzelapps', collections: { appsLocations: 'zelappslocation' } },
+          },
           fluxapps: {
             crashBackoffDelaysMs: [0, 1000, 2000],
             crashBackoffStableRunMs: 5000,
@@ -879,7 +873,7 @@ describe('appsRuntimeState tests', () => {
     it('keys a docker-prefixed identifier and its bare form to the same document', async () => {
       await appsRuntimeState.setOperatorStopped('fluxwww_App', true);
       expect(await appsRuntimeState.operatorStoppedOrThrow('www_App')).to.be.true;
-      expect(store.has('fluxwww_App')).to.be.false;
+      expect(await runtime.findOne({ 'components.fluxwww': { $exists: true } }), 'a component kept under the prefixed name').to.equal(null);
     });
 
     it('removes under either form', async () => {
@@ -919,7 +913,7 @@ describe('appsRuntimeState tests', () => {
       await retryState.setOperatorStopped('www_App', true);
 
       expect(updateStub.callCount).to.equal(2);
-      expect(updateStub.secondCall.args[3].$set.operatorStopped).to.equal(true);
+      expect(updateStub.secondCall.args[3].$set['components.www.operator.stopped']).to.equal(true);
       sinon.assert.notCalled(logStub.error);
     });
 
@@ -1047,12 +1041,7 @@ describe('appsRuntimeState tests', () => {
 
       const restarted = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
         '../../lib/log': logStub,
-        '../dbHelper': {
-          databaseConnection: () => ({ db: () => ({}) }),
-          findOneInDatabase: async (_db, _coll, query) => store.get(query.identifier) || null,
-          updateOneInDatabase: async () => {},
-          removeDocumentsFromCollection: async () => {},
-        },
+        '../dbHelper': dbHelper,
         '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, '') },
       });
 
@@ -1212,12 +1201,7 @@ describe('appsRuntimeState tests', () => {
 
       const restarted = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
         '../../lib/log': logStub,
-        '../dbHelper': {
-          databaseConnection: () => ({ db: () => ({}) }),
-          findOneInDatabase: async (_db, _coll, query) => store.get(query.identifier) || null,
-          updateOneInDatabase: async () => {},
-          removeDocumentsFromCollection: async () => {},
-        },
+        '../dbHelper': dbHelper,
         '../dockerService': { getBaseAppName: (id) => id.replace(/^flux/, '').replace(/^zel/, '') },
       });
 
@@ -1247,7 +1231,7 @@ describe('appsRuntimeState tests', () => {
       await appsRuntimeState.recordNetworkHealAttempt('www_App');
 
       expect(await appsRuntimeState.restartWaitMs('www_App'), 'the restart ladder is untouched').to.equal(0);
-      expect(store.get('www_App').restartHistory).to.equal(undefined);
+      expect((await store.get('www_App')).restartHistory).to.equal(undefined);
     });
 
     it('is reset once the container is healthy, so a later episode starts from the bottom', async () => {
@@ -1278,11 +1262,19 @@ describe('appsRuntimeState tests', () => {
       removed = [];
       upserts = [];
       createIndexStub = sinon.stub().resolves();
+      // Each prepareCollection reads the earlier layout twice: the merge, then the
+      // move. This fake keeps nothing it is given, so the move finds it gone.
+      let reads = 0;
       prepState = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
         '../../lib/log': logStub,
         '../dbHelper': {
-          databaseConnection: () => ({ db: () => ({ collection: () => ({ createIndex: createIndexStub }) }) }),
-          findInDatabase: async () => docs,
+          databaseConnection: () => ({
+            db: () => ({
+              listCollections: () => ({ toArray: async () => [] }),
+              collection: () => ({ createIndex: createIndexStub }),
+            }),
+          }),
+          findInDatabase: async () => { reads += 1; return reads % 2 === 1 ? docs : []; },
           removeDocumentsFromCollection: async (_db, _coll, query) => { removed.push(query.identifier); },
           updateOneInDatabase: async (_db, _coll, query, update) => { upserts.push({ query, set: update.$set }); },
         },
@@ -1312,11 +1304,16 @@ describe('appsRuntimeState tests', () => {
       const orderState = proxyquire('../../ZelBack/src/services/appManagement/appsRuntimeState', {
         '../../lib/log': logStub,
         '../dbHelper': {
-          databaseConnection: () => ({ db: () => ({ collection: () => ({ createIndex: sinon.stub().resolves() }) }) }),
-          findInDatabase: async () => [
+          databaseConnection: () => ({
+            db: () => ({
+              listCollections: () => ({ toArray: async () => [] }),
+              collection: () => ({ createIndex: sinon.stub().resolves() }),
+            }),
+          }),
+          findInDatabase: async (_db, _coll, query) => (query.identifier ? [
             { _id: 'older', identifier: 'www_App', operatorStopped: true, updatedAt: 1000 },
             { _id: 'newer', identifier: 'www_App', restartHistory: [5], updatedAt: 9000 },
-          ],
+          ].filter(() => !ops.some(([op]) => op === 'remove')) : []),
           removeDocumentsFromCollection: async (_db, _coll, query) => { ops.push(['remove', query]); },
           updateOneInDatabase: async (_db, _coll, query, update) => {
             if (writeFails) throw new Error('connection timed out');
@@ -1587,7 +1584,7 @@ describe('appsRuntimeState tests', () => {
       expect(removed).to.deep.equal([]);
       expect(upserts).to.deep.equal([]);
       sinon.assert.calledOnce(createIndexStub);
-      expect(createIndexStub.firstCall.args[0]).to.deep.equal({ identifier: 1 });
+      expect(createIndexStub.firstCall.args[0]).to.deep.equal({ name: 1 });
       expect(createIndexStub.firstCall.args[1]).to.deep.include({ unique: true });
     });
   });

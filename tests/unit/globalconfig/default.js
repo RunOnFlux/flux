@@ -103,7 +103,6 @@ module.exports = {
       collections: {
         appsInformation: 'zelappsinformation',
         appsRuntimeState: 'zelappsruntimestate',
-        appsPlacements: 'zelappsplacements',
         appsInstructionsApplied: 'zelappsinstructionsapplied',
       },
     },

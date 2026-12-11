@@ -20,7 +20,7 @@ describe('placements migration', () => {
       '../fluxNetworkHelper': {
         waitForLocalSocketAddress: () => new Promise((resolve) => { learnAddress = resolve; }),
       },
-      '../appManagement/appPlacements': { backfillPlacements: backfillPlacementsStub },
+      '../appManagement/appsRuntimeState': { backfillPlacements: backfillPlacementsStub },
       '../utils/appConstants': { localAppsInformation: 'zelappsinformation' },
     });
   });
