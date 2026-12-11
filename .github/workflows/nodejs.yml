@@ -18,14 +18,16 @@ jobs:
   # credential is held by whoever can land a workflow change on any branch here, who can already get
   # a hash listed by pushing -- the same trust boundary, not a defence against it.
   # NEW_HASH rides along as a tripwire the signer checks against its own computation -- a mismatch
-  # is a red signing run, never a listed value. Forks publish nothing.
+  # is a red signing run, never a listed value. Forks, and Dependabot pushing its own branches,
+  # publish nothing: GitHub runs neither with this repository's secrets. A Dependabot branch changes
+  # no ZelBack file, so its hash is its base commit's.
   #
   # Its own job, deliberately: the hash describes a checkout nothing else has touched, and a
   # publication failure (fluxhashes unavailable, token expired) stays a red publish job instead of
   # blocking the test suite.
   publish:
     runs-on: ubuntu-22.04
-    if: github.repository == 'RunOnFlux/flux'
+    if: github.repository == 'RunOnFlux/flux' && !(github.actor == 'dependabot[bot]' && startsWith(github.ref_name, 'dependabot/'))
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
