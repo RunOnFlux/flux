@@ -1,5 +1,5 @@
 const chai = require('chai');
-chai.use(require('chai-as-promised'));
+chai.use(require('chai-as-promised').default);
 
 const fs = require('node:fs/promises');
 const http = require('node:http');

@@ -1,6 +1,6 @@
 const EventEmitter = require('node:events');
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const config = require('config');
 const proxyquire = require('proxyquire').noCallThru();

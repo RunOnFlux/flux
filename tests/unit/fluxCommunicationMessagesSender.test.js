@@ -1,6 +1,6 @@
 /* eslint-disable no-underscore-dangle */
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const proxyquire = require('proxyquire');
 const config = require('config');

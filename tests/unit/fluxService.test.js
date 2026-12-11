@@ -7,7 +7,7 @@ const { Readable, Writable } = require('node:stream');
 const zlib = require('node:zlib');
 
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
