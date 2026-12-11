@@ -128,6 +128,37 @@ function nodeLocationMatchesGeolocation(loc, geolocation) {
 }
 
 /**
+ * Whether the location table places an address in an app's geolocation, read from
+ * the table's in-memory view of the nodes. As in the placement count, an address
+ * the view does not carry has no provable location and is placed in it, and so is
+ * every address while the table is not loaded.
+ * @param {Array<string>} geolocation The app's geolocation entries.
+ * @returns {function(string): boolean} Takes a socket address.
+ */
+function inRegionTest(geolocation) {
+  const rule = geolocationRule.parseGeolocation(geolocation, ipLocationStore.regionCodeForName);
+  if (rule.unrestricted) return () => true;
+  const { byIp, tableAvailable } = nodeLocationView();
+  if (!tableAvailable) return () => true;
+  return (address) => {
+    const doc = byIp.get(bareIp(address));
+    const loc = doc ? { continentCode: doc.n ?? null, countryCode: doc.c ?? null, region: doc.r ?? null } : null;
+    return geolocationRule.locationSatisfiesRule(rule, loc);
+  };
+}
+
+/**
+ * How many of an app's copies the location table places in its geolocation
+ * (inRegionTest).
+ * @param {Array<string>} addresses The copies' socket addresses.
+ * @param {Array<string>} geolocation The app's geolocation entries.
+ * @returns {number}
+ */
+function countInRegion(addresses, geolocation) {
+  return addresses.filter(inRegionTest(geolocation)).length;
+}
+
+/**
  * The node-list entries an app may be placed on. A spec carrying a non-empty
  * `nodes` list is a closed pool - checkAppNodesRequirements enforces it at
  * install from v7 on, and only enterprise owners may carry one from v8 on - so
@@ -798,6 +829,8 @@ async function placementLocationsAPI(req, res) {
 }
 
 module.exports = {
+  countInRegion,
+  inRegionTest,
   faultDomain,
   nodeLocationMatchesGeolocation,
   placementComputation,
