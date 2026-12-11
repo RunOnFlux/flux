@@ -3,7 +3,9 @@ import {
   describe, it, before,
 } from 'mocha';
 import { expect } from 'chai';
-import { crashFluxos, moveNodeAddress, stopAppContainer } from '../framework/container.js';
+import {
+  crashFluxos, moveNodeAddress, stopAppContainer, patchConfigAtNextStart, releaseFluxos, restoreStartConfig,
+} from '../framework/container.js';
 import { setNodeAddress, clearNodeAddress } from '../framework/daemon-control.js';
 import { clearMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
@@ -11,7 +13,7 @@ import { dbClient } from '../framework/db-client.js';
 import { socketAddr } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
-import { peerDeathMs } from '../framework/coupled-knobs.js';
+import { peerDeathMs, loadSharedConfig } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // The primary's public address moves, the network catches up with it, and then
@@ -36,6 +38,11 @@ if (peerDeathMs(ADDRESS_MOVE_PEERS) <= DETECTION_MS) {
 // and the standby rightly refuses to start while it does. Then a few election
 // passes and a container start.
 const SYNCTHING_DEAD_CONNECTION_MS = 5 * 60 * 1000;
+// The standby waits out twice its own peer liveness before it counts a silent
+// primary free. The liveness above is for the move alone: the standby takes the
+// app over on the fleet's own.
+const { wsPingIntervalMs, wsMaxMissedPongs } = loadSharedConfig().peers;
+const STANDBY_PEERS = Object.freeze({ wsPingIntervalMs, wsMaxMissedPongs });
 const TAKEOVER_MS = SYNCTHING_DEAD_CONNECTION_MS + 4 * 60 * 1000;
 
 describe('a primary that moved and then died is taken over', function () {
@@ -57,6 +64,7 @@ describe('a primary that moved and then died is taken over', function () {
 
   afterTeardown(async function () {
     fleet?.stop();
+    if (fleet) await restoreStartConfig(client(A).container).catch(() => {});
     await clearNodeAddress(oldIp).catch(() => {});
     await resetFdm().catch(() => {});
     await fleet?.env.teardown();
@@ -90,6 +98,13 @@ describe('a primary that moved and then died is taken over', function () {
 
   it('is taken over by the standby once it dies at its new address', async function () {
     this.timeout(TAKEOVER_MS + 180000);
+    await crashFluxos(client(A).container, { hold: true });
+    await patchConfigAtNextStart(client(A).container, { peers: STANDBY_PEERS });
+    await releaseFluxos(client(A).container);
+    await waitFor(async () => {
+      const [out, inc] = await Promise.all([client(A).getPeers(), client(A).getIncomingPeers()]);
+      return new Set([...(out.data || []), ...(inc.data || [])]).size >= 1;
+    }, { timeout: 120000, interval: 2000, label: 'the restarted standby peered again' });
     const goneFrom = await fleet.verdicts(A, 'gone');
     const standbyFrom = client(A).getLastEventId();
 
