@@ -401,6 +401,10 @@ export function nodeClient(nodeNum) {
         // a node that lost its peer set fencing its g: components, and its release
         'fence:applied',
         'fence:released',
+        // a holder taken out of an app's g: folders, let back in, and a node's own reset
+        'copy:excluded',
+        'copy:readmitted',
+        'copy:reset',
         'primaryRole:standDownGiven',
         'primaryRole:returned',
         // a restore's record that it is replacing a component's data, written or cleared
