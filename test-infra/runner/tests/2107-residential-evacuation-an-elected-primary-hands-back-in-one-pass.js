@@ -2,11 +2,11 @@
 /*
  * Residential evacuation of a g: app this node is the elected primary of.
  *
- * The primary writes the app's volume, so a draining primary stands down first:
- * on a pass of a turn it owns it stops the component and leaves the election
- * (STAND_DOWN_REQUIRED), and on a later pass of a turn it owns, the role gone
- * and a connected peer holding the folder in full, it hands the app back. While
- * no FDM can name the primary it refuses (ELECTION_UNKNOWN) and keeps the app.
+ * The primary writes the app's volume, so a draining primary stops it first: on a
+ * pass of a turn it owns it holds the component stopped (STAND_DOWN_REQUIRED),
+ * scans the folder, waits for a connected peer to hold it in full, and hands the
+ * app back on that same pass. While no FDM can name the primary it refuses
+ * (ELECTION_UNKNOWN) and keeps the app.
  *
  * A fleet of its own: the node drains one app per departure interval, and here it
  * holds only the app under test. On the harness clock: each turn is reached by
@@ -32,12 +32,10 @@ import {
 import { turnHoldersOf } from '../framework/handback-turns.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-describe('2107: residential evacuation, standing down as the elected primary', function () {
+describe('2107: residential evacuation, an elected primary hands back in one pass', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
-  // the pass primaryapp's stand-down was judged on, for the test that follows it
-  let stoodDownPass = null;
   const turnBefore = (beforeId) => env.clients[TARGET - 1].getEventBuffer()
     .filter((e) => e.event === 'giveUp:turn' && e.data?.appName === 'primaryapp' && e.id < beforeId)
     .pop();
@@ -77,7 +75,7 @@ describe('2107: residential evacuation, standing down as the elected primary', f
     if (env) await env.teardown();
   });
 
-  it('stands down as the elected primary rather than handing the app back from under itself', async function () {
+  it('stops its component, proves it held elsewhere and hands the app back in one pass of a turn it owns', async function () {
     this.timeout(900000);
     await returnToService(env, SECOND_TARGET);
     await returnToService(env, TARGET);
@@ -86,47 +84,33 @@ describe('2107: residential evacuation, standing down as the elected primary', f
 
     const client = env.clients[TARGET - 1];
     const anchor = client.getLastEventId();
-    const stoodDown = () => client.getEventBuffer().find((e) => e.id > anchor && e.event === 'giveUp:safety'
-      && e.data?.appName === 'primaryapp' && e.data?.safe === false && e.data?.code === 'STAND_DOWN_REQUIRED');
-    await driveOwnedTurns(env, [TARGET], async () => stoodDown() !== undefined, { label: 'node 1 stands down' });
-    await startTicker();
-
-    const verdict = stoodDown();
-    const turn = turnBefore(verdict.id);
-    expect(turn?.data?.owner, JSON.stringify(turn?.data)).to.equal(ownCollateral());
-    expect(turn.data.previousTurn, 'stood down on the first pass of its turn').to.equal(turn.data.turn);
-    stoodDownPass = turn.id;
-
-    // The reconciler's desired state, with the reason it was set: the stand-down
-    // caused the stop. Anchored on the verdict; the install stops the component
-    // too, for a reason of its own.
-    const desired = await client.waitForEvent(
-      'reconciler:desiredChanged',
-      (d) => d.identifier === 'primaryapp_primaryapp' && d.state === 'stopped',
-      180000,
-      { afterId: verdict.id },
-    );
-    expect(desired.data.reason, 'the component stopped for another reason').to.contain('standing down');
-    await waitFor(async () => !(await runningComponents(env, TARGET)).includes('fluxprimaryapp_primaryapp'),
-      { timeout: 180000, label: 'the g: component is stopped on the standing-down node' });
-    // The reconciler takes a g: component's desired state from the controller, so
-    // a stand-down the controller did not record is undone on the next sweep.
-    await advanceBlocks(3);
-    expect(await runningComponents(env, TARGET)).to.not.include('fluxprimaryapp_primaryapp');
-  });
-
-  it('hands the app back on a later pass of a turn it owns, and the app survives elsewhere', async function () {
-    this.timeout(900000);
-    expect(stoodDownPass, 'the test above did not stand down').to.not.equal(null);
-    const client = env.clients[TARGET - 1];
-    const removal = () => client.getEventBuffer().find((e) => e.event === 'app:removed' && e.data?.name === 'primaryapp');
+    const after = (name, pred = () => true) => client.getEventBuffer()
+      .find((e) => e.id > anchor && e.event === name && pred(e.data ?? {}));
+    const removal = () => after('app:removed', (d) => d.name === 'primaryapp');
     await driveOwnedTurns(env, [TARGET], async () => removal() !== undefined, { turns: 2, label: 'node 1 hands primaryapp back' });
     await startTicker();
 
-    const turn = turnBefore(removal().id);
-    expect(turn?.data?.owner, JSON.stringify(turn?.data)).to.equal(ownCollateral());
-    expect(turn.id, 'removed on the pass it stood down on').to.be.above(stoodDownPass);
-    expect(turn.data.previousTurn, 'removed on the first pass of its turn').to.equal(turn.data.turn);
+    const standDown = after('giveUp:safety', (d) => d.appName === 'primaryapp' && d.code === 'STAND_DOWN_REQUIRED');
+    const attempt = after('giveUp:attempt', (d) => d.appName === 'primaryapp');
+    expect(standDown, 'the gate asked the primary to stop first').to.not.equal(undefined);
+    expect(attempt?.data?.components, 'the attempt stopped the g: component').to.include('primaryapp_primaryapp');
+    expect(attempt.data.proven, 'its copy was proven held elsewhere').to.equal(true);
+    expect(attempt.id).to.be.below(removal().id);
+
+    // One pass: the turn the stop was judged on is the turn the removal was.
+    const turnOfStop = turnBefore(standDown.id);
+    const turnOfRemoval = turnBefore(removal().id);
+    expect(turnOfStop?.data?.owner, JSON.stringify(turnOfStop?.data)).to.equal(ownCollateral());
+    expect(turnOfRemoval.id, 'removed on the pass it stopped on').to.equal(turnOfStop.id);
+
+    // The hold kept the component stopped while the attempt ran.
+    const held = await client.waitForEvent(
+      'reconciler:desiredChanged',
+      (d) => d.identifier === 'primaryapp_primaryapp' && d.state === 'stopped' && d.reason === 'leavingCopy',
+      60000,
+      { afterId: anchor },
+    );
+    expect(held.id).to.be.below(removal().id);
 
     await waitFor(async () => !(await dbClient(2).getAppLocations('primaryapp'))
       .map((l) => l.ip.split(':')[0]).includes(subnet.nodeIp(TARGET)), {
