@@ -10348,6 +10348,22 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
         sinon.assert.notCalled(appUninstaller.removeAppLocally);
       });
 
+      it('counts the copies its region holds in strict, and drops its mark while too few stay', async () => {
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        expect(stayingCopies.stayingCopies.firstCall.args[2].inRegion).to.equal(true);
+        sinon.assert.calledWith(appsRuntimeState.clearLeaving, 'appone');
+        sinon.assert.callOrder(stayingCopies.stayingCopies, appsRuntimeState.clearLeaving);
+      });
+
+      it('counts every copy that stays in keep, wherever it is', async () => {
+        registryManager.getApplicationGlobalSpecifications.resolves({ ...SYNCED_SPEC, description: 'geolocationMode:keep' });
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        expect(stayingCopies.stayingCopies.firstCall.args[2].inRegion).to.equal(false);
+      });
+
       it('needs the instance count to stay in keep', async () => {
         registryManager.getApplicationGlobalSpecifications.resolves({ ...SYNCED_SPEC, description: 'geolocationMode:keep' });
         stays('5.6.7.8:16127', '9.9.9.9:16127');
