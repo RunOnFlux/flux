@@ -27,7 +27,6 @@ const { checkAndDecryptAppSpecs } = require('../utils/enterpriseHelper');
 const { specificationFormatter } = require('../utils/appSpecHelpers');
 const { stopAppMonitoring } = require('../appManagement/appInspector');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const appPlacements = require('../appManagement/appPlacements');
 const volumeService = require('../utils/volumeService');
 const fluxEventBus = require('../utils/fluxEventBus');
 const appSlice = require('./appSlice');
@@ -1442,13 +1441,14 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
       }
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REMOVAL_BEFORE_ROW_DELETE, appName);
       await dbHelper.findOneAndDeleteInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
-      // The app's volume is gone, and the record of when this node took it with it.
-      // A record left behind is never read, as the app is not installed, and boot
-      // removes it, so the removal stands whether this delete succeeds or not.
+      // The app's volume is gone, and its runtime document with it: when this node
+      // took the app, and its leaving mark. A document left behind is never read,
+      // as the app is not installed, and boot removes it, so the removal stands
+      // whether this delete succeeds or not.
       try {
-        await appPlacements.removePlacement(appName);
+        await appsRuntimeState.removeApp(appName);
       } catch (error) {
-        log.warn(`removeAppLocally - the placement record of ${appName} was not removed: ${error.message}`);
+        log.warn(`removeAppLocally - the runtime document of ${appName} was not removed: ${error.message}`);
       }
       // Nor is there an app left for boot to decide or keep: an install of the
       // same name from here on is a new app.

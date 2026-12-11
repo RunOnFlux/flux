@@ -88,7 +88,6 @@ const uplinkService = require('./uplinkService');
 const nodeConfirmationService = require('./nodeConfirmationService');
 const appTamperingDetectionService = require('./appTamperingDetectionService');
 const appsRuntimeState = require('./appManagement/appsRuntimeState');
-const appPlacements = require('./appManagement/appPlacements');
 const appliedInstructions = require('./appInstructions/appliedInstructions');
 const appInstructions = require('./appInstructions/appInstructions');
 const instructionApplier = require('./appInstructions/instructionApplier');
@@ -188,11 +187,9 @@ async function prepareDatabaseSchema() {
   // prepareIncidentRollup.
   await appTamperingDetectionService.prepareIncidentRollup();
   await appTamperingDetectionService.checkNodeReboot();
-  // appsRuntimeState (localzelapps): merge any pre-unique-index duplicate docs,
-  // then enforce one doc per component identifier
+  // appsRuntimeState (localzelapps): one document per app, the earlier
+  // per-component documents and placement records moved onto it
   await appsRuntimeState.prepareCollection();
-  // appPlacements (localzelapps): one record per app
-  await appPlacements.prepareCollection();
   // the app instructions this node carried out (localzelapps): one record per app
   await appliedInstructions.prepareCollection();
   // the UPnP mappings this node made at boot, before the database was connected

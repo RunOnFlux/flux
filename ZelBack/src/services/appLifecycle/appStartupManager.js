@@ -19,7 +19,7 @@ const appUninstaller = require('./appUninstaller');
 const appNetworkLinker = require('./appNetworkLinker');
 const appSlice = require('./appSlice');
 const nodeStatusMonitor = require('../appMonitoring/nodeStatusMonitor');
-const appPlacements = require('../appManagement/appPlacements');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { TIMED_OUT } = require('../utils/withinDeadline');
 const portManager = require('../appNetwork/portManager');
 const upnpService = require('../upnpService');
@@ -441,14 +441,14 @@ function removeInBackground(names, reason, remove) {
 }
 
 /**
- * Remove the placement records of apps not installed here, on every boot
+ * Remove the runtime documents of apps not installed here, on every boot
  * whichever way it goes on. Run again until it succeeds.
  * @returns {Promise<void>}
  */
 async function tidyPlacementsOnBoot() {
-  await untilSucceeds('Removing stray placement records', async () => {
+  await untilSucceeds('Removing the runtime documents of apps not installed', async () => {
     const installed = await getInstalledAppsFromDb();
-    await appPlacements.removeStrayPlacements(installed.map((app) => app.name));
+    await appsRuntimeState.removeStrayApps(installed.map((app) => app.name));
   });
 }
 

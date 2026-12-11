@@ -4,7 +4,6 @@ const log = require('../../lib/log');
 const { APP_INSTRUCTION_LINE, parseLine } = require('@runonflux/flux-spec');
 const appController = require('../appManagement/appController');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const appPlacements = require('../appManagement/appPlacements');
 const advancedWorkflows = require('../appLifecycle/advancedWorkflows');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../utils/removalOutcome');
@@ -24,7 +23,7 @@ const appInstructions = require('./appInstructions');
  * each component follows the newest of the whole app's and its own run state, a
  * restart counting as running at its date, unless a change made on this node is
  * newer; and each one-off is carried out once. A one-off dated no later than this
- * node took the app (appPlacements) is already done: the copy here did not exist
+ * node took the app (appsRuntimeState.placementsOf) is already done: the copy here did not exist
  * when it was given. What the node carries out it records (appliedInstructions).
  */
 
@@ -215,7 +214,7 @@ async function applyOneOffs(name) {
   if (!app) return nothing;
   const record = await appInstructionStore.instructionRecord(app.name);
   if (!record || record.registration !== app.registration) return nothing;
-  const placedAt = (await appPlacements.placementsOf([app.name])).get(app.name)?.getTime();
+  const placedAt = (await appsRuntimeState.placementsOf([app.name])).get(app.name)?.getTime();
   if (placedAt === undefined) return nothing;
   const { ids } = await appController.operatorTargetIds(app.name);
   const components = ids.map(componentOf);

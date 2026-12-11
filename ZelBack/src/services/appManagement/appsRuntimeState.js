@@ -3,17 +3,90 @@ const log = require('../../lib/log');
 const dbHelper = require('../dbHelper');
 const dockerService = require('../dockerService');
 const fluxEventBus = require('../utils/fluxEventBus');
+const { AsyncGate } = require('../utils/asyncGate');
 
-// Node-local, per-component controller state. Sits between the app spec
-// (desired config, in appsInformation) and Docker (actual state). Holds the
-// durable inputs to the reconciler: the operator's stop lock, the record of a
-// restore that began replacing the component's data and did not finish, and the
-// crash-recovery backoff history, so all survive a FluxOS restart. The
-// election/sync-derived `controllerDesired` is NOT here — it is in-memory,
-// re-derived from live truth each cycle (see the reconcile workqueue).
+// Node-local runtime state of each app installed here, one document per app.
+// Sits between the app spec (desired config, in appsInformation) and Docker
+// (actual state), and survives a FluxOS restart.
+//
+// The app level holds what this node knows of the app as a whole: when it took
+// the app (placedAt), and whether it is handing the app back (leaving). The
+// component level, under components.<name>, holds the durable inputs to the
+// reconciler: the operator's stop lock, the record of a restore that began
+// replacing the component's data and did not finish, the crash-recovery backoff
+// history and the volume record. The election/sync-derived `controllerDesired`
+// is NOT here - it is in-memory, re-derived from live truth each cycle (see the
+// reconcile workqueue).
+//
+// The document follows the app's data on this node: written when the app is
+// installed, kept through spec updates and soft redeploys, and deleted when a
+// removal has deleted the app's volume. A component dropped by an update loses
+// its entry alone.
+//
+// Callers address a component by its identifier (`component_app`, or the app
+// name for an app of one component) and read and write the flat field names of
+// FIELD_PATHS; the paths are this module's alone.
+//
+// {
+//   name, placedAt: Date, leaving: null | { since: Date, reason }, updatedAt,
+//   components: {
+//     <name>: {
+//       identifier,
+//       operator: { stopped, force, asPrimary, startRequested, changedAt },
+//       restart: { generation, requestKey, actuatedGeneration, history, burstWindow },
+//       exit: { code, diedAt, stopRequestedAt },
+//       container: { created, startedOnce, removedByFluxOs },
+//       restore: { unfinished, unfinishedAt, scanned },
+//       networkHeal: { removal, history },
+//       volume: { imagePath, fsUuid, imageRemovedByFluxOs, owed },
+//       updatedAt,
+//     },
+//   },
+// }
 
 const appsLocalDatabase = config.database.appslocal.database;
 const { appsRuntimeState } = config.database.appslocal.collections;
+const { appsLocations } = config.database.appsglobal.collections;
+// The collection that held placedAt before it moved onto the app's document;
+// read and dropped once, by prepareCollection.
+const LEGACY_PLACEMENTS = 'zelappsplacements';
+
+const FIELD_PATHS = Object.freeze({
+  operatorStopped: 'operator.stopped',
+  operatorStopForce: 'operator.force',
+  operatorStoppedAsPrimary: 'operator.asPrimary',
+  operatorStartRequested: 'operator.startRequested',
+  operatorChangedAt: 'operator.changedAt',
+  restartGeneration: 'restart.generation',
+  restartRequestKey: 'restart.requestKey',
+  actuatedRestartGeneration: 'restart.actuatedGeneration',
+  restartHistory: 'restart.history',
+  autoRestartWindow: 'restart.burstWindow',
+  lastExitCode: 'exit.code',
+  lastDiedAt: 'exit.diedAt',
+  lastStopRequestedAt: 'exit.stopRequestedAt',
+  containerCreated: 'container.created',
+  hasSuccessfullyStarted: 'container.startedOnce',
+  removedByFluxOs: 'container.removedByFluxOs',
+  restoreUnfinished: 'restore.unfinished',
+  restoreUnfinishedAt: 'restore.unfinishedAt',
+  restoreScanned: 'restore.scanned',
+  networkHealRemoval: 'networkHeal.removal',
+  networkHealHistory: 'networkHeal.history',
+  volumeImagePath: 'volume.imagePath',
+  volumeFsUuid: 'volume.fsUuid',
+  volumeImageRemovedByFluxOs: 'volume.imageRemovedByFluxOs',
+  volumeOwed: 'volume.owed',
+});
+
+// Why a node is handing an app back (advancedWorkflows.GiveUpReason).
+const LeavingReason = Object.freeze({
+  MISPLACED: 'MISPLACED',
+  OUTGROWN: 'OUTGROWN',
+  UNSUITED: 'UNSUITED',
+  EVACUATION: 'EVACUATION',
+  SURPLUS: 'SURPLUS',
+});
 
 // crash-recovery backoff ladder: immediate, 30s, 5m, 15m, 30m cap. Tunable via
 // config (harness compression); the literals are the production defaults.
@@ -53,6 +126,64 @@ function canonical(identifier) {
 }
 
 /**
+ * The app and component an identifier names. Component and app names are
+ * letters and digits, so the first `_` divides them; an identifier without one
+ * is an app of one component, keyed by the app's name.
+ * @param {string} rawIdentifier
+ * @returns {{identifier: string, app: string, component: string}}
+ */
+function locate(rawIdentifier) {
+  const identifier = canonical(rawIdentifier);
+  const cut = identifier.indexOf('_');
+  return cut === -1
+    ? { identifier, app: identifier, component: identifier }
+    : { identifier, app: identifier.slice(cut + 1), component: identifier.slice(0, cut) };
+}
+
+function componentPath(component, field) {
+  const path = FIELD_PATHS[field];
+  if (!path) throw new Error(`appsRuntimeState - no field ${field}`);
+  return `components.${component}.${path}`;
+}
+
+function readPath(object, path) {
+  return path.split('.').reduce((value, key) => (value == null ? undefined : value[key]), object);
+}
+
+/**
+ * A component's entry as the flat fields callers read.
+ * @param {object} entry components.<name> of an app document
+ * @returns {object}
+ */
+function flatten(entry) {
+  const flat = { identifier: entry.identifier };
+  Object.entries(FIELD_PATHS).forEach(([field, path]) => {
+    const value = readPath(entry, path);
+    if (value !== undefined) flat[field] = value;
+  });
+  if (entry.updatedAt !== undefined) flat.updatedAt = entry.updatedAt;
+  return flat;
+}
+
+/**
+ * The flat fields of one component, or null when the app's document holds no
+ * entry for it. Rejects when the read fails.
+ * @param {string} rawIdentifier
+ * @returns {Promise<object|null>}
+ */
+async function readComponent(rawIdentifier) {
+  const { app, component } = locate(rawIdentifier);
+  const doc = await dbHelper.findOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name: app },
+    { projection: { _id: 0, [`components.${component}`]: 1 } },
+  );
+  const entry = doc?.components?.[component];
+  return entry ? flatten(entry) : null;
+}
+
+/**
  * Returns the persisted runtime-state document for a component identifier
  * (e.g. `component_app`, or the app name for v1-3 apps), or null when it has
  * none. Rejects when the read fails: an unread record is not an absent one, and
@@ -62,21 +193,19 @@ function canonical(identifier) {
  * @returns {Promise<object|null>}
  */
 async function getState(rawIdentifier) {
-  const identifier = canonical(rawIdentifier);
-  const database = collection();
-  return dbHelper.findOneInDatabase(database, appsRuntimeState, { identifier }, { projection: { _id: 0 } });
+  return readComponent(rawIdentifier);
 }
 
 function isDuplicateKeyError(err) {
   return err && (err.code === 11000 || /E11000/.test(err.message || ''));
 }
 
-async function upsertState(identifier, update) {
+async function upsertApp(app, update) {
   const database = collection();
   const write = () => dbHelper.updateOneInDatabase(
     database,
     appsRuntimeState,
-    { identifier },
+    { name: app },
     update,
     { upsert: true },
   );
@@ -94,8 +223,16 @@ async function upsertState(identifier, update) {
 }
 
 async function setFields(rawIdentifier, fields) {
-  const identifier = canonical(rawIdentifier);
-  await upsertState(identifier, { $set: { identifier, ...fields, updatedAt: Date.now() } });
+  const { identifier, app, component } = locate(rawIdentifier);
+  const now = Date.now();
+  const set = {
+    name: app,
+    updatedAt: now,
+    [`components.${component}.identifier`]: identifier,
+    [`components.${component}.updatedAt`]: now,
+  };
+  Object.entries(fields).forEach(([field, value]) => { set[componentPath(component, field)] = value; });
+  await upsertApp(app, { $set: set });
 }
 
 /**
@@ -158,12 +295,7 @@ async function setOperatorStopped(identifier, stopped, opts = {}) {
 // Rejects when the read fails: a lock lifted on an unread record is lifted on no
 // evidence.
 function readLock(identifier) {
-  return dbHelper.findOneInDatabase(
-    collection(),
-    appsRuntimeState,
-    { identifier },
-    { projection: { _id: 0, operatorStopped: 1, operatorStartRequested: 1, operatorStoppedAsPrimary: 1 } },
-  );
+  return readComponent(identifier);
 }
 
 /**
@@ -258,27 +390,35 @@ async function requestRestart(rawIdentifier, { key } = {}) {
   // the read was for. It also counts two concurrent requests as two, where
   // read-then-write had both read the same number and one silently overwrite the
   // other.
-  const identifier = canonical(rawIdentifier);
+  const { identifier, app, component } = locate(rawIdentifier);
+  const generation = componentPath(component, 'restartGeneration');
+  const requestKey = componentPath(component, 'restartRequestKey');
+  const now = Date.now();
+  const stamp = {
+    name: app,
+    updatedAt: now,
+    [`components.${component}.identifier`]: identifier,
+    [`components.${component}.updatedAt`]: now,
+  };
   if (key) {
-    await upsertState(identifier, [{
+    await upsertApp(app, [{
       $set: {
-        identifier,
-        updatedAt: Date.now(),
-        restartRequestKey: key,
-        restartGeneration: {
+        ...stamp,
+        [requestKey]: key,
+        [generation]: {
           $cond: [
-            { $eq: ['$restartRequestKey', key] },
-            '$restartGeneration',
-            { $add: [{ $ifNull: ['$restartGeneration', 0] }, 1] },
+            { $eq: [`$${requestKey}`, key] },
+            `$${generation}`,
+            { $add: [{ $ifNull: [`$${generation}`, 0] }, 1] },
           ],
         },
       },
     }]);
     return;
   }
-  await upsertState(identifier, {
-    $inc: { restartGeneration: 1 },
-    $set: { identifier, updatedAt: Date.now() },
+  await upsertApp(app, {
+    $inc: { [generation]: 1 },
+    $set: stamp,
   });
 }
 
@@ -340,11 +480,16 @@ async function unfinishedRestore(identifier) {
  * @returns {Promise<void>}
  */
 async function setRestoreScanned(identifier, at) {
+  const { app, component } = locate(identifier);
   const result = await dbHelper.updateOneInDatabase(
     collection(),
     appsRuntimeState,
-    { identifier: canonical(identifier), restoreUnfinished: true, restoreUnfinishedAt: at },
-    { $set: { restoreScanned: true, updatedAt: Date.now() } },
+    {
+      name: app,
+      [componentPath(component, 'restoreUnfinished')]: true,
+      [componentPath(component, 'restoreUnfinishedAt')]: at,
+    },
+    { $set: { [componentPath(component, 'restoreScanned')]: true, [`components.${component}.updatedAt`]: Date.now() } },
   );
   if (result?.matchedCount > 0) fluxEventBus.publish('restore:scanned', { identifier: canonical(identifier) });
 }
@@ -420,20 +565,19 @@ async function operatorStopState(identifier) {
  * @returns {Promise<string[]>} bare component identifiers, unprefixed
  */
 async function operatorHeldIdentifiers() {
-  const database = collection();
   const docs = await dbHelper.findInDatabase(
-    database,
+    collection(),
     appsRuntimeState,
-    {
-      operatorStopped: true,
-      $or: [
-        { operatorStoppedAsPrimary: true },
-        { operatorStoppedAsPrimary: { $exists: false }, operatorStartRequested: { $ne: true } },
-      ],
-    },
-    { projection: { _id: 0, identifier: 1 } },
+    {},
+    { projection: { _id: 0, components: 1 } },
   );
-  return docs.map((doc) => doc.identifier).filter(Boolean);
+  return docs.flatMap((doc) => Object.values(doc.components || {}))
+    .map(flatten)
+    .filter((state) => state.operatorStopped === true
+      && (state.operatorStoppedAsPrimary === true
+        || (state.operatorStoppedAsPrimary === undefined && state.operatorStartRequested !== true)))
+    .map((state) => state.identifier)
+    .filter(Boolean);
 }
 
 /**
@@ -445,16 +589,16 @@ async function operatorHeldIdentifiers() {
  *   `component` is the app's name for an app of one component
  */
 async function operatorLocksOf(appName) {
-  const docs = await dbHelper.findInDatabase(
+  const doc = await dbHelper.findOneInDatabase(
     collection(),
     appsRuntimeState,
-    { identifier: { $regex: `^([a-zA-Z0-9]+_)?${appName}$` } },
-    { projection: { _id: 0, identifier: 1, operatorStopped: 1, operatorChangedAt: 1 } },
+    { name: appName },
+    { projection: { _id: 0, components: 1 } },
   );
-  return docs.map((doc) => ({
-    component: doc.identifier.includes('_') ? doc.identifier.slice(0, doc.identifier.indexOf('_')) : doc.identifier,
-    stopped: doc.operatorStopped === true,
-    changedAt: Number.isSafeInteger(doc.operatorChangedAt) ? doc.operatorChangedAt : null,
+  return Object.values(doc?.components || {}).map(flatten).map((state) => ({
+    component: locate(state.identifier).component,
+    stopped: state.operatorStopped === true,
+    changedAt: Number.isSafeInteger(state.operatorChangedAt) ? state.operatorChangedAt : null,
   }));
 }
 
@@ -587,9 +731,7 @@ async function setNetworkHealRemoval(identifier, removed) {
  * @returns {Promise<boolean>} - throws if the state cannot be read
  */
 async function isNetworkHealRemoval(rawIdentifier) {
-  const identifier = canonical(rawIdentifier);
-  const database = collection();
-  const state = await dbHelper.findOneInDatabase(database, appsRuntimeState, { identifier }, { projection: { _id: 0 } });
+  const state = await readComponent(rawIdentifier);
   return state?.networkHealRemoval === true;
 }
 
@@ -680,9 +822,7 @@ async function setRemovedByFluxOs(identifier, removing) {
  * @returns {Promise<boolean>}
  */
 async function isRemovedByFluxOs(rawIdentifier) {
-  const identifier = canonical(rawIdentifier);
-  const database = collection();
-  const state = await dbHelper.findOneInDatabase(database, appsRuntimeState, { identifier }, { projection: { _id: 0 } });
+  const state = await readComponent(rawIdentifier);
   return state?.removedByFluxOs === true;
 }
 
@@ -723,9 +863,14 @@ async function clearRestartLadder(identifier) {
  * @param {number} atMs Docker's time of the stop request, ms since the epoch
  */
 async function recordStopRequested(rawIdentifier, atMs) {
-  const identifier = canonical(rawIdentifier);
+  const { identifier, app, component } = locate(rawIdentifier);
   try {
-    await dbHelper.updateOneInDatabase(collection(), appsRuntimeState, { identifier }, { $max: { lastStopRequestedAt: atMs } });
+    await dbHelper.updateOneInDatabase(
+      collection(),
+      appsRuntimeState,
+      { name: app, [`components.${component}`]: { $exists: true } },
+      { $max: { [componentPath(component, 'lastStopRequestedAt')]: atMs } },
+    );
   } catch (err) {
     log.error(`appsRuntimeState - failed to record a stop request for ${identifier}: ${err.message}`);
   }
@@ -785,15 +930,20 @@ async function setSuccessfullyStarted(identifier) {
 }
 
 /**
- * Drops all runtime state for a component (on uninstall). Rejects when the
+ * Drops all runtime state for a component (on uninstall, or when an update drops
+ * the component). The app's own fields stay until removeApp. Rejects when the
  * delete fails: a stop lock left behind holds a later reinstall stopped.
  *
  * @param {string} identifier
  */
 async function remove(rawIdentifier) {
-  const identifier = canonical(rawIdentifier);
-  const database = collection();
-  await dbHelper.removeDocumentsFromCollection(database, appsRuntimeState, { identifier });
+  const { app, component } = locate(rawIdentifier);
+  await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name: app },
+    { $unset: { [`components.${component}`]: '' } },
+  );
 }
 
 /**
@@ -842,8 +992,7 @@ async function setVolumeOwed(identifier) {
  * @returns {Promise<boolean>}
  */
 async function isVolumeOwed(rawIdentifier) {
-  const identifier = canonical(rawIdentifier);
-  const state = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { identifier }, { projection: { _id: 0 } });
+  const state = await readComponent(rawIdentifier);
   return state?.volumeOwed === true;
 }
 
@@ -891,14 +1040,7 @@ async function setVolumeImageRemovedByFluxOs(identifier, volumeImagePath, { owed
  * @throws When the state cannot be read.
  */
 async function getVolumeImage(rawIdentifier) {
-  const identifier = canonical(rawIdentifier);
-  const database = collection();
-  const state = await dbHelper.findOneInDatabase(
-    database,
-    appsRuntimeState,
-    { identifier },
-    { projection: { _id: 0 } },
-  );
+  const state = await readComponent(rawIdentifier);
   if (!state || !state.volumeImagePath) return null;
   return {
     path: state.volumeImagePath,
@@ -908,21 +1050,230 @@ async function getVolumeImage(rawIdentifier) {
 }
 
 /**
- * Prepares the collection for use: merges any same-identifier twins, then
- * creates the unique index that makes twins impossible.
+ * Records that this node took an app now, over any time it had recorded: a hard
+ * install has just created the app's volume.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function recordPlacement(name) {
+  const placedAt = new Date();
+  await upsertApp(name, { $set: { name, placedAt, updatedAt: Date.now() } });
+  fluxEventBus.publish('app:placementRecorded', { name, placedAt: placedAt.toISOString(), source: 'install' });
+}
+
+/**
+ * When this node took each named app, for the apps it has a time for.
+ * @param {Array<string>} names App names.
+ * @returns {Promise<Map<string, Date>>} placedAt by name.
+ */
+async function placementsOf(names) {
+  const records = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name: { $in: names }, placedAt: { $exists: true } },
+    { projection: { _id: 0, name: 1, placedAt: 1 } },
+  );
+  return new Map(records.map(({ name, placedAt }) => [name, placedAt]));
+}
+
+/**
+ * Drops the app's document: its volume is gone, and every component's entry and
+ * the app's own fields with it. Rejects when the delete fails.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function removeApp(name) {
+  const result = await dbHelper.removeDocumentsFromCollection(collection(), appsRuntimeState, { name });
+  if (result?.deletedCount) fluxEventBus.publish('app:placementRemoved', { name });
+}
+
+/**
+ * Drops the documents of apps not installed here.
+ * @param {Array<string>} installedNames Names of the apps installed here.
+ * @returns {Promise<number>} How many were removed.
+ */
+async function removeStrayApps(installedNames) {
+  const removal = await dbHelper.removeDocumentsFromCollection(collection(), appsRuntimeState, { name: { $nin: installedNames } });
+  const removed = removal?.deletedCount ?? 0;
+  if (removed) log.info(`appsRuntimeState - removed ${removed} document(s) of apps not installed here`);
+  fluxEventBus.publish('app:placementsTidied', { removed });
+  return removed;
+}
+
+// Open once every app installed at start has a placement time.
+const backfilledGate = new AsyncGate();
+
+/**
+ * Gives each installed app without a placement time one. It is dated at the
+ * runningSince this node's own location row holds, so the app keeps the place
+ * among its instances the network already gives it, and dated now when there is
+ * no row. A time that exists is left as it is. Opens waitForBackfill.
+ * @param {Array<string>} installedNames Names of the apps installed here.
+ * @param {string} localSocketAddr This node's address, which its rows are filed under.
+ * @returns {Promise<{created: number, fromLocationRows: number}>} What was written.
+ */
+async function backfillPlacements(installedNames, localSocketAddr) {
+  const recorded = await placementsOf(installedNames);
+  const missing = installedNames.filter((name) => !recorded.has(name));
+
+  const ownRows = missing.length
+    ? await dbHelper.findInDatabase(
+      dbHelper.databaseConnection().db(config.database.appsglobal.database),
+      appsLocations,
+      { ip: localSocketAddr, name: { $in: missing } },
+      { projection: { _id: 0, name: 1, runningSince: 1 } },
+    )
+    : [];
+  const rowSince = new Map(ownRows.filter((row) => row.runningSince).map((row) => [row.name, new Date(row.runningSince)]));
+  const now = new Date();
+  let created = 0;
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of missing) {
+    const placedAt = rowSince.get(name) ?? now;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await dbHelper.updateOneInDatabase(
+        collection(),
+        appsRuntimeState,
+        { name, placedAt: { $exists: false } },
+        { $set: { name, placedAt } },
+        { upsert: true },
+      );
+      created += 1;
+      fluxEventBus.publish('app:placementRecorded', { name, placedAt: placedAt.toISOString(), source: rowSince.has(name) ? 'locationRow' : 'now' });
+    } catch (err) {
+      // A time recorded since the read above: the unique name refuses the insert,
+      // and the time that is there stands.
+      if (!isDuplicateKeyError(err)) throw err;
+    }
+  }
+
+  if (missing.length) {
+    log.info(`appsRuntimeState - recorded ${created} placement time(s), ${rowSince.size} from this node's location rows`);
+  }
+  fluxEventBus.publish('app:placementsBackfilled', { created, fromLocationRows: rowSince.size });
+  backfilledGate.open();
+  return { created, fromLocationRows: rowSince.size };
+}
+
+/**
+ * Resolves once every app installed at start has a placement time.
+ * @returns {Promise<void>}
+ */
+function waitForBackfill() {
+  return backfilledGate.wait();
+}
+
+/**
+ * Marks that this node is handing the app back. Set before the node counts the
+ * copies that stay, so a copy counting at the same time does not count this one:
+ * of two copies that both mark and then count, the second to count sees the
+ * first's mark. A copy that is marked answers "leaving" to anyone who asks.
+ * An app already marked keeps its time. Rejects when the write fails: a removal
+ * this mark does not cover must not be made.
+ * @param {string} name App name.
+ * @param {string} reason A LeavingReason.
+ * @returns {Promise<void>}
+ */
+async function setLeaving(name, reason) {
+  if (!Object.values(LeavingReason).includes(reason)) throw new Error(`appsRuntimeState - no leaving reason ${reason}`);
+  await upsertApp(name, [{
+    $set: {
+      name,
+      updatedAt: Date.now(),
+      leaving: { $ifNull: ['$leaving', { since: '$$NOW', reason }] },
+    },
+  }]);
+}
+
+/**
+ * Ends the app's leaving mark: the node holds the app again.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function clearLeaving(name) {
+  await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name },
+    { $set: { leaving: null, updatedAt: Date.now() } },
+  );
+}
+
+/**
+ * The app's leaving mark, or null when this node holds the app. Rejects when the
+ * read fails: an unread mark is not an absent one, and a copy that cannot read
+ * its own mark must not answer that it is staying.
+ * @param {string} name App name.
+ * @returns {Promise<{since: Date, reason: string}|null>}
+ */
+async function leavingOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, leaving: 1 } });
+  return doc?.leaving || null;
+}
+
+/**
+ * Moves each per-component document of the earlier layout onto its app's
+ * document, and the earlier placement records with them.
  *
- * Twins exist on nodes that wrote before the unique index did (concurrent
- * first upserts both insert without one). Because every later update matched
- * an ARBITRARY twin, fields scatter across them - the operator lock on one,
- * the backoff history on the other - so dedupe must merge field-wise rather
- * than keep one doc whole: dropping a doc could drop a real operator lock,
- * whose loss would auto-start a deliberately stopped app.
+ * Idempotent: a per-component document is deleted only once its fields are on
+ * the app's document, and a placement time is written only where the app has
+ * none, so a start interrupted part way finishes the move on the next.
+ * @param {object} database
+ * @returns {Promise<{components: number, placements: number}>}
+ */
+async function migrateLegacyLayout(database) {
+  const legacy = await dbHelper.findInDatabase(
+    database,
+    appsRuntimeState,
+    { identifier: { $exists: true }, components: { $exists: false } },
+    {},
+  );
+  // eslint-disable-next-line no-restricted-syntax
+  for (const doc of legacy) {
+    const flat = Object.fromEntries(Object.entries(doc).filter(([field]) => FIELD_PATHS[field]));
+    // eslint-disable-next-line no-await-in-loop
+    await setFields(doc.identifier, flat);
+    // eslint-disable-next-line no-await-in-loop
+    await dbHelper.removeDocumentsFromCollection(database, appsRuntimeState, { _id: doc._id });
+  }
+  const collections = await database.listCollections({ name: LEGACY_PLACEMENTS }).toArray();
+  let placements = 0;
+  if (collections.length) {
+    const records = await dbHelper.findInDatabase(database, LEGACY_PLACEMENTS, {}, { projection: { _id: 0, name: 1, placedAt: 1 } });
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { name, placedAt } of records) {
+      if (name && placedAt) {
+        // eslint-disable-next-line no-await-in-loop
+        await upsertApp(name, [{ $set: { name, placedAt: { $ifNull: ['$placedAt', placedAt] } } }]);
+        placements += 1;
+      }
+    }
+    await database.collection(LEGACY_PLACEMENTS).drop();
+  }
+  if (legacy.length || placements) {
+    log.info(`appsRuntimeState - moved ${legacy.length} component document(s) and ${placements} placement record(s) onto their apps' documents`);
+  }
+  return { components: legacy.length, placements };
+}
+
+/**
+ * Prepares the collection for use: merges any same-identifier twins of the
+ * earlier per-component layout, moves that layout onto one document per app, and
+ * creates the unique index that keeps one document per app.
+ *
+ * Twins exist on nodes that wrote before the earlier unique index did
+ * (concurrent first upserts both insert without one). Because every later update
+ * matched an ARBITRARY twin, fields scatter across them - the operator lock on
+ * one, the backoff history on the other - so the merge is field-wise rather than
+ * keeping one doc whole: dropping a doc could drop a real operator lock, whose
+ * loss would auto-start a deliberately stopped app.
  *
  * Rejects when any step fails, so boot's schema preparation runs it again.
  */
 async function prepareCollection() {
   const database = collection();
-  const all = await dbHelper.findInDatabase(database, appsRuntimeState, {}, {});
+  const all = await dbHelper.findInDatabase(database, appsRuntimeState, { identifier: { $exists: true }, components: { $exists: false } }, {});
   const byIdentifier = new Map();
   // eslint-disable-next-line no-restricted-syntax
   for (const doc of all) {
@@ -1011,7 +1362,13 @@ async function prepareCollection() {
       await dbHelper.removeDocumentsFromCollection(database, appsRuntimeState, { identifier, _id: { $ne: kept } });
     }
   }
-  await database.collection(appsRuntimeState).createIndex({ identifier: 1 }, { unique: true, name: 'identifier_unique' });
+  const exists = (await database.listCollections({ name: appsRuntimeState }).toArray()).length > 0;
+  const indexes = exists ? await database.collection(appsRuntimeState).indexes() : [];
+  if (indexes.some((index) => index.name === 'identifier_unique')) {
+    await database.collection(appsRuntimeState).dropIndex('identifier_unique');
+  }
+  await migrateLegacyLayout(database);
+  await database.collection(appsRuntimeState).createIndex({ name: 1 }, { unique: true, name: 'name_unique' });
 }
 
 module.exports = {
@@ -1051,6 +1408,17 @@ module.exports = {
   isVolumeOwed,
   getVolumeImage,
   remove,
+  recordPlacement,
+  placementsOf,
+  removeApp,
+  removeStrayApps,
+  backfillPlacements,
+  waitForBackfill,
+  setLeaving,
+  clearLeaving,
+  leavingOf,
+  LeavingReason,
+  FIELD_PATHS,
   BACKOFF_DELAYS_MS,
   STABLE_RUN_MS,
   MAX_HISTORY,

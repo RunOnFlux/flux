@@ -131,7 +131,7 @@ describe('peerNotification tests', () => {
       waitForBootAppsDecided: waitForBootAppsDecidedStub,
     },
     '../utils/nodeSigner': { nodeSigner: nodeSignerStub },
-    '../appManagement/appPlacements': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
+    '../appManagement/appsRuntimeState': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
     '../appInstructions/instructionReport': { instructionReport: (...args) => instructionReportStub(...args) },
     '../../lib/log': logStub,
   });
