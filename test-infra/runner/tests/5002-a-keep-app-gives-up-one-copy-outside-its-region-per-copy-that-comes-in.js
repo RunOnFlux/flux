@@ -140,6 +140,10 @@ describe('5002: a keep app gives up one copy outside its region per copy that co
         || !(await installedInstanceIndices(env, appName)).includes(holder), { turns: 3, label: `node ${holder} judged in a turn it owns` });
     }
 
+    moved.forEach((i) => {
+      const decided = events(i, 'giveUp:considered', (d) => d.appName === appName && d.reason === 'MISPLACED', marks[i]);
+      expect(decided.filter((e) => e.data.giveUp), `node ${i} decided to stay on every pass`).to.be.empty;
+    });
     expect(await installedInstanceIndices(env, appName), 'every copy stays').to.have.members(holders);
     moved.forEach((i) => {
       const counted = events(i, 'giveUp:counted', (d) => d.appName === appName, marks[i]);
