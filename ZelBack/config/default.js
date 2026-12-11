@@ -130,8 +130,7 @@ module.exports = {
       database: `${dbPrefix}localzelapps`,
       collections: {
         appsInformation: 'zelappsinformation',
-        appsRuntimeState: 'zelappsruntimestate', // node-local per-component controller state: desiredState, restartHistory (crash backoff), last exit
-        appsPlacements: 'zelappsplacements', // when this node took each app it holds, kept through redeploys
+        appsRuntimeState: 'zelappsruntimestate', // node-local runtime state, one document per installed app: placement, leaving mark, and each component's controller state
         appsInstructionsApplied: 'zelappsinstructionsapplied', // the app instructions this node has carried out, kept through reinstalls
       },
     },

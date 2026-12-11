@@ -42,6 +42,19 @@ export function dbClient(nodeNum) {
     return client.db(dbNames[name]);
   }
 
+  // A component's entry on its app's runtime document, or null. Component and app
+  // names are letters and digits: the first `_` divides an identifier, and one
+  // without it names an app of one component, keyed by the app's name.
+  async function componentState(identifier) {
+    const cut = identifier.indexOf('_');
+    const app = cut === -1 ? identifier : identifier.slice(cut + 1);
+    const component = cut === -1 ? identifier : identifier.slice(0, cut);
+    const localDb = await db('appsLocal');
+    const doc = await localDb.collection('zelappsruntimestate')
+      .findOne({ name: app }, { projection: { _id: 0, [`components.${component}`]: 1 } });
+    return doc?.components?.[component] ?? null;
+  }
+
   return {
     prefix,
     dbNames,
@@ -305,32 +318,36 @@ export function dbClient(nodeNum) {
     // The restart attempts this node's reconciler has recorded for a component:
     // the burst window and the backoff ladder, as many entries as each holds.
     async restartAttempts(identifier) {
-      const localDb = await db('appsLocal');
-      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
+      const state = await componentState(identifier);
       return {
-        burst: (state?.autoRestartWindow ?? []).length,
-        rungs: (state?.restartHistory ?? []).length,
+        burst: (state?.restart?.burstWindow ?? []).length,
+        rungs: (state?.restart?.history ?? []).length,
       };
     },
 
     // A component's stop lock as this node holds it, or null where the node has
     // no runtime record of it.
     async operatorLock(identifier) {
-      const localDb = await db('appsLocal');
-      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
+      const state = await componentState(identifier);
       return state ? {
-        stopped: state.operatorStopped === true,
-        force: state.operatorStopForce === true,
-        changedAt: state.operatorChangedAt ?? null,
+        stopped: state.operator?.stopped === true,
+        force: state.operator?.force === true,
+        changedAt: state.operator?.changedAt ?? null,
       } : null;
     },
 
     // Whether an unfinished restore holds the component: true, false, or null
     // where the node has no runtime record of it.
     async restoreUnfinished(identifier) {
+      const state = await componentState(identifier);
+      return state ? state.restore?.unfinished === true : null;
+    },
+
+    // The app's leaving mark on this node ({ since, reason }), or null.
+    async leaving(name) {
       const localDb = await db('appsLocal');
-      const state = await localDb.collection('zelappsruntimestate').findOne({ identifier });
-      return state ? state.restoreUnfinished === true : null;
+      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, leaving: 1 } });
+      return doc?.leaving ?? null;
     },
 
     // This node's app state event log, filtered.
@@ -686,18 +703,19 @@ export function dbClient(nodeNum) {
     // When this node took each app it holds: { name: placedAt }.
     async placements() {
       const localDb = await db('appsLocal');
-      const records = await localDb.collection('zelappsplacements').find({}, { projection: { _id: 0 } }).toArray();
+      const records = await localDb.collection('zelappsruntimestate')
+        .find({ placedAt: { $exists: true } }, { projection: { _id: 0, name: 1, placedAt: 1 } }).toArray();
       return Object.fromEntries(records.map(({ name, placedAt }) => [name, placedAt]));
     },
 
     async seedPlacement(name, placedAt) {
       const localDb = await db('appsLocal');
-      await localDb.collection('zelappsplacements').insertOne({ name, placedAt: new Date(placedAt) });
+      await localDb.collection('zelappsruntimestate').updateOne({ name }, { $set: { name, placedAt: new Date(placedAt) } }, { upsert: true });
     },
 
     async deletePlacement(name) {
       const localDb = await db('appsLocal');
-      await localDb.collection('zelappsplacements').deleteMany({ name });
+      await localDb.collection('zelappsruntimestate').updateOne({ name }, { $unset: { placedAt: '' } });
     },
 
     // This node's location row for one app at one address, or null.

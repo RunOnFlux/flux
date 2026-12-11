@@ -20,7 +20,7 @@ describe('appStartupManager tests', () => {
   let appUninstallerStub;
   let globalStateStub;
   let appQueryServiceStub;
-  let appPlacementsStub;
+  let appRuntimeStub;
   let portManagerStub;
   let upnpdStub;
   let appSliceStub;
@@ -123,8 +123,8 @@ describe('appStartupManager tests', () => {
     sinon.stub(globalStateStub, 'waitForDaemonReady').resolves();
     sinon.stub(globalStateStub, 'waitForBootContainerStateSettled').resolves();
 
-    appPlacementsStub = {
-      removeStrayPlacements: sinon.stub().resolves(0),
+    appRuntimeStub = {
+      removeStrayApps: sinon.stub().resolves(0),
     };
 
     appQueryServiceStub = {
@@ -170,7 +170,7 @@ describe('appStartupManager tests', () => {
       './appNetworkLinker': appNetworkLinkerStub,
       './bootKeptApps': bootKeptAppsStub,
       '../appMonitoring/nodeStatusMonitor': nodeStatusMonitor,
-      '../appManagement/appPlacements': appPlacementsStub,
+      '../appManagement/appsRuntimeState': appRuntimeStub,
       '../utils/globalState': globalStateStub,
       // runs the step again at once until it succeeds, as the real one does after a wait
       '../utils/untilSucceeds': {
@@ -1370,8 +1370,8 @@ describe('appStartupManager tests', () => {
     it('removes stray records first, against the installed apps', async () => {
       await appStartupManager.manageAppsOnBoot(KEEP);
 
-      sinon.assert.calledOnceWithExactly(appPlacementsStub.removeStrayPlacements, ['web', 'db']);
-      sinon.assert.callOrder(appPlacementsStub.removeStrayPlacements, portManagerStub.appsWithPorts);
+      sinon.assert.calledOnceWithExactly(appRuntimeStub.removeStrayApps, ['web', 'db']);
+      sinon.assert.callOrder(appRuntimeStub.removeStrayApps, portManagerStub.appsWithPorts);
     });
 
     // A boot that stops before it reconciles the apps still clears stray records.
@@ -1380,16 +1380,16 @@ describe('appStartupManager tests', () => {
 
       await appStartupManager.manageAppsOnBoot(KEEP);
 
-      sinon.assert.calledOnce(appPlacementsStub.removeStrayPlacements);
+      sinon.assert.calledOnce(appRuntimeStub.removeStrayApps);
     });
 
     it('removes stray records again until it succeeds, before it goes on', async () => {
-      appPlacementsStub.removeStrayPlacements.onFirstCall().rejects(new Error('mongo went away'));
+      appRuntimeStub.removeStrayApps.onFirstCall().rejects(new Error('mongo went away'));
 
       await appStartupManager.manageAppsOnBoot(KEEP);
 
-      sinon.assert.calledTwice(appPlacementsStub.removeStrayPlacements);
-      sinon.assert.callOrder(appPlacementsStub.removeStrayPlacements, portManagerStub.appsWithPorts);
+      sinon.assert.calledTwice(appRuntimeStub.removeStrayApps);
+      sinon.assert.callOrder(appRuntimeStub.removeStrayApps, portManagerStub.appsWithPorts);
     });
 
     it('opens nothing when the apps are all being removed', async () => {

@@ -37,7 +37,6 @@ const unrunnableSpecifications = require('../../ZelBack/src/services/appLifecycl
 const hwRequirements = require('../../ZelBack/src/services/appRequirements/hwRequirements');
 const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
-const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const appRebuild = require('../../ZelBack/src/services/appLifecycle/appRebuild');
 const appNetworkLinker = require('../../ZelBack/src/services/appLifecycle/appNetworkLinker');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
@@ -7145,15 +7144,15 @@ describe('advancedWorkflows tests', () => {
 
     // A soft redeploy keeps the app's volume, and with it the node's record of
     // when it took the app, whichever way it ends.
-    it('leaves the placement record alone when the new containers fail', async () => {
+    it('leaves the placement time alone when the new containers fail', async () => {
       installSoft.rejects(new Error('Not enough space on device'));
       sinon.stub(appReconciler, 'enqueue');
-      const removePlacement = sinon.stub(appPlacements, 'removePlacement').resolves();
-      const recordPlacement = sinon.stub(appPlacements, 'recordPlacement').resolves();
+      const removeApp = sinon.stub(appsRuntimeState, 'removeApp').resolves();
+      const recordPlacement = sinon.stub(appsRuntimeState, 'recordPlacement').resolves();
 
       await advancedWorkflows.softRedeploy('TestApp', null);
 
-      sinon.assert.notCalled(removePlacement);
+      sinon.assert.notCalled(removeApp);
       sinon.assert.notCalled(recordPlacement);
     });
 
