@@ -137,6 +137,10 @@ describe('5001: a strict synced app keeps its copies until its region holds the 
         || !(await installedInstanceIndices(env, appName)).includes(holder), { turns: 3, label: `node ${holder} judged in a turn it owns` });
     }
 
+    holders.forEach((i) => {
+      const decided = events(i, 'giveUp:considered', (d) => d.appName === appName && d.reason === 'MISPLACED', marks[i]);
+      expect(decided.filter((e) => e.data.giveUp), `node ${i} decided to stay on every pass`).to.be.empty;
+    });
     expect(await installedInstanceIndices(env, appName), 'both copies stay').to.have.members(holders);
     holders.forEach((i) => {
       const counted = events(i, 'giveUp:counted', (d) => d.appName === appName, marks[i]);
