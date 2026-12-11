@@ -171,6 +171,17 @@ describe('stayingCopies', () => {
     });
   });
 
+  it('counts a copy outside the region when the count is not of the region', async () => {
+    locations = [{ ip: OUT }];
+    devices.push({ name: OUT, deviceID: 'DEV-OUT' });
+    holdsFolder('DEV-OUT');
+    says(OUT);
+
+    const result = await stayingCopies.stayingCopies(syncedSpec, ME, { ...deps, inRegion: false });
+
+    expect(result.staying).to.deep.equal([OUT]);
+  });
+
   it('counts every copy for an app with no geolocation', async () => {
     locations = [{ ip: OUT }];
     says(OUT, { held: ['fluxwww_Web'] });
