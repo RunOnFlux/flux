@@ -4,12 +4,15 @@ process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 const { expect } = require('chai');
 const sinon = require('sinon');
 const axios = require('axios');
+const config = require('config');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
+const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const {
   PeerComponent, componentStateOnPeers, componentStateOnOtherHolders, peerComponentState, peerUndecided,
+  silentPrimaryWaitMs, forgetGone,
 } = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 
 describe('peerComponent tests', () => {
@@ -178,12 +181,78 @@ describe('peerComponent tests', () => {
 
       beforeEach(() => {
         globalState.syncthingDevicesIDCache.clear();
+        forgetGone();
       });
 
-      it('frees the app when its connection is gone for every g: folder', async () => {
+      // Found gone, then found gone again once the wait has passed.
+      async function goneTwice(finding) {
+        const clock = sinon.useFakeTimers({ now: Date.parse('2026-12-11T10:00:00Z'), toFake: ['Date'] });
+        sinon.stub(fluxNetworkHelper, 'peersFindAt').resolves(finding);
+        const first = await peerComponentState(PEER, appCtx);
+        clock.tick(silentPrimaryWaitMs());
+        const second = await peerComponentState(PEER, appCtx);
+        return { first, second };
+      }
+
+      it('frees the app once its connection has been gone for every g: folder for the wait, and other nodes find nothing there', async () => {
         evidence([]);
 
-        expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.NOT_RUNNING);
+        const { first, second } = await goneTwice(fluxNetworkHelper.PeerFinding.NOTHING);
+
+        expect(first, 'freed before a cut-off primary has fenced').to.equal(PeerComponent.UNKNOWN);
+        expect(second).to.equal(PeerComponent.NOT_RUNNING);
+      });
+
+      it('does not free the app while other nodes still reach the peer', async () => {
+        evidence([]);
+
+        const { second } = await goneTwice(fluxNetworkHelper.PeerFinding.REACHED);
+
+        expect(second).to.equal(PeerComponent.UNKNOWN);
+      });
+
+      it('does not free the app while other nodes cannot say whether they reach the peer', async () => {
+        evidence([]);
+
+        const { second } = await goneTwice(fluxNetworkHelper.PeerFinding.UNKNOWN);
+
+        expect(second).to.equal(PeerComponent.UNKNOWN);
+      });
+
+      it('does not free the app one moment before the wait has passed', async () => {
+        evidence([]);
+        const clock = sinon.useFakeTimers({ now: Date.parse('2026-12-11T10:00:00Z'), toFake: ['Date'] });
+        sinon.stub(fluxNetworkHelper, 'peersFindAt').resolves(fluxNetworkHelper.PeerFinding.NOTHING);
+
+        await peerComponentState(PEER, appCtx);
+        clock.tick(silentPrimaryWaitMs() - 1);
+
+        expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.UNKNOWN);
+      });
+
+      it('counts the wait again from a connection that came back and went', async () => {
+        sinon.stub(axios, 'get').rejects(new Error('connect ECONNREFUSED'));
+        sinon.stub(syncthingService, 'getConfigDevices').resolves([{ name: PEER, deviceID: 'PEERDEVICE' }]);
+        const connected = { now: false };
+        sinon.stub(syncthingService, 'getDbCompletion').callsFake(async () => ({ remoteState: connected.now ? 'valid' : 'notSharing' }));
+        sinon.stub(syncthingService, 'getDeviceStats').resolves({ PEERDEVICE: { lastSeen: '2026-10-16T10:00:00Z' } });
+        sinon.stub(syncthingService, 'getSystemStatus').resolves({ startTime: '2026-10-16T09:00:00Z' });
+        sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
+        const clock = sinon.useFakeTimers({ now: Date.parse('2026-12-11T10:00:00Z'), toFake: ['Date'] });
+        sinon.stub(fluxNetworkHelper, 'peersFindAt').resolves(fluxNetworkHelper.PeerFinding.NOTHING);
+
+        await peerComponentState(PEER, appCtx);
+        clock.tick(silentPrimaryWaitMs() - 1000);
+        connected.now = true;
+        await peerComponentState(PEER, appCtx);
+        connected.now = false;
+        clock.tick(1000);
+
+        expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.UNKNOWN);
+      });
+
+      it('waits twice the time a node takes to lose its peer set', () => {
+        expect(silentPrimaryWaitMs()).to.equal(2 * config.peers.wsPingIntervalMs * (config.peers.wsMaxMissedPongs + 1));
       });
 
       // Canary for the test above: the same peer with one folder still connected

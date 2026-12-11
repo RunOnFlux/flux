@@ -1,6 +1,7 @@
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
 const appReconciler = require('../appMonitoring/appReconciler');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const changes = require('./primaryRoleChanges');
 const globalState = require('../utils/globalState');
@@ -305,6 +306,12 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
   await adopt(identifier, 'stopped', 'masterSlave standby');
   const folder = await syncthingFolderWrites.folderConfig(appId);
   if (folder?.paused && folder.type === 'sendreceive') {
+    // A fenced copy is released by its fence alone (cutoffFence), and while its
+    // fence cannot be read it is not released.
+    if (await appsRuntimeState.isFenced(identifier).catch(() => true)) {
+      fluxEventBus.count('primaryRole:returned', identifier, 'fenced');
+      return;
+    }
     const others = othersHold ? await othersHold() : PeerComponent.UNKNOWN;
     if (others === PeerComponent.UNKNOWN || heldByOperation(identifier)
       || changes.get(identifier) || isPrimary(identifier)) {
@@ -360,4 +367,5 @@ module.exports = {
   demoteForSafety,
   inTransition,
   whenSettled,
+  isPrimary,
 };

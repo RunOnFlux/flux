@@ -11,6 +11,9 @@ const { installInFlight } = require('./fixtures/installInFlight');
 const axios = require('axios');
 const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
+const cutoffFence = require('../../ZelBack/src/services/appLifecycle/cutoffFence');
+const fluxNetworkHelperModule = require('../../ZelBack/src/services/fluxNetworkHelper');
+const peerComponentModule = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const imageUpdateService = require('../../ZelBack/src/services/imageUpdateService');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const { authOf } = require('../../ZelBack/src/services/utils/privileges');
@@ -76,6 +79,8 @@ describe('advancedWorkflows tests', () => {
     sinon.stub(appsRuntimeState, 'isRestoreUnfinished').resolves(false);
     // the node has room for every app, unless a test says it does not
     sinon.stub(hwRequirements, 'admitApp').resolves();
+    // the node holds its peer set and fences nothing, unless a test says otherwise
+    sinon.stub(cutoffFence, 'gate').resolves(cutoffFence.Gate.ELECT);
   });
 
   afterEach(() => {
@@ -761,6 +766,17 @@ describe('advancedWorkflows tests', () => {
     // A factory, not a shared literal, so no test can leak a mutation forward.
     const fdmNoPrimary = () => ({ data: { status: 'success', data: { ips: [] } } });
 
+    // A silent peer is free only once it has been gone for the wait, and other
+    // nodes find nothing at its address: one pass finds it gone, the next, past
+    // the wait, may start beside it.
+    async function passBeyondTheWait(runPass) {
+      sinon.stub(fluxNetworkHelperModule, 'peersFindAt').resolves(fluxNetworkHelperModule.PeerFinding.NOTHING);
+      const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+      await runPass();
+      clock.tick(peerComponentModule.silentPrimaryWaitMs());
+      await runPass();
+    }
+
     beforeEach(() => {
       // every app directory has its volume mounted unless a test says otherwise
       sinon.stub(volumeService, 'isPathMounted').resolves(true);
@@ -773,6 +789,7 @@ describe('advancedWorkflows tests', () => {
       // real module, so state left by a prior test must not leak into this one
       globalState.receiveOnlySyncthingAppsCache.clear();
       operationRegistry.clear();
+      peerComponentModule.forgetGone();
 
       // Setup stubs
       const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -910,6 +927,40 @@ describe('advancedWorkflows tests', () => {
       } finally {
         operationRegistry.clear();
       }
+    });
+
+    // A node cut off from the network cannot reach FDM, and must not decide on it.
+    it('asks FDM nothing about an app the fence holds, and starts nothing', async () => {
+      const installedApps = sinon.stub().resolves({
+        status: 'success',
+        data: [{ name: 'testapp', version: 3, containerData: 'g:/data' }],
+      });
+      serviceHelperStub.resolves(fdmNoPrimary());
+      cutoffFence.gate.resolves(cutoffFence.Gate.HOLD);
+
+      await advancedWorkflows.masterSlaveApps(globalState, installedApps, https);
+
+      expect(cutoffFence.gate.calledOnce).to.equal(true);
+      expect(cutoffFence.gate.firstCall.args[0]).to.equal('testapp');
+      expect(cutoffFence.gate.firstCall.args[1].map((member) => member.identifier)).to.deep.equal(['testapp']);
+      expect(serviceHelperStub.called).to.equal(false);
+    });
+
+    it('hands the fence a way to ask the app\'s other holders', async () => {
+      const installedApps = sinon.stub().resolves({
+        status: 'success',
+        data: [{ name: 'testapp', version: 3, containerData: 'g:/data' }],
+      });
+      serviceHelperStub.resolves(fdmNoPrimary());
+      fluxNetworkHelperStub.resolves('10.0.0.1:16127');
+      registryManagerStub.resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
+      let asked;
+      cutoffFence.gate.callsFake(async (name, members, othersHold) => { asked = await othersHold(); return cutoffFence.Gate.HOLD; });
+
+      await advancedWorkflows.masterSlaveApps(globalState, installedApps, https);
+
+      expect(asked).to.be.oneOf(['running', 'notRunning', 'unknown']);
+      expect(registryManagerStub.calledWith('testapp')).to.equal(true);
     });
 
     it('should skip apps in restore progress', async () => {
@@ -2865,7 +2916,7 @@ describe('advancedWorkflows tests', () => {
       serviceHelperStub.resolves(fdmNoPrimary());
       peerSyncthingSays('192.168.1.90:16127', 'unknown');
 
-      await runPass();
+      await passBeyondTheWait(runPass);
 
       expect(linesMatching(logInfo, 'the app is free there')).to.have.lengthOf(1);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
@@ -2897,7 +2948,7 @@ describe('advancedWorkflows tests', () => {
       peerSyncthingSays('192.168.1.90:16127', 'unknown');
       shuttingDownNodesStub.resolves(['192.168.1.90:16137']);
 
-      await runPass();
+      await passBeyondTheWait(runPass);
 
       expect(linesMatching(logInfo, 'the app is free there')).to.have.lengthOf(1);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
@@ -2935,7 +2986,7 @@ describe('advancedWorkflows tests', () => {
       syncthingCompletionStub.resolves({ remoteState: 'unknown' });
       syncthingDeviceStatsStub.resolves({ 'DEVICE-DEAD-PEER': { lastSeen: '2026-09-25T14:00:00Z' } });
 
-      await runPass();
+      await passBeyondTheWait(runPass);
 
       expect(linesMatching(logInfo, 'the app is free there')).to.have.lengthOf(1);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
@@ -3015,7 +3066,7 @@ describe('advancedWorkflows tests', () => {
       peerSyncthingSays('192.168.1.90:16127', 'unknown');
       syncthingStatusStub.resolves({ startTime: '2026-09-25T13:59:59Z' });
 
-      await runPass();
+      await passBeyondTheWait(runPass);
 
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
     });
@@ -3049,7 +3100,7 @@ describe('advancedWorkflows tests', () => {
         expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
 
         monotonicNow.returns(1000 + RECONNECT_GRACE_MS + 1);
-        await runPass();
+        await passBeyondTheWait(runPass);
         expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
       });
 

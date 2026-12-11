@@ -28,7 +28,8 @@ const { AsyncGate } = require('../utils/asyncGate');
 // FIELD_PATHS; the paths are this module's alone.
 //
 // {
-//   name, placedAt: Date, leaving: null | { since: Date, reason }, updatedAt,
+//   name, placedAt: Date, leaving: null | { since: Date, reason },
+//   fenced: null | { since: Date }, updatedAt,
 //   components: {
 //     <name>: {
 //       identifier,
@@ -1228,6 +1229,60 @@ async function leavingApps() {
 }
 
 /**
+ * Marks that this node fenced the app's g: components: it lost its peer set while
+ * running them, and holds them stopped with their folders paused until it can
+ * tell whether another holder took them over. Outlives a FluxOS restart, so a
+ * node still cut off does not start them again. A marked app keeps its time.
+ * Rejects when the write fails.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function setFenced(name) {
+  await upsertApp(name, [{
+    $set: {
+      name,
+      updatedAt: Date.now(),
+      fenced: { $ifNull: ['$fenced', { since: '$$NOW' }] },
+    },
+  }]);
+}
+
+/**
+ * Ends the app's fence: its folders no longer hold anything another holder could
+ * be given in place of its own.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function clearFenced(name) {
+  await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name },
+    { $set: { fenced: null, updatedAt: Date.now() } },
+  );
+}
+
+/**
+ * The app's fence, or null. Rejects when the read fails: an unread fence is not
+ * an absent one.
+ * @param {string} name App name.
+ * @returns {Promise<{since: Date}|null>}
+ */
+async function fencedOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, fenced: 1 } });
+  return doc?.fenced || null;
+}
+
+/**
+ * Whether the app a component belongs to is fenced. Rejects when the read fails.
+ * @param {string} identifier
+ * @returns {Promise<boolean>}
+ */
+async function isFenced(identifier) {
+  return (await fencedOf(locate(identifier).app)) !== null;
+}
+
+/**
  * Moves each per-component document of the earlier layout onto its app's
  * document, and the earlier placement records with them.
  *
@@ -1434,6 +1489,10 @@ module.exports = {
   leavingOf,
   leavingApps,
   LeavingReason,
+  setFenced,
+  clearFenced,
+  fencedOf,
+  isFenced,
   FIELD_PATHS,
   BACKOFF_DELAYS_MS,
   STABLE_RUN_MS,
