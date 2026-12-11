@@ -364,6 +364,13 @@ export function dbClient(nodeNum) {
       return state ? state.restore?.unfinished === true : null;
     },
 
+    // The holders this node keeps out of the app's g: folders ([{ peer, since }]).
+    async excludedCopies(name) {
+      const localDb = await db('appsLocal');
+      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, excluded: 1 } });
+      return doc?.excluded ?? [];
+    },
+
     // The app's fence on this node ({ since }), or null.
     async fenced(name) {
       const localDb = await db('appsLocal');
