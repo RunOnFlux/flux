@@ -303,15 +303,15 @@ function heldByOperation(identifier) {
  */
 async function holdAsStandby(identifier, appId, { othersHold } = {}) {
   if (changes.get(identifier) || isPrimary(identifier)) return;
+  // A fenced copy's folder is its fence's alone (cutoffFence), and while its fence
+  // cannot be read it is not released.
+  if (await appsRuntimeState.isFenced(identifier).catch(() => true)) {
+    fluxEventBus.count('primaryRole:returned', identifier, 'fenced');
+    return;
+  }
   await adopt(identifier, 'stopped', 'masterSlave standby');
   const folder = await syncthingFolderWrites.folderConfig(appId);
   if (folder?.paused && folder.type === 'sendreceive') {
-    // A fenced copy is released by its fence alone (cutoffFence), and while its
-    // fence cannot be read it is not released.
-    if (await appsRuntimeState.isFenced(identifier).catch(() => true)) {
-      fluxEventBus.count('primaryRole:returned', identifier, 'fenced');
-      return;
-    }
     const others = othersHold ? await othersHold() : PeerComponent.UNKNOWN;
     if (others === PeerComponent.UNKNOWN || heldByOperation(identifier)
       || changes.get(identifier) || isPrimary(identifier)) {

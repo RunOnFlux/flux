@@ -564,6 +564,14 @@ describe('primaryRole', () => {
       sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'fenced');
     });
 
+    it('leaves a fenced copy whose folder a write unpaused to its fence, scanning and changing nothing', async () => {
+      const t = loadRole({ folder: { type: 'sendreceive', paused: false }, fenced: true });
+
+      await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
+
+      expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder')).to.deep.equal([]);
+    });
+
     it('leaves a copy whose fence cannot be read to its fence', async () => {
       const t = loadRole({ folder: PAUSED_SENDING, fenced: null });
 
