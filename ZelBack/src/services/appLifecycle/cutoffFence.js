@@ -161,6 +161,26 @@ function stop() {
 }
 
 /**
+ * Pauses again any folder of a fenced app found unpaused: a write made from a
+ * read taken before the fence carries the folder's old state.
+ * @param {string} appName
+ * @param {Array<{identifier: string, appId: string}>} members
+ */
+async function keepPaused(appName, members) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const { identifier, appId } of members) {
+    // eslint-disable-next-line no-await-in-loop
+    const folder = await syncthingFolderWrites.folderConfig(appId).catch(() => null);
+    if (folder && folder.paused !== true) {
+      log.warn(`cutoffFence - ${appName}: ${appId} was found unpaused while fenced; pausing it again`);
+      fluxEventBus.count('masterSlave:decision', identifier, 'fenceRepaused');
+      // eslint-disable-next-line no-await-in-loop
+      await syncthingFolderWrites.patchFolder(appId, { paused: true }).catch(() => {});
+    }
+  }
+}
+
+/**
  * Releases a fenced app once its holders can be asked.
  * @param {string} appName
  * @param {Array<{identifier: string, appId: string}>} members
@@ -216,14 +236,18 @@ async function gate(appName, members, othersHold) {
   }
   if (!peerSetHealthy()) {
     fluxEventBus.count('masterSlave:decision', members[0]?.identifier ?? appName, 'fenced');
+    await keepPaused(appName, members);
     return Gate.HOLD;
   }
+  let gate;
   try {
-    return await release(appName, members, othersHold);
+    gate = await release(appName, members, othersHold);
   } catch (error) {
     log.warn(`cutoffFence - ${appName}: release failed, stays fenced: ${error.message}`);
-    return Gate.HOLD;
+    gate = Gate.HOLD;
   }
+  if (gate === Gate.HOLD && await appsRuntimeState.fencedOf(appName).catch(() => true)) await keepPaused(appName, members);
+  return gate;
 }
 
 module.exports = {
