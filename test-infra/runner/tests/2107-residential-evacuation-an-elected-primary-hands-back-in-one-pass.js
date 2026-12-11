@@ -93,15 +93,16 @@ describe('2107: residential evacuation, an elected primary hands back in one pas
     const standDown = after('giveUp:safety', (d) => d.appName === 'primaryapp' && d.code === 'STAND_DOWN_REQUIRED');
     const attempt = after('giveUp:attempt', (d) => d.appName === 'primaryapp');
     expect(standDown, 'the gate asked the primary to stop first').to.not.equal(undefined);
-    expect(attempt?.data?.components, 'the attempt stopped the g: component').to.include('primaryapp_primaryapp');
-    expect(attempt.data.proven, 'its copy was proven held elsewhere').to.equal(true);
-    expect(attempt.id).to.be.below(removal().id);
 
     // One pass: the turn the stop was judged on is the turn the removal was.
     const turnOfStop = turnBefore(standDown.id);
     const turnOfRemoval = turnBefore(removal().id);
     expect(turnOfStop?.data?.owner, JSON.stringify(turnOfStop?.data)).to.equal(ownCollateral());
     expect(turnOfRemoval.id, 'removed on the pass it stopped on').to.equal(turnOfStop.id);
+
+    expect(attempt?.data?.components, 'the attempt stopped the g: component').to.include('primaryapp_primaryapp');
+    expect(attempt.data.proven, 'its copy was proven held elsewhere').to.equal(true);
+    expect(attempt.id).to.be.below(removal().id);
 
     // The hold kept the component stopped while the attempt ran.
     const held = await client.waitForEvent(
