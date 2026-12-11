@@ -109,6 +109,8 @@ loses the property, so the factor is pinned by a unit test.
 | `fluxapps.spawnDeferrals.capacityGap.smallMs.standard` | 3420000 | 900 | 3800.0x |
 | `fluxapps.spawnDeferrals.datacenterMs.enterprise` | 1620000 | 250 | 6480.0x |
 | `fluxapps.spawnDeferrals.datacenterMs.standard` | 3420000 | 500 | 6840.0x |
+| `fluxapps.spawnDeferrals.outsideRegionMs.enterprise` | 1620000 | 250 | 6480.0x |
+| `fluxapps.spawnDeferrals.outsideRegionMs.standard` | 3420000 | 500 | 6840.0x |
 | `fluxapps.spawnDeferrals.domainShareMs.enterprise` | 1920000 | 600000 | 3.2x |
 | `fluxapps.spawnDeferrals.domainShareMs.standard` | 1920000 | 600000 | 3.2x |
 | `fluxapps.spawnDeferrals.staticIpMs.enterprise` | 1620000 | 200 | 8100.0x |

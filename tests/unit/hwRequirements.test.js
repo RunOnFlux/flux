@@ -242,6 +242,48 @@ describe('hwRequirements tests', () => {
     });
   });
 
+  describe('geolocationAdmits', () => {
+    const placedIn = (continentCode, countryCode) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+      '../serviceHelper': serviceHelperStub,
+      '../geolocationService': {
+        isStaticIP: sinon.stub().returns(true),
+        getNodeGeolocation: sinon.stub().resolves({
+          ip: '203.0.113.10', continentCode, countryCode, regionName: 'X',
+        }),
+      },
+      '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves('203.0.113.10:16127') },
+      '../appPlacement/ipLocationStore': {
+        lookup: sinon.stub().resolves(null),
+        regionCodeForName: sinon.stub().returns(null),
+      },
+      '../../lib/log': logStub,
+    });
+
+    it('admits an app inside its region, in every mode', async () => {
+      const gate = placedIn('EU', 'CZ');
+      expect(await gate.geolocationAdmits({ version: 8, geolocation: ['acEU'] })).to.include({ verdict: gate.GeoVerdict.PASS, outside: false });
+    });
+
+    it('refuses a strict or keep app outside its region', async () => {
+      const gate = placedIn('NA', 'US');
+      expect((await gate.geolocationAdmits({ version: 8, geolocation: ['acEU'] })).verdict).to.equal(gate.GeoVerdict.FAIL);
+      expect((await gate.geolocationAdmits({ version: 8, geolocation: ['acEU'], description: 'geolocationMode:keep' })).verdict)
+        .to.equal(gate.GeoVerdict.FAIL);
+    });
+
+    it('admits a loose app outside its region, as outside', async () => {
+      const gate = placedIn('NA', 'US');
+      expect(await gate.geolocationAdmits({ version: 8, geolocation: ['acEU'], description: 'geolocationMode:loose' }))
+        .to.include({ verdict: gate.GeoVerdict.PASS, outside: true });
+    });
+
+    it('never relaxes a deny, for a loose app either', async () => {
+      const gate = placedIn('NA', 'US');
+      const result = await gate.geolocationAdmits({ version: 8, geolocation: ['a!cNA'], description: 'geolocationMode:loose' });
+      expect(result.verdict).to.equal(gate.GeoVerdict.FAIL);
+    });
+  });
+
   describe('appGeolocationVerdict, for a node the table cannot place', () => {
     // The node's own report places it: the table has no row for it.
     const placedBySelfReport = (nodeGeo) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {

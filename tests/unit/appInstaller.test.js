@@ -131,7 +131,7 @@ describe('appInstaller tests', () => {
       checkAppStaticIpRequirements: sinon.stub(),
       dataCenterShortfall: sinon.stub().resolves(null),
       checkAppNodesRequirements: sinon.stub().resolves(),
-      appGeolocationVerdict: sinon.stub().resolves({ verdict: GeoVerdict.PASS, source: null, reason: null }),
+      geolocationAdmits: sinon.stub().resolves({ verdict: GeoVerdict.PASS, source: null, reason: null }),
       GeoVerdict,
     };
 
@@ -557,7 +557,7 @@ describe('appInstaller tests', () => {
       expect(hwRequirementsStub.checkAppStaticIpRequirements.calledWith(appSpecs)).to.be.true;
       expect(hwRequirementsStub.dataCenterShortfall.calledWith(appSpecs)).to.be.true;
       expect(hwRequirementsStub.checkAppNodesRequirements.calledWith(appSpecs)).to.be.true;
-      expect(hwRequirementsStub.appGeolocationVerdict.calledWith(appSpecs)).to.be.true;
+      expect(hwRequirementsStub.geolocationAdmits.calledWith(appSpecs)).to.be.true;
     });
 
     it('refuses an app asking for a data centre on a node the give-up pass would hand it back from', async () => {
@@ -569,7 +569,7 @@ describe('appInstaller tests', () => {
     });
 
     it('refuses with the verdict reason when the geolocation verdict is FAIL', async () => {
-      hwRequirementsStub.appGeolocationVerdict.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
+      hwRequirementsStub.geolocationAdmits.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
 
       const refused = await appInstaller.checkAppRequirements({ name: 'testapp' }).then(() => null, (error) => error);
 
@@ -577,7 +577,7 @@ describe('appInstaller tests', () => {
     });
 
     it('refuses when the geolocation verdict is UNKNOWN', async () => {
-      hwRequirementsStub.appGeolocationVerdict.resolves({ verdict: GeoVerdict.UNKNOWN, source: null, reason: 'unproven' });
+      hwRequirementsStub.geolocationAdmits.resolves({ verdict: GeoVerdict.UNKNOWN, source: null, reason: 'unproven' });
 
       const refused = await appInstaller.checkAppRequirements({ name: 'testapp' }).then(() => null, (error) => error);
 
@@ -585,10 +585,10 @@ describe('appInstaller tests', () => {
     });
 
     it('does not read the geolocation verdict when geolocation is skipped', async () => {
-      hwRequirementsStub.appGeolocationVerdict.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
+      hwRequirementsStub.geolocationAdmits.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
 
       expect(await appInstaller.checkAppRequirements({ name: 'testapp' }, true)).to.be.true;
-      expect(hwRequirementsStub.appGeolocationVerdict.called).to.be.false;
+      expect(hwRequirementsStub.geolocationAdmits.called).to.be.false;
     });
 
     it('should propagate hardware requirement errors', async () => {
