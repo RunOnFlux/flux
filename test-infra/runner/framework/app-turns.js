@@ -4,7 +4,7 @@
 import { advanceHarnessClock, harnessNow } from './harness-clock.js';
 import { driveUntil, stopTicker } from './daemon-control.js';
 import { RESIDENTIAL_PACING, TURN_BLOCKS } from './residential-fleet.js';
-import { turnHoldersOf, nextOwnedTurn } from './handback-turns.js';
+import { turnHoldersOf, nextOwnedTurn, turnOf } from './handback-turns.js';
 
 /**
  * Moves the suite's clock to the start of the next turn `owner` owns among the
@@ -17,11 +17,13 @@ import { turnHoldersOf, nextOwnedTurn } from './handback-turns.js';
  * @returns {Promise<{turn: number, startMs: number}>}
  */
 export async function toTurnOwnedBy(env, holders, owners, { turnMs = RESIDENTIAL_PACING.handbackTurnMs } = {}) {
+  // From the turn after the current one: a turn already under way may end, and
+  // the next one begin, before the caller acts in it.
   const next = nextOwnedTurn({
     holders: turnHoldersOf(holders.map((i) => i + 1), env),
     owners: turnHoldersOf(owners.map((i) => i + 1), env),
     turnMs,
-    fromMs: harnessNow() + 1000,
+    fromMs: (turnOf(harnessNow(), turnMs) + 1) * turnMs,
   });
   await advanceHarnessClock(Math.max(1, Math.ceil((next.startMs - harnessNow()) / 1000) + 1), { nodes: env.clients });
   return next;
