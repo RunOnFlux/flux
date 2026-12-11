@@ -1,6 +1,6 @@
 const path = require('path');
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
 const { Worker } = require('worker_threads');
 const workerRunner = require('../../ZelBack/src/services/utils/workerRunner');

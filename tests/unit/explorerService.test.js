@@ -25,7 +25,7 @@ const proxyquire = require('proxyquire');
 const { networks, configWith } = require('./fixtures/networkConfig');
 
 const chai = require('chai');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
 
 chai.use(chaiAsPromised);

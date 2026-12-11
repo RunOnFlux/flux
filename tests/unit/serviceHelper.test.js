@@ -4,7 +4,7 @@ const sinon = require('sinon');
 const config = require('config');
 const { ObjectId } = require('mongodb');
 const proxyquire = require('proxyquire');
-const chaiAsPromised = require('chai-as-promised');
+const chaiAsPromised = require('chai-as-promised').default;
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
