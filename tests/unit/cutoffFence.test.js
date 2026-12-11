@@ -36,6 +36,7 @@ describe('cutoffFence tests', () => {
       },
       role: { isPrimary: sinon.stub().returns(false) },
       bus: { publish: sinon.stub(), count: sinon.stub() },
+      exclusion: { resetFolders: sinon.stub().callsFake(async (name) => { calls.push(['reset', name]); return true; }) },
     };
     fence = proxyquire('../../ZelBack/src/services/appLifecycle/cutoffFence', {
       '../../lib/log': { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
@@ -45,6 +46,7 @@ describe('cutoffFence tests', () => {
       '../appMonitoring/syncthingFolderWrites': stubs.folderWrites,
       '../appMonitoring/peerComponent': { PeerComponent },
       './primaryRole': stubs.role,
+      './copyExclusion': stubs.exclusion,
     });
     peers = { count: 40, above: true };
     fence.start({
@@ -222,7 +224,7 @@ describe('cutoffFence tests', () => {
       expect(calls).to.deep.equal([]);
     });
 
-    it('pauses nothing once the release has taken the running holder\'s data', async () => {
+    it('pauses nothing once the release has dropped its folders', async () => {
       build();
       stubs.runtime.fencedOf.onFirstCall().resolves({ since: new Date() }).onSecondCall().resolves(null);
       stubs.folderWrites.folderConfig.resolves({ paused: false, type: 'receiveonly' });
@@ -232,6 +234,7 @@ describe('cutoffFence tests', () => {
       expect(calls.filter((c) => c[0] === 'patch')).to.deep.equal([]);
     });
 
+
     it('keeps the fence while no holder can be asked', async () => {
       build();
       stubs.runtime.fencedOf.resolves({ since: new Date() });
@@ -240,25 +243,26 @@ describe('cutoffFence tests', () => {
       expect(calls).to.deep.equal([]);
     });
 
-    it('takes the running holder\'s data and drops its own when another holder runs the app', async () => {
+    it('drops its folders, sync records and all, to take the running holder\'s data when another holder runs the app', async () => {
       build();
-      stubs.runtime.fencedOf.resolves({ since: new Date() });
+      stubs.runtime.fencedOf.onFirstCall().resolves({ since: new Date() }).onSecondCall().resolves(null);
 
       expect(await fence.gate('game', members, othersHold(PeerComponent.RUNNING))).to.equal(fence.Gate.HOLD);
       expect(calls).to.deep.equal([
-        ['type', 'fluxworld_game', 'receiveonly', { unpause: true }],
         ['clearFenced', 'game'],
+        ['reset', 'game'],
       ]);
+      expect(stubs.folderWrites.changeSyncthingFolderType.called, 'the folder only made to receive').to.equal(false);
       expect(published('fence:released')).to.deep.equal([{ appName: 'game', outcome: 'discarded' }]);
     });
 
-    it('keeps the fence when the folder cannot be made to receive', async () => {
+    it('stays fenced when its folders cannot be dropped', async () => {
       build();
       stubs.runtime.fencedOf.resolves({ since: new Date() });
-      stubs.folderWrites.changeSyncthingFolderType.resolves(false);
+      stubs.exclusion.resetFolders.resolves(false);
 
       expect(await fence.gate('game', members, othersHold(PeerComponent.RUNNING))).to.equal(fence.Gate.HOLD);
-      expect(stubs.runtime.clearFenced.called).to.equal(false);
+      expect(calls.filter((c) => c[0] === 'setFenced')).to.deep.equal([['setFenced', 'game']]);
     });
 
     it('unpauses as it was, keeping what it wrote, and is elected when no other holder runs the app', async () => {

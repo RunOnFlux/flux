@@ -12,6 +12,7 @@ const axios = require('axios');
 const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const cutoffFence = require('../../ZelBack/src/services/appLifecycle/cutoffFence');
+const copyExclusion = require('../../ZelBack/src/services/appLifecycle/copyExclusion');
 const fluxNetworkHelperModule = require('../../ZelBack/src/services/fluxNetworkHelper');
 const peerComponentModule = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const imageUpdateService = require('../../ZelBack/src/services/imageUpdateService');
@@ -89,6 +90,10 @@ describe('advancedWorkflows tests', () => {
     sinon.stub(hwRequirements, 'admitApp').resolves();
     // the node holds its peer set and fences nothing, unless a test says otherwise
     sinon.stub(cutoffFence, 'gate').resolves(cutoffFence.Gate.ELECT);
+    // a holder freed by its silence is taken out of the folders everywhere, and
+    // there are none to let back in, unless a test says otherwise
+    sinon.stub(copyExclusion, 'excludeEverywhere').resolves(true);
+    sinon.stub(copyExclusion, 'readmitPass').resolves();
   });
 
   afterEach(() => {
@@ -2951,6 +2956,39 @@ describe('advancedWorkflows tests', () => {
 
       expect(linesMatching(logInfo, 'the app is free there')).to.have.lengthOf(1);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
+    });
+
+    // A peer freed by its silence may be cut off or frozen and still writing: it is
+    // taken out of the app's folders everywhere before this node starts.
+    it('takes a silent peer it starts beside out of the app\'s folders everywhere first', async () => {
+      const appName = 'excludedpeerapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      const order = [];
+      copyExclusion.excludeEverywhere.callsFake(async (name, members, peers) => { order.push(['exclude', name, peers]); return true; });
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      peerSyncthingSays('192.168.1.90:16127', 'unknown');
+
+      await passBeyondTheWait(runPass);
+
+      expect(order).to.deep.equal([['exclude', appName, ['192.168.1.90:16127']]]);
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
+    });
+
+    it('does not start beside a silent peer it could not take out of the app\'s folders', async () => {
+      const appName = 'unexcludedpeerapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      copyExclusion.excludeEverywhere.resolves(false);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      peerSyncthingSays('192.168.1.90:16127', 'unknown');
+
+      await passBeyondTheWait(runPass);
+
+      expect(copyExclusion.excludeEverywhere.called).to.equal(true);
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
     });
 
     // A clean shutdown closes the connection too. The network gives a rebooting

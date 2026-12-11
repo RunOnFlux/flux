@@ -31,7 +31,8 @@ const { AsyncGate } = require('../utils/asyncGate');
 // {
 //   name, placedAt: Date, leaving: null | { since: Date, reason },
 //   update: { switchingFrom: null | hash, doing: null | 'switching' | 'shrinking' },
-//   fenced: null | { since: Date }, updatedAt,
+//   fenced: null | { since: Date }, excluded: [{ peer, since: Date }],
+//   folderReset: Date, updatedAt,
 //   components: {
 //     <name>: {
 //       identifier,
@@ -1444,6 +1445,82 @@ async function isFenced(identifier) {
 }
 
 /**
+ * Takes another holder out of the app's g: folders on this node: a holder judged
+ * gone when another took the app over, whose own writes, made while it was cut
+ * off or frozen, must reach no copy. It stays out until it has reset its folders
+ * since (readmitCopy). A copy already excluded keeps its time. Rejects when the
+ * write fails.
+ * @param {string} name App name.
+ * @param {string} peer The holder's socket address.
+ * @returns {Promise<void>}
+ */
+async function excludeCopy(name, peer) {
+  await upsertApp(name, [{
+    $set: {
+      name,
+      updatedAt: Date.now(),
+      excluded: {
+        $cond: [
+          { $in: [peer, { $map: { input: { $ifNull: ['$excluded', []] }, in: '$$this.peer' } }] },
+          { $ifNull: ['$excluded', []] },
+          { $concatArrays: [{ $ifNull: ['$excluded', []] }, [{ peer, since: '$$NOW' }]] },
+        ],
+      },
+    },
+  }]);
+}
+
+/**
+ * Lets an excluded holder back into the app's g: folders.
+ * @param {string} name App name.
+ * @param {string} peer The holder's socket address.
+ * @returns {Promise<void>}
+ */
+async function readmitCopy(name, peer) {
+  await dbHelper.updateOneInDatabase(
+    collection(),
+    appsRuntimeState,
+    { name },
+    { $pull: { excluded: { peer } }, $set: { updatedAt: Date.now() } },
+  );
+}
+
+/**
+ * The holders this node keeps out of the app's g: folders. Rejects when the read
+ * fails: an unread exclusion is not an absent one.
+ * @param {string} name App name.
+ * @returns {Promise<Array<{peer: string, since: Date}>>}
+ */
+async function excludedCopiesOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, excluded: 1 } });
+  return Array.isArray(doc?.excluded) ? doc.excluded : [];
+}
+
+/**
+ * Records that this node dropped its g: folders of the app and took them back as
+ * receive-only, its own sync records gone with them.
+ * @param {string} name App name.
+ * @returns {Promise<void>}
+ */
+async function recordFolderReset(name) {
+  await upsertApp(name, [{ $set: { name, updatedAt: Date.now(), folderReset: '$$NOW' } }]);
+}
+
+/**
+ * The apps whose g: folders this node has reset, and when: { name: Date }.
+ * @returns {Promise<object>}
+ */
+async function folderResets() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { folderReset: { $type: 'date' } },
+    { projection: { _id: 0, name: 1, folderReset: 1 } },
+  );
+  return Object.fromEntries(docs.map((doc) => [doc.name, doc.folderReset]));
+}
+
+/**
  * Moves each per-component document of the earlier layout onto its app's
  * document, and the earlier placement records with them.
  *
@@ -1675,6 +1752,11 @@ module.exports = {
   clearFenced,
   fencedOf,
   isFenced,
+  excludeCopy,
+  readmitCopy,
+  excludedCopiesOf,
+  recordFolderReset,
+  folderResets,
   FIELD_PATHS,
   BACKOFF_DELAYS_MS,
   STABLE_RUN_MS,

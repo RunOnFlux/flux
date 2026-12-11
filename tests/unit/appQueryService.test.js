@@ -849,6 +849,7 @@ describe('appQueryService tests', () => {
       sinon.stub(appReconciler, 'committedIdentifiers').returns([]);
       sinon.stub(appsRuntimeState, 'operatorHeldIdentifiers').resolves([]);
       sinon.stub(appsRuntimeState, 'leavingApps').resolves([]);
+      sinon.stub(appsRuntimeState, 'folderResets').resolves({});
       messageHelperStub.createDataMessage.callsFake((data) => ({ status: 'success', data }));
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
       sealWith((fields) => Promise.resolve({ ...fields, sealed: true }));
@@ -860,7 +861,7 @@ describe('appQueryService tests', () => {
       const answer = await appQueryService.heldComponentsAnswer(req, res());
 
       expect(answer).to.deep.equal({
-        status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], leaving: [], sealed: true },
+        status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], leaving: [], reset: {}, sealed: true },
       });
       sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'held', req.body);
     });
@@ -932,6 +933,19 @@ describe('appQueryService tests', () => {
       expect(first.data.leaving).to.deep.equal([]);
       expect(second.data.leaving).to.deep.equal(['Game']);
       expect(dockerServiceStub.dockerListContainers.callCount).to.equal(1);
+    });
+
+    // A holder that excluded this node lets it back in on a reset after the
+    // exclusion, so the time it reads is the one standing now.
+    it('gives when it last reset its g: folders of each app, read at every call', async () => {
+      const at = new Date('2026-12-11T17:00:00Z');
+      appsRuntimeState.folderResets.resolves({});
+      const first = await appQueryService.heldComponentsAnswer({}, res());
+      appsRuntimeState.folderResets.resolves({ Game: at });
+      const second = await appQueryService.heldComponentsAnswer({}, res());
+
+      expect(first.data.reset).to.deep.equal({});
+      expect(second.data.reset).to.deep.equal({ Game: at });
     });
 
     it('fails the answer when its leaving marks cannot be read, rather than answering it leaves nothing', async () => {

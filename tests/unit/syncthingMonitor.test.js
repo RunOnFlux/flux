@@ -135,7 +135,7 @@ const syncthingDroppedDevicesMock = {
   folderRemoved: sinon.stub().resolves(),
 };
 // Whether an unfinished restore holds a folder's component.
-const appsRuntimeStateMock = { isRestoreUnfinished: sinon.stub().resolves(false) };
+const appsRuntimeStateMock = { isRestoreUnfinished: sinon.stub().resolves(false), excludedCopiesOf: sinon.stub().resolves([]) };
 const syncthingFolderWrites = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderWrites', {
   '../appManagement/appsRuntimeState': appsRuntimeStateMock,
   './syncthingDroppedDevices': syncthingDroppedDevicesMock,
@@ -166,6 +166,7 @@ const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/sy
   '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
   './syncthingHealthMonitor': syncthingHealthMonitorMock,
   './syncthingEventsConsumer': syncthingEventsConsumerMock,
+  '../appManagement/appsRuntimeState': appsRuntimeStateMock,
 });
 
 describe('syncthingMonitor tests', () => {
@@ -174,6 +175,8 @@ describe('syncthingMonitor tests', () => {
     globalStateModule.localDatabase.open('test');
     appsRuntimeStateMock.isRestoreUnfinished.reset();
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
+    appsRuntimeStateMock.excludedCopiesOf.reset();
+    appsRuntimeStateMock.excludedCopiesOf.resolves([]);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();
     syncthingFolderStateMachineMock.healHeldSharedFolder.resolves(false);
   });
@@ -1805,6 +1808,38 @@ describe('syncthingMonitor tests', () => {
       // passed over in the loop, so there is nothing of it for the write to hold back
       const passComplete = publish.getCalls().find((c) => c.args[0] === 'syncthing:passComplete');
       expect(passComplete.args[1].heldForBusy).to.deep.equal([]);
+    });
+
+    // A holder another took the app over from shares the folder again only once it
+    // has reset it: until then nothing it wrote while gone may reach this copy.
+    it('leaves a holder this node excluded out of a g: folder\'s devices', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+      appsRuntimeStateMock.excludedCopiesOf.withArgs('testapp').resolves([{ peer: '10.0.0.2:16127', since: new Date() }]);
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const built = syncthingMonitorHelpersMock.buildDeviceConfiguration.getCalls().map((c) => c.args[0].map((l) => l.ip));
+      expect(built, 'the devices were never built').to.not.deep.equal([]);
+      expect(built[0]).to.deep.equal(['10.0.0.3:16127']);
+    });
+
+    it('holds a g: folder out of the pass when its exclusions cannot be read', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+      appsRuntimeStateMock.excludedCopiesOf.rejects(new Error('db down'));
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(syncthingMonitorHelpersMock.buildDeviceConfiguration.called).to.equal(false);
+      const put = syncthingServiceMock.adjustConfigFolders.getCalls().find((c) => c.args[0] === 'put' && Array.isArray(c.args[1]));
+      expect(put?.args[1]?.map((f) => f.id) ?? []).to.not.include('testapp');
     });
 
     it('writes the folder normally when its app is not busy', async () => {

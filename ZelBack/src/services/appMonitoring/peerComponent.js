@@ -12,6 +12,11 @@ const { silenceVerdict, SilenceVerdict } = require('./peerFolderLiveness');
 // wait before treating it as free counts from.
 const goneSince = new Map();
 
+// Per component, the peers this node last counted free by their silence alone: a
+// start that follows takes each of them out of the app's folders everywhere
+// (copyExclusion), as one may be cut off or frozen and still writing.
+const freedBySilence = new Map();
+
 /**
  * How long a peer must have been found gone before it counts as free: twice the
  * time a node takes to lose its own peer set, which is when a primary cut off
@@ -256,9 +261,12 @@ async function silentPeerState(peerSocketAddr, {
       return PeerComponent.UNKNOWN;
     }
     log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent, this node's syncthing shows its connection for ${appIds.join(', ')} gone for ${Math.round(waited / 1000)}s, and no other node asked reaches it - the app is free there`);
+    if (!freedBySilence.has(identifier)) freedBySilence.set(identifier, new Set());
+    freedBySilence.get(identifier).add(peerSocketAddr);
     return PeerComponent.NOT_RUNNING;
   }
   goneSince.delete(key);
+  freedBySilence.get(identifier)?.delete(peerSocketAddr);
   log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent for app:${appName} and ${SILENCE_REASONS[verdict]}, will not start`);
   return PeerComponent.UNKNOWN;
 }
@@ -354,5 +362,6 @@ module.exports = {
   componentStateOnOtherHolders,
   peerUndecided,
   silentPrimaryWaitMs,
-  forgetGone: () => goneSince.clear(),
+  peersFreedBySilence: (identifier) => [...(freedBySilence.get(identifier) ?? [])],
+  forgetGone: () => { goneSince.clear(); freedBySilence.clear(); },
 };
