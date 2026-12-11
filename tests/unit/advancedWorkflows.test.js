@@ -16,6 +16,8 @@ const peerIdentityService = require('../../ZelBack/src/services/peerIdentityServ
 const { authOf } = require('../../ZelBack/src/services/utils/privileges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+const stayingCopies = require('../../ZelBack/src/services/appLifecycle/stayingCopies');
+const leavingCopy = require('../../ZelBack/src/services/appLifecycle/leavingCopy');
 const { InstallOutcome } = require('../../ZelBack/src/services/utils/installOutcome');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
 const { MongoNetworkTimeoutError } = require('mongodb');
@@ -2463,49 +2465,14 @@ describe('advancedWorkflows tests', () => {
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
     });
 
-    it('does not re-elect a component this node stood down to hand its app back', async () => {
-      // THE MECHANISM. Without this exclusion the election undoes the stand-down
-      // within one cycle and every cycle after it: the component is not running
-      // here, this node's own stale primary record is cleared, no peer has taken
-      // it up yet, and the index-0 branch starts it straight back. The node then
-      // never leaves and the app is restarted every 30s forever.
-      //
-      // Stood down through the real give-up pass rather than by reaching into
-      // module state, so the two halves are proven to agree on the identifier.
-      const appName = 'standdownapp';
+    // The hold an attempt to hand the copy back puts on the component keeps it
+    // stopped; the election acting on it meanwhile would make its folder send.
+    it('does not elect a component held to be handed back', async () => {
+      const appName = 'heldbackapp';
       const componentName = 'server';
       const identifier = `${componentName}_${appName}`;
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
-
-      const generalService = require('../../ZelBack/src/services/generalService');
-      const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
-      const evacuationSafety = require('../../ZelBack/src/services/appLifecycle/appEvacuationSafety');
-      const residentialNodeDosService = require('../../ZelBack/src/services/residentialNodeDosService');
-      const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
-      const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
-
-      sinon.stub(generalService, 'checkSynced').resolves(true);
-      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-      sinon.stub(registryManager, 'getApplicationGlobalSpecifications').resolves({ name: appName, version: 8 });
-      sinon.stub(appQueryService, 'listRunningApps').resolves({ status: 'success', data: [{ Names: [`/flux${identifier}`] }] });
-      sinon.stub(residentialNodeDosService, 'isEvacuating').returns(true);
-      sinon.stub(residentialNodeDosService, 'mayEvacuateApp').returns({ ok: true, reason: 'ready' });
-      sinon.stub(registryManager, 'signedHoldersOf').resolves([]);
-      sinon.stub(residentialNodeDosService, 'noteEvacuated');
-      sinon.stub(evacuationSafety, 'canSafelyRemoveApp').resolves({
-        safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop the component first', standDown: [identifier],
-      });
-      const stopStub = sinon.stub(appReconciler, 'setControllerDesiredAndWait').resolves(true);
-      dockerActualStub.resolves({ reachable: true, indeterminate: false, running: false });
-      sinon.stub(dbHelper, 'findInDatabase').resolves([{ name: appName, instances: 3 }]);
-      // The give-up pass runs before electionFixture arms this, and a pass that
-      // cannot learn its own address returns before it reaches the safety gate.
-      fluxNetworkHelperStub.resolves('192.168.1.5:16127');
-      registryManagerStub.resolves([{ name: appName, ip: '192.168.1.5:16127', runningSince: '2026-01-01T00:00:00.000Z' }]);
-
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      sinon.assert.calledWith(stopStub, identifier);
-      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      sinon.stub(appReconciler, 'isLeavingCopy').callsFake((id) => id === identifier);
 
       const logInfo = sinon.stub(log, 'info');
       const runPass = electionFixture(appName, [], { componentName });
@@ -2515,47 +2482,15 @@ describe('advancedWorkflows tests', () => {
 
       await runPass();
 
-      expect(linesMatching(logInfo, 'standing down to be handed back')).to.have.lengthOf(1);
+      expect(linesMatching(logInfo, 'is held to be handed back')).to.have.lengthOf(1);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
     });
 
-    // A stand-down whose stop is not confirmed leaves the node a candidate: it still
-    // runs the component, and excluding it would leave the app with no electable holder.
-    it('keeps a component whose stand-down was not confirmed stopped in the election', async () => {
-      const appName = 'unconfirmedstandownapp';
+    it('elects a component no attempt holds', async () => {
+      const appName = 'notheldapp';
       const componentName = 'server';
-      const identifier = `${componentName}_${appName}`;
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
-
-      const generalService = require('../../ZelBack/src/services/generalService');
-      const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
-      const evacuationSafety = require('../../ZelBack/src/services/appLifecycle/appEvacuationSafety');
-      const residentialNodeDosService = require('../../ZelBack/src/services/residentialNodeDosService');
-      const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
-      const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
-
-      sinon.stub(generalService, 'checkSynced').resolves(true);
-      sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-      sinon.stub(registryManager, 'getApplicationGlobalSpecifications').resolves({ name: appName, version: 8 });
-      sinon.stub(appQueryService, 'listRunningApps').resolves({ status: 'success', data: [{ Names: [`/flux${identifier}`] }] });
-      sinon.stub(residentialNodeDosService, 'isEvacuating').returns(true);
-      sinon.stub(residentialNodeDosService, 'mayEvacuateApp').returns({ ok: true, reason: 'ready' });
-      sinon.stub(registryManager, 'signedHoldersOf').resolves([]);
-      sinon.stub(residentialNodeDosService, 'noteEvacuated');
-      sinon.stub(evacuationSafety, 'canSafelyRemoveApp').resolves({
-        safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop the component first', standDown: [identifier],
-      });
-      const stopStub = sinon.stub(appReconciler, 'setControllerDesiredAndWait').resolves(true);
-      dockerActualStub.resolves({ reachable: true, indeterminate: false, running: true });
-      sinon.stub(dbHelper, 'findInDatabase').resolves([{ name: appName, instances: 3 }]);
-      // The give-up pass runs before electionFixture arms this, and a pass that
-      // cannot learn its own address returns before it reaches the safety gate.
-      fluxNetworkHelperStub.resolves('192.168.1.5:16127');
-      registryManagerStub.resolves([{ name: appName, ip: '192.168.1.5:16127', runningSince: '2026-01-01T00:00:00.000Z' }]);
-
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      sinon.assert.calledWith(stopStub, identifier);
-      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      sinon.stub(appReconciler, 'isLeavingCopy').returns(false);
 
       const logInfo = sinon.stub(log, 'info');
       const runPass = electionFixture(appName, [], { componentName });
@@ -2565,7 +2500,7 @@ describe('advancedWorkflows tests', () => {
 
       await runPass();
 
-      expect(linesMatching(logInfo, 'standing down to be handed back')).to.have.lengthOf(0);
+      expect(linesMatching(logInfo, 'is held to be handed back')).to.have.lengthOf(0);
     });
 
     it('seeds a confirmed leader even when a stagger was already scheduled for it', async () => {
@@ -8912,6 +8847,12 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     const db = { db: () => ({}) };
     sinon.stub(dbHelper, 'databaseConnection').returns(db);
     sinon.stub(dbHelper, 'findInDatabase').resolves(installed('appone'));
+    // The leaving mark, and no other copy counted as staying.
+    sinon.stub(appsRuntimeState, 'setLeaving').resolves();
+    sinon.stub(appsRuntimeState, 'clearLeaving').resolves();
+    sinon.stub(appsRuntimeState, 'leavingOf').resolves(null);
+    sinon.stub(stayingCopies, 'stayingCopies').resolves({ staying: [], considered: 0, reasons: {} });
+    sinon.stub(stayingCopies, 'placedInRegion').resolves(true);
   });
 
   afterEach(() => {
@@ -9834,67 +9775,72 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     });
   });
 
-  describe('standing down to hand a g: app back', () => {
-    const dockerService = require('../../ZelBack/src/services/dockerService');
-    const STOPPED = { reachable: true, indeterminate: false, running: false };
-    let stopStub;
-    let actualStub;
+  describe('handing back an app this node is the g: primary of', () => {
+    let stopAndProve;
+    const SYNCED = { safe: true, code: 'SYNCED_ELSEWHERE', reason: 'a peer holds it' };
 
     beforeEach(() => {
-      // the reconciler's stop, which returns once its pass has run, then docker's word
-      stopStub = sinon.stub(appReconciler, 'setControllerDesiredAndWait').resolves(true);
-      actualStub = sinon.stub(appReconciler, 'dockerActual').resolves(STOPPED);
+      stopAndProve = sinon.stub(leavingCopy, 'stopAndProve').resolves({ proven: true, code: 'PROVEN', reason: 'proven' });
+      sinon.stub(leavingCopy, 'removed');
+      sinon.stub(leavingCopy, 'giveBack');
       residentialNodeDosService.isEvacuating.returns(true);
+      sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
       registryManager.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));
-      evacuationSafety.canSafelyRemoveApp.resolves({
-        safe: false,
-        code: 'STAND_DOWN_REQUIRED',
-        reason: 'stop the component first',
-        standDown: ['server_appone'],
+      evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
+        safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop the component first', standDown: ['server_appone'],
       });
+      evacuationSafety.canSafelyRemoveApp.resolves(SYNCED);
     });
 
-    it('stops the component instead of removing the app', async () => {
+    it('stops the component, proves it held elsewhere and removes the app in the same pass', async () => {
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-      sinon.assert.calledOnceWithExactly(stopStub, 'server_appone', 'stopped', 'standing down to hand the app back');
+      sinon.assert.calledOnce(stopAndProve);
+      expect(stopAndProve.firstCall.args[0].map(({ identifier }) => identifier)).to.deep.equal(['server_appone']);
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      sinon.assert.callOrder(stopAndProve, appUninstaller.removeAppLocally);
+      sinon.assert.calledOnce(leavingCopy.removed);
+      sinon.assert.notCalled(leavingCopy.giveBack);
+    });
+
+    it('asks the gate again with the stopped component as handed back', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      const again = evacuationSafety.canSafelyRemoveApp.secondCall.args[1].handedBack;
+      expect([...again]).to.deep.equal(['server_appone']);
+    });
+
+    it('removes nothing and gives the copy back when the proof fails', async () => {
+      stopAndProve.resolves({ proven: false, code: 'COPY_NOT_HELD', reason: 'no peer held it in time' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
       sinon.assert.notCalled(appUninstaller.removeAppLocally);
+      sinon.assert.calledOnce(leavingCopy.giveBack);
     });
 
-    // appReconciler takes a g: component's desired state from controllerDesired: a
-    // container stopped while that still reads 'running' is started again on the
-    // next pass, and the node, excluded from the election, never leaves.
-    it('stops it through the reconciler, never by stopping the container itself', async () => {
-      const directStop = sinon.stub(dockerService, 'appDockerStop').resolves();
+    it('stops the g: components first, then the r: and s: copies, for an app with both', async () => {
+      evacuationSafety.canSafelyRemoveApp.onSecondCall().resolves({
+        safe: false, code: 'STOP_REQUIRED', reason: 'stop the copy first', stop: [{ identifier: 'cache_appone', folderId: 'fluxcache_appone' }],
+      });
 
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-      sinon.assert.calledOnce(stopStub);
-      sinon.assert.notCalled(directStop);
-      sinon.assert.callOrder(stopStub, actualStub);
+      expect(stopAndProve.args.map(([stopping]) => stopping.map(({ identifier }) => identifier)))
+        .to.deep.equal([['server_appone'], ['cache_appone']]);
+      expect([...evacuationSafety.canSafelyRemoveApp.thirdCall.args[1].handedBack]).to.have.members(['server_appone', 'cache_appone']);
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
     });
 
-    it('does not count as a departure, so the pacing interval is not spent', async () => {
-      // noteEvacuated starts the 6h gap before the next app may go. Spending it
-      // on a pass that removed nothing would leave the node stood down and then
-      // idle for hours before it could finish leaving.
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-
-      sinon.assert.notCalled(residentialNodeDosService.noteEvacuated);
-    });
-
-    it('is one action per pass, like a removal', async () => {
+    it('acts on one app per pass', async () => {
       dbHelper.findInDatabase.resolves(installed('appone', 'apptwo', 'appthree'));
 
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-      sinon.assert.calledOnce(stopStub);
+      sinon.assert.calledOnce(stopAndProve);
     });
 
-    it('never stands down for SURPLUS, only for EVACUATION', async () => {
-      // SURPLUS picks the JUNIOR instance and the primary is the senior one, so
-      // a surplus giver-up is never the primary. Acting on the code here would
-      // stop a container for a case that cannot arise.
+    it('never stops the primary for SURPLUS: the junior copy is never the primary', async () => {
       residentialNodeDosService.isEvacuating.returns(false);
       registryManager.appLocation.resolves(
         locations('5.6.7.8:16127', '9.9.9.9:16127', '8.8.8.8:16127', LOCAL),
@@ -9902,159 +9848,52 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-      sinon.assert.notCalled(stopStub);
+      sinon.assert.notCalled(stopAndProve);
       sinon.assert.notCalled(appUninstaller.removeAppLocally);
     });
 
-    // A pass at block time `ms`, on a multiple of its period, the pass before it one turn-hour earlier.
-    const passAtMs = (ms) => ({
-      ...GIVE_UP_PASS, time: Math.floor(ms / 1000), previousTime: Math.floor(ms / 1000) - 1320,
-    });
-    const stoodDownTurn = () => residentialNodeDosService.turnOf(GIVE_UP_PASS.time * 1000);
-    const nextOwnedTurn = () => {
-      let turn = stoodDownTurn() + 1;
-      while (!residentialNodeDosService.ownsTurn(HOLDERS, OWN, turn)) turn += 1;
-      return turn;
-    };
-    const releases = (logWarn) => logWarn.getCalls()
-      .map((c) => String(c.args[0]))
-      .filter((line) => line.includes('standing for election again'));
+    it('marks the app leaving before it stops anything', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-    it('stands for election again once it has owned a whole turn since, rather than holding a stopped app forever', async () => {
-      // The state this guards against: stood down, and then unable to leave
-      // anyway because the peer that held the folder went away. A component
-      // stopped HERE and running NOWHERE is worse than the stuck-but-serving
-      // state the stand-down exists to fix, so the node stops trying to leave
-      // and stands for election again.
-      const logWarn = sinon.stub(log, 'warn');
-      evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
-        safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop first', standDown: ['server_appone'],
-      });
-      evacuationSafety.canSafelyRemoveApp.resolves({
-        safe: false, code: 'NO_SYNCED_PEER', reason: 'no connected peer holds it',
-      });
-      const { TURN_MS } = residentialNodeDosService;
+      sinon.assert.calledWith(appsRuntimeState.setLeaving, 'appone', 'EVACUATION');
+      sinon.assert.callOrder(appsRuntimeState.setLeaving, stopAndProve);
+    });
+
+    it('makes no removal when its leaving mark cannot be written', async () => {
+      appsRuntimeState.setLeaving.rejects(new Error('no primary available'));
 
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      await advancedWorkflows.checkAndRemoveApplicationInstance(passAtMs((nextOwnedTurn() + 1) * TURN_MS));
 
-      expect(releases(logWarn)).to.have.lengthOf(1);
-      expect(releases(logWarn)[0]).to.include('server_appone');
+      sinon.assert.notCalled(stopAndProve);
       sinon.assert.notCalled(appUninstaller.removeAppLocally);
-    });
-
-    it('holds the stand-down through the next turn it owns', async () => {
-      // Also the mutation guard for the test above: a release that fired before
-      // the owned turn had ended would still pass that test and not this one.
-      const logWarn = sinon.stub(log, 'warn');
-      evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
-        safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop first', standDown: ['server_appone'],
-      });
-      evacuationSafety.canSafelyRemoveApp.resolves({
-        safe: false, code: 'NO_SYNCED_PEER', reason: 'no connected peer holds it',
-      });
-      const { TURN_MS } = residentialNodeDosService;
-      const owned = nextOwnedTurn();
-
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      for (let turn = stoodDownTurn() + 1; turn <= owned; turn += 1) {
-        // eslint-disable-next-line no-await-in-loop
-        await advancedWorkflows.checkAndRemoveApplicationInstance(passAtMs((turn * TURN_MS) + (TURN_MS - 1000)));
-      }
-
-      expect(releases(logWarn)).to.have.lengthOf(0);
-    });
-
-    it('stands for election again once the node stops evacuating', async () => {
-      const logWarn = sinon.stub(log, 'warn');
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      residentialNodeDosService.isEvacuating.returns(false);
-      evacuationSafety.canSafelyRemoveApp.resolves({ safe: false, code: 'NO_SYNCED_PEER', reason: 'no connected peer holds it' });
-
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-
-      expect(releases(logWarn)).to.have.lengthOf(1);
-      expect(releases(logWarn)[0]).to.include('no longer leaving the app');
-    });
-
-    it('leaves a component it could not stop unmarked, so the next pass retries', async () => {
-      // Marking a component this node is still writing to would make it
-      // unelectable for something it is running - the worst of both states.
-      stopStub.rejects(new Error('lock store unreadable'));
-
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-
-      sinon.assert.calledTwice(stopStub);
-    });
-
-    it('does not mark a component whose stop was refused rather than thrown', async () => {
-      // THE SHAPE A LIVE NODE SEES. appDockerStop REPORTS a refusal instead of
-      // throwing one - it catches internally and answers { stopped, running,
-      // unavailable, errors } - so the catch beside it fires only on an
-      // unexpected throw. The test above passes because dockerActual throws in
-      // this environment; on a node docker answers cleanly and simply says the
-      // container is still up, no throw happens, and the component was marked on
-      // the strength of the stop having been CALLED.
-      //
-      // Marking it there excludes this node from the election for a component it
-      // is still running - precisely the state the guard's own comment says it
-      // exists to avoid - until it has owned a whole turn since.
-      actualStub.resolves({ reachable: true, indeterminate: false, running: true });
-      const logWarn = sinon.stub(log, 'warn');
-
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
-
-      // Unmarked, so the next pass tries the stop again.
-      sinon.assert.calledTwice(stopStub);
-      const stoodDown = logWarn.getCalls()
-        .map((c) => String(c.args[0]))
-        .filter((line) => line.includes('standing down as'));
-      expect(stoodDown, 'reported a stand-down for a component still running').to.have.lengthOf(0);
     });
   });
 
   // An update this node cannot hold leaves the way a misplaced app does: in
   // turn, one holder per refill, and until then it runs here as it is.
-  // A primary of a g: app this node hands back stops its component first, and
-  // stays stopped while the node is still leaving the app for that reason.
-  // `ownTurn` is a pass in a turn this node owns; `reasonGone` makes the reason
-  // no longer hold.
-  function standsDownWhileLeaving(ownTurn, reasonGone) {
+  // A primary of a g: app this node hands back stops its component, proves it
+  // held elsewhere and removes the app, in one pass of a turn it owns.
+  // `ownTurn` is a pass in a turn this node owns.
+  function handsBackAsPrimary(ownTurn) {
     describe('as the primary of a g: app', () => {
-      const STOPPED = { reachable: true, indeterminate: false, running: false };
-      let stopStub;
-      const releases = (logWarn) => logWarn.getCalls()
-        .map((c) => String(c.args[0]))
-        .filter((line) => line.includes('no longer leaving the app'));
+      let stopAndProve;
 
       beforeEach(() => {
-        stopStub = sinon.stub(appReconciler, 'setControllerDesiredAndWait').resolves(true);
-        sinon.stub(appReconciler, 'dockerActual').resolves(STOPPED);
-        evacuationSafety.canSafelyRemoveApp.resolves({
+        stopAndProve = sinon.stub(leavingCopy, 'stopAndProve').resolves({ proven: true, code: 'PROVEN', reason: 'proven' });
+        sinon.stub(leavingCopy, 'removed');
+        sinon.stub(leavingCopy, 'giveBack');
+        sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
+        evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
           safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop the component first', standDown: ['server_appone'],
         });
+        evacuationSafety.canSafelyRemoveApp.resolves({ safe: true, code: 'SYNCED_ELSEWHERE', reason: 'a peer holds it' });
       });
 
-      it('stops its component instead of removing the app', async () => {
+      it('stops its component, proves it held elsewhere and removes the app in the same pass', async () => {
         await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
 
-        sinon.assert.calledOnceWithExactly(stopStub, 'server_appone', 'stopped', 'standing down to hand the app back');
-        sinon.assert.notCalled(appUninstaller.removeAppLocally);
-      });
-
-      it('holds the stand-down while it is still leaving, and releases it once it is not', async () => {
-        const logWarn = sinon.stub(log, 'warn');
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-        evacuationSafety.canSafelyRemoveApp.resolves({ safe: false, code: 'NO_SYNCED_PEER', reason: 'no connected peer holds it' });
-
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-        expect(releases(logWarn), 'released while still leaving').to.have.lengthOf(0);
-
-        reasonGone();
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-        expect(releases(logWarn), 'released once no longer leaving').to.have.lengthOf(1);
+        sinon.assert.calledOnce(stopAndProve);
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
       });
     });
   }
@@ -10152,7 +9991,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       expect(decision).to.include({ giveUp: false, reason: advancedWorkflows.GiveUpReason.OUTGROWN, code: 'ABOVE_INSTANCE_COUNT' });
     });
 
-    standsDownWhileLeaving(() => ownTurn(), () => shortfall.resolves(null));
+    handsBackAsPrimary(() => ownTurn());
   });
 
   // An update asking for a kind of node this one is not leaves the same way.
@@ -10330,7 +10169,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       expect(decision).to.include({ giveUp: false, reason: advancedWorkflows.GiveUpReason.UNSUITED, code: 'ABOVE_INSTANCE_COUNT' });
     });
 
-    standsDownWhileLeaving(() => ownTurn(), () => unsuited.resolves(null));
+    handsBackAsPrimary(() => ownTurn());
   });
 
   describe('leaving an app whose geolocation no longer admits this node', () => {
@@ -10353,10 +10192,6 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     };
     // Its pass before falls in the same turn.
     const ownTurn = () => passInto(turnOwnedBy(OWN_KEY), 2 * PASS_S);
-    const releases = (published) => published.getCalls()
-      .filter((call) => call.args[0] === 'giveUp:standDownReleased')
-      .map((call) => call.args[1]);
-
     beforeEach(() => {
       registryManager.appLocation.resolves(locations('5.6.7.8:16127', '9.9.9.9:16127', LOCAL));
       registryManager.getApplicationGlobalSpecifications.resolves({
@@ -10464,81 +10299,138 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       sinon.assert.notCalled(residentialNodeDosService.noteEvacuated);
     });
 
-    describe('a misplaced primary', () => {
-      let stop;
+    describe('a misplaced copy of an app with synced data', () => {
+      const SYNCED_SPEC = {
+        name: 'appone', version: 8, instances: 3, geolocation: ['acEU_GB'], compose: [{ name: 'server', containerData: 'g:/data' }],
+      };
+      // A pass in a turn another holder owns: a copy leaving by the count waits
+      // for no turn.
+      const othersTurn = () => passInto(turnOwnedBy('key-b'), 2 * PASS_S);
+      const stays = (...addresses) => stayingCopies.stayingCopies.resolves({ staying: addresses, considered: addresses.length, reasons: {} });
 
       beforeEach(() => {
-        stop = sinon.stub(appReconciler, 'setControllerDesiredAndWait').resolves(true);
-        sinon.stub(appReconciler, 'dockerActual').resolves({ reachable: true, indeterminate: false, running: false });
-        evacuationSafety.canSafelyRemoveApp.resolves({
-          safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop first', standDown: ['server_appone'],
-        });
+        registryManager.getApplicationGlobalSpecifications.resolves(SYNCED_SPEC);
       });
 
-      it('stands down instead of removing the app', async () => {
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+      it('leaves in any holder\'s turn once a copy in the region stays (strict)', async () => {
+        stays('5.6.7.8:16127');
 
-        sinon.assert.calledOnceWithExactly(stop, 'server_appone', 'stopped', 'standing down to hand the app back');
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      });
+
+      it('stays while no copy in the region stays, and says why', async () => {
+        const published = sinon.spy(fluxEventBus, 'publish');
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+        const considered = published.getCalls().find((call) => call.args[0] === 'giveUp:considered').args[1];
+        expect(considered).to.include({ giveUp: false, reason: 'MISPLACED', code: 'AWAITING_STAYING_COPIES' });
+      });
+
+      it('marks itself leaving before it counts the copies that stay', async () => {
+        stays('5.6.7.8:16127');
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        sinon.assert.calledWith(appsRuntimeState.setLeaving, 'appone', 'MISPLACED');
+        sinon.assert.callOrder(appsRuntimeState.setLeaving, stayingCopies.stayingCopies);
+      });
+
+      it('counts nothing and removes nothing when its mark cannot be written', async () => {
+        stays('5.6.7.8:16127');
+        appsRuntimeState.setLeaving.rejects(new Error('no primary available'));
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        sinon.assert.notCalled(stayingCopies.stayingCopies);
         sinon.assert.notCalled(appUninstaller.removeAppLocally);
       });
 
-      it('stands for election again once the app is no longer misplaced', async () => {
-        const published = sinon.spy(fluxEventBus, 'publish');
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+      it('needs the instance count to stay in keep', async () => {
+        registryManager.getApplicationGlobalSpecifications.resolves({ ...SYNCED_SPEC, description: 'geolocationMode:keep' });
+        stays('5.6.7.8:16127', '9.9.9.9:16127');
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
+
+        stays('5.6.7.8:16127', '9.9.9.9:16127', '8.8.8.8:16127');
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      });
+
+      it('as the primary, stops its component, proves it held elsewhere and removes in the same pass', async () => {
+        stays('5.6.7.8:16127');
+        const stopAndProve = sinon.stub(leavingCopy, 'stopAndProve').resolves({ proven: true, code: 'PROVEN', reason: 'proven' });
+        sinon.stub(leavingCopy, 'removed');
+        sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
+        evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
+          safe: false, code: 'STAND_DOWN_REQUIRED', reason: 'stop first', standDown: ['server_appone'],
+        });
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
+
+        sinon.assert.calledOnce(stopAndProve);
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      });
+
+      it('ends its mark once the table places it in the region again', async () => {
+        appsRuntimeState.leavingOf.resolves({ since: new Date(), reason: 'MISPLACED' });
         geolocationVerdict.resolves({ verdict: hwRequirements.GeoVerdict.PASS, source: null, reason: null });
 
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
 
-        expect(releases(published)).to.deep.equal([{ identifier: 'server_appone', reason: 'NOT_LEAVING' }]);
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.clearLeaving, 'appone');
       });
 
-      [
-        ['the read fails', () => geolocationVerdict.rejects(new Error('database busy'))],
-        ['the specification cannot be read', () => registryManager.getApplicationGlobalSpecifications.resolves(null)],
-        ['the region is unproven', () => geolocationVerdict.resolves({ verdict: hwRequirements.GeoVerdict.UNKNOWN, source: null, reason: 'not set' })],
-      ].forEach(([name, arrange]) => {
-        it(`stays stood down when ${name}`, async () => {
-          const published = sinon.spy(fluxEventBus, 'publish');
-          await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-          arrange();
-
-          await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-
-          expect(releases(published)).to.deep.equal([]);
-          sinon.assert.calledOnce(stop);
-        });
-      });
-
-      it('leaves on the owned turn however long the placement stays unread', async () => {
-        const published = sinon.spy(fluxEventBus, 'publish');
-        const stoodDown = turnOwnedBy(OWN_KEY);
-        await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(stoodDown, 2 * PASS_S));
+      it('keeps its mark while its placement cannot be read', async () => {
+        appsRuntimeState.leavingOf.resolves({ since: new Date(), reason: 'MISPLACED' });
         geolocationVerdict.rejects(new Error('database busy'));
-        let owned = stoodDown + 1;
-        while (!handbackTurns.ownsTurn(HOLDERS, OWN, owned)) owned += 1;
 
-        await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(owned + 1, 2 * PASS_S));
+        await advancedWorkflows.checkAndRemoveApplicationInstance(othersTurn());
 
-        expect(releases(published)).to.deep.equal([{ identifier: 'server_appone', reason: 'OWNED_TURN_PASSED' }]);
+        sinon.assert.notCalled(appsRuntimeState.clearLeaving);
+      });
+    });
+
+    describe('a misplaced copy of a keep app with no synced data', () => {
+      it('leaves by the count, not the turn', async () => {
+        registryManager.getApplicationGlobalSpecifications.resolves({
+          name: 'appone', version: 8, instances: 3, geolocation: ['acEU_GB'], description: 'geolocationMode:keep',
+        });
+        stayingCopies.stayingCopies.resolves({ staying: ['5.6.7.8:16127', '9.9.9.9:16127', '8.8.8.8:16127'], considered: 3, reasons: {} });
+
+        await advancedWorkflows.checkAndRemoveApplicationInstance(passInto(turnOwnedBy('key-b'), 2 * PASS_S));
+
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+      });
+    });
+
+    describe('a surplus copy in the region of an app with a geolocation', () => {
+      beforeEach(() => {
+        geolocationVerdict.resolves({ verdict: hwRequirements.GeoVerdict.PASS, source: null, reason: null });
+        registryManager.appLocation.resolves(locations('5.6.7.8:16127', '9.9.9.9:16127', '8.8.8.8:16127', '7.7.7.7:16127', LOCAL));
       });
 
-      it('stands for election again on the table no longer placing it wrong, whatever its own report', async () => {
-        const published = sinon.spy(fluxEventBus, 'publish');
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-        geolocationVerdict.resolves({ verdict: hwRequirements.GeoVerdict.FAIL, source: hwRequirements.GeoSource.SELF, reason: 'report' });
+      it('counts only the copies the region holds, so a copy outside it makes no surplus', async () => {
+        stayingCopies.placedInRegion.callsFake(async (ip) => ip !== '7.7.7.7:16127' && ip !== '8.8.8.8:16127');
 
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+        await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
-        expect(releases(published)).to.deep.equal([{ identifier: 'server_appone', reason: 'NOT_LEAVING' }]);
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
       });
 
-      it('stays stood down while the app is still misplaced', async () => {
-        const published = sinon.spy(fluxEventBus, 'publish');
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+      it('leaves only while the instance count of other copies in the region stays', async () => {
+        stayingCopies.stayingCopies.resolves({ staying: ['5.6.7.8:16127', '9.9.9.9:16127'], considered: 4, reasons: {} });
+        await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+        sinon.assert.notCalled(appUninstaller.removeAppLocally);
 
-        await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
-
-        expect(releases(published)).to.deep.equal([]);
+        stayingCopies.stayingCopies.resolves({ staying: ['5.6.7.8:16127', '9.9.9.9:16127', '8.8.8.8:16127'], considered: 4, reasons: {} });
+        await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+        sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+        sinon.assert.calledWith(appsRuntimeState.setLeaving, 'appone', 'SURPLUS');
       });
     });
   });

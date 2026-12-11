@@ -63,6 +63,8 @@ const syncthingServiceModule = require('../syncthingService');
 const registryManagerModule = require('../appDatabase/registryManager');
 const { getContainerDataFlags, requiresSyncing } = require('../appMonitoring/syncthingMonitorHelpers');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const geolocationMode = require('../appPlacement/geolocationMode');
+const stayingCopies = require('./stayingCopies');
 const { stopAppMonitoring } = require('../appManagement/appInspector');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const globalState = require('../utils/globalState');
@@ -120,38 +122,6 @@ const giveUpRefusals = new Map();
 // and gone, short enough to still be the same day.
 const REFUSALS_BEFORE_ESCALATING = 12;
 
-// Components this node has stopped in order to hand their app back, mapped to
-// the turn it stood down in. An evacuating node that is the elected primary
-// cannot leave while it is the one writing to the volume, so it stops writing
-// on one pass of a turn it owns and removes on a later pass of a turn it owns,
-// by which time the ordinary election has given the role to a peer. Every pass
-// is judged against the turn, so the removal can land in no other holder's turn.
-//
-// THIS IS ALSO WHAT KEEPS THE COMPONENT STOPPED. masterSlaveApps runs every
-// 30s and would otherwise see the component not running here, clear this node's
-// own stale primary record, find no peer running it yet, and start it straight
-// back up - undoing the stand-down within one election cycle, every cycle. It
-// is read there as a "not a candidate right now" filter, which is the whole
-// mechanism: no new wire state, no negotiation, just this node declining to
-// stand for an office it is trying to leave.
-//
-// A stood-down component is released, and this node becomes electable again,
-// once it has owned a whole turn since standing down without the app leaving,
-// or once the node stops evacuating. The alternative is an app
-// that is stopped here AND not running anywhere else, which is worse than the
-// stuck-but-serving state the stand-down exists to fix. On release the entry is
-// simply dropped: masterSlaveApps then clears this node's stale primary record
-// and the normal paths restart the component wherever it belongs.
-const standingDown = new Map();
-
-/**
- * The app a stood-down component identifier belongs to.
- * @param {string} identifier `component_app`, or the app name for a single-component app.
- * @returns {string}
- */
-function standDownOwner(identifier) {
-  return identifier.includes('_') ? identifier.slice(identifier.indexOf('_') + 1) : identifier;
-}
 // Ten election cycles. Derived from the election's own cadence rather than
 // written as its own number, so it stays in the same proportion to the pass
 // that refreshes it at every scale - the harness compresses masterSlaveApps by
@@ -3452,6 +3422,17 @@ async function peerRunning(locations, localSocketAddr, ctx) {
 }
 
 /**
+ * The locations this node's location table places in an app's region.
+ * @param {Array<{ip: string}>} locations
+ * @param {Array<string>} geolocation The app's geolocation entries.
+ * @returns {Promise<Array<{ip: string}>>}
+ */
+async function inRegionLocations(locations, geolocation) {
+  const placed = await Promise.all(locations.map((location) => stayingCopies.placedInRegion(location.ip, geolocation)));
+  return locations.filter((_location, index) => placed[index]);
+}
+
+/**
  * Why this node gives up an app; reasonToGiveUpApp names one. The values are
  * published and logged as they are.
  */
@@ -3527,6 +3508,9 @@ async function unrunnableImageNow(appName, unrunnable) {
  * @param {{timeMs: number, previousTimeMs: number}} deps.turn.pass
  * @param {object|null} [deps.misplaced] The app's geolocation verdict when it
  *   is a FAIL on the location table's word, otherwise null.
+ * @param {function(string): Promise<{staying: string[], needed: number}>} [deps.leaveByCount]
+ *   Marks this node leaving the app for a reason and counts the other copies
+ *   that stay; given for an app whose misplaced holders leave by the count.
  * @param {string|null} [deps.outgrown] Why this node cannot hold the app at its
  *   registered specification, otherwise null.
  * @param {string|null} [deps.unsuited] Why this node is not the kind of node the
@@ -3637,12 +3621,29 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
     };
   }
 
-  // Misplaced holders leave one per refill, never all at once. A departure takes
-  // the app below its instance count, and every other misplaced holder waits
-  // until a correctly placed node has taken the gap. With nowhere correctly
-  // placed to go, the gap stays open and the rest stay where they are: an app
-  // running outside its geolocation keeps its data and keeps serving, which is
-  // better than an app that has neither.
+  // A misplaced holder of an app with synced data, or of a keep or loose app,
+  // leaves once enough other copies stay (geolocationMode): it has marked itself
+  // leaving, and deps.leaveByCount counts the copies that stay - one for strict,
+  // the instance count for keep and loose. With too few, it stays where it is:
+  // an app running outside its geolocation keeps its data and keeps serving.
+  //
+  // A strict app with no synced data hands its misplaced holders back one per
+  // turn, and the region refills after each.
+  if (deps.misplaced && deps.leaveByCount) {
+    const detail = `the location table places this node outside the app's geolocation (${deps.misplaced.reason})`;
+    const { staying, needed } = await deps.leaveByCount(GiveUpReason.MISPLACED);
+    if (staying.length >= needed) {
+      return {
+        giveUp: true, reason: GiveUpReason.MISPLACED, detail: `${detail}; ${staying.length} other copies stay, ${needed} needed`,
+      };
+    }
+    return {
+      giveUp: false,
+      reason: GiveUpReason.MISPLACED,
+      code: 'AWAITING_STAYING_COPIES',
+      detail: `${detail}; ${staying.length} other copies stay, ${needed} needed`,
+    };
+  }
   if (deps.misplaced) {
     const verdict = handbackTurns.mayHandBack(
       deps.turn.holders,
@@ -3868,6 +3869,7 @@ async function checkAndRemoveApplicationInstance({
         const geo = await hwRequirements.appGeolocationVerdict(spec);
         const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
         return {
+          spec,
           misplaced: onTable ? geo : null,
           ...await readUnfit(appName, spec),
           unread: geo.verdict === hwRequirements.GeoVerdict.UNKNOWN,
@@ -3885,28 +3887,6 @@ async function checkAndRemoveApplicationInstance({
       if (!placementByApp.has(appName)) placementByApp.set(appName, await readPlacement(appName));
       return placementByApp.get(appName);
     };
-    // A stand-down for an app that left by any route has nothing left to hold,
-    // and one for an app this node is no longer leaving has nothing left to
-    // wait for. Released here, before the pass acts on any app, so a stopped
-    // component is not held a pass longer by an action on another.
-    // eslint-disable-next-line no-restricted-syntax
-    for (const identifier of standingDown.keys()) {
-      const appName = standDownOwner(identifier);
-      const held = heldNames.has(appName);
-      // eslint-disable-next-line no-await-in-loop
-      const placement = held ? await placementOf(appName) : null;
-      // A placement that could not be read says nothing has changed: only an answer ends
-      // a leave, and the owned turn below ends it for good.
-      const stillLeaving = held && (evacuating || placement.misplaced !== null || placement.outgrown !== null
-        || placement.unsuited !== null || placement.unread);
-      if (!held) {
-        standingDown.delete(identifier);
-      } else if (!stillLeaving) {
-        standingDown.delete(identifier);
-        log.warn(`${identifier} stood down on a node no longer leaving the app; standing for election again`);
-        fluxEventBus.publish('giveUp:standDownReleased', { identifier, reason: 'NOT_LEAVING' });
-      }
-    }
     const pass = { timeMs: time * 1000, previousTimeMs: previousTime * 1000 };
     const currentTurn = residentialNodeDosService.turnOf(pass.timeMs);
     // Read once, and only by a pass that has an app to hand back.
@@ -3918,11 +3898,10 @@ async function checkAndRemoveApplicationInstance({
       const runningAppList = await registryManager.appLocation(installedApp.name);
       // eslint-disable-next-line no-await-in-loop
       const {
-        misplaced, outgrown, unsuited, unrunnable,
+        spec, misplaced, outgrown, unsuited, unrunnable, unread,
       } = await placementOf(installedApp.name);
       const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
-      const stoodDownHere = [...standingDown.keys()].some((identifier) => standDownOwner(identifier) === installedApp.name);
-      if ((leaving || stoodDownHere) && own === null) {
+      if (leaving && own === null) {
         // eslint-disable-next-line no-await-in-loop
         const [collateral, key] = await Promise.all([
           generalService.obtainNodeCollateralInformation().catch(() => null),
@@ -3930,15 +3909,10 @@ async function checkAndRemoveApplicationInstance({
         ]);
         own = { collateral: collateralOutpoint(collateral), key };
       }
-      const holders = leaving || stoodDownHere
+      const holders = leaving
         // eslint-disable-next-line no-await-in-loop
         ? await registryManager.signedHoldersOf(installedApp.name, pass.timeMs, networkStateService.getFluxnodeBySocketAddress)
         : [];
-      // A stood-down component that has owned a whole turn since, without the
-      // app leaving, is released. A component stopped here and running nowhere
-      // is a worse state than the one the stand-down exists to fix, so the node
-      // gives up leaving and stands for election again rather than holding a
-      // stopped app indefinitely.
       if (leaving) {
         // What this node judged the turn on, so nodes judging one pass can be
         // compared.
@@ -3951,23 +3925,37 @@ async function checkAndRemoveApplicationInstance({
           holders: holders.map((holder) => holder.collateral),
         });
       }
-      // eslint-disable-next-line no-restricted-syntax
-      for (const [identifier, stoodDownTurn] of standingDown) {
-        if (standDownOwner(identifier) === installedApp.name
-          && residentialNodeDosService.ownedTurnSince(holders, own, stoodDownTurn, currentTurn)) {
-          standingDown.delete(identifier);
-          log.warn(`${identifier} stood down and owned a turn since without being able to leave; standing for election again`);
-          fluxEventBus.publish('giveUp:standDownReleased', { identifier, reason: 'OWNED_TURN_PASSED' });
-        }
-      }
+      // How this app holds its region, and what a copy leaving it counts.
+      const mode = geolocationMode.geolocationModeOf(spec);
+      const restricted = Array.isArray(spec?.geolocation) && spec.geolocation.length > 0;
+      const holdsSyncedData = spec ? evacuationSafety.syncedComponents(spec).length > 0 : false;
+      const minInstances = installedApp.instances || config.fluxapps.minimumInstances;
+      // Marks this node leaving the app, then counts the other copies that stay:
+      // marked first, so a copy counting at the same moment does not count this one.
+      const leaveByCount = async (reason) => {
+        await appsRuntimeState.setLeaving(installedApp.name, reason);
+        const counted = await stayingCopies.stayingCopies(spec, localSocketAddr, { shuttingDownDevices });
+        const needed = geolocationMode.keepsCount(mode) || reason === GiveUpReason.SURPLUS ? minInstances : 1;
+        fluxEventBus.publish('giveUp:counted', {
+          appName: installedApp.name, reason, mode, needed, staying: counted.staying, passedOver: counted.reasons,
+        });
+        return { staying: counted.staying, needed };
+      };
+      const misplacedByCount = misplaced !== null && spec && (holdsSyncedData || geolocationMode.keepsCount(mode));
+      // For an app with a geolocation, the surplus is of copies the region holds:
+      // a copy outside it is the hand-back's, and the copy that came in to replace
+      // it is not spare.
       // eslint-disable-next-line no-await-in-loop
-      const decision = await reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, {
+      const surplusList = restricted && spec ? await inRegionLocations(runningAppList, spec.geolocation) : runningAppList;
+      // eslint-disable-next-line no-await-in-loop
+      const decision = await reasonToGiveUpApp(installedApp, surplusList, localSocketAddr, {
         isComponentRunningLocally,
         liveness,
         turn: { holders, own, pass },
         misplaced,
         outgrown,
         unsuited,
+        leaveByCount: misplacedByCount ? leaveByCount : null,
       });
       // Every pass reports what it decided about every app it holds. Without
       // this the pass is invisible: it logs nothing at all when it has nothing
@@ -3980,6 +3968,39 @@ async function checkAndRemoveApplicationInstance({
         code: decision.code,
         detail: decision.detail,
       });
+      // The leaving mark follows the decision: set for every app this node is
+      // handing back, whether or not it may leave yet, so no copy counts this one
+      // as staying; ended once the node holds the app again, which a placement it
+      // could not read does not show. A copy leaving by the count set it before it
+      // counted. A removal the mark does not cover is not made.
+      const wantsToLeave = HANDED_BACK.has(decision.reason)
+        || (decision.reason === GiveUpReason.SURPLUS && decision.giveUp);
+      try {
+        if (wantsToLeave) {
+          // eslint-disable-next-line no-await-in-loop
+          await appsRuntimeState.setLeaving(installedApp.name, decision.reason);
+          // eslint-disable-next-line no-await-in-loop
+        } else if (!unread && await appsRuntimeState.leavingOf(installedApp.name)) {
+          // eslint-disable-next-line no-await-in-loop
+          await appsRuntimeState.clearLeaving(installedApp.name);
+          fluxEventBus.publish('giveUp:leavingCleared', { appName: installedApp.name });
+        }
+      } catch (error) {
+        log.warn(`${installedApp.name}: its leaving mark could not be read or written: ${error.message}`);
+        // eslint-disable-next-line no-continue
+        if (wantsToLeave) continue;
+      }
+      // A surplus copy of an app with a geolocation leaves only while the region
+      // holds the instance count without it.
+      if (decision.giveUp && decision.reason === GiveUpReason.SURPLUS && restricted && spec) {
+        // eslint-disable-next-line no-await-in-loop
+        const { staying, needed } = await leaveByCount(GiveUpReason.SURPLUS);
+        if (staying.length < needed) {
+          log.info(`${installedApp.name} not trimmed yet: ${staying.length} other copies in its region stay, ${needed} needed`);
+          // eslint-disable-next-line no-continue
+          continue;
+        }
+      }
       if (!decision.giveUp) {
         if (HANDED_BACK.has(decision.reason)) {
           // A node held below the instance count WANTS to leave and cannot, and
@@ -4053,69 +4074,46 @@ async function checkAndRemoveApplicationInstance({
         });
         let safety = await askSafety();
         reportSafety(safety);
-        if (safety.code === 'STOP_REQUIRED') {
-          // The attempt, and the gate again on what it leaves: the count, a peer that has
-          // since announced its shutdown and a backup are all a moment old by then.
-          attempted = safety.stop;
+        // A copy that can write is stopped, scanned and proven held elsewhere before
+        // it is removed, in this pass: the copies of r: and s: components
+        // (STOP_REQUIRED), and the g: components of an app being handed back when
+        // this node is their primary (STAND_DOWN_REQUIRED). The election gives a g:
+        // component to a peer once this copy is gone; the leaving hold keeps the
+        // election from starting it here meanwhile. An app with both is two
+        // attempts, its g: components first, as the gate asks for them. Then the
+        // gate again on what the attempts leave: the count, a peer that has since
+        // announced its shutdown and a backup are all a moment old by then.
+        const syncedByIdentifier = new Map((spec ? evacuationSafety.syncedComponents(spec) : [])
+          .map((component) => [component.identifier, component]));
+        for (let round = 0; round < 2; round += 1) {
+          let stopping = null;
+          if (safety.code === 'STOP_REQUIRED') stopping = safety.stop;
+          if (safety.code === 'STAND_DOWN_REQUIRED' && HANDED_BACK.has(decision.reason)) {
+            stopping = safety.standDown.map((identifier) => syncedByIdentifier.get(identifier)
+              ?? { identifier, folderId: dockerService.getAppIdentifier(identifier), unsyncedSubdirs: [] });
+          }
+          if (!stopping) break;
+          attempted = [...(attempted || []), ...stopping];
+          // eslint-disable-next-line no-await-in-loop
           const exclude = await shuttingDownDevices();
-          const attempt = await leavingCopy.stopAndProve(attempted, async ({ folderId, unsyncedSubdirs }) => (
+          // eslint-disable-next-line no-await-in-loop
+          const attempt = await leavingCopy.stopAndProve(stopping, async ({ folderId, unsyncedSubdirs }) => (
             Boolean(await syncthingFolderStateMachine.findSyncedPeer(folderId, { exclude }))
             || syncthingFolderStateMachine.folderHoldsNothing(folderId, unsyncedSubdirs)
           ));
           fluxEventBus.publish('giveUp:attempt', {
-            appName: installedApp.name, reason: decision.reason, proven: attempt.proven, code: attempt.code, detail: attempt.reason,
+            appName: installedApp.name,
+            reason: decision.reason,
+            components: stopping.map(({ identifier }) => identifier),
+            proven: attempt.proven,
+            code: attempt.code,
+            detail: attempt.reason,
           });
           safety = attempt.proven
+            // eslint-disable-next-line no-await-in-loop
             ? await askSafety(new Set(attempted.map(({ identifier }) => identifier)))
             : { safe: false, code: attempt.code, reason: attempt.reason };
           reportSafety(safety);
-        }
-        if (safety.code === 'STAND_DOWN_REQUIRED' && HANDED_BACK.has(decision.reason)) {
-          // Every other condition has already passed - a connected peer holds each
-          // synced folder in full, and the app is at strength - so the only thing
-          // between this node and leaving is that it is the one writing. Stop
-          // writing. The election hands the role to a peer within a cycle or two,
-          // and the next pass finds the component not running here, re-proves the
-          // peer is complete with nothing left to write, and removes.
-          //
-          // Handed-back reasons only. SURPLUS picks the JUNIOR instance and
-          // the primary is the senior one, so a surplus giver-up is never the
-          // primary; wiring this there would stop a container for a case that
-          // cannot arise.
-          // eslint-disable-next-line no-restricted-syntax
-          for (const identifier of safety.standDown) {
-            // Marked before anything changes, so an election pass that reaches the
-            // component from here on leaves it alone (masterSlaveApps), and unmarked
-            // unless it is confirmed stopped: a component this node still runs is
-            // one it must stay electable for, and the next pass tries again.
-            standingDown.set(identifier, currentTurn);
-            try {
-              // The stop is the reconciler's, the container's only actuator, and
-              // returns once its pass has run. The folder keeps sending until the
-              // syncthing pass finds this node no longer holds the component and
-              // makes it receive scanned first (primaryRole.holdAsStandby), so what
-              // was written here before the stop reaches the peer that takes over.
-              // eslint-disable-next-line no-await-in-loop
-              await appReconciler.setControllerDesiredAndWait(identifier, 'stopped', 'standing down to hand the app back');
-              // eslint-disable-next-line no-await-in-loop
-              const actual = await appReconciler.dockerActual(identifier);
-              if (!actual.reachable || actual.indeterminate || actual.running) {
-                standingDown.delete(identifier);
-                log.error(`${installedApp.name}: could not stand down ${identifier}: it is not confirmed stopped`);
-              } else {
-                log.warn(`${installedApp.name}: standing down as ${identifier}'s primary so the app can be handed back`);
-              }
-            } catch (error) {
-              standingDown.delete(identifier);
-              log.error(`${installedApp.name}: could not stand down ${identifier}: ${error.message}`);
-            }
-          }
-          fluxEventBus.publish('giveUp:standDown', {
-            appName: installedApp.name,
-            components: safety.standDown,
-          });
-          // One action per pass, exactly as a removal is.
-          return ACTED;
         }
         if (!safety.safe) {
           const refusals = (giveUpRefusals.get(installedApp.name) ?? 0) + 1;
@@ -5308,16 +5306,15 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
         // counts 'started', so passes counted from an event with no new start
         // is a decision not to start, taken that many times.
         fluxEventBus.count('masterSlave:decision', identifier, 'evaluated');
-        // This node stopped the app in order to hand it back, so it is not a
-        // candidate. Without this the election restores it within one cycle: the
-        // components are not running here, this node's own stale primary record
-        // is cleared below, no peer has picked it up yet, and the index-0 branch
-        // starts it again - every 30s, forever. Checked in the same place and for
-        // the same reason as operator-stopped, which is the other way a
-        // component this node holds is deliberately not running.
-        const handedBack = members.find((member) => standingDown.has(member.identifier));
+        // This node is proving a copy of the app held elsewhere in order to hand
+        // it back (leavingCopy), so it is not a candidate: the hold keeps the
+        // component stopped, and an election acting on it meanwhile would make its
+        // folder send again. Checked in the same place and for the same reason as
+        // operator-stopped, the other way a component this node holds is
+        // deliberately not running.
+        const handedBack = members.find((member) => appReconciler.isLeavingCopy(member.identifier));
         if (handedBack) {
-          log.info(`masterSlaveApps: ${handedBack.identifier} is standing down to be handed back - excluded from primary election`);
+          log.info(`masterSlaveApps: ${handedBack.identifier} is held to be handed back - excluded from primary election`);
           // eslint-disable-next-line no-continue
           continue;
         }
