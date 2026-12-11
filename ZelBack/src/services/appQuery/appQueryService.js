@@ -502,8 +502,12 @@ const HELD_FOR_PEERS_TTL_MS = 1000;
 let heldForPeers = null;
 
 /**
- * heldComponents as a peer asks it: `{ held, decided }` (see holdingsAccount),
- * signed over the challenge the request body carries.
+ * heldComponents as a peer asks it: `{ held, decided, leaving }`, signed over the
+ * challenge the request body carries. `held` and `decided` are holdingsAccount's;
+ * `leaving` names the apps this node is handing back (appsRuntimeState.setLeaving),
+ * read at every call: a copy counting the copies that stay sets its own mark
+ * before it asks, and an answer older than the mark it is asked about would let
+ * two copies each rely on the other.
  *
  * @param {object} req Request.
  * @param {object} res Response.
@@ -521,7 +525,8 @@ async function heldComponentsAnswer(req, res) {
       if (!account) return res.json(notKnownYet());
       heldForPeers = { ...account, at: now };
     }
-    return res.json(messageHelper.createDataMessage(await seal({ held: heldForPeers.held, decided: heldForPeers.decided })));
+    const leaving = await appsRuntimeState.leavingApps();
+    return res.json(messageHelper.createDataMessage(await seal({ held: heldForPeers.held, decided: heldForPeers.decided, leaving })));
   } catch (error) {
     log.error(error);
     return res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));
