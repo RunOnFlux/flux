@@ -83,7 +83,8 @@ export async function buildSeedableApp({
   // The owner's geolocation, in the spec's own vocabulary ('acEU_DE',
   // 'a!cEU_FR'). Set here for the same reason as `nodes`: it is signed.
   geolocation = [],
-  // The app's description: signed, and where an app asks for some behaviours (`quorum:true`).
+  // The app's description: signed, and where an app asks for some behaviours (`quorum:true`,
+  // `geolocationMode:keep`).
   description = null,
 }) {
   const appOwner = owner ?? ownerKey.zelid;

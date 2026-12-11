@@ -1,14 +1,19 @@
 /*
- * A primary the table moves stops writing, a holder takes the app over with everything
- * the primary wrote, and the node leaves on a later turn, with a free correctly placed
- * node taking the gap. Three holders of a g: app wanting three, on four nodes, all in DE
- * until the table moves the primary.
+ * A primary the table moves out of its app's region stops writing, hands everything it
+ * wrote to a holder, and leaves - in one pass, whichever holder owns the turn - while a
+ * free correctly placed node takes the gap. Three holders of a strict g: app wanting
+ * three, on four nodes, all in DE until the table moves the primary to FR.
+ *
+ * Strict and synced: the moved copy leaves once a copy its region holds stays and holds
+ * the data, and the other two holders do. It leaves by its own pass, not a turn of its
+ * own, so the case drives a turn one of the other holders owns, and only two passes of
+ * it.
  *
  * Real syncthing, because the property is that the final save, made by the stop itself,
  * reaches the node that takes over. The app writes one on SIGTERM.
  *
- * Not here: a primary whose peers cannot take over, and a placement that cannot be read.
- * Those are unit-tested.
+ * Not here: a primary whose peers cannot take the data, and a placement that cannot be
+ * read. Those are unit-tested.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -22,14 +27,13 @@ import {
 } from '../framework/reconciler-suite.js';
 import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { harnessNow } from '../framework/harness-clock.js';
+import { toTurnOwnedBy } from '../framework/app-turns.js';
 import { followPrimary, getFdmState, resetFdm } from '../framework/fdm-control.js';
 import { getFolderConfig, isDaemonUp, readPath } from '../framework/syncthing-real.js';
-import { allowFromNow } from '../framework/time-budget.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PASS_PERIOD_BLOCKS, PASS_MS, RESIDENTIAL_PACING } from '../framework/residential-fleet.js';
-import {
-  turnHoldersOf, nextOwnedTurn, turnOf, ownsTurn,
-} from '../framework/handback-turns.js';
+import { PASS_PERIOD_BLOCKS, GIVE_UP_PERIOD_BLOCKS, RESIDENTIAL_PACING } from '../framework/residential-fleet.js';
+import { turnHoldersOf, turnOf, ownsTurn } from '../framework/handback-turns.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
@@ -40,21 +44,7 @@ const FINAL_SAVE = 'final.sav';
 const TICKING_NODE = 0;
 const TURN_MS = RESIDENTIAL_PACING.handbackTurnMs;
 
-// To the end of the `nth` turn `node` owns from the next turn on. A holder acts on
-// the second pass of a turn it owns, and the turn under way may have room for one.
-function ownedTurnEndsInMs(node, holders, nth) {
-  const [own] = turnHoldersOf([node]);
-  const all = turnHoldersOf(holders);
-  let { turn } = nextOwnedTurn({
-    holders: all, owners: [own], turnMs: TURN_MS, fromMs: (turnOf(Date.now(), TURN_MS) + 1) * TURN_MS,
-  });
-  for (let owned = 1; owned < nth; turn += 1) {
-    if (ownsTurn(all, own, turn + 1)) owned += 1;
-  }
-  return Math.max(0, (turn + 1) * TURN_MS - Date.now()) + (2 * PASS_MS);
-}
-
-describe('a misplaced primary hands the app over and leaves', function () {
+describe('a misplaced primary hands the app over and leaves in another holder\'s turn', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
@@ -67,8 +57,6 @@ describe('a misplaced primary hands the app over and leaves', function () {
 
   const running = async (i) => (await listAppContainers(env.clients[i].container))
     .some((c) => c.name.includes(appName) && c.status?.startsWith('Up'));
-  const event = (i, name) => env.clients[i].getEventBuffer()
-    .find((e) => e.event === name && (e.data?.appName === appName || e.data?.components));
   const drive = (i, condition, timeoutMs, label) => driveUntil(env.clients[i], condition, { timeoutMs, label });
 
   const publishTable = async (body) => {
@@ -86,6 +74,7 @@ describe('a misplaced primary hands the app over and leaves', function () {
       hookCtx: this,
       nodes: NODES,
       syncthing: 'binary',
+      harnessClock: true,
       tickerAutostart: false,
       locationTable: { domains: 1 },
       nodeConfigOverrides: { [TICKING_NODE]: { policy: { refreshIntervalMs: 15000 } } },
@@ -168,27 +157,41 @@ describe('a misplaced primary hands the app over and leaves', function () {
     await env?.teardown();
   });
 
-  it('the moved primary stops writing and a holder takes over with its final save', async function () {
-    const waitMs = ownedTurnEndsInMs(moved + 1, holders.map((i) => i + 1), 1);
-    allowFromNow(this, waitMs + 420000);
-    await drive(moved, async () => Boolean(event(moved, 'giveUp:standDown')), waitMs, 'the primary stood down');
-    expect(await running(moved), 'the moved node stopped').to.equal(false);
+  it('the moved primary stops, hands its final save over and leaves in a pass of a turn another holder owns', async function () {
+    this.timeout(900000);
+    const client = env.clients[moved];
+    const appHolders = turnHoldersOf(holders.map((i) => i + 1), env);
+    const [own] = turnHoldersOf([moved + 1], env);
+    await toTurnOwnedBy(env, holders, holders.filter((i) => i !== moved), { turnMs: TURN_MS });
+    expect(ownsTurn(appHolders, own, turnOf(harnessNow(), TURN_MS)), 'the moved node owns this turn').to.equal(false);
 
-    const others = holders.filter((i) => i !== moved);
-    await drive(others[0], async () => (await Promise.all(others.map(running))).some(Boolean), 300000, 'a holder took over');
-    const next = others[(await Promise.all(others.map(running))).indexOf(true)];
-    await drive(next, async () => (await readPath(env.clients[next], `${root}/appdata/${FINAL_SAVE}`)) !== null, 120000, 'the final save on the new primary');
-    expect(await running(moved), 'the moved node stayed stopped').to.equal(false);
+    const mark = client.getLastEventId();
+    const attempt = () => client.getEventBuffer().find((e) => e.id > mark && e.event === 'giveUp:attempt'
+      && e.data?.appName === appName);
+    await driveUntil(client, async () => attempt() !== undefined, {
+      blocks: 2 * GIVE_UP_PERIOD_BLOCKS, label: 'the moved primary starts handing the app back within two passes',
+    });
+    expect(attempt().data.components, 'the attempt stops the g: component').to.include(`${appName}_${appName}`);
+    const turn = client.getEventBuffer().filter((e) => e.event === 'giveUp:turn' && e.data?.appName === appName && e.id < attempt().id).pop();
+    expect(turn?.data?.owner, 'the turn the pass ran in').to.not.equal(own.collateral);
+
+    await waitFor(() => client.getEventBuffer().some((e) => e.id > mark && e.event === 'app:removed' && e.data?.name === appName), {
+      timeout: 300000, interval: 3000, label: 'the moved node removed the app',
+    });
+    expect(attempt().data.proven, 'its copy was proven held elsewhere before the removal').to.equal(true);
+
+    const rest = holders.filter((i) => i !== moved);
+    await drive(rest[0], async () => (await Promise.all(rest.map(running))).some(Boolean), 300000, 'a holder took over');
+    const taker = rest[(await Promise.all(rest.map(running))).indexOf(true)];
+    expect(await readPath(env.clients[taker], `${root}/appdata/${FINAL_SAVE}`), 'the new primary holds the final save').to.not.equal(null);
   });
 
-  it('the node leaves, and the free correctly placed node takes the gap', async function () {
-    const waitMs = ownedTurnEndsInMs(moved + 1, holders.map((i) => i + 1), 2);
-    allowFromNow(this, waitMs + 420000);
-    await drive(free, async () => !(await installedInstanceIndices(env, appName)).includes(moved), waitMs, 'the moved node gave the app up');
+  it('the free correctly placed node takes the gap', async function () {
+    this.timeout(600000);
     await drive(free, async () => {
       const now = await installedInstanceIndices(env, appName);
-      return now.length === HOLDERS && now.includes(free);
-    }, 300000, 'the free node took the gap');
+      return now.length === HOLDERS && now.includes(free) && !now.includes(moved);
+    }, 300000, 'the free node holds the app in place of the moved one');
     await drive(free, async () => (await readPath(env.clients[free], `${root}/appdata/${FINAL_SAVE}`)) !== null, 180000, 'the data on the free node');
   });
 });
