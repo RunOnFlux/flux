@@ -23,6 +23,7 @@ describe('cutoffFence tests', () => {
       folderWrites: {
         patchFolder: sinon.stub().callsFake(async (appId, fields) => { calls.push(['patch', appId, fields]); return { status: 'success' }; }),
         changeSyncthingFolderType: sinon.stub().callsFake(async (appId, type, opts) => { calls.push(['type', appId, type, opts]); return true; }),
+        folderConfig: sinon.stub().resolves({ paused: true, type: 'sendreceive' }),
       },
       runtime: {
         setFenced: sinon.stub().callsFake(async (name) => { calls.push(['setFenced', name]); }),
@@ -190,6 +191,45 @@ describe('cutoffFence tests', () => {
       expect(await fence.gate('game', members, asked)).to.equal(fence.Gate.HOLD);
       expect(asked.called).to.equal(false);
       expect(calls).to.deep.equal([]);
+    });
+
+    it('pauses a fenced app\'s folder again when a write found it unpaused while the peer set is down', async () => {
+      build();
+      stubs.runtime.fencedOf.resolves({ since: new Date() });
+      stubs.folderWrites.folderConfig.resolves({ paused: false, type: 'sendreceive' });
+      peers.above = false;
+
+      expect(await fence.gate('game', members, othersHold(PeerComponent.NOT_RUNNING))).to.equal(fence.Gate.HOLD);
+      expect(calls).to.deep.equal([['patch', 'fluxworld_game', { paused: true }]]);
+    });
+
+    it('pauses a fenced app\'s folder again while no holder can be asked', async () => {
+      build();
+      stubs.runtime.fencedOf.resolves({ since: new Date() });
+      stubs.folderWrites.folderConfig.resolves({ paused: false, type: 'sendreceive' });
+
+      expect(await fence.gate('game', members, othersHold(PeerComponent.UNKNOWN))).to.equal(fence.Gate.HOLD);
+      expect(calls).to.deep.equal([['patch', 'fluxworld_game', { paused: true }]]);
+    });
+
+    it('leaves a paused fenced folder as it is', async () => {
+      build();
+      stubs.runtime.fencedOf.resolves({ since: new Date() });
+      peers.above = false;
+
+      await fence.gate('game', members, othersHold(PeerComponent.NOT_RUNNING));
+
+      expect(calls).to.deep.equal([]);
+    });
+
+    it('pauses nothing once the release has taken the running holder\'s data', async () => {
+      build();
+      stubs.runtime.fencedOf.onFirstCall().resolves({ since: new Date() }).onSecondCall().resolves(null);
+      stubs.folderWrites.folderConfig.resolves({ paused: false, type: 'receiveonly' });
+
+      await fence.gate('game', members, othersHold(PeerComponent.RUNNING));
+
+      expect(calls.filter((c) => c[0] === 'patch')).to.deep.equal([]);
     });
 
     it('keeps the fence while no holder can be asked', async () => {

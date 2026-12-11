@@ -204,6 +204,7 @@ const appsRuntimeStateMock = {
   setRestoreScanned: sinon.stub().resolves(),
   getVolumeImage: sinon.stub().resolves(null),
   isVolumeOwed: sinon.stub().resolves(false),
+  isFenced: sinon.stub().resolves(false),
 };
 
 const stateMachine = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderStateMachine', {
@@ -238,6 +239,8 @@ describe('syncthingFolderStateMachine tests', () => {
     appsRuntimeStateMock.getVolumeImage.resolves(null);
     appsRuntimeStateMock.isVolumeOwed.reset();
     appsRuntimeStateMock.isVolumeOwed.resolves(false);
+    appsRuntimeStateMock.isFenced.reset();
+    appsRuntimeStateMock.isFenced.resolves(false);
     peerIdentityMock.reset();
     primaryRoleMock.holdAsStandby.resetHistory();
     peerComponentMock.componentStateOnPeers.reset();
@@ -814,6 +817,42 @@ describe('syncthingFolderStateMachine tests', () => {
       sinon.assert.calledWith(appReconcilerMock.setControllerDesired, 'test-app', 'running');
       expect(result.cache).to.deep.equal({ restarted: true, marker: 'kept' });
       expect(result.syncthingFolder).to.equal(mockParams.syncthingFolder);
+    });
+
+    describe('a fenced single-writer folder', () => {
+      beforeEach(() => {
+        mockParams.containerDataFlags = 'g';
+        appsRuntimeStateMock.isFenced.resolves(true);
+        primaryRoleMock.holdAsStandby.resetHistory();
+      });
+
+      it('is written paused, its type as it is, and nothing else decides it', async () => {
+        mockParams.syncFolder = { id: 'test-app', type: 'sendreceive', paused: false };
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.syncthingFolder).to.deep.include({ paused: true, type: 'sendreceive' });
+        expect(primaryRoleMock.holdAsStandby.called).to.equal(false);
+      });
+
+      it('is written paused when its fence cannot be read', async () => {
+        appsRuntimeStateMock.isFenced.rejects(new Error('db down'));
+        mockParams.syncFolder = { id: 'test-app', type: 'sendreceive', paused: false };
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.syncthingFolder.paused).to.equal(true);
+      });
+
+      it('leaves an r: folder to the rest of the pass', async () => {
+        mockParams.containerDataFlags = 'r';
+        mockParams.syncFolder = { id: 'test-app', type: 'sendreceive' };
+        dockerServiceMock.dockerContainerInspect.resolves({ State: { Running: true } });
+
+        const result = await stateMachine.manageFolderSyncState(mockParams);
+
+        expect(result.syncthingFolder.paused).to.not.equal(true);
+      });
     });
 
     describe('a single-writer folder an unfinished restore holds', () => {
