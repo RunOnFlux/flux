@@ -3770,11 +3770,13 @@ async function nodeFirewallRules() {
   const ports = [apiPort, +apiPort - 1, +apiPort + 1, +apiPort + 2, 80, 443, config.daemon.port, ...config.server.allowedPorts];
   const rules = [['delete', 'allow', 'in', 'proto', 'udp', 'to', 'any', 'port', '53']];
   if (isArcane) {
-    // the image's fail2ban jail bans repeated failed logins on both SSH ports
+    // the image's fail2ban jail bans repeated failed logins on both SSH ports. ufw takes a rule
+    // with the match of one it holds as that rule: the prepend adds OpenSSH's allow where there is
+    // no OpenSSH rule, and the allow turns the image's limit into an allow where it stands.
     rules.push(
-      ['delete', 'limit', 'OpenSSH'],
       ['prepend', 'allow', 'to', 'any', 'app', 'FluxadmSSH'],
       ['prepend', 'allow', 'to', 'any', 'app', 'OpenSSH'],
+      ['allow', 'to', 'any', 'app', 'OpenSSH'],
     );
   } else {
     // keeps SSH reachable whatever else removed its rule; the OpenSSH profile exists only where

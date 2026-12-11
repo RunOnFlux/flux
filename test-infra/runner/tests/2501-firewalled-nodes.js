@@ -107,6 +107,7 @@ describe('2501 firewalled nodes', function suite() {
     expect(status).to.match(/^22\/tcp \(OpenSSH\)\s+ALLOW IN\s+Anywhere\s*$/m);
     expect(status).to.match(/^22\/tcp \(OpenSSH \(v6\)\)\s+ALLOW IN\s+Anywhere \(v6\)\s*$/m);
     expect(status.split('\n').filter((line) => /OpenSSH/.test(line) && /LIMIT/.test(line)), 'OpenSSH limits left').to.deep.equal([]);
+    expect(status.split('\n').filter((line) => /\(OpenSSH( \(v6\))?\)/.test(line)), 'one OpenSSH rule a family').to.have.lengthOf(2);
   });
 
   // A file capability on the image's node would be written to an ArcaneOS node's
