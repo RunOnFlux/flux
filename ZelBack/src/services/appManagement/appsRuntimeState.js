@@ -1213,6 +1213,21 @@ async function leavingOf(name) {
 }
 
 /**
+ * The names of the apps this node is handing back. Rejects when the read fails:
+ * a copy that cannot read its marks must not answer that it is staying.
+ * @returns {Promise<string[]>}
+ */
+async function leavingApps() {
+  const docs = await dbHelper.findInDatabase(
+    collection(),
+    appsRuntimeState,
+    { leaving: { $type: 'object' } },
+    { projection: { _id: 0, name: 1 } },
+  );
+  return docs.map((doc) => doc.name);
+}
+
+/**
  * Moves each per-component document of the earlier layout onto its app's
  * document, and the earlier placement records with them.
  *
@@ -1417,6 +1432,7 @@ module.exports = {
   setLeaving,
   clearLeaving,
   leavingOf,
+  leavingApps,
   LeavingReason,
   FIELD_PATHS,
   BACKOFF_DELAYS_MS,
