@@ -3937,13 +3937,19 @@ async function checkAndRemoveApplicationInstance({
       const minInstances = installedApp.instances || config.fluxapps.minimumInstances;
       // Marks this node leaving the app, then counts the other copies that stay:
       // marked first, so a copy counting at the same moment does not count this one.
+      // A strict app counts the copies its region holds and needs one; a keep or
+      // loose app counts every copy and needs its instance count, so each copy that
+      // comes into the region frees one copy outside it. A count that falls short
+      // drops the mark: the copy stays, and is counted by the others again.
       const leaveByCount = async (reason) => {
         await appsRuntimeState.setLeaving(installedApp.name, reason);
-        const counted = await stayingCopies.stayingCopies(spec, localSocketAddr, { shuttingDownDevices });
-        const needed = geolocationMode.keepsCount(mode) || reason === GiveUpReason.SURPLUS ? minInstances : 1;
+        const keeps = geolocationMode.keepsCount(mode);
+        const counted = await stayingCopies.stayingCopies(spec, localSocketAddr, { shuttingDownDevices, inRegion: !keeps });
+        const needed = keeps || reason === GiveUpReason.SURPLUS ? minInstances : 1;
         fluxEventBus.publish('giveUp:counted', {
           appName: installedApp.name, reason, mode, needed, staying: counted.staying, passedOver: counted.reasons,
         });
+        if (counted.staying.length < needed) await appsRuntimeState.clearLeaving(installedApp.name);
         return { staying: counted.staying, needed };
       };
       const misplacedByCount = misplaced !== null && Boolean(rule?.regionCounting);
@@ -3973,15 +3979,18 @@ async function checkAndRemoveApplicationInstance({
         code: decision.code,
         detail: decision.detail,
       });
-      // The leaving mark follows the decision: set for every app this node is
-      // handing back, whether or not it may leave yet, so no copy counts this one
-      // as staying; ended once the node holds the app again, which a placement it
-      // could not read does not show. A copy leaving by the count set it before it
-      // counted. A removal the mark does not cover is not made.
-      const wantsToLeave = HANDED_BACK.has(decision.reason)
+      // The leaving mark of a copy handed back in turns follows the decision: set
+      // whether or not it may leave yet, so no copy counts it as staying; ended
+      // once the node holds the app again, which a placement it could not read does
+      // not show. A copy leaving by the count holds its mark only while it leaves
+      // (leaveByCount). A removal the mark does not cover is not made.
+      const byCount = misplacedByCount && decision.reason === GiveUpReason.MISPLACED;
+      const wantsToLeave = (HANDED_BACK.has(decision.reason) && !(byCount && !decision.giveUp))
         || (decision.reason === GiveUpReason.SURPLUS && decision.giveUp);
       try {
-        if (wantsToLeave) {
+        if (byCount && !decision.giveUp) {
+          // its count has decided the mark
+        } else if (wantsToLeave) {
           // eslint-disable-next-line no-await-in-loop
           await appsRuntimeState.setLeaving(installedApp.name, decision.reason);
           // eslint-disable-next-line no-await-in-loop
