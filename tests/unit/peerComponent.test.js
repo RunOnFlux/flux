@@ -194,7 +194,7 @@ describe('peerComponent tests', () => {
         return { first, second };
       }
 
-      it('frees the app once its connection has been gone for every g: folder for the wait, and other nodes find nothing there', async () => {
+      it('frees the app once its connection has been gone for every g: folder for the wait, and no other node reaches the peer', async () => {
         evidence([]);
 
         const { first, second } = await goneTwice(fluxNetworkHelper.PeerFinding.NOTHING);
@@ -211,12 +211,14 @@ describe('peerComponent tests', () => {
         expect(second).to.equal(PeerComponent.UNKNOWN);
       });
 
-      it('does not free the app while other nodes cannot say whether they reach the peer', async () => {
+      // A small fleet has too few other nodes to answer; the wait alone keeps a
+      // cut-off primary from running beside this one.
+      it('frees the app past the wait when too few other nodes answer to say', async () => {
         evidence([]);
 
         const { second } = await goneTwice(fluxNetworkHelper.PeerFinding.UNKNOWN);
 
-        expect(second).to.equal(PeerComponent.UNKNOWN);
+        expect(second).to.equal(PeerComponent.NOT_RUNNING);
       });
 
       it('does not free the app one moment before the wait has passed', async () => {
