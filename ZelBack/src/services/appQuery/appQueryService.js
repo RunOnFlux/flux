@@ -504,6 +504,9 @@ let heldForPeers = null;
 /**
  * heldComponents as a peer asks it: `{ held, decided, leaving }`, signed over the
  * challenge the request body carries. `held` and `decided` are holdingsAccount's;
+ * `reset` gives, per app, when this node last dropped its g: folders and took them
+ * back as receive-only (copyExclusion); a holder that excluded it lets it back in
+ * on a reset after the exclusion.
  * `leaving` names the apps this node is handing back (appsRuntimeState.setLeaving),
  * read at every call: a copy counting the copies that stay sets its own mark
  * before it asks, and an answer older than the mark it is asked about would let
@@ -526,7 +529,10 @@ async function heldComponentsAnswer(req, res) {
       heldForPeers = { ...account, at: now };
     }
     const leaving = await appsRuntimeState.leavingApps();
-    return res.json(messageHelper.createDataMessage(await seal({ held: heldForPeers.held, decided: heldForPeers.decided, leaving })));
+    const reset = await appsRuntimeState.folderResets();
+    return res.json(messageHelper.createDataMessage(await seal({
+      held: heldForPeers.held, decided: heldForPeers.decided, leaving, reset,
+    })));
   } catch (error) {
     log.error(error);
     return res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));

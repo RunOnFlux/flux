@@ -36,6 +36,7 @@ const fluxCommunicationMessagesSender = require('./services/fluxCommunicationMes
 const appQueryService = require('./services/appQuery/appQueryService');
 const updatePeers = require('./services/appLifecycle/updatePeers');
 const neighbourMesh = require('./services/appNeighbours/neighbourMesh');
+const copyExclusion = require('./services/appLifecycle/copyExclusion');
 const resourceQueryService = require('./services/appQuery/resourceQueryService');
 const deploymentInfoService = require('./services/appQuery/deploymentInfoService');
 const fileQueryService = require('./services/appQuery/fileQueryService');
@@ -330,6 +331,7 @@ module.exports = [
   { method: 'post', path: '/apps/promotedfolders', guards: ['requireNetworkState', 'requireOwnIdentityHoldingNothingWhenOut'], auth: { privilege: PUBLIC, nodeForms: [NodeForm.ADDRESSED], teamApproval: false }, module: appQueryService, fn: 'promotedFoldersSigned' },
   // A node holding the folder's app asks about its items, or the flux team does.
   { method: 'post', path: '/apps/folderrecords', guards: ['requireNetworkState', 'requireOwnIdentity'], auth: fluxNode([Privilege.FLUX_TEAM], undefined, { nodeHolds: 'folder' }), module: appQueryService, fn: 'folderRecords' },
+  { method: 'post', path: '/apps/copyexclusion', guards: ['requireNetworkState', 'requireOwnIdentity'], auth: fluxNode([Privilege.FLUX_TEAM], undefined, { nodeHolds: 'folder' }), module: copyExclusion, fn: 'copyExclusion' },
   { method: 'get', path: '/apps/listallapps', cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'listAllAppsApi' },
   // Answers the flux team, so it takes no cache: apicache keys an entry on the
   // request URL alone and serves it before the handler runs, which would hand
