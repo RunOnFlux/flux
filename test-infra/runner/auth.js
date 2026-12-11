@@ -1,6 +1,8 @@
-import { signAsync, getPublicKey, Signature } from '@noble/secp256k1';
+import {
+  signAsync, getPublicKey, recoverPublicKey, Point,
+} from '@noble/secp256k1';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { ripemd160 } from '@noble/hashes/ripemd160.js';
+import { ripemd160 } from '@noble/hashes/legacy.js';
 import { waitFor } from './framework/wait.js';
 
 function hash256(data) {
@@ -29,21 +31,27 @@ function btcMagicHash(message) {
   return hash256(Buffer.concat([prefix, varint, messageBuffer]));
 }
 
+/**
+ * A low-S signature over a 32-byte digest, which is signed as it stands.
+ * @param {Uint8Array} digest
+ * @param {string} privkeyHex
+ * @returns {Promise<{recovery: number, compact: Buffer}>} The recovery id and r || s.
+ */
+async function signDigest(digest, privkeyHex) {
+  const recovered = await signAsync(digest, Buffer.from(privkeyHex, 'hex'), {
+    prehash: false, lowS: true, format: 'recovered',
+  });
+  return { recovery: recovered[0], compact: Buffer.from(recovered.subarray(1)) };
+}
+
 async function signBtcMessage(message, privkeyHex, compressed = true) {
-  const hash = btcMagicHash(message);
-  const sig = await signAsync(hash, privkeyHex, { lowS: true });
-
-  const flag = 27 + sig.recovery + (compressed ? 4 : 0);
-
-  const out = Buffer.alloc(65);
-  out[0] = flag;
-  Buffer.from(sig.toCompactRawBytes()).copy(out, 1);
-
-  return out.toString('base64');
+  const { recovery, compact } = await signDigest(btcMagicHash(message), privkeyHex);
+  const flag = 27 + recovery + (compressed ? 4 : 0);
+  return Buffer.concat([Buffer.from([flag]), compact]).toString('base64');
 }
 
 function privkeyToZelid(privkeyHex) {
-  const pubBytes = getPublicKey(privkeyHex, true);
+  const pubBytes = getPublicKey(Buffer.from(privkeyHex, 'hex'), true);
   const h = ripemd160(sha256(pubBytes));
   const versioned = Buffer.concat([Buffer.from([0x00]), Buffer.from(h)]);
   const checksum = sha256(sha256(versioned)).slice(0, 4);
@@ -106,12 +114,15 @@ function verifyBtcMessage(message, signatureB64, pubkeyHex) {
     const flag = raw[0] - 27;
     const compressed = flag >= 4;
     const recovery = flag % 4;
-    const sig = Signature.fromCompact(raw.subarray(1)).addRecoveryBit(recovery);
-    const recovered = sig.recoverPublicKey(btcMagicHash(message)).toHex(compressed);
+    const signature = Buffer.concat([Buffer.from([recovery]), raw.subarray(1)]);
+    const key = recoverPublicKey(signature, btcMagicHash(message), { prehash: false });
+    const recovered = Point.fromBytes(key).toHex(compressed);
     return recovered === pubkeyHex.toLowerCase();
   } catch {
     return false;
   }
 }
 
-export { signBtcMessage, privkeyToZelid, verifyBtcMessage };
+export {
+  signDigest, signBtcMessage, privkeyToZelid, verifyBtcMessage,
+};
