@@ -17,6 +17,7 @@ const { authOf } = require('../../ZelBack/src/services/utils/privileges');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const stayingCopies = require('../../ZelBack/src/services/appLifecycle/stayingCopies');
+const placementRule = require('../../ZelBack/src/services/appPlacement/placementRule');
 const leavingCopy = require('../../ZelBack/src/services/appLifecycle/leavingCopy');
 const { InstallOutcome } = require('../../ZelBack/src/services/utils/installOutcome');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
@@ -8849,6 +8850,8 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     sinon.stub(appsRuntimeState, 'leavingOf').resolves(null);
     sinon.stub(stayingCopies, 'stayingCopies').resolves({ staying: [], considered: 0, reasons: {} });
     sinon.stub(stayingCopies, 'placedInRegion').resolves(true);
+    // A specification's rule is read per hash, and specifications here reuse hashes.
+    placementRule.forgetRules();
   });
 
   afterEach(() => {

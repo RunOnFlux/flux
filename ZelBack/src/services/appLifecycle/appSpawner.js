@@ -70,6 +70,8 @@ const appUtilities = require('../utils/appUtilities');
 const mountParser = require('../utils/mountParser');
 const ipLocationStore = require('../appPlacement/ipLocationStore');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
+const placementRule = require('../appPlacement/placementRule');
+const geolocationMode = require('../appPlacement/geolocationMode');
 const systemIntegration = require('../appSystem/systemIntegration');
 const globalState = require('../utils/globalState');
 const enterpriseNetwork = require('../utils/enterpriseNetwork');
@@ -101,6 +103,47 @@ function isSyncedApp(appSpecifications) {
     return mountParser.isSyncedComponent(appSpecifications.containerData);
   }
   return appSpecifications.compose.some((comp) => mountParser.isSyncedComponent(comp.containerData));
+}
+
+/**
+ * The apps short of instances, from the candidates the aggregation found.
+ *
+ * An app with a geolocation whose copies leave by the count in its region
+ * (placementRule) is short while its region holds fewer than its instance count,
+ * however many copies it has outside it: those stay until copies in the region
+ * take their place. Its `actual` is then what its region holds, and `total` every
+ * copy. An enterprise app whose rule this node has not yet read is counted as
+ * such an app; the rule is read when it is drawn.
+ * @param {Array<object>} candidates Rows of the aggregation.
+ * @returns {Promise<Array<object>>}
+ */
+async function shortApps(candidates) {
+  const short = [];
+  // eslint-disable-next-line no-restricted-syntax
+  for (const app of candidates) {
+    const { locations = [], ...rest } = app;
+    const row = { ...rest, geolocation: rest.geolocation ?? [] };
+    let rule = null;
+    if (row.geolocation.length) {
+      rule = row.enterprise
+        ? placementRule.knownRule(row.hash)
+        // eslint-disable-next-line no-await-in-loop
+        : await placementRule.placementRuleOf(row).catch(() => null);
+    }
+    const regionCounting = rule ? rule.regionCounting : Boolean(row.enterprise && row.geolocation.length);
+    const total = row.actual;
+    const held = regionCounting ? placementFeasibility.countInRegion(locations, row.geolocation) : total;
+    if (held < row.required || total < row.required) {
+      short.push({
+        ...row,
+        actual: held,
+        total,
+        regionCounting,
+        mode: rule?.mode ?? geolocationMode.GeolocationMode.STRICT,
+      });
+    }
+  }
+  return short;
 }
 
 /**
@@ -357,9 +400,14 @@ async function trySpawningGlobalApplication() {
           actual: { $size: '$locations.name' },
         },
       },
+      // An app with a geolocation stays a candidate at its instance count: its
+      // region can hold fewer (placementRule), which is counted below.
       {
         $match: {
-          $expr: { $lt: ['$actual', { $ifNull: ['$instances', 3] }] },
+          $or: [
+            { $expr: { $lt: ['$actual', { $ifNull: ['$instances', 3] }] } },
+            { 'geolocation.0': { $exists: true } },
+          ],
         },
       },
       {
@@ -374,6 +422,16 @@ async function trySpawningGlobalApplication() {
           version: '$version',
           enterprise: '$enterprise',
           owner: '$owner',
+          description: '$description',
+          containerData: '$containerData',
+          compose: {
+            $map: {
+              input: { $ifNull: ['$compose', []] },
+              as: 'component',
+              in: { name: '$$component.name', containerData: '$$component.containerData' },
+            },
+          },
+          locations: '$locations.ip',
         },
       },
       { $sort: { name: 1 } },
@@ -382,7 +440,7 @@ async function trySpawningGlobalApplication() {
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.appsglobal.database);
     log.info('trySpawningGlobalApplication - Checking for apps that are missing instances on the network.');
-    let globalAppNamesLocation = await dbHelper.aggregateInDatabase(database, globalAppsInformation, pipeline);
+    let globalAppNamesLocation = await shortApps(await dbHelper.aggregateInDatabase(database, globalAppsInformation, pipeline));
     const numberOfGlobalApps = globalAppNamesLocation.length;
     if (!numberOfGlobalApps) {
       log.info('trySpawningGlobalApplication - No installable application found');
@@ -537,9 +595,17 @@ async function trySpawningGlobalApplication() {
       const myLocation = { continentCode: myContinentCode, countryCode: myCountryCode, region: myTableRegion };
       survivors.afterNodePin = globalAppNamesLocation.length;
       stages.push(['afterNodePin', nameSet()]);
-      globalAppNamesLocation = globalAppNamesLocation.filter(
-        (app) => placementFeasibility.nodeLocationMatchesGeolocation(myLocation, app.geolocation),
-      );
+      // A loose app short of its instance count in all may also be filled from
+      // outside its region, after a deferral that gives its region the first
+      // chance (spawnDeferrals.outsideRegionMs); the installer still refuses a
+      // location the app's deny entries exclude.
+      globalAppNamesLocation = globalAppNamesLocation
+        .map((app) => {
+          if (placementFeasibility.nodeLocationMatchesGeolocation(myLocation, app.geolocation)) return app;
+          if (app.mode === geolocationMode.GeolocationMode.LOOSE && app.total < app.required) return { ...app, outsideRegion: true };
+          return null;
+        })
+        .filter(Boolean);
       survivors.afterGeolocation = globalAppNamesLocation.length;
       stages.push(['afterGeolocation', nameSet()]);
       globalAppNamesLocation = enterpriseNetwork.filterAppsByOwnership(globalAppNamesLocation, isEnterprise);
@@ -557,7 +623,7 @@ async function trySpawningGlobalApplication() {
       // this only spares the draw candidates it would have turned away.
       const claimsByApp = await registryManager.installingCountsByApp();
       globalAppNamesLocation = globalAppNamesLocation.filter(
-        (app) => app.actual + (claimsByApp.get(app.name.toLowerCase()) ?? 0) < app.required,
+        (app) => (app.outsideRegion ? app.total : app.actual) + (claimsByApp.get(app.name.toLowerCase()) ?? 0) < app.required,
       );
 
       appsCountAvailableToInstallOnMyNode = globalAppNamesLocation.length + appsSyncthingToBeCheckedLater.length + appsToBeCheckedLater.length;
@@ -595,8 +661,11 @@ async function trySpawningGlobalApplication() {
       log.info(`trySpawningGlobalApplication - Application ${appToRun} selected to try to spawn. Reported as been running in ${appToRunAux.actual} instances and ${appToRunAux.required} are required.`);
       runningAppList = await registryManager.appLocation(appToRun);
       installingAppList = await registryManager.appInstallingLocation(appToRun);
-      if (runningAppList.length + installingAppList.length >= minInstances) {
-        log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${runningAppList.length + installingAppList.length} instances.`);
+      const placedIn = appToRunAux.regionCounting && !appToRunAux.outsideRegion
+        ? placementFeasibility.inRegionTest(appToRunAux.geolocation) : null;
+      const held = (list) => (placedIn ? list.filter((location) => placedIn(location.ip)) : list);
+      if (held(runningAppList).length + held(installingAppList).length >= minInstances) {
+        log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${held(runningAppList).length + held(installingAppList).length} instances it is counted against.`);
         return shortDelayTime;
       }
       const isArcane = Boolean(process.env.FLUXOS_PATH);
@@ -646,6 +715,15 @@ async function trySpawningGlobalApplication() {
     if (!appSpecifications) {
       throw new Error(`trySpawningGlobalApplication - Specifications for application ${appToRun} were not found!`);
     }
+
+    // The copies this install is counted against (placementRule): those its region
+    // holds, for an app whose copies leave by the count in its region; every copy
+    // otherwise, and for a loose app this node takes outside its region to fill a
+    // gap. The lists themselves stay whole for everything else that reads them.
+    const rule = await placementRule.placementRuleOf(appSpecifications);
+    const admitted = await hwRequirements.geolocationAdmits(rule.readable);
+    const inRegion = rule.regionCounting && !admitted.outside ? placementFeasibility.inRegionTest(rule.geolocation) : null;
+    const counted = (list) => (inRegion ? list.filter((location) => inRegion(location.ip)) : list);
 
     // eslint-disable-next-line no-restricted-syntax
     const dbopen = dbHelper.databaseConnection();
@@ -730,7 +808,7 @@ async function trySpawningGlobalApplication() {
     // double check if app is installed on the number of instances requested
     runningAppList = await registryManager.appLocation(appToRun);
     installingAppList = await registryManager.appInstallingLocation(appToRun);
-    if (runningAppList.length + installingAppList.length >= minInstances) {
+    if (counted(runningAppList).length + counted(installingAppList).length >= minInstances) {
       // KEPT when the running copies alone meet the count, CLEARED when the
       // claims were needed to reach it.
       //
@@ -747,12 +825,12 @@ async function trySpawningGlobalApplication() {
       // count is genuinely met would re-enter the candidate pool on every pass
       // and be declined again forever, never cached because it was never
       // installed.
-      if (runningAppList.length < minInstances) {
+      if (counted(runningAppList).length < minInstances) {
         globalState.trySpawningGlobalAppCache.delete(appHash);
       } else {
         globalState.trySpawningGlobalAppCache.set(appHash, APP_COVERED);
       }
-      log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${runningAppList.length + installingAppList.length} instances.`);
+      log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${counted(runningAppList).length + counted(installingAppList).length} instances it is counted against.`);
       return shortDelayTime;
     }
 
@@ -889,7 +967,23 @@ async function trySpawningGlobalApplication() {
       const tier = await generalService.nodeTier();
       const appHWrequirements = hwRequirements.totalAppHWRequirements(appSpecifications, tier);
       let delay = false;
-      if (!appSpecifications.staticip && geolocationService.isStaticIP()) {
+      if (appToRunAux?.outsideRegion) {
+        // A loose app this node would take outside its region: its region has this
+        // long to fill the gap first.
+        const deferral = config.fluxapps.spawnDeferrals.outsideRegionMs;
+        const delayMs = appToRunAux.enterprise ? deferral.enterprise : deferral.standard;
+        globalState.appsToBeCheckedLater.push({
+          timeToCheck: Date.now() + delayMs,
+          appName: appToRun,
+          hash: appHash,
+          required: minInstances,
+          reason: 'outside_region',
+        });
+        log.info(`trySpawningGlobalApplication - App ${appToRun} is outside its region here, will check in around ${Math.round(delayMs / 60000)}m if instances are still missing`);
+        globalState.trySpawningGlobalAppCache.delete(appHash);
+        fluxEventBus.publish('spawner:deferred', { appName: appToRun, reason: 'outside_region', delayMs });
+        delay = true;
+      } else if (!appSpecifications.staticip && geolocationService.isStaticIP()) {
         const deferral = config.fluxapps.spawnDeferrals.staticIpMs;
         const appToCheck = {
           timeToCheck: Date.now() + (appToRunAux.enterprise ? deferral.enterprise : deferral.standard),
@@ -997,7 +1091,7 @@ async function trySpawningGlobalApplication() {
     // triple check if app is installed on the number of instances requested
     runningAppList = await registryManager.appLocation(appToRun);
     installingAppList = await registryManager.appInstallingLocation(appToRun);
-    if (runningAppList.length + installingAppList.length >= minInstances) {
+    if (counted(runningAppList).length + counted(installingAppList).length >= minInstances) {
       // KEPT when the running copies alone meet the count, CLEARED when the
       // claims were needed to reach it.
       //
@@ -1014,12 +1108,12 @@ async function trySpawningGlobalApplication() {
       // count is genuinely met would re-enter the candidate pool on every pass
       // and be declined again forever, never cached because it was never
       // installed.
-      if (runningAppList.length < minInstances) {
+      if (counted(runningAppList).length < minInstances) {
         globalState.trySpawningGlobalAppCache.delete(appHash);
       } else {
         globalState.trySpawningGlobalAppCache.set(appHash, APP_COVERED);
       }
-      log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${runningAppList.length + installingAppList.length} instances.`);
+      log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${counted(runningAppList).length + counted(installingAppList).length} instances it is counted against.`);
       return shortDelayTime;
     }
 
@@ -1140,13 +1234,14 @@ async function trySpawningGlobalApplication() {
     // double check if app is installed in more of the instances requested
     runningAppList = await registryManager.appLocation(appToRun);
     installingAppList = await registryManager.appInstallingLocation(appToRun);
-    if (runningAppList.length + installingAppList.length > minInstances) {
+    if (counted(runningAppList).length + counted(installingAppList).length > minInstances) {
+      installingAppList = counted(installingAppList);
       installingAppList.sort(compareInstallingClaims);
-      log.info(`trySpawningGlobalApplication - Application ${appToRun} contended: ${runningAppList.length} running, claims after wait: ${describeRanking(installingAppList, 'broadcastedAt')}`);
+      log.info(`trySpawningGlobalApplication - Application ${appToRun} contended: ${counted(runningAppList).length} running, claims after wait: ${describeRanking(installingAppList, 'broadcastedAt')}`);
       broadcastedAt = Date.now();
       const index = installingAppList.findIndex((x) => socketAddressesMatch(x.ip, localSocketAddr));
-      if (runningAppList.length + index + 1 > minInstances) {
-        log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${runningAppList.length + installingAppList.length} instances, my instance is number ${runningAppList.length + index + 1}`);
+      if (counted(runningAppList).length + index + 1 > minInstances) {
+        log.info(`trySpawningGlobalApplication - Application ${appToRun} is already spawned or being installed on ${counted(runningAppList).length + installingAppList.length} instances, my instance is number ${counted(runningAppList).length + index + 1}`);
         await withdrawInstallingClaim('instance count filled by earlier claimants');
         globalState.trySpawningGlobalAppCache.delete(appHash);
         return shortDelayTime;
@@ -1255,7 +1350,7 @@ async function trySpawningGlobalApplication() {
 
     await attempt.sleep(1 * 60 * 1000); // await 1 minute to give time for messages to be propagated on the network
     // double check if app is installed in more of the instances requested
-    runningAppList = await registryManager.appLocation(appToRun);
+    runningAppList = counted(await registryManager.appLocation(appToRun));
     if (runningAppList.length > minInstances) {
       runningAppList.sort(compareInstanceSeniority);
       const index = runningAppList.findIndex((x) => socketAddressesMatch(x.ip, localSocketAddr));

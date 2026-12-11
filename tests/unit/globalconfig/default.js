@@ -433,6 +433,9 @@ module.exports = {
     spawnDeferrals: {
       staticIpMs: { enterprise: 1620000, standard: 3420000 },
       datacenterMs: { enterprise: 1620000, standard: 3420000 },
+      // A loose app's gap is offered to its region this long before a node outside
+      // it takes the copy.
+      outsideRegionMs: { enterprise: 1620000, standard: 3420000 },
       capacityGap: {
         largeMs: { enterprise: 1800000, standard: 7020000 },
         mediumMs: { enterprise: 1260000, standard: 5220000 },

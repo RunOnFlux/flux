@@ -12,6 +12,7 @@ const { collateralOutpoint, nodesNameThisNode } = require('../utils/nodePinning'
 const { extractIp } = require('../utils/socketAddressUtils');
 const log = require('../../lib/log');
 const admissionControl = require('../utils/admissionControl');
+const geolocationMode = require('../appPlacement/geolocationMode');
 
 // Node specifications (shared state)
 const nodeSpecs = {
@@ -362,6 +363,25 @@ async function appGeolocationVerdict(appSpecs) {
 }
 
 /**
+ * Whether this node may take an app by its geolocation: inside it, or, for a
+ * loose app (geolocationMode), anywhere its deny entries do not exclude - a loose
+ * app may fill a gap outside its region. A deny is never relaxed.
+ * @param {object} appSpecs App specifications, decrypted.
+ * @returns {Promise<{verdict: string, source: (string|null), reason: (string|null), outside: boolean}>}
+ *   `outside`: admitted only as a loose app outside its region
+ */
+async function geolocationAdmits(appSpecs) {
+  const geo = await appGeolocationVerdict(appSpecs);
+  if (geo.verdict === GeoVerdict.FAIL && geo.reason !== GEO_REASON_FORBIDDEN
+    && geolocationMode.geolocationModeOf(appSpecs) === geolocationMode.GeolocationMode.LOOSE) {
+    return {
+      verdict: GeoVerdict.PASS, source: geo.source, reason: null, outside: true,
+    };
+  }
+  return { ...geo, outside: false };
+}
+
+/**
  * To check app satisfaction of nodes restrictions for a node
  * @param {object} appSpecs App specifications.
  * @returns {boolean} True if all checks passed.
@@ -562,7 +582,7 @@ async function checkAppRequirements(appSpecs) {
   checkAppStaticIpRequirements(appSpecs);
   checkAppDataCenterRequirements(appSpecs);
   await checkAppNodesRequirements(appSpecs);
-  const geo = await appGeolocationVerdict(appSpecs);
+  const geo = await geolocationAdmits(appSpecs);
   if (geo.verdict !== GeoVerdict.PASS) {
     throw new Error(geo.reason);
   }
@@ -585,6 +605,7 @@ module.exports = {
   checkAppStaticIpRequirements,
   checkAppDataCenterRequirements,
   appGeolocationVerdict,
+  geolocationAdmits,
   GeoVerdict,
   GeoSource,
   checkAppNodesRequirements,

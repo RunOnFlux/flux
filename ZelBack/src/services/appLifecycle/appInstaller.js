@@ -1134,7 +1134,7 @@ async function checkAppRequirements(appSpecs, skipGeolocation = false, skipStati
   }
 
   if (!skipGeolocation) {
-    const geo = await hwRequirements.appGeolocationVerdict(appSpecs);
+    const geo = await hwRequirements.geolocationAdmits(appSpecs);
     if (geo.verdict !== hwRequirements.GeoVerdict.PASS) {
       throw new Error(geo.reason);
     }

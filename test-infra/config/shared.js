@@ -267,6 +267,7 @@ module.exports = {
     spawnDeferrals: {
       staticIpMs: { enterprise: 200, standard: 400 },
       datacenterMs: { enterprise: 250, standard: 500 },
+      outsideRegionMs: { enterprise: 250, standard: 500 },
       capacityGap: {
         largeMs: { enterprise: 350, standard: 700 },
         mediumMs: { enterprise: 400, standard: 800 },

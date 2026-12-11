@@ -65,6 +65,7 @@ const { getContainerDataFlags, requiresSyncing } = require('../appMonitoring/syn
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const geolocationMode = require('../appPlacement/geolocationMode');
 const stayingCopies = require('./stayingCopies');
+const placementRule = require('../appPlacement/placementRule');
 const { stopAppMonitoring } = require('../appManagement/appInspector');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const globalState = require('../utils/globalState');
@@ -3864,12 +3865,17 @@ async function checkAndRemoveApplicationInstance({
       try {
         const spec = await registryManager.getApplicationGlobalSpecifications(appName);
         if (!spec) return {
-          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
+          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
         };
         const geo = await hwRequirements.appGeolocationVerdict(spec);
         const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
+        // What a copy leaving the app counts, read from its registered
+        // specification; an app whose specification this node cannot read
+        // moves nothing.
+        const rule = await placementRule.placementRuleOf(spec);
         return {
-          spec,
+          spec: rule.readable,
+          rule,
           misplaced: onTable ? geo : null,
           ...await readUnfit(appName, spec),
           unread: geo.verdict === hwRequirements.GeoVerdict.UNKNOWN,
@@ -3877,7 +3883,7 @@ async function checkAndRemoveApplicationInstance({
       } catch (error) {
         log.warn(`Give-up-an-app pass: geolocation of ${appName} unreadable: ${error.message}`);
         return {
-          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
+          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
         };
       }
     };
@@ -3898,7 +3904,7 @@ async function checkAndRemoveApplicationInstance({
       const runningAppList = await registryManager.appLocation(installedApp.name);
       // eslint-disable-next-line no-await-in-loop
       const {
-        spec, misplaced, outgrown, unsuited, unrunnable, unread,
+        spec, rule, misplaced, outgrown, unsuited, unrunnable, unread,
       } = await placementOf(installedApp.name);
       const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
       if (leaving && own === null) {
@@ -3926,9 +3932,8 @@ async function checkAndRemoveApplicationInstance({
         });
       }
       // How this app holds its region, and what a copy leaving it counts.
-      const mode = geolocationMode.geolocationModeOf(spec);
-      const restricted = Array.isArray(spec?.geolocation) && spec.geolocation.length > 0;
-      const holdsSyncedData = spec ? evacuationSafety.syncedComponents(spec).length > 0 : false;
+      const mode = rule?.mode ?? geolocationMode.GeolocationMode.STRICT;
+      const restricted = rule?.restricted ?? false;
       const minInstances = installedApp.instances || config.fluxapps.minimumInstances;
       // Marks this node leaving the app, then counts the other copies that stay:
       // marked first, so a copy counting at the same moment does not count this one.
@@ -3941,12 +3946,12 @@ async function checkAndRemoveApplicationInstance({
         });
         return { staying: counted.staying, needed };
       };
-      const misplacedByCount = misplaced !== null && spec && (holdsSyncedData || geolocationMode.keepsCount(mode));
+      const misplacedByCount = misplaced !== null && Boolean(rule?.regionCounting);
       // For an app with a geolocation, the surplus is of copies the region holds:
       // a copy outside it is the hand-back's, and the copy that came in to replace
       // it is not spare.
       // eslint-disable-next-line no-await-in-loop
-      const surplusList = restricted && spec ? await inRegionLocations(runningAppList, spec.geolocation) : runningAppList;
+      const surplusList = restricted ? await inRegionLocations(runningAppList, rule.geolocation) : runningAppList;
       // eslint-disable-next-line no-await-in-loop
       const decision = await reasonToGiveUpApp(installedApp, surplusList, localSocketAddr, {
         isComponentRunningLocally,
@@ -3992,7 +3997,7 @@ async function checkAndRemoveApplicationInstance({
       }
       // A surplus copy of an app with a geolocation leaves only while the region
       // holds the instance count without it.
-      if (decision.giveUp && decision.reason === GiveUpReason.SURPLUS && restricted && spec) {
+      if (decision.giveUp && decision.reason === GiveUpReason.SURPLUS && restricted) {
         // eslint-disable-next-line no-await-in-loop
         const { staying, needed } = await leaveByCount(GiveUpReason.SURPLUS);
         if (staying.length < needed) {
