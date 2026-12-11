@@ -63,22 +63,6 @@ function ownsTurn(holders, own, turn) {
 }
 
 /**
- * Whether a holder has owned a whole turn strictly between two turns: one that
- * stood down in `sinceTurn` and has since had a turn of its own to leave in.
- * @param {Array<{collateral: string, key: string}>} holders The app's holders.
- * @param {{collateral: string, key: string}} own The holder asking.
- * @param {number} sinceTurn
- * @param {number} atTurn
- * @returns {boolean}
- */
-function ownedTurnSince(holders, own, sinceTurn, atTurn) {
-  for (let turn = sinceTurn + 1; turn < atTurn; turn += 1) {
-    if (ownsTurn(holders, own, turn)) return true;
-  }
-  return false;
-}
-
-/**
  * May this holder hand this app back on this pass, by the turn rule alone?
  *
  * The pacing half of the decision; it says nothing about safety, which the
@@ -140,5 +124,5 @@ function mayHandBack(holders, own, minInstances, pass, turnMs) {
 }
 
 module.exports = {
-  turnOf, turnOwner, ownsTurn, ownedTurnSince, mayHandBack,
+  turnOf, turnOwner, ownsTurn, mayHandBack,
 };

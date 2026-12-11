@@ -1779,6 +1779,16 @@ async function holdLeavingCopy(rawIdentifier) {
 }
 
 /**
+ * Whether an attempt to hand a copy back holds this component stopped
+ * (holdLeavingCopy).
+ * @param {string} rawIdentifier
+ * @returns {boolean}
+ */
+function isLeavingCopy(rawIdentifier) {
+  return leavingCopies.has(canonical(rawIdentifier));
+}
+
+/**
  * Ends holdLeavingCopy's hold; the component's other inputs decide again.
  * @param {string} rawIdentifier Component identifier.
  * @returns {void}
@@ -2057,6 +2067,7 @@ module.exports = {
   setControllerDesiredAndWait,
   holdLeavingCopy,
   releaseLeavingCopy,
+  isLeavingCopy,
   setRunningUnlessOperatorStopped,
   holdStopped,
   releaseHold,

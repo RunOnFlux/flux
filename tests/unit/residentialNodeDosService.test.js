@@ -1021,17 +1021,6 @@ describe('residentialNodeDosService tests', () => {
       expect(service.turnOf((6 * service.TURN_MS) - 1)).to.equal(5);
     });
 
-    it('tells a stood-down holder when it has owned a whole turn since', () => {
-      const holders = KEYS.map((key) => ({ collateral: `tx-${key}:0`, key }));
-      const [own] = holders;
-      let first = 1000;
-      while (!service.ownsTurn(holders, own, first)) first += 1;
-      let next = first + 1;
-      while (!service.ownsTurn(holders, own, next)) next += 1;
-
-      expect(service.ownedTurnSince(holders, own, first, next)).to.equal(false);
-      expect(service.ownedTurnSince(holders, own, first, next + 1)).to.equal(true);
-    });
   });
 
   describe('ownsTurn', () => {
