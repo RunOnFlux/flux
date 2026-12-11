@@ -1,16 +1,15 @@
 /*
- * A keep app with synced data gives up one copy outside its region for each copy that
- * comes into it, and holds its instance count throughout.
+ * A strict app with synced data keeps every copy outside its region until a copy
+ * inside it holds the data, and then all of them leave.
  *
- * Three holders of a g: app wanting three, pinned to DE, described geolocationMode:keep,
- * on four nodes. The table moves two holders and the fourth node to FR, leaving one
- * holder in DE. Each moved holder judges itself misplaced on passes of turns it owns,
- * counts two other copies staying - the other moved holder and the one in DE - against
- * the three it needs, and keeps the app.
+ * Two holders of a g: app wanting two, pinned to DE, on three nodes. The table moves
+ * both holders and the third node to FR: nothing in the region can take the app. Each
+ * holder judges itself misplaced on passes of turns it owns, counts no copy in DE
+ * staying, and keeps the app; the app keeps both its copies and its data.
  *
- * The table then places the fourth node in DE. It takes the app, its syncthing pulls
- * the data, and one moved holder leaves, counting three copies staying. The other moved
- * holder stays: without it the app would hold two.
+ * The table then places the third node in DE. It takes the app, its syncthing pulls
+ * the data, and each holder outside DE, counting that copy as staying and holding the
+ * data, leaves. Strict: none waits for a second copy in DE.
  *
  * Real syncthing: a copy counts as holding the data only when this node's syncthing
  * has it connected and complete.
@@ -35,20 +34,18 @@ import { driveTurnsOwnedBy } from '../framework/app-turns.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
-const NODES = 4;
-const HOLDERS = 3;
+const NODES = 3;
+const HOLDERS = 2;
 const PIN = ['acEU_DE'];
 const TICKING_NODE = 0;
 
-describe('4802: a keep app gives up one copy outside its region per copy that comes in', function () {
+describe('5001: a strict synced app keeps its copies until its region holds the data', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
-  const appName = `e2ekeep${Date.now()}`;
+  const appName = `e2estrict${Date.now()}`;
   const folder = `flux${appName}_${appName}`;
   let holders;
-  let moved;
-  let stays;
   let free;
   let root;
 
@@ -89,7 +86,6 @@ describe('4802: a keep app gives up one copy outside its region per copy that co
       name: appName,
       instances: HOLDERS,
       geolocation: PIN,
-      description: 'geolocationMode:keep',
       compose: [{
         name: appName,
         description: 'g: component',
@@ -110,15 +106,14 @@ describe('4802: a keep app gives up one copy outside its region per copy that co
     holders = await installedInstanceIndices(env, appName);
     free = [...Array(NODES).keys()].find((i) => !holders.includes(i));
     expect(free, 'one node does not hold the app').to.be.a('number');
-    [stays] = holders;
-    moved = holders.slice(1);
-    root = (await getFolderConfig(env.clients[stays], folder)).path;
+    root = (await getFolderConfig(env.clients[holders[0]], folder)).path;
     await waitFor(async () => (await Promise.all(holders.map((i) => readPath(env.clients[i], `${root}/appdata/placed.txt`))))
       .every((content) => content !== null), {
-      timeout: 180000, interval: 3000, label: 'every holder has the data',
+      timeout: 180000, interval: 3000, label: 'both holders have the data',
     });
 
-    await publishLocationTable(env, { domains: 1, countryByIp: toFr([...moved, free]) });
+    // Every node to FR: the app's region has no node at all.
+    await publishLocationTable(env, { domains: 1, countryByIp: toFr([...holders, free]) });
     await stopTicker();
   });
 
@@ -128,47 +123,50 @@ describe('4802: a keep app gives up one copy outside its region per copy that co
     await env?.teardown();
   });
 
-  it('keeps every copy while its region holds only one', async function () {
+  it('keeps both copies while nothing in its region can hold the app', async function () {
     this.timeout(1200000);
     const marks = env.clients.map((client) => client.getLastEventId());
+    // A holder judged on the second pass of a turn it owns: on a pass that could
+    // have let it go by turn.
     const judgedInOwnTurn = (i) => events(i, 'giveUp:considered', (d) => d.appName === appName && d.reason === 'MISPLACED'
       && d.code !== 'AWAITING_TURN', marks[i]).length > 0;
     // eslint-disable-next-line no-restricted-syntax
-    for (const holder of moved) {
+    for (const holder of holders) {
       // eslint-disable-next-line no-await-in-loop
       await driveTurnsOwnedBy(env, holders, holder, async () => judgedInOwnTurn(holder)
         || !(await installedInstanceIndices(env, appName)).includes(holder), { turns: 3, label: `node ${holder} judged in a turn it owns` });
     }
 
-    expect(await installedInstanceIndices(env, appName), 'every copy stays').to.have.members(holders);
-    moved.forEach((i) => {
+    expect(await installedInstanceIndices(env, appName), 'both copies stay').to.have.members(holders);
+    holders.forEach((i) => {
       const counted = events(i, 'giveUp:counted', (d) => d.appName === appName, marks[i]);
       expect(counted, `node ${i} counted the copies that stay`).to.not.be.empty;
-      expect(counted.at(-1).data.needed).to.equal(HOLDERS);
-      expect(counted.at(-1).data.staying.length, `node ${i} counted the other two copies`).to.equal(2);
+      expect(counted.at(-1).data).to.deep.include({ needed: 1, staying: [] });
     });
+    expect(await Promise.all(holders.map((i) => readPath(env.clients[i], `${root}/appdata/placed.txt`))), 'the data stays on both')
+      .to.deep.equal(['placed', 'placed']);
   });
 
-  it('gives up one copy outside its region once a copy comes in, and keeps the other', async function () {
+  it('takes the app in its region once a node there has room, and the copies outside it leave', async function () {
     this.timeout(1200000);
-    await publishLocationTable(env, { domains: 1, countryByIp: toFr(moved) });
+    const marks = env.clients.map((client) => client.getLastEventId());
+    await publishLocationTable(env, { domains: 1, countryByIp: toFr(holders) });
 
     await driveUntil(env.clients[free], async () => (await installedInstanceIndices(env, appName)).includes(free), {
-      timeoutMs: 600000, label: 'the node now in the region took the app',
+      timeoutMs: 600000, label: 'the node in the region took the app',
     });
     await driveUntil(env.clients[free], async () => (await readPath(env.clients[free], `${root}/appdata/placed.txt`)) !== null, {
-      timeoutMs: 300000, label: 'the data reached it',
+      timeoutMs: 300000, label: 'the data reached the node in the region',
     });
-    await driveUntil(env.clients[free], async () => (await installedInstanceIndices(env, appName)).length === HOLDERS, {
-      blocks: 6 * GIVE_UP_PERIOD_BLOCKS, label: 'one copy outside the region left',
+    await driveUntil(env.clients[free], async () => (await installedInstanceIndices(env, appName)).every((i) => i === free), {
+      blocks: 6 * GIVE_UP_PERIOD_BLOCKS, label: 'both copies outside the region left',
     });
 
-    // Passes enough for the other to have gone, had it been free to.
-    await driveUntil(env.clients[free], async () => false, { blocks: 4 * GIVE_UP_PERIOD_BLOCKS, label: 'passes after the first departure' })
-      .catch(() => {});
-    const now = await installedInstanceIndices(env, appName);
-    expect(now, 'the instance count holds').to.have.lengthOf(HOLDERS);
-    expect(now).to.include.members([stays, free]);
-    expect(moved.filter((i) => now.includes(i)), 'exactly one copy outside the region stays').to.have.lengthOf(1);
+    holders.forEach((i) => {
+      const counted = events(i, 'giveUp:counted', (d) => d.appName === appName && d.staying.length > 0, marks[i]);
+      expect(counted, `node ${i} left counting a copy that stays`).to.not.be.empty;
+      expect(counted.at(-1).data.staying.map((address) => address.split(':')[0])).to.deep.equal([subnet.nodeIp(free + 1)]);
+    });
+    expect(await readPath(env.clients[free], `${root}/appdata/placed.txt`)).to.equal('placed');
   });
 });
