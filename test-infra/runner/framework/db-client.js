@@ -343,6 +343,13 @@ export function dbClient(nodeNum) {
       return state ? state.restore?.unfinished === true : null;
     },
 
+    // The app's fence on this node ({ since }), or null.
+    async fenced(name) {
+      const localDb = await db('appsLocal');
+      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, fenced: 1 } });
+      return doc?.fenced ?? null;
+    },
+
     // The app's leaving mark on this node ({ since, reason }), or null.
     async leaving(name) {
       const localDb = await db('appsLocal');

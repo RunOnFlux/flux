@@ -82,6 +82,7 @@ const cloudUIUpdateService = require('./cloudUIUpdateService');
 const appTamperingBlocklistService = require('./appTamperingBlocklistService');
 const residentialNodeDosService = require('./residentialNodeDosService');
 const peerSetStabilityService = require('./peerSetStabilityService');
+const cutoffFence = require('./appLifecycle/cutoffFence');
 const dosRecurrenceService = require('./dosRecurrenceService');
 const outboundPathService = require('./outboundPathService');
 const uplinkService = require('./uplinkService');
@@ -568,6 +569,15 @@ async function startFluxFunctions() {
       onPeerEvent: (event, cb) => peerManager.on(event, cb),
       offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
       isAboveThreshold: () => peerManager.isAboveThreshold(),
+    });
+
+    // A g: primary that loses its peer set fences itself on the same edge, before
+    // a standby may count it free.
+    cutoffFence.start({
+      onPeerEvent: (event, cb) => peerManager.on(event, cb),
+      offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
+      isAboveThreshold: () => peerManager.isAboveThreshold(),
+      peerCount: () => peerManager.getNumberOfPeers(),
     });
 
     // Whether this node's calls to other nodes reach them. Started beside the

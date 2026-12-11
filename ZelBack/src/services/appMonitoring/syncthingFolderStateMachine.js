@@ -2190,6 +2190,15 @@ async function decideFolderSyncState(params) {
   // turns on whether another holder runs the app. Every holder of an r: folder runs it.
   const othersRunTheApp = containerDataFlags.includes('g') ? othersHold : null;
 
+  // A fenced app's g: folder stays paused, its type as it is, whatever this pass
+  // read: its fence alone releases it (cutoffFence), and while the fence cannot be
+  // read it is not released.
+  if (containerDataFlags.includes('g') && await appsRuntimeState.isFenced(identifier).catch(() => true)) {
+    syncthingFolder.paused = true;
+    if (syncFolder?.type) syncthingFolder.type = syncFolder.type;
+    return { syncthingFolder, cache: receiveOnlySyncthingAppsCache.get(appId) ?? { restarted: false, numberOfExecutions: 0 } };
+  }
+
   // A folder an unfinished restore holds takes the transition on every pass,
   // whatever state it is in - sending, settled, just started - so only healing
   // from a peer that holds the data, a restore that finishes, or its owner's

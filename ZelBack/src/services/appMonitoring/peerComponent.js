@@ -1,4 +1,5 @@
 const axios = require('axios');
+const config = require('config');
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
 const peerIdentityService = require('../peerIdentityService');
@@ -6,6 +7,21 @@ const {
   extractIp, extractPort, socketAddressesMatch, ipsMatch,
 } = require('../utils/socketAddressUtils');
 const { silenceVerdict, SilenceVerdict } = require('./peerFolderLiveness');
+
+// When this node first found each silent peer gone, per component: what the
+// wait before treating it as free counts from.
+const goneSince = new Map();
+
+/**
+ * How long a peer must have been found gone before it counts as free: twice the
+ * time a node takes to lose its own peer set, which is when a primary cut off
+ * from the network fences itself (cutoffFence). This node first finds a peer
+ * gone no earlier than the cut, so a primary it then waits out has fenced.
+ * @returns {number} ms
+ */
+function silentPrimaryWaitMs() {
+  return 2 * config.peers.wsPingIntervalMs * (config.peers.wsMaxMissedPongs + 1);
+}
 
 /**
  * What this node can show about a peer's copy of an app's g: components. UNKNOWN
@@ -203,9 +219,12 @@ async function peerComponentState(peerSocketAddr, {
 
 /**
  * What a peer that did not reply at all can be shown to be doing with an app's
- * g: components: free only when this node's own syncthing shows the peer's
- * connection gone for every one of their folders. A folder still connected is a
- * component the peer may still be writing.
+ * g: components: free only when this node's own syncthing has shown the peer's
+ * connection gone for every one of their folders for silentPrimaryWaitMs, and
+ * no peer asked reaches it. A folder still connected is a component the peer may
+ * still be writing; one gone for less than the wait may be on a primary that has
+ * not fenced yet; a peer others reach is cut off from this node alone, and
+ * running. Peers that cannot be asked say nothing either way.
  * @param {string} peerSocketAddr The peer's socket address.
  * @param {object} ctx As peerComponentState.
  * @returns {Promise<string>} NOT_RUNNING or UNKNOWN.
@@ -217,10 +236,29 @@ async function silentPeerState(peerSocketAddr, {
   const verdicts = await Promise.all(appIds.map((appId) => silenceVerdict(appId, peerSocketAddr, liveness)));
   const verdict = verdicts.find((each) => each !== SilenceVerdict.GONE) ?? SilenceVerdict.GONE;
   fluxEventBus.count('peer:silenceVerdict', identifier, verdict);
+  const key = `${identifier}|${peerSocketAddr}`;
   if (verdict === SilenceVerdict.GONE) {
-    log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent and this node's syncthing shows its connection for ${appIds.join(', ')} gone - the app is free there`);
+    if (!goneSince.has(key)) goneSince.set(key, Date.now());
+    const waited = Date.now() - goneSince.get(key);
+    const wait = silentPrimaryWaitMs();
+    if (waited < wait) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'awaitingFence');
+      log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent and gone from this node's syncthing for app:${appName} - waiting ${Math.ceil((wait - waited) / 1000)}s more for it to have fenced itself, will not start`);
+      return PeerComponent.UNKNOWN;
+    }
+    // Gone from here is not gone: a link broken between this node and the peer
+    // alone leaves the peer reaching the rest of the network, and running.
+    // eslint-disable-next-line global-require
+    const fluxNetworkHelper = require('../fluxNetworkHelper');
+    if (await fluxNetworkHelper.peersFindAt(peerSocketAddr) === fluxNetworkHelper.PeerFinding.REACHED) {
+      fluxEventBus.count('masterSlave:decision', identifier, 'reachedByWitness');
+      log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is gone from this node for app:${appName}, and other nodes still reach it - will not start`);
+      return PeerComponent.UNKNOWN;
+    }
+    log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent, this node's syncthing shows its connection for ${appIds.join(', ')} gone for ${Math.round(waited / 1000)}s, and no other node asked reaches it - the app is free there`);
     return PeerComponent.NOT_RUNNING;
   }
+  goneSince.delete(key);
   log.info(`${logPrefix}: peer node (${label}) at ${ipToCheck} is silent for app:${appName} and ${SILENCE_REASONS[verdict]}, will not start`);
   return PeerComponent.UNKNOWN;
 }
@@ -315,4 +353,6 @@ module.exports = {
   componentStateOnPeers,
   componentStateOnOtherHolders,
   peerUndecided,
+  silentPrimaryWaitMs,
+  forgetGone: () => goneSince.clear(),
 };

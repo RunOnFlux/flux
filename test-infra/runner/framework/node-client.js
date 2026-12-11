@@ -363,6 +363,9 @@ export function nodeClient(nodeNum) {
         'syncthing:folderReady',
         'syncthing:folderNotReady',
         'primaryRole:changed',
+        // a node that lost its peer set fencing its g: components, and its release
+        'fence:applied',
+        'fence:released',
         'primaryRole:standDownGiven',
         'primaryRole:returned',
         // a restore's record that it is replacing a component's data, written or cleared

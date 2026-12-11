@@ -4050,6 +4050,8 @@ function getNumberOfPeers() {
 
 module.exports = {
   isFluxAvailable,
+  peersFindAt,
+  PeerFinding,
   fluxAvailability,
   FluxAvailability,
   NOT_LISTED_MESSAGE,

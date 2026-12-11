@@ -48,6 +48,7 @@ const mountParser = require('../utils/mountParser');
 const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
+const cutoffFence = require('./cutoffFence');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
@@ -5275,6 +5276,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
       }
     }
 
+    cutoffFence.forgetOthers(new Set(appsInstalled.data.map((app) => app.name)));
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled.data) {
       let fdmOk = true;
@@ -5332,6 +5334,19 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           // eslint-disable-next-line no-continue
           continue;
         }
+        // Before FDM is asked: a node cut off from the network cannot reach it, and
+        // must neither start a g: component nor release a fence on its answer.
+        cutoffFence.noteMembers(installedApp.name, members);
+        // eslint-disable-next-line no-await-in-loop
+        const fenceGate = await cutoffFence.gate(installedApp.name, members, async () => componentStateOnOtherHolders(
+          (name) => registryManagerModule.appLocation(name),
+          await fluxNetworkHelper.getLocalSocketAddress(),
+          {
+            appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
+          },
+        ));
+        // eslint-disable-next-line no-continue
+        if (fenceGate === cutoffFence.Gate.HOLD) continue;
         // operator explicitly stopped every g: component of the app; don't elect
         // or act on it until they start one. A component stopped on its own stays
         // down by its lock, and the election decides the rest.
