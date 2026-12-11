@@ -450,7 +450,9 @@ export function nodeClient(nodeNum) {
         'giveUp:safety',
         'giveUp:attempt',
         'giveUp:strandedIndex',
-        'giveUp:standDown',
+        // the copies a leaving copy counted as staying, and a leaving mark ended
+        'giveUp:counted',
+        'giveUp:leavingCleared',
         'giveUp:passSkipped',
         'giveUp:passStarted',
         'giveUp:passEnded',
@@ -458,7 +460,6 @@ export function nodeClient(nodeNum) {
         'giveUp:decisionStale',
         // a hand-back on an image this node cannot run, and whether its tag still names that build
         'giveUp:unrunnableImage',
-        'giveUp:standDownReleased',
         'residential:decided',
         'residential:staging',
         // spawner:noCandidates USED to be published here and was not subscribed:

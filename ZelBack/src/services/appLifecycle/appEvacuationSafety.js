@@ -101,8 +101,8 @@ function otherHostCount(locations, localSocketAddr) {
  *   election cannot say. Required - null and false are not interchangeable here.
  * @param {Function} deps.isComponentRunningLocally Whether a component
  *   identifier is running on this node right now. Required.
- * @param {Set<string>} [deps.handedBack] Identifiers of the r: and s: components an
- *   attempt has stopped, scanned and proven (leavingCopy).
+ * @param {Set<string>} [deps.handedBack] Identifiers of the components an attempt
+ *   has stopped, scanned and proven (leavingCopy).
  * @returns {Promise<{safe: boolean, code: string, reason: string}>} `code` is
  *   the machine-readable verdict - a refusal because the election cannot answer
  *   reads identically to an idle pass without it, and a node stuck that way
@@ -212,7 +212,9 @@ async function canSafelyRemoveApp(appName, deps) {
     // needing neither FDM nor the election, and the reason a load-balancer
     // outage stalls the trim only on the nodes actually holding a writer
     // instead of on all of them.
-    const gComponents = synced.filter((component) => component.syncMode === 'g');
+    // A g: component an attempt has stopped, scanned and proven held elsewhere
+    // (handedBack) is not running here, whatever the pass read before it.
+    const gComponents = synced.filter((component) => component.syncMode === 'g' && !handedBack.has(component.identifier));
     const runningHere = await Promise.all(
       gComponents.map((component) => isComponentRunningLocally(component.identifier)),
     );
