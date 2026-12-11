@@ -48,11 +48,17 @@ describe('5101 FluxOS opens an app port below 1024 as root, with no capability o
     env = await createTestEnv({ hookCtx: this, nodes: 3, unprivilegedNodes: [NOT_ROOT] });
     await bootAndPeer(env);
 
-    // FluxOS has decided about node's capability on both nodes, and set none
+    // FluxOS has decided about node's capability on both nodes, and set none; each
+    // node keeps ports below 1024 as a host does; FluxOS runs as root on one alone
     await Promise.all([ROOT, NOT_ROOT].map(async (index) => {
+      const { container } = env.clients[index];
       const { data } = await env.clients[index].waitForEvent('privilegedPorts:decided', () => true, DECIDED_MS);
       expect(data.fileCapability, `node ${index}'s decision`).to.equal('skipped');
       expect(await fileCapability(index), `node's file capability on node ${index}`).to.equal('');
+      expect((await execInContainer(container, 'cat /proc/sys/net/ipv4/ip_unprivileged_port_start')).stdout.trim(), `node ${index}'s first unprivileged port`)
+        .to.equal('1024');
+      const uid = (await execInContainer(container, 'ps -o uid= -p "$(systemctl show fluxos -p MainPID --value)"')).stdout.trim();
+      expect(uid === '0', `node ${index}'s FluxOS runs as uid ${uid}`).to.equal(index === ROOT);
     }));
 
     await pushTestApp(rootApp, 'v1', 'testapp');

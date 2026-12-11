@@ -409,6 +409,7 @@ class StaticIpContainer extends GenericContainer {
   #dnsServer;
   #stopSignal;
   #appArmorProfile;
+  #sysctls = {};
 
   withStaticIp(networkName, ip, aliases = []) {
     this.#staticIp = ip;
@@ -435,6 +436,12 @@ class StaticIpContainer extends GenericContainer {
     return this;
   }
 
+  // Kernel settings of the container's own namespaces, such as its network's.
+  withSysctls(sysctls) {
+    this.#sysctls = { ...this.#sysctls, ...sysctls };
+    return this;
+  }
+
   async beforeContainerCreated() {
     // Tag with this run's label so run-all.sh's between-suite cleanup can scope
     // removal to its own fleet (see runLabels()).
@@ -455,6 +462,7 @@ class StaticIpContainer extends GenericContainer {
     if (this.#appArmorProfile) {
       this.hostConfig.SecurityOpt = [...(this.hostConfig.SecurityOpt || []), `apparmor=${this.#appArmorProfile}`];
     }
+    if (Object.keys(this.#sysctls).length) this.hostConfig.Sysctls = { ...(this.hostConfig.Sysctls || {}), ...this.#sysctls };
     if (this.#staticIp && this.#networkName) {
       this.createOpts.NetworkingConfig = {
         EndpointsConfig: {
@@ -2139,6 +2147,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       // instead of stalling whatever asked for it until its own deadline.
       // Only the nodes: the stub resolves normally, or it would relay to itself.
       .withDnsServer(EXTERNAL_STUB_IP)
+      // A host keeps ports below 1024 for root and holders of CAP_NET_BIND_SERVICE;
+      // Docker opens them to every user in a container unless told otherwise.
+      .withSysctls({ 'net.ipv4.ip_unprivileged_port_start': '1024' })
       .withExtraHosts(fdmExtraHosts(FDM_IP))
       .withBindMounts([...bindMounts, ...clockMounts])
       .withLogConsumer(logCollector)
