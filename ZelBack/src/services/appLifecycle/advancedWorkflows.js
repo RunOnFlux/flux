@@ -52,13 +52,14 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
 const cutoffFence = require('./cutoffFence');
+const copyExclusion = require('./copyExclusion');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
-  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided,
+  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided, peersFreedBySilence,
 } = require('../appMonitoring/peerComponent');
 const syncthingFolderStateMachine = require('../appMonitoring/syncthingFolderStateMachine');
 const strandedIndex = require('../appMonitoring/strandedIndex');
@@ -4998,11 +4999,21 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
 /**
  * Begins the start of each given g: component this node may run, in compose
  * order: an operator-started one through its stop lock, any other as primary.
+ * A holder this node counted free by its silence alone may be cut off or frozen
+ * and still writing: it is taken out of the app's folders everywhere first, and
+ * nothing starts while it cannot be taken out here.
+ * @param {string} appName
  * @param {object[]} members The components to start.
  * @param {string[]} runHere The components this node runs (runningHere).
+ * @param {object[]} [appMembers] Every g: component of the app.
  * @returns {Promise<boolean>} Whether a start was begun for any of them.
  */
-async function startMembers(members, runHere) {
+async function startMembers(appName, members, runHere, appMembers = members) {
+  const silent = [...new Set(appMembers.flatMap((member) => peersFreedBySilence(member.identifier)))];
+  if (silent.length
+    && !(await copyExclusion.excludeEverywhere(appName, appMembers, silent, await fluxNetworkHelper.getLocalSocketAddress()))) {
+    return false;
+  }
   let begun = false;
   // eslint-disable-next-line no-restricted-syntax
   for (const member of members) {
@@ -5062,7 +5073,7 @@ async function startMissingMembers(appName, members, runHere, receiveOnlyCache, 
     log.info(`masterSlaveApps: not starting app:${appName} that ${namedPrimary ? 'FDM names this node the primary of' : 'this node holds'} - a peer ${others === PeerComponent.RUNNING ? 'holds it' : 'could not be ruled out'}`);
     return false;
   }
-  const begun = await startMembers(toStart, runHere);
+  const begun = await startMembers(appName, toStart, runHere, members);
   if (begun) log.info(`masterSlaveApps: starting docker component:${toStart.map((member) => member.identifier).join(', ')}`);
   return begun;
 }
@@ -5279,6 +5290,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
         // Before FDM is asked: a node cut off from the network cannot reach it, and
         // must neither start a g: component nor release a fence on its answer.
         cutoffFence.noteMembers(installedApp.name, members);
+        copyExclusion.noteMembers(installedApp.name, members);
         // eslint-disable-next-line no-await-in-loop
         const fenceGate = await cutoffFence.gate(installedApp.name, members, async () => componentStateOnOtherHolders(
           (name) => registryManagerModule.appLocation(name),
@@ -5289,6 +5301,9 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
         ));
         // eslint-disable-next-line no-continue
         if (fenceGate === cutoffFence.Gate.HOLD) continue;
+        // eslint-disable-next-line no-await-in-loop
+        await copyExclusion.readmitPass(installedApp.name, members, await fluxNetworkHelper.getLocalSocketAddress())
+          .catch((error) => log.warn(`masterSlaveApps: ${installedApp.name}: the excluded holders could not be asked: ${error.message}`));
         // operator explicitly stopped every g: component of the app; don't elect
         // or act on it until they start one. A component stopped on its own stays
         // down by its lock, and the election decides the rest.
@@ -5339,7 +5354,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           continue;
         }
         const runsHere = members.some((member) => runHere.includes(member.identifier));
-        const start = () => startMembers(members, runHere);
+        const start = () => startMembers(installedApp.name, members, runHere);
         if (fdmOk) {
           // no ip means there was no row with ip on fdm
           // down means there was a row ip with status down

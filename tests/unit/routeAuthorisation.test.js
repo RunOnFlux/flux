@@ -123,6 +123,7 @@ const POLICY = {
   'POST /apps/promotedfolderholdings': 'fluxteam|fluxnode node=addressed',
   'POST /apps/promotedfolders': 'public node=addressed',
   'POST /apps/folderrecords': 'fluxteam|fluxnode node=addressed holds=folder',
+  'POST /apps/copyexclusion': 'fluxteam|fluxnode node=addressed holds=folder',
   'GET /apps/listallapps': 'public',
   'GET /apps/listappsimages': 'fluxteam',
   'GET /apps/installedapps/:appname?': 'public',

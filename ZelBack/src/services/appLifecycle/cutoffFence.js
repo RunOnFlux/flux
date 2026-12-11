@@ -16,10 +16,11 @@
 // (peerComponent), by which time a primary that lost its peers has fenced.
 //
 // A fenced app is released by the election (gate) once the peer set is back
-// above the threshold: when another holder runs the app, its folders receive the
-// new primary's data and drop their own; when none does, they are unpaused as
-// they were, and the copy goes back through the election keeping what it wrote.
-// While no holder can be asked, it stays fenced.
+// above the threshold: when another holder runs the app, its folders are dropped
+// and come back receiving the new primary's data (copyExclusion.resetFolders);
+// when none does, they are unpaused as they were, and the copy goes back through
+// the election keeping what it wrote. While no holder can be asked, it stays
+// fenced.
 
 const config = require('config');
 const log = require('../../lib/log');
@@ -29,6 +30,7 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const { PeerComponent } = require('../appMonitoring/peerComponent');
 const primaryRole = require('./primaryRole');
+const copyExclusion = require('./copyExclusion');
 
 const Gate = Object.freeze({
   // the election decides the app this pass
@@ -194,11 +196,14 @@ async function release(appName, members, othersHold) {
     return Gate.HOLD;
   }
   if (others === PeerComponent.RUNNING) {
-    // Received unpaused: the folder takes the running holder's data, and its own
-    // changes are reverted as a receiving folder's are.
-    const received = await Promise.all(members.map(({ appId }) => syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly', { unpause: true })));
-    if (!received.every(Boolean)) return Gate.HOLD;
+    // What this copy scanned before its folder paused is in the folder's sync
+    // records, and would win over the running holder's once sent: the folder is
+    // dropped and comes back receiving, its own changes reverted.
     await appsRuntimeState.clearFenced(appName);
+    if (!(await copyExclusion.resetFolders(appName, members))) {
+      await appsRuntimeState.setFenced(appName);
+      return Gate.HOLD;
+    }
     log.info(`cutoffFence - ${appName}: another holder runs it; this copy takes its data and drops its own`);
     fluxEventBus.publish('fence:released', { appName, outcome: 'discarded' });
     return Gate.HOLD;

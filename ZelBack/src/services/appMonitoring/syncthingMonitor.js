@@ -24,6 +24,7 @@ const { createMonitorAccelerator } = require('./syncthingMonitorAccelerator');
 const { createPeerFolderLiveness } = require('./peerFolderLiveness');
 const { socketAddressesMatch } = require('../utils/socketAddressUtils');
 const mountParser = require('../utils/mountParser');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { appsFolder } = require('../utils/appConstants');
 const {
   sortAndFilterLocations,
@@ -367,6 +368,20 @@ async function processContainerData(params) {
     return;
   }
   locations = sortAndFilterLocations(locations, localSocketAddr);
+
+  // A holder another took the app over from stays out of its g: folders until it
+  // has reset them (copyExclusion): what it wrote while gone must reach no copy.
+  if (mountParser.isGComponent(containerData)) {
+    let excluded;
+    try {
+      excluded = await appsRuntimeState.excludedCopiesOf(installedAppName);
+    } catch (error) {
+      log.warn(`processContainerData - ${appId} exclusions could not be read (${error.message}); leaving the folder as it is this cycle`);
+      unsafeFolderIds.add(appId);
+      return;
+    }
+    locations = locations.filter((location) => !excluded.some(({ peer }) => socketAddressesMatch(peer, location.ip)));
+  }
 
   // Build device configuration (parallelized internally)
   const devices = await buildDeviceConfiguration(
