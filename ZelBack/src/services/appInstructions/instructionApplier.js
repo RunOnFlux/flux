@@ -3,7 +3,6 @@ const log = require('../../lib/log');
 const { APP_INSTRUCTION_LINE, parseLine } = require('@runonflux/flux-spec');
 const appController = require('../appManagement/appController');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
-const appPlacements = require('../appManagement/appPlacements');
 const advancedWorkflows = require('../appLifecycle/advancedWorkflows');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../utils/removalOutcome');
@@ -26,7 +25,7 @@ const owedInstructions = require('./owedInstructions');
  * bringing each component once to the strongest thing asked of it (owedInstructions).
  * A one-off is settled when the copy is renewed, whatever renewed it: a redeploy, a
  * reinstall of a component and an install each settle what the node held by then. One
- * dated no later than this node took the app (appPlacements) asks nothing of it: the
+ * dated no later than this node took the app (appsRuntimeState.placementsOf) asks nothing of it: the
  * copy here did not exist when it was given. What is settled is recorded
  * (appliedInstructions).
  */
@@ -188,7 +187,7 @@ async function heldHere(name) {
   if (!app) return null;
   const record = await appInstructionStore.instructionRecord(app.name);
   if (!record || record.registration !== app.registration) return null;
-  const placedAt = (await appPlacements.placementsOf([app.name])).get(app.name)?.getTime();
+  const placedAt = (await appsRuntimeState.placementsOf([app.name])).get(app.name)?.getTime();
   if (placedAt === undefined) return null;
   const { ids } = await appController.operatorTargetIds(app.name);
   const components = ids.map(componentOf);

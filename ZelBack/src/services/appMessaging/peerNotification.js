@@ -18,7 +18,6 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
 const { isAppRunningEntry } = require('../utils/broadcastShape');
 const { instructionReport } = require('../appInstructions/instructionReport');
-const appPlacements = require('../appManagement/appPlacements');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { ANNOUNCE_INTERVAL_MS } = require('../utils/appConstants');
 
@@ -212,7 +211,7 @@ async function checkAndNotifyPeersOfRunningApps() {
     // since removed, and renew its record.
     await globalState.appDatabase.wait();
     // Every app installed at start has a record before the first snapshot reads them.
-    await appPlacements.waitForBackfill();
+    await appsRuntimeState.waitForBackfill();
 
     await fluxNetworkHelper.waitForLocalSocketAddress();
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPS_BEFORE_ANNOUNCEMENT_CYCLE);
@@ -297,7 +296,7 @@ async function checkAndNotifyPeersOfRunningApps() {
       // the network's copy of its location rows: those lapse in normal running
       // while the app goes on running here. An app with no record is announced
       // from its row, and from now without one.
-      const placements = await appPlacements.placementsOf(applicationsToBroadcast.map((application) => application.name));
+      const placements = await appsRuntimeState.placementsOf(applicationsToBroadcast.map((application) => application.name));
       const unrecorded = [];
       // eslint-disable-next-line no-restricted-syntax
       for (const application of applicationsToBroadcast) {

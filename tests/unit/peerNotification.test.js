@@ -135,8 +135,7 @@ describe('peerNotification tests', () => {
       appDatabase,
     },
     '../utils/nodeSigner': { nodeSigner: nodeSignerStub },
-    '../appManagement/appPlacements': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
-    '../appManagement/appsRuntimeState': { switchesInProgress: switchesInProgressStub },
+    '../appManagement/appsRuntimeState': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub, switchesInProgress: switchesInProgressStub },
     '../appInstructions/instructionReport': { instructionReport: (...args) => instructionReportStub(...args) },
     '../../lib/log': logStub,
   });

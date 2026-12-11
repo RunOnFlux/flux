@@ -29,7 +29,7 @@ const { DatabaseRetry, RETRY_MS: READ_RETRY_MS } = require('../utils/databaseRet
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { RUNNING_EXPIRY_MS, LAPSE_MARGIN_MS } = require('../utils/appConstants');
 const appQueryService = require('../appQuery/appQueryService');
-const appPlacements = require('../appManagement/appPlacements');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appUninstaller = require('./appUninstaller');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
@@ -89,7 +89,7 @@ async function actOnClaimed() {
     const res = await appQueryService.installedApps();
     if (res.status !== 'success') throw new Error('installed apps unreadable');
     installed = new Set(res.data.map((application) => application.name));
-    placements = await appPlacements.placementsOf(names);
+    placements = await appsRuntimeState.placementsOf(names);
   } catch (error) {
     log.error(`ownLocationLapse - the installed apps could not be read, read again: ${error.message}`);
     return false;
