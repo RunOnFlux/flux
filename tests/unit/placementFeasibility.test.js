@@ -267,6 +267,35 @@ describe('placementFeasibility tests', () => {
     });
   });
 
+  describe('countInRegion', () => {
+    const view = (entries) => storeStub.nodeLocationSnapshot.returns({
+      byIp: new Map(entries.map(([ip, n, c]) => [ip, viewEntry({
+        o: null, c, n, r: null, g: GENERATED,
+      })])),
+      ready: true,
+      generated: GENERATED,
+    });
+
+    it('counts the copies the view places in the region', () => {
+      view([['1.1.1.1', 'EU', 'DE'], ['2.2.2.2', 'EU', 'FR'], ['3.3.3.3', 'NA', 'US']]);
+
+      expect(placementFeasibility.countInRegion(['1.1.1.1:16127', '2.2.2.2:16127', '3.3.3.3:16127'], ['acEU'])).to.equal(2);
+      expect(placementFeasibility.countInRegion(['1.1.1.1:16127', '2.2.2.2:16127'], ['acEU_DE'])).to.equal(1);
+    });
+
+    it('counts a copy the view does not carry, as the placement count does', () => {
+      view([['3.3.3.3', 'NA', 'US']]);
+
+      expect(placementFeasibility.countInRegion(['9.9.9.9:16127', '3.3.3.3:16127'], ['acEU'])).to.equal(1);
+    });
+
+    it('counts every copy while the table is not loaded, and for an app with no geolocation', () => {
+      expect(placementFeasibility.countInRegion(['1.1.1.1:16127', '3.3.3.3:16127'], ['acEU'])).to.equal(2);
+      view([['3.3.3.3', 'NA', 'US']]);
+      expect(placementFeasibility.countInRegion(['3.3.3.3:16127'], [])).to.equal(1);
+    });
+  });
+
   describe('nodeLocationMatchesGeolocation', () => {
     const bh = { continentCode: 'AS', countryCode: 'BH' };
     const fi = { continentCode: 'EU', countryCode: 'FI' };
