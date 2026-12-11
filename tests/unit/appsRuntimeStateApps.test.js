@@ -236,6 +236,54 @@ describe('appsRuntimeState: the app level', () => {
     });
   });
 
+  describe('the fence', () => {
+    it('is none for an app this node has not fenced', async () => {
+      expect(await appsRuntimeState.fencedOf('web')).to.equal(null);
+      expect(await appsRuntimeState.isFenced('www_web')).to.equal(false);
+    });
+
+    it('records the time it was set, and keeps that time when set again', async () => {
+      const before = Date.now();
+      await appsRuntimeState.setFenced('web');
+      const first = await appsRuntimeState.fencedOf('web');
+      expect(first.since.getTime()).to.be.within(before - 1000, Date.now() + 1000);
+
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+      await appsRuntimeState.setFenced('web');
+      expect((await appsRuntimeState.fencedOf('web')).since.getTime()).to.equal(first.since.getTime());
+    });
+
+    it('is read for each component of the app, and for an app named alone', async () => {
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.setFenced('solo');
+      expect(await appsRuntimeState.isFenced('www_web')).to.equal(true);
+      expect(await appsRuntimeState.isFenced('db_web')).to.equal(true);
+      expect(await appsRuntimeState.isFenced('solo')).to.equal(true);
+      expect(await appsRuntimeState.isFenced('www_other')).to.equal(false);
+    });
+
+    it('is cleared on release', async () => {
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.clearFenced('web');
+      expect(await appsRuntimeState.fencedOf('web')).to.equal(null);
+    });
+
+    it('leaves the leaving mark and the components as they are', async () => {
+      await appsRuntimeState.setOperatorStopped('www_web', true);
+      await appsRuntimeState.setLeaving('web', appsRuntimeState.LeavingReason.MISPLACED);
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.clearFenced('web');
+      expect((await appsRuntimeState.leavingOf('web')).reason).to.equal('MISPLACED');
+      expect((await appsRuntimeState.operatorStopState('www_web')).stopped).to.equal(true);
+    });
+
+    it('goes with the app', async () => {
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.removeApp('web');
+      expect(await appsRuntimeState.fencedOf('web')).to.equal(null);
+    });
+  });
+
   describe('components on the app document', () => {
     it('keeps each component under its own name, beside the app level', async () => {
       await appsRuntimeState.recordPlacement('web');

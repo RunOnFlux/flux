@@ -21,7 +21,7 @@ const FOLDER = 'fluxn8n_n8napp';
  */
 function loadRole({
   primary = false, changeType, folder = null, operatorStopped = false, superseded = false, restoreUnfinished = false,
-  inSlot = async () => {}, afterRun = () => {},
+  inSlot = async () => {}, afterRun = () => {}, fenced = false,
 } = {}) {
   const calls = [];
   const note = (name) => (...args) => { calls.push([name, ...args]); };
@@ -81,6 +81,7 @@ function loadRole({
     '../appMonitoring/syncthingFolderWrites': folderWrites,
     './primaryRoleChanges': changes,
     '../appMonitoring/peerComponent': peerComponent,
+    '../appManagement/appsRuntimeState': { isFenced: fenced === null ? sinon.stub().rejects(new Error('db down')) : sinon.stub().resolves(fenced) },
   });
   const roleEvents = () => bus.publish.getCalls().filter((c) => c.args[0] === 'primaryRole:changed').map((c) => c.args[1]);
   return {
@@ -550,6 +551,25 @@ describe('primaryRole', () => {
       expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder' || c[0] === 'setRunningUnlessOperatorStopped')).to.deep.equal([]);
       expect(returned(t)).to.deep.equal([]);
       sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'restoreUnfinished');
+    });
+
+    it('leaves a fenced copy to its fence, asking no one', async () => {
+      const t = loadRole({ folder: PAUSED_SENDING, fenced: true });
+      const othersHold = sinon.stub().resolves(PeerComponent.NOT_RUNNING);
+
+      await t.role.holdAsStandby(APP, FOLDER, { othersHold });
+
+      expect(othersHold.called).to.equal(false);
+      expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder' || c[0] === 'setRunningUnlessOperatorStopped')).to.deep.equal([]);
+      sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'fenced');
+    });
+
+    it('leaves a copy whose fence cannot be read to its fence', async () => {
+      const t = loadRole({ folder: PAUSED_SENDING, fenced: null });
+
+      await t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => PeerComponent.NOT_RUNNING });
+
+      expect(t.calls.filter((c) => c[0] === 'patch' || c[0] === 'folder')).to.deep.equal([]);
     });
 
     it('stays paused while a holder cannot be ruled out', async () => {

@@ -483,6 +483,11 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
   if (await appsRuntimeState.isRestoreUnfinished(identifier)) {
     return { desired: false, reason: 'restoreUnfinished', force: false };
   }
+  // A fenced app stays down whatever else asks for it, across a restart: its node
+  // lost its peer set while running it, and another holder may have taken it over.
+  if (spec.isG && await appsRuntimeState.isFenced(identifier)) {
+    return { desired: false, reason: 'fenced', force: false };
+  }
   if (operationDesired.get(identifier) === 'stopped') return { desired: false, reason: 'operationHold', force: false };
   if (leavingCopies.has(identifier)) return { desired: false, reason: 'leavingCopy', force: false };
   if (spec.isG || spec.isR) {
