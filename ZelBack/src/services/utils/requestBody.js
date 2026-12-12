@@ -1,0 +1,182 @@
+const crypto = require('node:crypto');
+const getRawBody = require('raw-body');
+const messageHelper = require('../messageHelper');
+
+/**
+ * A request's body, read once, for every route.
+ *
+ * The raw body is read up to MAX_BODY_BYTES; its size is kept as `req.bodyBytes`
+ * (for a route that takes less) and its SHA-256 as `req.bodyDigest` (a request
+ * with no body has 0 bytes and the digest of the empty body).
+ * It is then parsed into `req.body` by its content type:
+ *
+ *   - `application/json`, `application/*+json`, or no content type: JSON;
+ *   - `application/x-www-form-urlencoded` or `text/plain`: JSON when the text is
+ *     a JSON object or array, as browsers and nodes that stringify an object
+ *     send it, otherwise form fields;
+ *   - `multipart/*`: not read. The route reads its own stream (an upload).
+ *
+ * Any other content type, and a compressed body, is refused with 415, a body that
+ * does not parse with 400. A body over the limit is refused with 413 and one that
+ * stops arriving for BODY_IDLE_MS with 408, each with the connection closed and
+ * nothing more of the body read: a declared length over the limit is refused
+ * before any of it is read. A route with no body sees `{}`.
+ */
+
+/** The largest body a route takes whole: an app specification or a raw transaction, with room. */
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+
+/** How long a body may go without any of it arriving (nginx's client_body_timeout default). */
+const BODY_IDLE_MS = 60 * 1000;
+
+const EMPTY_DIGEST = crypto.createHash('sha256').digest();
+
+function refuse(res, status, message, name) {
+  res.status(status).json(messageHelper.createErrorMessage(message, name, status));
+}
+
+// Answers, and closes the connection rather than reading the rest of the body.
+function refuseAndClose(res, status, message, name) {
+  res.set('Connection', 'close');
+  refuse(res, status, message, name);
+}
+
+/**
+ * Form fields as an object; a field named twice keeps its last value.
+ * @param {string} text
+ * @returns {object}
+ */
+function formFields(text) {
+  return Object.fromEntries(new URLSearchParams(text));
+}
+
+/**
+ * The object a body's text carries.
+ * @param {string} text
+ * @param {'json'|'form'} kind
+ * @returns {object}
+ * @throws {SyntaxError} when the text is not a JSON object or array, for JSON
+ */
+function parseText(text, kind) {
+  const trimmed = text.trim();
+  if (kind === 'form' && !trimmed.startsWith('{') && !trimmed.startsWith('[')) return formFields(text);
+  const value = JSON.parse(trimmed);
+  if (value === null || typeof value !== 'object') throw new SyntaxError('a body is a JSON object or array');
+  return value;
+}
+
+/**
+ * How a request's body is parsed, by its content type.
+ * @param {import('express').Request} req
+ * @returns {'json'|'form'|'stream'|null} null for a type no route takes
+ */
+function kindOf(req) {
+  if (!req.headers['content-type']) return 'json';
+  if (req.is('multipart/*')) return 'stream';
+  if (req.is('application/json') || req.is('application/*+json')) return 'json';
+  if (req.is('application/x-www-form-urlencoded') || req.is('text/plain')) return 'form';
+  return null;
+}
+
+/**
+ * Parses what readBody read.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+function parseBody(req, res, next) {
+  const kind = kindOf(req);
+  if (kind === 'stream') {
+    next();
+    return;
+  }
+  const raw = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!raw || raw.length === 0) {
+    req.bodyBytes = 0;
+    req.bodyDigest = EMPTY_DIGEST;
+    req.body = {};
+    next();
+    return;
+  }
+  if (kind === null) {
+    refuse(res, 415, `A request body of type ${req.headers['content-type']} is not accepted`, 'UnsupportedMediaType');
+    return;
+  }
+  const charset = (req.headers['content-type'] || '').match(/charset=([^;\s]+)/i)?.[1];
+  if (charset && !/^utf-?8$/i.test(charset)) {
+    refuse(res, 415, 'A request body is UTF-8', 'UnsupportedMediaType');
+    return;
+  }
+  req.bodyBytes = raw.length;
+  req.bodyDigest = crypto.createHash('sha256').update(raw).digest();
+  try {
+    req.body = parseText(raw.toString('utf8'), kind);
+  } catch (error) {
+    refuse(res, 400, `The request body does not parse: ${error.message}`, 'BadRequest');
+    return;
+  }
+  next();
+}
+
+/**
+ * Reads a body whole, up to MAX_BODY_BYTES, into `req.body` as a Buffer. A
+ * multipart body is its route's to stream and is not read.
+ *
+ * Refused, with the connection closed and no more of the body read: a declared
+ * length over the limit (before any of it is read), a body that passes the limit,
+ * and one that stops arriving for BODY_IDLE_MS. A compressed body is refused.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+function readBody(req, res, next) {
+  if (kindOf(req) === 'stream') {
+    next();
+    return;
+  }
+  const encoding = (req.headers['content-encoding'] || 'identity').toLowerCase();
+  if (encoding !== 'identity') {
+    refuseAndClose(res, 415, 'A request body is not compressed', 'UnsupportedMediaType');
+    return;
+  }
+  // raw-body refuses a declared length over the limit before reading any of it.
+  const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
+  let answered = false;
+  let idle;
+  const armIdle = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => {
+      answered = true;
+      refuseAndClose(res, 408, `No part of the request body arrived for ${BODY_IDLE_MS / 1000} s`, 'RequestTimeout');
+      req.pause();
+    }, BODY_IDLE_MS);
+  };
+  armIdle();
+  req.on('data', armIdle);
+  getRawBody(req, { length: declared, limit: MAX_BODY_BYTES }).then((raw) => {
+    clearTimeout(idle);
+    req.removeListener('data', armIdle);
+    if (answered) return;
+    req.body = raw;
+    next();
+  }, (error) => {
+    clearTimeout(idle);
+    req.removeListener('data', armIdle);
+    if (answered) return;
+    if (error.type === 'entity.too.large') {
+      refuseAndClose(res, 413, `A request body is at most ${MAX_BODY_BYTES} bytes`, 'PayloadTooLarge');
+      return;
+    }
+    refuseAndClose(res, error.status || 400, error.message, 'BadRequest');
+  });
+}
+
+/** The middleware, in order: read, then parse. */
+const requestBody = [readBody, parseBody];
+
+module.exports = {
+  BODY_IDLE_MS,
+  MAX_BODY_BYTES,
+  parseText,
+  requestBody,
+};

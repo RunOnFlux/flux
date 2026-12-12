@@ -1,4 +1,5 @@
 const chai = require('chai');
+const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 
 const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
@@ -6,8 +7,6 @@ const chaiAsPromised = require('chai-as-promised').default;
 const os = require('os');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
 const proxyquire = require('proxyquire');
-const { PassThrough } = require('stream');
-const qs = require('qs');
 const config = require('config');
 
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
@@ -367,9 +366,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -392,9 +389,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -417,9 +412,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -442,9 +435,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -466,9 +457,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: '',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -489,9 +478,7 @@ describe('idService tests', () => {
         zelid: '1Jwh4djGdRPvgLwXNGsGCoPE7uu4vihbEg',
         signature: '1234356asdf',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -513,9 +500,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: '1234',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -537,9 +522,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: '111111111111111111111111111111111111111111111',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -561,9 +544,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: '999999999999911111111111111111111111111111111',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -589,9 +570,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: `${timestamp - 300000}11111111111111111111111111111`,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -623,9 +602,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: `${timestamp - 300000}11111111111111111111111111111`,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -658,9 +635,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: `${timestamp - 300000}11111111111111111111111111111`,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -695,9 +670,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: `${timestamp - 300000}11111111111111111111111111111`,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'success',
@@ -727,9 +700,7 @@ describe('idService tests', () => {
       const insertStub = sinon.stub(dbHelper, 'insertOneToDatabase').resolves(true);
       sinon.stub(dbHelper, 'findOneAndUpdateInDatabase').callsFake(claimed);
       await dbHelper.initiateDB();
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify({ zelid: '1Jwh4djGdRPvgLwXNGsGCoPE7uu4vihbEg', signature: '1234356asdf', message }));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify({ zelid: '1Jwh4djGdRPvgLwXNGsGCoPE7uu4vihbEg', signature: '1234356asdf', message }));
       const res = generateResponse();
       const answered = answerOf(res);
       await idService.verifyLogin(mockStream, res);
@@ -761,9 +732,7 @@ describe('idService tests', () => {
       const insertStub = sinon.stub(dbHelper, 'insertOneToDatabase').resolves(true);
       await dbHelper.initiateDB();
       dbHelper.databaseConnection();
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify({ zelid: '1Jwh4djGdRPvgLwXNGsGCoPE7uu4vihbEg', signature: '1234356asdf', message }));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify({ zelid: '1Jwh4djGdRPvgLwXNGsGCoPE7uu4vihbEg', signature: '1234356asdf', message }));
       const res = generateResponse();
 
       const answered = answerOf(res);
@@ -806,9 +775,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -831,9 +798,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -856,9 +821,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -881,9 +844,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         message: 'message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -905,9 +866,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: '',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -928,9 +887,7 @@ describe('idService tests', () => {
         zelid: '1Jwh4djGdRPvgLwXNGsGCoPE7uu4vihbEg',
         signature: '1234356asdf',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -952,9 +909,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: '1234',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'error',
@@ -984,9 +939,7 @@ describe('idService tests', () => {
         signature: '1234356asdf',
         message: `${timestamp - 300000}11111111111111111111111111111`,
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(req));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(req));
       const res = generateResponse();
       const expectedError = {
         status: 'success',
@@ -1325,12 +1278,10 @@ describe('idService tests', () => {
     // the phrase's record: absent, or as issued, or marked used
     let phraseRecord;
 
-    const page = () => ({ send: sinon.stub(), close: sinon.stub() });
-    const sentMessage = (ws) => qs.parse(ws.send.firstCall.args[0]);
+    const page = () => ({ send: sinon.stub(), close: sinon.stub(), protocol: 'flux-json' });
+    const sentMessage = (ws) => JSON.parse(ws.send.firstCall.args[0]);
     async function login() {
-      const stream = new PassThrough();
-      stream.push(JSON.stringify({ zelid, signature: '1234356asdf', message: phrase }));
-      stream.end();
+      const stream = requestWithBody(JSON.stringify({ zelid, signature: '1234356asdf', message: phrase }));
       const res = generateResponse();
       await idService.verifyLogin(stream, res);
       await serviceHelper.delay(50);
@@ -1593,9 +1544,7 @@ describe('idService tests', () => {
     const { activeLoginPhrases, loggedUsers } = config.database.local.collections;
 
     async function login() {
-      const stream = new PassThrough();
-      stream.push(JSON.stringify({ zelid, signature: '1234356asdf', message: phrase }));
-      stream.end();
+      const stream = requestWithBody(JSON.stringify({ zelid, signature: '1234356asdf', message: phrase }));
       const res = generateResponse();
       // verifyLogin reads the body from the stream and answers once it has it
       const answered = new Promise((resolve) => { res.json = sinon.fake(resolve); });
@@ -1738,9 +1687,7 @@ describe('idService tests', () => {
         loginPhrase: 'phrase',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1761,9 +1708,7 @@ describe('idService tests', () => {
         zelid: '1zel12343434',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1784,9 +1729,7 @@ describe('idService tests', () => {
         zelid: '1zel12343434',
         loginPhrase: 'loginphrase',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1809,9 +1752,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1831,9 +1772,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1854,9 +1793,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1875,9 +1812,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);
@@ -1901,9 +1836,7 @@ describe('idService tests', () => {
         loginPhrase: 'loginphrase',
         signature: 'signature',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
 
       await idService.checkLoggedUser(mockStream, res);
       await serviceHelper.delay(150);

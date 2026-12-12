@@ -8,7 +8,6 @@ const execFile = util.promisify(require('node:child_process').execFile);
 const { spawn } = require('node:child_process');
 
 const axios = require('axios').default;
-const qs = require('qs');
 
 const asyncLock = require('./utils/asyncLock');
 const log = require('../lib/log');
@@ -251,9 +250,11 @@ function ensureNumber(parameter) {
 }
 
 /**
- * To check if a parameter is an object and if not, return an empty object.
+ * A parameter as an object: an object as given, a string read as JSON or else as
+ * form fields (`a=1&b=2`, as the zelidauth header carries its triple), and
+ * anything else as an empty object.
  * @param {*} parameter Parameter of any type.
- * @returns {object} Returns the original parameter if it is an object or returns an empty object.
+ * @returns {object}
  */
 function ensureObject(parameter) {
   if (typeof parameter === 'object') {
@@ -266,7 +267,7 @@ function ensureObject(parameter) {
   try {
     param = JSON.parse(parameter);
   } catch (e) {
-    param = qs.parse(parameter);
+    param = Object.fromEntries(new URLSearchParams(parameter));
   }
   // typeof null is 'object': a body of `null` parses to it
   if (typeof param !== 'object' || param === null) {

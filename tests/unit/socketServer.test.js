@@ -2,6 +2,8 @@ const { expect } = require('chai');
 const config = require('config');
 const sinon = require('sinon');
 const { EventEmitter } = require('events');
+const http = require('node:http');
+const WebSocket = require('ws');
 const proxyquire = require('proxyquire').noCallThru();
 
 const handlerA = sinon.stub();
@@ -9,6 +11,7 @@ const handlerB = sinon.stub();
 const routes = { '/ws/flux/:port': handlerA, '/ws/flux': handlerA, '/ws/testendpoint': handlerB };
 
 const socketServer = require('../../ZelBack/src/lib/socketServer');
+const { browserMessage } = require('../../ZelBack/src/lib/browserSocketMessage');
 
 describe('FluxSocketServer tests', () => {
   beforeEach(async () => { });
@@ -229,6 +232,59 @@ describe('FluxSocketServer tests', () => {
       expect(admitUpgrade({ url: '/ws/id/somephrase' })).to.equal(null);
       expect(admitUpgrade({ url: '/ws/sign/somemessage' })).to.equal(null);
       expect(admitUpgrade({ url: '/ws/fluxsomethingelse' }), 'matched a route by prefix alone').to.equal(null);
+    });
+  });
+
+  describe('the format a browser socket agrees in its handshake', () => {
+    const message = { status: 'success', data: { message: 'Payment received', txid: 'a b' } };
+    let httpServer;
+    let port;
+
+    beforeEach(async () => {
+      const server = new socketServer.FluxWebsocketServer({
+        routes: { '/ws/payment/:paymentid': (ws) => ws.send(browserMessage(ws, message)) },
+      });
+      httpServer = http.createServer();
+      httpServer.on('upgrade', (request, socket, head) => server.handleUpgrade(request, socket, head));
+      await new Promise((resolve) => { httpServer.listen(0, '127.0.0.1', resolve); });
+      ({ port } = httpServer.address());
+    });
+
+    afterEach(async () => {
+      httpServer.closeAllConnections();
+      await new Promise((resolve) => { httpServer.close(resolve); });
+    });
+
+    // The protocol the handshake settled on, and the first message sent.
+    async function connect(protocols) {
+      const client = new WebSocket(`ws://127.0.0.1:${port}/ws/payment/p1`, protocols);
+      const first = await new Promise((resolve, reject) => {
+        client.once('message', (data) => resolve(data.toString()));
+        client.once('error', reject);
+      });
+      client.close();
+      return { protocol: client.protocol, first };
+    }
+
+    it('sends JSON to a browser that offers flux-json, wherever it offers it', async () => {
+      for (const offered of [['flux-json'], ['flux-xml', 'flux-json']]) {
+        // eslint-disable-next-line no-await-in-loop
+        const { protocol, first } = await connect(offered);
+        expect(protocol, offered.join()).to.equal('flux-json');
+        expect(JSON.parse(first)).to.deep.equal(message);
+      }
+    });
+
+    it('sends the form encoding to a client that offers nothing', async () => {
+      const { protocol, first } = await connect(undefined);
+      expect(protocol).to.equal('');
+      expect(first).to.equal('status=success&data%5Bmessage%5D=Payment%20received&data%5Btxid%5D=a%20b');
+    });
+
+    it('accepts the first of other subprotocols, as before, and sends the form encoding', async () => {
+      const { protocol, first } = await connect(['flux-xml', 'flux-yaml']);
+      expect(protocol).to.equal('flux-xml');
+      expect(first).to.equal('status=success&data%5Bmessage%5D=Payment%20received&data%5Btxid%5D=a%20b');
     });
   });
 });
