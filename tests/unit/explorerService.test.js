@@ -27,6 +27,7 @@ const { networks, configWith } = require('./fixtures/networkConfig');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
 const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
+const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyncEvents');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -37,6 +38,7 @@ describe('explorerService tests', () => {
   beforeEach(() => {
     explorerService.resetBlockCadenceForTests();
     explorerService.forgetScannedBlockForTests();
+    explorerService.forgetRequestedPaymentsForTests();
   });
 
   before(requireMongo);
@@ -823,11 +825,71 @@ describe('explorerService tests', () => {
           sinon.assert.calledOnce(dbHelper.replaceOneInDatabase);
         });
 
-        it('is requested at the tip, unless a reorganisation replaced it', async () => {
-          await explorerService.restoreDatabaseToBlockheightState(0);
+        // The query a block at the tip makes for the payments recorded since the last one.
+        const unresolvedQuery = sinon.match({ message: false, replaced: { $exists: false }, notOnChain: { $ne: true } });
+        const tipBlock = (height, hash, previousblockhash) => ({ ...blockAt(height, hash, previousblockhash), confirmations: 1 });
+        // The ranges the requests read, in order; `until(n)` resolves once n have been read.
+        function requestedRanges(records = []) {
+          const ranges = [];
+          sinon.stub(dbHelper, 'findInDatabase').callsFake(async (db, collection, query) => {
+            if (collection === 'zelappshashes' && unresolvedQuery.test(query)) {
+              ranges.push(query.height);
+              return records;
+            }
+            return [];
+          });
+          const until = async (n) => {
+            while (ranges.length < n) {
+              // eslint-disable-next-line no-await-in-loop
+              await new Promise((resolve) => { setTimeout(resolve, 2); });
+            }
+            return ranges;
+          };
+          return { ranges, until };
+        }
+        function nextUnresolvedSignal() {
+          return new Promise((resolve) => { appSyncEvents.once(SYNC_EVENTS.HASH_UNRESOLVED, resolve); });
+        }
+
+        it('is requested by the next block at the tip, from the payment record', async () => {
           const request = sinon.stub(messageVerifier, 'checkAndRequestApp').resolves(true);
+          const requests = requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
           const requested = new Promise((resolve) => { request.callsFake(async () => { resolve(); return true; }); });
-          chain[base] = paymentBlock(base, 'a100', 'a099', 'paymentKept');
+          chain[base] = paymentBlock(base, 'a100', 'a099', 'paymentA');
+          chain[base + 1] = tipBlock(base + 1, 'a101', 'a100');
+          await explorerService.processBlock(base, true);
+          await explorerService.processBlock(base + 1, true);
+
+          expect(await requests.until(1)).to.deep.equal([{ $gt: base - 1, $lte: base + 1 }]);
+          await requested;
+          sinon.assert.calledOnceWithExactly(request, 'hashA', 'paymentA', base, 200000000, 2);
+        });
+
+        it('is requested when its block is a multiple of 500 processed behind the tip', async () => {
+          const requests = requestedRanges();
+          chain[900500] = paymentBlock(900500, 'a500', 'a499', 'paymentA');
+          chain[900501] = tipBlock(900501, 'a501', 'a500');
+          await explorerService.processBlock(900500, true);
+          await explorerService.processBlock(900501, true);
+
+          expect(await requests.until(1)).to.deep.equal([{ $gt: 900499, $lte: 900501 }]);
+        });
+
+        it('is requested from the next block at the tip after the last, each block once', async () => {
+          const requests = requestedRanges();
+          chain[base] = tipBlock(base, 'a100', 'a099');
+          chain[base + 1] = blockAt(base + 1, 'a101', 'a100');
+          chain[base + 2] = tipBlock(base + 2, 'a102', 'a101');
+          await explorerService.processBlock(base, true);
+          await requests.until(1);
+          await explorerService.processBlock(base + 1, true);
+          await explorerService.processBlock(base + 2, true);
+
+          expect(await requests.until(2)).to.deep.equal([{ $gt: base - 1, $lte: base }, { $gt: base, $lte: base + 2 }]);
+        });
+
+        it('is requested again after a reorganisation replaces its block', async () => {
+          chain[base] = blockAt(base, 'a100', 'a099');
           chain[base + 1] = paymentBlock(base + 1, 'a101', 'a100', 'paymentA');
           await explorerService.processBlock(base, true);
           await explorerService.processBlock(base + 1, true);
@@ -835,16 +897,50 @@ describe('explorerService tests', () => {
           getBlockHashStub.callsFake(async ({ params }) => ({ status: 'success', data: { [base]: 'a100', [base + 1]: 'b101' }[params.index] }));
           getBlockHeaderStub.resolves({ status: 'success', data: { previousblockhash: 'a100' } });
           await explorerService.processBlock(base + 2, true);
-          chain[base + 1] = { ...blockAt(base + 1, 'b101', 'a100'), confirmations: 1 };
-          sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+          chain[base + 1] = tipBlock(base + 1, 'b101', 'a100');
+          const requests = requestedRanges();
 
           await explorerService.processBlock(base + 1, true);
-          // The request runs on a timer nothing awaits; a second payment would follow the first.
-          await requested;
-          await new Promise((resolve) => { setImmediate(resolve); });
-          await new Promise((resolve) => { setImmediate(resolve); });
 
-          expect(request.getCalls().map((call) => call.args[1])).to.deep.equal(['paymentKept']);
+          expect(await requests.until(1)).to.deep.equal([{ $gt: base - 1, $lte: base + 1 }]);
+        });
+
+        it('is left to hash sync when more than 500 blocks reach the tip at once', async () => {
+          const read = sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+          chain[base] = blockAt(base, 'a100', 'a099');
+          chain[base + 501] = tipBlock(base + 501, 'a601', 'a600');
+          await explorerService.processBlock(base, true);
+          explorerService.forgetScannedBlockForTests();
+          const signalled = nextUnresolvedSignal();
+
+          await explorerService.processBlock(base + 501, true);
+
+          await signalled;
+          sinon.assert.neverCalledWithMatch(read, sinon.match.any, 'zelappshashes', unresolvedQuery);
+        });
+
+        it('is left to hash sync when the request fails', async () => {
+          sinon.stub(messageVerifier, 'checkAndRequestApp').rejects(new Error('mongo went away'));
+          requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
+          const signalled = nextUnresolvedSignal();
+          chain[base] = tipBlock(base, 'a100', 'a099');
+
+          await explorerService.processBlock(base, true);
+
+          await signalled;
+        });
+
+        it('is left to hash sync when the payment record cannot be read', async () => {
+          sinon.stub(dbHelper, 'findInDatabase').callsFake(async (db, collection, query) => {
+            if (collection === 'zelappshashes' && unresolvedQuery.test(query)) throw new Error('mongo went away');
+            return [];
+          });
+          const signalled = nextUnresolvedSignal();
+          chain[base] = tipBlock(base, 'a100', 'a099');
+
+          await explorerService.processBlock(base, true);
+
+          await signalled;
         });
 
         it('leaves a payment this node holds', async () => {
