@@ -7,6 +7,7 @@ const {
   APP_NAME_REGEX, MAX_APP_NAME_LENGTH, MAX_COMPONENT_NAME_LENGTH, MAX_APP_COMPONENTS,
 } = require('./appConstants');
 const { parseSocketAddress } = require('./socketAddressUtils');
+const { isValidSigningIdentity } = require('../signatureVerifier');
 
 // The fields of the fixed-size broadcasts, an address, an app name and a time, come
 // to under 200 bytes.
@@ -100,6 +101,14 @@ function appRemovedShape(data) {
   return isAppName(data.appName);
 }
 
+const NODE_OPERATOR_FIELDS = ['type', 'version', 'socketAddress', 'operator', 'broadcastedAt'];
+
+// A node's operator Flux ID, or null when its config names none.
+function nodeOperatorShape(data) {
+  return data.version === 1 && hasExactly(data, NODE_OPERATOR_FIELDS) && isNodeAddress(data.socketAddress)
+    && (data.operator === null || isValidSigningIdentity(data.operator));
+}
+
 const SHAPES = Object.freeze({
   fluxapprunning: appRunningShape,
   fluxappinstalling: (data) => isText(data.ip) && isText(data.name),
@@ -120,6 +129,7 @@ const SHAPES = Object.freeze({
         && isText(data.delegation) && isText(data['delegation-sig'])))
     && isText(data.line) && isText(data.sig)
     && JSON.stringify(data).length <= INSTRUCTION_MAX_BYTES,
+  fluxnodeoperator: fixedSize(nodeOperatorShape),
 });
 
 /**

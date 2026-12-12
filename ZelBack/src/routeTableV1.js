@@ -30,6 +30,7 @@ const idService = require('./services/idService');
 const nodeHealthService = require('./services/nodeHealthService');
 const fluxService = require('./services/fluxService');
 const fluxCommunication = require('./services/fluxCommunication');
+const nodeOperators = require('./services/nodeOperators');
 const fluxshareService = require('./services/fluxshareService');
 const paymentRelayService = require('./services/paymentRelayService');
 const fluxCommunicationMessagesSender = require('./services/fluxCommunicationMessagesSender');
@@ -219,6 +220,11 @@ module.exports = [
   // New peer endpoints
   { method: 'get', path: '/flux/peers/:filter?', cache: '30 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getPeers' },
   { method: 'get', path: '/flux/unstablenodes', cache: '30 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getUnstableNodes' },
+  // Each node's operator Flux ID as the node announced it, as the signed announcement
+  // itself, so a caller verifies it without trusting the node it asked.
+  { method: 'get', path: '/flux/nodeoperators', guards: ['rejectQueryParameters'], cache: '30 seconds', auth: ANYONE, module: nodeOperators, fn: 'getNodeOperatorsApi' },
+  { method: 'get', path: '/flux/nodeoperators/node/:socketaddress', guards: ['rejectQueryParameters'], cache: '30 seconds', auth: ANYONE, module: nodeOperators, fn: 'getNodeOperatorOfNodeApi' },
+  { method: 'get', path: '/flux/nodeoperators/operator/:fluxid', guards: ['rejectQueryParameters'], cache: '30 seconds', auth: ANYONE, module: nodeOperators, fn: 'getNodesOfOperatorApi' },
   { method: 'get', path: '/flux/peerhistory', auth: OPERATOR_OR_TEAM, module: fluxCommunication, fn: 'getPeerHistory' },
   { method: 'get', path: '/flux/topology', cache: '5 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getTopology' },
   { method: 'get', path: '/flux/networkhealth', cache: '5 seconds', auth: ANYONE, module: fluxCommunication, fn: 'getNetworkHealth' },

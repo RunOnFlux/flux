@@ -755,6 +755,9 @@ const FLUX_CAPABILITIES = Object.freeze([
   'sessionRevocationsSync',
   // This build serves the app instruction stream of the app-state sync (peerCodec 0x25).
   'appInstructionsSync',
+  // This build keeps every listed node's operator announcement (services/nodeOperators.js)
+  // and serves the set sync (services/setSync.js) for it.
+  'nodeOperators',
   // This build authenticates links between Arcane nodes (services/arcaneLink.js).
   // Only an Arcane node claims it: a legacy node's fluxbench cannot derive the
   // link secret.

@@ -13,6 +13,8 @@ const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const policyStore = require('./policyStore');
+const setSync = require('./setSync');
+const nodeOperators = require('./nodeOperators');
 const fluxCommunicationUtils = require('./fluxCommunicationUtils');
 const ownCollateral = require('./utils/ownCollateral');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
@@ -31,7 +33,7 @@ const fluxEventBus = require('./utils/fluxEventBus');
 const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
 const { INTENT } = require('./utils/messageIntent');
 const {
-  ROUTE, register, declaredIntent, handlerFor, isOrdered,
+  ROUTE, register, declaredIntent, declaredRelayCapability, handlerFor, isOrdered,
 } = require('./utils/messageRoutes');
 
 const {
@@ -616,7 +618,20 @@ async function handleAppInstructionsSyncResponse(message, peerSocket) {
 function announceToPeers(message, excludeKey) {
   const messageHash = hash(message.data);
   announcementStore.set(messageHash, signedBroadcast(message));
-  peerManager.broadcastHash(messageHash, excludeKey, announcementPeers.get(messageHash));
+  peerManager.broadcastHash(messageHash, excludeKey, announcementPeers.get(messageHash), declaredRelayCapability(message.data.type));
+}
+
+/**
+ * To handle a node's operator announcement: relayed once it is the node's latest.
+ * @param {object} message Message.
+ * @param {object} peer The peer it came from.
+ */
+async function handleNodeOperatorMessage(message, peer) {
+  try {
+    if (await nodeOperators.receive(message)) announceToPeers(message, peer.key);
+  } catch (error) {
+    log.error(error);
+  }
 }
 
 async function handleCheckMessageHashPresent(messageHash, fromIP, port) {
@@ -1638,10 +1653,16 @@ register('fluxappinstallingerror', (msg, peer) => handleAppInstallingErrorMessag
 register('fluxnodesigterm', (msg, peer) => handleNodeSigtermMessage(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 register(sessionRevocations.GOSSIP_TYPE, (msg, peer) => handleSessionRevocation(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 register(appInstructions.GOSSIP_TYPE, (msg, peer) => handleAppInstruction(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
+register(nodeOperators.TYPE, handleNodeOperatorMessage, ROUTE.GOSSIP, INTENT.ANNOUNCE, { relayCapability: nodeOperators.CAPABILITY });
 // An ask delivered by broadcast. Delivery is not the classifier: it goes to every peer,
 // and it is still a question from one node that each of them answers separately.
 register('fluxapprequest', (msg, peer) => fluxCommunicationMessagesSender.respondWithAppMessage(msg, peer), ROUTE.GOSSIP, INTENT.ASK);
 register('fluxpolicyrequest', (msg, peer) => fluxCommunicationMessagesSender.respondWithPolicy(msg, peer), ROUTE.GOSSIP, INTENT.ASK);
+// The set sync's questions and answers (setSync.js), each between two peers and never relayed.
+register(setSync.TYPE.INDEX_REQUEST, setSync.handleIndexRequest, ROUTE.GOSSIP, INTENT.ASK);
+register(setSync.TYPE.REQUEST, setSync.handleRequest, ROUTE.GOSSIP, INTENT.ASK);
+register(setSync.TYPE.INDEX, setSync.handleIndex, ROUTE.GOSSIP, INTENT.ANSWER);
+register(setSync.TYPE.SYNC, setSync.handleSync, ROUTE.GOSSIP, INTENT.ANSWER);
 // The one type sent both ways: news when a node announces what it adopted, an answer when
 // it settles a peer's ask. Nothing relays it, which is what makes the marker safe to trust.
 // A claim rather than an answer: a number cannot be checked, so it is a prompt to ask.

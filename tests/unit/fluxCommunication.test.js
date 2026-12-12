@@ -14,6 +14,8 @@ const { default: cacheManager } = require('../../ZelBack/src/services/utils/cach
 const fluxCommunication = require('../../ZelBack/src/services/fluxCommunication');
 const fluxCommunicationMessagesSender = require('../../ZelBack/src/services/fluxCommunicationMessagesSender');
 const policyStore = require('../../ZelBack/src/services/policyStore');
+const nodeOperators = require('../../ZelBack/src/services/nodeOperators');
+const { handlerFor } = require('../../ZelBack/src/services/utils/messageRoutes');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
@@ -364,7 +366,7 @@ describe('fluxCommunication tests', () => {
       await handled;
 
       expect(written).to.equal(true);
-      sinon.assert.calledOnceWithExactly(broadcastHashStub, objectHash(envelope.data), peer.key, undefined);
+      sinon.assert.calledOnceWithExactly(broadcastHashStub, objectHash(envelope.data), peer.key, undefined, null);
       expect(cacheManager.announcementSeen.has(objectHash(envelope.data))).to.equal(true);
       expect(messageStore.storeAppTemporaryMessage.firstCall.args[1].frame.pubKey).to.equal('entryKey');
       expect(messageStore.storeAppTemporaryMessage.firstCall.args[1].authenticated).to.equal(true);
@@ -647,7 +649,7 @@ describe('fluxCommunication tests', () => {
 
       fluxCommunication.settleHeldAppMessage({ message, from: `${fromIp}:${port}` }, true);
 
-      sinon.assert.calledOnceWithExactly(broadcastHashSpy, objectHash(message.data), `${fromIp}:${port}`, undefined);
+      sinon.assert.calledOnceWithExactly(broadcastHashSpy, objectHash(message.data), `${fromIp}:${port}`, undefined, null);
       // Announcing is what makes it fetchable: a peer answering the hash asks for it here.
       expect(cacheManager.announcementStore.has(objectHash(message.data))).to.equal(true);
     }).timeout(10000);
@@ -1575,7 +1577,7 @@ describe('fluxCommunication tests', () => {
 
       await fluxCommunication.handleAppRunningMessage(message, fromIp, port);
 
-      sinon.assert.calledOnceWithExactly(broadcastHashSpy, objectHash(message.data), `${fromIp}:${port}`, undefined);
+      sinon.assert.calledOnceWithExactly(broadcastHashSpy, objectHash(message.data), `${fromIp}:${port}`, undefined, null);
     }).timeout(10000);
 
     it('should not send broadcast if message is older than 3900 seconds', async () => {
@@ -1723,7 +1725,7 @@ describe('fluxCommunication tests', () => {
 
           await fluxCommunication[name](message, fromIp, port);
 
-          sinon.assert.calledOnceWithExactly(broadcastHash, objectHash(message.data), `${fromIp}:${port}`, undefined);
+          sinon.assert.calledOnceWithExactly(broadcastHash, objectHash(message.data), `${fromIp}:${port}`, undefined, null);
         });
 
         it('does not relay a claim whose signed broadcast could not be stored', async () => {
@@ -5001,5 +5003,34 @@ describe('a version 2 message from a peer', () => {
 
     expect(verify.called).to.equal(false);
     expect(socket.close.calledWith(4016)).to.equal(true);
+  });
+
+  describe('a node operator announcement', () => {
+    const message = {
+      version: 1,
+      timestamp: 1,
+      pubKey: 'k',
+      signature: 's',
+      data: {
+        type: 'fluxnodeoperator', version: 1, socketAddress: '1.2.3.4:16127', operator: null, broadcastedAt: 1,
+      },
+    };
+    const peer = { key: '5.6.7.8:16127' };
+
+    afterEach(() => sinon.restore());
+
+    it('is relayed only to the peers that keep node operators, once it is the node\'s latest', async () => {
+      sinon.stub(nodeOperators, 'receive').resolves(true);
+      const broadcastHash = sinon.stub(peerManager, 'broadcastHash');
+      await handlerFor('fluxnodeoperator')(message, peer);
+      sinon.assert.calledOnceWithExactly(broadcastHash, objectHash(message.data), peer.key, undefined, 'nodeOperators');
+    });
+
+    it('is not relayed when it is not newer than what this node holds', async () => {
+      sinon.stub(nodeOperators, 'receive').resolves(false);
+      const broadcastHash = sinon.stub(peerManager, 'broadcastHash');
+      await handlerFor('fluxnodeoperator')(message, peer);
+      sinon.assert.notCalled(broadcastHash);
+    });
   });
 });

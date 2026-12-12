@@ -118,6 +118,7 @@ module.exports = {
         appsInstallingLocations: 'appsInstallingLocations',
         appsInstallingErrorsLocations: 'appsInstallingErrorsLocations', // stores install errors location of flux apps as documents containing name, hash, ip, obtainedAt
         appStateEvents: 'appstateevents',
+        nodeOperators: 'nodeoperators',
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts',
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts',
         sessionRevocations: 'sessionrevocations',
@@ -475,6 +476,7 @@ module.exports = {
     syncAnswerBatchSize: 2000,
     syncAnswerBatchBytes: 8 * 1024 * 1024,
     gossipMessageMaxBytes: 8 * 1024 * 1024,
+    setSyncAnswerTimeoutMs: 30000,
     peerFrameMaxBytes: (8 * 1024 * 1024) + (64 * 1024),
     residentialCheckIntervalMs: 21600000,
     residentialSettleMs: 86400000,
