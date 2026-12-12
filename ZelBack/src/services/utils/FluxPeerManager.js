@@ -920,6 +920,22 @@ class FluxPeerManager extends EventEmitter {
   }
 
   /**
+   * The connected peers that claim a capability.
+   * @param {string} capability
+   * @returns {FluxPeerSocket[]}
+   */
+  getCapablePeers(capability) {
+    const capable = [];
+    const ownKey = this.#ownSocketAddress;
+    for (const peer of this.#peers.values()) {
+      if (ownKey && peer.key === ownKey) continue;
+      if (!peer.remoteCapabilities.has(capability)) continue;
+      capable.push(peer);
+    }
+    return capable;
+  }
+
+  /**
    * The peers whose link has authenticated as Arcane (services/arcaneLink.js).
    * @returns {FluxPeerSocket[]}
    */
@@ -1882,13 +1898,16 @@ class FluxPeerManager extends EventEmitter {
    * Broadcast a messageHashPresent to all peers, using binary for capable peers.
    * @param {string} hexHash 40-char hex hash
    * @param {string} [excludeKey] Peer key to exclude
+   * @param {Set<string>} [skip] Peer keys to skip
+   * @param {string|null} [capability] Only peers that claim it are told
    */
-  broadcastHash(hexHash, excludeKey, skip) {
+  broadcastHash(hexHash, excludeKey, skip, capability = null) {
     const binBuf = peerCodec.encodeHashPresent(hexHash);
     const jsonStr = JSON.stringify({ messageHashPresent: hexHash });
     for (const peer of this.#peers.values()) {
       if (excludeKey && peer.key === excludeKey) continue;
       if (skip?.has(peer.key)) continue;
+      if (capability && !peer.remoteCapabilities.has(capability)) continue;
       if (peer.remoteCapabilities.has('binaryMessages')) {
         peer.send(binBuf);
       } else {

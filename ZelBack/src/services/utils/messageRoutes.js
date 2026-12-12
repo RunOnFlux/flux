@@ -32,8 +32,11 @@ const routes = new Map();
  * @param {Function} handler Takes (msgObj, peerSocket).
  * @param {string} route One of ROUTE.
  * @param {string} intent One of INTENT, including VARIES for a type sent both ways.
+ * @param {object} [options]
+ * @param {string} [options.relayCapability] The peer capability a relay of the type is
+ *   limited to: a peer without it has no handler for the type.
  */
-function register(types, handler, route, intent) {
+function register(types, handler, route, intent, { relayCapability = null } = {}) {
   if (!Object.values(ROUTE).includes(route)) {
     throw new Error(`messageRoutes: ${types} declares no route`);
   }
@@ -41,7 +44,18 @@ function register(types, handler, route, intent) {
     throw new Error(`messageRoutes: ${types} declares no intent`);
   }
   const list = Array.isArray(types) ? types : [types];
-  list.forEach((type) => routes.set(type, { handler, route, intent }));
+  list.forEach((type) => routes.set(type, {
+    handler, route, intent, relayCapability,
+  }));
+}
+
+/**
+ * The peer capability a relay of a type is limited to, null for a type every peer is told of.
+ * @param {string} type
+ * @returns {string|null}
+ */
+function declaredRelayCapability(type) {
+  return routes.get(type)?.relayCapability ?? null;
 }
 
 /**
@@ -94,6 +108,7 @@ module.exports = {
   ROUTE,
   register,
   declaredIntent,
+  declaredRelayCapability,
   handlerFor,
   isOrdered,
   isHandshake,
