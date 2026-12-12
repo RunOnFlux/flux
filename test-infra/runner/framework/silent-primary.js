@@ -43,10 +43,12 @@ async function isUp(client, appName) {
  * @param {object} [opts.env] More fleet: nodes beyond the three, deferred ones,
  *   collateral shared between machines - as createTestEnv takes them
  * @param {boolean} [opts.thirdHolder] C holds a synced copy as well, a second standby
+ * @param {number} [opts.instances] The app's instances, when the suite places more
+ *   holders later; the holders placed here otherwise
  * @returns {Promise<object>}
  */
 export async function placeSilentPrimaryApp({
-  hookCtx, appName, sigtermExpiryS, peers, system, env: moreFleet = {}, thirdHolder = false,
+  hookCtx, appName, sigtermExpiryS, peers, system, env: moreFleet = {}, thirdHolder = false, instances,
 }) {
   const identifier = `${appName}_${appName}`;
   const env = await createTestEnv({
@@ -76,7 +78,7 @@ export async function placeSilentPrimaryApp({
   await pushImage(appName, 'v1');
   // As many instances as the holders the suite places. Wanting more, the spawner
   // would place another on C, which would then judge and take over beside them.
-  const app = await buildSeedableSyncthingApp({ name: appName, mode: 'g', instances: thirdHolder ? 3 : 2 });
+  const app = await buildSeedableSyncthingApp({ name: appName, mode: 'g', instances: instances ?? (thirdHolder ? 3 : 2) });
 
   await electMaster(appName, client(B).ip);
   const primaryAfter = client(B).getLastEventId();

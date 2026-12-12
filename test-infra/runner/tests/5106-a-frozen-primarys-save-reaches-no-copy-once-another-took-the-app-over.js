@@ -3,16 +3,16 @@
 /*
  * A primary whose host froze, and that wakes after another holder took the app
  * over, gets nothing it writes to any copy, and is let back in only once it has
- * reset its folder.
+ * stopped and reset its folder.
  *
  * The app has three holders: B the primary, A and C its standbys. B freezes whole
  * (FluxOS, syncthing, its docker and the game), and A's and C's connections to it
  * are reset. Its peer set cannot collapse while it is frozen, so it never fences.
- * A waits out the fence and takes over, and before it starts takes B out of the
- * app's folder on itself and on C: C would otherwise pass on to A whatever it
- * received from B. FDM then names A. B wakes and saves at once. Its election stands
- * it down for A, A tells it it was replaced, it drops its folder and takes it back
- * receiving, and only then do A and C share the folder with it again.
+ * A waits out the fence and opens a generation of the app's folders that C joins
+ * and B is outside; only then does A start. FDM then names A. B wakes still running
+ * and saves at once: it shares with no holder in the generation. A hands it the
+ * generation; it stops, drops its folder and takes it back receiving, and A admits
+ * it. FDM then names C, which starts within the generation, opening none.
  */
 import {
   describe, it, before,
@@ -37,7 +37,11 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
   const folder = `flux${appName}_${appName}`;
   const onWake = `/mnt/appdata/flux-apps/${folder}/appdata/on-wake`;
   const client = (i) => fleet.env.clients[i];
+  const socket = (i) => `${client(i).ip}:16127`;
+  const event = (i, name, from) => client(i).getEventBuffer().find((e) => e.id > from && e.event === name && e.data?.appName === appName);
+  const idOf = (g) => ({ n: g.n, by: g.by });
   let frozen = false;
+  let opened;
 
   before(async function () {
     this.timeout(900000);
@@ -53,7 +57,7 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
     await fleet?.env.teardown();
   });
 
-  it('takes the frozen primary out of the folder on every other holder before the standby starts', async function () {
+  it('opens a generation the second standby joins and the frozen primary is outside, before the standby starts', async function () {
     this.timeout(TAKEOVER_MS + 300000);
     const standbyFrom = client(A).getLastEventId();
     const secondFrom = client(C).getLastEventId();
@@ -65,20 +69,20 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
 
     const promoted = await client(A).waitForEvent('primaryRole:changed', (d) => d.identifier === fleet.identifier && d.to === 'promoting',
       TAKEOVER_MS, { afterId: standbyFrom });
-    const excludedHere = client(A).getEventBuffer().find((e) => e.id > standbyFrom && e.event === 'copy:excluded' && e.data?.appName === appName);
-    expect(excludedHere, 'the frozen primary out of the standby\'s folder').to.not.equal(undefined);
-    expect(excludedHere.id, 'excluded before the start').to.be.below(promoted.id);
-    expect(excludedHere.data.peer.split(':')[0]).to.equal(client(B).ip);
-    await waitFor(() => client(C).getEventBuffer().some((e) => e.id > secondFrom && e.event === 'copy:excluded' && e.data?.appName === appName), {
-      timeout: 60000, interval: 1000, label: 'the frozen primary out of the second standby\'s folder',
-    });
+    const begun = event(A, 'generation:opened', standbyFrom);
+    expect(begun?.data.freed, 'the holders the standby opened a generation without').to.deep.equal([socket(B)]);
+    opened = event(A, 'generation:started', standbyFrom);
+    expect(opened?.id, 'started on the generation before the component started').to.be.below(promoted.id);
+    expect(opened.data.generation.members, 'the generation\'s holders').to.have.members([socket(A), socket(C)]);
+    const joined = event(C, 'generation:joined', secondFrom);
+    expect(joined?.data, 'the second standby joined it').to.deep.include({ member: true, generation: idOf(opened.data.generation) });
     await waitForUp(client(A), appName, 'the standby runs the app', { timeout: TAKEOVER_MS, interval: 3000 });
     await electMaster(appName, client(A).ip);
   });
 
-  it('gets nothing it saves on waking to either copy', async function () {
+  it('gets nothing it saves on waking to either copy, and stops once it is handed the generation', async function () {
     this.timeout(400000);
-    const judgedBefore = await client(C).getDecisionCount('masterSlave:decision', fleet.identifier, 'evaluated');
+    const oldFrom = client(B).getLastEventId();
 
     await wake(fleet.env, B);
     frozen = false;
@@ -86,26 +90,44 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
     expect(wrote.exitCode, wrote.output).to.equal(0);
     await scanFolder(client(B), folder);
 
-    await waitFor(async () => await client(C).getDecisionCount('masterSlave:decision', fleet.identifier, 'evaluated') >= judgedBefore + 4, {
-      timeout: 240000, interval: 2000, label: 'the second standby judging the app four times since the wake',
-    });
+    const told = await client(B).waitForEvent('generation:joined', (d) => d.appName === appName && d.member === false, 240000, { afterId: oldFrom });
+    expect(told.data.generation).to.deep.equal(idOf(opened.data.generation));
+    await client(B).waitForEvent('generation:outside', (d) => d.appName === appName, 240000, { afterId: told.id });
+    await waitFor(async () => !(await fleet.isUp(B)), { timeout: 120000, interval: 2000, label: 'the woken primary stopped' });
     expect(await readPath(client(A), onWake), 'the woken primary\'s save on the new primary').to.equal(null);
     expect(await readPath(client(C), onWake), 'the woken primary\'s save on the second standby').to.equal(null);
   });
 
-  it('is let back in only once it has reset its folder, and then holds the new primary\'s copy', async function () {
+  it('is admitted only once it has reset its folder holding the generation, and then holds the new primary\'s copy', async function () {
     this.timeout(400000);
     const oldFrom = client(B).getLastEventId();
     const newFrom = client(A).getLastEventId();
 
-    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
+    const reset = await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
+    expect(reset.data.generation, 'reset holding the generation').to.deep.equal(idOf(opened.data.generation));
     expect(await fleet.isUp(B), 'the woken primary running when it reset').to.equal(false);
-    await client(A).waitForEvent('copy:readmitted', (d) => d.appName === appName, 180000, { afterId: newFrom });
+    const admitted = await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(B), 180000, { afterId: newFrom });
+    expect(admitted.id).to.be.above(newFrom);
     await waitFor(async () => (await readPath(client(B), onWake)) === null, {
       timeout: 180000, interval: 3000, label: 'the woken primary\'s own save reverted',
     });
+    await waitFor(async () => (await dbClient(C + 1).folderGeneration(appName)).generation?.members?.includes(socket(B)), {
+      timeout: 120000, interval: 2000, label: 'the second standby holding the list that admits the woken primary',
+    });
     expect(await readPath(client(A), onWake)).to.equal(null);
     expect(await readPath(client(C), onWake)).to.equal(null);
-    expect(await dbClient(A + 1).excludedCopies(appName), 'the new primary\'s exclusions').to.deep.equal([]);
+    expect((await dbClient(A + 1).folderGeneration(appName)).generation.members).to.have.members([socket(A), socket(C), socket(B)]);
+  });
+
+  it('starts within the generation, opening none, on a holder FDM names next', async function () {
+    this.timeout(TAKEOVER_MS + 120000);
+    const secondFrom = client(C).getLastEventId();
+
+    await electMaster(appName, client(C).ip);
+    await client(C).waitForEvent('primaryRole:changed', (d) => d.identifier === fleet.identifier && d.to === 'promoting', TAKEOVER_MS, { afterId: secondFrom });
+    await waitForUp(client(C), appName, 'the holder FDM names runs the app', { timeout: TAKEOVER_MS, interval: 3000 });
+
+    expect(event(C, 'generation:opened', secondFrom), 'a generation opened by a holder every other holder shares one with').to.equal(undefined);
+    expect((await dbClient(C + 1).folderGeneration(appName)).generation).to.deep.include(idOf(opened.data.generation));
   });
 });
