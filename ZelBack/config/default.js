@@ -547,6 +547,7 @@ module.exports = {
     imageReapPeriod: 720, // every day remove the images nothing wants
     hddFileSystemMinimum: 10, // right now 10, to be decreased to a minimum of 5GB of free space on hdd for docker with v8 specs activation
     defaultSwap: 2, // 2gb swap memory minimum, this is in gb
+    swapPoolMaxAreas: 24, // swap areas the kernel switches on at once (MAX_SWAPFILES of the Arcane kernels)
     applyMinimumPriceOn3Instances: net.fluxapps.applyMinimumPriceOn3Instances,
     applyMinimumForExtraInstances: net.fluxapps.applyMinimumForExtraInstances,
     latestAppSpecification: 8,
