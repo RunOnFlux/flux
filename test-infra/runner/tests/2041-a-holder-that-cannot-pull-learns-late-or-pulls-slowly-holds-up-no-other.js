@@ -3,14 +3,14 @@
  * A holder that cannot pull an update, learns of it late, or pulls it slowly holds up no other
  * holder, and switches in its own half's slot once it can.
  *
- * Four holders of each app, one component, so the gap is one block and the slots alternate A, B,
- * A, B a block apart from the update's block. Blocks are mined one at a time.
+ * Four holders of each app, one component, so a slot is 30 s and the slots alternate A, B, A, B
+ * from the update block's chain timestamp. A block is mined every 5 s while a rollout is waited for.
  *
- * - Cannot pull: its traffic to the registry is dropped. The other holders switch; it keeps
+ * - Cannot pull: its connections to the registry are refused. The other holders switch; it keeps
  *   running the version it has and asks again after 1, 2, 4 ... blocks. Once the registry is
  *   reachable it switches at a slot of its own half.
  * - Learns late: the update reaches it only after the other holders run it. It switches at its
- *   half's first slot after it has pulled, within two blocks.
+ *   half's first slot after it has pulled.
  * - Pulls slowly: its link from the registry is slowed so the pull outlasts the other holders'
  *   switches. It switches at its half's first slot after the pull, not at once.
  */
@@ -26,7 +26,7 @@ import {
 import { REGISTRY_ALIAS, REGISTRY_PORT } from '../framework/subnet-config.js';
 import { driveFleetUntil } from '../framework/fleet-chain.js';
 import {
-  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, driveUntilInstalled,
+  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated, slotOf,
 } from '../framework/update-rollout.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -36,6 +36,12 @@ const ALL = [0, ...HOLDERS];
 // 30 MB pulled at 2 Mbit/s: about two minutes, past the other holders' switches.
 const SLOW_PAD_BYTES = 30 * 1024 * 1024;
 const SLOW_RATE_KBIT = 2000;
+// Half A's next slot after the pull, half B's after it, and the switch.
+const ROLLOUT_MS = 180000;
+// A retry up to 32 blocks out at a block every 5 s, then its slot.
+const AFTER_RETRY_MS = 420000;
+// The slow pull, then its slot.
+const SLOW_MS = 480000;
 
 describe('a holder that cannot pull, learns late or pulls slowly holds up no other', function () {
   let env;
@@ -63,13 +69,18 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     expect(r.exitCode, `iptables ${action}: ${r.output}`).to.equal(0);
   };
 
-  // The slot rule: switched at a slot of its own half, the first at or after it was ready.
+  // The slot rule: switched inside a slot of its own half, the first starting at or after it was ready.
   const expectOwnSlot = (ready, switched, who) => {
-    const { height, gap, half, readyAt } = ready;
-    expect((switched.height - height) % (2 * gap), `${who} switched in a slot of half ${half}`).to.equal(half * gap);
-    expect(switched.height, `${who} switched before it was ready`).to.be.at.least(readyAt);
-    expect(switched.height - readyAt, `${who} waited past its half's first slot`).to.be.below(2 * gap);
+    const {
+      startsAt, gap, half, readyAt, switchAt,
+    } = ready;
+    const { slot } = slotOf(ready, switched);
+    expect(slot % 2, `${who} switched in a slot of half ${half}`).to.equal(half);
+    expect(switchAt, `${who} booked a slot before it was ready`).to.be.at.least(readyAt);
+    expect(switchAt - readyAt, `${who} waited past its half's first slot`).to.be.below(2 * gap);
+    expect(startsAt + slot * gap, `${who} switched in the slot it booked`).to.equal(switchAt);
   };
+  const expectNeverAllDown = (downTogether) => expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
 
   it('keeps a holder that cannot pull on the version it has, asking again later, while the others switch', async function () {
     this.timeout(900000);
@@ -84,10 +95,9 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     const mark = markEvents(env, ALL);
     await deliverApp(env, updated, HOLDERS);
 
-    const downTogether = await driveUntilInstalled(env, {
-      appName, holders: HOLDERS, hash: updated.hash, blocks: 8, nodes: others,
-    });
-    expect(downTogether, 'blocks at which no holder ran the app').to.deep.equal([]);
+    expectNeverAllDown(await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: others,
+    }));
     // asked at once, then 1 and 2 blocks later
     await driveFleetUntil(env, async () => appEvents(env, CUT, 'update:retry', appName, mark).filter((d) => d.kind === 'declined').length >= 3, {
       blocks: 8, label: 'the cut holder declines the update three times',
@@ -98,8 +108,8 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     expect(retries.slice(1).map((at, i) => at - retries[i]), 'the gaps between its attempts').to.deep.equal([2, 4, 8, 16, 32].slice(0, retries.length - 1));
 
     await refuseRegistry(CUT, '-D');
-    await driveUntilInstalled(env, {
-      appName, holders: HOLDERS, hash: updated.hash, blocks: 20, nodes: [CUT],
+    await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: updated.hash, withinMs: AFTER_RETRY_MS, nodes: [CUT],
     });
     const ready = appEvents(env, CUT, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
     const switched = appEvents(env, CUT, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
@@ -117,14 +127,14 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
     const mark = markEvents(env, ALL);
     await deliverApp(env, updated, others);
-    await driveUntilInstalled(env, {
-      appName, holders: HOLDERS, hash: updated.hash, blocks: 8, nodes: others,
+    await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: others,
     });
     expect(await installedHash(LATE, appName), 'canary: the late holder had not heard of the update').to.equal(app.hash);
 
     await deliverApp(env, updated, [LATE]);
-    await driveUntilInstalled(env, {
-      appName, holders: HOLDERS, hash: updated.hash, blocks: 6, nodes: [LATE],
+    await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: [LATE],
     });
     const ready = appEvents(env, LATE, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
     const switched = appEvents(env, LATE, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
@@ -144,17 +154,17 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
       const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
       const mark = markEvents(env, ALL);
       await deliverApp(env, updated, HOLDERS);
-      const downTogether = await driveUntilInstalled(env, {
-        appName, holders: HOLDERS, hash: updated.hash, blocks: 8, nodes: others,
+      const downTogether = await untilUpdated(env, {
+        appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: others,
       });
       expect(await installedHash(SLOW, appName), 'canary: the slow holder was still pulling when the others had switched').to.equal(app.hash);
-      downTogether.push(...await driveUntilInstalled(env, {
-        appName, holders: HOLDERS, hash: updated.hash, blocks: 300, nodes: [SLOW],
+      downTogether.push(...await untilUpdated(env, {
+        appName, holders: HOLDERS, hash: updated.hash, withinMs: SLOW_MS, nodes: [SLOW],
       }));
-      expect(downTogether, 'blocks at which no holder ran the app').to.deep.equal([]);
+      expectNeverAllDown(downTogether);
       const ready = appEvents(env, SLOW, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
       const switched = appEvents(env, SLOW, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
-      expect(ready.readyAt - ready.height, 'canary: the slow holder was ready only after its first slot').to.be.at.least(2);
+      expect(ready.readyAt, 'canary: the slow holder was ready only after its first slot').to.be.above(ready.startsAt + (ready.half + 1) * ready.gap);
       expectOwnSlot(ready, switched, 'the slow holder');
     } finally {
       await clearTrafficShaping(client(SLOW).container);

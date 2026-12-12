@@ -3,14 +3,15 @@
  * An update survives a holder restarting before its slot, and gives way to a newer update that
  * arrives before the holders still due to switch have switched.
  *
- * Four holders, one component, so the two halves switch a block apart. Blocks are mined one at a
- * time, so a step can be taken between the first half's switch and the second half's slot.
+ * Four holders, one component, so a slot is 30 s and the halves' slots alternate from the update
+ * block's chain timestamp.
  *
- * - Restart: once the first half runs the update, a holder of the second half is restarted. What
- *   it owes is derived again at boot: it prepares the update and switches in a slot of its half.
- * - A newer update: once the first half runs the first update, a second is stored. The second
- *   half switches once, to the second update; the first half switches again, to the second.
- *   Never every instance is down at once.
+ * - Restart: once every holder has booked its slot, a holder of the half whose slot comes second
+ *   is restarted before it switches. What it owes is derived again at boot: it prepares the update
+ *   and switches in a slot of its half.
+ * - A newer update: once the first half has begun switching to the first update, a second is
+ *   stored. The second half switches once, to the second update; the first half switches again,
+ *   to the second. Never every instance is down at once.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -18,15 +19,20 @@ import { createTestEnv } from '../framework/test-env.js';
 import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
-import { driveFleetUntil } from '../framework/fleet-chain.js';
+import { waitFor } from '../framework/wait.js';
 import {
-  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, driveUntilInstalled,
+  rolloutComponent, installForRollout, markEvents, appEvents, untilUpdated, slotOf,
 } from '../framework/update-rollout.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const HOLDERS = [1, 2, 3, 4];
 const ALL = [0, ...HOLDERS];
+const PREPARED_MS = 120000;
+// A restart, then its half's next slot and the switch.
+const AFTER_RESTART_MS = 300000;
+// The newer update's two halves, a slot apart, and the switches.
+const ROLLOUT_MS = 240000;
 
 describe('an update survives a holder restarting and gives way to a newer one', function () {
   let env;
@@ -43,23 +49,17 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     await env?.teardown();
   });
 
-  // Delivers the update and mines until every holder has prepared it, then until the half whose
-  // slot comes first runs it.
-  async function untilFirstHalfRuns(appName, updated, mark) {
+  // Delivers the update and waits until every holder has booked its slot. The first half is the
+  // half whose earliest slot comes first.
+  async function untilPrepared(appName, updated, mark) {
     await deliverApp(env, updated, HOLDERS);
-    await driveFleetUntil(env, async () => HOLDERS.every((i) => appEvents(env, i, 'update:ready', appName, mark).some((d) => d.hash === updated.hash)), {
-      blocks: 4, label: 'every holder prepares the update',
-    });
     const readyOf = (i) => appEvents(env, i, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
-    const firstSlot = Math.min(...HOLDERS.map((i) => readyOf(i).switchAt));
-    const firstHalf = HOLDERS.filter((i) => readyOf(i).switchAt === firstSlot);
-    const secondHalf = HOLDERS.filter((i) => readyOf(i).switchAt !== firstSlot);
-    expect([firstHalf.length, secondHalf.length], 'the holders in each half').to.deep.equal([2, 2]);
-    await driveFleetUntil(env, async () => (await Promise.all(firstHalf.map((i) => installedHash(i, appName)))).every((h) => h === updated.hash), {
-      blocks: 4, label: 'the first half runs the update',
-    });
-    expect(await Promise.all(secondHalf.map((i) => installedHash(i, appName))), 'canary: the second half had not switched yet').to.not.include(updated.hash);
-    return { firstHalf, secondHalf };
+    await waitFor(() => HOLDERS.every(readyOf), { timeout: PREPARED_MS, interval: 500, label: 'every holder prepares the update' });
+    const halves = [0, 1].map((half) => HOLDERS.filter((i) => readyOf(i).half === half));
+    expect(halves.map((half) => half.length), 'the holders in each half').to.deep.equal([2, 2]);
+    const earliest = (half) => Math.min(...half.map((i) => readyOf(i).switchAt));
+    const [firstHalf, secondHalf] = earliest(halves[0]) < earliest(halves[1]) ? halves : [halves[1], halves[0]];
+    return { firstHalf, secondHalf, readyOf };
   }
 
   it('switches a holder restarted before its slot, in a slot of its own half', async function () {
@@ -70,21 +70,24 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     });
     const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
     const mark = markEvents(env, ALL);
-    const { secondHalf } = await untilFirstHalfRuns(appName, updated, mark);
+    const { secondHalf } = await untilPrepared(appName, updated, mark);
     const [restarted] = secondHalf;
 
+    expect(appEvents(env, restarted, 'update:switching', appName, mark), 'canary: the holder switched before its restart').to.deep.equal([]);
     await env.restartNode(restarted);
     const afterRestart = markEvents(env, [restarted]);
-    await driveUntilInstalled(env, {
-      appName, holders: HOLDERS, hash: updated.hash, blocks: 30,
+    await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: updated.hash, withinMs: AFTER_RESTART_MS,
     });
 
     const ready = appEvents(env, restarted, 'update:ready', appName, afterRestart).find((d) => d.hash === updated.hash);
     const switched = appEvents(env, restarted, 'update:switching', appName, afterRestart).find((d) => d.hash === updated.hash);
     expect(ready, 'the restarted holder prepared the update again after it started').to.not.equal(undefined);
     expect(switched, 'the restarted holder switched after it started').to.not.equal(undefined);
-    expect((switched.height - ready.height) % (2 * ready.gap), 'it switched in a slot of its own half').to.equal(ready.half * ready.gap);
-    expect(switched.height - ready.readyAt, 'it waited past its half\'s first slot').to.be.below(2 * ready.gap);
+    const { slot } = slotOf(ready, switched);
+    expect(slot % 2, 'it switched in a slot of its own half').to.equal(ready.half);
+    expect(ready.switchAt - ready.readyAt, 'it waited past its half\'s first slot').to.be.below(2 * ready.gap);
+    expect(ready.startsAt + slot * ready.gap, 'it switched in the slot it booked').to.equal(ready.switchAt);
   });
 
   it('switches the second half once, to a newer update stored before its slot, and never has every instance down', async function () {
@@ -95,15 +98,19 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     });
     const first = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
     const mark = markEvents(env, ALL);
-    const { firstHalf, secondHalf } = await untilFirstHalfRuns(appName, first, mark);
+    const { firstHalf, secondHalf } = await untilPrepared(appName, first, mark);
+    const switchingTo = (i, hash) => appEvents(env, i, 'update:switching', appName, mark).some((d) => d.hash === hash);
+    await waitFor(() => firstHalf.every((i) => switchingTo(i, first.hash)), {
+      timeout: PREPARED_MS, interval: 250, label: 'the first half begins switching to the first update',
+    });
 
     const second = await buildSeedableUpdate(first, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v3'); });
     await deliverApp(env, second, HOLDERS);
-    const downTogether = await driveUntilInstalled(env, {
-      appName, holders: HOLDERS, hash: second.hash, blocks: 12,
+    const downTogether = await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: second.hash, withinMs: ROLLOUT_MS,
     });
 
-    expect(downTogether, 'blocks at which no holder ran the app').to.deep.equal([]);
+    expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
     const switchedTo = (i) => appEvents(env, i, 'update:switching', appName, mark).map((d) => d.hash);
     secondHalf.forEach((i) => expect(switchedTo(i), `second-half holder ${i} switched to the first update`).to.deep.equal([second.hash]));
     firstHalf.forEach((i) => expect(switchedTo(i), `first-half holder ${i}`).to.deep.equal([first.hash, second.hash]));

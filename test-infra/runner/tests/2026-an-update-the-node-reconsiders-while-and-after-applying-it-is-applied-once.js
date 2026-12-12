@@ -25,13 +25,14 @@ import { fluxTeamKey } from '../framework/keys.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { execInContainer, getAppContainerId } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
-import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { stopTicker } from '../framework/daemon-control.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
-const SWITCH_BLOCKS = 6;
+// The app's only holder switches as soon as it has pulled.
+const SWITCH_MS = 120000;
 const AFTER_TEARDOWN = 'update:afterTeardown';
 const FINISHED_MS = 300000;
 
@@ -96,8 +97,8 @@ describe('2026: an update the node reconsiders while and after applying it is ap
     const first = subject().getLastEventId();
     await subject().holdCheckpoint(AFTER_TEARDOWN, appName);
     await deliverApp(env, updated, [SUBJECT]);
-    await driveUntil(subject(), async () => heldAt(first, AFTER_TEARDOWN), {
-      blocks: SWITCH_BLOCKS, label: 'the update is held after taking db down',
+    await waitFor(() => heldAt(first, AFTER_TEARDOWN), {
+      timeout: SWITCH_MS, interval: 500, label: 'the update is held after taking db down',
     });
     const switchingBefore = await evaluated('switching');
     await rebuildRegistry();
