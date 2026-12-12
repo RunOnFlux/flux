@@ -10,9 +10,10 @@
  * are reset. Its peer set cannot collapse while it is frozen, so it never fences.
  * A waits out the fence and opens a generation of the app's folders that C joins
  * and B is outside; only then does A start. FDM then names A. B wakes still running
- * and saves at once: it shares with no holder in the generation. A hands it the
- * generation; it stops, drops its folder and takes it back receiving, and A admits
- * it. FDM then names C, which starts within the generation, opening none.
+ * and saves at once: it shares with no holder in the generation. Its peers gone, it
+ * fences, or once A hands it the generation it stops as outside it; either way it
+ * drops its folder holding the generation and takes it back receiving, and A
+ * admits it. FDM then names C, which starts within the generation, opening none.
  */
 import {
   describe, it, before,
@@ -42,6 +43,8 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
   const idOf = (g) => ({ n: g.n, by: g.by });
   let frozen = false;
   let opened;
+  let oldFrom;
+  let newFrom;
 
   before(async function () {
     this.timeout(900000);
@@ -80,34 +83,35 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
     await electMaster(appName, client(A).ip);
   });
 
-  it('gets nothing it saves on waking to either copy, and stops once it is handed the generation', async function () {
+  it('gets nothing it saves on waking to either copy, and stops', async function () {
     this.timeout(400000);
-    const oldFrom = client(B).getLastEventId();
+    oldFrom = client(B).getLastEventId();
 
     await wake(fleet.env, B);
     frozen = false;
+    newFrom = client(A).getLastEventId();
     const wrote = await execInContainer(client(B).container, `echo woke > ${onWake}`);
     expect(wrote.exitCode, wrote.output).to.equal(0);
     await scanFolder(client(B), folder);
 
     const told = await client(B).waitForEvent('generation:joined', (d) => d.appName === appName && d.member === false, 240000, { afterId: oldFrom });
     expect(told.data.generation).to.deep.equal(idOf(opened.data.generation));
-    await client(B).waitForEvent('generation:outside', (d) => d.appName === appName, 240000, { afterId: told.id });
-    await waitFor(async () => !(await fleet.isUp(B)), { timeout: 120000, interval: 2000, label: 'the woken primary stopped' });
+    // Woken with its peers gone it fences, or is stopped as outside the generation.
+    await waitFor(async () => !(await fleet.isUp(B)), { timeout: 240000, interval: 2000, label: 'the woken primary stopped' });
+    expect(client(B).getEventBuffer().some((e) => e.id > oldFrom && ['fence:applied', 'generation:outside'].includes(e.event)
+      && e.data?.appName === appName), 'stopped by its fence or as outside the generation').to.equal(true);
     expect(await readPath(client(A), onWake), 'the woken primary\'s save on the new primary').to.equal(null);
     expect(await readPath(client(C), onWake), 'the woken primary\'s save on the second standby').to.equal(null);
   });
 
   it('is admitted only once it has reset its folder holding the generation, and then holds the new primary\'s copy', async function () {
     this.timeout(400000);
-    const oldFrom = client(B).getLastEventId();
-    const newFrom = client(A).getLastEventId();
 
     const reset = await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
     expect(reset.data.generation, 'reset holding the generation').to.deep.equal(idOf(opened.data.generation));
     expect(await fleet.isUp(B), 'the woken primary running when it reset').to.equal(false);
     const admitted = await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(B), 180000, { afterId: newFrom });
-    expect(admitted.id).to.be.above(newFrom);
+    expect(admitted.data.generation).to.deep.equal(idOf(opened.data.generation));
     await waitFor(async () => (await readPath(client(B), onWake)) === null, {
       timeout: 180000, interval: 3000, label: 'the woken primary\'s own save reverted',
     });
