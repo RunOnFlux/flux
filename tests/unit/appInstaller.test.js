@@ -1832,6 +1832,15 @@ describe('appInstaller tests', () => {
       sinon.assert.callOrder(swapPool.reconcile, createAppVolume);
     });
 
+    it('admits a first install as one, so the swap pool\'s disk beyond what is paid is counted', async () => {
+      const installer = buildFailingInstaller(sinon.stub().resolves(), { dockerService: makeDockerServiceStub() });
+      hwRequirementsStub.admitApp.rejects(new Error('Insufficient space on Flux Node to spawn an application'));
+
+      await installer.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() });
+
+      sinon.assert.calledWithExactly(hwRequirementsStub.admitApp, sinon.match({ name: appSpec.name }), { newInstall: true });
+    });
+
     it('declines, touching nothing, an app the node has no room for', async () => {
       const removeAppLocallyStub = sinon.stub().resolves();
       const dockerService = makeDockerServiceStub();

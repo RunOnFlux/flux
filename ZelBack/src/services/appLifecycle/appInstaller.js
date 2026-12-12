@@ -456,7 +456,7 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
     // Room on the node for the app, reserved until the operation holding it ends;
     // an install that no longer fits touches nothing.
     try {
-      await hwRequirements.admitApp(appSpecs);
+      await hwRequirements.admitApp(appSpecs, { newInstall: !isComponent });
     } catch (error) {
       const rStatus = messageHelper.createErrorMessage(error.message);
       log.error(rStatus);

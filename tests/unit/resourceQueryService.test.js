@@ -10,6 +10,7 @@ const hwRequirements = require('../../ZelBack/src/services/appRequirements/hwReq
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const admissionControl = require('../../ZelBack/src/services/utils/admissionControl');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
+const appSwapPoolService = require('../../ZelBack/src/services/appLifecycle/appSwapPoolService');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 describe('resourceQueryService tests', () => {
@@ -276,6 +277,28 @@ describe('resourceQueryService tests', () => {
 
       expect(plainOnly.data.componentsLocked).to.equal(1);
       expect(tieredOnly.data.componentsLocked).to.equal(1);
+    });
+
+    it('reports, apart from the disk locked, what the swap pool holds beyond the swap the counted components paid for', async () => {
+      const collection = config.database.appslocal.collections.appsInformation;
+      try {
+        await database.collection(collection).drop();
+      } catch (err) {
+        // Collection doesn't exist
+      }
+      await dbHelper.insertManyToDatabase(database, collection, [
+        {
+          name: 'Plain', version: 3, tiered: false, cpu: 1, ram: 1000, hdd: 10,
+        },
+      ]);
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+      const heldBeyondPaid = sinon.stub(appSwapPoolService, 'heldBeyondPaid').returns(3 * appSwapPoolService.GB);
+
+      const usage = await resourceQueryService.appsResources();
+
+      sinon.assert.calledOnceWithExactly(heldBeyondPaid, config.fluxapps.defaultSwap * appSwapPoolService.GB);
+      expect(usage.data.swapPoolHddHeld).to.equal(3);
+      expect(usage.data.appsHddLocked).to.equal(10 + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap);
     });
 
     describe('an app holding a reservation', () => {
