@@ -37,6 +37,8 @@ const REINSTALL_BEFORE_UPDATE = 'reinstall:beforeUpdate';
 const HOLDERS = [0, 1, 2];
 // An update declined is asked again after 1, 2, 4 ... blocks; applied, it switches in its slot.
 const UPDATE_PASS_BLOCKS = 40;
+// Its next retry, then its half's slot, timed from the update's block.
+const SWITCHED_MS = 300000;
 
 describe('2035: an image republished before the hand-back keeps the app on the node', function () {
   let env;
@@ -130,6 +132,6 @@ describe('2035: an image republished before the hand-back keeps the app on the n
       const done = await Promise.all(HOLDERS.map(async (i) => (await dbClient(i + 1).localApp(appName))?.hash === updated.hash
         && Boolean(await getAppContainerId(client(i).container, appName, 'extra'))));
       return done.every(Boolean);
-    }, { blocks: UPDATE_PASS_BLOCKS, label: 'every holder writes the new row and runs extra' });
+    }, { timeoutMs: SWITCHED_MS, label: 'every holder writes the new row and runs extra' });
   });
 });
