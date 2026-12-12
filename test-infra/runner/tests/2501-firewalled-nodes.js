@@ -103,6 +103,16 @@ describe('2501 firewalled nodes', function suite() {
 
   it('allows SSH on port 22 of the Arcane node, where the ISO limits it', async () => {
     await firewallAdjusted(ARCANE);
+    // `ufw status` prints ufw's record; the kernel's chains are what admit a packet.
+    // A limit is three port 22 rules through ufw's limit chains, an allow one ACCEPT.
+    const { stdout: chains } = await execInContainer(env.clients[ARCANE].container, 'iptables -S ufw-user-input; echo ---; ip6tables -S ufw6-user-input');
+    const port22Targets = (chain) => chain.split('\n')
+      .filter((line) => /--dport 22( |$)/.test(line))
+      .map((line) => (line.match(/ -j (\S+)$/) || [null, 'none'])[1]);
+    const [v4, v6] = chains.split('---');
+    expect(port22Targets(v4), 'the live IPv4 rules for port 22').to.deep.equal(['ACCEPT']);
+    expect(port22Targets(v6), 'the live IPv6 rules for port 22').to.deep.equal(['ACCEPT']);
+
     const status = await ufwStatus(ARCANE);
     expect(status).to.match(/^22\/tcp \(OpenSSH\)\s+ALLOW IN\s+Anywhere\s*$/m);
     expect(status).to.match(/^22\/tcp \(OpenSSH \(v6\)\)\s+ALLOW IN\s+Anywhere \(v6\)\s*$/m);
