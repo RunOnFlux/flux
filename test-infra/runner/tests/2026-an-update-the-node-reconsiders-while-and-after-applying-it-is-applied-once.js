@@ -1,20 +1,17 @@
 // weight: heavy
 /*
- * An update a later update pass reaches once it has finished is not applied again:
- * the app's manager reads the app once it holds it, finds it at the listed
- * specification, and leaves it as it is.
+ * An update the node reconsiders while it applies it, and again once it has applied it, is
+ * applied once.
  *
- * App on node 1 runs web and db. An update gives db a larger disk. The first pass
- * takes the update and is held at update:afterTeardown, the row still the old
- * specification; a later pass reads the apps then and is held at
- * reinstall:beforeUpdate for this app. The first update is released and finishes,
- * db running on its new volume, and a file is written to that volume. The later
- * pass is then released: db keeps its container, and the file is on its volume.
+ * App on node 1 runs web and db. An update gives db a larger disk. The update is held at
+ * update:afterTeardown, the row still the old specification, and a registry rebuild then makes
+ * the node evaluate every installed app: it finds this one switching and leaves it. The update is
+ * released and finishes, db running on its resized volume, and a file is written to that volume.
+ * A second rebuild finds the app at the specification in force: db keeps its container, and the
+ * file is on its volume. Each evaluation is read from the update:evaluate counter, so the suite
+ * knows the node did reconsider the app.
  *
- * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85),
- * and hands an app's update off without waiting for it, so the next pass runs
- * while the first is held. Each drive is budgeted at three passes. The image
- * update check never runs.
+ * The image update check never runs.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -23,6 +20,8 @@ import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
+import { authenticate } from '../auth.js';
+import { fluxTeamKey } from '../framework/keys.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { execInContainer, getAppContainerId } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
@@ -32,13 +31,11 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
-// three update passes at the longest period (suite 85)
-const UPDATE_PASS_BLOCKS = 108;
+const SWITCH_BLOCKS = 6;
 const AFTER_TEARDOWN = 'update:afterTeardown';
-const BEFORE_UPDATE = 'reinstall:beforeUpdate';
 const FINISHED_MS = 300000;
 
-describe('2026: an update a later pass reaches once it has finished is not applied again', function () {
+describe('2026: an update the node reconsiders while and after applying it is applied once', function () {
   let env;
   dumpLogsOnFailure(() => env);
   const appName = `e2enotagain${Date.now()}`;
@@ -67,6 +64,13 @@ describe('2026: an update a later pass reaches once it has finished is not appli
   let updated;
   let db;
   let released;
+  const evaluated = (decision) => subject().getDecisionCount('update:evaluate', appName, decision);
+  // A registry rebuild, after which the node evaluates every installed app.
+  async function rebuildRegistry() {
+    const { zelidauth } = await authenticate(subject().url, fluxTeamKey());
+    const res = await subject().reindexGlobalApps(zelidauth);
+    expect(res.status, `the registry rebuild: ${JSON.stringify(res.data)}`).to.equal('success');
+  }
 
   before(async function () {
     this.timeout(900000);
@@ -93,12 +97,12 @@ describe('2026: an update a later pass reaches once it has finished is not appli
     await subject().holdCheckpoint(AFTER_TEARDOWN, appName);
     await deliverApp(env, updated, [SUBJECT]);
     await driveUntil(subject(), async () => heldAt(first, AFTER_TEARDOWN), {
-      blocks: UPDATE_PASS_BLOCKS, label: 'the first pass holds the update after taking db down',
+      blocks: SWITCH_BLOCKS, label: 'the update is held after taking db down',
     });
-    const later = subject().getLastEventId();
-    await subject().holdCheckpoint(BEFORE_UPDATE, appName);
-    await driveUntil(subject(), async () => heldAt(later, BEFORE_UPDATE), {
-      blocks: UPDATE_PASS_BLOCKS, label: 'a later pass reads the apps and holds before handing this one its update',
+    const switchingBefore = await evaluated('switching');
+    await rebuildRegistry();
+    await waitFor(async () => await evaluated('switching') > switchingBefore, {
+      timeout: 120000, interval: 1000, label: 'the node reconsiders the app while it switches',
     });
 
     const finishing = subject().getLastEventId();
@@ -112,7 +116,11 @@ describe('2026: an update a later pass reaches once it has finished is not appli
     expect(wrote.exitCode, 'fixture: the file was written to db\'s new volume').to.equal(0);
 
     released = subject().getLastEventId();
-    await subject().releaseCheckpoint(BEFORE_UPDATE, appName);
+    const currentBefore = await evaluated('current');
+    await rebuildRegistry();
+    await waitFor(async () => await evaluated('current') > currentBefore, {
+      timeout: 120000, interval: 1000, label: 'the node reconsiders the app once it is applied',
+    });
   });
 
   afterTeardown(async function () {
@@ -121,9 +129,7 @@ describe('2026: an update a later pass reaches once it has finished is not appli
   });
 
   it('leaves the app as the finished update left it', async function () {
-    this.timeout(FINISHED_MS + 60000);
-    // The later pass has handed the app to its manager, and the manager is done with it.
-    await subject().waitForEvent('app:operationEnded', (d) => d.appName === appName && d.operation === 'redeploy', FINISHED_MS, { afterId: released });
+    this.timeout(60000);
     expect(await markerKept(), 'the update was applied again: db\'s new volume was replaced').to.equal(true);
     expect(await containerOf('db'), 'db was taken down again').to.equal(db);
     const again = subject().getEventBuffer().filter((e) => e.id > released && e.event === 'app:updated' && e.data.name === appName);
