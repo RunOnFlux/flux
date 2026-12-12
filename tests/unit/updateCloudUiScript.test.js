@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 
 const SCRIPT = path.join(__dirname, '../../scripts/update-cloudui.sh');
-const RELEASE_PATH = '/repos/RunOnFlux/fluxos-frontend/releases/latest';
+const RELEASE_PATH = '/repos/RunOnFlux/fluxcloud-web/releases/latest';
 
 // Runs the real script against a local server standing in for the GitHub API, in a
 // throwaway project root, so what is exercised is the install on disk: where the build
@@ -32,7 +32,7 @@ describe('update-cloudui.sh', function updateCloudUiScript() {
     return crypto.createHash('sha256').update(buffer).digest('hex');
   }
 
-  // A release whose build is a dist/ folder, as fluxos-frontend publishes it, or with
+  // A release whose build is a dist/ folder, as fluxcloud-web publishes it, or with
   // its files at the top of the archive when flat.
   function makeRelease(label, { flat = false, paddingBytes = 0 } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudui-release-'));
