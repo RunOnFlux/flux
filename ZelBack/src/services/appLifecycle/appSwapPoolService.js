@@ -282,6 +282,7 @@ async function addChunk(bytes, replaces) {
       return null;
     }
     chunks.set(chunk.name, { ...chunk, state: 'on' });
+    fluxEventBus.publish('appSwapPool:chunkOn', { name: chunk.name, bytes: chunk.bytes });
     giveBack(replaces);
     return chunk;
   } finally {

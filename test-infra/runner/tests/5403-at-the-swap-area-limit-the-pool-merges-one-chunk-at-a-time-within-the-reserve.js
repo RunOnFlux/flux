@@ -26,7 +26,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
   crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
 } from '../framework/container.js';
-import { waitFor } from '../framework/wait.js';
+import { waitFor, waitForBootSettled } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import {
@@ -95,7 +95,9 @@ describe('at the swap area limit the pool merges one chunk at a time, within the
     expect(pass.data.added, 'one chunk of the smallest and the shortfall').to.deep.equal([chunkName(2)]);
     expect(pass.data.given).to.deep.equal([chunkName(0)]);
     expect((await pool.files())[chunkName(2)]).to.equal(2 * GB);
-    await node.waitForEvent('checkpoint:held', (data) => data.name === BEFORE_SWAPOFF && data.key === chunkName(0), 60000, { afterId: mark });
+    const held = await node.waitForEvent('checkpoint:held', (data) => data.name === BEFORE_SWAPOFF && data.key === chunkName(0), 60000, { afterId: mark });
+    const on = await node.waitForEvent('appSwapPool:chunkOn', (data) => data.name === chunkName(2), 60000, { afterId: mark });
+    expect(on.id, 'the merged chunk on before the smallest\'s switch-off began').to.be.below(held.id);
     expect(await pool.active(), 'the merged chunk on while the smallest is still on').to.deep.equal([chunkName(0), chunkName(1), chunkName(2)]);
 
     await node.releaseCheckpoint(BEFORE_SWAPOFF);
@@ -132,6 +134,7 @@ describe('at the swap area limit the pool merges one chunk at a time, within the
     await crashFluxos(node.container, { hold: true });
     await patchConfigAtNextStart(node.container, { lockedSystemResources: { extrahdd: 1 } });
     await releaseFluxos(node.container);
+    await waitForBootSettled(node, 240000, { afterId: mark });
     await pool.covered(mark, (data) => data.needBytes === 5 * GB);
 
     const pass = await install(5);
