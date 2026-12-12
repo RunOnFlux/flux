@@ -157,12 +157,21 @@ async function evaluateNow(appName) {
   const installed = await dbHelper.findOneInDatabase(db.db(config.database.appslocal.database), localAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1 } });
   const inForce = await dbHelper.findOneInDatabase(db.db(config.database.appsglobal.database), globalAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1, height: 1 } });
   const held = updates.get(appName);
+  const decided = (decision) => fluxEventBus.count('update:evaluate', appName, decision);
   if (!installed || !inForce || installed.hash === inForce.hash || globalState.departingApps.has(appName)) {
     if (held && held.state !== 'switching') updates.delete(appName);
+    decided(globalState.departingApps.has(appName) ? 'departing' : 'current');
     return;
   }
-  if (held && held.hash === inForce.hash) return;
-  if (held && held.state === 'switching') return;
+  if (held && held.state === 'switching') {
+    decided('switching');
+    return;
+  }
+  if (held && held.hash === inForce.hash) {
+    decided('inProgress');
+    return;
+  }
+  decided('prepared');
   await prepare(appName, {
     hash: inForce.hash, height: inForce.height, attempts: 0,
   });
