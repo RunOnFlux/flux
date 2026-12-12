@@ -10,16 +10,15 @@
  * as before. Removed and installed again as a whole, the app would come back with
  * a new web container on a new, empty volume.
  *
- * Last, an update adding a third component is delivered and no block is driven,
- * so the node holds it and has not applied it, and the owner redeploys the app:
- * the redeploy rebuilds web at the installed specification and installs nothing
- * the newer one adds. The next update pass applies it. A hard redeploy then writes
- * the app's row again, with the hash and height it had.
+ * Last, an update adding a third component is delivered while the node holds its
+ * updates (reinstall:beforeUpdate), and the owner redeploys the app: the redeploy
+ * rebuilds web at the installed specification and installs nothing the newer one
+ * adds. Released, the update applies it. A hard redeploy then writes the app's row
+ * again, with the hash and height it had.
  *
- * DRIVEN BY BLOCKS: the update pass fires on
- * `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0`, every 16 to 36
- * blocks here (suite 85), so each drive is budgeted at three passes. The image
- * update check never runs (its first check is a day away).
+ * The node is the app's only holder, so it applies each update as soon as it has
+ * pulled its images. The image update check never runs (its first check is a day
+ * away).
  *
  * Run on both image stores (E2E_DOCKER_STORE=classic and the default containerd).
  */
@@ -36,7 +35,7 @@ import {
   seedFolderFile, folderVolumeImage, folderVolumeRoot, contentOf, exists,
 } from '../framework/volume-fixture.js';
 import { waitFor } from '../framework/wait.js';
-import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { authenticate } from '../auth.js';
 import { appOwnerKey } from '../framework/keys.js';
@@ -45,8 +44,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
-// three update passes at the longest period (suite 85)
-const PASS_BLOCKS = 108;
+const UPDATE_MS = 180000;
+const BEFORE_UPDATE = 'reinstall:beforeUpdate';
 const MARKER = 'marker';
 
 describe('an update that adds or drops a component keeps the components it keeps', function () {
@@ -85,12 +84,12 @@ describe('an update that adds or drops a component keeps the components it keeps
     repoauth: '',
   });
 
-  // Delivers the update to the subject and drives blocks until `applied`.
+  // Delivers the update to the subject and waits until `applied`.
   async function update(mutate, applied, label) {
     const updated = await buildSeedableUpdate(app, mutate);
     const mark = subject().getLastEventId();
     await deliverApp(env, updated, [SUBJECT]);
-    await driveUntil(subject(), applied, { blocks: PASS_BLOCKS, label });
+    await waitFor(applied, { timeout: UPDATE_MS, interval: 1000, label });
     app = updated;
     return mark;
   }
@@ -125,6 +124,7 @@ describe('an update that adds or drops a component keeps the components it keeps
   });
 
   afterTeardown(async function () {
+    await subject()?.releaseAllCheckpoints().catch(() => {});
     await env?.teardown();
   });
 
@@ -133,7 +133,7 @@ describe('an update that adds or drops a component keeps the components it keeps
     const mark = await update(
       (spec) => { spec.compose.push(component('db')); },
       async () => Boolean(await containerOf('db')),
-      'the update pass installs db',
+      'the update installs db',
     );
 
     await expectWebKept('the update adding db');
@@ -151,7 +151,7 @@ describe('an update that adds or drops a component keeps the components it keeps
     const mark = await update(
       (spec) => { spec.compose = spec.compose.filter((c) => c.name !== 'db'); },
       async () => !(await containerOf('db')),
-      'the update pass removes db',
+      'the update removes db',
     );
 
     await expectWebKept('the update dropping db');
@@ -162,11 +162,16 @@ describe('an update that adds or drops a component keeps the components it keeps
     }]);
   });
 
-  it('redeploys the app as it is installed while a newer specification waits for the update pass', async function () {
+  it('redeploys the app as it is installed while a newer specification waits to be applied', async function () {
     this.timeout(1500000);
     const installed = app;
     const newer = await buildSeedableUpdate(app, (spec) => { spec.compose.push(component('cache')); });
+    const held = subject().getLastEventId();
+    await subject().holdCheckpoint(BEFORE_UPDATE, appName);
     await deliverApp(env, newer, [SUBJECT]);
+    await waitFor(() => subject().getEventBuffer().some((e) => e.id > held && e.event === 'checkpoint:held' && e.data.name === BEFORE_UPDATE && e.data.key === appName), {
+      timeout: UPDATE_MS, interval: 500, label: 'the node holds the newer specification\'s update',
+    });
     const ownerAuth = (await authenticate(subject().url, appOwnerKey())).zelidauth;
 
     // the redeploy's answer ends when the redeploy has
@@ -178,10 +183,11 @@ describe('an update that adds or drops a component keeps the components it keeps
     expect(redeployed.data.outcome, 'canary: the redeploy did not run').to.equal('installed');
     expect(await containerOf('web'), 'canary: the redeploy did not replace web').to.not.equal(web);
 
-    await driveUntil(subject(), async () => Boolean(await containerOf('cache')), {
-      blocks: PASS_BLOCKS, label: 'the update pass applies the newer specification',
+    await subject().releaseCheckpoint(BEFORE_UPDATE, appName);
+    await waitFor(async () => Boolean(await containerOf('cache')), {
+      timeout: UPDATE_MS, interval: 1000, label: 'the update applies the newer specification',
     });
-    expect(await installedHash(), 'the update pass did not move the app to the newer specification').to.equal(newer.hash);
+    expect(await installedHash(), 'the update did not move the app to the newer specification').to.equal(newer.hash);
     app = newer;
   });
 
