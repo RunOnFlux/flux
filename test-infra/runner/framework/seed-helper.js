@@ -248,10 +248,11 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
   if (JSON.stringify(spec) === before) {
     throw new Error(`buildSeedableUpdate: mutate left ${spec.name} unchanged, so its hash is unchanged and the node has nothing to notice`);
   }
-  // Delivery seeds the message past the node's validation, so a spec a node refuses is refused here.
+  // Delivery seeds the message past the node's validation, and a container port with no host
+  // port fails the container's creation: a replaced component keeps the ports it was given.
   (spec.compose ?? []).forEach((component) => {
-    if ((component.ports ?? []).length !== (component.containerPorts ?? []).length) {
-      throw new Error(`buildSeedableUpdate: component ${component.name} of ${spec.name} has ${component.ports?.length} ports for ${component.containerPorts?.length} container ports`);
+    if ((component.containerPorts ?? []).length > (component.ports ?? []).length) {
+      throw new Error(`buildSeedableUpdate: component ${component.name} of ${spec.name} has ${component.containerPorts.length} container ports for ${component.ports?.length ?? 0} ports`);
     }
   });
 
