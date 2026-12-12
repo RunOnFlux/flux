@@ -141,7 +141,9 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
     const pass = await pool.covered(mark, (data) => data.needBytes === GB);
     expect(pass.data.added, 'one chunk of exactly the component kept').to.deep.equal([chunkName(1)]);
     expect(pass.data.given).to.deep.equal([chunkName(0)]);
-    await node.waitForEvent('checkpoint:held', (data) => data.name === BEFORE_SWAPOFF && data.key === chunkName(0), 60000, { afterId: mark });
+    const held = await node.waitForEvent('checkpoint:held', (data) => data.name === BEFORE_SWAPOFF && data.key === chunkName(0), 60000, { afterId: mark });
+    const on = await node.waitForEvent('appSwapPool:chunkOn', (data) => data.name === chunkName(1), 60000, { afterId: mark });
+    expect(on.id, 'the new chunk on before the old one\'s switch-off began').to.be.below(held.id);
     expect(await pool.active(), 'the new chunk on while the old one is still on').to.deep.equal([chunkName(0), chunkName(1)]);
 
     await node.releaseCheckpoint(BEFORE_SWAPOFF);

@@ -28,6 +28,7 @@ import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.
 import { bootAndPeer, installOnNodes, installSeededOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { waitFor } from '../framework/wait.js';
+import { dbClient } from '../framework/db-client.js';
 import { driveUntil, startTicker, stopTicker } from '../framework/daemon-control.js';
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
@@ -62,7 +63,8 @@ describe('a new install waits for the disk the swap pool is giving back, and an 
     await node.waitForEvent('app:removed', (data) => data.name === name, 120000, { afterId: mark });
     return mark;
   };
-  const holds = async (name) => ((await node.getInstalledApps()).data ?? []).some((a) => a.name === name);
+  // From the node's own table: /apps/installedapps answers from a 30 s cache.
+  const holds = async (name) => (await dbClient(SUBJECT + 1).localApps()).some((a) => a.name === name);
 
   before(async function () {
     if (process.env.E2E_HOST_KERNEL !== '1') this.skip();
