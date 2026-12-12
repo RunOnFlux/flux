@@ -6,10 +6,11 @@
  * and an unconfirmed one has no peers to build its database from.
  *
  * The holder runs an app, then FluxOS is killed and held and started again with a
- * short deadline, no block fallback, no discovery of its own and every other node
- * refused at its API port: nothing can make its app database ready. Started
- * confirmed, boot removes its app at the deadline. Started expired, with no app
- * left, boot decides at once that the node may run none. Neither start is held.
+ * short deadline and the build of its app database held at its checkpoint from the
+ * start: the node rejoins its peers and is reachable, and its app database is not
+ * ready by the deadline. Started confirmed, boot removes its app at the deadline.
+ * Started expired, with no app left, boot decides at once that the node may run
+ * none. Neither start is held.
  *
  * The daemon stub's scheduled confirmations do not ask for the benchmark, so the
  * login phrase fluxbench asks for stands for the confirmation.
@@ -24,7 +25,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
-  blockPeerAccess, crashFluxos, listAppContainers, patchConfigAtNextStart, releaseFluxos, restoreStartConfig, stopAppContainer, unblockPeerAccess,
+  crashFluxos, listAppContainers, patchConfigAtNextStart, releaseFluxos, restoreStartConfig, stopAppContainer,
 } from '../framework/container.js';
 import { setNodeStatus, clearNodeStatus } from '../framework/daemon-control.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
@@ -33,11 +34,11 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const NODES = 3;
 const HOLDER = 1;
-const API_PORT = 16127;
 const BOOT_DEADLINE_MS = 60000;
 // Past the deadline by more than a deadline check takes.
 const PAST_DEADLINE_MS = BOOT_DEADLINE_MS + 20000;
-const START_PATCH = { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, fluxapps: { appSyncFallbackMinutes: 60 } };
+const BEFORE_REBUILD = 'appSync:beforeRebuild';
+const START_PATCH = { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, testCheckpointsHeldAtStart: [BEFORE_REBUILD] };
 const BOOT_HOLD = /^boot did not meet/;
 
 describe('a node whose app database is not ready by boot\'s deadline', function () {
@@ -45,15 +46,14 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
   dumpLogsOnFailure(() => env);
   const appName = `e2eunconf${Date.now()}`;
   let holder;
-  let others;
 
   const isUp = async () => (await listAppContainers(holder.container))
     .some((c) => c.name === `flux${appName}_${appName}` && c.status?.startsWith('Up'));
   const dbReady = async () => (await holder.getTestState('orchestrator'))?.dbReady === true;
 
-  // FluxOS started again with nothing able to make its app database ready, the app's
-  // container stopped where it has one.
-  async function restartPeerless({ stopApp }) {
+  // FluxOS started again with the build of its app database held, the app's container
+  // stopped where it has one.
+  async function restartUnbuilt({ stopApp }) {
     await crashFluxos(holder.container, { hold: true });
     if (stopApp) {
       const stopped = await stopAppContainer(holder.container, appName, appName);
@@ -70,11 +70,10 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
   before(async function () {
     this.timeout(900000);
     env = await createTestEnv({
-      hookCtx: this, nodes: NODES, tickerAutostart: false, rejoinOnRestart: false,
+      hookCtx: this, nodes: NODES, tickerAutostart: false,
     });
     await bootAndPeer(env);
     holder = env.clients[HOLDER];
-    others = env.clients.filter((_c, i) => i !== HOLDER).map((c) => c.ip);
 
     await pushImage(appName, 'v1');
     const app = await buildSeedableApp({
@@ -99,13 +98,11 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
     });
     await installOnNodes(env, app, [HOLDER]);
     await waitFor(isUp, { timeout: 300000, interval: 3000, label: 'the app runs on the holder' });
-    await blockPeerAccess(holder.container, others, API_PORT);
   });
 
   afterTeardown(async function () {
     if (holder) {
       await clearNodeStatus(holder.ip).catch(() => {});
-      await unblockPeerAccess(holder.container, others, API_PORT).catch(() => {});
       await restoreStartConfig(holder.container).catch(() => {});
     }
     await env?.teardown();
@@ -116,7 +113,7 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
 
     before(async function () {
       this.timeout(300000);
-      start = await restartPeerless({ stopApp: true });
+      start = await restartUnbuilt({ stopApp: true });
     });
 
     it('is not held out of service when its deadline passes', async function () {
@@ -149,7 +146,7 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
     before(async function () {
       this.timeout(300000);
       await setNodeStatus(holder.ip, 'EXPIRED');
-      start = await restartPeerless({ stopApp: false });
+      start = await restartUnbuilt({ stopApp: false });
     });
 
     it('decides it may run no app', async function () {
