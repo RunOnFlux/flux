@@ -639,6 +639,9 @@ export function nodeClient(nodeNum) {
     holdCheckpoint: (name, key) => checkpointControl({ name, key, action: 'hold' }),
     releaseCheckpoint: (name, key) => checkpointControl({ name, key, action: 'release' }),
     releaseAllCheckpoints: () => checkpointControl({ action: 'releaseAll' }),
+    // An app message this node drops on arrival, as one that never reached it, until released.
+    withholdMessage: (hash) => checkpointControl({ key: hash, action: 'withholdMessage' }),
+    releaseMessage: (hash) => checkpointControl({ key: hash, action: 'releaseMessage' }),
     getLastEventId,
     getEventBuffer: () => [...eventBuffer],
     getVersion: () => get('/flux/version'),

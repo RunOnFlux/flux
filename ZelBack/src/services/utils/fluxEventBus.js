@@ -259,6 +259,8 @@ class FluxEventBus extends EventEmitter {
   #counters;
   #holds;
   #parked;
+
+  #withheld;
   #snapshots;
 
   constructor(enabled) {
@@ -285,6 +287,8 @@ class FluxEventBus extends EventEmitter {
     this.#holds = new Map();
     // code paths paused at a checkpoint: { name, key, resume }
     this.#parked = [];
+    // app message hashes this node drops on arrival, as a node the message never reached
+    this.#withheld = new Set();
     this.#snapshots = new Map();
     // Held from the moment the process starts, for a path that runs before the
     // harness can reach the node: its boot.
@@ -392,6 +396,11 @@ class FluxEventBus extends EventEmitter {
     return this.#enabled && this.#isHeld(name, key);
   }
 
+  // Whether this node drops an app message with this hash on arrival. Always false when disabled.
+  isMessageWithheld(hash) {
+    return this.#enabled && this.#withheld.has(hash);
+  }
+
   #isHeld(name, key) {
     const keys = this.#holds.get(name);
     return !!keys && (keys.has(ANY_KEY) || keys.has(key));
@@ -414,6 +423,7 @@ class FluxEventBus extends EventEmitter {
 
   releaseAllCheckpoints() {
     this.#holds.clear();
+    this.#withheld.clear();
     this.#resumeUnheld();
   }
 
@@ -426,7 +436,8 @@ class FluxEventBus extends EventEmitter {
     this.#parked = stillHeld;
   }
 
-  // POST { name, key, action: 'hold' | 'release' | 'releaseAll' }. 404s when
+  // POST { name, key, action: 'hold' | 'release' | 'releaseAll' }, or { key, action:
+  // 'withholdMessage' | 'releaseMessage' } with an app message hash as the key. 404s when
   // disabled, like the counters.
   checkpointsHandler(req, res) {
     if (!this.#enabled) {
@@ -438,6 +449,8 @@ class FluxEventBus extends EventEmitter {
       if (action === 'hold') this.holdCheckpoint(name, key);
       else if (action === 'release') this.releaseCheckpoint(name, key);
       else if (action === 'releaseAll') this.releaseAllCheckpoints();
+      else if (action === 'withholdMessage') this.#withheld.add(key);
+      else if (action === 'releaseMessage') this.#withheld.delete(key);
       else throw new Error(`Unknown checkpoint action ${action}`);
     } catch (error) {
       res.status(400).json({ status: 'error', data: { message: error.message } });

@@ -432,6 +432,25 @@ describe('FluxEventBus tests', () => {
         expect(call(new FluxEventBus(false), { name: POINT, action: 'hold' }).code).to.equal(404);
       });
 
+      it('withholds an app message by its hash until it is released, or every hold is', () => {
+        const bus = new FluxEventBus(true);
+
+        call(bus, { key: 'h1', action: 'withholdMessage' });
+        call(bus, { key: 'h2', action: 'withholdMessage' });
+        expect([bus.isMessageWithheld('h1'), bus.isMessageWithheld('h2'), bus.isMessageWithheld('h3')]).to.deep.equal([true, true, false]);
+        call(bus, { key: 'h1', action: 'releaseMessage' });
+        expect(bus.isMessageWithheld('h1')).to.equal(false);
+        call(bus, { action: 'releaseAll' });
+        expect(bus.isMessageWithheld('h2')).to.equal(false);
+      });
+
+      it('withholds nothing when disabled', () => {
+        const bus = new FluxEventBus(false);
+
+        expect(call(bus, { key: 'h1', action: 'withholdMessage' }).code).to.equal(404);
+        expect(bus.isMessageWithheld('h1')).to.equal(false);
+      });
+
       it('holds and releases, and reports what is paused', async () => {
         const bus = new FluxEventBus(true);
 

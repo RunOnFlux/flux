@@ -1367,6 +1367,12 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
   // link may be refused for its route alone, which says nothing of the message. Such a copy
   // is still dropped when the message is already marked, and copies like it are handled one
   // at a time, but it never marks the message, so the authenticated copy after it is handled.
+  // A copy the harness withholds from this node is dropped as one that never arrived, before it
+  // marks the message seen.
+  if (APP_MESSAGE_TYPES.has(msgObj.data.type) && fluxEventBus.isMessageWithheld(msgObj.data.hash)) {
+    fluxEventBus.count('gossip:withheld', msgObj.data.hash);
+    return;
+  }
   const claimedSlot = declaredIntent(msgObj.data.type) === INTENT.ANNOUNCE;
   const settles = !(isArcane && APP_MESSAGE_TYPES.has(msgObj.data.type) && !arrivedAuthenticated(msgObj));
   if (claimedSlot) {
