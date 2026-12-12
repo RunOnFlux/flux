@@ -4266,10 +4266,9 @@ async function checkAndRemoveApplicationInstance({
  */
 /**
  * What an update checks before it takes anything of the app down. Until each
- * passes the app runs as it is, and a later pass updates it:
- * - an update that installs onto a new volume waits until the node knows whether
- *   it maps its ports through UPnP, which every install does;
+ * passes the app runs as it is, and the update is asked again later:
  * - a node that cannot take the new specification declines it;
+ * - a volume whose size the update changes must take the new size and keep what it holds;
  * - every image the update installs is pulled here, while the app runs, for the
  *   installs to use. One the registry does not answer for, or that cannot be
  *   pulled, declines the update; one with no build for this node's architecture
@@ -4278,12 +4277,12 @@ async function checkAndRemoveApplicationInstance({
  * A declined update is published as app:updateDeclined.
  * @param {object} appSpecifications The new specification.
  * @param {object} what
- * @param {boolean} what.newVolume Whether anything is installed onto a new volume.
  * @param {Array<{specs: object, isComponent: boolean}>} what.images What the update installs.
+ * @param {Array<{appId: string, hdd: number}>} [what.resizes] The volumes whose size it changes.
  * @param {object} op The update's operation.
  * @returns {Promise<boolean>} Whether the update goes on.
  */
-async function mayReplace(appSpecifications, { newVolume, images }, op) {
+async function mayReplace(appSpecifications, { images, resizes = [] }, op) {
   // eslint-disable-next-line global-require
   const appInstaller = require('./appInstaller');
   const decline = (reason, unrunnable = false) => {
@@ -4292,15 +4291,20 @@ async function mayReplace(appSpecifications, { newVolume, images }, op) {
       name: appSpecifications.name, hash: appSpecifications.hash, reason, unrunnable,
     });
   };
-  if (newVolume && !upnpd.upnpKnown()) {
-    log.warn(`Application ${appSpecifications.name} is not updated yet: the node does not yet know whether it maps its ports through UPnP. It keeps running as it is.`);
-    return false;
-  }
   try {
     await appInstaller.checkAppRequirements(appSpecifications, false, false, false, { replacing: appSpecifications.name }); // entire app
   } catch (error) {
     decline(error.message);
     return false;
+  }
+  // A volume is resized in place, keeping what it holds, only when what it holds fits.
+  for (const { appId, hdd } of resizes) {
+    // eslint-disable-next-line no-await-in-loop
+    const resize = await volumeService.checkResize(appId, hdd).catch((error) => ({ fits: false, reason: error.message }));
+    if (!resize.fits) {
+      decline(resize.reason);
+      return false;
+    }
   }
   let checking = null;
   try {
@@ -4321,6 +4325,21 @@ async function mayReplace(appSpecifications, { newVolume, images }, op) {
   }
   unrunnableSpecifications.forget(appSpecifications.name, appSpecifications.hash);
   return true;
+}
+
+/**
+ * Brings a stopped component's volume to the size its update gives it. A volume that cannot be is
+ * left as it was, holding what it held, and the component is installed on it.
+ * @param {string} appId
+ * @param {number} hdd
+ * @returns {Promise<void>}
+ */
+async function resizeKeepingData(appId, hdd) {
+  try {
+    await volumeService.resizeVolume(appId, hdd);
+  } catch (error) {
+    log.error(`${appId} keeps its volume at its old size, with what it holds: ${error.message}`);
+  }
 }
 
 async function reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op, { prepareOnly = false } = {}) {
@@ -4468,25 +4487,17 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // this mid-redeploy is owed the specification the containers are being
     // built from, and a redeploy that does not complete is the reconciler's,
     // which rebuilds what the row describes.
-    const newVolume = appSpecifications.hdd !== installedApp.hdd;
-    if (!await mayReplace(appSpecifications, { newVolume, images: [{ specs: appSpecifications, isComponent: false }] }, op)) return { kind: 'declined' };
+    const legacyId = dockerService.getAppIdentifier(appSpecifications.name);
+    const resizes = appSpecifications.hdd !== installedApp.hdd ? [{ appId: legacyId, hdd: appSpecifications.hdd }] : [];
+    if (!await mayReplace(appSpecifications, { images: [{ specs: appSpecifications, isComponent: false }], resizes }, op)) return { kind: 'declined' };
     if (prepareOnly) return { kind: 'ready', changed: 1, gApp: false };
 
     await installedSpecRecord.writeInstalledSpec(appSpecifications.name, withoutEnterpriseSecrets([appSpecifications])[0]);
 
-    if (!newVolume) {
-      log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
-      // soft redeployment
-      await appUninstaller.softUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring);
-      await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
-    } else {
-      log.warn(`Beginning Hard Redeployment of ${appSpecifications.name}...`);
-      log.warn(`REMOVAL REASON: Hard redeployment - ${appSpecifications.name} HDD changed from ${installedApp.hdd} to ${appSpecifications.hdd}`);
-      // Owed a new volume: whatever becomes of the update, the reconciler installs
-      // it again on one.
-      await appUninstaller.hardUninstallApplication(appSpecifications.name, dockerService.getAppIdentifier(appSpecifications.name), appSpecifications, null, stopAppMonitoring, false, { owesVolume: true });
-      await appInstaller.installApplicationHard(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
-    }
+    log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
+    await appUninstaller.softUninstallApplication(appSpecifications.name, legacyId, appSpecifications, null, stopAppMonitoring);
+    if (resizes.length) await resizeKeepingData(legacyId, appSpecifications.hdd);
+    await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
   } else {
     // composed application
     log.warn(`Beginning Redeployment of ${appSpecifications.name}...`);
@@ -4516,10 +4527,12 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // A mount naming another component by its position (0:, c:N, cf:N) is bound to
     // the component at that position when the container is created. A component whose
     // own specification is unchanged is built again when the update puts another
-    // component at a position it mounts, or gives the one there a new volume.
-    const newVolume = new Set(appSpecifications.compose
-      .filter((component) => !installedComponentNamed(component.name) || component.hdd !== installedComponentNamed(component.name).hdd)
-      .map((component) => component.name));
+    // component at a position it mounts, or gives the one there a new volume. Only a
+    // component the update adds has a new volume: one whose disk changes keeps its own,
+    // resized.
+    const newVolume = new Set(added.map((component) => component.name));
+    const resized = appSpecifications.compose
+      .filter((component) => installedComponentNamed(component.name) && component.hdd !== installedComponentNamed(component.name).hdd);
     const mountsChanged = (component) => {
       let mounts;
       try {
@@ -4534,15 +4547,11 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
       && !mountsChanged(appComponent);
 
-    // A component that is added, or whose disk changes, is installed with a new volume.
-    const rebuildsComponent = appSpecifications.compose.some((component) => {
-      const installed = installedComponentNamed(component.name);
-      return !installed || component.hdd !== installed.hdd;
-    });
     const changedImages = appSpecifications.compose
       .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))
       .map((component) => ({ specs: component, isComponent: true }));
-    if (!await mayReplace(appSpecifications, { newVolume: rebuildsComponent, images: changedImages }, op)) return { kind: 'declined' };
+    const resizes = resized.map((component) => ({ appId: dockerService.getAppIdentifier(`${component.name}_${appSpecifications.name}`), hdd: component.hdd }));
+    if (!await mayReplace(appSpecifications, { images: changedImages, resizes }, op)) return { kind: 'declined' };
     if (prepareOnly) {
       return {
         kind: 'ready',
@@ -4553,8 +4562,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
     try {
       // The installed components come down in reverse order: one the update drops
-      // goes with its data, one whose disk changes with its volume, any other
-      // changed one keeps its volume. An unchanged one stays up.
+      // goes with its data, any other changed one keeps its volume. An unchanged one
+      // stays up.
       // eslint-disable-next-line no-restricted-syntax
       for (const installedComponent of [...installedApp.compose].reverse()) {
         const appComponent = appSpecifications.compose.find((component) => component.name === installedComponent.name);
@@ -4569,7 +4578,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
           // eslint-disable-next-line no-continue
           continue;
-        } else if (appComponent.hdd === installedComponent.hdd) {
+        } else {
           log.warn(`Beginning Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           // Bare app name: the callee joins it with the component's own
           // name for the monitoring key and for cleanupPorts. The installed
@@ -4578,14 +4587,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           // eslint-disable-next-line no-await-in-loop
           await appUninstaller.softUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} softly removed. Awaiting installation...`);
-        } else {
-          log.warn(`Beginning Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
-          log.warn(`REMOVAL REASON: Hard redeployment (component) - ${appComponent.name}_${appSpecifications.name} HDD changed from ${installedComponent.hdd} to ${appComponent.hdd}`);
-          // Owed a new volume: whatever becomes of the update, the reconciler
-          // installs it again on one.
-          // eslint-disable-next-line no-await-in-loop
-          await appUninstaller.hardUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring, false, { owesVolume: true });
-          log.warn(`Application component ${appComponent.name}_${appSpecifications.name} removed. Awaiting installation...`);
         }
         // eslint-disable-next-line no-await-in-loop
         await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
@@ -4646,9 +4647,12 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           }
         } else if (unchanged(installedComponent, appComponent)) {
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
-        } else if (appComponent.hdd === installedComponent.hdd) {
+        } else {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
           await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
+          if (appComponent.hdd !== installedComponent.hdd) {
+            await resizeKeepingData(dockerService.getAppIdentifier(`${appComponent.name}_${appSpecifications.name}`), appComponent.hdd);
+          }
           // install the app
           const outcome = await softInstallComponent(appSpecifications, appComponent, undefined, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
@@ -4657,17 +4661,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
             break;
           }
           replaced.push({ component: appComponent.name, hard: false });
-        } else {
-          log.warn(`Continuing Hard Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
-          // install the app
-          const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op, imagePulled: true }); // component
-          if (outcome !== InstallOutcome.INSTALLED) {
-            log.error(`Component ${appComponent.name}_${appSpecifications.name} was not reinstalled (${outcome}). ${appSpecifications.name} is part-built; the app row describes every component, so the reconciler recreates what is missing.`);
-            allComponentsBack = false;
-            break;
-          }
-          replaced.push({ component: appComponent.name, hard: true });
         }
       }
       if (!allComponentsBack) await handToReconciler(appSpecifications);

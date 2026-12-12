@@ -7,6 +7,7 @@ const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
+const upnpd = require('../../ZelBack/src/services/upnpd');
 const updateRollout = require('../../ZelBack/src/services/appLifecycle/updateRollout');
 
 const { expect } = chai;
@@ -42,6 +43,7 @@ describe('updateRollout', () => {
     sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').callsFake(() => ({ data: { synced: true, height } }));
     sinon.stub(fluxNetworkHelper, 'getKnownLocalSocketAddress').returns(OWN);
     checkSynced = sinon.stub(generalService, 'checkSynced').resolves(true);
+    sinon.stub(upnpd, 'upnpKnown').returns(true);
     sinon.stub(dbHelper, 'databaseConnection').returns({ db: (name) => ({ name }) });
     sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async (db, collection, query) => (
       db.name.includes('local') ? installed[query.name] ?? null : inForce[query.name] ?? null));
@@ -171,6 +173,15 @@ describe('updateRollout', () => {
 
     it('defers preparing until the registry has the chain\'s tip', async () => {
       checkSynced.resolves(false);
+
+      await updateRollout.evaluate('myapp');
+
+      sinon.assert.notCalled(applyAppUpdate);
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: 1001 });
+    });
+
+    it('defers preparing until the node knows whether it maps its ports through UPnP', async () => {
+      upnpd.upnpKnown.returns(false);
 
       await updateRollout.evaluate('myapp');
 

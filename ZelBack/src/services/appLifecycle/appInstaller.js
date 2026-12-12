@@ -76,6 +76,8 @@ const supportedArchitectures = ['amd64', 'arm64'];
  * @returns {Promise<void>}
  */
 async function setupApplicationPorts(appSpecifications, appName, isComponent, res) {
+  // Whether the ports are mapped is the node's UPnP state, which flux-upnpd gives as it starts.
+  await upnpd.whenUpnpKnown();
   const portStatusInitial = {
     status: isComponent ? `Allowing component ${appSpecifications.name} of Flux App ${appName} ports...` : `Allowing Flux App ${appName} ports...`,
   };

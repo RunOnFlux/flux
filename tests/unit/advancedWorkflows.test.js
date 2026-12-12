@@ -7757,8 +7757,9 @@ describe('advancedWorkflows tests', () => {
       // And pull every image it installs.
       sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
       sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
-      // The redeploy is gated on a 1-in-N draw; this makes it certain.
-      sinon.stub(Math, 'random').returns(0);
+      // A volume whose size the update changes takes the new size unless a test says otherwise.
+      sinon.stub(volumeService, 'checkResize').resolves({ fits: true, reason: null });
+      sinon.stub(volumeService, 'resizeVolume').resolves('grown');
     });
 
     afterEach(() => {
@@ -7808,33 +7809,6 @@ describe('advancedWorkflows tests', () => {
       sinon.assert.calledOnceWithExactly(removeAppLocally, 'myapp', null, true, false, true, { parent: sinon.match({ key: 'myapp', type: 'redeploy' }) });
       sinon.assert.notCalled(dbHelper.updateOneInDatabase);
       sinon.assert.notCalled(requestComplianceSweep);
-    });
-
-    it('leaves an app whose update rebuilds a component running, for a later pass, while the node does not know whether it maps through UPnP', async () => {
-      // eslint-disable-next-line global-require
-      const upnpd = require('../../ZelBack/src/services/upnpd');
-      sinon.stub(upnpd, 'upnpKnown').returns(false);
-      const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-      dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 6 }] });
-
-      await updateInstalledApps();
-
-      sinon.assert.notCalled(hardUninstallComponent);
-      sinon.assert.notCalled(softUninstallComponent);
-      sinon.assert.notCalled(dbHelper.updateOneInDatabase);
-    });
-
-    it('updates an app whose components keep their disks while the node does not know whether it maps through UPnP', async () => {
-      // eslint-disable-next-line global-require
-      const upnpd = require('../../ZelBack/src/services/upnpd');
-      sinon.stub(upnpd, 'upnpKnown').returns(false);
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-      sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
-
-      await updateInstalledApps();
-
-      sinon.assert.calledOnce(softUninstallComponent);
     });
 
     it('leaves an app another operation holds for a later pass, which brings it up to date once it is free', async () => {
@@ -7966,26 +7940,32 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(dbHelper.updateOneInDatabase);
       });
 
-      it('takes it down owed a new volume for a resize, and installs it from the pulled image', async () => {
+      it('keeps its volume for a resize, resized between taking it down and installing it from the pulled image', async () => {
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
 
         await updateInstalledApps();
 
-        sinon.assert.calledOnceWithMatch(hardUninstall, 'myapp', 'fluxmyapp', sinon.match.object, null, sinon.match.any, false, { owesVolume: true });
+        sinon.assert.calledOnceWithExactly(volumeService.checkResize, 'fluxmyapp', 10);
+        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxmyapp', 10);
+        sinon.assert.callOrder(softUninstall, volumeService.resizeVolume, softInstall);
+        sinon.assert.calledWithMatch(softInstall, sinon.match.any, 'myapp', false, null, sinon.match.any, { imagePulled: true });
+        sinon.assert.notCalled(hardUninstall);
+        sinon.assert.notCalled(hardInstall);
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
-        sinon.assert.callOrder(hardUninstall, hardInstall);
-        sinon.assert.calledWithMatch(hardInstall, sinon.match.any, 'myapp', false, null, sinon.match.any, { imagePulled: true });
       });
 
-      it('waits for the node to know whether it maps its ports through UPnP before a resize', async () => {
-        upnpdModule.upnpKnown.returns(false);
-        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
+      it('declines a resize its volume cannot take, touching nothing', async () => {
+        volumeService.checkResize.resolves({ fits: false, reason: 'the volume of fluxmyapp holds 4.6 GB, more than fits in 3 GB' });
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 3 });
 
         await updateInstalledApps();
 
+        sinon.assert.notCalled(softUninstall);
         sinon.assert.notCalled(hardUninstall);
+        sinon.assert.notCalled(volumeService.resizeVolume);
         sinon.assert.notCalled(dbHelper.updateOneInDatabase);
       });
+
     });
 
     // The canary for it: an application this pass redeploys is judged by the installer
@@ -8149,17 +8129,30 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow, registerAppLocally);
       });
 
-      it('takes a component whose disk changes down owed a new volume, and one it drops not owed', async () => {
+      it('resizes a component whose disk changes on its own volume, owing none, and removes one it drops', async () => {
         update(v8([web, db], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
 
         await updateInstalledApps();
 
-        expect(hardUninstallComponent.callCount, 'fixture: both components were taken down').to.equal(2);
-        const takenDown = (appId) => hardUninstallComponent.getCalls().find((call) => call.args[1] === appId);
-        expect(takenDown('fluxweb_myapp').args[6], 'web came down not owed a volume').to.deep.equal({ owesVolume: true });
-        expect(takenDown('fluxdb_myapp').args[6], 'db, which the update drops, came down owed a volume').to.equal(undefined);
-        sinon.assert.alwaysCalledWithExactly(appsRuntimeState.setVolumeOwed, 'web_myapp');
-        sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow);
+        sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp');
+        expect(hardUninstallComponent.firstCall.args[6], 'db, which the update drops, came down owed a volume').to.equal(undefined);
+        sinon.assert.calledOnceWithMatch(softUninstallComponent, 'myapp', 'fluxweb_myapp');
+        sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxweb_myapp', web.hdd + 5);
+        sinon.assert.callOrder(softUninstallComponent, replaceRow, volumeService.resizeVolume);
+        sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
+        expect(updated()[0]).to.deep.include({ dropped: ['db'], replaced: ['web'] });
+      });
+
+      it('installs a component whose volume could not be resized on the volume it has, with what it holds', async () => {
+        update(v8([web], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
+        volumeService.resizeVolume.rejects(new Error('the filesystem of fluxweb_myapp could not be grown'));
+
+        await updateInstalledApps();
+
+        sinon.assert.calledOnce(volumeService.resizeVolume);
+        sinon.assert.notCalled(hardUninstallComponent);
+        sinon.assert.notCalled(registerAppLocally);
+        expect(updated()[0]).to.deep.include({ replaced: ['web'] });
       });
 
       it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
@@ -8303,13 +8296,13 @@ describe('advancedWorkflows tests', () => {
         expect(updated()[0]).to.deep.include({ added: ['pg'], dropped: ['db'], replaced: ['web'] });
       });
 
-      it('rebuilds a component that mounts one the update gives a new volume', async () => {
+      it('leaves a component that mounts one whose volume is resized, as the volume it mounts is the same', async () => {
         update(v8([first, mounting], 'oldhash'), v8([{ ...first, hdd: 10 }, mounting], 'newhash'));
 
         await updateInstalledApps();
 
-        expect(touched(hardUninstallComponent)).to.deep.equal(['fluxdb_myapp']);
-        expect(touched(softUninstallComponent), 'web still mounts the replaced volume').to.deep.equal(['fluxweb_myapp']);
+        expect(touched(hardUninstallComponent)).to.deep.equal([]);
+        expect(touched(softUninstallComponent)).to.deep.equal(['fluxdb_myapp']);
       });
 
       it('leaves a component that mounts one replaced on its own volume', async () => {
@@ -8330,18 +8323,6 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(removeAppLocally);
-      });
-
-      it('leaves the app running, for a later pass, while the node does not know whether it maps through UPnP', async () => {
-        // eslint-disable-next-line global-require
-        const upnpd = require('../../ZelBack/src/services/upnpd');
-        sinon.stub(upnpd, 'upnpKnown').returns(false);
-        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
-
-        await updateInstalledApps();
-
-        sinon.assert.notCalled(replaceRow);
-        sinon.assert.notCalled(registerAppLocally);
       });
 
       it('hands the app to the reconciler, removing nothing, when a component it adds does not install', async () => {
@@ -8381,7 +8362,8 @@ describe('advancedWorkflows tests', () => {
       expect(softUninstallComponent.firstCall.args[2]).to.include({ repotag: 'nginx:1.0' });
     });
 
-    it('hard-uninstalls the component as it is installed when its disk changes', async () => {
+    it('takes a component whose disk changes down keeping its volume, once the volume is known to take the size', async () => {
+      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       const hardUninstallComponent = sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
       sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new Error('stop here'));
@@ -8389,8 +8371,28 @@ describe('advancedWorkflows tests', () => {
 
       await updateInstalledApps();
 
-      sinon.assert.calledOnce(hardUninstallComponent);
-      expect(hardUninstallComponent.firstCall.args[2]).to.include({ repotag: 'nginx:1.0', hdd: 5 });
+      sinon.assert.calledOnceWithExactly(volumeService.checkResize, 'fluxweb_myapp', 10);
+      sinon.assert.calledOnce(softUninstallComponent);
+      expect(softUninstallComponent.firstCall.args[2]).to.include({ repotag: 'nginx:1.0', hdd: 5 });
+      sinon.assert.callOrder(volumeService.checkResize, softUninstallComponent);
+      sinon.assert.notCalled(hardUninstallComponent);
+    });
+
+    it('declines an update whose volume cannot take its new size, touching nothing', async () => {
+      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+      const replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
+      const publish = sinon.spy(fluxEventBus, 'publish');
+      volumeService.checkResize.resolves({ fits: false, reason: 'the volume of fluxweb_myapp holds 4.6 GB, more than fits in 4 GB' });
+      dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 4 }] });
+
+      await updateInstalledApps();
+
+      sinon.assert.notCalled(softUninstallComponent);
+      sinon.assert.notCalled(replaceRow);
+      sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.calledWithMatch(publish, 'app:updateDeclined', {
+        name: 'myapp', hash: 'newhash', reason: 'the volume of fluxweb_myapp holds 4.6 GB, more than fits in 4 GB',
+      });
     });
 
     // The app's own row still holds its old specification while its components
