@@ -258,7 +258,12 @@ export function nodeClient(nodeNum) {
         'testrun:started',
         'testrun:ended',
         'testrun:swept',
-        'reinstall:passEnded',
+        // an update's rollout on this node: prepared and booked into its half's slot, switching,
+        // asked again later, or settled with nothing to switch
+        'update:ready',
+        'update:switching',
+        'update:retry',
+        'update:settled',
         'app:componentRedeployed',
         'app:specStored',
         'app:running',
