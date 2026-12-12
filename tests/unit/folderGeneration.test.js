@@ -18,6 +18,7 @@ describe('folderGeneration tests', () => {
   let calls;
   let stored;
   let resetIn;
+  let changes;
   let clock;
   const members = [{ identifier: 'world_game', appId: 'fluxworld_game', unsyncedSubdirs: ['ml-cache'] }];
   const devices = [
@@ -29,6 +30,7 @@ describe('folderGeneration tests', () => {
   // answers: holder -> what its /apps/foldergeneration and /apps/heldcomponents say
   function build({ answers = {}, held = {} } = {}) {
     calls = [];
+    changes = [];
     stored = null;
     resetIn = null;
     const cache = new Map();
@@ -40,6 +42,10 @@ describe('folderGeneration tests', () => {
         patchFolder: sinon.stub().callsFake(async (id, fields) => {
           calls.push(['share', id, fields.devices.map((d) => d.deviceID).sort()]);
           return { status: 'success' };
+        }),
+        // each change: the folders, the members stored then, and the writes made before it
+        generationChanged: sinon.stub().callsFake((ids) => {
+          changes.push({ ids, members: stored && [...stored.members], at: calls.length });
         }),
       },
       runtime: {
@@ -790,6 +796,54 @@ describe('folderGeneration tests', () => {
       await mod.generationPass('game', members, SELF);
 
       expect(asked('/apps/foldergeneration').map((c) => c[1])).to.deep.equal([OTHER, OTHER]);
+    });
+  });
+
+  describe('a change of who is in a generation', () => {
+    const shareAt = (i) => calls.findIndex((c, j) => j >= i && c[0] === 'share');
+
+    it('stops device lists read before it once stored, before its own device write, on opening and on the holders that joined', async () => {
+      build();
+
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(true);
+
+      expect(changes.map(({ ids, members: list }) => [ids, list])).to.deep.equal([
+        [['fluxworld_game'], [SELF]],
+        [['fluxworld_game'], [SELF, OTHER]],
+      ]);
+      changes.forEach(({ at }) => expect(shareAt(at), 'the share write comes after the change').to.be.at.least(at));
+    });
+
+    it('stops them when a holder is admitted', async () => {
+      const heldAnswer = (generation, reset) => ({ verdict: VERIFIED, answer: { generation: { game: generation }, reset: { game: reset } } });
+      build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 2, by: SELF }) } });
+      stored = gen(2, SELF, [SELF, OTHER]);
+      s.role.isPrimary.returns(true);
+
+      await mod.generationPass('game', members, SELF);
+
+      expect(changes.map(({ ids, members: list }) => [ids, list])).to.deep.equal([[['fluxworld_game'], [SELF, OTHER, OLD]]]);
+    });
+
+    it('stops them when a holder takes a generation it is handed', async () => {
+      build();
+
+      await mod.folderGeneration({ body: {
+        folder: 'fluxworld_game', generation: gen(2, OTHER, [OTHER, SELF]), previous: null, challenge: 'c',
+      } }, res());
+
+      expect(changes.map(({ ids, members: list }) => [ids, list])).to.deep.equal([[['fluxworld_game'], [OTHER, SELF]]]);
+    });
+
+    it('is not made by a generation offer it refuses', async () => {
+      build();
+      stored = gen(3, LATE, [LATE, SELF]);
+
+      await mod.folderGeneration({ body: {
+        folder: 'fluxworld_game', generation: gen(2, OTHER, [OTHER, SELF]), previous: null, challenge: 'c',
+      } }, res());
+
+      expect(changes).to.deep.equal([]);
     });
   });
 });

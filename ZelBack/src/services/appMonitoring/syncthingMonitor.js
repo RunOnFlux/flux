@@ -310,6 +310,7 @@ async function processContainerData(params) {
     liveness,
     electedFolderIds = [],
     unsafeFolderIds,
+    generationReadAt = new Map(),
   } = params;
 
   const containersData = containerData.split('|');
@@ -372,6 +373,7 @@ async function processContainerData(params) {
   // A g: folder is shared only with the holders this node's generation of the app
   // admits (folderGeneration).
   if (mountParser.isGComponent(containerData)) {
+    generationReadAt.set(appId, syncthingFolderWrites.generationMark(appId));
     let generation;
     try {
       generation = await appsRuntimeState.generationOf(installedAppName);
@@ -866,6 +868,8 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     const folderIds = [];
     const foldersConfiguration = [];
     const newFoldersConfiguration = [];
+    // g: folder id -> its generationMark when this pass read its generation
+    const generationReadAt = new Map();
 
     // Peer liveness, answered once for the whole pass. Both promotion decisions
     // ask the same peers the same question, and the folder loop is sequential -
@@ -906,6 +910,7 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
       foldersConfiguration,
       newFoldersConfiguration,
       unsafeFolderIds,
+      generationReadAt,
     };
 
     // Process all installed apps
@@ -1099,9 +1104,9 @@ async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
     const wholeFolders = foldersToWrite.filter((folder) => folder.type);
     const roleTypedFolders = foldersToWrite.filter((folder) => !folder.type);
     if (wholeFolders.length > 0) {
-      messageHelper.dataOrThrow(await syncthingFolderWrites.putFolders(wholeFolders));
+      messageHelper.dataOrThrow(await syncthingFolderWrites.putFolders(wholeFolders, { readAt: generationReadAt }));
     }
-    (await Promise.all(roleTypedFolders.map((folder) => syncthingFolderWrites.patchFolder(folder.id, folder))))
+    (await Promise.all(roleTypedFolders.map((folder) => syncthingFolderWrites.patchFolder(folder.id, folder, { readAt: generationReadAt.get(folder.id) }))))
       .forEach((response) => messageHelper.dataOrThrow(response));
 
     // Promotions decided this pass are applied now, so the claims they made

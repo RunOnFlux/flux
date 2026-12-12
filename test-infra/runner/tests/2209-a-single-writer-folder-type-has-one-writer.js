@@ -14,7 +14,7 @@ import { electMaster, resetFdm } from '../framework/fdm-control.js';
 import {
   setSynced, resetSyncState, getFolderWrites, getFolderScans, getFolderConfig, setFolderConfig,
   getPendingFolderWrites, setFolderPatchDelay, setScanDuration, injectSyncthingEvent, getPendingFolderScans,
-  getPauseWrites, setSyncState, GLOBAL_BYTES,
+  getPauseWrites, setSyncState, getSyncthingState, GLOBAL_BYTES,
 } from '../framework/syncthing-control.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import {
@@ -474,7 +474,9 @@ describe('a single-writer folder type has one writer', function () {
     // the standby is promoted. Syncthing takes longer than FluxOS waits to apply
     // the promotion's type change; the monitor's write must not reach syncthing
     // until it is applied, or syncthing writes the folder back as the monitor
-    // read it.
+    // read it. The promotion opens a generation that leaves the cut-off primary
+    // out, so the held write, read before it, names a holder it no longer admits:
+    // no write after the generation's own may share the folder with it.
     const a = await settle(`e2equeue${stamp}`);
     const target = a.standbys[0];
     const client = env.clients[target];
@@ -495,8 +497,9 @@ describe('a single-writer folder type has one writer', function () {
         .catch((err) => console.warn(`cleanup: checkpoint release failed: ${err.message}`));
     }
 
+    // the monitor writes the whole folder; a generation writes its devices alone
     const monitorWrite = async () => (await writesTo(target, a.folder)).slice(writesBefore)
-      .find((w) => (w.body?.devices?.length ?? 0) > 1);
+      .find((w) => w.body?.path !== undefined && (w.body?.devices?.length ?? 0) > 1);
     try {
       await waitFor(async () => !!(await monitorWrite()), {
         timeout: 120000, interval: 1000, label: 'the monitor writes the folder\'s devices',
@@ -511,6 +514,16 @@ describe('a single-writer folder type has one writer', function () {
     const settled = await getFolderConfig(ip, a.folder);
     expect(settled?.type, 'the promotion was undone').to.equal('sendreceive');
     expect(settled?.devices?.length, 'the monitor\'s device change was lost').to.be.above(1);
+
+    const bare = (addr) => addr.split(':')[0];
+    const replaced = (await getSyncthingState()).nodes.find((n) => bare(n.ip) === bare(ipOf(a.primary)))?.deviceId;
+    expect(replaced, 'fixture: the stub names the replaced primary\'s device').to.be.a('string');
+    const since = (await writesTo(target, a.folder)).slice(writesBefore);
+    const generationWrite = since.findIndex((w) => w.body && Object.keys(w.body).join() === 'devices');
+    expect(generationWrite, 'fixture: the take-over wrote its generation\'s devices').to.be.at.least(0);
+    const readmitting = since.slice(generationWrite + 1)
+      .filter((w) => (w.body?.devices ?? []).some((d) => d.deviceID === replaced));
+    expect(readmitting, 'a device list read before the generation shared the folder with the replaced primary').to.deep.equal([]);
   });
 
   it('tells peers a folder made writable after the monitor read the folder list is writable', async function () {
