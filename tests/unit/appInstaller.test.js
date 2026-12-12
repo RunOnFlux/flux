@@ -494,7 +494,7 @@ describe('appInstaller tests', () => {
       });
     });
 
-    it('reconciles the swap pool before the container is created', async () => {
+    it('creates a container without a swap pool pass of its own', async () => {
       const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() });
       const { appDockerCreate } = baseStubs['../dockerService'];
       appDockerCreate.resetHistory();
@@ -504,12 +504,11 @@ describe('appInstaller tests', () => {
 
       await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: false });
 
-      sinon.assert.calledOnce(swapPoolStub.reconcile);
       sinon.assert.calledOnce(appDockerCreate);
-      sinon.assert.callOrder(swapPoolStub.reconcile, appDockerCreate);
+      sinon.assert.notCalled(swapPoolStub.reconcile);
     });
 
-    it('reconciles the swap pool before the container is created, on a hard install', async () => {
+    it('creates a container without a swap pool pass of its own, on a hard install', async () => {
       const installer = softInstaller(
         { ensureMountPathsExist: sinon.stub().resolves(), verifyAppVolumeMount: sinon.stub().resolves() },
         { ensureStignoreCovers: sinon.stub().resolves() },
@@ -522,9 +521,8 @@ describe('appInstaller tests', () => {
 
       await installer.installApplicationHard(spec, 'myapp', true, null, { name: 'myapp', version: 8, compose: [spec] }, true);
 
-      sinon.assert.calledOnce(swapPoolStub.reconcile);
       sinon.assert.calledOnce(appDockerCreate);
-      sinon.assert.callOrder(swapPoolStub.reconcile, appDockerCreate);
+      sinon.assert.notCalled(swapPoolStub.reconcile);
     });
 
     it('asserts the ignore policy before the directory is created', async () => {
@@ -1701,6 +1699,7 @@ describe('appInstaller tests', () => {
     function buildFailingInstaller(removeAppLocallyStub, {
       failBeforeRow = false, alreadyInstalled = false, signBroadcast = sinon.stub().resolves(), sendToAll = sinon.stub().resolves(), storeSignedAppInstallingErrorBroadcast = sinon.stub().resolves(), volumeError = new Error('volume creation failed'),
       dockerService = makeDockerServiceStub(),
+      swapPool = { reconcile: sinon.stub().resolves() }, createAppVolume = sinon.stub().rejects(volumeError),
     } = {}) {
       const dbHelperStubLocal = {
         databaseConnection: sinon.stub().returns({ db: () => ({ collection: () => ({}) }) }),
@@ -1759,8 +1758,9 @@ describe('appInstaller tests', () => {
         './advancedWorkflows': {
           // The volume is built after the row, so this is the failure a real
           // placement has: the app is claimed, then the install gives up.
-          createAppVolume: sinon.stub().rejects(volumeError),
+          createAppVolume,
         },
+        './appSwapPoolService': swapPool,
         '../fluxCommunicationMessagesSender': {
           broadcastMessageToOutgoing: sinon.stub().resolves(),
           broadcastMessageToIncoming: sinon.stub().resolves(),
@@ -1820,6 +1820,17 @@ describe('appInstaller tests', () => {
         },
       });
     }
+
+    it('covers the swap pool once it has written the app\'s row, before it builds the app\'s volume', async () => {
+      const swapPool = { reconcile: sinon.stub().resolves() };
+      const createAppVolume = sinon.stub().rejects(new Error('volume creation failed'));
+      const installer = buildFailingInstaller(sinon.stub().resolves(), { swapPool, createAppVolume });
+
+      await installer.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() });
+
+      sinon.assert.calledOnce(swapPool.reconcile);
+      sinon.assert.callOrder(swapPool.reconcile, createAppVolume);
+    });
 
     it('declines, touching nothing, an app the node has no room for', async () => {
       const removeAppLocallyStub = sinon.stub().resolves();

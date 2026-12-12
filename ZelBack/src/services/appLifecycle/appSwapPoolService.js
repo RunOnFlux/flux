@@ -9,9 +9,12 @@
  * Arcane nodes only, with /dat on XFS, and never inside a container: swap
  * belongs to the kernel, and a node in a container shares its host's.
  *
- * Reconciled from the installed apps before a container is created, after an
- * app is removed and at boot before any app starts. Kernel swap state does not
- * survive a reboot, so each reconcile also swaps on every chunk not active.
+ * Reconciled where the installed components change - an app's row inserted,
+ * replaced by a composed update or deleted - and at boot before any app starts.
+ * A reconcile resolves once the pool covers the need; chunks it no longer needs
+ * are switched off and deleted after that, and stop counting as capacity at once.
+ * Kernel swap state does not survive a reboot, so each reconcile also swaps on
+ * every chunk not active.
  *
  * Best effort: a pool that cannot be reconciled is logged, and the apps' swap
  * comes from the host swapfile.
@@ -23,6 +26,7 @@ const config = require('config');
 const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const resourceQueryService = require('../appQuery/resourceQueryService');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 const POOL_DIR = '/dat/app-swap';
 const GIB = 1024 * 1024 * 1024;
@@ -39,6 +43,9 @@ const MAX_CHUNKS = 20;
 
 let supported = null;
 let reconcileChain = Promise.resolve();
+// Chunks chosen for removal and not yet gone, by path: no reconcile counts them.
+const leaving = new Set();
+let shrinking = Promise.resolve();
 
 async function pathExists(p) {
   try {
@@ -168,8 +175,7 @@ async function swapOnChunk(fullPath) {
 
 /**
  * swapoff moves the chunk's pages into memory or other swap, and the kernel
- * refuses when there is no room for them. The chunk then stays for a later
- * reconcile.
+ * refuses when there is no room for them. The chunk then stays.
  * @returns {Promise<boolean>} Whether the chunk was removed.
  */
 async function removeChunk(chunk, active) {
@@ -199,6 +205,29 @@ async function computeNeed() {
   };
 }
 
+/**
+ * Switches each chunk off and deletes it, one after another. swapoff moves the
+ * chunk's pages back, which takes about a minute per GiB in use, so no reconcile
+ * waits for this. A chunk the kernel will not switch off counts again.
+ */
+async function switchOff(spare) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const chunk of spare) {
+    // eslint-disable-next-line no-await-in-loop
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SWAP_POOL_BEFORE_SWAPOFF, chunk.name);
+    let removed = false;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      removed = await removeChunk(chunk, await activeSwapPaths());
+    } catch (error) {
+      log.error(`appSwapPool - ${chunk.name} was not removed: ${error.message}`);
+    }
+    leaving.delete(chunk.fullPath);
+    if (removed) log.info(`appSwapPool - removed ${chunk.name} (${chunk.sizeGb}G)`);
+    fluxEventBus.publish(removed ? 'appSwapPool:chunkRemoved' : 'appSwapPool:chunkKept', { name: chunk.name, sizeGb: chunk.sizeGb });
+  }
+}
+
 async function doReconcile() {
   if (!(await poolSupported())) return;
 
@@ -206,8 +235,8 @@ async function doReconcile() {
   await rootCmd('chmod', ['700', POOL_DIR]);
   await removePartialChunks();
 
-  const chunks = await listChunks();
-  const listed = chunks.length;
+  const onDisk = await listChunks();
+  const chunks = onDisk.filter((c) => !leaving.has(c.fullPath));
   // The chunks on disk are swapped on before the need is counted: a kernel's swap
   // state does not survive a reboot, and switching them on needs no count.
   const active = await activeSwapPaths();
@@ -219,11 +248,16 @@ async function doReconcile() {
 
   const { needGb, complete } = await computeNeed();
   let capacityGb = chunks.reduce((sum, c) => sum + c.sizeGb, 0);
+  // A leaving chunk is still a swap device and still holds its name.
+  const devices = [...onDisk];
+  const added = [];
 
-  while (capacityGb < needGb && chunks.length < MAX_CHUNKS) {
+  while (capacityGb < needGb && devices.length < MAX_CHUNKS) {
     // eslint-disable-next-line no-await-in-loop
-    const chunk = await addChunk(nextChunkName(chunks), nextChunkGb(chunks.length));
+    const chunk = await addChunk(nextChunkName(devices), nextChunkGb(chunks.length));
     chunks.push(chunk);
+    devices.push(chunk);
+    added.push(chunk.name);
     capacityGb += chunk.sizeGb;
     // eslint-disable-next-line no-await-in-loop
     await swapOnChunk(chunk.fullPath);
@@ -232,28 +266,35 @@ async function doReconcile() {
   if (capacityGb < needGb) {
     log.error(`appSwapPool - ${needGb}G of app swap exceeds the ${MAX_CHUNKS}-chunk pool (${capacityGb}G); the rest comes from the host swapfile`);
   }
+  fluxEventBus.publish('appSwapPool:covered', {
+    needGb, capacityGb, complete, added,
+  });
 
   // A need that could not be fully counted may be larger than it looks, so the
   // pool is never shrunk on one. Nor in a pass that grew it: a large chunk added
   // on top of small ones would otherwise free small ones straight away.
-  if (!complete || chunks.length > listed) return;
+  if (!complete || added.length) return;
 
-  const activeAfter = await activeSwapPaths();
+  const spare = [];
   const smallestFirst = [...chunks].sort((a, b) => a.sizeGb - b.sizeGb || b.name.localeCompare(a.name));
   // eslint-disable-next-line no-restricted-syntax
   for (const chunk of smallestFirst) {
     if (capacityGb - chunk.sizeGb < needGb) break;
-    // eslint-disable-next-line no-await-in-loop
-    if (await removeChunk(chunk, activeAfter)) {
-      capacityGb -= chunk.sizeGb;
-      log.info(`appSwapPool - removed ${chunk.name} (${chunk.sizeGb}G), capacity ${capacityGb}G for ${needGb}G`);
-    }
+    capacityGb -= chunk.sizeGb;
+    leaving.add(chunk.fullPath);
+    spare.push(chunk);
   }
+  if (!spare.length) return;
+  shrinking = shrinking.then(() => switchOff(spare)).catch((error) => {
+    log.error(`appSwapPool - shrink failed: ${error.message}`);
+  });
 }
 
 /**
- * Bring the pool to the installed apps' need: add or remove chunks and swap on
- * every chunk. Calls run one after another. Never rejects.
+ * Bring the pool to the installed apps' need: swap on every chunk, add chunks
+ * until the need is covered, and choose the chunks no longer needed. Calls run
+ * one after another. Resolves once the pool covers the need, without waiting for
+ * the chosen chunks to be switched off. Never rejects.
  * @returns {Promise<void>}
  */
 function reconcile() {
@@ -262,6 +303,14 @@ function reconcile() {
   });
   reconcileChain = run;
   return run;
+}
+
+/**
+ * @returns {Promise<void>} Settles once every chunk chosen for removal so far has
+ *   been switched off and deleted, or kept.
+ */
+function whenShrunk() {
+  return shrinking;
 }
 
 /**
@@ -281,4 +330,5 @@ module.exports = {
   poolSupported,
   reconcile,
   resetSupportCache,
+  whenShrunk,
 };

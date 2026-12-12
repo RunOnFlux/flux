@@ -1222,19 +1222,6 @@ describe('appUninstaller tests', () => {
       sinon.assert.callOrder(deleteRow, swapPoolStub.reconcile);
     });
 
-    it('finishes the removal without waiting for the swap pool to shrink', async () => {
-      const uninstaller = buildUninstaller(composedSpec);
-      swapPoolStub.reconcile.returns(new Promise(() => {}));
-
-      const outcome = await Promise.race([
-        uninstaller.removeAppLocally('testapp', res, true).then(() => 'removed'),
-        new Promise((resolve) => { setTimeout(() => resolve('still waiting'), 500); }),
-      ]);
-
-      expect(outcome).to.equal('removed');
-      sinon.assert.calledOnce(swapPoolStub.reconcile);
-    });
-
     describe('a cleanup step that fails after the containers are gone', () => {
       // The app is part removed: it is held as departing - never started, never
       // announced - and its removal runs again until it finishes, which tells the network.
