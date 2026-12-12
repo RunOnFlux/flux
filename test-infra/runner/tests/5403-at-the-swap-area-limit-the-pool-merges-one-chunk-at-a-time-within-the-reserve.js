@@ -79,7 +79,7 @@ describe('at the swap area limit the pool merges one chunk at a time, within the
     this.timeout(120000);
     if (node) {
       await restoreStartConfig(node.container).catch(() => {});
-      await pool.switchAllOff();
+      await pool.stopAndSwitchOff();
     }
     await env?.teardown();
   });

@@ -84,7 +84,7 @@ describe('the swap pool follows several apps and their components exactly', func
 
   afterTeardown(async function () {
     this.timeout(120000);
-    if (pool) await pool.switchAllOff();
+    if (pool) await pool.stopAndSwitchOff();
     await env?.teardown();
   });
 
