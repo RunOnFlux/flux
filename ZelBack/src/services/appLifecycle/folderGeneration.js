@@ -106,6 +106,13 @@ async function shareOnlyWith(members, peers) {
   }));
 }
 
+// Stores a generation that names other holders. A device list for the app's
+// folders read before it is not written (syncthingFolderWrites).
+async function setMembers(appName, members, generation) {
+  await appsRuntimeState.setGeneration(appName, generation);
+  syncthingFolderWrites.generationChanged(members.map(({ appId }) => appId));
+}
+
 // Removes every entry at the root of a component's volume that syncthing syncs:
 // what the spec keeps off the network, and syncthing's own files, stay.
 async function dropSyncedData(appId, unsyncedSubdirs = []) {
@@ -268,7 +275,7 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
           previous: idOf(held), freed: freed.map(normalizeSocketAddress), sequences: {}, ...(decision ? { decision } : {}),
         },
       };
-      await appsRuntimeState.setGeneration(appName, opened);
+      await setMembers(appName, members, opened);
       await shareOnlyWith(members, []);
       fluxEventBus.publish('generation:opened', { appName, generation: idOf(opened), freed: opened.opening.freed });
       return opened;
@@ -318,7 +325,7 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
         members: [own, ...kept],
         opening: { ...held.opening, sequences: Object.fromEntries(kept.map((peer) => [peer, sequences[peer]])) },
       };
-      await appsRuntimeState.setGeneration(appName, updated);
+      await setMembers(appName, members, updated);
       await shareOnlyWith(members, updated.members);
       return updated;
     });
@@ -441,7 +448,7 @@ async function generationPass(appName, members, localSocketAddr) {
         const held = await appsRuntimeState.generationOf(appName);
         if (compare(held, generation) !== 0 || admits(held, holder)) return held;
         const admitted = { ...held, members: [...held.members, holder] };
-        await appsRuntimeState.setGeneration(appName, admitted);
+        await setMembers(appName, members, admitted);
         await shareOnlyWith(members, admitted.members);
         return admitted;
       });
@@ -533,7 +540,7 @@ async function take(app, offered, own, { previous } = {}) {
   }
   if (order === 0 && !named && !admits(held, own)) return { generation: idOf(held), joined: false };
 
-  await appsRuntimeState.setGeneration(appName, offered);
+  await setMembers(appName, members, offered);
   await shareOnlyWith(members, offered.members);
   fluxEventBus.publish('generation:joined', { appName, generation: idOf(offered), member: named });
   if (named) {
