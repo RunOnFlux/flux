@@ -62,8 +62,6 @@ let lastScannedBlock = null;
 // fluxd refuses a reorganisation of this many blocks or more (MAX_REORG_LENGTH, main.h).
 const MAX_REORG_BLOCKS = 40;
 
-// updateFluxAppsPeriod can be between every 4 to 9 blocks
-let updateFluxAppsPeriod = Math.floor(Math.random() * 6 + 4);
 // When the work below that is paced by the chain is due.
 let cadence = new BlockCadence();
 
@@ -649,10 +647,6 @@ async function processBlock(blockHeight) {
           } catch (error) {
             log.error(`Give-up-an-app pass for ${dueHeight} not run: its block times could not be read: ${error?.message ?? error}`);
           }
-        }
-        if (blockWorkDue('reinstallOldApplications', blockHeight, updateFluxAppsPeriod * speedMultiplier)) {
-          advancedWorkflows.reinstallOldApplications({ height: blockHeight });
-          updateFluxAppsPeriod = Math.floor(Math.random() * 6 + 4);
         }
       }
       const benchPeriod = config.fluxapps.benchUpnpPeriod * speedMultiplier;

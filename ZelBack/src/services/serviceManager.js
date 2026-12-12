@@ -17,6 +17,9 @@ const hostStallService = require('./hostStallService');
 const appKill = require('./appLifecycle/appKill');
 // App modular services - replacing appsService
 const appInstaller = require('./appLifecycle/appInstaller');
+const installedSpecRecord = require('./appLifecycle/installedSpecRecord');
+const updateRollout = require('./appLifecycle/updateRollout');
+const registryManager = require('./appDatabase/registryManager');
 const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
@@ -619,6 +622,15 @@ async function startFluxFunctions() {
     peerNotification.initialize();
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    installedSpecRecord.setOnSpecWritten(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    // An update starts from the event that changes what an installed app should run.
+    registryManager.setRegistryHooks({
+      specApplied: (appName) => updateRollout.evaluate(appName),
+      registryRebuilt: () => globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll()),
+    });
+    explorerService.getBlockEmitter().on('blocksProcessed', (height) => updateRollout.onBlock(height));
+    globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll())
+      .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));

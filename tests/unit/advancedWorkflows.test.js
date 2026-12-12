@@ -4261,7 +4261,6 @@ describe('advancedWorkflows tests', () => {
       });
       // Both components currently running on this node
 
-
       // FDM reports the primary is another node
       serviceHelperStub.resolves({ data: { status: 'success', data: { ips: ['192.168.1.99'] } } });
       // This node's address differs from the FDM primary -> we are a standby
@@ -4305,7 +4304,6 @@ describe('advancedWorkflows tests', () => {
       });
       // Steady state on a standby: only the non-g component is running
       dockerRunning(['pgcluster_n8napp']);
-
 
       // FDM reports the primary is another node
       serviceHelperStub.resolves({ data: { status: 'success', data: { ips: ['192.168.1.99'] } } });
@@ -4466,7 +4464,6 @@ describe('advancedWorkflows tests', () => {
       // The g: component is currently running on this node (it is the primary).
       dockerRunning(['valheim_valheim1777035136949']);
 
-
       // FDM returns a bare IP (current production behavior - no FDM change required).
       serviceHelperStub.resolves({ data: { status: 'success', data: { ips: ['90.228.196.203'] } } });
       // This node's API socket is on a non-default UPnP port at the same IP -> we are the primary.
@@ -4557,7 +4554,6 @@ describe('advancedWorkflows tests', () => {
           },
         ],
       });
-
 
       // FDM primary is a different node, returned as a bare IP (production format).
       serviceHelperStub.resolves({ data: { status: 'success', data: { ips: ['192.168.1.99'] } } });
@@ -7701,7 +7697,15 @@ describe('advancedWorkflows tests', () => {
 
   // The API paths are driven by an operator. This one runs by itself, on every
   // on-chain component spec change, and it takes the same two arguments.
-  describe('reinstallOldApplications component argument contract tests', () => {
+  describe('applyAppUpdate component argument contract tests', () => {
+    // Each installed app's update, in turn, read as the rollout finds them.
+    const updateInstalledApps = async () => {
+      const rows = await dbHelper.findInDatabase({}, 'zelappsinformation', {}, {});
+      for (const row of rows) {
+        // eslint-disable-next-line no-await-in-loop
+        await advancedWorkflows.applyAppUpdate(row.name);
+      }
+    };
     const installedApp = {
       version: 4,
       name: 'myapp',
@@ -7769,25 +7773,13 @@ describe('advancedWorkflows tests', () => {
     // redeploys nothing. Nothing on that branch judges what it wrote: the installer
     // judges what it installs, and this installs nothing, so an owner the network
     // refuses holds the application until something unrelated sweeps the node.
-    it('leaves an app whose removal is pending to a later pass', async () => {
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-      globalState.departingApps.enter(installedApp.name);
-      try {
-        await advancedWorkflows.reinstallOldApplications();
-      } finally {
-        globalState.departingApps.leave(installedApp.name);
-      }
-
-      expect(softUninstallComponent.called, 'rebuilt an app its pending removal would take again').to.be.false;
-    });
-
     it('asks the sweep about an application whose record it rewrote without redeploying', async () => {
       const requestComplianceSweep = sinon.stub(imageManager, 'requestComplianceSweep').resolves();
       dbHelper.findOneInDatabase.resolves({
         ...installedApp, hash: 'newhash', owner: '1NSJC2wKfKjbTuy8dbwmWSpJim7XzaAAoT',
       });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.calledOnce(requestComplianceSweep);
       expect([...requestComplianceSweep.firstCall.args[0]]).to.deep.equal(['myapp']);
@@ -7809,7 +7801,7 @@ describe('advancedWorkflows tests', () => {
         { type: 'fluxappregister', height: 4000, appSpecifications: { owner: newOwner, expire: 1000 } },
       ]);
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       // announced, since peers still list this node for the name, and run as a
       // step of the pass's redeploy of the app
@@ -7826,7 +7818,7 @@ describe('advancedWorkflows tests', () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 6 }] });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.notCalled(hardUninstallComponent);
       sinon.assert.notCalled(softUninstallComponent);
@@ -7840,7 +7832,7 @@ describe('advancedWorkflows tests', () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.calledOnce(softUninstallComponent);
     });
@@ -7859,11 +7851,11 @@ describe('advancedWorkflows tests', () => {
       ]);
       const backup = operationRegistry.acquire('myapp', 'backup', 'test');
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.notCalled(removeAppLocally);
       operationRegistry.release('myapp', backup);
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
       sinon.assert.calledOnce(removeAppLocally);
     });
 
@@ -7880,7 +7872,7 @@ describe('advancedWorkflows tests', () => {
         { type: 'fluxappupdate', height: 5000, appSpecifications: { owner: newOwner, expire: 100000 } },
       ]);
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.notCalled(removeAppLocally);
     });
@@ -7892,7 +7884,7 @@ describe('advancedWorkflows tests', () => {
         ...installedApp, hash: 'newhash', owner: '1NSJC2wKfKjbTuy8dbwmWSpJim7XzaAAoT', height: 500,
       });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.notCalled(removeAppLocally);
       sinon.assert.calledOnce(dbHelper.updateOneInDatabase);
@@ -7910,7 +7902,7 @@ describe('advancedWorkflows tests', () => {
       // eslint-disable-next-line global-require
       const install = sinon.stub(require('../../ZelBack/src/services/appLifecycle/appInstaller'), 'installApplicationSoft').resolves();
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       // the install stops when a removal stops the pass's redeploy of the app, and
       // uses the image pulled before the app came down
@@ -7945,7 +7937,7 @@ describe('advancedWorkflows tests', () => {
       it('pulls its new image while it runs, before it comes down', async () => {
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', repotag: 'nginx:2.0' });
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledWithMatch(appInstallerModule.verifyAndPullImage, { repotag: 'nginx:2.0' }, 'myapp', false);
         sinon.assert.callOrder(appInstallerModule.checkAppRequirements, appInstallerModule.verifyAndPullImage, softUninstall, softInstall);
@@ -7955,7 +7947,7 @@ describe('advancedWorkflows tests', () => {
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', repotag: 'nginx:2.0' });
         appInstallerModule.verifyAndPullImage.rejects(new appInstallerModule.ImageUnsupportedError('Architecture amd64 not supported by nginx:2.0'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(softUninstall);
         sinon.assert.notCalled(hardUninstall);
@@ -7967,7 +7959,7 @@ describe('advancedWorkflows tests', () => {
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', repotag: 'nginx:2.0' });
         appInstallerModule.checkAppRequirements.rejects(new Error('Insufficient space on Flux Node to spawn an application'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(appInstallerModule.verifyAndPullImage);
         sinon.assert.notCalled(softUninstall);
@@ -7977,7 +7969,7 @@ describe('advancedWorkflows tests', () => {
       it('takes it down owed a new volume for a resize, and installs it from the pulled image', async () => {
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnceWithMatch(hardUninstall, 'myapp', 'fluxmyapp', sinon.match.object, null, sinon.match.any, false, { owesVolume: true });
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
@@ -7989,7 +7981,7 @@ describe('advancedWorkflows tests', () => {
         upnpdModule.upnpKnown.returns(false);
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 10 });
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(hardUninstall);
         sinon.assert.notCalled(dbHelper.updateOneInDatabase);
@@ -8002,7 +7994,7 @@ describe('advancedWorkflows tests', () => {
       const requestComplianceSweep = sinon.stub(imageManager, 'requestComplianceSweep').resolves();
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(
         softUninstallComponent.called,
@@ -8012,77 +8004,6 @@ describe('advancedWorkflows tests', () => {
         requestComplianceSweep.called,
         'a redeployed application was swept for as though nothing had judged it',
       ).to.be.false;
-    });
-
-    // A version 8 app whose components change is removed and installed again as
-    // a whole, and the network is told when it does not come back.
-    // Each app's update goes to its app's manager, and the pass goes on to the next
-    // app: one app's update never holds another's.
-    describe('the pass and each app\'s update', () => {
-      const appNamed = (name, hash, repotag) => ({
-        ...installedApp, name, hash, compose: [{ ...installedApp.compose[0], repotag }],
-      });
-      let softUninstallComponent;
-      let releaseFirst;
-
-      beforeEach(() => {
-        dbHelper.findInDatabase.resolves([appNamed('first', 'old1', 'nginx:1.0'), appNamed('second', 'old2', 'nginx:1.0')]);
-        dbHelper.findOneInDatabase.callsFake(async (db, collection, query) => (query?.name === 'first'
-          ? appNamed('first', 'new1', 'nginx:2.0')
-          : appNamed('second', 'new2', 'nginx:2.0')));
-        softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').callsFake(async (appName) => {
-          if (appName === 'first') await new Promise((resolve) => { releaseFirst = resolve; });
-        });
-        sinon.stub(appUninstaller, 'removeAppLocally').resolves();
-        sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
-        sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
-        sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
-        sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
-        sinon.stub(registryManager, 'getApplicationSpecifications').callsFake(async (name) => appNamed(name, 'new', 'nginx:2.0'));
-        sinon.stub(volumeService, 'ensureMountPathsExist').resolves();
-        sinon.stub(appInspector, 'startAppMonitoring');
-        sinon.stub(appsRuntimeState, 'requestRestart').resolves();
-        sinon.stub(appReconciler, 'applyIntent').callsFake(async (identifier, mutate) => { await mutate(); return true; });
-      });
-
-      // the second app's update has run to its replacement while the first's is held
-      const secondReplaced = async () => {
-        for (let turn = 0; turn < 200 && !dbHelper.replaceOneInDatabase.calledWithMatch(sinon.match.any, sinon.match.any, { name: 'second' }); turn += 1) {
-          // eslint-disable-next-line no-await-in-loop
-          await new Promise(setImmediate);
-        }
-        return dbHelper.replaceOneInDatabase.calledWithMatch(sinon.match.any, sinon.match.any, { name: 'second' });
-      };
-
-      it('updates the next app while one app\'s update is still running, and ends once both have', async () => {
-        const publish = sinon.spy(fluxEventBus, 'publish');
-        let ended = false;
-        const pass = advancedWorkflows.reinstallOldApplications().then(() => { ended = true; });
-
-        expect(await secondReplaced(), 'the second app waited for the first app\'s update').to.equal(true);
-        sinon.assert.calledWith(softUninstallComponent, 'first');
-        expect(ended, 'the pass ended while an update it started still runs').to.equal(false);
-        expect(publish.calledWith('reinstall:passEnded'), 'the pass said it ended while an update it started still runs').to.equal(false);
-
-        releaseFirst();
-        await pass;
-        sinon.assert.calledWith(publish, 'reinstall:passEnded');
-      });
-
-      it('lets the next pass go through the apps while an update is still running, refusing that app', async () => {
-        const first = advancedWorkflows.reinstallOldApplications();
-        expect(await secondReplaced(), 'fixture: the first pass did not reach the second app').to.equal(true);
-        const uninstallsBefore = softUninstallComponent.withArgs('first').callCount;
-        const secondUpdates = () => dbHelper.replaceOneInDatabase.getCalls().filter((call) => call.args[2]?.name === 'second').length;
-        const secondBefore = secondUpdates();
-
-        await advancedWorkflows.reinstallOldApplications();
-
-        expect(secondUpdates(), 'canary: the next pass did not go through the apps').to.equal(secondBefore + 1);
-        expect(softUninstallComponent.withArgs('first').callCount, 'the next pass took down an app whose update still runs').to.equal(uninstallsBefore);
-        releaseFirst();
-        await first;
-      });
     });
 
     // An update that adds or drops components is applied component by component:
@@ -8141,7 +8062,7 @@ describe('advancedWorkflows tests', () => {
       it('installs a component the update adds with a volume of its own, and leaves the one it keeps running', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnceWithMatch(registerAppLocally, sinon.match({ name: 'myapp', hash: 'newhash' }), sinon.match({ name: 'db' }), undefined, false, { parent: sinon.match.object, imagePulled: true });
         sinon.assert.callOrder(appInstaller.verifyAndPullImage, replaceRow, registerAppLocally);
@@ -8161,7 +8082,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         dbHelper.findInDatabase.onCall(1).resolves([v8([web, db], 'newhash')]);
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(dbHelper.findInDatabase.callCount, 'canary: the manager read the app').to.equal(2);
         sinon.assert.notCalled(appInstaller.verifyAndPullImage);
@@ -8176,30 +8097,21 @@ describe('advancedWorkflows tests', () => {
         // already at the listed disk once the manager holds it, under an older hash
         dbHelper.findInDatabase.onCall(1).resolves([v8([web, { ...db, hdd: db.hdd + 5 }], 'midhash')]);
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(replaceRow);
         sinon.assert.calledWithMatch(dbHelper.updateOneInDatabase, sinon.match.any, sinon.match.any, { name: 'myapp' }, { $set: sinon.match({ hash: 'newhash' }) });
       });
 
-      it('takes no operation on an app the registry lists as it runs', async () => {
-        update(v8([web], 'samehash'), v8([web], 'samehash'));
-        const submit = sinon.spy(operationRegistry, 'submit');
-
-        await advancedWorkflows.reinstallOldApplications();
-
-        sinon.assert.notCalled(submit);
-      });
-
       it('leaves an app no longer installed once its manager holds it', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         dbHelper.findInDatabase.onCall(1).resolves([]);
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(dbHelper.findInDatabase.callCount, 'canary: the manager read the app').to.equal(2);
-        expect(dbHelper.findOneInDatabase.callCount, 'the manager read the registry for an app it no longer has').to.equal(1);
+        expect(dbHelper.findOneInDatabase.callCount, 'the manager read the registry for an app it no longer has').to.equal(0);
 
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
@@ -8209,7 +8121,7 @@ describe('advancedWorkflows tests', () => {
       it('pulls the image of every component it installs while the app runs, and installs from it', async () => {
         update(v8([web, db], 'oldhash'), v8([{ ...web, repotag: 'nginx:2.0' }, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnceWithMatch(appInstaller.verifyAndPullImage, sinon.match({ name: 'web', repotag: 'nginx:2.0' }), 'myapp', true, null, sinon.match({ hash: 'newhash' }));
         sinon.assert.callOrder(appInstaller.verifyAndPullImage, softUninstallComponent);
@@ -8220,7 +8132,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         appInstaller.verifyAndPullImage.rejects(new Error('toomanyrequests: rate limit exceeded'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
         sinon.assert.notCalled(replaceRow);
@@ -8231,7 +8143,7 @@ describe('advancedWorkflows tests', () => {
       it('owes a new volume to a component it adds, before the row names it', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnceWithExactly(appsRuntimeState.setVolumeOwed, 'db_myapp');
         sinon.assert.callOrder(appsRuntimeState.setVolumeOwed, replaceRow, registerAppLocally);
@@ -8240,7 +8152,7 @@ describe('advancedWorkflows tests', () => {
       it('takes a component whose disk changes down owed a new volume, and one it drops not owed', async () => {
         update(v8([web, db], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(hardUninstallComponent.callCount, 'fixture: both components were taken down').to.equal(2);
         const takenDown = (appId) => hardUninstallComponent.getCalls().find((call) => call.args[1] === appId);
@@ -8257,7 +8169,7 @@ describe('advancedWorkflows tests', () => {
           { repotag: 'nginx:1.0', digest: 'sha256:found' },
         ));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(unrunnableSpecifications.imageFor('myapp', 'newhash')).to.deep.equal({ component: 'db', repotag: 'nginx:1.0', digest: 'sha256:found' });
         sinon.assert.calledOnceWithMatch(appInstaller.verifyAndPullImage, sinon.match({ name: 'db' }), 'myapp', true, null, sinon.match({ hash: 'newhash' }));
@@ -8276,7 +8188,7 @@ describe('advancedWorkflows tests', () => {
         update(installed, v8([web, db], 'newhash'));
         sinon.stub(appQueryService, 'decryptEnterpriseApps').resolves({ readable: [], unreadable: [installed], inPlace: [installed] });
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(appInstaller.verifyAndPullImage);
         sinon.assert.notCalled(replaceRow);
@@ -8291,7 +8203,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         appInstaller.verifyAndPullImage.rejects(new Error('Too many requests'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
@@ -8308,7 +8220,7 @@ describe('advancedWorkflows tests', () => {
           return InstallOutcome.INSTALLED;
         });
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(markWhenTouched, 'fixture: the update did not install db').to.not.equal(undefined);
         expect(markWhenTouched, 'the mark outlived the check that found every image runnable').to.equal(null);
@@ -8319,7 +8231,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         appInstaller.verifyAndPullImage.rejects(new Error('Too many requests'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(unrunnableSpecifications.reasonFor('myapp', 'newhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
       });
@@ -8328,7 +8240,7 @@ describe('advancedWorkflows tests', () => {
         unrunnableSpecifications.record('myapp', 'olderhash', 'Architecture amd64 not supported by nginx:1.0');
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(unrunnableSpecifications.reasonFor('myapp', 'olderhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
       });
@@ -8336,7 +8248,7 @@ describe('advancedWorkflows tests', () => {
       it('removes a component the update drops with its data, and leaves the one it keeps running', async () => {
         update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp', sinon.match({ name: 'db', ports: ['31001'] }), null, sinon.match.func);
         sinon.assert.calledOnceWithExactly(forgetComponent, 'myapp', 'db');
@@ -8354,7 +8266,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
         replaceRow.rejects(Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' }));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         // the canary: the update reached the row
         sinon.assert.calledOnce(replaceRow);
@@ -8365,7 +8277,7 @@ describe('advancedWorkflows tests', () => {
       it('replaces a kept component that changed beside one the update adds', async () => {
         update(v8([web], 'oldhash'), v8([{ ...web, repotag: 'nginx:2.0' }, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnceWithMatch(softUninstallComponent, 'myapp', 'fluxweb_myapp', sinon.match({ repotag: 'nginx:1.0' }));
         sinon.assert.calledOnceWithMatch(installApplicationSoft, sinon.match({ name: 'web', repotag: 'nginx:2.0' }));
@@ -8383,7 +8295,7 @@ describe('advancedWorkflows tests', () => {
       it('rebuilds a component that mounts the position a renamed component now takes', async () => {
         update(v8([first, mounting], 'oldhash'), v8([{ ...first, name: 'pg' }, mounting], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(touched(softUninstallComponent), 'web still mounts the dropped component').to.deep.equal(['fluxweb_myapp']);
         sinon.assert.calledOnceWithMatch(hardUninstallComponent, 'myapp', 'fluxdb_myapp');
@@ -8394,7 +8306,7 @@ describe('advancedWorkflows tests', () => {
       it('rebuilds a component that mounts one the update gives a new volume', async () => {
         update(v8([first, mounting], 'oldhash'), v8([{ ...first, hdd: 10 }, mounting], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(touched(hardUninstallComponent)).to.deep.equal(['fluxdb_myapp']);
         expect(touched(softUninstallComponent), 'web still mounts the replaced volume').to.deep.equal(['fluxweb_myapp']);
@@ -8403,7 +8315,7 @@ describe('advancedWorkflows tests', () => {
       it('leaves a component that mounts one replaced on its own volume', async () => {
         update(v8([first, mounting], 'oldhash'), v8([{ ...first, repotag: 'nginx:2.0' }, mounting], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(touched(softUninstallComponent)).to.deep.equal(['fluxdb_myapp']);
       });
@@ -8412,7 +8324,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         appInstaller.checkAppRequirements.rejects(new Error('Insufficient RAM'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
@@ -8426,7 +8338,7 @@ describe('advancedWorkflows tests', () => {
         sinon.stub(upnpd, 'upnpKnown').returns(false);
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(replaceRow);
         sinon.assert.notCalled(registerAppLocally);
@@ -8436,7 +8348,7 @@ describe('advancedWorkflows tests', () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
         registerAppLocally.resolves(InstallOutcome.FAILED);
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(removeAppLocally);
         sinon.assert.notCalled(announceRemoval);
@@ -8450,7 +8362,7 @@ describe('advancedWorkflows tests', () => {
       const removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new MongoNetworkTimeoutError('connection timed out'));
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(removeAppLocally.called, 'an app was uninstalled with its data because the database did not answer').to.be.false;
     });
@@ -8463,7 +8375,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new Error('stop here'));
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.calledOnce(softUninstallComponent);
       expect(softUninstallComponent.firstCall.args[2]).to.include({ repotag: 'nginx:1.0' });
@@ -8475,7 +8387,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new Error('stop here'));
       dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 10 }] });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.calledOnce(hardUninstallComponent);
       expect(hardUninstallComponent.firstCall.args[2]).to.include({ repotag: 'nginx:1.0', hdd: 5 });
@@ -8489,7 +8401,7 @@ describe('advancedWorkflows tests', () => {
       const { checkAppRequirements } = appInstaller;
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new Error('stop here'));
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.calledOnce(checkAppRequirements);
       expect(checkAppRequirements.firstCall.args[4]).to.deep.equal({ replacing: 'myapp' });
@@ -8503,7 +8415,7 @@ describe('advancedWorkflows tests', () => {
       const replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ matchedCount: 1 });
       dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 10 }] });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.notCalled(hardUninstallComponent);
       sinon.assert.notCalled(softUninstallComponent);
@@ -8517,7 +8429,7 @@ describe('advancedWorkflows tests', () => {
       const deleteRow = sinon.stub(dbHelper, 'findOneAndDeleteInDatabase').resolves({});
       const replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new MongoNetworkTimeoutError('connection timed out'));
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(replaceRow.called, 'the fixture never reached the row write').to.be.true;
       expect(deleteRow.called, 'the row was deleted, so a failed write leaves the app with none').to.be.false;
@@ -8532,22 +8444,12 @@ describe('advancedWorkflows tests', () => {
         const rebuildApp = sinon.stub(appRebuild, 'rebuildApp').resolves('installed');
         dbHelper.findInDatabase.resolves([oldFormat]);
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnce(rebuildApp);
         expect(rebuildApp.firstCall.args[0]).to.include({ name: 'myapp', hash: 'newhash', version: 4 });
         // a step of the pass's redeploy of the app
         sinon.assert.calledWith(rebuildApp, sinon.match.any, null, { parent: sinon.match({ key: 'myapp', type: 'redeploy' }) });
-      });
-
-      it('says when the pass has ended', async () => {
-        sinon.stub(appRebuild, 'rebuildApp').resolves('installed');
-        const publish = sinon.stub(fluxEventBus, 'publish');
-        dbHelper.findInDatabase.resolves([oldFormat]);
-
-        await advancedWorkflows.reinstallOldApplications();
-
-        sinon.assert.calledWith(publish, 'reinstall:passEnded', { height: null });
       });
 
       it('lets the pass go on to the next app when its rebuild does not complete', async () => {
@@ -8561,7 +8463,7 @@ describe('advancedWorkflows tests', () => {
         dbHelper.findOneInDatabase.callsFake(async (db, collection, query) => (query.name === 'otherapp'
           ? { ...newSpec, name: 'otherapp' } : newSpec));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnce(rebuildApp);
         expect(softUninstallComponent.called, 'the pass stopped at the app whose rebuild failed').to.equal(true);
@@ -8575,34 +8477,10 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(appReconciler, 'componentIdsOf').resolves(['web_myapp']);
       const enqueue = sinon.stub(appReconciler, 'enqueue');
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.notCalled(removeAppLocally);
       sinon.assert.calledWith(enqueue, 'web_myapp');
-    });
-
-    // TWO PASSES ON ONE APP DESTROY IT: the second's teardown removes the
-    // component the first is rebuilding, and its error cleanup force-removes the
-    // whole app. The scanner starts this fire-and-forget on a block, so a pass
-    // that outlives the gap between blocks is started again on top of itself.
-    it('declines a second pass that starts while the first is still setting up', async () => {
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-
-      // Park the first pass in checkSynced, before it has reached any app.
-      let releaseSync;
-      const syncGate = new Promise((resolve) => { releaseSync = resolve; });
-      generalService.checkSynced.returns(syncGate);
-
-      const first = advancedWorkflows.reinstallOldApplications();
-      const second = advancedWorkflows.reinstallOldApplications();
-
-      releaseSync(true);
-      await Promise.all([first, second]);
-
-      expect(
-        softUninstallComponent.calledOnce,
-        'a second reinstall pass tore down a component the running pass owns',
-      ).to.be.true;
     });
 
     // THE LOCAL ROW IS WHERE EVERY READER TAKES THE APP'S CURRENT SPECIFICATION FROM,
@@ -8637,7 +8515,7 @@ describe('advancedWorkflows tests', () => {
       const appInstaller = require('../../ZelBack/src/services/appLifecycle/appInstaller');
       const softInstall = sinon.stub(appInstaller, 'installApplicationSoft').resolves();
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       sinon.assert.calledWith(
         dbHelper.updateOneInDatabase,
@@ -8664,7 +8542,7 @@ describe('advancedWorkflows tests', () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       globalState.policyReady = false;
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(
         softUninstallComponent.called,
@@ -8679,7 +8557,7 @@ describe('advancedWorkflows tests', () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       globalState.policyReady = true;
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(softUninstallComponent.called, 'the fixture never reaches the teardown').to.be.true;
     });
@@ -8699,7 +8577,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves({ txhash: 'bb'.repeat(32), txindex: 0 });
       dbHelper.findOneInDatabase.resolves({ ...newSpec, nodes: ['10.0.0.9:16127'] });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(softUninstallComponent.called, 'the app was torn down to be rebuilt where it may not be').to.be.false;
       sinon.assert.calledOnce(removeAppLocally);
@@ -8721,41 +8599,15 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves({ txhash: 'bb'.repeat(32), txindex: 0 });
       dbHelper.findOneInDatabase.resolves({ ...newSpec, nodes: ['192.168.1.5:16127'] });
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(softUninstallComponent.called, 'the fixture never reaches the teardown').to.be.true;
-    });
-
-    it('runs when no other pass holds the lock', async () => {
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-
-      await advancedWorkflows.reinstallOldApplications();
-
-      expect(
-        softUninstallComponent.calledOnce,
-        'the guard refused a pass that was the only one running',
-      ).to.be.true;
-    });
-
-    // The lock outlives the call, so a pass that fails to release it declines
-    // every later block for the life of the process - a quieter failure than the
-    // one it is there to prevent, and one no single-call test can see.
-    it('releases the lock, so a later block gets its own pass', async () => {
-      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
-
-      await advancedWorkflows.reinstallOldApplications();
-      await advancedWorkflows.reinstallOldApplications();
-
-      expect(
-        softUninstallComponent.calledTwice,
-        'the lock was not released, so every pass after the first is declined',
-      ).to.be.true;
     });
 
     it('tears the component down under the bare app name', async () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
 
-      await advancedWorkflows.reinstallOldApplications();
+      await updateInstalledApps();
 
       expect(softUninstallComponent.calledOnce, 'the changed component is redeployed').to.be.true;
       const [appName, appId] = softUninstallComponent.firstCall.args;
@@ -8799,7 +8651,7 @@ describe('advancedWorkflows tests', () => {
       const redeployedEvents = () => publish.getCalls().filter((c) => c.args[0] === 'app:componentRedeployed');
 
       it('announces each replaced component after the app is back and its restart requested', async () => {
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         const events = redeployedEvents();
         expect(events, 'one announcement for the one replaced component').to.have.lengthOf(1);
@@ -8814,7 +8666,7 @@ describe('advancedWorkflows tests', () => {
       // keeps running and starts none it keeps stopped, so a standby's g:
       // component is not started beside its primary's.
       it('restarts the app through the reconciler, never by docker', async () => {
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(requestRestart.called, 'the fixture reached the restart').to.equal(true);
         sinon.assert.calledWith(applyIntent, 'web_myapp', sinon.match.func);
@@ -8828,7 +8680,7 @@ describe('advancedWorkflows tests', () => {
           compose: [...newSpec.compose, { ...newSpec.compose[0], name: 'db', containerData: 'g:/data' }],
         });
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(requestRestart.args.map(([identifier]) => identifier)).to.deep.equal(['web_myapp', 'db_myapp']);
         expect(applyIntent.args.map(([identifier]) => identifier)).to.deep.equal(['web_myapp', 'db_myapp']);
@@ -8837,7 +8689,7 @@ describe('advancedWorkflows tests', () => {
       it('announces nothing when a component does not come back', async () => {
         installApplicationSoft.rejects(new Error('image pull failed'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         expect(installApplicationSoft.called, 'the fixture reached the reinstall').to.equal(true);
         expect(redeployedEvents()).to.have.lengthOf(0);

@@ -825,10 +825,6 @@ describe('explorerService tests', () => {
           sinon.assert.calledOnce(dbHelper.replaceOneInDatabase);
         });
 
-        beforeEach(() => {
-          sinon.stub(advancedWorkflows, 'reinstallOldApplications');
-        });
-
         // The query a block at the tip makes for the payments recorded since the last one.
         const unresolvedQuery = sinon.match({ message: false, replaced: { $exists: false }, notOnChain: { $ne: true } });
         const tipBlock = (height, hash, previousblockhash) => ({ ...blockAt(height, hash, previousblockhash), confirmations: 1 });
