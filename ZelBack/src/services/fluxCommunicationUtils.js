@@ -385,6 +385,8 @@ async function broadcastTarget(payload, pubKey, byKey = () => networkStateServic
       return { target: payload.ip, error: `Invalid fluxnodesigterm message, ip: ${payload.ip} pubkey: ${pubKey}` };
     case 'fluxappholder':
       return { target: payload.ip, error: `Invalid fluxappholder entry, ip: ${payload.ip} pubkey: ${pubKey}` };
+    case 'fluxnodeoperator':
+      return { target: payload.socketAddress, error: `Invalid fluxnodeoperator message, socketAddress: ${payload.socketAddress} pubkey: ${pubKey}` };
     // zelappregister zelappupdate fluxappregister fluxappupdate fluxapprequest
     default:
       // a pubkey found in the list is good enough; every message should ideally also carry its source ip

@@ -66,6 +66,8 @@ const enterpriseNetwork = require('./utils/enterpriseNetwork');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
 const policyStore = require('./policyStore');
+const setSync = require('./setSync');
+const nodeOperators = require('./nodeOperators');
 const containerRuntimeService = require('./containerRuntimeService');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const appQueryService = require('./appQuery/appQueryService');
@@ -701,6 +703,10 @@ async function startFluxFunctions() {
     // that stops exactly at the threshold has nothing left to re-trigger the decision.
     peerManager.on('peerThresholdReached', () => policyStore.noteThresholdReached());
     policyStore.start().catch((err) => log.error(`policyStore start error: ${err.message}`));
+    // Each set the peer claims is reconciled with it (setSync.js).
+    peerManager.on('peerConnected', (key) => setSync.peerConnected(key));
+    peerManager.on('peerDisconnected', (key, connectionId) => setSync.peerDisconnected(key, connectionId));
+    nodeOperators.start().catch((err) => log.error(`nodeOperators start error: ${err.message}`));
     nodeConfirmationService.heard.onChange((capable) => orchestrator.onMessageCapabilityChange(capable));
     peerNotification.initialize();
     // Removes the apps the network stops listing here, as their records lapse.
