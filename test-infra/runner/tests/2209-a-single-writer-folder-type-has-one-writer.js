@@ -496,10 +496,12 @@ describe('a single-writer folder type has one writer', function () {
         .catch((err) => console.warn(`cleanup: checkpoint release failed: ${err.message}`));
     }
     try {
+      // The stub records a write once its change is in the config.
       await waitFor(async () => {
         const folder = await getFolderConfig(ip, a.folder);
-        return folder?.type === 'sendreceive' && (folder?.devices?.length ?? 0) > 1;
-      }, { timeout: 180000, interval: 1000, label: 'the folder sends and is shared with the generation' });
+        return folder?.type === 'sendreceive' && (folder?.devices?.length ?? 0) > 1
+          && (await writesTo(target, a.folder)).some((w) => w.arrivedSeq > seqBefore && w.body?.type === 'sendreceive');
+      }, { timeout: 180000, interval: 1000, label: 'the folder sends and is shared with the generation, the promotion recorded' });
     } finally {
       await setFolderPatchDelay({ ip, ms: 0 });
     }
