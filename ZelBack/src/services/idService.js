@@ -496,7 +496,8 @@ async function logoutCurrentSession(req, res) {
 }
 
 /**
- * To return a JSON response to show the user if they have logged out of a specific session successfully or not. Only accessible by the Flux ID owner.
+ * Ends the login session the body's loginPhrase names, when it is a login of the caller's own
+ * Flux ID; a phrase of another Flux ID ends nothing.
  * @param {object} req Request.
  * @param {object} res Response.
  */
@@ -512,15 +513,17 @@ async function logoutSpecificSession(req, res) {
       if (authorized === true) {
         const processedBody = serviceHelper.ensureObject(body);
         const obtainedLoginPhrase = processedBody.loginPhrase;
+        const auth = serviceHelper.ensureObject(authOf(req));
         const db = dbHelper.databaseConnection();
         const database = db.db(config.database.local.database);
         const collection = config.database.local.collections.loggedUsers;
-        const query = { loginPhrase: obtainedLoginPhrase };
+        const query = { loginPhrase: obtainedLoginPhrase, zelid: auth.zelid };
         const projection = {};
-        const result = await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
-        if (result.value === null) {
+        const ended = await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
+        if (!ended) {
           const message = messageHelper.createWarningMessage('Specified user was already logged out');
           res.json(message);
+          return;
         }
         const message = messageHelper.createSuccessMessage('Session successfully logged out');
         res.json(message);

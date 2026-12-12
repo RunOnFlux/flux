@@ -1221,7 +1221,7 @@ module.exports = (app) => {
   }));
 
   // POST PROTECTED API - USER LEVEL
-  app.post('/id/logoutspecificsession', asyncRoute((req, res) => { // requires the knowledge of a session loginPhrase so users level is sufficient and user cannot logout another user as he does not know the loginPhrase.
+  app.post('/id/logoutspecificsession', asyncRoute((req, res) => { // ends only a login of the caller's own Flux ID
     return idService.logoutSpecificSession(req, res);
   }));
   app.post('/zelid/logoutspecificsession', asyncRoute((req, res) => { // DEPRECATED

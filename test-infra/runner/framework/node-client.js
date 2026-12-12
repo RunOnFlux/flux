@@ -258,7 +258,12 @@ export function nodeClient(nodeNum) {
         'testrun:started',
         'testrun:ended',
         'testrun:swept',
-        'reinstall:passEnded',
+        // an update's rollout on this node: prepared and booked into its half's slot, switching,
+        // asked again later, or settled with nothing to switch
+        'update:ready',
+        'update:switching',
+        'update:retry',
+        'update:settled',
         'app:componentRedeployed',
         'app:specStored',
         'app:running',
@@ -639,6 +644,9 @@ export function nodeClient(nodeNum) {
     holdCheckpoint: (name, key) => checkpointControl({ name, key, action: 'hold' }),
     releaseCheckpoint: (name, key) => checkpointControl({ name, key, action: 'release' }),
     releaseAllCheckpoints: () => checkpointControl({ action: 'releaseAll' }),
+    // An app message this node drops on arrival, as one that never reached it, until released.
+    withholdMessage: (hash) => checkpointControl({ key: hash, action: 'withholdMessage' }),
+    releaseMessage: (hash) => checkpointControl({ key: hash, action: 'releaseMessage' }),
     getLastEventId,
     getEventBuffer: () => [...eventBuffer],
     getVersion: () => get('/flux/version'),

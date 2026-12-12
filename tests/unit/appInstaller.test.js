@@ -2311,6 +2311,7 @@ describe('appInstaller tests', () => {
     let appInstallerPorts;
     let firewallStub;
     let upnpStub;
+    let upnpdStub;
     let reconcilerStub;
     let logStub;
 
@@ -2321,9 +2322,11 @@ describe('appInstaller tests', () => {
         allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
       };
       upnpStub = { isUPNP: sinon.stub().returns(true) };
+      upnpdStub = { whenUpnpKnown: sinon.stub().resolves() };
       reconcilerStub = { want: sinon.stub().resolves(MAPPED), declare: sinon.stub().resolves() };
       logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
       appInstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
+        '../upnpd': upnpdStub,
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         '../fluxNetworkHelper': firewallStub,
@@ -2335,6 +2338,20 @@ describe('appInstaller tests', () => {
 
     afterEach(() => {
       sinon.restore();
+    });
+
+    it('maps nothing until the node knows whether it maps its ports through UPnP', async () => {
+      let known;
+      upnpdStub.whenUpnpKnown.returns(new Promise((resolve) => { known = resolve; }));
+
+      const setup = appInstallerPorts.setupApplicationPorts({ ports: [31000] }, 'myapp', false, null);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      sinon.assert.notCalled(upnpStub.isUPNP);
+      sinon.assert.notCalled(reconcilerStub.want);
+      known();
+      await setup;
+      expect(reconcilerStub.want.calledWith(31000, 'Flux_App_myapp')).to.be.true;
     });
 
     it('maps app ports on the router and opens them in the host firewall', async () => {

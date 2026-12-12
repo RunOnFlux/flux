@@ -118,15 +118,23 @@ export async function signAppSpec(spec, type = 'fluxappregister', ownerKey = app
 // A temporary app message as a peer relays it: the specification exactly as
 // given, signed by the owner's key and hashed over the fields a node hashes.
 export async function buildAppMessage(spec, type = 'fluxappregister', ownerKey = appOwnerKey()) {
+  const signed = await signAppSpec(spec, type, ownerKey);
   const {
     version, appSpecification, timestamp, signature,
-  } = await signAppSpec(spec, type, ownerKey);
-  const hash = createHash('sha256')
-    .update(type + version + JSON.stringify(appSpecification) + timestamp + signature)
-    .digest('hex');
+  } = signed;
+  const hash = hashOfSigned(signed);
   return {
     type, version, appSpecifications: appSpecification, hash, timestamp, signature,
   };
+}
+
+// The hash a node gives a signed app message: over the fields it hashes.
+export function hashOfSigned({
+  type, version, appSpecification, timestamp, signature,
+}) {
+  return createHash('sha256')
+    .update(type + version + JSON.stringify(appSpecification) + timestamp + signature)
+    .digest('hex');
 }
 
 // The endpoint follows the message type, because they are two different
@@ -140,9 +148,11 @@ function endpointForType(type) {
 
 // `headers` are sent with the submission: a suite whose node trusts the runner as
 // a balancer names the client it registers for with `x-forwarded-for`.
-export async function registerApp(nodeUrl, adminKeypair, spec, type = 'fluxappregister', { ownerKey, headers = {} } = {}) {
+// `signed` submits a message already signed (signAppSpec), whose hash the suite knows before it
+// reaches any node.
+export async function registerApp(nodeUrl, adminKeypair, spec, type = 'fluxappregister', { ownerKey, headers = {}, signed: presigned = null } = {}) {
   const auth = await authenticate(nodeUrl, adminKeypair);
-  const signed = await signAppSpec(spec, type, ownerKey);
+  const signed = presigned ?? await signAppSpec(spec, type, ownerKey);
 
   const res = await fetch(`${nodeUrl}/apps/${endpointForType(type)}`, {
     method: 'POST',

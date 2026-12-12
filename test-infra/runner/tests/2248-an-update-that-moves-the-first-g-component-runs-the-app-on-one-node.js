@@ -24,8 +24,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // component of the app at once (g-components.js), and once settled one node runs
 // every g: component the app has and the other runs none.
 //
-// DRIVEN BY BLOCKS: the reinstall pass fires on
-// `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0` (suite 85).
+// DRIVEN BY BLOCKS: each holder switches at a block in its slot (updateRollout.js).
 
 const APP_UID = 1000;
 
@@ -123,7 +122,7 @@ describe('an update that moves the first g: component runs the app on one node',
   });
 
   it('runs the app on one node once an update puts its second g: component first', async function () {
-    // A backstop: the block drive bounds this test (suite 85).
+    // A backstop: the block drive bounds this test.
     this.timeout(1800000);
     // Each component keeps the port it was registered with.
     app = await buildSeedableUpdate(app, (spec) => { spec.compose.reverse(); });

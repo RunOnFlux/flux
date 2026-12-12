@@ -1,0 +1,320 @@
+// Applies an app's update on this node: from the event that changes the specification in force,
+// in two halves of the app's holders, so that never every instance is down at once.
+//
+// Each holder ranks itself among the app's holders by sha256(update hash + address); even ranks
+// are half A, odd ranks half B. Slots alternate A, B, A, B from the chain timestamp of the update's
+// block, which every node reads the same, each slot SLOT_MS_PER_COMPONENT per component the update
+// changes: one switch fits in it. A node pulls the new images as soon as it knows of the update and
+// switches in its half's first slot after that. A node that is the app's only holder, and every
+// holder of an app with a primary/standby component (only its primary serves), switches as soon
+// as it is ready. A change that restarts nothing is written at once.
+//
+// What this module holds is derived: from the installed row, the specification in force and the
+// location table, again at every event, so a node that restarts or misses one finds it again.
+const crypto = require('crypto');
+const config = require('config');
+const log = require('../../lib/log');
+const dbHelper = require('../dbHelper');
+const globalState = require('../utils/globalState');
+const fluxEventBus = require('../utils/fluxEventBus');
+const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
+const daemonServiceBlockchainRpcs = require('../daemonService/daemonServiceBlockchainRpcs');
+const fluxNetworkHelper = require('../fluxNetworkHelper');
+const generalService = require('../generalService');
+const upnpd = require('../upnpd');
+const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
+
+// A declined update is tried again after 1, 2, 4 ... blocks, at most this many.
+const MAX_RETRY_BLOCKS = 64;
+// A slot's length per component the update changes. A switch takes about 20 s per component.
+const SLOT_MS_PER_COMPONENT = 30000;
+
+// appName -> { hash, height, state: 'preparing'|'ready'|'waiting'|'switching', startsAt, readyAt,
+//   half, gap, alone, retryAt, attempts }; times in ms since the epoch, gap in ms.
+const updates = new Map();
+// appName -> the timer that switches its update in its slot.
+const timers = new Map();
+// appName -> the evaluation in progress, so one app's evaluations run one after another.
+const evaluations = new Map();
+
+function currentHeight() {
+  const status = daemonServiceMiscRpcs.isDaemonSynced();
+  return status?.data?.height ?? 0;
+}
+
+function advancedWorkflows() {
+  // eslint-disable-next-line global-require
+  return require('./advancedWorkflows');
+}
+
+/**
+ * This node's place for an update: its half, by its rank among the app's holders, this node
+ * included, by sha256(update hash + address), and whether it is the only holder.
+ * @param {string} appName
+ * @param {string} hash the update's hash
+ * @returns {Promise<{half: number, alone: boolean}>}
+ */
+async function placeOf(appName, hash) {
+  const own = fluxNetworkHelper.getKnownLocalSocketAddress();
+  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  const rows = await dbHelper.findInDatabase(database, globalAppsLocations, { name: appName }, { projection: { _id: 0, ip: 1 } });
+  const holders = new Set(rows.map((row) => row.ip).filter(Boolean));
+  if (own) holders.add(own);
+  const key = (address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
+  const ranked = [...holders].sort((a, b) => key(a).localeCompare(key(b)));
+  return { half: Math.max(0, ranked.indexOf(own)) % 2, alone: ranked.length === 1 };
+}
+
+/**
+ * The chain timestamp of a block, in ms.
+ * @param {number} height
+ * @returns {Promise<number>}
+ */
+async function blockTimeMs(height) {
+  const block = await daemonServiceBlockchainRpcs.getBlock({ params: { hashheight: height, verbosity: 1 } });
+  if (block?.status !== 'success' || !Number.isFinite(block.data?.time)) throw new Error(`block ${height} has no time`);
+  return block.data.time * 1000;
+}
+
+/**
+ * When an update may switch: its half's first slot starting at or after `readyAt`, or `readyAt`
+ * itself for a node that staggers against nobody.
+ * @param {{startsAt: number, half: number, gap: number, gApp: boolean, alone: boolean}} update
+ * @param {number} readyAt ms since the epoch
+ * @returns {number} ms since the epoch
+ */
+function switchTime({
+  startsAt, half, gap, gApp, alone,
+}, readyAt) {
+  if (gApp || alone) return readyAt;
+  const cycle = 2 * gap;
+  const first = startsAt + half * gap;
+  if (readyAt <= first) return first;
+  const cycles = Math.ceil((readyAt - first) / cycle);
+  return first + cycles * cycle;
+}
+
+function cancelTimer(appName) {
+  clearTimeout(timers.get(appName));
+  timers.delete(appName);
+}
+
+function forget(appName) {
+  cancelTimer(appName);
+  updates.delete(appName);
+}
+
+/**
+ * Books an update's switch at `switchAt` and sets the timer that makes it.
+ * @param {string} appName
+ * @param {object} update
+ */
+function book(appName, update) {
+  cancelTimer(appName);
+  updates.set(appName, update);
+  const timer = setTimeout(() => {
+    timers.delete(appName);
+    // eslint-disable-next-line no-use-before-define
+    inSlot(appName, update);
+  }, Math.max(0, update.switchAt - Date.now()));
+  timer.unref?.();
+  timers.set(appName, timer);
+}
+
+/**
+ * A booked update's time has come: it switches only inside its own slot; a timer that fires
+ * past the slot, which is the other half's, books its half's next. Every change to an app's
+ * update cancels its timer, so the update booked is the one in hand.
+ * @param {string} appName
+ * @param {object} update
+ */
+function inSlot(appName, update) {
+  const now = Date.now();
+  if (update.gApp || update.alone || now < update.switchAt + update.gap) {
+    // eslint-disable-next-line no-use-before-define
+    switchNow(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+  } else {
+    book(appName, { ...update, switchAt: switchTime(update, now) });
+  }
+}
+
+function retryLater(appName, update, height) {
+  const attempts = update.attempts + 1;
+  updates.set(appName, {
+    ...update, state: 'waiting', attempts, retryAt: height + Math.min(2 ** (attempts - 1), MAX_RETRY_BLOCKS),
+  });
+}
+
+async function prepare(appName, update) {
+  cancelTimer(appName);
+  updates.set(appName, { ...update, state: 'preparing' });
+  let outcome;
+  try {
+    // An update is decided against a registry that has the chain's tip, and switched only once
+    // the node knows whether it maps its ports through UPnP: the install that brings the app back
+    // waits for that, and the app would be down while it did.
+    outcome = upnpd.upnpKnown() && await generalService.checkSynced() === true
+      ? await advancedWorkflows().applyAppUpdate(appName, { prepareOnly: true })
+      : { kind: 'deferred' };
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: preparing its update failed: ${error.message}`);
+    outcome = { kind: 'declined' };
+  }
+  const height = currentHeight();
+  if (updates.get(appName)?.hash !== update.hash) return;
+  if (outcome.kind === 'current' || outcome.kind === 'applied') {
+    forget(appName);
+    fluxEventBus.publish('update:settled', { name: appName, hash: update.hash, kind: outcome.kind });
+    return;
+  }
+  if (outcome.kind === 'ready') {
+    let place;
+    let startsAt;
+    try {
+      place = outcome.gApp ? { half: 0, alone: false } : await placeOf(appName, update.hash);
+      startsAt = await blockTimeMs(update.height);
+    } catch (error) {
+      log.error(`updateRollout - ${appName}: its update's slot is unknown: ${error.message}`);
+      outcome = { kind: 'deferred' };
+    }
+    if (updates.get(appName)?.hash !== update.hash) return;
+    if (outcome.kind === 'ready') {
+      const ready = {
+        ...update,
+        state: 'ready',
+        startsAt,
+        readyAt: Date.now(),
+        half: place.half,
+        alone: place.alone,
+        gap: SLOT_MS_PER_COMPONENT * Math.max(1, outcome.changed),
+        gApp: outcome.gApp,
+        attempts: 0,
+      };
+      ready.switchAt = switchTime(ready, ready.readyAt);
+      book(appName, ready);
+      fluxEventBus.publish('update:ready', {
+        name: appName,
+        hash: update.hash,
+        height: update.height,
+        startsAt,
+        readyAt: ready.readyAt,
+        half: ready.half,
+        alone: ready.alone,
+        gap: ready.gap,
+        gApp: ready.gApp,
+        switchAt: ready.switchAt,
+      });
+      return;
+    }
+  }
+  // declined, deferred or busy: asked again, later each time it is declined
+  const retry = outcome.kind === 'declined' ? update : { ...update, attempts: 0 };
+  retryLater(appName, retry, height);
+  fluxEventBus.publish('update:retry', {
+    name: appName, hash: update.hash, kind: outcome.kind, retryAt: updates.get(appName).retryAt,
+  });
+}
+
+async function switchNow(appName, update) {
+  updates.set(appName, { ...update, state: 'switching' });
+  fluxEventBus.publish('update:switching', {
+    name: appName, hash: update.hash, height: currentHeight(), at: Date.now(),
+  });
+  let outcome;
+  try {
+    outcome = await advancedWorkflows().applyAppUpdate(appName);
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: its update failed: ${error.message}`);
+    outcome = { kind: 'declined' };
+  }
+  if (updates.get(appName)?.hash !== update.hash) return;
+  updates.delete(appName);
+  if (outcome.kind === 'busy') {
+    book(appName, { ...update, state: 'ready', switchAt: switchTime(update, Date.now() + 1) });
+    return;
+  }
+  // eslint-disable-next-line no-use-before-define
+  await evaluate(appName);
+}
+
+/**
+ * Decides what this node owes an installed app's update: nothing, a write, or a switch in its slot.
+ * Called whenever the specification in force or the installed record may have changed.
+ * @param {string} appName
+ * @returns {Promise<void>}
+ */
+async function evaluateNow(appName) {
+  const db = dbHelper.databaseConnection();
+  const installed = await dbHelper.findOneInDatabase(db.db(config.database.appslocal.database), localAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1 } });
+  const inForce = await dbHelper.findOneInDatabase(db.db(config.database.appsglobal.database), globalAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1, height: 1 } });
+  const held = updates.get(appName);
+  const decided = (decision) => fluxEventBus.count('update:evaluate', appName, decision);
+  if (!installed || !inForce || installed.hash === inForce.hash || globalState.departingApps.has(appName)) {
+    if (held && held.state !== 'switching') forget(appName);
+    decided(globalState.departingApps.has(appName) ? 'departing' : 'current');
+    return;
+  }
+  if (held && held.state === 'switching') {
+    decided('switching');
+    return;
+  }
+  if (held && held.hash === inForce.hash) {
+    decided('inProgress');
+    return;
+  }
+  decided('prepared');
+  await prepare(appName, {
+    hash: inForce.hash, height: inForce.height, attempts: 0,
+  });
+}
+
+function evaluate(appName) {
+  const running = (evaluations.get(appName) ?? Promise.resolve())
+    .then(() => evaluateNow(appName))
+    .catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+  evaluations.set(appName, running);
+  running.then(() => {
+    if (evaluations.get(appName) === running) evaluations.delete(appName);
+  });
+  return running;
+}
+
+/**
+ * Evaluates every installed app.
+ * @returns {Promise<void>}
+ */
+async function evaluateAll() {
+  const database = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const rows = await dbHelper.findInDatabase(database, localAppsInformation, {}, { projection: { _id: 0, name: 1 } });
+  for (const { name } of rows) {
+    // eslint-disable-next-line no-await-in-loop
+    await evaluate(name).catch((error) => log.error(`updateRollout - ${name}: ${error.message}`));
+  }
+}
+
+/**
+ * A block processed at the tip: asks again for each update whose retry is due.
+ * @param {number} height
+ */
+function onBlock(height) {
+  // Each marks its update before its first wait, so a later block never starts it twice.
+  for (const [appName, update] of [...updates]) {
+    if (update.state === 'waiting' && height >= update.retryAt) {
+      prepare(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+    }
+  }
+}
+
+module.exports = {
+  evaluate,
+  evaluateAll,
+  onBlock,
+  switchTime,
+  SLOT_MS_PER_COMPONENT,
+  // For tests.
+  clearForTests: () => {
+    [...timers.keys()].forEach(cancelTimer);
+    updates.clear();
+  },
+  stateOf: (appName) => updates.get(appName) ?? null,
+};

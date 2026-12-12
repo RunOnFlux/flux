@@ -1,4 +1,5 @@
 const fs = require('fs').promises;
+const config = require('config');
 const path = require('node:path');
 const dockerService = require('../dockerService');
 const deviceHelper = require('../deviceHelper');
@@ -582,6 +583,105 @@ async function useDirectIo(mountPoint) {
   }
   log.info(`useDirectIo - /dev/${loop} at ${mountPoint} uses direct I/O`);
   return true;
+}
+
+// A volume is shrunk only when what it holds fits in the new size with this share of it left for
+// the filesystem's own blocks.
+const SHRINK_HEADROOM = 0.1;
+
+/**
+ * Whether a component's volume can take the size an update gives it and keep what it holds: a
+ * smaller one holds the data now on it, with headroom, and a larger one fits on the disk that
+ * holds its image. Asked while the component runs, before anything is taken down.
+ * @param {string} appId
+ * @param {number} sizeGib the size the update gives it
+ * @returns {Promise<{fits: boolean, refusal: (string|null)}>}
+ */
+async function checkResize(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) return { fits: false, refusal: `the volume of ${appId} could not be found` };
+  const target = sizeGib * BYTES_PER_GIB;
+  const { size } = await fs.stat(image);
+  if (target === size) return { fits: true, refusal: null };
+  if (target > size) {
+    const disk = await fs.statfs(path.dirname(image));
+    const free = disk.bavail * disk.bsize;
+    if (target - size + config.lockedSystemResources.extrahdd * BYTES_PER_GIB > free) {
+      return { fits: false, refusal: `the disk holding the volume of ${appId} has ${(free / BYTES_PER_GIB).toFixed(1)} GB free, too little to grow it to ${sizeGib} GB` };
+    }
+    return { fits: true, refusal: null };
+  }
+  const mountPoint = path.join(appsFolder, appId);
+  if (!await isPathMounted(mountPoint)) return { fits: false, refusal: `the volume of ${appId} is not mounted, so what it holds cannot be measured` };
+  const volume = await fs.statfs(mountPoint);
+  const used = (volume.blocks - volume.bfree) * volume.bsize;
+  if (used > target * (1 - SHRINK_HEADROOM)) {
+    return { fits: false, refusal: `the volume of ${appId} holds ${(used / BYTES_PER_GIB).toFixed(1)} GB, more than fits in ${sizeGib} GB` };
+  }
+  return { fits: true, refusal: null };
+}
+
+async function asRoot(command, params, options = {}) {
+  const res = await serviceHelper.runCommand(command, { runAsRoot: true, params, logError: false, ...options });
+  return res.error;
+}
+
+/**
+ * Brings a component's volume to the size an update gives it, keeping what it holds. The component
+ * is stopped. A volume grows mounted; one that shrinks is unmounted, checked and shrunk, and mounted
+ * again whether or not it shrank.
+ * @param {string} appId
+ * @param {number} sizeGib
+ * @returns {Promise<('unchanged'|'grown'|'shrunk')>} Rejects when the volume cannot be brought to
+ *   the size; it then holds what it held, at its old size.
+ */
+async function resizeVolume(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) throw new Error(`the volume of ${appId} could not be found`);
+  const target = sizeGib * BYTES_PER_GIB;
+  const { size } = await fs.stat(image);
+  if (target === size) return 'unchanged';
+  const mountPoint = path.join(appsFolder, appId);
+
+  if (target > size) {
+    let error = await asRoot('fallocate', ['-l', `${sizeGib}G`, image]);
+    if (error) throw new Error(`the volume of ${appId} could not be extended: ${error.message}`);
+    const loop = await mountedLoopDevice(mountPoint);
+    if (loop) {
+      error = await asRoot('losetup', ['-c', `/dev/${loop}`]);
+      if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true });
+    } else {
+      error = await asRoot('e2fsck', ['-f', '-p', image]);
+      if (error && error.code === 1) error = null;
+      if (!error) error = await asRoot('resize2fs', [image]);
+    }
+    if (error) throw new Error(`the filesystem of ${appId} could not be grown: ${error.message}`);
+    log.info(`resizeVolume - ${appId} grown to ${sizeGib} GB`);
+    return 'grown';
+  }
+
+  const wasMounted = await isPathMounted(mountPoint);
+  if (wasMounted) {
+    const error = await asRoot('umount', [mountPoint], { hostMountNamespace: true });
+    if (error) throw new Error(`the volume of ${appId} could not be unmounted to shrink it: ${error.message}`);
+  }
+  try {
+    let error = await asRoot('e2fsck', ['-f', '-p', image]);
+    if (error && error.code === 1) error = null;
+    if (error) throw new Error(`the filesystem of ${appId} could not be checked: ${error.message}`);
+    error = await asRoot('resize2fs', [image, `${sizeGib}G`]);
+    if (error) throw new Error(`the filesystem of ${appId} does not shrink to ${sizeGib} GB: ${error.message}`);
+    error = await asRoot('truncate', ['-s', `${sizeGib}G`, image]);
+    if (error) throw new Error(`the volume of ${appId} could not be truncated to ${sizeGib} GB: ${error.message}`);
+  } finally {
+    if (wasMounted) {
+      const error = await asRoot('mount', ['-o', APP_VOLUME_MOUNT_OPTIONS, image, mountPoint], { hostMountNamespace: true });
+      if (error) log.error(`resizeVolume - the volume of ${appId} could not be mounted again: ${error.message}`);
+      else await useDirectIo(mountPoint);
+    }
+  }
+  log.info(`resizeVolume - ${appId} shrunk to ${sizeGib} GB`);
+  return 'shrunk';
 }
 
 /**
@@ -1272,6 +1372,8 @@ module.exports = {
   ensureMountPathsExist,
   isPathMounted,
   getVolumeFilePath,
+  checkResize,
+  resizeVolume,
   imageFsType,
   imageFsUuid,
   mountedImagePath,

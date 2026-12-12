@@ -1,17 +1,16 @@
 // weight: heavy
 /*
  * An app installed at specification version 3 is updated to a version that has
- * components. Nothing of the old app carries over, so the reinstall pass rebuilds it
- * from nothing: removed, and installed again at the new specification.
+ * components. Nothing of the old app carries over, so the update rebuilds it from
+ * nothing: removed, and installed again at the new specification.
  *
  * On one node the rebuild completes, and the app runs at its new specification. On
  * another the database refuses the write of the new app's row, so the node no longer
- * holds the app and tells the network so; the same pass updates the node's other app,
- * whose update runs beside the rebuild and is not held by it.
+ * holds the app and tells the network so; the node's other app is updated all the
+ * same, as one app's update never holds another's.
  *
- * The change arrives as in suite 85. The pass fires on
- * `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0`, every 16 to 36
- * blocks here, so the drive is budgeted in blocks.
+ * The change arrives as in suite 85 and is applied in the holder's slot, so the drive
+ * is budgeted in blocks.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -116,7 +115,7 @@ describe('an app upgraded from the old format is rebuilt', function () {
     // An insert alone: the rebuild writes its app's row anew, the other app's update
     // replaces its row, and the pass runs the two side by side.
     release = await failCommands(FAILS + 1, 'localzelapps', 'zelappsinformation', { commands: ['insert'], times: 1 });
-    step('the reinstall pass is due');
+    step('the updates are stored');
   });
 
   afterTeardown(async function () {
@@ -124,25 +123,17 @@ describe('an app upgraded from the old format is rebuilt', function () {
     await env?.teardown();
   });
 
-  it('updates another app in the same pass as one it could not rebuild', async function () {
+  it('updates another app while the one it could not rebuild fails', async function () {
     this.timeout(2400000);
     const node = env.clients[FAILS];
     const since = () => node.getEventBuffer().filter((e) => e.id > anchors[FAILS]);
     const failedRebuild = () => since().find((e) => e.event === 'app:rebuilt' && e.data.name === failing && e.data.outcome !== 'installed');
     const redeployed = () => since().find((e) => e.event === 'app:componentRedeployed' && e.data.name === other);
-    // Passes overlap: one due while an app's update runs refuses that app and ends at
-    // once. The pass that ran both updates began before both and ended after both.
-    const passOf = (first, last) => since().find((ended) => ended.event === 'reinstall:passEnded' && ended.id > last.id
-      && since().some((began) => began.event === 'blockWork:ran' && began.data.job === 'reinstallOldApplications'
-        && began.data.height === ended.data.height && began.id < first.id));
-    await driveUntil(node, async () => Boolean(failedRebuild() && passOf(failedRebuild(), failedRebuild())), {
-      blocks: PASS_BLOCKS, label: 'a reinstall pass rebuilds the app, fails, and ends',
+    await driveUntil(node, async () => Boolean(failedRebuild() && redeployed()), {
+      blocks: PASS_BLOCKS, label: 'the node rebuilds one app, fails, and updates the other',
     });
-    const rebuilt = failedRebuild();
-    const updated = redeployed();
-    expect(updated, 'the other app was not updated').to.not.equal(undefined);
-    const [first, last] = rebuilt.id < updated.id ? [rebuilt, updated] : [updated, rebuilt];
-    expect(passOf(first, last), 'the pass did not update the other app beside the one it could not rebuild').to.not.equal(undefined);
+    expect(failedRebuild(), 'canary: the rebuild ran and failed').to.not.equal(undefined);
+    expect(redeployed(), 'the other app was not updated').to.not.equal(undefined);
   });
 
   it('tells the network it no longer holds the app it could not rebuild', async function () {
