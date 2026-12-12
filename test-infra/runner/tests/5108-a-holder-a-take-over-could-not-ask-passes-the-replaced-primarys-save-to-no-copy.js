@@ -15,7 +15,7 @@
  * The save is then on no copy.
  */
 import {
-  describe, it, before, afterEach,
+  describe, it, before,
 } from 'mocha';
 import { expect } from 'chai';
 import { execInContainer, crashFluxos, releaseFluxos } from '../framework/container.js';
@@ -50,11 +50,9 @@ describe('a holder a take-over could not ask passes the replaced primary\'s save
     });
   });
 
-  afterEach(async function () {
-    await client(C)?.releaseAllCheckpoints().catch(() => {});
-  });
-
+  // C's hold spans the first two tests: it is released by the third, or here.
   afterTeardown(async function () {
+    await client(C)?.releaseAllCheckpoints().catch(() => {});
     fleet?.stop();
     if (cut) await restoreSyncthing(fleet.env, B, [A]).catch(() => {});
     if (held) await releaseFluxos(client(B).container).catch(() => {});
