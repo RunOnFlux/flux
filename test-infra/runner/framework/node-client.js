@@ -221,6 +221,7 @@ export function nodeClient(nodeNum) {
         'dosRecurrence:changed',
         'explorer:ready',
         'explorer:appPayment',
+        'explorer:bootstrapped',
         'app:specApplied',
         'app:paidMessageNotHeld',
         // a block that did not follow the last processed one, and the height the records were restored to
