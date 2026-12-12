@@ -206,10 +206,18 @@ async function doReconcile() {
   await rootCmd('chmod', ['700', POOL_DIR]);
   await removePartialChunks();
 
-  const { needGb, complete } = await computeNeed();
-
   const chunks = await listChunks();
   const listed = chunks.length;
+  // The chunks on disk are swapped on before the need is counted: a kernel's swap
+  // state does not survive a reboot, and switching them on needs no count.
+  const active = await activeSwapPaths();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const chunk of chunks) {
+    // eslint-disable-next-line no-await-in-loop
+    if (!active.has(chunk.fullPath)) await swapOnChunk(chunk.fullPath);
+  }
+
+  const { needGb, complete } = await computeNeed();
   let capacityGb = chunks.reduce((sum, c) => sum + c.sizeGb, 0);
 
   while (capacityGb < needGb && chunks.length < MAX_CHUNKS) {
@@ -217,17 +225,12 @@ async function doReconcile() {
     const chunk = await addChunk(nextChunkName(chunks), nextChunkGb(chunks.length));
     chunks.push(chunk);
     capacityGb += chunk.sizeGb;
+    // eslint-disable-next-line no-await-in-loop
+    await swapOnChunk(chunk.fullPath);
     log.info(`appSwapPool - added ${chunk.name} (${chunk.sizeGb}G), capacity ${capacityGb}G for ${needGb}G`);
   }
   if (capacityGb < needGb) {
     log.error(`appSwapPool - ${needGb}G of app swap exceeds the ${MAX_CHUNKS}-chunk pool (${capacityGb}G); the rest comes from the host swapfile`);
-  }
-
-  const active = await activeSwapPaths();
-  // eslint-disable-next-line no-restricted-syntax
-  for (const chunk of chunks) {
-    // eslint-disable-next-line no-await-in-loop
-    if (!active.has(chunk.fullPath)) await swapOnChunk(chunk.fullPath);
   }
 
   // A need that could not be fully counted may be larger than it looks, so the

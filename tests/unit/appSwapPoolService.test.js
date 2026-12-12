@@ -248,6 +248,21 @@ describe('appSwapPoolService tests', () => {
       expect(rm[0].calledBefore(calls(runCommand, 'fallocate')[0]), 'the partial chunk removed first').to.equal(true);
     });
 
+    it('swaps on the chunks on disk when the installed apps cannot be counted', async () => {
+      sinon.stub(resourceQueryService, 'appsResources').rejects(new Error('database unavailable'));
+      const runCommand = commands(hostIs(), '', []);
+      poolHolds([SWAP, SWAP], { active: [] });
+
+      let failed;
+      await appSwapPoolService.doReconcile().catch((error) => { failed = error; });
+
+      expect(failed?.message).to.equal('database unavailable');
+      expect(swapons(runCommand).map((c) => c.args[1].params[0])).to.deep.equal([
+        `${POOL_DIR}/chunk-0000.swap`, `${POOL_DIR}/chunk-0001.swap`,
+      ]);
+      expect(calls(runCommand, 'fallocate')).to.have.length(0);
+    });
+
     it('shrinks to the need, smallest chunks first, switching each off before deleting it', async () => {
       installed(1);
       const active = poolHolds([SWAP, SWAP, 8]);
