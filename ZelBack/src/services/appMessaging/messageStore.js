@@ -139,6 +139,11 @@ async function storeAppTemporaryMessage(message, options = {}) {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string' || typeof message.version !== 'number' || typeof message.signature !== 'string' || typeof message.timestamp !== 'number' || typeof message.hash !== 'string') {
     return new Error('Invalid Flux App message for storing');
   }
+  // A message the harness withholds from this node is not taken, by whatever route it arrives.
+  if (fluxEventBus.isMessageWithheld(message.hash)) {
+    options.onRefusal?.('it is withheld from this node');
+    return false;
+  }
   if (typeof message.appSpecifications !== 'object') {
     return new Error('Invalid Flux App message for storing');
   }
