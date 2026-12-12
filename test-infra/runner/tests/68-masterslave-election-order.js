@@ -22,6 +22,7 @@ import { syncthingSeedIndex, placementOrderWithSeedAt } from '../framework/g-app
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { loadSharedConfig, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { dbClient } from '../framework/db-client.js';
 
 // MUST-PASS gate. Primary election when the election order DISAGREES with the
 // syncthing seed order - the one arrangement the other g: suites cannot make.
@@ -604,10 +605,15 @@ describe('primary election under a divergent placement order', function () {
     expect(target, 'fixture: an earlier test left no stood-down holder').to.not.equal(undefined);
     // The syncthing stub carries no data, and an empty copy is rightly never
     // promoted: the target's copy is given the data a real syncthing would have
-    // pulled.
+    // pulled. A copy emptied as it entered a generation was found not ready, and
+    // is ready again on the monitor's next pass, before the pass below is held.
+    const fillFrom = env.clients[target].getLastEventId();
     const filled = await execInContainer(env.clients[target].container,
       `sh -c 'printf held > /mnt/appdata/flux-apps/${folder}/appdata/held-data'`);
     expect(filled.exitCode, `fixture: the target's copy could not be filled: ${filled.output}`).to.equal(0);
+    if ((await dbClient(target + 1).folderGeneration(fdmApp)).readyIn !== null) {
+      await env.clients[target].waitForEvent('syncthing:folderReady', (d) => d.folder === folder, 180000, { afterId: fillFrom });
+    }
     const targetIp = subnet.nodeIp(target + 1);
     const client = env.clients[target];
     expect((await getFolderConfig(targetIp, folder))?.type, 'fixture: the stood-down holder\'s folder receives').to.equal('receiveonly');

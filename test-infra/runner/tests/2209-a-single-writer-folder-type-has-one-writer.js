@@ -505,7 +505,10 @@ describe('a single-writer folder type has one writer', function () {
     }
     const since = (await writesTo(target, a.folder)).filter((w) => w.arrivedSeq > seqBefore);
     const promotion = since.find((w) => w.body?.type === 'sendreceive');
-    expect(promotion, `fixture: the promotion's type change was not applied; writes: ${JSON.stringify(since.map((w) => [w.method, w.arrivedSeq, w.appliedSeq, w.body?.type, Object.keys(w.body ?? {}).join('+')]))}`)
+    const shape = (w) => [w.method, w.arrivedSeq, w.appliedSeq, w.body?.type, Object.keys(w.body ?? {}).join('+')];
+    expect(promotion, `fixture: the promotion's type change was not applied; since ${seqBefore}: ${JSON.stringify(since.map(shape))}; `
+      + `pending: ${JSON.stringify((await getPendingFolderWrites(ip)).filter((w) => w.id === a.folder).map(shape))}; `
+      + `all: ${JSON.stringify((await writesTo(target, a.folder)).slice(-6).map(shape))}`)
       .to.not.equal(undefined);
     expect(since.filter((w) => w.arrivedSeq > promotion.arrivedSeq && w.arrivedSeq < promotion.appliedSeq),
       'a write reached syncthing before the promotion was applied').to.deep.equal([]);
