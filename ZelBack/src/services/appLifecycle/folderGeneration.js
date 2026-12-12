@@ -382,6 +382,23 @@ async function heldOn(holder) {
   return asked?.verdict === peerIdentityService.IdentityVerdict.VERIFIED ? asked.answer : null;
 }
 
+/**
+ * Whether this node stands down for another node named the app's primary. With
+ * no generation it does. Within one it does only for a node the generation
+ * admits, or one that answers holding a newer generation: a node outside it is
+ * a replaced copy, which its writer tells to stop (generationPass), and standing
+ * down for it leaves the app to a copy that does not hold the generation's data.
+ * @param {string} appName
+ * @param {string} named The named node's socket address.
+ * @returns {Promise<boolean>}
+ */
+async function standsDownFor(appName, named) {
+  const held = await appsRuntimeState.generationOf(appName);
+  if (!held || admits(held, named)) return true;
+  const answer = await heldOn(named);
+  return compare(answer?.generation?.[appName] ?? null, held) > 0;
+}
+
 // Members that hold the generation's current list, per app.
 const told = new Map();
 
@@ -589,4 +606,5 @@ module.exports = {
   generationPass,
   noteMembers,
   folderGeneration,
+  standsDownFor,
 };
