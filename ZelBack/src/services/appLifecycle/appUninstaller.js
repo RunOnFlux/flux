@@ -1444,7 +1444,9 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
       }
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REMOVAL_BEFORE_ROW_DELETE, appName);
       await dbHelper.findOneAndDeleteInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
-      await appSwapPoolService.reconcile();
+      // Not awaited: a swapoff moves its chunk's pages back, which takes minutes, and
+      // nothing the removal does after this reads the pool. It never rejects.
+      appSwapPoolService.reconcile();
       // The app's volume is gone, and the record of when this node took it with it.
       // A record left behind is never read, as the app is not installed, and boot
       // removes it, so the removal stands whether this delete succeeds or not.
