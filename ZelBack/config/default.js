@@ -130,8 +130,7 @@ module.exports = {
       database: `${dbPrefix}localzelapps`,
       collections: {
         appsInformation: 'zelappsinformation',
-        appsRuntimeState: 'zelappsruntimestate', // node-local per-component controller state: desiredState, restartHistory (crash backoff), last exit
-        appsPlacements: 'zelappsplacements', // when this node took each app it holds, kept through redeploys
+        appsRuntimeState: 'zelappsruntimestate', // node-local runtime state, one document per installed app: placement, leaving mark, and each component's controller state
         appsInstructionsApplied: 'zelappsinstructionsapplied', // the app instructions this node has carried out, kept through reinstalls
       },
     },
@@ -751,6 +750,9 @@ module.exports = {
     spawnDeferrals: {
       staticIpMs: { enterprise: 1620000, standard: 3420000 },
       datacenterMs: { enterprise: 1620000, standard: 3420000 },
+      // A loose app's gap is offered to its region this long before a node outside
+      // it takes the copy.
+      outsideRegionMs: { enterprise: 1620000, standard: 3420000 },
       capacityGap: {
         largeMs: { enterprise: 1800000, standard: 7020000 },
         mediumMs: { enterprise: 1260000, standard: 5220000 },

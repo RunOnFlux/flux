@@ -1,6 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const appsRuntimeStateModule = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 
 const { authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
@@ -18,11 +19,11 @@ const signedOf = (data) => ({
 });
 
 describe('appUninstaller tests', () => {
-  // The placement record is its own module with its own tests; here it is the
-  // seam a removal writes through. Fresh per test.
-  let appPlacementsStub;
+  // The app's runtime document is its own module with its own tests; here its
+  // removal is the seam a removal writes through. Fresh per test.
+  let appRuntimeStub;
   beforeEach(() => {
-    appPlacementsStub = { removePlacement: sinon.stub().resolves() };
+    appRuntimeStub = { ...appsRuntimeStateModule, removeApp: sinon.stub().resolves() };
   });
 
   describe('cleanupPorts tests', () => {
@@ -40,7 +41,7 @@ describe('appUninstaller tests', () => {
       reconcilerStub = { release: sinon.stub().resolves(true), forget: sinon.stub().resolves() };
       appUninstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         '../fluxNetworkHelper': firewallStub,
         '../upnpService': upnpStub,
         '../portReconciler': reconcilerStub,
@@ -168,6 +169,7 @@ describe('appUninstaller tests', () => {
       setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
       setVolumeOwed: sinon.stub().resolves(),
       remove: sinon.stub().resolves(),
+      removeApp: appRuntimeStub.removeApp,
     };
     dockerServiceStub = {
       appDockerStop: sinon.stub().resolves(),
@@ -186,7 +188,6 @@ describe('appUninstaller tests', () => {
       crontab: crontabStub,
       './imageReaper': imageReaperStub,
       '../appManagement/appsRuntimeState': runtimeStateStub,
-      '../appManagement/appPlacements': appPlacementsStub,
       config: configStub,
       '../verificationHelper': verificationHelperStub,
       '../messageHelper': messageHelperStub,
@@ -753,7 +754,7 @@ describe('appUninstaller tests', () => {
     it('should handle app not found case', async () => {
       const appUninstallerWithDb = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
@@ -830,7 +831,7 @@ describe('appUninstaller tests', () => {
     it('stops a backup of the app and waits for its release before removing it', async () => {
       const appUninstallerWithDb = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
@@ -916,7 +917,7 @@ describe('appUninstaller tests', () => {
     it('should remove app locally if app name is specified and app in DB', async () => {
       const appUninstallerWithDbApp = proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
@@ -1019,6 +1020,7 @@ describe('appUninstaller tests', () => {
         remove: sinon.stub().resolves(),
         setRemovedByFluxOs: sinon.stub().resolves(),
         setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
+        removeApp: appRuntimeStub.removeApp,
       };
       appSliceStub = { release: sinon.stub().resolves() };
       // The REAL departing tracker, taken fresh per test rather than
@@ -1054,7 +1056,6 @@ describe('appUninstaller tests', () => {
         // A node's crontab with no jobs.
         crontab: { load: (callback) => callback(null, { jobs: () => [], remove: () => {}, save: (done) => done?.() }) },
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
-        '../appManagement/appPlacements': appPlacementsStub,
         '../utils/globalState': globalStateStub,
         // runs the step again after a moment until it succeeds, as the real one does after its wait
         '../utils/untilSucceeds': {
@@ -1513,17 +1514,17 @@ describe('appUninstaller tests', () => {
         const outcome = await uninstaller.removeAppLocally('testapp', res, true, false, true);
 
         expect(outcome).to.equal(RemovalOutcome.REMOVED);
-        sinon.assert.calledOnceWithExactly(appPlacementsStub.removePlacement, 'testapp');
+        sinon.assert.calledOnceWithExactly(appRuntimeStub.removeApp, 'testapp');
       });
 
       it('a record that cannot be deleted leaves the removal standing', async () => {
         const uninstaller = buildUninstaller(composedSpec);
-        appPlacementsStub.removePlacement.rejects(new Error('mongo went away'));
+        appRuntimeStub.removeApp.rejects(new Error('mongo went away'));
 
         const outcome = await uninstaller.removeAppLocally('testapp', res, true, false, true);
 
         expect(outcome).to.equal(RemovalOutcome.REMOVED);
-        expect(logStub.warn.calledWithMatch(/placement record of testapp was not removed: mongo went away/)).to.equal(true);
+        expect(logStub.warn.calledWithMatch(/runtime document of testapp was not removed: mongo went away/)).to.equal(true);
       });
 
       it('stays when one component is removed and the app with it is not', async () => {
@@ -1531,7 +1532,7 @@ describe('appUninstaller tests', () => {
 
         await uninstaller.removeAppLocally('comp1_testapp', res, true);
 
-        sinon.assert.notCalled(appPlacementsStub.removePlacement);
+        sinon.assert.notCalled(appRuntimeStub.removeApp);
       });
     });
 

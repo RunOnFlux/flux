@@ -235,8 +235,8 @@ describe('appEvacuationSafety tests', () => {
 
     it('asks the elected primary to stand down rather than refusing outright', async () => {
       // Not a removal and not a dead end: everything else has passed, so the
-      // only thing left is that this node is the one writing. It stops, and the
-      // next pass finds the component running elsewhere.
+      // only thing left is that this node is the one writing. The caller stops
+      // it, proves it held elsewhere, and asks again.
       deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
       deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
       deps.isElectedPrimary = sinon.stub().resolves(true);
@@ -246,6 +246,17 @@ describe('appEvacuationSafety tests', () => {
       expect(result.safe).to.equal(false);
       expect(result.code).to.equal('STAND_DOWN_REQUIRED');
       expect(result.standDown).to.deep.equal(['server_palworld1']);
+    });
+
+    it('takes a g: component an attempt has stopped and proven as not running here', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
+      deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
+      deps.isElectedPrimary = sinon.stub().resolves(true);
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', { ...deps, handedBack: new Set(['server_palworld1']) });
+
+      expect(result).to.include({ safe: true, code: 'SYNCED_ELSEWHERE' });
+      sinon.assert.notCalled(deps.isElectedPrimary);
     });
 
     it('names only the components actually running here', async () => {

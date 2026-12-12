@@ -2402,6 +2402,16 @@ describe('appReconciler tests', () => {
       appReconciler.forgetDesiredState('db_App');
     });
 
+    it('says a component is held to be handed back while the hold stands, under either name', async () => {
+      place('g:/data');
+      expect(appReconciler.isLeavingCopy('db_App')).to.equal(false);
+      await hold();
+      expect(appReconciler.isLeavingCopy('db_App')).to.equal(true);
+      expect(appReconciler.isLeavingCopy('fluxdb_App')).to.equal(true);
+      release();
+      expect(appReconciler.isLeavingCopy('db_App')).to.equal(false);
+    });
+
     ['s:/data', 'r:/data', '/data'].forEach((containerData) => {
       it(`is stopped while held: ${containerData}`, async () => {
         place(containerData);
