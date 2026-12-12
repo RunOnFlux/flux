@@ -483,39 +483,6 @@ describe('nodeConfirmationService', () => {
     });
   });
 
-  describe('whenNotConfirmed', () => {
-    const settled = async (promise) => {
-      let done = false;
-      promise.then(() => { done = true; });
-      await clock.tickAsync(0);
-      return done;
-    };
-
-    it('resolves when fluxd first reports the node not confirmed', async () => {
-      const notConfirmed = service.whenNotConfirmed();
-      expect(await settled(notConfirmed), 'resolved before fluxd reported').to.equal(false);
-      setupNotConfirmed();
-      await service.start();
-      expect(await settled(notConfirmed)).to.equal(true);
-    });
-
-    it('resolves at once where fluxd has reported the node not confirmed', async () => {
-      setupNotConfirmed();
-      await service.start();
-      expect(await settled(service.whenNotConfirmed())).to.equal(true);
-    });
-
-    it('waits through a confirmed node, and resolves when fluxd stops confirming it', async () => {
-      setupConfirmed();
-      await service.start();
-      const notConfirmed = service.whenNotConfirmed();
-      expect(await settled(notConfirmed), 'resolved for a confirmed node').to.equal(false);
-      setupNotConfirmed();
-      await advancePoll();
-      expect(await settled(notConfirmed)).to.equal(true);
-    });
-  });
-
   describe('onConfirmationChange', () => {
     it('should fire on false→true transition', async () => {
       const callback = sinon.spy();

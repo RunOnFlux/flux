@@ -63,17 +63,6 @@ function onConfirmationChange(callback) {
   confirmationListeners.push(callback);
 }
 
-/**
- * Resolves once fluxd reports this node not confirmed, at once where it has.
- * @returns {Promise<void>}
- */
-function whenNotConfirmed() {
-  if (daemonConfirmed === false) return Promise.resolve();
-  return new Promise((resolve) => {
-    onConfirmationChange((confirmed) => { if (!confirmed) resolve(); });
-  });
-}
-
 
 function onDaemonStale(callback) {
   daemonStaleListeners.push(callback);
@@ -254,7 +243,6 @@ module.exports = {
   waitForConfirmed,
   waitForConfirmationStatus,
   onConfirmationChange,
-  whenNotConfirmed,
   onDaemonStale,
   onMessageCapabilityChange,
   start,

@@ -62,7 +62,10 @@ describe('appStartupManager tests', () => {
     };
 
     // Boot's apps step ends at the deadline; read where the step starts.
-    bootDeadlineStub = { at: sinon.stub().callsFake(() => Date.now() + config.system.bootDeadlineMs) };
+    bootDeadlineStub = {
+      at: sinon.stub().callsFake(() => Date.now() + config.system.bootDeadlineMs),
+      whenPassed: sinon.stub().returns(new Promise(() => {})),
+    };
     nodeDosStateStub = {
       isNodeDos: sinon.stub().returns(false),
       isStickyDosHeldBy: sinon.stub().returns(false),
@@ -1094,7 +1097,6 @@ describe('appStartupManager tests', () => {
 
     [
       ['fluxd is not ready', () => globalStateStub.waitForDaemonReady.returns(new Promise(() => {}))],
-      ['the app database is not ready', () => globalStateStub.waitForDbReady.returns(new Promise(() => {}))],
       ['this node\'s address is not known', () => fluxNetworkHelperStub.waitForLocalSocketAddress.returns(new Promise(() => {}))],
     ].forEach(([what, arrange]) => {
       it(`waits while ${what} until boot's deadline holds the node out, and leaves its apps to the hold's removal`, async () => {
@@ -1110,6 +1112,24 @@ describe('appStartupManager tests', () => {
         sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
         expect(globalStateStub.bootContainerStateSettled).to.equal(true);
       });
+    });
+
+    it('removes every app when its app database is not ready by boot\'s deadline, holding nothing', async () => {
+      globalStateStub.waitForDbReady.returns(new Promise(() => {}));
+      let passDeadline;
+      bootDeadlineStub.whenPassed.returns(new Promise((resolve) => { passDeadline = resolve; }));
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(globalStateStub.bootContainerStateSettled, 'settled before the deadline').to.not.equal(true);
+      passDeadline();
+
+      expect(await boot).to.equal('appsUndecided');
+      await removalsRun();
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      expect(nodeDosStateStub.getStickyDosMessage(), 'the node is held out of service').to.equal(null);
+      expect(globalStateStub.bootContainerStateSettled).to.equal(true);
     });
 
     it('removes every app when the node is not confirmed at boot', async () => {

@@ -871,12 +871,19 @@ function getPriceSpecForHeight(priceSpecs, height) {
   return priceSpecs[lo];
 }
 
-async function bootstrapSoftForks(currentDaemonHeight) {
+/**
+ * Stores the soft forks the foundation sent itself from `fromHeight` to a height,
+ * without scanning blocks.
+ * @param {number} currentDaemonHeight
+ * @param {number} [fromHeight] Defaults to `epochstart`.
+ * @returns {Promise<void>}
+ */
+async function bootstrapSoftForks(currentDaemonHeight, fromHeight = config.fluxapps.epochstart) {
   const multisigAddresses = [config.fluxapps.addressMultisig, config.fluxapps.addressMultisigB];
   const deltas = await askDaemon(async () => {
     const result = await daemonServiceUtils.executeCall('getaddressdeltas', [{
       addresses: multisigAddresses,
-      start: config.fluxapps.epochstart,
+      start: fromHeight,
       end: currentDaemonHeight,
     }], { useCache: false });
     if (result.status !== 'success') throw new Error(`getaddressdeltas failed: ${result.data?.message ?? result.data}`);
@@ -979,27 +986,43 @@ function processBootstrapTx(tx, priceSpecs, seenHashes, hashBatch, txIndex) {
 }
 
 /**
- * Records every app payment from `epochstart` to a height without scanning
+ * Records every app payment from `fromHeight` to a height without scanning
  * blocks: each hash's first payment in chain order (height, then position in
- * the block).
+ * the block). From `epochstart` the collections are empty and the payments are
+ * inserted; from above it a payment this node already holds stands, as it does
+ * for a scanned block (recordAppPayment).
  * @param {number} currentDaemonHeight
+ * @param {number} [fromHeight] Defaults to `epochstart`.
  * @returns {Promise<void>} Rejects when fluxd fails a call every time it is
  *   asked; nothing is skipped, and the scanned height is written last.
  */
-async function bootstrapAppHashes(currentDaemonHeight) {
-  log.info(`Bootstrap: Fetching app payments from height ${config.fluxapps.epochstart} to ${currentDaemonHeight}`);
-  const positions = await askDaemon(() => appPaymentPositions(config.fluxapps.epochstart, currentDaemonHeight));
+async function bootstrapAppHashes(currentDaemonHeight, fromHeight = config.fluxapps.epochstart) {
+  log.info(`Bootstrap: Fetching app payments from height ${fromHeight} to ${currentDaemonHeight}`);
+  const positions = await askDaemon(() => appPaymentPositions(fromHeight, currentDaemonHeight));
   const allTxids = [...positions.keys()].sort((a, b) => positions.get(a).height - positions.get(b).height
     || positions.get(a).txIndex - positions.get(b).txIndex);
   log.info(`Bootstrap: ${allTxids.length} unique txids to process`);
 
-  await bootstrapSoftForks(currentDaemonHeight);
+  await bootstrapSoftForks(currentDaemonHeight, fromHeight);
   const priceSpecs = await chainUtilities.getChainParamsPriceUpdates();
 
   const seenHashes = new Set();
   let hashBatch = [];
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.daemon.database);
+  const record = fromHeight > config.fluxapps.epochstart
+    ? async (payments) => {
+      let recorded = 0;
+      for (const payment of payments) {
+        // eslint-disable-next-line no-await-in-loop
+        if (await recordAppPayment(database, payment)) recorded += 1;
+      }
+      return recorded;
+    }
+    : async (payments) => {
+      await insertTransactions(payments, database);
+      return payments.length;
+    };
 
   const BATCH_SIZE = 500;
   const INSERT_THRESHOLD = 5000;
@@ -1015,8 +1038,7 @@ async function bootstrapAppHashes(currentDaemonHeight) {
     if (hashBatch.length >= INSERT_THRESHOLD || i + BATCH_SIZE >= allTxids.length) {
       if (hashBatch.length > 0) {
         // eslint-disable-next-line no-await-in-loop
-        await insertTransactions(hashBatch, database);
-        totalHashes += hashBatch.length;
+        totalHashes += await record(hashBatch);
         hashBatch = [];
       }
     }
@@ -1030,6 +1052,7 @@ async function bootstrapAppHashes(currentDaemonHeight) {
   await setScannedHeight(database, currentDaemonHeight);
 
   log.info(`Bootstrap complete: ${totalHashes} app hashes, scanned to height ${currentDaemonHeight}`);
+  fluxEventBus.publish('explorer:bootstrapped', { from: fromHeight, to: currentDaemonHeight, recorded: totalHashes });
 }
 
 /**
@@ -1347,13 +1370,19 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
       return after(Step.poll());
     }
 
-    // The bootstrap stops the record's blocks short of the tip: processing them
-    // records them, with the app payments they carry.
+    // An explorer further behind than the record's blocks takes the app payments
+    // and soft forks up to them from fluxd's address index, and processes only the
+    // record's blocks: processing them records them, with the payments they carry.
     const bootstrapHeight = daemonHeight - fluxnodeAddressRecord.RECORD_BLOCKS;
-    if (scannedBlockHeight === 0 && bootstrapHeight >= config.fluxapps.epochstart) {
-      // A bootstrap that fails leaves nothing scanned, so the recovery runs it again.
+    const bootstrapFrom = Math.max(scannedBlockHeight + 1, config.fluxapps.epochstart);
+    if (bootstrapHeight >= bootstrapFrom) {
+      // A bootstrap that fails leaves the scanned height where it was, so the
+      // recovery runs it again.
       log.info('Bootstrap: Using address-index fast path');
-      await bootstrapAppHashes(bootstrapHeight);
+      // A record from before the blocks passed over would read each node's first
+      // confirmation after them as a change of address: it starts again.
+      if (scannedBlockHeight !== 0) await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
+      await bootstrapAppHashes(bootstrapHeight, bootstrapFrom);
       log.info(`Bootstrap complete, processing the blocks from ${bootstrapHeight + 1}`);
       return after(Step.block(bootstrapHeight + 1));
     }
