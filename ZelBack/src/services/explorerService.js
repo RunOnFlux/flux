@@ -44,9 +44,12 @@ let nextStep = null;
 let zelAppSpecsMigrationDone = false;
 let explorerReadyEmitted = false;
 let operationBlocked = false;
-// Payments whose messages are requested at the next block at the tip. They are only a prompt:
-// hash sync finds every payment without a message.
-let paymentsToRequest = [];
+// The height through which the payments recorded in processed blocks have been requested. Null
+// until this run processes a block.
+let paymentsRequestedThrough = null;
+// A block at the tip further than this past the last one requests nothing itself: hash sync
+// fetches what those blocks recorded.
+const PAYMENT_REQUEST_MAX_BLOCKS = 500;
 let isSynced = false;
 // Whether this run of the block processor has said it is at the tip (blocksProcessed).
 let tipReported = false;
@@ -357,9 +360,7 @@ async function processInsight(blockDataVerbose, database) {
           // A hash is paid once: a payment this node already holds stands.
           // eslint-disable-next-line no-await-in-loop
           recorded = await recordAppPayment(database, appTxRecord);
-          if (recorded) {
-            paymentsToRequest.push(appTxRecord);
-          } else {
+          if (!recorded) {
             log.error(`Hash ${message} already exists. Not adding at height ${blockDataVerbose.height}`);
           }
         }
@@ -463,7 +464,35 @@ async function requestAppHashes(apps) {
     }
   } catch (error) {
     log.error(`Explorer - requestAppHashes - ${apps.length} app payments: ${error.message}`);
+    appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
   }
+}
+
+/**
+ * Stores or requests the messages of the payments recorded above `after` and up to `through`
+ * that have none. Runs from a timer nothing awaits; what it leaves unresolved is found by hash
+ * sync.
+ * @param {number} after
+ * @param {number} through
+ * @returns {Promise<void>}
+ */
+async function requestRecordedPayments(after, through) {
+  if (through - after > PAYMENT_REQUEST_MAX_BLOCKS) {
+    appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
+    return;
+  }
+  let payments;
+  try {
+    const database = dbHelper.databaseConnection().db(config.database.daemon.database);
+    payments = await dbHelper.findInDatabase(database, appsHashesCollection, {
+      message: false, height: { $gt: after, $lte: through }, replaced: { $exists: false }, notOnChain: { $ne: true },
+    }, { projection: { _id: 0, txid: 1, hash: 1, height: 1, value: 1 }, sort: { height: 1, txIndex: 1 } });
+  } catch (error) {
+    log.error(`Explorer - the payments recorded in blocks ${after + 1} to ${through} could not be read: ${error.message}`);
+    appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
+    return;
+  }
+  if (payments.length) await requestAppHashes(payments);
 }
 
 /**
@@ -573,6 +602,7 @@ async function processBlock(blockHeight) {
     if (skip) {
       return after(Step.block(skip.to));
     }
+    if (paymentsRequestedThrough === null) paymentsRequestedThrough = blockDataVerbose.height - 1;
     await processInsight(blockDataVerbose, database);
     await fluxnodeAddressRecord.recordBlock(blockDataVerbose);
     // After fork block, chain runs 4x faster, so multiply periods by 4
@@ -630,16 +660,13 @@ async function processBlock(blockHeight) {
       if (blockWorkDue('imageReap', blockDataVerbose.height, config.fluxapps.imageReapPeriod * speedMultiplier)) {
         imageReaper.pruneUnusedImages().catch((error) => log.error(`imageReaper - ${error.message}`));
       }
-      if (paymentsToRequest.length) {
-        setTimeout(requestAppHashes, 1, paymentsToRequest);
-        paymentsToRequest = [];
-      }
+      setTimeout(requestRecordedPayments, 1, paymentsRequestedThrough, scannedHeight);
+      paymentsRequestedThrough = scannedHeight;
       await dbHelper.updateOneInDatabase(database, scannedHeightCollection, query, update, options);
       await settleReplacedPayments(database, scannedHeight);
       fluxEventBus.publish('block:processed', { height: scannedHeight });
     } else if (blockDataVerbose.height % 500 === 0) {
       await registryManager.expireGlobalApplications(); // in case node was shutdown for a while and it is started
-      paymentsToRequest = [];
       await dbHelper.updateOneInDatabase(database, scannedHeightCollection, query, update, options);
       fluxEventBus.publish('block:processed', { height: scannedHeight });
       blockEmitter.emit('syncProgress', scannedHeight);
@@ -772,7 +799,7 @@ async function restoreDatabaseToBlockheightState(height) {
   if (!Number.isInteger(height) || height < 0) {
     throw new Error('No valid blockheight for restoring provided');
   }
-  paymentsToRequest = paymentsToRequest.filter((payment) => payment.height <= height);
+  if (paymentsRequestedThrough !== null) paymentsRequestedThrough = Math.min(paymentsRequestedThrough, height);
   // Whole-collection deletes and updates: they run on the maintenance client.
   const dbopen = dbHelper.databaseConnection();
   const database = dbHelper.onMaintenanceClient(dbopen.db(config.database.daemon.database));
@@ -1898,6 +1925,7 @@ module.exports = {
   settleReplacedPayments,
   forgetScannedBlockForTests: () => { lastScannedBlock = null; },
   forgetBootstrapRetryForTests: () => { bootstrapRetry = null; },
+  forgetRequestedPaymentsForTests: () => { paymentsRequestedThrough = null; },
   reindexExplorer,
   rescanExplorer,
   stopBlockProcessing,
