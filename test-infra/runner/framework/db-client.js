@@ -368,8 +368,8 @@ export function dbClient(nodeNum) {
     // and the one it held when it last reset them ({ n, by }); null for none.
     async folderGeneration(name) {
       const localDb = await db('appsLocal');
-      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, generation: 1, resetIn: 1 } });
-      return { generation: doc?.generation ?? null, resetIn: doc?.resetIn ?? null };
+      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, generation: 1, readyIn: 1 } });
+      return { generation: doc?.generation ?? null, readyIn: doc?.readyIn ?? null };
     },
 
     // The app's fence on this node ({ since }), or null.

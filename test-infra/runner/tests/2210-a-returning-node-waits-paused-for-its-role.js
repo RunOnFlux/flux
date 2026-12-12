@@ -392,7 +392,11 @@ describe('a returning node waits paused until its role is decided', function () 
     const sentUnpaused = (await getDaemonEvents(client(ARCANE), { events: ['ConfigSaved'] }))
       .filter((e) => savedFolder(e)?.type === 'sendreceive' && !savedFolder(e).paused);
     expect(sentUnpaused, 'a config in which the returned node\'s folder sent').to.deep.equal([]);
-    expect(await folderIs(ARCANE, { type: 'receiveonly', paused: false }), 'the returned node\'s folder').to.equal(true);
+    // Emptied as it enters the generation, the folder is dropped and taken back
+    // receiving on the monitor's next pass.
+    await waitFor(async () => folderIs(ARCANE, { type: 'receiveonly', paused: false }), {
+      timeout: 120000, interval: 2000, label: 'the returned node\'s folder receiving, unpaused',
+    });
     expect(await readPath(client(LEGACY), `${data}/written-while-away.txt`), 'the unsent write on the new primary').to.equal(null);
     expect(await holdsValidVersion(client(LEGACY), folder, 'appdata/written-while-away.txt'), 'a version of the unsent write on the new primary').to.equal(false);
     expect(await runners(), 'the writer').to.deep.equal([LEGACY]);
@@ -589,13 +593,16 @@ describe('a returning node waits paused until its role is decided', function () 
 
       // FDM names the returned node. The node becoming the primary asks it, finds
       // it has not decided it holds the component, and keeps its promotion; the
-      // returned node asks the other holder before it starts, finds it holds the
-      // component, and starts nothing.
+      // returned node starts nothing: it finds the other holder holds the
+      // component, or, left outside the generation the take-over opened and
+      // sharing its copy with no holder, it is not ready.
+      const declined = async () => (await client(primary).getDecisionCount('masterSlave:decision', identifier, 'namedButHeldElsewhere'))
+        + (await client(primary).getDecisionCount('masterSlave:decision', identifier, 'notReady'));
       const undecidedFrom = await client(standby).getDecisionCount('masterSlave:decision', identifier, 'peerUndecided');
-      const refusedFrom = await client(primary).getDecisionCount('masterSlave:decision', identifier, 'namedButHeldElsewhere');
+      const refusedFrom = await declined();
       await electMaster(appName, client(primary).ip);
       await waitFor(async () => (await client(standby).getDecisionCount('masterSlave:decision', identifier, 'peerUndecided')) >= undecidedFrom + 2
-        && (await client(primary).getDecisionCount('masterSlave:decision', identifier, 'namedButHeldElsewhere')) >= refusedFrom + 2, {
+        && (await declined()) >= refusedFrom + 2, {
         timeout: 300000, interval: 2000, label: 'two election passes on each holder while FDM names the returned one',
       });
       expect(client(standby).getEventBuffer().filter((e) => e.event === 'primaryRole:changed' && e.id > becoming.id && e.data?.identifier === identifier),
