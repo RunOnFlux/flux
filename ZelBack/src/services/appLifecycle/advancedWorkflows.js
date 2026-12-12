@@ -5014,14 +5014,17 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
  * @param {object[]} members The components to start.
  * @param {string[]} runHere The components this node runs (runningHere).
  * @param {object[]} [appMembers] Every g: component of the app.
+ * @param {object} [opts]
+ * @param {string} [opts.decision] The election's decision this start carries out,
+ *   counted when the start begins on a later pass of a generation opened for it.
  * @returns {Promise<boolean>} Whether a start was begun for any of them.
  */
-async function startMembers(appName, members, runHere, appMembers = members) {
+async function startMembers(appName, members, runHere, appMembers = members, { decision } = {}) {
   const silent = [...new Set(appMembers.flatMap((member) => peersFreedBySilence(member.identifier)))];
   const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
   const opening = await folderGeneration.openingHere(appName, localSocketAddr).catch(() => false);
   const within = !opening && !silent.length && await folderGeneration.startsWithin(appName, localSocketAddr).catch(() => false);
-  if (!within && !(await folderGeneration.openGeneration(appName, appMembers, silent, localSocketAddr))) return false;
+  if (!within && !(await folderGeneration.openGeneration(appName, appMembers, silent, localSocketAddr, { decision }))) return false;
   let begun = false;
   // eslint-disable-next-line no-restricted-syntax
   for (const member of members) {
@@ -5320,7 +5323,10 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           // eslint-disable-next-line no-await-in-loop
           const runHere = await runningHere(members);
           // eslint-disable-next-line no-await-in-loop
+          const decision = (await appsRuntimeState.generationOf(installedApp.name).catch(() => null))?.opening?.decision;
+          // eslint-disable-next-line no-await-in-loop
           if (runHere !== null && await startMembers(installedApp.name, members, runHere)) {
+            if (decision) fluxEventBus.count('masterSlave:decision', members[0].identifier, decision);
             log.info(`masterSlaveApps: starting docker component:${members.map((member) => member.identifier).join(', ')} on the generation it opened`);
           }
           // eslint-disable-next-line no-continue
@@ -5376,7 +5382,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           continue;
         }
         const runsHere = members.some((member) => runHere.includes(member.identifier));
-        const start = () => startMembers(installedApp.name, members, runHere);
+        const start = (decision) => startMembers(installedApp.name, members, runHere, members, { decision });
         if (fdmOk) {
           // no ip means there was no row with ip on fdm
           // down means there was a row ip with status down
@@ -5513,7 +5519,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                     log.info(`masterSlaveApps: not resuming app:${installedApp.name} as its primary - a peer ${peerState === PeerComponent.RUNNING ? 'holds it' : 'could not be ruled out'}`);
                   } else {
                     // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
+                    if (await start('primaryResumed')) {
                       fluxEventBus.count('masterSlave:decision', identifier, 'primaryResumed');
                       log.info(`masterSlaveApps: resuming docker component:${identifier} as its primary, index: ${index}`);
                     }
@@ -5606,7 +5612,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                       const peerState = await checkPeersRunning();
                       if (peerState === PeerComponent.NOT_RUNNING) {
                         // eslint-disable-next-line no-await-in-loop
-                        if (await start()) {
+                        if (await start('staggeredStart')) {
                           fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
                           log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
                         }
@@ -5625,7 +5631,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                   const peerState = await checkPeersRunning();
                   if (peerState === PeerComponent.NOT_RUNNING) {
                     // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
+                    if (await start('staggeredStart')) {
                       fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
                       log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index} that was scheduled to start at ${timeTostartNewMasterApp.get(identifier).toString()}`);
                     }

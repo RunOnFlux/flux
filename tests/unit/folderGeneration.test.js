@@ -212,6 +212,15 @@ describe('folderGeneration tests', () => {
       expect(published('generation:opened')).to.deep.equal([{ appName: 'game', generation: { n: 3, by: SELF }, freed: [OLD] }]);
     });
 
+    it('records the election decision the take-over carries out', async () => {
+      build();
+      s.syncthing.getDbCompletion.resolves({ sequence: 1 });
+
+      await mod.openGeneration('game', members, [OLD], SELF, { decision: 'primaryResumed' });
+
+      expect(stored.opening.decision).to.equal('primaryResumed');
+    });
+
     it('asks every holder but itself and the ones it freed to join, naming the generation it opened from', async () => {
       build();
       stored = gen(2, OLD, [OLD, SELF, OTHER, LATE]);
