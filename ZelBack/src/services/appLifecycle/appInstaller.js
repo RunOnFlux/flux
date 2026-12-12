@@ -515,6 +515,8 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
         throw new Error(`CRITICAL: Failed to create database entry for ${appSpecifications.name}. Database insert returned undefined - likely duplicate key error or database failure. Aborting installation to prevent orphaned Docker containers.`);
       }
       log.info(`Database entry created for ${appSpecifications.name} BEFORE Docker container creation`);
+      // the swap pool covers every component the row names before any container exists
+      await appSwapPoolService.reconcile();
       // Installed from here: a peer deciding a cold-start seed waits on this node
       // until its monitor has measured what it holds.
       folderStates.installed(appSpecifications);
@@ -837,8 +839,6 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
   // Mount paths must exist before the container is created (Syncthing cleanup can
   // remove them while a container is stopped); ensure them at the orchestration layer.
   await volumeService.ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs);
-  // the app's row is written, so the pool covers this component before it can swap
-  await appSwapPoolService.reconcile();
   operationRegistry.throwIfPreempted(signal);
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
@@ -938,8 +938,6 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   // Mount paths must exist before the container is created (Syncthing cleanup can
   // remove them while a container is stopped); ensure them at the orchestration layer.
   await volumeService.ensureMountPathsExist(appSpecifications, appName, isComponent, fullAppSpecs);
-  // the app's row is written, so the pool covers this component before it can swap
-  await appSwapPoolService.reconcile();
   await dockerService.appDockerCreate(appSpecifications, appName, isComponent, fullAppSpecs);
   // the container exists: no absence of it is left to account for
   await appsRuntimeState.recordContainerCreated(identifier);

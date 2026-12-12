@@ -21,7 +21,8 @@ describe('appSwapPoolService tests', () => {
     appSwapPoolService.resetSupportCache();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await appSwapPoolService.whenShrunk();
     if (savedFluxosPath === undefined) delete process.env.FLUXOS_PATH;
     else process.env.FLUXOS_PATH = savedFluxosPath;
     appSwapPoolService.resetSupportCache();
@@ -269,6 +270,7 @@ describe('appSwapPoolService tests', () => {
       const runCommand = commands(hostIs(), active);
 
       await appSwapPoolService.doReconcile();
+      await appSwapPoolService.whenShrunk();
 
       // 2 + 2 + 8 for a need of 2: both small chunks go, the 8 GiB one stays as
       // removing it would leave nothing.
@@ -290,6 +292,7 @@ describe('appSwapPoolService tests', () => {
       const runCommand = commands(hostIs(), active);
 
       await appSwapPoolService.doReconcile();
+      await appSwapPoolService.whenShrunk();
 
       expect(calls(runCommand, 'rm')).to.have.length(2);
     });
@@ -300,6 +303,7 @@ describe('appSwapPoolService tests', () => {
       const runCommand = commands(hostIs(), active, ['swapoff']);
 
       await appSwapPoolService.doReconcile();
+      await appSwapPoolService.whenShrunk();
 
       expect(calls(runCommand, 'swapoff')).to.have.length(1);
       expect(calls(runCommand, 'rm')).to.have.length(0);
@@ -358,6 +362,70 @@ describe('appSwapPoolService tests', () => {
       await Promise.all([first, second]);
 
       expect(order).to.deep.equal(['first start', 'first end', 'second start']);
+    });
+
+    /**
+     * swapoff answering only once `released` resolves.
+     */
+    function holdSwapoff(runCommand, released) {
+      runCommand.withArgs('swapoff').callsFake(async () => {
+        await released;
+        return { error: null, stdout: '' };
+      });
+    }
+
+    it('resolves once the pool covers the need, while a chunk it no longer needs is still being switched off', async () => {
+      installed(0);
+      const active = poolHolds([SWAP]);
+      const runCommand = commands(hostIs(), active);
+      let release;
+      holdSwapoff(runCommand, new Promise((resolve) => { release = resolve; }));
+
+      try {
+        await appSwapPoolService.reconcile();
+        await new Promise((resolve) => { setImmediate(resolve); });
+
+        expect(calls(runCommand, 'swapoff'), 'the chunk is being switched off').to.have.length(1);
+        expect(calls(runCommand, 'rm'), 'deleted before it was switched off').to.have.length(0);
+      } finally {
+        release();
+      }
+      await appSwapPoolService.whenShrunk();
+      expect(calls(runCommand, 'rm').map((c) => c.args[1].params[1])).to.deep.equal([`${POOL_DIR}/chunk-0000.swap`]);
+    });
+
+    it('counts no chunk being switched off, and grows past it under a name of its own', async () => {
+      const appsResources = sinon.stub(resourceQueryService, 'appsResources');
+      appsResources.onFirstCall().resolves({ status: 'success', data: { componentsLocked: 0, unreadable: [] } });
+      appsResources.onSecondCall().resolves({ status: 'success', data: { componentsLocked: 1, unreadable: [] } });
+      const active = poolHolds([SWAP]);
+      const runCommand = commands(hostIs(), active);
+      let release;
+      holdSwapoff(runCommand, new Promise((resolve) => { release = resolve; }));
+
+      try {
+        await appSwapPoolService.reconcile();
+        await appSwapPoolService.reconcile();
+
+        expect(calls(runCommand, 'fallocate').map((c) => c.args[1].params[2])).to.deep.equal([`${POOL_DIR}/chunk-0001.swap.part`]);
+      } finally {
+        release();
+      }
+    });
+
+    it('counts a chunk again once the kernel will not switch it off', async () => {
+      const appsResources = sinon.stub(resourceQueryService, 'appsResources');
+      appsResources.onFirstCall().resolves({ status: 'success', data: { componentsLocked: 0, unreadable: [] } });
+      appsResources.onSecondCall().resolves({ status: 'success', data: { componentsLocked: 1, unreadable: [] } });
+      const active = poolHolds([SWAP]);
+      const runCommand = commands(hostIs(), active, ['swapoff']);
+
+      await appSwapPoolService.reconcile();
+      await appSwapPoolService.whenShrunk();
+      await appSwapPoolService.reconcile();
+
+      expect(calls(runCommand, 'rm'), 'a chunk still switched on was deleted').to.have.length(0);
+      expect(calls(runCommand, 'fallocate'), 'grew past a chunk that still covers the need').to.have.length(0);
     });
   });
 });

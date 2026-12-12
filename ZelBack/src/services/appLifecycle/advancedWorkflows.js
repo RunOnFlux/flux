@@ -24,6 +24,7 @@ const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/add
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
 const imageReaper = require('./imageReaper');
+const appSwapPoolService = require('./appSwapPoolService');
 const generalService = require('../generalService');
 const placementFeasibility = require('../appPlacement/placementFeasibility');
 const hwRequirements = require('../appRequirements/hwRequirements');
@@ -4628,6 +4629,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
       await dbHelper.replaceOneInDatabase(appsDatabase, localAppsInformation, appsQuery, dbSpecs, { upsert: true });
       log.info(`Database entry of ${appSpecifications.name} replaced with its new specification BEFORE component Docker container creation (composed redeployment path)`);
+      // the swap pool covers the components the new row names before any of them is created
+      await appSwapPoolService.reconcile();
       // What this node holds about a dropped component goes once the row no longer
       // names it: until then its runtime record is what says FluxOS removed the
       // volume the row describes.
