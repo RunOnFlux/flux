@@ -125,6 +125,26 @@ describe('a returning node waits paused until its role is decided', function () 
   const fluxEvent = (i, name, match, afterId, timeout = 300000) => client(i).waitForEvent(name, match, timeout, { afterId });
   const becamePrimary = (i, afterId, timeout) => fluxEvent(i, 'primaryRole:changed',
     (d) => d.identifier === identifier && d.to === 'primary', afterId, timeout);
+  // What a returning primary does with what it wrote while away: it discards it
+  // by a revert, or, left outside the generation a take-over opened, resets its
+  // copy (folderGeneration). It never keeps it.
+  const awayEnding = (i, afterId) => client(i).getEventBuffer().find((e) => e.id > afterId && (
+    (e.event === 'primaryRole:returned' && e.data?.identifier === identifier)
+    || (e.event === 'copy:reset' && e.data?.appName === appName)));
+  const awayDecided = async (i, afterId) => {
+    await waitFor(async () => !!awayEnding(i, afterId), {
+      timeout: 300000, interval: 1000, label: 'the returned primary decided what it wrote while away',
+    });
+    const ending = awayEnding(i, afterId);
+    if (ending.event === 'primaryRole:returned') {
+      expect(ending.data, 'what the returning node decided').to.deep.equal({ identifier, outcome: 'discarded' });
+    }
+  };
+  const awayDiscarded = (i, afterId) => waitFor(async () => client(i).getEventBuffer().some((e) => e.id > afterId && (
+    (e.event === 'syncthing:localChangesReverted' && e.data?.folder === folder && e.data?.files > 0)
+    || (e.event === 'copy:reset' && e.data?.appName === appName))), {
+    timeout: 300000, interval: 1000, label: 'what the returned primary wrote while away, reverted or reset',
+  });
   const heldPausedPasses = (i) => client(i).getDecisionCount('primaryRole:returned', identifier, 'heldPaused');
   // The peer devices a node's syncthing holds paused. --paused pauses the node's
   // own device too, which connects to nothing.
@@ -362,10 +382,9 @@ describe('a returning node waits paused until its role is decided', function () 
 
     const returned = client(ARCANE).getLastEventId();
     await releaseFluxos(client(ARCANE).container);
-    const decision = await fluxEvent(ARCANE, 'primaryRole:returned', () => true, returned);
-    expect(decision.data, 'what the returning node decided').to.deep.equal({ identifier, outcome: 'discarded' });
+    await awayDecided(ARCANE, returned);
     // syncthing answers a revert once it is done, and the event follows the answer.
-    await fluxEvent(ARCANE, 'syncthing:localChangesReverted', (d) => d.folder === folder && d.files > 0, returned);
+    await awayDiscarded(ARCANE, returned);
     expect(await readPath(client(ARCANE), `${data}/written-while-away.txt`), 'the unsent write on the returned node').to.equal(null);
 
     // Every config the returned node's daemon held since it started: never one
@@ -501,11 +520,10 @@ describe('a returning node waits paused until its role is decided', function () 
       await electMaster(appName, client(BYSTANDER).ip);
       await clearRedirect(primary);
 
-      const decision = await fluxEvent(primary, 'primaryRole:returned', () => true, held.id);
-      expect(decision.data, 'what the returning node\'s election decided').to.deep.equal({ identifier, outcome: 'discarded' });
+      await awayDecided(primary, held.id);
       await client(primary).releaseCheckpoint('syncthing:beforeStandbyHold', folder);
 
-      await fluxEvent(primary, 'syncthing:localChangesReverted', (d) => d.folder === folder && d.files > 0, returned);
+      await awayDiscarded(primary, returned);
       expect(await readPath(client(primary), `${data}/written-before-fdm-caught-up.txt`), 'the unsent write on the returned node').to.equal(null);
       expect(await holdsValidVersion(client(standby), folder, 'appdata/written-before-fdm-caught-up.txt'), 'a version of the unsent write on the node that took over').to.equal(false);
       expect(await runners(), 'the writer').to.deep.equal([standby]);
@@ -593,9 +611,8 @@ describe('a returning node waits paused until its role is decided', function () 
       expect(await runners(), 'the writer, with FDM still naming the returned node').to.deep.equal([standby]);
 
       await client(primary).releaseCheckpoint('syncthing:beforeStandbyHold', folder);
-      const decision = await fluxEvent(primary, 'primaryRole:returned', () => true, returned);
-      expect(decision.data, 'what the returned node decided').to.deep.equal({ identifier, outcome: 'discarded' });
-      await fluxEvent(primary, 'syncthing:localChangesReverted', (d) => d.folder === folder && d.files > 0, returned);
+      await awayDecided(primary, returned);
+      await awayDiscarded(primary, returned);
       expect(await readPath(client(primary), `${data}/written-while-another-took-over.txt`), 'the unsent write on the returned node').to.equal(null);
       expect(await holdsValidVersion(client(standby), folder, 'appdata/written-while-another-took-over.txt'), 'a version of the unsent write on the node that took over').to.equal(false);
       expect(await runners(), 'the writer').to.deep.equal([standby]);
