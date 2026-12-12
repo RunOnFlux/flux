@@ -1022,6 +1022,39 @@ async function restartSystemdService(service) {
   return Boolean(error);
 }
 
+// The topics fluxd publishes for FluxOS, and the ones it no longer needs to. The
+// ArcaneOS image writes the same set for its fluxd.
+const FLUXD_ZMQ_TOPICS = [
+  'zmqpubhashblock',
+  'zmqpubhashblockheight',
+  'zmqpubchainreorg',
+  'zmqpubfluxnodestatus',
+  'zmqpubfluxnodelistdelta',
+];
+const FLUXD_ZMQ_TOPICS_DROPPED = [
+  'zmqpubhashtx',
+  'zmqpubrawblock',
+  'zmqpubrawtx',
+  'zmqpubsequence',
+];
+
+/**
+ * Whether flux.conf publishes exactly FLUXD_ZMQ_TOPICS on `zmqEndpoint`.
+ * @param {string} zmqEndpoint
+ * @returns {boolean}
+ */
+function fluxdZmqTopicsSet(zmqEndpoint) {
+  return FLUXD_ZMQ_TOPICS.every((topic) => daemonServiceUtils.getConfigValue(topic) === zmqEndpoint)
+    && FLUXD_ZMQ_TOPICS_DROPPED.every((topic) => daemonServiceUtils.getConfigValue(topic) === undefined);
+}
+
+/**
+ * Has fluxd publish FLUXD_ZMQ_TOPICS on `zmqEndpoint` on a legacy node: writes
+ * flux.conf and restarts fluxd when the file holds any other set, and puts the
+ * file back when fluxd does not come back on it.
+ * @param {string} zmqEndpoint
+ * @returns {Promise<boolean>} Whether fluxd publishes the set.
+ */
 async function enableFluxdZmq(zmqEndpoint) {
   if (isArcane) return true;
 
@@ -1031,11 +1064,7 @@ async function enableFluxdZmq(zmqEndpoint) {
 
   if (!fluxConfigDir) return false;
 
-  const zmqEnabledPath = path.join(fluxConfigDir, '.zmqEnabled');
-
-  const exists = Boolean(await fs.stat(zmqEnabledPath).catch(() => false));
-
-  if (exists) return true;
+  if (fluxdZmqTopicsSet(zmqEndpoint)) return true;
 
   let parseError = false;
 
@@ -1073,25 +1102,18 @@ async function enableFluxdZmq(zmqEndpoint) {
     return false;
   }
 
-  const topics = [
-    'zmqpubhashtx',
-    'zmqpubhashblock',
-    'zmqpubrawblock',
-    'zmqpubrawtx',
-    'zmqpubsequence',
-  ];
-
   const fluxdConfigPath = daemonServiceUtils.getFluxdConfigPath();
   const newFluxdConfig = 'flux.conf.new';
   const fluxdConfigBackup = 'flux.conf.bak';
   const newFluxdAbsolutePath = path.join(fluxConfigDir, newFluxdConfig);
   const fluxdConfigBackupAbsolutePath = path.join(fluxConfigDir, fluxdConfigBackup);
 
-  topics.forEach((topic) => {
+  FLUXD_ZMQ_TOPICS.forEach((topic) => {
     daemonServiceUtils.setConfigValue(topic, zmqEndpoint, {
       replace: true,
     });
   });
+  FLUXD_ZMQ_TOPICS_DROPPED.forEach((topic) => daemonServiceUtils.deleteConfigValue(topic));
 
   await daemonServiceUtils.writeFluxdConfig(newFluxdConfig);
 
@@ -1102,6 +1124,7 @@ async function enableFluxdZmq(zmqEndpoint) {
 
   if (syntaxError) {
     log.error('Parsing error on new zmq fluxd config file... skipping');
+    await daemonServiceUtils.readDaemonConfig();
     return false;
   }
 
@@ -1115,13 +1138,12 @@ async function enableFluxdZmq(zmqEndpoint) {
   if (restartError) {
     log.error('Error restarting zelcash.service after config update');
     await fs.rename(fluxdConfigBackupAbsolutePath, fluxdConfigPath);
+    await daemonServiceUtils.readDaemonConfig();
     await restartSystemdService('zelcash.service');
     return false;
   }
 
-  await fs.writeFile(zmqEnabledPath, '').catch(() => { });
-
-  log.info('ZMQ pub/sub enabled');
+  log.info(`fluxd publishes ${FLUXD_ZMQ_TOPICS.join(', ')} on ${zmqEndpoint}`);
 
   return true;
 }

@@ -32,6 +32,14 @@ class FluxController {
   #loopTimeout = null;
 
   /**
+   * The runner the pending loop timer runs, and whether a wake arrived while an
+   * iteration was running
+   */
+  #loopRunner = null;
+
+  #wakeRequested = false;
+
+  /**
    * Incremental Id used for each sleep request
    */
   #timeoutId = 0;
@@ -161,6 +169,8 @@ class FluxController {
    * @returns {Promise<void>}
    */
   async loop(runner, generation = this.#generation) {
+    this.#loopTimeout = null;
+    this.#wakeRequested = false;
     const ms = await runner();
 
     this.#loopCount += 1;
@@ -168,7 +178,28 @@ class FluxController {
     if (generation !== this.#generation) return;
     if (this.#state !== ControllerState.RUNNING) return;
 
+    this.#scheduleLoop(runner, generation, this.#wakeRequested ? 0 : ms);
+  }
+
+  #scheduleLoop(runner, generation, ms) {
+    this.#loopRunner = runner;
     this.#loopTimeout = setTimeout(() => this.loop(runner, generation), ms);
+  }
+
+  /**
+   * Runs the loop's next iteration now rather than after its wait. Called while
+   * an iteration runs, it makes the wait after that iteration nothing, so what
+   * the caller has to report is never left waiting a full interval.
+   * @returns {void}
+   */
+  wake() {
+    if (this.#state !== ControllerState.RUNNING) return;
+    if (!this.#loopTimeout) {
+      this.#wakeRequested = true;
+      return;
+    }
+    clearTimeout(this.#loopTimeout);
+    this.#scheduleLoop(this.#loopRunner, this.#generation, 0);
   }
 
   /**
