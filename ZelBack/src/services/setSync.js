@@ -12,7 +12,10 @@ const { PeerRequests } = require('./utils/peerRequests');
 // Keeps each declared set of signed messages the same on every node that claims the
 // set's capability. When two such nodes connect, each asks the other for its set's
 // bucket digests and pulls the buckets that differ; what arrives is verified and merged
-// by the set's own rules. Nothing runs on a timer, and no set gates readiness.
+// by the set's own rules. A node whose set a round changed tells its other capable peers
+// its new root, and each whose root differs pulls from it, so a member learned through a
+// round reaches the whole mesh without a reconnection. Nothing runs on a timer, and no
+// set gates readiness.
 //
 // A set declares what is particular to it (declare); everything on the wire, the
 // rounds, and which peers are asked belongs here.
@@ -22,6 +25,7 @@ const TYPE = Object.freeze({
   INDEX: 'fluxsetindex',
   REQUEST: 'fluxsetrequest',
   SYNC: 'fluxsetsync',
+  CHANGED: 'fluxsetchanged',
 });
 
 const MERGE = Object.freeze({
@@ -254,6 +258,17 @@ async function reconcileWith(set, peerKey) {
   return { outcome: pulled.outcome === 'answered' ? 'pulled' : pulled.outcome, stored: stream.stored };
 }
 
+/**
+ * Tell the capable peers other than `source` this node's set changed, by its new root.
+ */
+async function announceChanged(set, source) {
+  const root = rootOf(await set.store.digests());
+  const peers = peerManager.getCapablePeers(set.capability).filter((peer) => peer.key !== source);
+  await Promise.all(peers.map((peer) => fluxCommunicationMessagesSender.sendSignedMessage({
+    type: TYPE.CHANGED, version: 1, set: set.name, root,
+  }, peer)));
+}
+
 async function drain(set) {
   if (set.running) return;
   set.running = true;
@@ -267,7 +282,11 @@ async function drain(set) {
         fluxEventBus.publish('setSync:round', {
           set: set.name, peer: peerKey, outcome, stored,
         });
-        if (stored) log.info(`setSync - ${set.name}: stored ${stored} from ${peerKey}`);
+        if (stored) {
+          log.info(`setSync - ${set.name}: stored ${stored} from ${peerKey}`);
+          // eslint-disable-next-line no-await-in-loop
+          await announceChanged(set, peerKey);
+        }
       } catch (error) {
         log.error(`setSync - ${set.name} round with ${peerKey}: ${error.message}`);
       }
@@ -277,19 +296,38 @@ async function drain(set) {
   }
 }
 
+function enqueue(set, peerKey) {
+  const peer = peerManager.get(peerKey);
+  if (!peer || !peer.remoteCapabilities.has(set.capability)) return;
+  if (set.queue.includes(peerKey)) return;
+  set.queue.push(peerKey);
+  drain(set);
+}
+
 /**
  * A peer connected: every set it claims is reconciled with it.
  * @param {string} peerKey ip:port
  */
 function peerConnected(peerKey) {
-  const peer = peerManager.get(peerKey);
-  if (!peer) return;
-  sets.forEach((set) => {
-    if (!peer.remoteCapabilities.has(set.capability)) return;
-    if (set.queue.includes(peerKey)) return;
-    set.queue.push(peerKey);
-    drain(set);
-  });
+  sets.forEach((set) => enqueue(set, peerKey));
+}
+
+/**
+ * fluxsetchanged: a peer's set changed. A round with it is queued unless this node's
+ * root already matches.
+ * @param {object} msgObj
+ * @param {object} peer
+ */
+async function handleChanged(msgObj, peer) {
+  const data = msgObj.data ?? {};
+  const set = sets.get(data.set);
+  if (!set || data.version !== 1 || typeof data.root !== 'string') return;
+  try {
+    if (data.root === rootOf(await set.store.digests())) return;
+    enqueue(set, peer.key);
+  } catch (error) {
+    log.error(`setSync - ${set.name} change from ${peer.key}: ${error.message}`);
+  }
 }
 
 /**
@@ -433,6 +471,7 @@ module.exports = {
   MERGE,
   TYPE,
   declare,
+  handleChanged,
   handleIndex,
   handleIndexRequest,
   handleRequest,

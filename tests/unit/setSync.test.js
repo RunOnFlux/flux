@@ -39,6 +39,7 @@ function makeNetwork({ batchSize = 2, timeoutMs = 300 } = {}) {
     const asSeen = to?.peers.get(fromKey);
     if (!to || !asSeen) return;
     const handlers = {
+      fluxsetchanged: to.sync.handleChanged,
       fluxsetindexrequest: to.sync.handleIndexRequest,
       fluxsetindex: to.sync.handleIndex,
       fluxsetrequest: to.sync.handleRequest,
@@ -75,7 +76,12 @@ function makeNetwork({ batchSize = 2, timeoutMs = 300 } = {}) {
       },
       './networkStateService': { getFluxnodeBySocketAddress: async (k) => (listed(k) ? { ip: k } : null) },
       './utils/fluxEventBus': { publish: (event, payload) => bus.emit(event, payload) },
-      './utils/peerState': { peerManager: { get: (k) => peers.get(k) } },
+      './utils/peerState': {
+        peerManager: {
+          get: (k) => peers.get(k),
+          getCapablePeers: (capability) => [...peers.values()].filter((p) => p.remoteCapabilities.has(capability)),
+        },
+      },
     });
     const verifySpy = sinon.spy(verify);
     sync.declare({
@@ -236,6 +242,24 @@ describe('setSync', () => {
       a.sync.peerConnected(b.key);
       expect(await round).to.include({ outcome: 'timeout' });
     });
+  });
+
+  it('a member pulled through a round reaches a peer whose round with this node had already ended', async () => {
+    const net = makeNetwork();
+    const source = net.add('10.0.0.1:16127', { store: memoryStore([member('fresh', 1)]) });
+    const middle = net.add('10.0.0.2:16127');
+    const far = net.add('10.0.0.3:16127');
+    net.connect(middle, far);
+    const firstRound = nextRound(far);
+    far.sync.peerConnected(middle.key);
+    expect(await firstRound).to.include({ outcome: 'matched' });
+
+    const reached = once(far.bus, 'setSync:round');
+    net.connect(source, middle);
+    middle.sync.peerConnected(source.key);
+    const [round] = await reached;
+    expect(round).to.include({ peer: middle.key, outcome: 'pulled', stored: 1 });
+    expect(far.store.held.has('fresh')).to.equal(true);
   });
 
   describe('who is asked', () => {
