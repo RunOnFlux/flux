@@ -35,9 +35,8 @@ const NODES = 3;
 const GIVEUP_BEFORE_PASS = 'giveUp:beforePass';
 const REINSTALL_BEFORE_UPDATE = 'reinstall:beforeUpdate';
 const HOLDERS = [0, 1, 2];
-// An update declined is asked again after 1, 2, 4 ... blocks; applied, it switches in its slot.
-const UPDATE_PASS_BLOCKS = 40;
-// Its next retry, then its half's slot, timed from the update's block.
+// A holder reaches the update at its half's slot, timed from the update's block, and a declined
+// one asks again after 1, 2, 4 ... blocks.
 const SWITCHED_MS = 300000;
 
 describe('2035: an image republished before the hand-back keeps the app on the node', function () {
@@ -95,7 +94,7 @@ describe('2035: an image republished before the hand-back keeps the app on the n
     await pushImage(extraRepo, 'v1', 'another architecture', { architecture: 's390x' });
     await stopTicker();
     await driveUntil(HOLDERS.map(client), async () => HOLDERS.every(declinedUnrunnable), {
-      blocks: UPDATE_PASS_BLOCKS, label: 'every holder declines the update as one it cannot run',
+      timeoutMs: SWITCHED_MS, label: 'every holder declines the update as one it cannot run',
     });
 
     // No step of the update reaches the app again until the give-up passes have
