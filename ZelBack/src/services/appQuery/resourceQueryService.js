@@ -78,11 +78,12 @@ async function fluxUsage(req, res) {
  *
  * `componentsLocked` is the number of components counted, reservations included.
  * Each reserves `config.fluxapps.defaultSwap` of disk for its swap, which the app
- * swap pool provisions.
+ * swap pool provisions. `swapPoolHddHeld` (GB) is the pool's disk beyond that,
+ * which a new install is admitted against and an update is not.
  *
  * @param {object} [options]
  * @param {string} [options.excludeApp] Name of an installed app left out of the totals.
- * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, componentsLocked, unreadable}.
+ * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, componentsLocked, swapPoolHddHeld, unreadable}.
  *   Rejects with the original error when the installed apps cannot be read: a
  *   node that cannot count what it has committed has no totals to give.
  */
@@ -118,11 +119,16 @@ async function appsResources({ excludeApp } = {}) {
   const apps = Array.isArray(appsResult) ? appsResult : [];
   apps.filter((app) => !reservations.has(app.name)).forEach((app) => count(appFootprint(app, tier)));
   reservations.forEach(count);
+  // eslint-disable-next-line global-require
+  const appSwapPoolService = require('../appLifecycle/appSwapPoolService');
+  const paidSwapBytes = componentsLocked * config.fluxapps.defaultSwap * appSwapPoolService.GB;
+  const swapPoolHddHeld = appSwapPoolService.heldBeyondPaid(paidSwapBytes) / appSwapPoolService.GB;
   const appsUsage = {
     appsCpusLocked,
     appsRamLocked,
     appsHddLocked,
     componentsLocked,
+    swapPoolHddHeld,
     unreadable: unreadable.map((app) => app.name),
   };
   return messageHelper.createDataMessage(appsUsage);

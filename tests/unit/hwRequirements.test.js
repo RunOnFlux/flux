@@ -454,6 +454,61 @@ describe('hwRequirements tests', () => {
       sinon.assert.calledOnceWithExactly(appsResources, { excludeApp: 'explorer' });
     });
 
+    describe('the swap pool\'s disk beyond what is paid', () => {
+      // 880 GB benchmarked leaves 836 for apps: 820 locked, and 10 more the swap
+      // pool holds while it gives a chunk back. The app asks for 10.
+      function withPoolHolding(swapPoolHddHeld) {
+        const appsResources = sinon.stub().resolves({
+          status: 'success',
+          data: {
+            appsCpusLocked: 0, appsRamLocked: 0, appsHddLocked: 820, swapPoolHddHeld,
+          },
+        });
+        return proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+          '../serviceHelper': serviceHelperStub,
+          '../benchmarkService': {
+            getBenchmarks: sinon.stub().resolves({ status: 'success', data: { cpucores: 8, ram: 16000, ssd: 880 } }),
+          },
+          '../generalService': { nodeTier: sinon.stub().resolves('stratus') },
+          '../appQuery/resourceQueryService': { appsResources },
+          '../../lib/log': logStub,
+          config: {
+            fluxSpecifics: {
+              cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
+              ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },
+              hdd: { cumulus: 220, nimbus: 440, stratus: 880 },
+            },
+            lockedSystemResources: {
+              cpu: 0, ram: 0, hdd: 0, extrahdd: 0,
+            },
+          },
+        });
+      }
+      const app = {
+        cpu: 1, hdd: 10, ram: 1000, version: 3,
+      };
+
+      it('refuses a new install the pool\'s held disk leaves no room for', async () => {
+        const shortfall = await withPoolHolding(10).hwShortfall(app);
+
+        expect(shortfall).to.equal('Insufficient space on Flux Node to spawn an application');
+      });
+
+      it('admits the same install once the pool holds nothing beyond what is paid', async () => {
+        expect(await withPoolHolding(0).hwShortfall(app)).to.equal(null);
+      });
+
+      it('admits an update in the room the pool holds, as an update refused here removes the app', async () => {
+        expect(await withPoolHolding(10).hwShortfall(app, { replacing: 'explorer' })).to.equal(null);
+      });
+
+      it('counts the pool\'s disk for an install that names itself, as a first install does', async () => {
+        const shortfall = await withPoolHolding(10).hwShortfall(app, { replacing: 'explorer', newInstall: true });
+
+        expect(shortfall).to.equal('Insufficient space on Flux Node to spawn an application');
+      });
+    });
+
     it('should throw error if there would be insufficient space on node for the app', async () => {
       const hwRequirementsWithLimitedSpace = proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
         '../serviceHelper': serviceHelperStub,
