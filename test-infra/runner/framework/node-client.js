@@ -415,9 +415,13 @@ export function nodeClient(nodeNum) {
         // a node that lost its peer set fencing its g: components, and its release
         'fence:applied',
         'fence:released',
-        // a holder taken out of an app's g: folders, let back in, and a node's own reset
-        'copy:excluded',
-        'copy:readmitted',
+        // a generation of an app's g: folders opened, started on, joined, left and
+        // admitted to, and a node's own folder reset
+        'generation:opened',
+        'generation:started',
+        'generation:joined',
+        'generation:outside',
+        'generation:admitted',
         'copy:reset',
         'primaryRole:standDownGiven',
         'primaryRole:returned',
