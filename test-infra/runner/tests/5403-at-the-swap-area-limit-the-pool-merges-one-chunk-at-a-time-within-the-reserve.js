@@ -26,7 +26,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import {
   crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
 } from '../framework/container.js';
-import { waitFor, waitForBootSettled } from '../framework/wait.js';
+import { waitForBootSettled } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 import {
@@ -120,11 +120,12 @@ describe('at the swap area limit the pool merges one chunk at a time, within the
     expect((await pool.containersOf(names[4])).length, 'the install went ahead').to.equal(1);
 
     await node.releaseCheckpoint(BEFORE_SWAPOFF);
-    await waitFor(async () => total(await pool.files()) === 5 * GB && (await pool.active()).length === 2, {
-      timeout: 240000, label: 'the merge made once the switch-off ended, and its replaced chunk gone',
-    });
-    const exact = await pool.covered(mark, (data) => data.needBytes === 5 * GB && data.capacityBytes === 5 * GB);
-    expect(exact.data.short).to.equal(null);
+    const merged2 = await pool.covered(mark, (data) => data.needBytes === 5 * GB && data.added.length === 1, 240000);
+    expect(merged2.data.capacityBytes, 'the merge made once the switch-off ended').to.equal(5 * GB);
+    expect(merged2.data.short).to.equal(null);
+    await pool.removed(mark, (data) => data.name === merged2.data.given[0]);
+    expect(total(await pool.files())).to.equal(5 * GB);
+    expect(await pool.active()).to.have.length(2);
   });
 
   it('makes no merge whose replaced chunk is larger than the system reserve, and installs the app', async function () {
