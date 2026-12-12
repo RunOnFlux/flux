@@ -595,30 +595,30 @@ const SHRINK_HEADROOM = 0.1;
  * holds its image. Asked while the component runs, before anything is taken down.
  * @param {string} appId
  * @param {number} sizeGib the size the update gives it
- * @returns {Promise<{fits: boolean, reason: (string|null)}>}
+ * @returns {Promise<{fits: boolean, refusal: (string|null)}>}
  */
 async function checkResize(appId, sizeGib) {
   const { path: image } = await getVolumeFilePath(appId);
-  if (!image) return { fits: false, reason: `the volume of ${appId} could not be found` };
+  if (!image) return { fits: false, refusal: `the volume of ${appId} could not be found` };
   const target = sizeGib * BYTES_PER_GIB;
   const { size } = await fs.stat(image);
-  if (target === size) return { fits: true, reason: null };
+  if (target === size) return { fits: true, refusal: null };
   if (target > size) {
     const disk = await fs.statfs(path.dirname(image));
     const free = disk.bavail * disk.bsize;
     if (target - size + config.lockedSystemResources.extrahdd * BYTES_PER_GIB > free) {
-      return { fits: false, reason: `the disk holding the volume of ${appId} has ${(free / BYTES_PER_GIB).toFixed(1)} GB free, too little to grow it to ${sizeGib} GB` };
+      return { fits: false, refusal: `the disk holding the volume of ${appId} has ${(free / BYTES_PER_GIB).toFixed(1)} GB free, too little to grow it to ${sizeGib} GB` };
     }
-    return { fits: true, reason: null };
+    return { fits: true, refusal: null };
   }
   const mountPoint = path.join(appsFolder, appId);
-  if (!await isPathMounted(mountPoint)) return { fits: false, reason: `the volume of ${appId} is not mounted, so what it holds cannot be measured` };
+  if (!await isPathMounted(mountPoint)) return { fits: false, refusal: `the volume of ${appId} is not mounted, so what it holds cannot be measured` };
   const volume = await fs.statfs(mountPoint);
   const used = (volume.blocks - volume.bfree) * volume.bsize;
   if (used > target * (1 - SHRINK_HEADROOM)) {
-    return { fits: false, reason: `the volume of ${appId} holds ${(used / BYTES_PER_GIB).toFixed(1)} GB, more than fits in ${sizeGib} GB` };
+    return { fits: false, refusal: `the volume of ${appId} holds ${(used / BYTES_PER_GIB).toFixed(1)} GB, more than fits in ${sizeGib} GB` };
   }
-  return { fits: true, reason: null };
+  return { fits: true, refusal: null };
 }
 
 async function asRoot(command, params, options = {}) {
