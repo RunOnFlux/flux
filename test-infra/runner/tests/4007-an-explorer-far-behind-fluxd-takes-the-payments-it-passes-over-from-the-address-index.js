@@ -27,6 +27,8 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const GAP = 5000;
+// fluxd's confirmation expiry: the fluxnode address record's blocks cover at least these.
+const CONFIRMATION_EXPIRY_BLOCKS = 640;
 const SUBJECT = 1;
 const OBSERVER = 2;
 
@@ -92,7 +94,7 @@ describe('an explorer far behind fluxd', function () {
     const highestPayment = Math.max(...(await recordsOn(OBSERVER, passedOver)).map((r) => r.height));
     expect(data.from, 'the bootstrap starts after the block the explorer last scanned').to.equal(scannedBefore + 1);
     expect(data.to, 'the bootstrap passes over the blocks that carry the payments').to.be.at.least(highestPayment);
-    expect(data.to, 'the bootstrap leaves the record\'s blocks to be read').to.be.below(await tip());
+    expect(data.to, 'the bootstrap leaves the record\'s blocks to be read').to.be.at.most((await tip()) - CONFIRMATION_EXPIRY_BLOCKS);
   });
 
   it('reaches the tip', async function () {
