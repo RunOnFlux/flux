@@ -28,6 +28,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const HOLDERS = [1, 2, 3, 4];
 const ALL = [0, ...HOLDERS];
+// Locations that outlive a holder's restart, so it comes back to the app it holds.
+const LOCATION_TTL_S = 600;
 const PREPARED_MS = 120000;
 // A restart, then its half's next slot and the switch.
 const AFTER_RESTART_MS = 300000;
@@ -41,7 +43,7 @@ describe('an update survives a holder restarting and gives way to a newer one', 
 
   before(async function () {
     this.timeout(420000);
-    env = await createTestEnv({ hookCtx: this, nodes: 5 });
+    env = await createTestEnv({ hookCtx: this, nodes: 5, configOverrides: { fluxapps: { locationTtlS: LOCATION_TTL_S } } });
     await bootAndPeer(env);
   });
 
