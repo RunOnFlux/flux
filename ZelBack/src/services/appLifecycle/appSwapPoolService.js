@@ -83,8 +83,11 @@ async function listChunks() {
   let entries;
   try {
     entries = await fs.readdir(POOL_DIR);
-  } catch {
-    return [];
+  } catch (error) {
+    // Only a missing directory is an empty pool: read as empty, an unreadable one
+    // would be grown with names its active chunks already hold.
+    if (error.code === 'ENOENT') return [];
+    throw error;
   }
   const chunks = [];
   // eslint-disable-next-line no-restricted-syntax

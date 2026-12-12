@@ -162,6 +162,28 @@ describe('appSwapPoolService tests', () => {
       fallocate.forEach((c) => expect(c.args[1].runAsRoot).to.equal(true));
     });
 
+    it('grows from nothing when the pool directory does not exist', async () => {
+      installed(1);
+      sinon.stub(fs, 'readdir').rejects(Object.assign(new Error('no such directory'), { code: 'ENOENT' }));
+      const runCommand = commands(hostIs());
+
+      await appSwapPoolService.doReconcile();
+
+      expect(calls(runCommand, 'fallocate').map((c) => c.args[1].params[2])).to.deep.equal([`${POOL_DIR}/chunk-0000.swap`]);
+    });
+
+    it('creates no chunk when the pool directory cannot be read', async () => {
+      installed(1);
+      sinon.stub(fs, 'readdir').rejects(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+      const runCommand = commands(hostIs());
+
+      let failed;
+      await appSwapPoolService.doReconcile().catch((error) => { failed = error; });
+
+      expect(failed?.code).to.equal('EACCES');
+      expect(calls(runCommand, 'fallocate')).to.have.length(0);
+    });
+
     it('adds large chunks once the pool holds its small ones', async () => {
       const { SMALL_CHUNKS, LARGE_CHUNK_GB } = appSwapPoolService;
       installed(SMALL_CHUNKS + 1);
