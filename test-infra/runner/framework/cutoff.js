@@ -13,6 +13,11 @@
 // `freeze` stops every process in a node's container, as a host paused by its
 // hypervisor: FluxOS, syncthing, the node's docker and the app all stand still,
 // and its clocks with them, until `wake`.
+//
+// `cutSyncthing` drops, on the other nodes, every packet from the subject's
+// syncthing peer port or to theirs, silently: the subject's FluxOS keeps its peers,
+// so it neither loses its peer set nor fences, and the rules sit on nodes that are
+// never frozen.
 import { getContainerRuntimeClient } from 'testcontainers';
 import { execInContainer } from './container.js';
 
@@ -81,4 +86,45 @@ export async function freeze(env, subject) {
  */
 export async function wake(env, subject) {
   await (await dockerOf(env, subject)).unpause();
+}
+
+// syncthing listens for its peers two above the FluxOS API port.
+const SYNCTHING_PEER_PORT = 16129;
+
+function syncthingRules(ip) {
+  return ['tcp', 'udp'].flatMap((proto) => [
+    `INPUT -s ${ip} -p ${proto} --sport ${SYNCTHING_PEER_PORT} -j DROP`,
+    `INPUT -s ${ip} -p ${proto} --dport ${SYNCTHING_PEER_PORT} -j DROP`,
+  ]);
+}
+
+async function onEach(env, nodes, command, what) {
+  await Promise.all(nodes.map(async (i) => {
+    const r = await execInContainer(env.clients[i].container, command);
+    if (r.exitCode !== 0) throw new Error(`cutoff: ${what} on node ${i} failed: ${r.output}`);
+  }));
+}
+
+/**
+ * Drops every syncthing packet between the subject and `others`, at the others.
+ * @param {object} env
+ * @param {number} subject
+ * @param {number[]} others
+ * @returns {Promise<void>}
+ */
+export async function cutSyncthing(env, subject, others) {
+  const rules = syncthingRules(env.clients[subject].ip);
+  await onEach(env, others, rules.map((rule) => `iptables -I ${rule}`).join(' && '), 'cutting syncthing');
+}
+
+/**
+ * Lets syncthing packets between the subject and `others` through again.
+ * @param {object} env
+ * @param {number} subject
+ * @param {number[]} others
+ * @returns {Promise<void>}
+ */
+export async function restoreSyncthing(env, subject, others) {
+  const rules = syncthingRules(env.clients[subject].ip);
+  await onEach(env, others, rules.map((rule) => `iptables -D ${rule}`).join(' && '), 'restoring syncthing');
 }
