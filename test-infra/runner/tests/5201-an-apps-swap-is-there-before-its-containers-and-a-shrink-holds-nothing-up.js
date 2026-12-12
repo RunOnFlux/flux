@@ -26,7 +26,9 @@ import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
-import { execInContainer, crashFluxos, releaseFluxos } from '../framework/container.js';
+import {
+  execInContainer, crashFluxos, releaseFluxos, patchConfigAtNextStart, restoreStartConfig,
+} from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { driveUntil, startTicker, stopTicker } from '../framework/daemon-control.js';
 import { authenticate } from '../auth.js';
@@ -38,6 +40,9 @@ const SUBJECT = 1;
 const POOL = '/dat/app-swap';
 const BEFORE_CONTAINERS = 'install:beforeContainers';
 const BEFORE_SWAPOFF = 'swapPool:beforeSwapoff';
+// installOnNodes pins an app to the node it names, so the node's own spawner
+// installs a removed app again; held, the pool counts only what a case installs.
+const BEFORE_SPAWN = 'spawner:beforeInstall';
 
 describe('an app\'s swap is there before its containers, and a shrink holds nothing up', function () {
   let env;
@@ -49,6 +54,7 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
   const onePart = `e2eswapb${stamp}`;
   let appA;
   let appB;
+  let spawnerHeld = false;
 
   const sh = async (command) => execInContainer(node.container, command);
   const chunk = (n) => `${POOL}/chunk-${String(n).padStart(4, '0')}.swap`;
@@ -100,12 +106,16 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
 
   afterEach(async function () {
     await node?.releaseAllCheckpoints();
+    if (spawnerHeld) await node.holdCheckpoint(BEFORE_SPAWN, twoParts);
   });
 
   afterTeardown(async function () {
     this.timeout(120000);
     // A chunk still switched on would hold the node's loop device on the host.
-    if (node) await sh(`for f in ${POOL}/chunk-*.swap; do swapoff "$f" 2>/dev/null; done; true`);
+    if (node) {
+      await restoreStartConfig(node.container).catch(() => {});
+      await sh(`for f in ${POOL}/chunk-*.swap; do swapoff "$f" 2>/dev/null; done; true`);
+    }
     await env?.teardown();
   });
 
@@ -153,6 +163,8 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
   it('removes an app and installs the next while a chunk it no longer needs is still being switched off', async function () {
     this.timeout(420000);
     const [kept] = await poolFiles();
+    spawnerHeld = true;
+    await node.holdCheckpoint(BEFORE_SPAWN, twoParts);
     const mark = node.getLastEventId();
     await node.holdCheckpoint(BEFORE_SWAPOFF);
     const auth = await authenticate(node.url, fluxTeamKey());
@@ -178,6 +190,7 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
     const [onDisk] = await poolFiles();
     const mark = node.getLastEventId();
     await crashFluxos(node.container, { hold: true });
+    await patchConfigAtNextStart(node.container, { testCheckpointsHeldAtStart: [BEFORE_SPAWN] });
     const down = await sh([
       'set -e',
       `docker stop $(docker ps --format '{{.Names}}' | grep '_${onePart}$')`,
@@ -189,7 +202,7 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
     await releaseFluxos(node.container);
 
     const pass = await covered(mark, (data) => data.needGb === 1);
-    const started = await node.waitForEvent('reconciler:actuated', (data) => data.identifier === `fluxweb_${onePart}` && ['started', 'recreated'].includes(data.action), 240000, { afterId: mark });
+    const started = await node.waitForEvent('reconciler:actuated', (data) => data.identifier === `web_${onePart}` && ['started', 'recreated'].includes(data.action), 240000, { afterId: mark });
     expect(pass.id, 'the pool covered before the app started').to.be.below(started.id);
     expect(await activeChunks()).to.deep.equal([`${POOL}/${onDisk}`]);
     expect(await poolFiles(), 'the partial chunk').to.deep.equal([onDisk]);
