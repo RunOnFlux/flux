@@ -239,8 +239,8 @@ describe('appsRuntimeState: the app level', () => {
   describe('the generation of an app\'s g: folders', () => {
     it('is none for an app that holds none, and nothing is answered for it', async () => {
       expect(await appsRuntimeState.generationOf('web')).to.equal(null);
-      expect(await appsRuntimeState.resetGenerationOf('web')).to.equal(null);
-      expect(await appsRuntimeState.generationAnswers()).to.deep.equal({ generation: {}, reset: {} });
+      expect(await appsRuntimeState.readyGenerationOf('web')).to.equal(null);
+      expect(await appsRuntimeState.generationAnswers()).to.deep.equal({ generation: {}, ready: {} });
     });
 
     it('is the one last recorded, members and all', async () => {
@@ -249,22 +249,36 @@ describe('appsRuntimeState: the app level', () => {
       expect(await appsRuntimeState.generationOf('web')).to.deep.equal({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
     });
 
-    it('records the generation a reset was made in, and none for a reset made outside any', async () => {
-      await appsRuntimeState.recordFolderReset('web', { n: 3, by: '10.0.0.2:16127', members: ['ignored'] });
-      expect(await appsRuntimeState.resetGenerationOf('web')).to.deep.equal({ n: 3, by: '10.0.0.2:16127' });
-      await appsRuntimeState.recordFolderReset('web', null);
-      expect(await appsRuntimeState.resetGenerationOf('web')).to.equal(null);
+    it('records the generation it is ready to be admitted to, and none', async () => {
+      await appsRuntimeState.recordReady('web', { n: 3, by: '10.0.0.2:16127', members: ['ignored'] });
+      expect(await appsRuntimeState.readyGenerationOf('web')).to.deep.equal({ n: 3, by: '10.0.0.2:16127' });
+      await appsRuntimeState.recordReady('web', null);
+      expect(await appsRuntimeState.readyGenerationOf('web')).to.equal(null);
     });
 
-    it('answers, per app, the generation held and the one reset in', async () => {
+    it('answers, per app, the generation held with its members and the one it is ready for', async () => {
       await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
-      await appsRuntimeState.recordFolderReset('web', { n: 2, by: '10.0.0.1:16127' });
-      await appsRuntimeState.setGeneration('game', { n: 5, by: '10.0.0.4:16127', members: ['10.0.0.4:16127'] });
+      await appsRuntimeState.recordReady('web', { n: 2, by: '10.0.0.1:16127' });
+      await appsRuntimeState.setGeneration('game', { n: 5, by: '10.0.0.4:16127', members: ['10.0.0.4:16127', '10.0.0.5:16127'] });
       await appsRuntimeState.setFenced('solo');
 
       expect(await appsRuntimeState.generationAnswers()).to.deep.equal({
-        generation: { web: { n: 2, by: '10.0.0.1:16127' }, game: { n: 5, by: '10.0.0.4:16127' } },
-        reset: { web: { n: 2, by: '10.0.0.1:16127' } },
+        generation: {
+          web: { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] },
+          game: { n: 5, by: '10.0.0.4:16127', members: ['10.0.0.4:16127', '10.0.0.5:16127'] },
+        },
+        ready: { web: { n: 2, by: '10.0.0.1:16127' } },
+      });
+    });
+
+    it('answers, of a generation its opener has not started on, the one it was opened from and nothing else of the opening', async () => {
+      const opening = {
+        previous: { n: 1, by: '10.0.0.2:16127' }, previousMembers: ['10.0.0.2:16127'], freed: ['10.0.0.2:16127'], sequences: {},
+      };
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'], opening });
+
+      expect((await appsRuntimeState.generationAnswers()).generation.web).to.deep.equal({
+        n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'], opening: { previous: { n: 1, by: '10.0.0.2:16127' } },
       });
     });
 

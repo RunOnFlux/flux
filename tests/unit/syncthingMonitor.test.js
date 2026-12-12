@@ -1827,6 +1827,23 @@ describe('syncthingMonitor tests', () => {
       expect(built[0]).to.deep.equal(['10.0.0.3:16127']);
     });
 
+    // A copy outside its generation is emptied as it enters; a member's list may
+    // name it before then.
+    it('shares a g: folder with no holder while its generation leaves this node out', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+      appsRuntimeStateMock.generationOf.withArgs('testapp').resolves({ n: 2, by: '10.0.0.3:16127', members: ['10.0.0.2:16127', '10.0.0.3:16127'] });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const built = syncthingMonitorHelpersMock.buildDeviceConfiguration.getCalls().map((c) => c.args[0].map((l) => l.ip));
+      expect(built, 'the devices were never built').to.not.deep.equal([]);
+      expect(built[0]).to.deep.equal([]);
+    });
+
     it('shares a g: folder with every holder while it holds no generation', async () => {
       writesAFolder();
       dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);

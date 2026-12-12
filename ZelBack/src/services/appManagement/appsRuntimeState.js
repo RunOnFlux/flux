@@ -1473,46 +1473,63 @@ async function setGeneration(name, generation) {
 }
 
 /**
- * Records that this node dropped its g: folders of the app and took them back as
- * receive-only, its own sync records gone with them, holding the given generation.
+ * Records that this node, outside the given generation of the app's g: folders and
+ * running none of its g: components, is ready to be admitted to it: its copy is
+ * kept until it enters, and emptied then (folderGeneration).
  * @param {string} name App name.
  * @param {{n: number, by: string}|null} generation
  * @returns {Promise<void>}
  */
-async function recordFolderReset(name, generation) {
-  await upsertApp(name, { $set: { name, updatedAt: Date.now(), resetIn: generation ? { n: generation.n, by: generation.by } : null } });
+async function recordReady(name, generation) {
+  await upsertApp(name, { $set: { name, updatedAt: Date.now(), readyIn: generation ? { n: generation.n, by: generation.by } : null } });
 }
 
 /**
- * The generation this node held when it last reset its g: folders of the app, or
- * null. Rejects when the read fails.
+ * The generation this node is ready to be admitted to, or null. Rejects when the
+ * read fails.
  * @param {string} name App name.
  * @returns {Promise<{n: number, by: string}|null>}
  */
-async function resetGenerationOf(name) {
-  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, resetIn: 1 } });
-  return doc?.resetIn ?? null;
+async function readyGenerationOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, readyIn: 1 } });
+  return doc?.readyIn ?? null;
 }
 
 /**
- * Per app, the generation of its g: folders this node holds and the one it held
- * when it last reset them: { generation: { name: {n, by} }, reset: { name: {n, by} } }.
- * @returns {Promise<{generation: object, reset: object}>}
+ * Per app, the generation of its g: folders this node holds - its number, its
+ * opener, its members, and the generation it was opened from while its opener has
+ * not started on it - and the one this node is ready to be admitted to:
+ * { generation: { name: {n, by, members, opening?: {previous}} }, ready: { name: {n, by} } }.
+ * @returns {Promise<{generation: object, ready: object}>}
  */
 async function generationAnswers() {
   const docs = await dbHelper.findInDatabase(
     collection(),
     appsRuntimeState,
-    { $or: [{ generation: { $type: 'object' } }, { resetIn: { $type: 'object' } }] },
-    { projection: { _id: 0, name: 1, generation: 1, resetIn: 1 } },
+    { $or: [{ generation: { $type: 'object' } }, { readyIn: { $type: 'object' } }] },
+    { projection: { _id: 0, name: 1, generation: 1, readyIn: 1 } },
   );
   const generation = {};
-  const reset = {};
+  const ready = {};
   docs.forEach((doc) => {
-    if (doc.generation) generation[doc.name] = { n: doc.generation.n, by: doc.generation.by };
-    if (doc.resetIn) reset[doc.name] = { n: doc.resetIn.n, by: doc.resetIn.by };
+    if (doc.generation) generation[doc.name] = answeredGeneration(doc.generation);
+    if (doc.readyIn) ready[doc.name] = { n: doc.readyIn.n, by: doc.readyIn.by };
   });
-  return { generation, reset };
+  return { generation, ready };
+}
+
+/**
+ * A stored generation as another holder is told it.
+ * @param {{n: number, by: string, members: string[], opening?: {previous: object|null}}} generation
+ * @returns {{n: number, by: string, members: string[], opening?: {previous: object|null}}}
+ */
+function answeredGeneration(generation) {
+  return {
+    n: generation.n,
+    by: generation.by,
+    members: [...(generation.members ?? [])],
+    ...(generation.opening ? { opening: { previous: generation.opening.previous ?? null } } : {}),
+  };
 }
 
 /**
@@ -1749,8 +1766,8 @@ module.exports = {
   isFenced,
   generationOf,
   setGeneration,
-  recordFolderReset,
-  resetGenerationOf,
+  recordReady,
+  readyGenerationOf,
   generationAnswers,
   FIELD_PATHS,
   BACKOFF_DELAYS_MS,
