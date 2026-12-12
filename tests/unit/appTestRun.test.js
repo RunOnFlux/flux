@@ -147,7 +147,8 @@ describe('appTestRun tests', () => {
       const [options] = created;
       expect(options.name).to.match(/^testrun-[0-9a-f]{8}-web$/);
       expect(options.Labels['runonflux.role']).to.equal('testrun');
-      expect(options.Labels).to.not.have.property('runonflux.app');
+      // written empty, so an image cannot name an app for it
+      expect(options.Labels['runonflux.app']).to.equal('');
       expect(options.HostConfig).to.not.have.property('PortBindings');
       expect(options.HostConfig.NetworkMode).to.match(/^testrun-[0-9a-f]{8}$/);
       expect(options.HostConfig.NanoCPUs).to.equal(0.2 * 1e9);

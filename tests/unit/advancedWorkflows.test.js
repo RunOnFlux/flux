@@ -379,9 +379,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(appQueryService, 'listAllApps').resolves({ status: 'success', data: [{ Names: ['/fluxweb_orphanapp'] }] });
       sinon.stub(appQueryService, 'installedApps').resolves({ status: 'success', data: [] });
       sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      sinon.stub(registryManager, 'getApplicationGlobalSpecifications').resolves({ name: 'orphanapp' });
-      sinon.stub(serviceHelper, 'delay').resolves();
-      remove = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+      remove = sinon.stub(appUninstaller, 'removeOrphanApp').resolves(appUninstaller.OrphanOutcome.REMOVED);
     });
 
     afterEach(() => sinon.restore());
@@ -391,7 +389,15 @@ describe('advancedWorkflows tests', () => {
 
       await advancedWorkflows.forceAppRemovals();
 
-      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', null, true, true, true);
+      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', { announce: true });
+    });
+
+    it('broadcasts the removal of an orphan this node is listed for', async () => {
+      sinon.stub(dbHelper, 'findOneInDatabase').resolves({ name: 'orphanapp', ip: '203.0.113.60:16127' });
+
+      await advancedWorkflows.forceAppRemovals();
+
+      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', { announce: true });
     });
 
     it('does not broadcast the removal of an orphan this node is not listed for', async () => {
@@ -399,7 +405,37 @@ describe('advancedWorkflows tests', () => {
 
       await advancedWorkflows.forceAppRemovals();
 
-      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', null, true, true, false);
+      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', { announce: false });
+    });
+
+    it('removes each orphan app once, named by its label before its container name', async () => {
+      appQueryService.listAllApps.resolves({
+        status: 'success',
+        data: [
+          { Names: ['/fluxweb_codeserver1762'], Labels: { 'runonflux.role': 'app', 'runonflux.app': 'codeserver1762', 'runonflux.component': 'web' } },
+          { Names: ['/fluxdb_codeserver1762'] },
+          { Names: ['/fluxweb_renamed'], Labels: { 'runonflux.role': 'app', 'runonflux.app': 'labelled', 'runonflux.component': 'web' } },
+        ],
+      });
+      sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
+
+      await advancedWorkflows.forceAppRemovals();
+
+      expect(remove.args.map(([appName]) => appName)).to.deep.equal(['codeserver1762', 'labelled']);
+    });
+
+    it('leaves the containers of installed apps and watchtower alone', async () => {
+      appQueryService.listAllApps.resolves({
+        status: 'success',
+        data: [{ Names: ['/fluxweb_installedapp'] }, { Names: ['/fluxwatchtower'] }, { Names: ['/fluxweb_orphanapp'] }],
+      });
+      appQueryService.installedApps.resolves({ status: 'success', data: [{ name: 'installedapp' }] });
+      sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
+
+      await advancedWorkflows.forceAppRemovals();
+
+      // the orphan beside them is the canary: the sweep ran over the list
+      expect(remove.args.map(([appName]) => appName)).to.deep.equal(['orphanapp']);
     });
 
     it('removes an orphan while another app is being installed', async () => {
@@ -409,7 +445,17 @@ describe('advancedWorkflows tests', () => {
       await advancedWorkflows.forceAppRemovals();
       await install.finish();
 
-      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', null, true, true, false);
+      sinon.assert.calledOnceWithExactly(remove, 'orphanapp', { announce: false });
+    });
+
+    it('goes on to the next orphan when one is not removed', async () => {
+      appQueryService.listAllApps.resolves({ status: 'success', data: [{ Names: ['/fluxweb_first'] }, { Names: ['/fluxweb_second'] }] });
+      sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
+      remove.withArgs('first').rejects(new Error('docker did not answer'));
+
+      await advancedWorkflows.forceAppRemovals();
+
+      expect(remove.args.map(([appName]) => appName)).to.deep.equal(['first', 'second']);
     });
 
     it('removes nothing when the installed apps cannot be read', async () => {

@@ -11,6 +11,7 @@ const { bareIp, extractPort } = require('../utils/socketAddressUtils');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const jobRegistry = require('../utils/jobRegistry');
 const fluxEventBus = require('../utils/fluxEventBus');
+const containerLabels = require('../utils/containerLabels');
 const log = require('../../lib/log');
 const { callerAddress } = require('../utils/apiSocket');
 const { Writable, pipeline } = require('node:stream');
@@ -28,16 +29,6 @@ const {
 const settings = () => config.fluxapps.volumeOperations;
 
 
-
-/**
- * Labels every executor container carries.
- *
- * `role` is what keeps these out of the app sweeps: forceAppRemovals derives an
- * app name from a container name and hands it to removeAppLocally, so a
- * container it does not recognise produces a plausible-looking wrong name. The
- * label answers the question directly instead.
- */
-const EXECUTOR_LABELS = { 'runonflux.role': 'fileop' };
 
 // One slot per concurrent operation. Refusing rather than queueing is
 // deliberate: a queued request holds its connection open behind someone else's
@@ -1288,7 +1279,8 @@ function containerOptions(session, argv, image, workingDir = WORK_ROOT, withInpu
     Image: image,
     Cmd: argv,
     WorkingDir: workingDir,
-    Labels: { ...EXECUTOR_LABELS, 'runonflux.app': session.identifier },
+    // its role keeps it out of the app sweeps, which take application containers only
+    Labels: containerLabels.fileOperationLabels(session.identifier),
     AttachStdout: true,
     AttachStderr: true,
     // Only an upload opens stdin. StdinOnce closes it once the attach that
@@ -2109,8 +2101,7 @@ async function reapOrphanedContainers() {
   }
 
   const orphans = (containers || []).filter(
-    (container) => container.Labels
-      && container.Labels['runonflux.role'] === 'fileop'
+    (container) => containerLabels.roleOf(container) === containerLabels.ROLE.FILEOP
       && !liveContainerIds.has(container.Id),
   );
 
@@ -2234,5 +2225,4 @@ module.exports = {
   reapOrphanedContainers,
   sweepStagingDirectories,
   acquireSlot,
-  EXECUTOR_LABELS,
 };

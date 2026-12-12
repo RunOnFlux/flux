@@ -18,6 +18,8 @@ const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const log = require('../../ZelBack/src/lib/log');
 const LogFrameDecoder = require('../../ZelBack/src/services/utils/logFrameDecoder');
+const containerLabels = require('../../ZelBack/src/services/utils/containerLabels');
+const cpuBurstHelper = require('../../ZelBack/src/services/utils/cpuBurstHelper');
 
 // Docker's own answers, recorded by tests/unit/fixtures/docker/record.js. The functions
 // below resolve a container by name, send one request and return the response unchanged,
@@ -146,6 +148,44 @@ describe('dockerService tests', () => {
     it('rejects a container that is neither labelled nor flux-named', () => {
       expect(dockerService.isAppContainer({ Names: ['/watchtower'] })).to.equal(false);
       expect(dockerService.isAppContainer({})).to.equal(false);
+    });
+  });
+
+  describe('appNameOfContainer', () => {
+    it('names the app by its label', () => {
+      expect(dockerService.appNameOfContainer({
+        Names: ['/fluxweb_othername'], Labels: { 'runonflux.role': 'app', 'runonflux.app': 'codeserver1762' },
+      })).to.equal('codeserver1762');
+    });
+
+    it('names the app of an unlabelled component container by its name', () => {
+      expect(dockerService.appNameOfContainer({ Names: ['/fluxweb_myapp'] })).to.equal('myapp');
+      expect(dockerService.appNameOfContainer({ Names: ['/zelweb_myapp'], Labels: {} })).to.equal('myapp');
+    });
+
+    it('names an unlabelled app of one container by its name', () => {
+      expect(dockerService.appNameOfContainer({ Names: ['/fluxmyapp'] })).to.equal('myapp');
+      expect(dockerService.appNameOfContainer({ Names: ['/zelmyapp'] })).to.equal('myapp');
+    });
+  });
+
+  describe('publishedHostPorts', () => {
+    it('reads each host port a container is created to publish, once, ascending', () => {
+      expect(dockerService.publishedHostPorts({
+        HostConfig: {
+          PortBindings: {
+            '31001/tcp': [{ HostPort: '31001' }],
+            '31001/udp': [{ HostPort: '31001' }],
+            '30000/tcp': [{ HostIp: '', HostPort: '30000' }],
+          },
+        },
+      })).to.deep.equal([30000, 31001]);
+    });
+
+    it('reads none from a container that publishes none', () => {
+      expect(dockerService.publishedHostPorts({ HostConfig: { PortBindings: {} } })).to.deep.equal([]);
+      expect(dockerService.publishedHostPorts({ HostConfig: {} })).to.deep.equal([]);
+      expect(dockerService.publishedHostPorts({ HostConfig: { PortBindings: { '80/tcp': [{ HostPort: '' }] } } })).to.deep.equal([]);
     });
   });
 
@@ -1201,6 +1241,38 @@ describe('dockerService tests', () => {
       }
     });
 
+    describe('CPU burst', () => {
+      const started = (labels) => inspectStub.resolves({ Mounts: [], State: { Pid: 4242 }, Config: { Labels: labels } });
+      let apply;
+
+      beforeEach(() => {
+        apply = sinon.stub(cpuBurstHelper, 'applyBurst').resolves(true);
+      });
+
+      afterEach(() => apply.restore());
+
+      it('applies burst to a container FluxOS marked for it', async () => {
+        started(containerLabels.appLabels({
+          app: appName, component: appName, owner: '1Owner', burstCores: 2,
+        }));
+
+        await dockerService.appDockerStart(appName);
+
+        sinon.assert.calledOnceWithExactly(apply, 4242, 2, appName);
+      });
+
+      it('applies no burst to a container FluxOS marked as not having it', async () => {
+        started(containerLabels.appLabels({
+          app: appName, component: appName, owner: '1Owner', burstCores: null,
+        }));
+
+        await dockerService.appDockerStart(appName);
+
+        sinon.assert.calledOnce(dockerStub);
+        sinon.assert.notCalled(apply);
+      });
+    });
+
     it('should call a docker start command', async () => {
       const startResult = await dockerService.appDockerStart(appName);
 
@@ -1726,6 +1798,67 @@ describe('dockerService tests', () => {
     });
   });
 
+  describe('createContainer', () => {
+    let create;
+    const own = containerLabels.appLabels({
+      app: 'web', component: 'web', owner: '1Owner', burstCores: null,
+    });
+    const imageWith = (labels) => answerReads((requestPath) => {
+      if (requestPath === '/images/org/web:1/json') return { Config: { Labels: labels } };
+      throw new Error(`unexpected read ${requestPath}`);
+    });
+
+    beforeEach(() => {
+      create = sinon.stub(Dockerode.prototype, 'createContainer').resolves('created');
+    });
+
+    afterEach(() => sinon.restore());
+
+    it("creates the container with FluxOS's labels over every reserved label its image carries", async () => {
+      imageWith({
+        'flux.burst.eligible': 'true', 'flux.burst.cores': '16', 'runonflux.app': 'victim', 'runonflux.extra': 'x', 'org.example': 'kept',
+      });
+
+      await dockerService.createContainer({ Image: 'org/web:1', name: 'fluxweb_web', Labels: own });
+
+      const { Labels } = create.firstCall.args[0];
+      expect(Labels).to.deep.equal({ ...own, 'runonflux.extra': '' });
+    });
+
+    it('says which reserved labels the image tried to set', async () => {
+      imageWith({ 'flux.burst.eligible': 'true', 'runonflux.extra': 'x' });
+      const warned = sinon.stub(log, 'warn');
+
+      await dockerService.createContainer({ Image: 'org/web:1', name: 'fluxweb_web', Labels: own });
+
+      sinon.assert.calledOnceWithMatch(warned, /org\/web:1 sets flux\.burst\.eligible, runonflux\.extra/);
+    });
+
+    it('says nothing of an image that sets no reserved label', async () => {
+      imageWith({ 'org.example': 'kept' });
+      const warned = sinon.stub(log, 'warn');
+
+      await dockerService.createContainer({ Image: 'org/web:1', name: 'fluxweb_web', Labels: own });
+
+      sinon.assert.calledOnce(create);
+      sinon.assert.notCalled(warned);
+    });
+
+    it('creates nothing when the image cannot be read', async () => {
+      answerReads(() => { throw new Error('no such image'); });
+
+      await expect(dockerService.createContainer({ Image: 'org/web:1', name: 'fluxweb_web', Labels: own })).to.be.rejectedWith('no such image');
+      sinon.assert.notCalled(create);
+    });
+
+    it('creates nothing whose labels leave a reserved key unwritten', async () => {
+      imageWith(null);
+
+      await expect(dockerService.createContainer({ Image: 'org/web:1', Labels: { 'runonflux.role': 'app' } })).to.be.rejectedWith(/missing/);
+      sinon.assert.notCalled(create);
+    });
+  });
+
   describe('appDockerCreate tests', () => {
     let dockerStub;
     const appName = 'fluxwebsite';
@@ -1781,6 +1914,12 @@ describe('dockerService tests', () => {
       sinon.stub(networkProto, 'inspect').resolves({ IPAM: { Config: [{ Subnet: '172.23.50.0/24', Gateway: '172.23.50.1' }] }, Containers: {} });
       sinon.stub(Dockerode.prototype, 'listContainers').resolves([]);
       sinon.stub(Dockerode.prototype, 'info').resolves({ CgroupDriver: 'systemd', DriverStatus: [['Backing Filesystem', 'extfs']] });
+      // the image carries no labels of its own, and the app's network is as above
+      answerReads((requestPath) => {
+        if (requestPath.startsWith('/images/')) return { Config: { Labels: null } };
+        if (requestPath.startsWith('/networks/')) return { IPAM: { Config: [{ Subnet: '172.23.50.0/24', Gateway: '172.23.50.1' }] }, Containers: {} };
+        throw new Error(`unexpected read ${requestPath}`);
+      });
     });
 
     afterEach(() => {
@@ -2090,6 +2229,32 @@ describe('dockerService tests', () => {
       };
 
       await expect(dockerService.appDockerCreate(nodeApp, appName, true)).to.eventually.be.rejectedWith('is not a limit');
+    });
+
+    describe('the labels it is created with', () => {
+      const nodeApp = {
+        ...baseNodeApp, containerPorts: [], ports: [], version: 3,
+      };
+      const created = () => dockerStub.firstCall.args[0];
+
+      it('marks an enterprise owner\'s container for burst at its cores', async () => {
+        sinon.stub(cpuBurstHelper, 'isEnterpriseOwner').returns(true);
+        sinon.stub(cpuBurstHelper, 'isCpuBurstEnabled').returns(true);
+
+        await dockerService.appDockerCreate(nodeApp, 'my-app', true, { owner: '1Enterprise' });
+
+        expect(containerLabels.burstCoresOf(created())).to.equal(nodeApp.cpu);
+        expect(created().Labels).to.deep.include({ 'runonflux.app': 'my-app', 'runonflux.component': nodeApp.name, 'runonflux.owner': '1Enterprise' });
+      });
+
+      it('marks any other owner\'s container as having no burst', async () => {
+        sinon.stub(cpuBurstHelper, 'isEnterpriseOwner').returns(false);
+        sinon.stub(cpuBurstHelper, 'isCpuBurstEnabled').returns(true);
+
+        await dockerService.appDockerCreate(nodeApp, 'my-app', true, { owner: '1Anyone' });
+
+        expect(created().Labels).to.deep.include({ 'flux.burst.eligible': 'false', 'flux.burst.cores': '' });
+      });
     });
 
     describe('the app\'s slice', () => {
@@ -2544,7 +2709,13 @@ describe('dockerService tests', () => {
     });
 
     it('ends a container create at the request deadline', async () => {
-      const { requestLine, settled, ms } = await expireAndSettle(dockerService.createContainer({ Image: 'org/web:1' }));
+      // the image inspect answered at once, so the create is the request left waiting
+      const dial = modem.dial.bind(modem);
+      sinon.stub(modem, 'dial').callsFake((request, callback) => (request.path.startsWith('/images/')
+        ? callback(null, { Config: { Labels: null } })
+        : dial(request, callback)));
+      const labels = containerLabels.testRunLabels('run1');
+      const { requestLine, settled, ms } = await expireAndSettle(dockerService.createContainer({ Image: 'org/web:1', Labels: labels }));
 
       expect(requestLine).to.match(/^POST \/containers\/create/);
       expect(settled).to.be.an('error');

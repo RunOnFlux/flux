@@ -18,6 +18,8 @@ const config = require('config');
 // const advancedWorkflows = require('./advancedWorkflows'); // Moved to dynamic require to avoid circular dependency
 const upnpService = require('../upnpService');
 const portReconciler = require('../portReconciler');
+const portManager = require('../appNetwork/portManager');
+const portClaims = require('../appNetwork/portClaims');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const messageStore = require('../appMessaging/messageStore');
@@ -573,6 +575,96 @@ async function volumeToRemove(appId, res, owesVolume) {
 }
 
 /**
+ * Takes down one container of an app and what on the node is its: the container,
+ * its syncthing folder, the given host ports, its volume and data, and its image
+ * when nothing else wants it. Every step is keyed by the container's name; the
+ * ports are the only thing read from elsewhere.
+ * @param {object} target
+ * @param {string} target.appName - The app the container belongs to
+ * @param {string} target.appId - The container's name
+ * @param {string} target.monitoredName - The name the app's monitor and syncthing know it by
+ * @param {string} target.label - What the progress lines call it
+ * @param {number[]} target.ports - The host ports to deny and unmap
+ * @param {object} res - Response object for streaming
+ * @param {function} stopMonitoring - Function to stop monitoring
+ * @param {boolean} force - Use aggressive removal (kill + force remove) for stuck containers
+ * @param {boolean} owesVolume - It is taken down to be installed on a new volume,
+ *   which FluxOS then owes it (volumeToRemove).
+ * @returns {Promise<void>}
+ */
+async function hardUninstallContainer({
+  appName, appId, monitoredName, label, ports,
+}, res, stopMonitoring, force, owesVolume) {
+  const report = reportTo(res);
+  const reportError = (error) => {
+    const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
+    if (res) {
+      res.write(serviceHelper.ensureString(errorResponse));
+      if (res.flush) res.flush();
+    }
+  };
+
+  report(`Stopping ${label}...`);
+  if (stopMonitoring) {
+    stopMonitoring(monitoredName, true);
+  }
+
+  // Use kill instead of stop for forced removals
+  if (force) {
+    await dockerService.appDockerKill(appId).catch((error) => {
+      log.warn(`Failed to kill container ${appId}: ${error.message}`);
+      reportError(error);
+    });
+  } else {
+    await dockerService.appDockerStop(appId).catch(reportError);
+  }
+  report(`${label} stopped`);
+
+  await stopSyncthingAndCleanup(monitoredName, appId, res);
+
+  report(`Removing ${label} container...`);
+  let containerRemoved = false;
+  let removedImage = null;
+  await removeContainer(appId, { force }).then((imageId) => {
+    removedImage = imageId;
+    containerRemoved = true;
+  }).catch((error) => {
+    log.error(`${force ? 'Force remove' : 'Container remove'} failed for ${appId}: ${error.message}`);
+    reportError(error);
+  });
+
+  if (containerRemoved) {
+    report(`${label} container removed`);
+  } else {
+    log.warn(`WARNING: Container ${appId} may not have been fully removed. Network cleanup may fail.`);
+    if (res) {
+      res.write(serviceHelper.ensureString({ status: `WARNING: Container ${appId} may not have been fully removed. Network cleanup may fail.` }));
+      if (res.flush) res.flush();
+    }
+  }
+
+  // eslint-disable-next-line no-use-before-define
+  await releasePorts(ports, appName, res, label);
+
+  const volume = await volumeToRemove(appId, res, owesVolume);
+  await unmountVolume(appId, label, res);
+  await cleanupAppData(appId, label, res);
+  await cleanupVolumePath(volume.volumePath, label, res, volume.conclusive);
+  await volumeService.removeUnfinishedVolume(appId);
+
+  // Remove image (only if container was successfully removed)
+  if (containerRemoved) {
+    report(`Removing ${label} image...`);
+    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report });
+    report(`${label} image operations done`);
+  } else {
+    log.warn(`Skipping image removal for ${appId} because container removal failed`);
+  }
+
+  report(`${label} was successfully removed`);
+}
+
+/**
  * Hard uninstall a component (complete removal including data)
  * @param {string} appName - Parent application name
  * @param {string} appId - Component ID
@@ -587,137 +679,14 @@ async function volumeToRemove(appId, res, owesVolume) {
 // eslint-disable-next-line no-shadow
 async function hardUninstallComponent(appName, appId, componentSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
   const componentName = componentSpecifications.name;
-
-  // Stop monitoring and container
-  log.info(`Stopping Flux App Component ${componentName}...`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Stopping Flux App Component ${componentName}...` }));
-    if (res.flush) res.flush();
-  }
-
-  const monitoredName = `${componentName}_${appName}`;
-  if (stopAppMonitoring) {
-    stopAppMonitoring(monitoredName, true);
-  }
-
-  // Use kill instead of stop for forced removals
-  if (force) {
-    await dockerService.appDockerKill(appId).catch((error) => {
-      log.warn(`Failed to kill container ${appId}: ${error.message}`);
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  } else {
-    await dockerService.appDockerStop(appId).catch((error) => {
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  }
-
-  log.info(`Flux App Component ${componentName} stopped`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Flux App Component ${componentName} stopped` }));
-    if (res.flush) res.flush();
-  }
-
-  // Stop Syncthing
-  await stopSyncthingAndCleanup(monitoredName, appId, res);
-
-  // Remove container
-  log.info(`Removing Flux App component ${componentName} container...`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Removing Flux App component ${componentName} container...` }));
-    if (res.flush) res.flush();
-  }
-
-  let containerRemoved = false;
-  let removedImage = null;
-  if (force) {
-    await removeContainer(appId, { force: true }).then((imageId) => {
-      removedImage = imageId;
-      containerRemoved = true;
-    }).catch((error) => {
-      log.error(`Force remove failed for ${appId}: ${error.message}`);
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  } else {
-    await removeContainer(appId).then((imageId) => {
-      removedImage = imageId;
-      containerRemoved = true;
-    }).catch((error) => {
-      log.error(`Container remove failed for ${appId}: ${error.message}`);
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  }
-
-  if (containerRemoved) {
-    log.info(`Flux App component ${componentName} container removed`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `Flux App component ${componentName} container removed` }));
-      if (res.flush) res.flush();
-    }
-  } else {
-    log.warn(`WARNING: Container ${appId} may not have been fully removed. Network cleanup may fail.`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `WARNING: Container ${appId} may not have been fully removed. Network cleanup may fail.` }));
-      if (res.flush) res.flush();
-    }
-  }
-
-  // Cleanup ports
-  // eslint-disable-next-line no-use-before-define
-  await cleanupPorts(componentSpecifications, appName, res, `component ${componentName}`);
-
-  const volume = await volumeToRemove(appId, res, owesVolume);
-
-  // Unmount volume
-  await unmountVolume(appId, `component ${componentName}`, res);
-
-  // Clean up data
-  await cleanupAppData(appId, `component ${componentName}`, res);
-
-  // Clean up volume path
-  await cleanupVolumePath(volume.volumePath, `component ${componentName}`, res, volume.conclusive);
-  await volumeService.removeUnfinishedVolume(appId);
-
-  // Remove image (only if container was successfully removed)
-  if (containerRemoved) {
-    log.info(`Removing Flux App component ${componentName} image...`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `Removing Flux App component ${componentName} image...` }));
-      if (res.flush) res.flush();
-    }
-
-    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
-
-    log.info(`Flux App component ${componentName} image operations done`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `Flux App component ${componentName} image operations done` }));
-      if (res.flush) res.flush();
-    }
-  } else {
-    log.warn(`Skipping image removal for ${appId} because container removal failed`);
-  }
-
-  log.info(`Flux App component ${componentName} of ${appName} was successfully removed`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Flux App component ${componentName} of ${appName} was successfully removed` }));
-    if (res.flush) res.flush();
-  }
+  await hardUninstallContainer({
+    appName,
+    appId,
+    monitoredName: `${componentName}_${appName}`,
+    label: `Flux App component ${componentName} of ${appName}`,
+    // eslint-disable-next-line no-use-before-define
+    ports: portsOf(componentSpecifications),
+  }, res, stopAppMonitoring, force, owesVolume);
 }
 
 /**
@@ -745,139 +714,54 @@ async function forgetComponent(appName, componentName) {
  * @param {{owesVolume?: boolean}} [options] owesVolume: it is taken down to be
  *   installed on a new volume, which FluxOS then owes it (volumeToRemove).
  * @returns {Promise<void>}
- // eslint-disable-next-line no-shadow
  */
 // eslint-disable-next-line no-shadow
 async function hardUninstallApplication(appName, appId, appSpecifications, res, stopAppMonitoring, force = false, { owesVolume = false } = {}) {
-  // Stop monitoring and container
-  log.info(`Stopping Flux App ${appName}...`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Stopping Flux App ${appName}...` }));
-    if (res.flush) res.flush();
+  await hardUninstallContainer({
+    appName,
+    appId,
+    monitoredName: appName,
+    label: `Flux App ${appName}`,
+    // eslint-disable-next-line no-use-before-define
+    ports: portsOf(appSpecifications),
+  }, res, stopAppMonitoring, force, owesVolume);
+}
+
+/**
+ * The host ports a specification, or one component of one, names.
+ * @param {object} specifications
+ * @returns {number[]}
+ */
+function portsOf(specifications) {
+  const ports = specifications.ports ?? (specifications.port ? [specifications.port] : []);
+  return ports.map((port) => serviceHelper.ensureNumber(port));
+}
+
+/**
+ * Denies host ports at the firewall and gives them up at the router.
+ * @param {number[]} ports
+ * @param {string} appName - Application name, as the router mapping describes it
+ * @param {object} res - Response object for streaming
+ * @param {string} entityName - Name of entity for logging (app or component name)
+ * @returns {Promise<void>}
+ */
+async function releasePorts(ports, appName, res, entityName) {
+  const report = reportTo(res);
+  report(`Denying ${entityName} ports...`);
+
+  await fluxNetworkHelper.deleteAppPortRules(ports);
+
+  // The ports stop being the node's apps' whether or not it maps through UPnP; only a UPnP node unmaps them.
+  const isUPNP = upnpService.isUPNP();
+  // eslint-disable-next-line no-restricted-syntax
+  for (const port of ports) {
+    // eslint-disable-next-line no-await-in-loop
+    if (isUPNP) await portReconciler.release(port, `Flux_App_${appName}`);
+    // eslint-disable-next-line no-await-in-loop
+    else await portReconciler.forget(port);
   }
 
-  if (stopAppMonitoring) {
-    stopAppMonitoring(appName, true);
-  }
-
-  // Use kill instead of stop for forced removals
-  if (force) {
-    await dockerService.appDockerKill(appId).catch((error) => {
-      log.warn(`Failed to kill container ${appId}: ${error.message}`);
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  } else {
-    await dockerService.appDockerStop(appId).catch((error) => {
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  }
-
-  log.info(`Flux App ${appName} stopped`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Flux App ${appName} stopped` }));
-    if (res.flush) res.flush();
-  }
-
-  // Stop Syncthing
-  await stopSyncthingAndCleanup(appName, appId, res);
-
-  // Remove container
-  log.info(`Removing Flux App ${appName} container...`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Removing Flux App ${appName} container...` }));
-    if (res.flush) res.flush();
-  }
-
-  let containerRemoved = false;
-  let removedImage = null;
-  if (force) {
-    await removeContainer(appId, { force: true }).then((imageId) => {
-      removedImage = imageId;
-      containerRemoved = true;
-    }).catch((error) => {
-      log.error(`Force remove failed for ${appId}: ${error.message}`);
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  } else {
-    await removeContainer(appId).then((imageId) => {
-      removedImage = imageId;
-      containerRemoved = true;
-    }).catch((error) => {
-      log.error(`Container remove failed for ${appId}: ${error.message}`);
-      const errorResponse = messageHelper.createErrorMessage(error.message || error, error.name, error.code);
-      if (res) {
-        res.write(serviceHelper.ensureString(errorResponse));
-        if (res.flush) res.flush();
-      }
-    });
-  }
-
-  if (containerRemoved) {
-    log.info(`Flux App ${appName} container removed`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `Flux App ${appName} container removed` }));
-      if (res.flush) res.flush();
-    }
-  } else {
-    log.warn(`WARNING: Container ${appId} may not have been fully removed. Network cleanup may fail.`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `WARNING: Container ${appId} may not have been fully removed. Network cleanup may fail.` }));
-      if (res.flush) res.flush();
-    }
-  }
-
-  // Cleanup ports
-  // eslint-disable-next-line no-use-before-define
-  await cleanupPorts(appSpecifications, appName, res, appName);
-
-  const volume = await volumeToRemove(appId, res, owesVolume);
-
-  // Unmount volume
-  await unmountVolume(appId, appName, res);
-
-  // Clean up data
-  await cleanupAppData(appId, appName, res);
-
-  // Clean up volume path
-  await cleanupVolumePath(volume.volumePath, appName, res, volume.conclusive);
-  await volumeService.removeUnfinishedVolume(appId);
-
-  // Remove image (only if container was successfully removed)
-  if (containerRemoved) {
-    log.info(`Removing Flux App ${appName} image...`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `Removing Flux App ${appName} image...` }));
-      if (res.flush) res.flush();
-    }
-
-    await imageReaper.reclaimImages([removedImage], { cause: 'uninstall', report: reportTo(res) });
-
-    log.info(`Flux App ${appName} image operations done`);
-    if (res) {
-      res.write(serviceHelper.ensureString({ status: `Flux App ${appName} image operations done` }));
-      if (res.flush) res.flush();
-    }
-  } else {
-    log.warn(`Skipping image removal for ${appId} because container removal failed`);
-  }
-
-  log.info(`Flux App ${appName} was successfully removed`);
-  if (res) {
-    res.write(serviceHelper.ensureString({ status: `Flux App ${appName} was successfuly removed` }));
-    if (res.flush) res.flush();
-  }
+  report(`Ports of ${entityName} denied`);
 }
 
 /**
@@ -889,36 +773,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
  * @returns {Promise<void>}
  */
 async function cleanupPorts(appSpecifications, appName, res, entityName) {
-  const portStatus = {
-    status: `Denying ${entityName} ports...`,
-  };
-  log.info(portStatus);
-  if (res) {
-    res.write(serviceHelper.ensureString(portStatus));
-    if (res.flush) res.flush();
-  }
-
-  const appPorts = appSpecifications.ports ?? (appSpecifications.port ? [appSpecifications.port] : []);
-  await fluxNetworkHelper.deleteAppPortRules(appPorts.map((port) => serviceHelper.ensureNumber(port)));
-
-  // The ports stop being the node's apps' whether or not it maps through UPnP; only a UPnP node unmaps them.
-  const isUPNP = upnpService.isUPNP();
-  // eslint-disable-next-line no-restricted-syntax
-  for (const port of appPorts) {
-    // eslint-disable-next-line no-await-in-loop
-    if (isUPNP) await portReconciler.release(serviceHelper.ensureNumber(port), `Flux_App_${appName}`);
-    // eslint-disable-next-line no-await-in-loop
-    else await portReconciler.forget(serviceHelper.ensureNumber(port));
-  }
-
-  const portStatus2 = {
-    status: `Ports of ${entityName} denied`,
-  };
-  log.info(portStatus2);
-  if (res) {
-    res.write(serviceHelper.ensureString(portStatus2));
-    if (res.flush) res.flush();
-  }
+  await releasePorts(portsOf(appSpecifications), appName, res, entityName);
 }
 
 /**
@@ -1508,6 +1363,108 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
 }
 
 /**
+ * What removeOrphanApp did.
+ */
+const OrphanOutcome = Object.freeze({
+  // The app's containers, network, folders and free ports are gone.
+  REMOVED: 'removed',
+  // The node holds the app: it is no orphan.
+  INSTALLED: 'installed',
+  // Another operation holds the app; the next sweep asks again.
+  BUSY: 'busy',
+});
+
+/**
+ * The host ports the node's installed apps and installs under way hold, or null
+ * when the installed apps cannot all be read.
+ * @returns {Promise<Set<number>|null>}
+ */
+async function portsHeld() {
+  try {
+    return new Set([...await portManager.getAllUsedPorts(), ...portClaims.claimedPorts()].map(Number));
+  } catch (error) {
+    log.warn(`The ports the installed apps hold could not be read, so an orphan's ports are kept: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Removes an app this node has containers of and does not hold: no installed
+ * app of that name. What goes is read from docker and the disk, never from a
+ * specification: every application container of the app (isAppContainer,
+ * appNameOfContainer), with its syncthing folder, its volume and data, and its
+ * image; the app's docker network; its placement record; and the host ports its
+ * containers publish that no installed app or install under way holds.
+ *
+ * Runs holding the app (operationRegistry), taken only while nothing else holds
+ * it, and asks the installed apps again once it does: an install writes the
+ * app's row before it makes a container, and a redeploy holds the app while its
+ * row is gone.
+ * @param {string} appName
+ * @param {object} [options]
+ * @param {boolean} [options.announce] Tell the network this node no longer holds
+ *   the app (fluxappremoved), before the teardown.
+ * @returns {Promise<string>} One of OrphanOutcome.
+ */
+async function removeOrphanApp(appName, { announce = false } = {}) {
+  if (operationRegistry.isHeld(appName)) return OrphanOutcome.BUSY;
+  return operationRegistry.submit(appName, 'remove', async () => {
+    const appsDatabase = dbHelper.databaseConnection().db(config.database.appslocal.database);
+    const installed = await dbHelper.findOneInDatabase(appsDatabase, localAppsInformation, { name: appName }, { projection: { _id: 0, name: 1 } });
+    if (installed) return OrphanOutcome.INSTALLED;
+
+    const containers = (await dockerService.dockerListContainers(true))
+      .filter((container) => dockerService.isAppContainer(container) && dockerService.appNameOfContainer(container) === appName)
+      .map((container) => container.Names[0].replace(/^\//, ''));
+    log.warn(`${appName} is not installed on this node; removing its containers ${containers.join(', ')}`);
+    fluxEventBus.publish('app:orphanFound', { name: appName, containers, announce });
+
+    if (announce) await announceRemoval(appName);
+
+    const held = await portsHeld();
+    const portsReleased = [];
+    const portsKept = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const appId of containers) {
+      // eslint-disable-next-line no-await-in-loop
+      const published = publishedPortsOf(await dockerService.dockerContainerInspect(appId).catch(() => null));
+      const free = held ? published.filter((port) => !held.has(port)) : [];
+      portsReleased.push(...free);
+      portsKept.push(...published.filter((port) => !free.includes(port)));
+      const monitoredName = dockerService.getBaseAppName(appId);
+      // eslint-disable-next-line no-await-in-loop
+      await hardUninstallContainer({
+        appName, appId, monitoredName, label: `orphan container ${appId}`, ports: free,
+      }, null, stopAppMonitoring, true, false);
+      // eslint-disable-next-line no-await-in-loop
+      await appsRuntimeState.remove(monitoredName);
+      if (onComponentRemoved) onComponentRemoved(monitoredName);
+    }
+
+    await dockerService.forceRemoveFluxAppDockerNetwork(appName)
+      .catch((error) => log.error(`The docker network of orphan ${appName} was not removed: ${error.message}`));
+    try {
+      await appPlacements.removePlacement(appName);
+    } catch (error) {
+      log.warn(`The placement record of orphan ${appName} was not removed: ${error.message}`);
+    }
+
+    fluxEventBus.publish('app:orphanRemoved', {
+      name: appName, containers, portsReleased, portsKept, announced: announce,
+    });
+    return OrphanOutcome.REMOVED;
+  }, { owner: 'orphan sweep' });
+}
+
+/**
+ * @param {object|null} info - dockerContainerInspect's answer, null when it could not be read
+ * @returns {number[]}
+ */
+function publishedPortsOf(info) {
+  return info ? dockerService.publishedHostPorts(info) : [];
+}
+
+/**
  * This node's share of a global removal: the removal the route makes when it
  * is sent neither force nor global.
  *
@@ -1597,6 +1554,8 @@ module.exports = {
   cleanupPorts,
   removeAppLocally,
   removeAppLocallyApi,
+  removeOrphanApp,
+  OrphanOutcome,
   removeHere,
   setOnComponentRemoved,
 };

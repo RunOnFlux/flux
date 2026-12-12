@@ -229,10 +229,9 @@ module.exports = {
   // startFluxFunctions, whose catch re-enters it.
   minimumNodeJsAllowedVersion: '24.14.1',
   minimumSyncthingAllowedVersion: '2.0.10',
-  // The Docker a node runs: the oldest release FluxOS supports. 28.0 rewrote
-  // Docker's networking rules and its patch releases fixed them; 28.1.1 is the
-  // oldest release the fleet runs in numbers.
-  minimumDockerAllowedVersion: '28.1.1',
+  // The Docker a node runs: the oldest release FluxOS supports, the oldest the
+  // fleet runs.
+  minimumDockerAllowedVersion: '29.3.1',
   // The MongoDB a node runs: the oldest release FluxOS supports. From 6.0 a
   // $group or $sort past the memory limit spills to disk rather than failing,
   // which the registry rebuild and the duplicate merges at boot rely on; the

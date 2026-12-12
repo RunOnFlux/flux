@@ -6,7 +6,9 @@ const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileg
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const { folderStates: folderStateMap } = require('../../ZelBack/src/services/utils/globalState');
-const { isContainerNotFound } = require('../../ZelBack/src/services/dockerService');
+const {
+  isContainerNotFound, isAppContainer, appNameOfContainer, publishedHostPorts, getBaseAppName,
+} = require('../../ZelBack/src/services/dockerService');
 const appController = require('../../ZelBack/src/services/appManagement/appController');
 
 // What fluxCommunicationMessagesSender.signBroadcast answers for a message this node signed.
@@ -2030,6 +2032,203 @@ describe('appUninstaller tests', () => {
           'the removal that finished first handed the announcement back to the one still running',
         ).to.be.true;
       });
+    });
+  });
+
+  describe('removing an orphan app', () => {
+    const container = (name, labels) => ({ Names: [`/${name}`], ...(labels ? { Labels: labels } : {}) });
+    const appLabels = (app, component) => ({
+      'runonflux.role': 'app', 'runonflux.app': app, 'runonflux.component': component, 'runonflux.owner': 'owner',
+    });
+    const bindings = (...ports) => ({
+      HostConfig: { PortBindings: Object.fromEntries(ports.map((port) => [`${port}/tcp`, [{ HostPort: String(port) }]])) },
+      Image: 'sha256:ran',
+    });
+
+    let docker;
+    let firewall;
+    let reconciler;
+    let usedPorts;
+    let claimed;
+    let runCommand;
+    let localRow;
+    let signStub;
+    let runtimeState;
+    let placements;
+
+    function buildUninstaller(containers, inspects = {}) {
+      docker = {
+        dockerListContainers: sinon.stub().resolves(containers),
+        dockerContainerInspect: sinon.stub().callsFake(async (id) => inspects[id] ?? bindings()),
+        isAppContainer,
+        appNameOfContainer,
+        publishedHostPorts,
+        getBaseAppName,
+        isContainerNotFound,
+        appDockerKill: sinon.stub().resolves(),
+        appDockerStop: sinon.stub().resolves(),
+        appDockerForceRemove: sinon.stub().resolves(),
+        appDockerRemove: sinon.stub().resolves(),
+        forceRemoveFluxAppDockerNetwork: sinon.stub().resolves(),
+        removeFluxAppDockerNetwork: sinon.stub().resolves(),
+        getAppIdentifier: sinon.stub().callsFake((id) => `flux${id}`),
+      };
+      firewall = {
+        deleteAppPortRules: sinon.stub().resolves({ failed: [], locked: false }),
+        getLocalSocketAddress: sinon.stub().resolves('10.0.0.3:16127'),
+      };
+      reconciler = { release: sinon.stub().resolves(true), forget: sinon.stub().resolves() };
+      usedPorts = sinon.stub().resolves([]);
+      claimed = sinon.stub().returns([]);
+      runCommand = sinon.stub().resolves({ error: null, stdout: '', stderr: '' });
+      localRow = sinon.stub().resolves(null);
+      signStub = sinon.stub().callsFake(async (data) => signedOf(data));
+      runtimeState = {
+        remove: sinon.stub().resolves(),
+        setRemovedByFluxOs: sinon.stub().resolves(),
+        setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
+      };
+      placements = { removePlacement: sinon.stub().resolves() };
+      return proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
+        './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
+        '../appManagement/appPlacements': placements,
+        '../appManagement/appsRuntimeState': runtimeState,
+        config: configStub,
+        '../messageHelper': messageHelperStub,
+        '../utils/volumeService': { getVolumeFilePath: sinon.stub().resolves({ path: null, conclusive: true }), removeUnfinishedVolume: sinon.stub().resolves() },
+        '../serviceHelper': {
+          ensureString: sinon.stub().returnsArg(0),
+          ensureNumber: sinon.stub().callsFake(Number),
+          runCommand,
+          delay: sinon.stub().resolves(),
+        },
+        '../dbHelper': {
+          databaseConnection: sinon.stub().returns({ db: sinon.stub().returns({}) }),
+          findOneInDatabase: localRow,
+        },
+        '../dockerService': docker,
+        '../../lib/log': logStub,
+        '../utils/appConstants': proxyquire('../../ZelBack/src/services/utils/appConstants', { config: configStub }),
+        './advancedWorkflows': { stopSyncthingApp: sinon.stub().resolves() },
+        '../upnpService': { isUPNP: sinon.stub().returns(false) },
+        '../portReconciler': reconciler,
+        '../appNetwork/portManager': { getAllUsedPorts: usedPorts },
+        '../appNetwork/portClaims': { claimedPorts: claimed },
+        '../fluxNetworkHelper': firewall,
+        '../fluxCommunicationMessagesSender': { signBroadcast: signStub, sendToAll: sinon.stub().resolves() },
+        '../appMessaging/messageStore': {
+          APP_STATE_EVENT_TYPES: { APPREMOVED: 'appremoved' },
+          storeAppStateEvent: sinon.stub().resolves(),
+          storeAppRemovedMessage: sinon.stub().resolves(true),
+        },
+        '../nodeConfirmationService': { canSendMessages: sinon.stub().returns(true) },
+        '../appManagement/appInspector': { stopAppMonitoring: sinon.stub() },
+      });
+    }
+
+    afterEach(() => operationRegistry.clear());
+
+    it('removes every container of the app, labelled or named, and nothing else', async () => {
+      const uninstaller = buildUninstaller([
+        container('fluxweb_orphan', appLabels('orphan', 'web')),
+        container('fluxdb_orphan'),
+        container('fluxweb_installedapp', appLabels('installedapp', 'web')),
+        container('fluxtool_orphan', { 'runonflux.role': 'volume' }),
+        container('postgres'),
+      ]);
+
+      const outcome = await uninstaller.removeOrphanApp('orphan');
+
+      expect(outcome).to.equal(uninstaller.OrphanOutcome.REMOVED);
+      expect(docker.appDockerForceRemove.args.map(([id]) => id)).to.deep.equal(['fluxweb_orphan', 'fluxdb_orphan']);
+    });
+
+    it("deletes each container's folder, the app's network and its placement record", async () => {
+      const uninstaller = buildUninstaller([container('fluxweb_orphan', appLabels('orphan', 'web')), container('fluxdb_orphan')]);
+
+      await uninstaller.removeOrphanApp('orphan');
+
+      const removedFolders = runCommand.args
+        .filter(([command, { params }]) => command === 'rm' && params[0] === '-rf')
+        .map(([, { params }]) => params[1]);
+      expect(removedFolders.map((folder) => folder.split('/').pop())).to.deep.equal(['fluxweb_orphan', 'fluxdb_orphan']);
+      sinon.assert.calledOnceWithExactly(docker.forceRemoveFluxAppDockerNetwork, 'orphan');
+      sinon.assert.calledOnceWithExactly(placements.removePlacement, 'orphan');
+      expect(runtimeState.remove.args.map(([id]) => id)).to.deep.equal(['web_orphan', 'db_orphan']);
+    });
+
+    it('takes down an app of one container named for the app alone', async () => {
+      const uninstaller = buildUninstaller([container('fluxorphan')]);
+
+      await uninstaller.removeOrphanApp('orphan');
+
+      sinon.assert.calledOnceWithExactly(docker.appDockerForceRemove, 'fluxorphan');
+    });
+
+    it('releases the host ports its containers publish that nothing installed holds', async () => {
+      const uninstaller = buildUninstaller(
+        [container('fluxweb_orphan', appLabels('orphan', 'web')), container('fluxdb_orphan', appLabels('orphan', 'db'))],
+        { fluxweb_orphan: bindings(31000, 31001), fluxdb_orphan: bindings(31002) },
+      );
+      usedPorts.resolves([31001]);
+      claimed.returns([31002]);
+
+      await uninstaller.removeOrphanApp('orphan');
+
+      expect(firewall.deleteAppPortRules.args.map(([ports]) => ports)).to.deep.equal([[31000], []]);
+      expect(reconciler.forget.args.map(([port]) => port)).to.deep.equal([31000]);
+    });
+
+    it('releases no port when the ports the installed apps hold cannot be read', async () => {
+      const uninstaller = buildUninstaller([container('fluxweb_orphan', appLabels('orphan', 'web'))], { fluxweb_orphan: bindings(31000) });
+      usedPorts.rejects(new Error('1 of 3 application specifications could not be read'));
+
+      const outcome = await uninstaller.removeOrphanApp('orphan');
+
+      expect(outcome).to.equal(uninstaller.OrphanOutcome.REMOVED);
+      expect(firewall.deleteAppPortRules.args.map(([ports]) => ports)).to.deep.equal([[]]);
+      sinon.assert.notCalled(reconciler.forget);
+    });
+
+    it('removes nothing of an app the node holds by the time it runs', async () => {
+      const uninstaller = buildUninstaller([container('fluxweb_orphan', appLabels('orphan', 'web'))]);
+      localRow.resolves({ name: 'orphan' });
+
+      const outcome = await uninstaller.removeOrphanApp('orphan');
+
+      expect(outcome).to.equal(uninstaller.OrphanOutcome.INSTALLED);
+      sinon.assert.notCalled(docker.appDockerForceRemove);
+    });
+
+    it('removes nothing of an app another operation holds', async () => {
+      const uninstaller = buildUninstaller([container('fluxweb_orphan', appLabels('orphan', 'web'))]);
+      const install = Promise.withResolvers();
+      const installing = operationRegistry.submit('orphan', 'install', () => install.promise);
+
+      const outcome = await uninstaller.removeOrphanApp('orphan');
+      install.resolve();
+      await installing;
+
+      expect(outcome).to.equal(uninstaller.OrphanOutcome.BUSY);
+      sinon.assert.notCalled(docker.appDockerForceRemove);
+    });
+
+    it('tells the network the node no longer holds the app when asked to', async () => {
+      const uninstaller = buildUninstaller([container('fluxweb_orphan', appLabels('orphan', 'web'))]);
+
+      await uninstaller.removeOrphanApp('orphan', { announce: true });
+
+      sinon.assert.calledOnceWithMatch(signStub, { type: 'fluxappremoved', apps: ['orphan'] });
+    });
+
+    it('tells the network nothing when not asked to', async () => {
+      const uninstaller = buildUninstaller([container('fluxweb_orphan', appLabels('orphan', 'web'))]);
+
+      await uninstaller.removeOrphanApp('orphan');
+
+      // the canary: the removal ran
+      sinon.assert.calledOnce(docker.appDockerForceRemove);
+      sinon.assert.notCalled(signStub);
     });
   });
 
