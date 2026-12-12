@@ -96,7 +96,7 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
     this.timeout(120000);
     if (node) {
       await restoreStartConfig(node.container).catch(() => {});
-      await pool.switchAllOff();
+      await pool.stopAndSwitchOff();
     }
     await env?.teardown();
   });

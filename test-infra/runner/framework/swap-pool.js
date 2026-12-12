@@ -5,7 +5,7 @@
  * runs alone on its host, with E2E_HOST_KERNEL=1.
  */
 import { readFileSync } from 'node:fs';
-import { execInContainer } from './container.js';
+import { execInContainer, crashFluxos } from './container.js';
 import { REGISTRY_REPO_HOST } from './subnet-config.js';
 
 export const POOL = '/dat/app-swap';
@@ -72,8 +72,13 @@ export function swapPool(client) {
     removed(afterId, pred = () => true, timeout = 120000) {
       return client.waitForEvent('appSwapPool:chunkRemoved', pred, timeout, { afterId });
     },
-    /** Every pool chunk switched off: a chunk left on holds the node's loop device on the host. */
-    async switchAllOff() {
+    /**
+     * FluxOS stopped, then every pool chunk switched off: a chunk left on is a swap
+     * area of the host's kernel, and holds the node's /dat image after teardown.
+     * Stopped first, as any reconcile switches every chunk on disk back on.
+     */
+    async stopAndSwitchOff() {
+      await crashFluxos(client.container, { hold: true }).catch(() => {});
       await sh(`for f in ${POOL}/chunk-*.swap; do swapoff "$f" 2>/dev/null; done; true`);
     },
   };
