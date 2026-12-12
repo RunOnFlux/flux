@@ -192,6 +192,10 @@ export function nodeClient(nodeNum) {
 
       for (const name of [
         'block:processed',
+        // the app swap pool covering a need, and a chunk it no longer needs gone or kept
+        'appSwapPool:covered',
+        'appSwapPool:chunkRemoved',
+        'appSwapPool:chunkKept',
         'masterSlave:started',
         'masterSlave:operatorStartSettled',
         'stream:gap',
