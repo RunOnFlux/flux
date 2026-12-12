@@ -41,7 +41,8 @@ function callerStack() {
   Error.stackTraceLimit = 40;
   Error.captureStackTrace(holder, callerStack);
   Error.stackTraceLimit = stackTraceLimit;
-  return holder.stack.split('\n').slice(3)
+  // past the error's own line and the guard's frame: the first is who asked
+  return holder.stack.split('\n').slice(2)
     .map((line) => line.trim().replace(/^at /, ''))
     .filter((frame) => !frame.startsWith('node:'));
 }
