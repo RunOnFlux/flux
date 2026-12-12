@@ -19,6 +19,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const generalService = require('../generalService');
+const upnpd = require('../upnpd');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
 
 // A declined update is tried again after 1, 2, 4 ... blocks, at most this many.
@@ -86,8 +87,10 @@ async function prepare(appName, update) {
   updates.set(appName, { ...update, state: 'preparing' });
   let outcome;
   try {
-    // An update is decided against a registry that has the chain's tip.
-    outcome = await generalService.checkSynced() === true
+    // An update is decided against a registry that has the chain's tip, and switched only once
+    // the node knows whether it maps its ports through UPnP: the install that brings the app back
+    // waits for that, and the app would be down while it did.
+    outcome = upnpd.upnpKnown() && await generalService.checkSynced() === true
       ? await advancedWorkflows().applyAppUpdate(appName, { prepareOnly: true })
       : { kind: 'deferred' };
   } catch (error) {
