@@ -321,13 +321,22 @@ describe('folderGeneration tests', () => {
       expect(asked('/apps/foldergeneration')).to.deep.equal([]);
     });
 
-    it('takes the app over from outside its generation once it has reset holding it', async () => {
+    it('takes the app over from outside its generation once it has reset holding it, while no member answers holding it', async () => {
       build();
       stored = gen(2, OLD, [OLD]);
       resetIn = { n: 2, by: OLD };
 
       expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(true);
       expect(stored).to.deep.include({ n: 3, by: SELF });
+    });
+
+    it('does not take the app over from outside its generation while a member answers holding it', async () => {
+      build({ held: { [LATE]: { verdict: VERIFIED, answer: { generation: { game: { n: 2, by: OLD } }, reset: {} } } } });
+      stored = gen(2, OLD, [OLD, LATE]);
+      resetIn = { n: 2, by: OLD };
+
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
+      expect(s.runtime.setGeneration.called).to.equal(false);
     });
 
     it('does not take the app over before it has pulled everything announced to it', async () => {
