@@ -825,6 +825,10 @@ describe('explorerService tests', () => {
           sinon.assert.calledOnce(dbHelper.replaceOneInDatabase);
         });
 
+        beforeEach(() => {
+          sinon.stub(advancedWorkflows, 'reinstallOldApplications');
+        });
+
         // The query a block at the tip makes for the payments recorded since the last one.
         const unresolvedQuery = sinon.match({ message: false, replaced: { $exists: false }, notOnChain: { $ne: true } });
         const tipBlock = (height, hash, previousblockhash) => ({ ...blockAt(height, hash, previousblockhash), confirmations: 1 });
@@ -889,20 +893,23 @@ describe('explorerService tests', () => {
         });
 
         it('is requested again after a reorganisation replaces its block', async () => {
-          chain[base] = blockAt(base, 'a100', 'a099');
-          chain[base + 1] = paymentBlock(base + 1, 'a101', 'a100', 'paymentA');
+          const requests = requestedRanges();
+          chain[base] = tipBlock(base, 'a100', 'a099');
+          chain[base + 1] = { ...paymentBlock(base + 1, 'a101', 'a100', 'paymentA'), confirmations: 1 };
           await explorerService.processBlock(base, true);
+          await requests.until(1);
           await explorerService.processBlock(base + 1, true);
+          await requests.until(2);
           chain[base + 2] = blockAt(base + 2, 'b102', 'b101');
           getBlockHashStub.callsFake(async ({ params }) => ({ status: 'success', data: { [base]: 'a100', [base + 1]: 'b101' }[params.index] }));
           getBlockHeaderStub.resolves({ status: 'success', data: { previousblockhash: 'a100' } });
           await explorerService.processBlock(base + 2, true);
           chain[base + 1] = tipBlock(base + 1, 'b101', 'a100');
-          const requests = requestedRanges();
 
           await explorerService.processBlock(base + 1, true);
 
-          expect(await requests.until(1)).to.deep.equal([{ $gt: base - 1, $lte: base + 1 }]);
+          expect(await requests.until(3)).to.deep.equal([
+            { $gt: base - 1, $lte: base }, { $gt: base, $lte: base + 1 }, { $gt: base, $lte: base + 1 }]);
         });
 
         it('is left to hash sync when more than 500 blocks reach the tip at once', async () => {
