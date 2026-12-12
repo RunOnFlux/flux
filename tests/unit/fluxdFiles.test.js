@@ -186,6 +186,20 @@ describe('fluxdFiles tests', () => {
       expect(order.filter((p) => folders.includes(p.slice(0, -1)))).to.eql(['determ_zelnodes/', 'chainstate/', 'blocks/']);
     });
 
+    it('archives a folder kept elsewhere under its name, and not the one beside the chain', async () => {
+      const base = await chain();
+      await fs.writeFile(path.join(base, 'determ_zelnodes', 'CURRENT'), 'beside the chain');
+      const other = path.join(dir, 'export');
+      await fs.mkdir(path.join(other, 'determ_zelnodes'), { recursive: true });
+      await fs.writeFile(path.join(other, 'determ_zelnodes', 'CURRENT'), 'written for an earlier release');
+      const chunks = [];
+      const given = [{ name: 'determ_zelnodes', base: other }, 'chainstate', 'blocks'];
+      for await (const chunk of fluxdFiles.chainTar(base, given, uid)) chunks.push(chunk);
+      const found = await entries(Buffer.concat(chunks));
+      expect(found['determ_zelnodes/CURRENT'].toString()).to.equal('written for an earlier release');
+      expect(found).to.have.property('chainstate/CURRENT');
+    });
+
     it('leaves out a link to a file, and a link to a directory, and logs each', async () => {
       const base = await chain();
       await fs.symlink(ROOTS_FILE, path.join(base, 'blocks', 'passwd'));
