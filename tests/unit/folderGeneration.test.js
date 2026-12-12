@@ -95,7 +95,7 @@ describe('folderGeneration tests', () => {
         return { error: null, stdout: '' };
       }),
       bus: {
-        publish: sinon.stub(), count: sinon.stub(), checkpoint: sinon.stub().resolves(), Checkpoint: { GENERATION_BEFORE_ASKS: 'beforeAsks', GENERATION_BEFORE_TAKE: 'beforeTake' },
+        publish: sinon.stub(), count: sinon.stub(), checkpoint: sinon.stub().resolves(), Checkpoint: { GENERATION_BEFORE_ASKS: 'beforeAsks', GENERATION_BEFORE_TAKE: 'beforeTake', GENERATION_BEFORE_ADMIT: 'beforeAdmit' },
       },
     };
     mod = proxyquire('../../ZelBack/src/services/appLifecycle/folderGeneration', {

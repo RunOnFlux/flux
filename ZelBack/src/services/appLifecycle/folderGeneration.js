@@ -569,6 +569,8 @@ async function generationPass(appName, members, localSocketAddr) {
     if (order > 0) continue;
     if (order === 0 && compare(answer.ready?.[appName] ?? null, generation) === 0) {
       // eslint-disable-next-line no-await-in-loop
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GENERATION_BEFORE_ADMIT, appName);
+      // eslint-disable-next-line no-await-in-loop
       generation = await locked(appName, async () => {
         const held = await appsRuntimeState.generationOf(appName);
         if (compare(held, generation) !== 0 || admits(held, holder)) return held;

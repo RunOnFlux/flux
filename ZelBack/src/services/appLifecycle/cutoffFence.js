@@ -107,6 +107,7 @@ async function runsHere(identifier) {
  * @param {Array<{identifier: string, appId: string}>} members
  */
 async function fenceApp(appName, members) {
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.FENCE_BEFORE_APPLY, appName);
   const unpaused = [];
   // eslint-disable-next-line no-restricted-syntax
   for (const { appId } of members) {
