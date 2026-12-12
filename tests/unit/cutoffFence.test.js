@@ -35,7 +35,9 @@ describe('cutoffFence tests', () => {
         dockerActual: sinon.stub().callsFake(async (identifier) => ({ running: runningHere.includes(identifier) })),
       },
       role: { isPrimary: sinon.stub().returns(false) },
-      bus: { publish: sinon.stub(), count: sinon.stub() },
+      bus: {
+        publish: sinon.stub(), count: sinon.stub(), checkpoint: sinon.stub().resolves(), Checkpoint: { FENCE_BEFORE_APPLY: 'fence:beforeApply' },
+      },
       exclusion: { resetFolders: sinon.stub().callsFake(async (name) => { calls.push(['reset', name]); return true; }) },
     };
     fence = proxyquire('../../ZelBack/src/services/appLifecycle/cutoffFence', {
