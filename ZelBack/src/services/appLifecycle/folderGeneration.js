@@ -233,9 +233,11 @@ async function openingHere(appName, localSocketAddr) {
  * @param {Array<{identifier: string, appId: string}>} members Every g: component of the app.
  * @param {string[]} freed The holders counted free by their silence.
  * @param {string} localSocketAddr
+ * @param {object} [opts]
+ * @param {string} [opts.decision] The election's decision the take-over carries out.
  * @returns {Promise<boolean>} Whether this node may start the app.
  */
-async function openGeneration(appName, members, freed, localSocketAddr) {
+async function openGeneration(appName, members, freed, localSocketAddr, { decision } = {}) {
   const own = normalizeSocketAddress(localSocketAddr);
   let generation;
   try {
@@ -262,7 +264,9 @@ async function openGeneration(appName, members, freed, localSocketAddr) {
         n: (held?.n ?? 0) + 1,
         by: own,
         members: [own],
-        opening: { previous: idOf(held), freed: freed.map(normalizeSocketAddress), sequences: {} },
+        opening: {
+          previous: idOf(held), freed: freed.map(normalizeSocketAddress), sequences: {}, ...(decision ? { decision } : {}),
+        },
       };
       await appsRuntimeState.setGeneration(appName, opened);
       await shareOnlyWith(members, []);

@@ -3092,6 +3092,20 @@ describe('advancedWorkflows tests', () => {
       expect(serviceHelperStub.called, 'FDM asked').to.equal(false);
     });
 
+    it('counts the decision a generation was opened for once its start begins on a later pass', async () => {
+      const appName = 'openingdecisionapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      sinon.stub(log, 'info');
+      folderGeneration.openingHere.resolves(true);
+      sinon.stub(appsRuntimeState, 'generationOf').resolves({ n: 2, by: '192.168.1.5:16127', members: ['192.168.1.5:16127'], opening: { decision: 'primaryResumed' } });
+      const counted = sinon.spy(fluxEventBus, 'count');
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+
+      await runPass();
+
+      sinon.assert.calledWith(counted, 'masterSlave:decision', appName, 'primaryResumed');
+    });
+
     it('starts nothing yet on a generation it opened that it does not yet hold what its holders held', async () => {
       const appName = 'openingunsyncedapp';
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
