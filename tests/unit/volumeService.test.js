@@ -832,45 +832,45 @@ describe('volumeService tests', () => {
 
     describe('checkResize', () => {
       it('takes the size it has', async () => {
-        expect(await volumeService.checkResize('fluxweb_app', 5)).to.deep.equal({ fits: true, reason: null });
+        expect(await volumeService.checkResize('fluxweb_app', 5)).to.deep.equal({ fits: true, refusal: null });
       });
 
       it('grows onto a disk with room for it and the system reserve', async () => {
-        expect(await volumeService.checkResize('fluxweb_app', 50)).to.deep.equal({ fits: true, reason: null });
+        expect(await volumeService.checkResize('fluxweb_app', 50)).to.deep.equal({ fits: true, refusal: null });
       });
 
       it('does not grow onto a disk without room for it and the system reserve', async () => {
-        const { fits, reason } = await volumeService.checkResize('fluxweb_app', 90);
+        const { fits, refusal } = await volumeService.checkResize('fluxweb_app', 90);
 
         expect(fits).to.equal(false);
-        expect(reason).to.match(/has 100\.0 GB free, too little to grow it to 90 GB/);
+        expect(refusal).to.match(/has 100\.0 GB free, too little to grow it to 90 GB/);
       });
 
       it('shrinks to a size that holds what it holds, with headroom', async () => {
-        expect(await volumeService.checkResize('fluxweb_app', 2)).to.deep.equal({ fits: true, reason: null });
+        expect(await volumeService.checkResize('fluxweb_app', 2)).to.deep.equal({ fits: true, refusal: null });
       });
 
       it('does not shrink to a size that does not hold what it holds with headroom', async () => {
-        const { fits, reason } = await volumeService.checkResize('fluxweb_app', 1);
+        const { fits, refusal } = await volumeService.checkResize('fluxweb_app', 1);
 
         expect(fits).to.equal(false);
-        expect(reason).to.equal('the volume of fluxweb_app holds 1.0 GB, more than fits in 1 GB');
+        expect(refusal).to.equal('the volume of fluxweb_app holds 1.0 GB, more than fits in 1 GB');
       });
 
       it('does not shrink a volume that is not mounted, as what it holds cannot be measured', async () => {
         fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves('');
 
-        const { fits, reason } = await volumeService.checkResize('fluxweb_app', 2);
+        const { fits, refusal } = await volumeService.checkResize('fluxweb_app', 2);
 
         expect(fits).to.equal(false);
-        expect(reason).to.match(/is not mounted/);
+        expect(refusal).to.match(/is not mounted/);
       });
 
       it('does not resize a volume it cannot find', async () => {
         appsRuntimeStateStub.getVolumeImage.resolves(null);
         fsStub.promises.access.rejects(enoent());
 
-        expect(await volumeService.checkResize('fluxweb_app', 10)).to.deep.equal({ fits: false, reason: 'the volume of fluxweb_app could not be found' });
+        expect(await volumeService.checkResize('fluxweb_app', 10)).to.deep.equal({ fits: false, refusal: 'the volume of fluxweb_app could not be found' });
       });
     });
 
