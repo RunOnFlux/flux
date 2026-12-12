@@ -378,10 +378,10 @@ const told = new Map();
  * One election pass of the app's generation, on a node whose election runs.
  *
  * A node outside its own generation stops the g: components it runs and resets
- * its folders. The primary hands its generation to each holder it does not admit
- * that holds it or an older one, admits one that reset holding it, and hands the
- * list to every member that does not yet hold it. Only the primary hands it out:
- * a generation whose opener gave it up is never spread.
+ * its folders. The generation's writer - the primary, running or stopped by its
+ * owner, whose folder sends - hands its generation to each holder it does not
+ * admit that holds it or an older one, admits one that reset holding it, and
+ * hands the list to every member that does not yet hold it.
  * @param {string} appName
  * @param {Array<{identifier: string, appId: string, free?: boolean}>} members
  * @param {string} localSocketAddr
@@ -413,8 +413,12 @@ async function generationPass(appName, members, localSocketAddr) {
     return;
   }
 
-  const primary = members.some(({ identifier }) => primaryRole.isPrimary(identifier));
-  if (!primary) return;
+  // The generation's writer admits: the primary, running or stopped by its owner,
+  // whose folder still sends.
+  const writer = members.some(({ identifier }) => primaryRole.isPrimary(identifier))
+    || (await Promise.all(members.map(({ appId }) => syncthingFolderWrites.folderConfig(appId).catch(() => null))))
+      .some((folder) => folder?.type === 'sendreceive');
+  if (!writer) return;
   const locations = await registryManager.appLocation(appName).catch(() => []);
   const outside = locations.map((location) => normalizeSocketAddress(location.ip))
     .filter((ip) => ip && !socketAddressesMatch(ip, own) && !admits(generation, ip));
