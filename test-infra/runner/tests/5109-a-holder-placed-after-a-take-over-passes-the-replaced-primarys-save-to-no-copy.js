@@ -5,15 +5,17 @@
  * the replaced primary's to the copies in the generation, and comes in only through
  * a reset.
  *
- * Four nodes: B the primary, A and C its standbys, D started once the take-over is
- * done. B's FluxOS stops and stays down while its app and syncthing run on; its
- * syncthing is cut off from A, and A's connections to it close. A opens a generation
- * C joins, and starts. B saves, and its FluxOS comes back with the generation held
- * away from it: B holds none, so it shares with every holder that holds none. D is
- * started and placed, the generation held away from it too: it holds none, and
- * receives B's save. A and C do not admit D, so the save goes no further. D then
- * takes the generation A hands it, resets and is admitted, and holds A's copy. B, once it takes the generation, stops,
- * resets and is admitted.
+ * Four nodes: B the primary, A and C its standbys, and D, whose spawner is held from
+ * placing the app until the take-over is done. D is booted with the fleet so the
+ * ring keeps A's peer set once B is gone: a standby whose own peer set has collapsed
+ * starts nothing. B's FluxOS stops and stays down while its app and syncthing run
+ * on; its syncthing is cut off from A, and A's connections to it close. A opens a
+ * generation C joins, and starts. B saves, and its FluxOS comes back with the
+ * generation held away from it: B holds none, so it shares with every holder that
+ * holds none. D's spawner then places the app, the generation held away from D too:
+ * D holds none, and receives B's save. A and C do not admit D, so the save goes no
+ * further. D then takes the generation A hands it, resets and is admitted, and holds
+ * A's copy. B, once it takes the generation, stops, resets and is admitted.
  */
 import {
   describe, it, before,
@@ -25,7 +27,6 @@ import {
 import { clearMaster, electMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp, waitForFolderTakenOn } from '../framework/wait.js';
 import { isDaemonUp, readPath, scanFolder } from '../framework/syncthing-real.js';
-import { installOnNodes } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
@@ -34,6 +35,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const TAKEOVER_MS = 4 * 60 * 1000;
 const BEFORE_TAKE = 'generation:beforeTake';
+const BEFORE_INSTALL = 'spawner:beforeInstall';
 const D = 3;
 
 describe('a holder placed after a take-over passes the replaced primary\'s save to no copy', function () {
@@ -51,11 +53,18 @@ describe('a holder placed after a take-over passes the replaced primary\'s save 
   before(async function () {
     this.timeout(900000);
     fleet = await placeSilentPrimaryApp({
-      hookCtx: this, appName, sigtermExpiryS: 30, thirdHolder: true, instances: 4, env: { nodes: 4, deferredNodes: 1 },
+      hookCtx: this,
+      appName,
+      sigtermExpiryS: 30,
+      thirdHolder: true,
+      instances: 4,
+      env: { nodes: 4, nodeConfigOverrides: { [D]: { testCheckpointsHeldAtStart: [BEFORE_INSTALL, BEFORE_TAKE] } } },
     });
+    await waitFor(() => isDaemonUp(client(D)), { timeout: 180000, interval: 3000, label: 'syncthing daemon up on the node placed later' });
   });
 
   afterTeardown(async function () {
+    await client(D)?.releaseAllCheckpoints().catch(() => {});
     fleet?.stop();
     if (cut) await restoreSyncthing(fleet.env, B, [A]).catch(() => {});
     if (held) await releaseFluxos(client(B).container).catch(() => {});
@@ -91,13 +100,9 @@ describe('a holder placed after a take-over passes the replaced primary\'s save 
     await releaseFluxos(client(B).container);
     held = false;
 
-    await fleet.env.startNode(D);
-    await client(D).holdCheckpoint(BEFORE_TAKE);
-    await fleet.env.startDiscovery([D]);
-    await waitFor(() => isDaemonUp(client(D)), { timeout: 180000, interval: 3000, label: 'syncthing daemon up on the node placed later' });
     const lateFrom = client(D).getLastEventId();
-    await installOnNodes(fleet.env, fleet.app, [D]);
-    await waitForFolderTakenOn(client(D), fleet.identifier, 180000, { afterId: lateFrom });
+    await client(D).releaseCheckpoint(BEFORE_INSTALL);
+    await waitForFolderTakenOn(client(D), fleet.identifier, 300000, { afterId: lateFrom });
     await waitFor(async () => (await readPath(client(D), saved)) === 'replaced\n', {
       timeout: 240000, interval: 3000, label: 'the replaced primary\'s save on the holder placed later',
     });

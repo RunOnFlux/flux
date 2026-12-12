@@ -16,15 +16,16 @@
  * the component is about to run, A's copy holds the save. Started without it, A
  * would be given it later by C, inside the world it runs.
  *
- * Once B's FluxOS is back, B is handed the generation, stops, resets and is
- * admitted; what it saved after the take-over reaches neither copy.
+ * FDM names no primary throughout, so nothing but the generation stops B: once
+ * B's FluxOS is back, A hands it the generation, and B, outside it, stops, resets
+ * and is admitted; what it saved after the take-over reaches neither copy.
  */
 import {
   describe, it, before, afterEach,
 } from 'mocha';
 import { expect } from 'chai';
 import { execInContainer, crashFluxos, releaseFluxos } from '../framework/container.js';
-import { clearMaster, electMaster, resetFdm } from '../framework/fdm-control.js';
+import { clearMaster, resetFdm } from '../framework/fdm-control.js';
 import { waitFor, waitForUp } from '../framework/wait.js';
 import { readPath, scanFolder } from '../framework/syncthing-real.js';
 import { dbClient } from '../framework/db-client.js';
@@ -105,7 +106,6 @@ describe('a save reaching a holder during a take-over is in the new primary befo
 
     await client(A).releaseCheckpoint(BEFORE_RUN, fleet.identifier);
     await waitForUp(client(A), appName, 'the new primary runs the app', { timeout: TAKEOVER_MS, interval: 3000 });
-    await electMaster(appName, client(A).ip);
   });
 
   it('gets nothing the replaced primary saves after the take-over to either copy, and lets it back once it reset', async function () {
