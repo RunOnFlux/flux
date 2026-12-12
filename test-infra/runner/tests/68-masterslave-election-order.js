@@ -618,8 +618,16 @@ describe('primary election under a divergent placement order', function () {
     const filled = await execInContainer(env.clients[target].container,
       `sh -c 'mkdir -p /mnt/appdata/flux-apps/${folder}/appdata && printf held > /mnt/appdata/flux-apps/${folder}/appdata/held-data'`);
     expect(filled.exitCode, `fixture: the target's copy could not be filled: ${filled.output}`).to.equal(0);
-    const emptied = env.clients[target].getEventBuffer().filter((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp).pop();
-    if (emptied) await env.clients[target].waitForEvent('syncthing:folderReady', (d) => d.folder === folder, 240000, { afterId: emptied.id });
+    if ((await dbClient(target + 1).folderGeneration(fdmApp)).readyIn !== null) {
+      // Events arrive in order: the copy is ready once the last emptying seen is
+      // followed by its folder turning ready.
+      await waitFor(async () => {
+        const events = env.clients[target].getEventBuffer();
+        const emptied = events.filter((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp).pop();
+        return !!emptied && events.some((e) => e.id > emptied.id && e.event === 'syncthing:folderReady' && e.data?.folder === folder)
+          && (await getFolderConfig(subnet.nodeIp(target + 1), folder))?.type === 'receiveonly';
+      }, { timeout: 240000, interval: 2000, label: 'the emptied target\'s folder taken back receiving and ready' });
+    }
     const targetIp = subnet.nodeIp(target + 1);
     const client = env.clients[target];
     expect((await getFolderConfig(targetIp, folder))?.type, 'fixture: the stood-down holder\'s folder receives').to.equal('receiveonly');
