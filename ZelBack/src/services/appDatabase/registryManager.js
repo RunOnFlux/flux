@@ -1893,6 +1893,24 @@ async function isGoverningAppMessage(appName, hash) {
  *   reason: ('applied'|'notGoverning'|'notInForce'|'alreadyHeld'), governingHash: (string|null), atHeight: number}>}
  *   Rejects when a read or the write fails: the caller decides what an unwritten registry row costs it.
  */
+// Told the name of each app whose specification in force was written, and once after a
+// rebuild of the registry has swapped it in.
+let onSpecApplied = null;
+let onRegistryRebuilt = null;
+
+/**
+ * @param {{specApplied?: function(string): *, registryRebuilt?: function(): *}} hooks
+ */
+function setRegistryHooks({ specApplied = null, registryRebuilt = null } = {}) {
+  onSpecApplied = specApplied;
+  onRegistryRebuilt = registryRebuilt;
+}
+
+function tell(hook, ...args) {
+  if (!hook) return;
+  Promise.resolve().then(() => hook(...args)).catch((error) => log.error(`registryManager - a registry hook failed: ${error.message}`));
+}
+
 async function storeAppSpecificationInForce(appSpecs) {
   return withRegistryWrite(async () => {
     const decide = (reason, governingHash, atHeight) => {
@@ -1917,6 +1935,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });
+    tell(onSpecApplied, appSpecs.name);
     return decide('applied', governingHash, currentHeight);
   });
 }
@@ -1953,6 +1972,7 @@ async function rebuildRegistry() {
   );
 
   log.info('Reindexing of global application list finished.');
+  tell(onRegistryRebuilt);
 
   appsToRemove.forEach((appName) => {
     log.warn(`Application ${appName} is expired, removing`);
@@ -2535,6 +2555,7 @@ async function shuttingDownNodes() {
 }
 
 module.exports = {
+  setRegistryHooks,
   HASH_RECONSTRUCTION_BATCH,
   appsListedAt,
   shuttingDownNodes,
