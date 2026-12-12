@@ -1,20 +1,20 @@
 /*
- * A node fluxd does not confirm keeps no app locations, and its apps are removed for
- * it. Boot's deadline has nothing to keep for it, so it does not hold the node out of
- * service, and a hold it set already lifts once fluxd stops confirming the node.
- * Held, such a node could never be confirmed again: an unconfirmed node has no peers,
- * so its app database is never ready by the deadline, and fluxbench signs no
- * confirmation for a node out of service.
+ * A node whose app database is not ready by boot's deadline is not held out of
+ * service. Its apps are removed, as their locations lapse before it could announce
+ * them, and the node serves on: fluxbench gets its login phrase, so its benchmark
+ * passes and it goes on confirming. Held, a confirmed node could not confirm again,
+ * and an unconfirmed one has no peers to build its database from.
  *
- * The holder runs an app, then FluxOS is killed and held, the app's container
- * stopped, and the holder started again with a short deadline, no block fallback,
- * no discovery of its own and every other node refused at its API port: nothing can
- * make its app database ready. Started expired, boot removes its app and the
- * deadline passes with no hold. Started confirmed, the deadline holds it; once fluxd
- * says it has expired, the hold lifts.
+ * The holder runs an app, then FluxOS is killed and held and started again with a
+ * short deadline, no block fallback, no discovery of its own and every other node
+ * refused at its API port: nothing can make its app database ready. Started
+ * confirmed, boot removes its app at the deadline. Started expired, with no app
+ * left, boot decides at once that the node may run none. Neither start is held.
  *
- * The canaries: the app database is still not ready when each deadline passes, and
- * the confirmed start is held at its deadline.
+ * The daemon stub's scheduled confirmations do not ask for the benchmark, so the
+ * login phrase fluxbench asks for stands for the confirmation.
+ *
+ * The canary: the app database is still not ready when each deadline passes.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -40,7 +40,7 @@ const PAST_DEADLINE_MS = BOOT_DEADLINE_MS + 20000;
 const START_PATCH = { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, fluxapps: { appSyncFallbackMinutes: 60 } };
 const BOOT_HOLD = /^boot did not meet/;
 
-describe('a node fluxd does not confirm is not held out of service by boot\'s deadline', function () {
+describe('a node whose app database is not ready by boot\'s deadline', function () {
   let env;
   dumpLogsOnFailure(() => env);
   const appName = `e2eunconf${Date.now()}`;
@@ -111,23 +111,15 @@ describe('a node fluxd does not confirm is not held out of service by boot\'s de
     await env?.teardown();
   });
 
-  describe('started expired', function () {
+  describe('started confirmed', function () {
     let start;
 
     before(async function () {
       this.timeout(300000);
-      await setNodeStatus(holder.ip, 'EXPIRED');
       start = await restartPeerless({ stopApp: true });
     });
 
-    it('decides to remove every app, and removes them', async function () {
-      this.timeout(180000);
-      const settled = await holder.waitForEvent('boot:settled', () => true, 120000, { afterId: start.anchor });
-      expect(settled.data.decision).to.equal('notConfirmed');
-      await holder.waitForEvent('app:removed', (d) => d.name === appName, 120000, { afterId: start.anchor });
-    });
-
-    it('is not held out of service when its deadline passes with its app database not ready', async function () {
+    it('is not held out of service when its deadline passes', async function () {
       this.timeout(PAST_DEADLINE_MS + 60000);
       await assertNoEvent(holder, 'dos:changed', (d) => BOOT_HOLD.test(d?.dosMessage ?? ''),
         Math.max(1000, start.releasedAt + PAST_DEADLINE_MS - Date.now()), { afterId: start.anchor });
@@ -135,34 +127,44 @@ describe('a node fluxd does not confirm is not held out of service by boot\'s de
       const { data: dos } = await holder.getDOSState();
       expect(dos.dosMessage ?? '', 'held out of service by boot').to.not.match(BOOT_HOLD);
     });
+
+    it('removes its apps at the deadline, and settles', async function () {
+      this.timeout(180000);
+      const settled = await holder.waitForEvent('boot:settled', () => true, 120000, { afterId: start.anchor });
+      expect(settled.data.decision).to.equal('appsUndecided');
+      await holder.waitForEvent('app:removed', (d) => d.name === appName, 120000, { afterId: start.anchor });
+    });
+
+    it('gives fluxbench its login phrase', async function () {
+      this.timeout(60000);
+      const phrase = await holder.request('GET', '/id/loginphrase');
+      expect(phrase.status).to.equal(200);
+      expect(phrase.data?.status, JSON.stringify(phrase.data)).to.equal('success');
+    });
   });
 
-  describe('started confirmed, then expired', function () {
+  describe('started expired', function () {
     let start;
 
     before(async function () {
       this.timeout(300000);
-      await clearNodeStatus(holder.ip);
+      await setNodeStatus(holder.ip, 'EXPIRED');
       start = await restartPeerless({ stopApp: false });
     });
 
-    it('is held out of service when its deadline passes with its app database not ready', async function () {
-      this.timeout(PAST_DEADLINE_MS + 60000);
-      await holder.waitForEvent('dos:changed', (d) => BOOT_HOLD.test(d?.dosMessage ?? ''),
-        Math.max(1000, start.releasedAt + PAST_DEADLINE_MS - Date.now()), { afterId: start.anchor });
-      expect(await dbReady(), 'fixture: the app database became ready').to.equal(false);
+    it('decides it may run no app', async function () {
+      this.timeout(180000);
+      const settled = await holder.waitForEvent('boot:settled', () => true, 120000, { afterId: start.anchor });
+      expect(settled.data.decision).to.equal('notConfirmed');
     });
 
-    it('is no longer held once fluxd says it has expired', async function () {
-      this.timeout(180000);
-      const anchor = holder.getLastEventId();
-      await setNodeStatus(holder.ip, 'EXPIRED');
-      await holder.waitForEvent('confirmation:changed', (d) => d.confirmed === false, 90000, { afterId: anchor });
-      await waitFor(async () => {
-        const { data: dos } = await holder.getDOSState();
-        return !BOOT_HOLD.test(dos.dosMessage ?? '');
-      }, { timeout: 60000, interval: 2000, label: 'boot\'s hold lifted' });
-      expect(await dbReady(), 'fixture: the app database became ready').to.equal(false);
+    it('is not held out of service when its deadline passes', async function () {
+      this.timeout(PAST_DEADLINE_MS + 60000);
+      await assertNoEvent(holder, 'dos:changed', (d) => BOOT_HOLD.test(d?.dosMessage ?? ''),
+        Math.max(1000, start.releasedAt + PAST_DEADLINE_MS - Date.now()), { afterId: start.anchor });
+      expect(await dbReady(), 'fixture: the app database became ready, so the deadline was met').to.equal(false);
+      const { data: dos } = await holder.getDOSState();
+      expect(dos.dosMessage ?? '', 'held out of service by boot').to.not.match(BOOT_HOLD);
     });
   });
 });
