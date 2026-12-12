@@ -21,6 +21,19 @@
 // when none does, they are unpaused as they were, and the copy goes back through
 // the election keeping what it wrote. While no holder can be asked, it stays
 // fenced.
+//
+// Limits. Each holder decides from what it alone can see, so after a second fault
+// these decisions can be wrong:
+//   - a copy released while another holder runs the app is emptied at once; if
+//     that holder is lost before this copy has pulled from it, no reachable node
+//     holds the app's data;
+//   - the release counts any running holder, a replaced primary of an older
+//     generation included, so a copy holding a newer generation's writes can stand
+//     down for it;
+//   - a copy released while no holder runs the app keeps its folder sending, so a
+//     write it had not scanned can reach a take-over it joins later.
+// FluxOS v9 replaces these local decisions with a grant from a quorum of the
+// app's holders.
 
 const config = require('config');
 const log = require('../../lib/log');
