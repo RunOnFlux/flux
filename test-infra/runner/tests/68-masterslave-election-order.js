@@ -612,14 +612,14 @@ describe('primary election under a divergent placement order', function () {
     const runningAtStart = await Promise.all(holders.map((i) => isUp(env.clients[i], fdmApp)));
     const target = holders.find((i, k) => !runningAtStart[k]);
     expect(target, 'fixture: an earlier test left no stood-down holder').to.not.equal(undefined);
-    const emptied = env.clients[target].getEventBuffer().filter((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp).pop();
-    if (emptied) await env.clients[target].waitForEvent('syncthing:folderReady', (d) => d.folder === folder, 240000, { afterId: emptied.id });
     // The syncthing stub carries no data, and an empty copy is rightly never
     // promoted: the target's copy is given the data a real syncthing would have
     // pulled.
     const filled = await execInContainer(env.clients[target].container,
       `sh -c 'printf held > /mnt/appdata/flux-apps/${folder}/appdata/held-data'`);
     expect(filled.exitCode, `fixture: the target's copy could not be filled: ${filled.output}`).to.equal(0);
+    const emptied = env.clients[target].getEventBuffer().filter((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp).pop();
+    if (emptied) await env.clients[target].waitForEvent('syncthing:folderReady', (d) => d.folder === folder, 240000, { afterId: emptied.id });
     const targetIp = subnet.nodeIp(target + 1);
     const client = env.clients[target];
     expect((await getFolderConfig(targetIp, folder))?.type, 'fixture: the stood-down holder\'s folder receives').to.equal('receiveonly');
