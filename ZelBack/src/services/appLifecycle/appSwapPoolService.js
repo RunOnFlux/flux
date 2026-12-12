@@ -304,8 +304,13 @@ function fitting(candidates, surplus) {
   return { given, left };
 }
 
+/**
+ * @returns {Promise<object|null>} What the pass did - the need and the capacity
+ *   it left, in bytes, the chunks added and given back, and why it fell short of
+ *   exact, if it did - or null on a node without a pool.
+ */
 async function doReconcile() {
-  if (!(await poolSupported())) return;
+  if (!(await poolSupported())) return null;
 
   await rootCmd('mkdir', ['-p', POOL_DIR]);
   await rootCmd('chmod', ['700', POOL_DIR]);
@@ -352,8 +357,12 @@ async function doReconcile() {
     } else if (calm && poolAreas + 1 <= slots && smallest && smallest.bytes <= transientCap) {
       chunk = await addChunk(smallest.bytes + shortfall, [smallest]);
       if (chunk) given.push(smallest.name);
+    } else if (!calm) {
+      short = 'a chunk is still being switched off';
+    } else if (poolAreas + 1 > slots || !smallest) {
+      short = 'no swap area to spare';
     } else {
-      short = calm ? 'no swap area to spare' : 'a chunk is still being switched off';
+      short = 'merging would hold more than the system reserve';
     }
     if (chunk) added.push(chunk.name);
     else if (!short) short = 'the kernel would not switch the new chunk on';
@@ -386,9 +395,11 @@ async function doReconcile() {
   const capacityBytes = sum(inState('on'));
   if (short) log.warn(`appSwapPool - ${capacityBytes} of ${needBytes} bytes of app swap: ${short}`);
   if (added.length || given.length) log.info(`appSwapPool - added [${added}], giving back [${given}]; ${capacityBytes} bytes for ${needBytes}`);
-  fluxEventBus.publish('appSwapPool:covered', {
+  const outcome = {
     needBytes, capacityBytes, complete, added, given, short,
-  });
+  };
+  fluxEventBus.publish('appSwapPool:covered', outcome);
+  return outcome;
 }
 
 /**
