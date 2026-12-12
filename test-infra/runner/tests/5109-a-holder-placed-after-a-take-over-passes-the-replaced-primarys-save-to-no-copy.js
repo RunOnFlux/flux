@@ -64,11 +64,11 @@ describe('a holder placed after a take-over passes the replaced primary\'s save 
   });
 
   afterTeardown(async function () {
-    await client(D)?.releaseAllCheckpoints().catch(() => {});
+    if (fleet) await client(D)?.releaseAllCheckpoints().catch(() => {});
     fleet?.stop();
     if (cut) await restoreSyncthing(fleet.env, B, [A]).catch(() => {});
     if (held) await releaseFluxos(client(B).container).catch(() => {});
-    if (client(B)) await restoreStartConfig(client(B).container).catch(() => {});
+    if (fleet) await restoreStartConfig(client(B).container).catch(() => {});
     await resetFdm().catch(() => {});
     await fleet?.env.teardown();
   });
