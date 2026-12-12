@@ -39,6 +39,13 @@
 // gives its own up and takes that generation, outside it. One that meets a member
 // of the generation it opened from running the app gives its own up and goes back
 // to that generation, and so does every holder that joined it.
+//
+// Limits. A node that holds the newest data and is lost before any other copy
+// pulled it takes that data with it: the app starts again, after the standby's
+// wait, on the copies left. And every decision here is one holder's, from what it
+// can see; a second fault around a fence can still empty or stop the better copy
+// (cutoffFence). FluxOS v9 replaces these local decisions with a grant from a
+// quorum of the app's holders.
 
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
