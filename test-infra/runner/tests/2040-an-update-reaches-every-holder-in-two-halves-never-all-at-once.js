@@ -5,10 +5,10 @@
  * once; and each holder announces the version it runs as soon as it has it.
  *
  * Four holders, one component. Each holder ranks itself by sha256(update hash + address): even
- * ranks are half A, odd ranks half B. With one component changed the gap is one block, and slots
- * alternate A, B a block apart from the update's block. Blocks are mined one at a time,
- * each once every node has processed the last, so a switch is read against the block it happened
- * in. While one half switches, the other runs.
+ * ranks are half A, odd ranks half B. With one component changed a slot is 30 s, and slots
+ * alternate A, B from the update block's chain timestamp. A block is mined every 5 s meanwhile,
+ * and whether any holder runs the app is sampled every 500 ms. While one half switches, the other
+ * runs.
  *
  * The announcement is read on a node that does not hold the app: it lists each holder at the new
  * version within 5 s of that holder's update, where the timed announcement comes every 30 s.
@@ -23,17 +23,18 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId, isAppContainerRunning } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
-import { stopTicker, getState } from '../framework/daemon-control.js';
+import { stopTicker } from '../framework/daemon-control.js';
 import { driveFleetUntil } from '../framework/fleet-chain.js';
 import { dbClient } from '../framework/db-client.js';
 import { socketAddr } from '../framework/state-events.js';
+import { untilUpdated, slotOf, SLOT_MS_PER_COMPONENT } from '../framework/update-rollout.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const OBSERVER = 0;
 const HOLDERS = [1, 2, 3, 4];
-// The update's block, half B's slot a block later, and two blocks to finish in.
-const ROLLOUT_BLOCKS = 6;
+// Half A's next slot after the pull, half B's after it, and the switch.
+const ROLLOUT_MS = 180000;
 const ANNOUNCED_WITHIN_MS = 5000;
 
 describe('an update reaches every holder in two halves, never all at once', function () {
@@ -97,7 +98,7 @@ describe('an update reaches every holder in two halves, never all at once', func
   // it at the update
   const seen = {};
 
-  it('switches every holder to an update within a few blocks of it being stored', async function () {
+  it('switches every holder to an update within a few slots of it being stored', async function () {
     this.timeout(600000);
     updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = component('v2'); });
     mark = marks();
@@ -112,12 +113,10 @@ describe('an update reaches every holder in two halves, never all at once', func
       return !watching || HOLDERS.every((i) => seen[i].heard);
     }, { timeout: 600000, interval: 250, label: 'the observer hears every holder at the update' });
     await deliverApp(env, updated, HOLDERS);
-    downTogether = [];
     const running = async () => (await Promise.all(HOLDERS.map((i) => isAppContainerRunning(client(i).container, appName, 'web')))).filter(Boolean).length;
-    await driveFleetUntil(env, async () => {
-      if (await running() === 0) downTogether.push((await getState()).currentHeight);
-      return (await Promise.all(HOLDERS.map(installedHash))).every((hash) => hash === updated.hash);
-    }, { blocks: ROLLOUT_BLOCKS, label: 'every holder installs the update' });
+    downTogether = await untilUpdated(env, {
+      appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS,
+    });
     await waitFor(async () => await running() === HOLDERS.length, { timeout: 120000, interval: 2000, label: 'every holder runs the update' });
     await waitFor(() => HOLDERS.every((i) => seen[i].heard), { timeout: 60000, interval: 500, label: 'the observer hears every holder at the update' })
       .finally(() => { watching = false; });
@@ -131,21 +130,27 @@ describe('an update reaches every holder in two halves, never all at once', func
     const halves = HOLDERS.map((i) => ready[i].half);
     expect(halves.filter((h) => h === 0), 'half A').to.have.length(2);
     expect(halves.filter((h) => h === 1), 'half B').to.have.length(2);
+    expect(new Set(HOLDERS.map((i) => ready[i].startsAt)).size, 'every holder times its slots from the same block time').to.equal(1);
     HOLDERS.forEach((i) => {
-      const { height, gap, half, switchAt, readyAt } = ready[i];
-      expect(gap, 'one component changed').to.equal(1);
-      expect((switchAt - height) % (2 * gap), `holder ${i}'s slot belongs to half ${half}`).to.equal(half * gap);
+      const {
+        gap, half, switchAt, readyAt, startsAt, alone,
+      } = ready[i];
+      expect(gap, 'one component changed').to.equal(SLOT_MS_PER_COMPONENT);
+      expect(alone, `holder ${i} counted itself the only holder`).to.equal(false);
+      expect((switchAt - startsAt) % (2 * gap), `holder ${i}'s slot belongs to half ${half}`).to.equal(half * gap);
       expect(switchAt, `holder ${i} switches in its half's first slot after it is ready`).to.be.at.least(readyAt);
       expect(switchAt - readyAt, `holder ${i} waited past its half's first slot`).to.be.below(2 * gap);
-      expect(switching[i].height, `holder ${i} switched at its slot`).to.equal(switchAt);
+      const { slot, intoSlotMs } = slotOf(ready[i], switching[i]);
+      expect(startsAt + slot * gap, `holder ${i} switched in the slot it booked`).to.equal(switchAt);
+      expect(intoSlotMs, `holder ${i} switched inside its slot`).to.be.below(gap);
     });
   });
 
   it('never has every instance down at once', function () {
-    expect(downTogether, 'blocks at which no holder ran the app').to.deep.equal([]);
-    const heights = (half) => HOLDERS.filter((i) => ready[i].half === half).map((i) => switching[i].height);
-    expect(Math.max(...heights(0)) < Math.min(...heights(1)) || Math.max(...heights(1)) < Math.min(...heights(0)),
-      `the halves switched at different blocks: A ${heights(0)}, B ${heights(1)}`).to.equal(true);
+    expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
+    const times = (half) => HOLDERS.filter((i) => ready[i].half === half).map((i) => switching[i].at);
+    expect(Math.max(...times(0)) < Math.min(...times(1)) || Math.max(...times(1)) < Math.min(...times(0)),
+      `the halves switched apart: A ${times(0)}, B ${times(1)}`).to.equal(true);
   });
 
   it('announces the version each holder runs as soon as it runs it', function () {

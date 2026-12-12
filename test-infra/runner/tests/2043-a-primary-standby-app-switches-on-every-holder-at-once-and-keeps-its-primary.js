@@ -4,8 +4,8 @@
  * through it: only the primary serves, so its downtime is the same whatever the order, and the
  * standby takes over only after the network reports no primary and its own stagger.
  *
- * Two holders on real syncthing daemons, the update changing the g: component. Each holder books
- * its switch at the block it is ready at, in no half. The app's g: component runs on one holder
+ * Two holders on real syncthing daemons, the update changing the g: component. Each holder
+ * switches as soon as it is ready, in no half. The app's g: component runs on one holder
  * at most throughout, and on the primary once the update is in.
  */
 import { describe, it, before } from 'mocha';
@@ -28,6 +28,8 @@ const APP_UID = 1000;
 const PRIMARY = 0;
 const STANDBY = 1;
 const HOLDERS = [PRIMARY, STANDBY];
+// A timer due now runs within this.
+const SWITCHED_WITHIN_MS = 2000;
 
 describe('a primary/standby app switches on every holder at once and keeps its primary', function () {
   let env;
@@ -77,9 +79,12 @@ describe('a primary/standby app switches on every holder at once and keeps its p
     await env?.teardown();
   });
 
-  it('switches every holder at the block it is ready at, and keeps db on the primary', async function () {
+  it('switches every holder as soon as it is ready, and keeps db on the primary', async function () {
     this.timeout(1200000);
-    const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = db('second'); });
+    // The registered component keeps the port it was given; only what db writes changes.
+    const updated = await buildSeedableUpdate(app, (spec) => {
+      spec.compose[0] = { ...spec.compose[0], environmentParameters: db('second').environmentParameters };
+    });
     const mark = markEvents(env, HOLDERS);
     await deliverApp(env, updated, HOLDERS);
 
@@ -98,8 +103,8 @@ describe('a primary/standby app switches on every holder at once and keeps its p
       const ready = appEvents(env, i, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
       const switched = appEvents(env, i, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
       expect(ready, `holder ${i} prepared the update`).to.include({ gApp: true });
-      expect(ready.switchAt, `holder ${i} booked a slot past the block it was ready at`).to.equal(ready.readyAt);
-      expect(switched.height, `holder ${i} switched at its slot`).to.equal(ready.switchAt);
+      expect(ready.switchAt, `holder ${i} booked a slot past the time it was ready`).to.equal(ready.readyAt);
+      expect(switched.at - ready.switchAt, `holder ${i} switched late`).to.be.below(SWITCHED_WITHIN_MS);
     });
   });
 });

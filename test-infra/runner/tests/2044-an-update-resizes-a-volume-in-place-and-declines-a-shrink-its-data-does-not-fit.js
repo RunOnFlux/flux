@@ -21,14 +21,18 @@ import {
 } from '../framework/volume-fixture.js';
 import { driveFleetUntil } from '../framework/fleet-chain.js';
 import {
-  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, driveUntilInstalled,
+  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated,
 } from '../framework/update-rollout.js';
+import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const HOLDER = 1;
 const GIB = 1024 ** 3;
 const MARKER = 'marker';
+// The app's only holder switches as soon as it has pulled.
+const UPDATED_MS = 180000;
+const RUNNING_MS = 60000;
 
 describe('an update resizes a volume in place and declines a shrink its data does not fit', function () {
   let env;
@@ -57,11 +61,13 @@ describe('an update resizes a volume in place and declines a shrink its data doe
     await env?.teardown();
   });
 
+  const runs = (label) => waitFor(() => isAppContainerRunning(node(), appName), { timeout: RUNNING_MS, interval: 1000, label });
+
   async function resizeTo(hdd) {
     const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0].hdd = hdd; });
     await deliverApp(env, updated, [HOLDER]);
-    await driveUntilInstalled(env, {
-      appName, holders: [HOLDER], hash: updated.hash, blocks: 6,
+    await untilUpdated(env, {
+      appName, holders: [HOLDER], hash: updated.hash, withinMs: UPDATED_MS,
     });
     app = updated;
   }
@@ -72,7 +78,7 @@ describe('an update resizes a volume in place and declines a shrink its data doe
 
     expect(await imageSize(), 'the volume\'s size').to.equal(3 * GIB);
     expect(await marker(), 'the volume lost what it held').to.equal(markerText);
-    expect(await isAppContainerRunning(node(), appName), 'the app runs on its grown volume').to.equal(true);
+    await runs('the app runs on its grown volume');
   });
 
   it('shrinks the volume to a size that holds what it holds, keeping it', async function () {
@@ -81,7 +87,7 @@ describe('an update resizes a volume in place and declines a shrink its data doe
 
     expect(await imageSize(), 'the volume\'s size').to.equal(2 * GIB);
     expect(await marker(), 'the volume lost what it held').to.equal(markerText);
-    expect(await isAppContainerRunning(node(), appName), 'the app runs on its shrunk volume').to.equal(true);
+    await runs('the app runs on its shrunk volume');
   });
 
   it('declines a shrink its data does not fit, each time it is asked, leaving the app as it is', async function () {
