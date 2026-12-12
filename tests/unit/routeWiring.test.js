@@ -533,14 +533,16 @@ describe('route wiring', () => {
     let server;
     let url;
     let held;
+    let failures;
 
     async function serveRoutes(routePaths) {
       held = [];
+      failures = [];
       const app = express();
       routePaths.forEach((routePath) => {
         const route = table.find((entry) => entry.path === routePath && entry.method === 'get');
         expect(route, `${routePath} is not registered as a GET`).to.not.equal(undefined);
-        app.get(routePath, ...route.chain.slice(0, -1), function holdRequest(req, res) {
+        app.get(routePath, asCaller, ...route.chain.slice(0, -1), function holdRequest(req, res) {
           held.push(res);
         });
       });
@@ -560,16 +562,9 @@ describe('route wiring', () => {
       clearCache();
     });
 
+    // `from` is the caller the request plays.
     function open(requestPath, from) {
-      const req = http.get(`${url}${requestPath}`, { localAddress: from });
-      req.answered = new Promise((resolve) => {
-        req.on('response', function readStatus(res) {
-          res.resume();
-          resolve(res.statusCode);
-        });
-      });
-      req.on('error', () => {});
-      return req;
+      return openAs(url, requestPath, from, failures);
     }
 
     async function untilHeld(count) {
@@ -578,6 +573,7 @@ describe('route wiring', () => {
         // eslint-disable-next-line no-await-in-loop
         await new Promise((resolve) => { setTimeout(resolve, 5); });
       }
+      expect(failures, 'requests that could not be made').to.deep.equal([]);
       expect(held).to.have.lengthOf(count);
     }
 
