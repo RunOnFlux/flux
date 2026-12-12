@@ -13,8 +13,8 @@ const { silenceVerdict, SilenceVerdict } = require('./peerFolderLiveness');
 const goneSince = new Map();
 
 // Per component, the peers this node last counted free by their silence alone: a
-// start that follows takes each of them out of the app's folders everywhere
-// (copyExclusion), as one may be cut off or frozen and still writing.
+// start that follows opens a generation of the app's folders without them
+// (folderGeneration), as one may be cut off or frozen and still writing.
 const freedBySilence = new Map();
 
 /**

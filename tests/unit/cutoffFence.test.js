@@ -46,7 +46,7 @@ describe('cutoffFence tests', () => {
       '../appMonitoring/syncthingFolderWrites': stubs.folderWrites,
       '../appMonitoring/peerComponent': { PeerComponent },
       './primaryRole': stubs.role,
-      './copyExclusion': stubs.exclusion,
+      './folderGeneration': stubs.exclusion,
     });
     peers = { count: 40, above: true };
     fence.start({

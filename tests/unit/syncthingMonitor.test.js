@@ -135,7 +135,7 @@ const syncthingDroppedDevicesMock = {
   folderRemoved: sinon.stub().resolves(),
 };
 // Whether an unfinished restore holds a folder's component.
-const appsRuntimeStateMock = { isRestoreUnfinished: sinon.stub().resolves(false), excludedCopiesOf: sinon.stub().resolves([]) };
+const appsRuntimeStateMock = { isRestoreUnfinished: sinon.stub().resolves(false), generationOf: sinon.stub().resolves(null) };
 const syncthingFolderWrites = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderWrites', {
   '../appManagement/appsRuntimeState': appsRuntimeStateMock,
   './syncthingDroppedDevices': syncthingDroppedDevicesMock,
@@ -175,8 +175,8 @@ describe('syncthingMonitor tests', () => {
     globalStateModule.localDatabase.open('test');
     appsRuntimeStateMock.isRestoreUnfinished.reset();
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
-    appsRuntimeStateMock.excludedCopiesOf.reset();
-    appsRuntimeStateMock.excludedCopiesOf.resolves([]);
+    appsRuntimeStateMock.generationOf.reset();
+    appsRuntimeStateMock.generationOf.resolves(null);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();
     syncthingFolderStateMachineMock.healHeldSharedFolder.resolves(false);
   });
@@ -1810,14 +1810,14 @@ describe('syncthingMonitor tests', () => {
       expect(passComplete.args[1].heldForBusy).to.deep.equal([]);
     });
 
-    // A holder another took the app over from shares the folder again only once it
-    // has reset it: until then nothing it wrote while gone may reach this copy.
-    it('leaves a holder this node excluded out of a g: folder\'s devices', async () => {
+    // A g: folder is shared only within this node's generation of the app: a holder
+    // it does not admit is left out, whatever the locations say.
+    it('shares a g: folder only with the holders its generation admits', async () => {
       writesAFolder();
       dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
       syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
       syncthingServiceMock.adjustConfigFolders.resetHistory();
-      appsRuntimeStateMock.excludedCopiesOf.withArgs('testapp').resolves([{ peer: '10.0.0.2:16127', since: new Date() }]);
+      appsRuntimeStateMock.generationOf.withArgs('testapp').resolves({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
 
       monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
       await clock.tickAsync(100);
@@ -1827,12 +1827,25 @@ describe('syncthingMonitor tests', () => {
       expect(built[0]).to.deep.equal(['10.0.0.3:16127']);
     });
 
-    it('holds a g: folder out of the pass when its exclusions cannot be read', async () => {
+    it('shares a g: folder with every holder while it holds no generation', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const built = syncthingMonitorHelpersMock.buildDeviceConfiguration.getCalls().map((c) => c.args[0].map((l) => l.ip));
+      expect(built[0]).to.deep.equal(['10.0.0.2:16127', '10.0.0.3:16127']);
+    });
+
+    it('holds a g: folder out of the pass when its generation cannot be read', async () => {
       writesAFolder();
       dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }]);
       syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
       syncthingServiceMock.adjustConfigFolders.resetHistory();
-      appsRuntimeStateMock.excludedCopiesOf.rejects(new Error('db down'));
+      appsRuntimeStateMock.generationOf.rejects(new Error('db down'));
 
       monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
       await clock.tickAsync(100);

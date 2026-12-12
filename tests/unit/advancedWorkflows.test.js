@@ -12,7 +12,7 @@ const axios = require('axios');
 const config = require('config');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const cutoffFence = require('../../ZelBack/src/services/appLifecycle/cutoffFence');
-const copyExclusion = require('../../ZelBack/src/services/appLifecycle/copyExclusion');
+const folderGeneration = require('../../ZelBack/src/services/appLifecycle/folderGeneration');
 const fluxNetworkHelperModule = require('../../ZelBack/src/services/fluxNetworkHelper');
 const peerComponentModule = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const imageUpdateService = require('../../ZelBack/src/services/imageUpdateService');
@@ -90,10 +90,12 @@ describe('advancedWorkflows tests', () => {
     sinon.stub(hwRequirements, 'admitApp').resolves();
     // the node holds its peer set and fences nothing, unless a test says otherwise
     sinon.stub(cutoffFence, 'gate').resolves(cutoffFence.Gate.ELECT);
-    // a holder freed by its silence is taken out of the folders everywhere, and
-    // there are none to let back in, unless a test says otherwise
-    sinon.stub(copyExclusion, 'excludeEverywhere').resolves(true);
-    sinon.stub(copyExclusion, 'readmitPass').resolves();
+    // a take-over opens its generation, and this node's generation admits it,
+    // unless a test says otherwise
+    sinon.stub(folderGeneration, 'openGeneration').resolves(true);
+    sinon.stub(folderGeneration, 'startsWithin').resolves(true);
+    sinon.stub(folderGeneration, 'generationPass').resolves();
+    sinon.stub(folderGeneration, 'openingHere').resolves(false);
   });
 
   afterEach(() => {
@@ -2958,37 +2960,162 @@ describe('advancedWorkflows tests', () => {
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
     });
 
-    // A peer freed by its silence may be cut off or frozen and still writing: it is
-    // taken out of the app's folders everywhere before this node starts.
-    it('takes a silent peer it starts beside out of the app\'s folders everywhere first', async () => {
+    // A peer freed by its silence may be cut off or frozen and still writing: a
+    // generation of the app's folders without it is opened before this node starts.
+    it('opens a generation without a silent peer before it starts beside it', async () => {
       const appName = 'excludedpeerapp';
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
       const logInfo = sinon.stub(log, 'info');
       const order = [];
-      copyExclusion.excludeEverywhere.callsFake(async (name, members, peers) => { order.push(['exclude', name, peers]); return true; });
+      folderGeneration.openGeneration.callsFake(async (name, members, peers) => { order.push(['open', name, peers]); return true; });
       const runPass = electionFixture(appName, ['192.168.1.90:16127']);
       serviceHelperStub.resolves(fdmNoPrimary());
       peerSyncthingSays('192.168.1.90:16127', 'unknown');
 
       await passBeyondTheWait(runPass);
 
-      expect(order).to.deep.equal([['exclude', appName, ['192.168.1.90:16127']]]);
+      expect(order).to.deep.equal([['open', appName, ['192.168.1.90:16127']]]);
+      expect(folderGeneration.startsWithin.called, 'a take-over always opens a generation').to.equal(false);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
     });
 
-    it('does not start beside a silent peer it could not take out of the app\'s folders', async () => {
+    it('does not start beside a silent peer when its generation could not be opened', async () => {
       const appName = 'unexcludedpeerapp';
       sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
       const logInfo = sinon.stub(log, 'info');
-      copyExclusion.excludeEverywhere.resolves(false);
+      folderGeneration.openGeneration.resolves(false);
       const runPass = electionFixture(appName, ['192.168.1.90:16127']);
       serviceHelperStub.resolves(fdmNoPrimary());
       peerSyncthingSays('192.168.1.90:16127', 'unknown');
 
       await passBeyondTheWait(runPass);
 
-      expect(copyExclusion.excludeEverywhere.called).to.equal(true);
+      expect(folderGeneration.openGeneration.called).to.equal(true);
       expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
+    });
+
+    // A start within the generation it holds needs every other holder in it: one
+    // that is not may hold what this copy lacks, and joining a new one makes it give it.
+    it('opens a new generation to start when another holder is not in its own', async () => {
+      const appName = 'outsideapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      folderGeneration.startsWithin.resolves(false);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+
+      await runPass();
+
+      sinon.assert.calledWith(folderGeneration.openGeneration, appName, sinon.match.array, [], '192.168.1.5:16127');
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
+    });
+
+    it('does not start when the new generation could not be opened', async () => {
+      const appName = 'unopenedapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      folderGeneration.startsWithin.resolves(false);
+      folderGeneration.openGeneration.resolves(false);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+
+      await runPass();
+
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
+    });
+
+    it('opens a new generation when the one it holds cannot be read', async () => {
+      const appName = 'unreadgenapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      sinon.stub(log, 'info');
+      folderGeneration.startsWithin.rejects(new Error('db down'));
+      folderGeneration.openGeneration.resolves(false);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+
+      await runPass();
+
+      expect(folderGeneration.openGeneration.called).to.equal(true);
+    });
+
+    it('starts within the generation it holds when every other holder holds it too', async () => {
+      const appName = 'insideapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+
+      await runPass();
+
+      expect(folderGeneration.startsWithin.calledWith(appName, '192.168.1.5:16127')).to.equal(true);
+      expect(folderGeneration.openGeneration.called).to.equal(false);
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(1);
+    });
+
+    it('keeps its folders\' generation on each pass it elects', async () => {
+      const appName = 'genpassapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      sinon.stub(log, 'info');
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+      axiosGetStub.resetBehavior();
+      axiosGetStub.callsFake(peerAnswers({ held: [] }));
+
+      await runPass();
+
+      sinon.assert.calledWith(folderGeneration.generationPass, appName, sinon.match.array, '192.168.1.5:16127');
+    });
+
+    // A take-over that opened a generation goes on until it starts, whatever the
+    // pass would otherwise decide: here FDM names another node.
+    it('goes on with a take-over it opened a generation for, starting once it may, whatever FDM names', async () => {
+      const appName = 'openingapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      folderGeneration.openingHere.resolves(true);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves({ data: { status: 'success', data: { ips: ['192.168.1.90:16127'] } } });
+
+      await runPass();
+
+      sinon.assert.calledWith(folderGeneration.openGeneration, appName, sinon.match.array, [], '192.168.1.5:16127');
+      expect(folderGeneration.startsWithin.called, 'a start within its generation').to.equal(false);
+      expect(linesMatching(logInfo, 'on the generation it opened')).to.have.lengthOf(1);
+      expect(serviceHelperStub.called, 'FDM asked').to.equal(false);
+    });
+
+    it('starts nothing yet on a generation it opened that it does not yet hold what its holders held', async () => {
+      const appName = 'openingunsyncedapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      const logInfo = sinon.stub(log, 'info');
+      folderGeneration.openingHere.resolves(true);
+      folderGeneration.openGeneration.resolves(false);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+
+      await runPass();
+
+      expect(linesMatching(logInfo, 'starting docker component')).to.have.lengthOf(0);
+    });
+
+    it('keeps no generation for an app its fence holds this pass', async () => {
+      const appName = 'fencedgenapp';
+      sinon.stub(appsRuntimeState, 'operatorStopState').resolves(UNLOCKED);
+      sinon.stub(log, 'info');
+      cutoffFence.gate.resolves(cutoffFence.Gate.HOLD);
+      const runPass = electionFixture(appName, ['192.168.1.90:16127']);
+      serviceHelperStub.resolves(fdmNoPrimary());
+
+      await runPass();
+
+      expect(folderGeneration.generationPass.called).to.equal(false);
     });
 
     // A clean shutdown closes the connection too. The network gives a rebooting

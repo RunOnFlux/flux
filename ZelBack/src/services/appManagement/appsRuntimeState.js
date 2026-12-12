@@ -31,8 +31,9 @@ const { AsyncGate } = require('../utils/asyncGate');
 // {
 //   name, placedAt: Date, leaving: null | { since: Date, reason },
 //   update: { switchingFrom: null | hash, doing: null | 'switching' | 'shrinking' },
-//   fenced: null | { since: Date }, excluded: [{ peer, since: Date }],
-//   folderReset: Date, updatedAt,
+//   fenced: null | { since: Date },
+//   generation: null | { n, by, members: [socket address], opening? }, resetIn: null | { n, by },
+//   updatedAt,
 //   components: {
 //     <name>: {
 //       identifier,
@@ -1445,79 +1446,73 @@ async function isFenced(identifier) {
 }
 
 /**
- * Takes another holder out of the app's g: folders on this node: a holder judged
- * gone when another took the app over, whose own writes, made while it was cut
- * off or frozen, must reach no copy. It stays out until it has reset its folders
- * since (readmitCopy). A copy already excluded keeps its time. Rejects when the
- * write fails.
+ * The generation of the app's g: folders this node holds, or null: the holders it
+ * shares the folders with (folderGeneration). Rejects when the read fails: an
+ * unread generation is not an absent one.
  * @param {string} name App name.
- * @param {string} peer The holder's socket address.
- * @returns {Promise<void>}
+ * @returns {Promise<{n: number, by: string, members: string[]}|null>}
  */
-async function excludeCopy(name, peer) {
-  await upsertApp(name, [{
-    $set: {
-      name,
-      updatedAt: Date.now(),
-      excluded: {
-        $cond: [
-          { $in: [peer, { $map: { input: { $ifNull: ['$excluded', []] }, in: '$$this.peer' } }] },
-          { $ifNull: ['$excluded', []] },
-          { $concatArrays: [{ $ifNull: ['$excluded', []] }, [{ peer, since: '$$NOW' }]] },
-        ],
-      },
-    },
-  }]);
+async function generationOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, generation: 1 } });
+  return doc?.generation ?? null;
 }
 
 /**
- * Lets an excluded holder back into the app's g: folders.
+ * Records the generation of the app's g: folders this node holds, or none.
+ * `opening` is kept while this node, having opened it, has not started on it.
+ * Rejects when the write fails.
  * @param {string} name App name.
- * @param {string} peer The holder's socket address.
+ * @param {{n: number, by: string, members: string[], opening?: object}|null} generation
  * @returns {Promise<void>}
  */
-async function readmitCopy(name, peer) {
-  await dbHelper.updateOneInDatabase(
-    collection(),
-    appsRuntimeState,
-    { name },
-    { $pull: { excluded: { peer } }, $set: { updatedAt: Date.now() } },
-  );
-}
-
-/**
- * The holders this node keeps out of the app's g: folders. Rejects when the read
- * fails: an unread exclusion is not an absent one.
- * @param {string} name App name.
- * @returns {Promise<Array<{peer: string, since: Date}>>}
- */
-async function excludedCopiesOf(name) {
-  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, excluded: 1 } });
-  return Array.isArray(doc?.excluded) ? doc.excluded : [];
+async function setGeneration(name, generation) {
+  const stored = generation ? {
+    n: generation.n, by: generation.by, members: [...generation.members], ...(generation.opening ? { opening: generation.opening } : {}),
+  } : null;
+  await upsertApp(name, { $set: { name, updatedAt: Date.now(), generation: stored } });
 }
 
 /**
  * Records that this node dropped its g: folders of the app and took them back as
- * receive-only, its own sync records gone with them.
+ * receive-only, its own sync records gone with them, holding the given generation.
  * @param {string} name App name.
+ * @param {{n: number, by: string}|null} generation
  * @returns {Promise<void>}
  */
-async function recordFolderReset(name) {
-  await upsertApp(name, [{ $set: { name, updatedAt: Date.now(), folderReset: '$$NOW' } }]);
+async function recordFolderReset(name, generation) {
+  await upsertApp(name, { $set: { name, updatedAt: Date.now(), resetIn: generation ? { n: generation.n, by: generation.by } : null } });
 }
 
 /**
- * The apps whose g: folders this node has reset, and when: { name: Date }.
- * @returns {Promise<object>}
+ * The generation this node held when it last reset its g: folders of the app, or
+ * null. Rejects when the read fails.
+ * @param {string} name App name.
+ * @returns {Promise<{n: number, by: string}|null>}
  */
-async function folderResets() {
+async function resetGenerationOf(name) {
+  const doc = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { name }, { projection: { _id: 0, resetIn: 1 } });
+  return doc?.resetIn ?? null;
+}
+
+/**
+ * Per app, the generation of its g: folders this node holds and the one it held
+ * when it last reset them: { generation: { name: {n, by} }, reset: { name: {n, by} } }.
+ * @returns {Promise<{generation: object, reset: object}>}
+ */
+async function generationAnswers() {
   const docs = await dbHelper.findInDatabase(
     collection(),
     appsRuntimeState,
-    { folderReset: { $type: 'date' } },
-    { projection: { _id: 0, name: 1, folderReset: 1 } },
+    { $or: [{ generation: { $type: 'object' } }, { resetIn: { $type: 'object' } }] },
+    { projection: { _id: 0, name: 1, generation: 1, resetIn: 1 } },
   );
-  return Object.fromEntries(docs.map((doc) => [doc.name, doc.folderReset]));
+  const generation = {};
+  const reset = {};
+  docs.forEach((doc) => {
+    if (doc.generation) generation[doc.name] = { n: doc.generation.n, by: doc.generation.by };
+    if (doc.resetIn) reset[doc.name] = { n: doc.resetIn.n, by: doc.resetIn.by };
+  });
+  return { generation, reset };
 }
 
 /**
@@ -1752,11 +1747,11 @@ module.exports = {
   clearFenced,
   fencedOf,
   isFenced,
-  excludeCopy,
-  readmitCopy,
-  excludedCopiesOf,
+  generationOf,
+  setGeneration,
   recordFolderReset,
-  folderResets,
+  resetGenerationOf,
+  generationAnswers,
   FIELD_PATHS,
   BACKOFF_DELAYS_MS,
   STABLE_RUN_MS,

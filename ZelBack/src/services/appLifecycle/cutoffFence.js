@@ -17,7 +17,7 @@
 //
 // A fenced app is released by the election (gate) once the peer set is back
 // above the threshold: when another holder runs the app, its folders are dropped
-// and come back receiving the new primary's data (copyExclusion.resetFolders);
+// and come back receiving the new primary's data (folderGeneration.resetFolders);
 // when none does, they are unpaused as they were, and the copy goes back through
 // the election keeping what it wrote. While no holder can be asked, it stays
 // fenced.
@@ -30,7 +30,7 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const { PeerComponent } = require('../appMonitoring/peerComponent');
 const primaryRole = require('./primaryRole');
-const copyExclusion = require('./copyExclusion');
+const folderGeneration = require('./folderGeneration');
 
 const Gate = Object.freeze({
   // the election decides the app this pass
@@ -200,7 +200,7 @@ async function release(appName, members, othersHold) {
     // records, and would win over the running holder's once sent: the folder is
     // dropped and comes back receiving, its own changes reverted.
     await appsRuntimeState.clearFenced(appName);
-    if (!(await copyExclusion.resetFolders(appName, members))) {
+    if (!(await folderGeneration.resetFolders(appName, members))) {
       await appsRuntimeState.setFenced(appName);
       return Gate.HOLD;
     }
