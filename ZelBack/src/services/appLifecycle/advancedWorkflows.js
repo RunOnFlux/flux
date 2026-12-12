@@ -4757,7 +4757,7 @@ async function updateApp(appName, rewrittenWithoutRedeploy, op, { prepareOnly = 
  */
 async function applyAppUpdate(appName, { prepareOnly = false } = {}) {
   const rewrittenWithoutRedeploy = new Set();
-  if (!prepareOnly) await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REINSTALL_BEFORE_UPDATE, appName);
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REINSTALL_BEFORE_UPDATE, appName);
   let outcome;
   try {
     outcome = await operationRegistry.submit(

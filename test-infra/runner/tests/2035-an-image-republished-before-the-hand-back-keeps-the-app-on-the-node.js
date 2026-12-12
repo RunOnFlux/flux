@@ -2,20 +2,16 @@
 /*
  * A node that found it cannot run an app's registered specification hands the
  * app back only while the image's tag still names the build it found: a tag
- * republished since keeps the app on the node, and the update pass then installs
- * it.
+ * republished since keeps the app on the node, and the update then installs it.
  *
  * Three nodes hold one app, and every give-up pass is held at its start. The
  * owner's update adds a component, extra, whose tag is moved to an s390x image
- * once the update is delivered: each holder's update pass declines the update and
- * records the specification as one it cannot run. Every update pass is then held
- * before it reaches the app, so no holder checks the image again, and extra's tag
- * is moved to an amd64 image. The give-up passes are released: each holder, in its
- * turn, finds the tag names another build, keeps the app and forgets the finding.
- * Released, the update passes install extra.
- *
- * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85),
- * so each drive to it is budgeted at three passes.
+ * once the update is delivered: each holder declines the update and records the
+ * specification as one it cannot run. Every step of the app's update is then held
+ * before it reaches the app (reinstall:beforeUpdate), so no holder checks the image
+ * again, and extra's tag is moved to an amd64 image. The give-up passes are
+ * released: each holder, in its turn, finds the tag names another build, keeps the
+ * app and forgets the finding. Released, the updates install extra.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -39,8 +35,8 @@ const NODES = 3;
 const GIVEUP_BEFORE_PASS = 'giveUp:beforePass';
 const REINSTALL_BEFORE_UPDATE = 'reinstall:beforeUpdate';
 const HOLDERS = [0, 1, 2];
-// three update passes at the longest period (suite 85)
-const UPDATE_PASS_BLOCKS = 108;
+// An update declined is asked again after 1, 2, 4 ... blocks; applied, it switches in its slot.
+const UPDATE_PASS_BLOCKS = 40;
 
 describe('2035: an image republished before the hand-back keeps the app on the node', function () {
   let env;
@@ -100,8 +96,8 @@ describe('2035: an image republished before the hand-back keeps the app on the n
       blocks: UPDATE_PASS_BLOCKS, label: 'every holder declines the update as one it cannot run',
     });
 
-    // No update pass reaches the app again until the give-up passes have decided,
-    // so the only check of the republished tag is the give-up pass's own.
+    // No step of the update reaches the app again until the give-up passes have
+    // decided, so the only check of the republished tag is the give-up pass's own.
     await Promise.all(HOLDERS.map((i) => client(i).holdCheckpoint(REINSTALL_BEFORE_UPDATE, appName)));
     await pushImage(extraRepo, 'v1', 'republished for this node');
   });

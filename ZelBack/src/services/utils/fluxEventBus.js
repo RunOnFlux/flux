@@ -127,8 +127,8 @@ const Checkpoint = Object.freeze({
   // An in-place update has taken down the components it drops or replaces and
   // has not yet written the app's new row. Keyed by the app's name.
   UPDATE_AFTER_TEARDOWN: 'update:afterTeardown',
-  // An update pass has read the installed apps and not yet handed this app's
-  // update to the app's manager. Keyed by the app's name.
+  // Any step of an app's update - preparing it or switching to it - before it is
+  // handed to the app's manager. Keyed by the app's name.
   REINSTALL_BEFORE_UPDATE: 'reinstall:beforeUpdate',
   // A volume's image is allocated under its build name and not yet formatted.
   // Keyed by the app's name.
