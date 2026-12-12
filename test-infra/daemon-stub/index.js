@@ -393,6 +393,26 @@ function publishReported(list) {
  * @param {{addresses?: string[], start?: number, end?: number}} query
  * @returns {object[]}
  */
+// A transaction in a mined block, as fluxd's txindex answers it verbosely: with its
+// block, and each input's address as the spent index gives it.
+function minedTransaction(txid) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const block of pendingBlocks) {
+    const tx = (block.tx || []).find((t) => t.txid === txid);
+    if (tx) {
+      return {
+        ...tx,
+        height: block.height,
+        blockhash: block.hash,
+        confirmations: currentHeight - block.height + 1,
+        time: block.time,
+        blocktime: block.time,
+      };
+    }
+  }
+  return null;
+}
+
 function blockAddressDeltas({ addresses = [], start = 0, end = Infinity }) {
   const wanted = new Set(addresses);
   const deltas = [];
@@ -664,6 +684,8 @@ const rpcHandlers = {
     if (verbose && seededTransactions.has(txid)) {
       return seededTransactions.get(txid);
     }
+    const mined = verbose ? minedTransaction(txid) : null;
+    if (mined) return mined;
     if (verbose) {
       const collateralAmounts = { CUMULUS: 1000, NIMBUS: 12500, STRATUS: 40000 };
       const node = deterministicNodeList.find((n) => n.txhash === txid);
