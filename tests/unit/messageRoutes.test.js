@@ -23,7 +23,7 @@ const GOSSIP_TYPES = [
   'fluxappinstallingerror', 'fluxnodesigterm', 'fluxapprequest',
   'fluxpolicyrequest', 'fluxpolicyseq', 'fluxpolicy',
   'fluxlinknonce', 'fluxlinkconfirm', 'fluxsessionrevoke', 'fluxappinstruction', 'fluxnodeoperator',
-  'fluxsetindexrequest', 'fluxsetindex', 'fluxsetrequest', 'fluxsetsync',
+  'fluxsetindexrequest', 'fluxsetindex', 'fluxsetrequest', 'fluxsetsync', 'fluxsetchanged',
 ];
 
 const ORDERED_TYPES = [
@@ -81,6 +81,7 @@ describe('messageRoutes tests', () => {
     it('declares the set sync a question and its answer, never relayed', () => {
       expect(declaredIntent('fluxsetindexrequest')).to.equal(INTENT.ASK);
       expect(declaredIntent('fluxsetrequest')).to.equal(INTENT.ASK);
+      expect(declaredIntent('fluxsetchanged')).to.equal(INTENT.ASK);
       expect(declaredIntent('fluxsetindex')).to.equal(INTENT.ANSWER);
       expect(declaredIntent('fluxsetsync')).to.equal(INTENT.ANSWER);
     });
