@@ -415,6 +415,16 @@ export async function setNodeApiPort(container, apiPort, { upnp = true } = {}) {
   if (r.exitCode !== 0) throw new Error(`setNodeApiPort: could not set apiport ${apiPort} and upnp ${upnp}: ${r.output}`);
 }
 
+// Names `zelid` as the node's operator in its userconfig.js, or none for null. The file is
+// written in place, so FluxOS's watch on it sees a change and reloads its config.
+export async function setNodeOperator(container, zelid) {
+  const file = '/flux/config/userconfig.js';
+  const value = zelid ?? '';
+  const r = await execInContainer(container, `sed -E 's/^( *zelid:).*,$/\\1 "${value}",/' ${file} > /tmp/userconfig.next`
+    + ` && grep -q 'zelid: "${value}",' /tmp/userconfig.next && cat /tmp/userconfig.next > ${file} && rm /tmp/userconfig.next`);
+  if (r.exitCode !== 0) throw new Error(`setNodeOperator: could not set zelid ${value}: ${r.output}`);
+}
+
 // Whether an app container runs the image a reference names, as the node's docker
 // sees it: the classic image store gives the container the image's config digest,
 // the containerd store the platform manifest it was created from, and an image
