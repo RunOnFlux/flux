@@ -89,6 +89,7 @@ describe('advancedWorkflows tests', () => {
     sinon.stub(folderGeneration, 'startsWithin').resolves(true);
     sinon.stub(folderGeneration, 'generationPass').resolves();
     sinon.stub(folderGeneration, 'openingHere').resolves(false);
+    sinon.stub(folderGeneration, 'standsDownFor').resolves(true);
   });
 
   afterEach(() => {
@@ -1950,6 +1951,36 @@ describe('advancedWorkflows tests', () => {
 
           sinon.assert.calledOnce(standDown);
         });
+
+        it('keeps running for a named node its folders\' generation does not admit', async () => {
+          const appName = 'namedoutside';
+          const runPass = electionFixture(appName, [PEER]);
+          serviceHelperStub.resolves(namesPeer);
+          becoming(appName);
+          peerSignsHolding({ held: [`flux${appName}`], decided: [`flux${appName}`] });
+          folderGeneration.standsDownFor.resolves(false);
+          const count = sinon.stub(fluxEventBus, 'count');
+
+          await runPass();
+
+          sinon.assert.calledOnceWithExactly(folderGeneration.standsDownFor, appName, PEER);
+          sinon.assert.notCalled(standDown);
+          sinon.assert.calledWith(count, 'masterSlave:decision', appName, 'namedOutsideGeneration');
+        });
+
+        it('stands down for a named node its folders\' generation admits', async () => {
+          const appName = 'namedinside';
+          const runPass = electionFixture(appName, [PEER]);
+          serviceHelperStub.resolves(namesPeer);
+          becoming(appName);
+          peerSignsHolding({ held: [`flux${appName}`], decided: [`flux${appName}`] });
+          folderGeneration.standsDownFor.resolves(true);
+
+          await runPass();
+
+          sinon.assert.calledOnceWithExactly(folderGeneration.standsDownFor, appName, PEER);
+          sinon.assert.calledOnceWithExactly(standDown, appName, `flux${appName}`, { running: false });
+        });
       });
 
       it('keeps a component committed here when the named node signs that it has not decided it holds it', async () => {
@@ -1974,6 +2005,7 @@ describe('advancedWorkflows tests', () => {
         await runPass();
 
         sinon.assert.neverCalledWith(peerIdentityService.askSigned, PEER);
+        sinon.assert.notCalled(folderGeneration.standsDownFor);
         sinon.assert.calledOnce(standDown);
         sinon.assert.calledOnce(holdAsStandby);
       });

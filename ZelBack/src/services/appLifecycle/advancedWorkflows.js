@@ -5745,6 +5745,10 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                 // eslint-disable-next-line no-await-in-loop
                 if (holdsHere && await peerUndecided(`${extractIp(ip)}:${extractPort(ip)}`, { ...probeCtx, label: 'FDM primary' })) {
                   log.info(`masterSlaveApps: keeping app:${installedApp.name} - FDM names ip:${ip}, which has not decided it holds it`);
+                  // eslint-disable-next-line no-await-in-loop
+                } else if (holdsHere && !(await folderGeneration.standsDownFor(installedApp.name, `${extractIp(ip)}:${extractPort(ip)}`))) {
+                  fluxEventBus.count('masterSlave:decision', identifier, 'namedOutsideGeneration');
+                  log.info(`masterSlaveApps: keeping app:${installedApp.name} - FDM names ip:${ip}, which its folders' generation does not admit`);
                 } else {
                   // Stands down every g: component on this node, and only those.
                   // Non-g siblings (e.g. a DB cluster component that needs all

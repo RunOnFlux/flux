@@ -799,6 +799,42 @@ describe('folderGeneration tests', () => {
     });
   });
 
+  describe('standsDownFor', () => {
+    const answers = (generation) => ({ verdict: VERIFIED, answer: { generation: generation ? { game: generation } : {}, reset: {} } });
+
+    it('stands down for any named node while it holds no generation, asking nobody', async () => {
+      build();
+      expect(await mod.standsDownFor('game', OLD)).to.equal(true);
+      expect(asked('/apps/heldcomponents')).to.deep.equal([]);
+    });
+
+    it('stands down for a named node its generation admits, asking nobody', async () => {
+      build();
+      stored = gen(2, SELF, [SELF, OTHER]);
+      expect(await mod.standsDownFor('game', OTHER)).to.equal(true);
+      expect(asked('/apps/heldcomponents')).to.deep.equal([]);
+    });
+
+    it('keeps running for a named node outside its generation that answers from it or an older one', async () => {
+      build({ held: { [OLD]: answers({ n: 2, by: SELF }), [LATE]: answers({ n: 1, by: OLD }) } });
+      stored = gen(2, SELF, [SELF, OTHER]);
+      expect(await mod.standsDownFor('game', OLD)).to.equal(false);
+      expect(await mod.standsDownFor('game', LATE)).to.equal(false);
+    });
+
+    it('keeps running for a named node outside its generation that does not answer', async () => {
+      build();
+      stored = gen(2, SELF, [SELF, OTHER]);
+      expect(await mod.standsDownFor('game', OLD)).to.equal(false);
+    });
+
+    it('stands down for a named node that answers holding a newer generation', async () => {
+      build({ held: { [OLD]: answers({ n: 3, by: OLD }) } });
+      stored = gen(2, SELF, [SELF, OTHER]);
+      expect(await mod.standsDownFor('game', OLD)).to.equal(true);
+    });
+  });
+
   describe('a change of who is in a generation', () => {
     const shareAt = (i) => calls.findIndex((c, j) => j >= i && c[0] === 'share');
 
