@@ -9,7 +9,7 @@
  * pays for 1 GB. The apps' sizes differ, so each chunk names the app it was made
  * for by its size alone: a give-back of the wrong chunk, or a chunk made to any
  * other size, changes the files the cases read. The node's swap areas leave the
- * pool far more than it uses here, so no case merges (suite 5203 does).
+ * pool far more than it uses here, so no case merges (suite 5403 does).
  *
  * The chunks are swap areas of the host's kernel: E2E_HOST_KERNEL=1, alone on its host.
  */
