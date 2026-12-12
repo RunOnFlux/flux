@@ -106,13 +106,14 @@ async function prepare(appName, update) {
   }
   if (outcome.kind === 'ready') {
     const half = outcome.gApp ? 0 : await halfOf(appName, update.hash);
+    // The first block it can act at is the next one.
     const ready = {
-      ...update, state: 'ready', readyAt: height, half, gap: Math.max(1, outcome.changed), gApp: outcome.gApp, attempts: 0,
+      ...update, state: 'ready', readyAt: height + 1, half, gap: Math.max(1, outcome.changed), gApp: outcome.gApp, attempts: 0,
     };
-    ready.switchAt = switchHeight(ready, height);
+    ready.switchAt = switchHeight(ready, ready.readyAt);
     updates.set(appName, ready);
     fluxEventBus.publish('update:ready', {
-      name: appName, hash: update.hash, height: update.height, readyAt: height, half, gap: ready.gap, gApp: ready.gApp, switchAt: ready.switchAt,
+      name: appName, hash: update.hash, height: update.height, readyAt: ready.readyAt, half, gap: ready.gap, gApp: ready.gApp, switchAt: ready.switchAt,
     });
     return;
   }
@@ -200,7 +201,12 @@ function onBlock(height) {
   // Each marks its update before its first wait, so a later block never starts it twice.
   for (const [appName, update] of [...updates]) {
     if (update.state === 'ready' && height >= update.switchAt) {
-      switchNow(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+      // Only inside its own slot: a block past it is the other half's, so it books its half's next.
+      if (update.gApp || height < update.switchAt + update.gap) {
+        switchNow(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+      } else {
+        updates.set(appName, { ...update, switchAt: switchHeight(update, height) });
+      }
     } else if (update.state === 'waiting' && height >= update.retryAt) {
       prepare(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
     }
