@@ -1,0 +1,8 @@
+# The docker releases the node image is built with, one per line; text after a
+# '#' is a comment. The first is the default image's, built under FLUX_E2E_TAG;
+# each other is built under FLUX_E2E_TAG-d<version> (build-images.sh
+# DOCKER_VERSIONS=all), and run-parallel.sh runs every suite marked
+# `// docker: each` on each of them.
+29.3.1   # every Arcane node (check-docker-versions.sh holds the default to it)
+29.10.0  # the docker the next ArcaneOS image ships
+28.1.1   # minimumDockerAllowedVersion, the oldest a legacy node may run

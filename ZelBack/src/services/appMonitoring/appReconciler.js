@@ -2,7 +2,6 @@ const config = require('config');
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
 const dbHelper = require('../dbHelper');
-const serviceHelper = require('../serviceHelper');
 const dockerService = require('../dockerService');
 const volumeService = require('../utils/volumeService');
 const mountParser = require('../utils/mountParser');
@@ -111,19 +110,17 @@ const VOLUME_MOUNT_RETRY_MS = 30 * 1000;
 // different events, and noting one must not swallow the other.
 const volumeFaultNoted = new Map();
 
-// A running container attached to NO network (a stale libnetwork endpoint left
-// by an earlier failed start) is healed by recreating it (force-remove + fresh
-// create; a plain start reuses the broken endpoint, and `network connect` does
-// not restore published host ports). The remove is destructive, so it is guarded:
+// A running container attached to NO network is healed by recreating it
+// (force-remove + fresh create; a plain start brings it up detached again, and
+// `network connect` does not restore published host ports). On docker 29.0 to
+// 29.9, a start that fails setting up the container's networking (a host port
+// another process holds) strips the container of its networks, and every later
+// start of it succeeds detached. Docker attaches networks during the start and serves its API only
+// once it has restored the containers it kept running, so one inspect is the
+// answer: the inspect after each start this node makes, and a network
+// disconnect event for a container detached later. The remove is destructive,
+// so it is guarded:
 //
-//   - Confirmed in-pass: on first sight of the detached state we settle, then
-//     re-inspect, and only act if it is still detached. Counting observations
-//     across reconciles would not do this - two reconciles can run back-to-back
-//     (a die event lands while the sweep's pass is in flight, and the workqueue
-//     re-runs the id immediately), so both "observations" can come from the same
-//     instant. A settle + re-read guarantees the time separation the confirmation
-//     is for: a transient inspect (dockerd mid-restart, the brief pre-IP window)
-//     never destroys a healthy container.
 //   - Paced, not capped: heal attempts walk their own durable ladder in
 //     appsRuntimeState (same shape as the crash backoff, up to a 30m cap, but a
 //     SEPARATE history - sharing one would let a heal's attempts hold down the
@@ -145,29 +142,9 @@ const volumeFaultNoted = new Map();
 // purpose" (otherwise a restart between the remove and the recreate makes the next
 // reconcile read the absence as tampering and, on a failed recreate, uninstall the
 // app). That lives in appsRuntimeState.networkHealRemoval, not here.
-const NETWORK_DETACH_CONFIRM_MS = 3000;
-// ...and the detach must ALSO have persisted for this long since we first saw it.
-// A dockerd restart with live-restore can answer an inspect before libnetwork has
-// re-populated endpoint IPs on running containers - and the event-stream reconnect
-// sweep enqueues every component at exactly that moment, so a short confirm alone
-// would rebuild every container on the node. This is wall-clock since the first
-// sighting, NOT a count of reconcile passes (two passes can land in the same
-// instant), so it is a real settle window whatever the trigger cadence.
-const DETACHED_PERSIST_MS = 60 * 1000;
-// id -> ms epoch of the first detached sighting of the current episode
-const detachedSince = new Map();
-// One container detached is a stale endpoint. Several at once is the daemon, not
-// the containers - refuse to force-remove the whole node's workload on that read.
-const DETACH_STORM_THRESHOLD = 3;
 // a pruned network cannot be repaired by recreating the container - re-check on a
 // slow pace so a restored network is picked up without an hour's wait
 const NETWORK_PRUNED_RETRY_MS = 5 * 60 * 1000;
-// a container is normally verified attached only on the reconcile after its start,
-// i.e. the hourly sweep. But this pathology is BORN at start time, so re-check
-// shortly after every start/recreate we perform: detached-at-boot then heals in
-// under a minute, with the sweep as the backstop. (Docker network events cannot
-// cover this: a container born detached never emits a disconnect.)
-const POST_START_VERIFY_MS = 30 * 1000;
 // how long a run must last for the component to count as having run on this node
 const FIRST_RUN_PROOF_MS = config.fluxapps.firstRunProofMs;
 
@@ -435,12 +412,31 @@ async function passesActingOn(mainAppName, type) {
   await Promise.all(passes);
 }
 
-operationRegistry.onReleased((mainAppName) => {
-  const identifiers = awaitingRelease.get(mainAppName);
-  if (!identifiers) return;
+/**
+ * Passes every component of an app an operation has let go, with those deferred
+ * to the operation. An operation may have created, started or replaced any of
+ * them, and a stop it made raises no die event: an election's decision stands
+ * over a container a redeploy left created, and a start can bring a container
+ * up detached.
+ * @param {string} mainAppName
+ * @returns {Promise<void>}
+ */
+async function passReleasedApp(mainAppName) {
+  const identifiers = awaitingRelease.get(mainAppName) ?? new Set();
   awaitingRelease.delete(mainAppName);
+  try {
+    const installed = await appQueryService.installedApps(mainAppName);
+    // eslint-disable-next-line no-use-before-define
+    if (installed?.status === 'success') (await componentIdsOf(installed.data)).forEach((id) => identifiers.add(id));
+  } catch (error) {
+    log.warn(`appReconciler - the components of ${mainAppName} could not be listed once an operation let it go: ${error.message}`);
+  }
   // eslint-disable-next-line no-use-before-define
-  setImmediate(() => identifiers.forEach((identifier) => enqueue(identifier)));
+  identifiers.forEach((identifier) => enqueue(identifier));
+}
+
+operationRegistry.onReleased((mainAppName) => {
+  setImmediate(() => passReleasedApp(mainAppName).catch((error) => log.error(`appReconciler - ${mainAppName}: ${error.message}`)));
 });
 
 /**
@@ -588,7 +584,6 @@ async function recreateMissing(identifier, op) {
     log.info(`appReconciler - recreated missing container ${identifier}`);
     fluxEventBus.publish('reconciler:actuated', { identifier, action: 'recreated' });
     enqueue(identifier);
-    scheduleRetry(identifier, POST_START_VERIFY_MS); // verify it came up attached
   } catch (err) {
     // stopped for a removal, which runs next
     if (err instanceof operationRegistry.OperationPreemptedError) throw err;
@@ -665,9 +660,13 @@ async function recreateForNetworkHeal(identifier, op) {
     await containerHealthMonitor.recreateMissingContainers(identifier, { softOnly: true, start: false, signal: op.signal });
     appInspector.startAppMonitoring(identifier);
     log.info(`appReconciler - recreated ${identifier} to clear a detached network endpoint`);
+    // The starts that left the container detached are no fault of the container
+    // rebuilt here: it starts with a clear ladder, and heals are paced on their own.
+    await appsRuntimeState.clearRestartLadder(identifier).catch((error) => {
+      log.warn(`appReconciler - the restart ladder of ${identifier} was not cleared after its rebuild: ${error.message}`);
+    });
     fluxEventBus.publish('reconciler:actuated', { identifier, action: 'recreated', reason: 'networkDetached' });
     enqueue(identifier);
-    scheduleRetry(identifier, POST_START_VERIFY_MS); // verify it came up attached
   } catch (err) {
     // stopped for a removal, which runs next
     if (err instanceof operationRegistry.OperationPreemptedError) throw err;
@@ -697,7 +696,6 @@ async function recreateForNetworkHeal(identifier, op) {
 async function clearNetworkHealState(identifier) {
   networkDetachedNoted.delete(identifier);
   networkPrunedNoted.delete(identifier);
-  detachedSince.delete(identifier);
   await appsRuntimeState.clearNetworkHeal(identifier);
 }
 
@@ -732,58 +730,20 @@ async function networkHealBlocker(identifier, spec) {
 }
 
 /**
- * Heals a container that looks running-but-detached from its own docker network:
- * confirm it (settle + re-inspect), require its network to still exist, then
- * force-remove (keeping bind-mounted data) and recreate with a fresh endpoint.
- * Force-remove is required because the recreate path (appDockerCreate) 409s on an
- * existing container name; `docker network connect` on a live container does not
- * restore published host ports, so only a recreate fully heals it.
+ * Heals a container running detached from its own docker network: require its
+ * network to still exist, then force-remove (keeping bind-mounted data) and
+ * recreate with a fresh endpoint. Force-remove is required because the recreate
+ * path (appDockerCreate) 409s on an existing container name; `docker network
+ * connect` on a live container does not restore published host ports, so only a
+ * recreate fully heals it.
+ * @param {string} identifier
+ * @param {string} mainAppName
+ * @param {object} spec The component's local spec.
+ * @param {object} attachment The detached attachment docker reported.
+ * @returns {Promise<void>}
  */
-async function healDetachedNetwork(identifier, mainAppName, spec) {
-  // Confirm in-pass: a detached read can be transient (dockerd mid-restart, the
-  // brief window before an endpoint gets its IP). Settle, then look again, and
-  // only destroy on a state that survived the gap.
-  log.warn(`appReconciler - ${identifier} appears detached from its docker network; confirming before acting`);
-  await serviceHelper.delay(NETWORK_DETACH_CONFIRM_MS);
-  const confirmed = await dockerActual(identifier);
-  if (!confirmed.reachable || confirmed.indeterminate || !confirmed.exists || !confirmed.running) {
-    // docker went unhappy, or the container is no longer running: nothing here can
-    // be justified on this read. The next pass reconciles whatever it actually is.
-    scheduleRetry(identifier, MANAGED_RETRY_MS);
-    return;
-  }
-  if (!dockerService.isContainerDetachedFromNetwork(confirmed.attachment)) {
-    log.info(`appReconciler - ${identifier} is attached after all; no heal needed`);
-    await clearNetworkHealState(identifier);
-    return;
-  }
-  const { networkMode } = confirmed.attachment;
-
-  // The detach must also have PERSISTED. A dockerd restart (live-restore) can serve
-  // a successful inspect before libnetwork has re-populated endpoint IPs, and the
-  // reconnect sweep enqueues everything at that moment - without a real settle
-  // window we would rebuild every container on the node.
-  if (!detachedSince.has(identifier)) {
-    detachedSince.set(identifier, Date.now());
-    log.warn(`appReconciler - ${identifier} detached; waiting for it to persist before healing`);
-    scheduleRetry(identifier, DETACHED_PERSIST_MS);
-    return;
-  }
-  const detachedFor = Date.now() - detachedSince.get(identifier);
-  if (detachedFor < DETACHED_PERSIST_MS) {
-    scheduleRetry(identifier, DETACHED_PERSIST_MS - detachedFor);
-    return;
-  }
-
-  // Several containers detached at once is a daemon-level fault, not N stale
-  // endpoints. Force-removing the node's whole workload on that read is never the
-  // right answer - say so loudly and wait for the daemon to settle instead.
-  if (detachedSince.size >= DETACH_STORM_THRESHOLD) {
-    log.error(`appReconciler - ${detachedSince.size} containers look detached at once; treating this as a docker-level fault and NOT recreating any of them (including ${identifier})`);
-    fluxEventBus.publish('reconciler:actuated', { identifier, action: 'networkDetachStorm', count: detachedSince.size });
-    scheduleRetry(identifier, NETWORK_PRUNED_RETRY_MS);
-    return;
-  }
+async function healDetachedNetwork(identifier, mainAppName, spec, attachment) {
+  const { networkMode } = attachment;
 
   // Only a stale endpoint (network present, container not attached) is heal-able.
   // If the network itself is gone the recreate would fail on a missing NetworkMode,
@@ -843,6 +803,22 @@ async function healDetachedNetwork(identifier, mainAppName, spec) {
   // The remove and the recreate are one rebuild, an operation on the app: a backup
   // or restore reads and replaces the volume it rebuilds the container over.
   await rebuildHolding(identifier, (op) => clearStaleEndpoint(identifier, mainAppName, op));
+}
+
+/**
+ * Heals a container this pass has just started or restarted if it came up
+ * detached: docker attaches a container's networks during the start, so the
+ * inspect after it is the start's network outcome.
+ * @param {string} identifier
+ * @param {string} mainAppName
+ * @param {object} spec The component's local spec.
+ * @returns {Promise<void>}
+ */
+async function healIfStartedDetached(identifier, mainAppName, spec) {
+  const started = await dockerActual(identifier);
+  if (started.running && !started.indeterminate && dockerService.isContainerDetachedFromNetwork(started.attachment)) {
+    await healDetachedNetwork(identifier, mainAppName, spec, started.attachment);
+  }
 }
 
 /**
@@ -982,7 +958,6 @@ async function reconcile(rawIdentifier) {
     // is dropped by the uninstaller via appsRuntimeState.remove)
     networkDetachedNoted.delete(identifier);
     networkPrunedNoted.delete(identifier);
-    detachedSince.delete(identifier);
     return;
   }
 
@@ -1235,12 +1210,10 @@ async function reconcile(rawIdentifier) {
           return;
         }
         fluxEventBus.publish('reconciler:actuated', { identifier, action: 'restarted', reason: 'operatorRequested' });
-        // A restart is a start, so it can come up on a stale endpoint the same way.
-        scheduleRetry(identifier, POST_START_VERIFY_MS);
-        // Last, because it throws. The bounce above already happened, so a write
-        // failure must not also cost the event and the attachment check a
-        // successful restart is owed - it is the record that failed, not the
-        // restart.
+        // Before the heal, because it throws. The bounce above already happened, so
+        // a write failure must not also cost the event a successful restart is owed
+        // - it is the record that failed, not the restart. A heal before it that
+        // threw would leave the generation unrecorded and bounce the container again.
         //
         // The throw reaches the pass-level retry, which PACES it - a rate, not a
         // bound, and the difference matters. UNHANDLED_FAILURE_RETRIES clears only
@@ -1250,6 +1223,7 @@ async function reconcile(rawIdentifier) {
         // condition to be something the node observes centrally rather than each
         // write site discovering it alone, which is its own change.
         await appsRuntimeState.recordRestartGeneration(identifier, desiredGeneration);
+        await healIfStartedDetached(identifier, mainAppName, spec);
         return;
       }
       // The container is where it should be; monitoring may not be. A stop turns
@@ -1269,7 +1243,7 @@ async function reconcile(rawIdentifier) {
       }
       return; // running and properly attached (heal state was cleared above)
     }
-    await healDetachedNetwork(identifier, mainAppName, spec);
+    await healDetachedNetwork(identifier, mainAppName, spec, actual.attachment);
     return;
   }
 
@@ -1388,16 +1362,13 @@ async function reconcile(rawIdentifier) {
   // would bounce a container the operator has just watched come up.
   log.info(`appReconciler - ${identifier} restarted`);
   fluxEventBus.publish('reconciler:actuated', { identifier, action: 'started', exitCode: actual.exitCode });
-  // A start is exactly when a container can come up attached to no network (a stale
-  // endpoint left by an earlier failed start). The attachment we hold was sampled
-  // BEFORE this start, so verify the new one shortly - otherwise a detached-at-boot
-  // container waits for the hourly sweep.
-  scheduleRetry(identifier, POST_START_VERIFY_MS);
-  // Last, because it throws - the start above already happened, and the record
-  // failing must not cost the bookkeeping that start is owed.
+  // The start above already happened: the record failing must not cost the
+  // bookkeeping that start is owed, and the heal after it acts on a start whose
+  // request is recorded as carried out.
   if (satisfiesRestart) {
     await appsRuntimeState.recordRestartGeneration(identifier, pendingGeneration);
   }
+  await healIfStartedDetached(identifier, mainAppName, spec);
 }
 
 // --- workqueue (per-key single-flight, boot-gated) -----------------------
@@ -1947,7 +1918,6 @@ function forgetDesiredState(rawIdentifier) {
   volumeFaultNoted.delete(identifier);
   networkDetachedNoted.delete(identifier);
   networkPrunedNoted.delete(identifier);
-  detachedSince.delete(identifier);
 }
 
 /**
