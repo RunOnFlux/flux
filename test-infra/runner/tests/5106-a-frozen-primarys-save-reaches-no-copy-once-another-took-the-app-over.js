@@ -13,7 +13,8 @@
  * and saves at once: it shares with no holder in the generation. Its peers gone, it
  * fences, or once A hands it the generation it stops as outside it; either way it
  * drops its folder holding the generation and takes it back receiving, and A
- * admits it. FDM then names C, which starts within the generation, opening none.
+ * admits it. A's copy is then removed and FDM names C, which starts within the
+ * generation, opening none: every other holder holds it.
  */
 import {
   describe, it, before,
@@ -28,6 +29,8 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
 import { freeze, wake, resetConnections } from '../framework/cutoff.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { authenticate } from '../auth.js';
+import { fluxTeamKey } from '../framework/keys.js';
 
 const TAKEOVER_MS = 4 * 60 * 1000;
 
@@ -54,6 +57,7 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
   });
 
   afterTeardown(async function () {
+    await client(A)?.releaseAllCheckpoints().catch(() => {});
     fleet?.stop();
     if (frozen) await wake(fleet.env, B).catch(() => {});
     await resetFdm().catch(() => {});
@@ -123,10 +127,17 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
     expect((await dbClient(A + 1).folderGeneration(appName)).generation.members).to.have.members([socket(A), socket(C), socket(B)]);
   });
 
-  it('starts within the generation, opening none, on a holder FDM names next', async function () {
-    this.timeout(TAKEOVER_MS + 120000);
+  it('starts within the generation, opening none, on the holder that takes the app once the primary\'s copy is removed', async function () {
+    this.timeout(TAKEOVER_MS + 300000);
     const secondFrom = client(C).getLastEventId();
+    const teamAuth = (await authenticate(client(A).url, fluxTeamKey())).zelidauth;
 
+    // Its spawner would place the app again on the node it was just removed from.
+    await client(A).holdCheckpoint('spawner:beforeInstall', appName);
+    await client(A).removeAppLocally(appName, teamAuth);
+    await waitFor(async () => !(await dbClient(C + 1).getAppLocations(appName)).some((row) => String(row.ip).split(':')[0] === client(A).ip), {
+      timeout: 180000, interval: 2000, label: 'the removed primary gone from the second standby\'s locations',
+    });
     await electMaster(appName, client(C).ip);
     await client(C).waitForEvent('primaryRole:changed', (d) => d.identifier === fleet.identifier && d.to === 'promoting', TAKEOVER_MS, { afterId: secondFrom });
     await waitForUp(client(C), appName, 'the holder FDM names runs the app', { timeout: TAKEOVER_MS, interval: 3000 });
