@@ -112,6 +112,12 @@ async function peerComponentState(peerSocketAddr, {
     {},
     { timeout: PEER_PROBE_TIMEOUT_MS },
   );
+  // A peer that answers in its own words is not silent: what an earlier pass
+  // counted of its silence no longer stands.
+  if (asked.verdict === IdentityVerdict.VERIFIED) {
+    goneSince.delete(`${identifier}|${peerSocketAddr}`);
+    freedBySilence.get(identifier)?.delete(peerSocketAddr);
+  }
   if (asked.verdict === IdentityVerdict.MISROUTED) {
     fluxEventBus.count('masterSlave:decision', identifier, 'peerMisrouted');
     log.info(`${logPrefix}: a call to peer node (${label}) at ${ipToCheck} was answered by ${asked.answeredAs} for app:${appName} - what it runs is unknown, will not start`);

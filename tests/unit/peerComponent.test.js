@@ -12,7 +12,7 @@ const globalState = require('../../ZelBack/src/services/utils/globalState');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const {
   PeerComponent, componentStateOnPeers, componentStateOnOtherHolders, peerComponentState, peerUndecided,
-  silentPrimaryWaitMs, forgetGone,
+  silentPrimaryWaitMs, forgetGone, peersFreedBySilence,
 } = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 
 describe('peerComponent tests', () => {
@@ -251,6 +251,18 @@ describe('peerComponent tests', () => {
         clock.tick(1000);
 
         expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.UNKNOWN);
+      });
+
+      it('no longer counts a peer free by its silence once it answers in its own words', async () => {
+        evidence([]);
+        const { second } = await goneTwice(fluxNetworkHelper.PeerFinding.NOTHING);
+        expect(second).to.equal(PeerComponent.NOT_RUNNING);
+        expect(peersFreedBySilence(appCtx.identifier)).to.deep.equal([PEER]);
+
+        peerIdentityService.askSigned.resolves({ verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer: { held: [] } });
+        expect(await peerComponentState(PEER, appCtx)).to.equal(PeerComponent.NOT_RUNNING);
+
+        expect(peersFreedBySilence(appCtx.identifier)).to.deep.equal([]);
       });
 
       it('waits twice the time a node takes to lose its peer set', () => {
