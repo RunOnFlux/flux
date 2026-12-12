@@ -481,7 +481,7 @@ describe('a single-writer folder type has one writer', function () {
     const client = env.clients[target];
     const ip = ipOf(target);
     const from = client.getLastEventId();
-    const writesBefore = (await writesTo(target, a.folder)).length;
+    const seqBefore = Math.max(0, ...(await writesTo(target, a.folder)).map((w) => w.arrivedSeq));
     await client.holdCheckpoint(BEFORE_FOLDER_WRITE, a.folder);
     try {
       await setFolderConfig({ ip, folder: a.folder, fields: { devices: [] } });
@@ -503,9 +503,10 @@ describe('a single-writer folder type has one writer', function () {
     } finally {
       await setFolderPatchDelay({ ip, ms: 0 });
     }
-    const since = (await writesTo(target, a.folder)).slice(writesBefore);
+    const since = (await writesTo(target, a.folder)).filter((w) => w.arrivedSeq > seqBefore);
     const promotion = since.find((w) => w.body?.type === 'sendreceive');
-    expect(promotion, 'fixture: the promotion\'s type change was not applied').to.not.equal(undefined);
+    expect(promotion, `fixture: the promotion's type change was not applied; writes: ${JSON.stringify(since.map((w) => [w.method, w.arrivedSeq, w.appliedSeq, w.body?.type, Object.keys(w.body ?? {}).join('+')]))}`)
+      .to.not.equal(undefined);
     expect(since.filter((w) => w.arrivedSeq > promotion.arrivedSeq && w.arrivedSeq < promotion.appliedSeq),
       'a write reached syncthing before the promotion was applied').to.deep.equal([]);
 
