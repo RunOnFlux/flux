@@ -600,20 +600,18 @@ describe('primary election under a divergent placement order', function () {
     // it owns - here the folder's devices - and must leave the type the role set.
     const identifier = identifierOf(fdmApp);
     const folder = folderOf(fdmApp);
+    // A copy emptied as it entered a generation is ready again only once a monitor
+    // pass has found it synced, and the pass below is held: the target is a
+    // stood-down holder never outside a generation. The syncthing stub carries no
+    // data, and an empty copy is rightly never promoted: its copy is given the data
+    // a real syncthing would have pulled.
     const runningAtStart = await Promise.all(holders.map((i) => isUp(env.clients[i], fdmApp)));
-    const target = holders.find((i, k) => !runningAtStart[k]);
-    expect(target, 'fixture: an earlier test left no stood-down holder').to.not.equal(undefined);
-    // The syncthing stub carries no data, and an empty copy is rightly never
-    // promoted: the target's copy is given the data a real syncthing would have
-    // pulled. A copy emptied as it entered a generation was found not ready, and
-    // is ready again on the monitor's next pass, before the pass below is held.
-    const fillFrom = env.clients[target].getLastEventId();
+    const everOutside = await Promise.all(holders.map(async (i) => (await dbClient(i + 1).folderGeneration(fdmApp)).readyIn !== null));
+    const target = holders.find((i, k) => !runningAtStart[k] && !everOutside[k]);
+    expect(target, 'fixture: an earlier test left no stood-down holder never outside a generation').to.not.equal(undefined);
     const filled = await execInContainer(env.clients[target].container,
       `sh -c 'printf held > /mnt/appdata/flux-apps/${folder}/appdata/held-data'`);
     expect(filled.exitCode, `fixture: the target's copy could not be filled: ${filled.output}`).to.equal(0);
-    if ((await dbClient(target + 1).folderGeneration(fdmApp)).readyIn !== null) {
-      await env.clients[target].waitForEvent('syncthing:folderReady', (d) => d.folder === folder, 180000, { afterId: fillFrom });
-    }
     const targetIp = subnet.nodeIp(target + 1);
     const client = env.clients[target];
     expect((await getFolderConfig(targetIp, folder))?.type, 'fixture: the stood-down holder\'s folder receives').to.equal('receiveonly');
