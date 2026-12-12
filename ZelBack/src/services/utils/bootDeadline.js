@@ -95,6 +95,14 @@ function start(needed) {
 }
 
 /**
+ * Resolves when the deadline falls, at once once it has.
+ * @returns {Promise<void>}
+ */
+function whenPassed() {
+  return new Promise((resolve) => { setTimeout(resolve, msLeft()); });
+}
+
+/**
  * Where this node stands on knowing its collateral: starting until the deadline,
  * out of service after it until fluxd names it.
  * @returns {{state: 'known'}|{state: 'starting', secondsLeft: number}|{state: 'outOfService'}}
@@ -112,4 +120,5 @@ module.exports = {
   msLeft,
   standing,
   start,
+  whenPassed,
 };

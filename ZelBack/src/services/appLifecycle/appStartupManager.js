@@ -454,14 +454,18 @@ async function tidyPlacementsOnBoot() {
 
 // What a wait answers when an owner holds the node out of service.
 const OUT_OF_SERVICE = Symbol('outOfService');
+// What a wait answers when boot's deadline passes first.
+const DEADLINE_PASSED = Symbol('deadlinePassed');
 
 /**
  * Decide the apps this node runs after boot: remove them all when the node may
  * run none, otherwise wait for fluxd, confirmation, the app database and this
- * node's address and reconcile them, all by boot's deadline (utils/bootDeadline): a wait not met by
- * then ends on the hold the deadline puts on the node. A node an owner holds out
- * of service, at any point of this, is left to the removal the hold starts
- * (nodeStatusMonitor.initialize): boot removes nothing for it and starts nothing.
+ * node's address and reconcile them, all by boot's deadline (utils/bootDeadline).
+ * An app database not ready by then removes every app: their locations lapse
+ * before the node could announce them, and the node stays in service. A node an
+ * owner holds out of service, at any point of this, is left to the removal the
+ * hold starts (nodeStatusMonitor.initialize): boot removes nothing for it and
+ * starts nothing.
  * Boot's deadline is met once boot decides, before the decision is carried out.
  * The apps it removes are removed in the background, each held as departing
  * until its removal ends. Boot settles however it ends.
@@ -550,12 +554,19 @@ async function manageAppsOnBoot(bootContext) {
     // flux-upnpd's and boot waits on nothing of it.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const upnpNode = !upnpd.connection() && upnpService.isUPNP();
-    const ready = await unlessTakenOut(Promise.all([
-      globalState.waitForDbReady(),
-      fluxNetworkHelper.waitForLocalSocketAddress(),
-      upnpNode ? upnpService.whenUPNPReady() : null,
+    const ready = await unlessTakenOut(Promise.race([
+      Promise.all([
+        globalState.waitForDbReady(),
+        fluxNetworkHelper.waitForLocalSocketAddress(),
+        upnpNode ? upnpService.whenUPNPReady() : null,
+      ]),
+      bootDeadline.whenPassed().then(() => DEADLINE_PASSED),
     ]));
     if (ready === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+    if (ready === DEADLINE_PASSED) {
+      log.error('appStartupManager - The app database, address or router ports were not ready by boot\'s deadline, removing all apps');
+      return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
+    }
     const [, localSocketAddr] = ready;
 
     log.info('appStartupManager - Daemon, DB, address and node confirmed, reconciling apps');

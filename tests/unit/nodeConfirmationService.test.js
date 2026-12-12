@@ -19,7 +19,6 @@ describe('nodeConfirmationService', () => {
   let clock;
   let getFluxNodeStatusStub;
   let getLocalSocketAddressStub;
-  let getKnownLocalSocketAddressStub;
   let getFluxNodePublicKeyStub;
   let getFluxnodeBySocketAddressStub;
   let logStub;
@@ -35,7 +34,6 @@ describe('nodeConfirmationService', () => {
     clock = sinon.useFakeTimers({ shouldAdvanceTime: false });
     getFluxNodeStatusStub = sinon.stub();
     getLocalSocketAddressStub = sinon.stub();
-    getKnownLocalSocketAddressStub = sinon.stub().returns('1.2.3.4:16127');
     getFluxNodePublicKeyStub = sinon.stub();
     getFluxnodeBySocketAddressStub = sinon.stub();
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
@@ -51,7 +49,6 @@ describe('nodeConfirmationService', () => {
       './daemonService/daemonServiceFluxnodeRpcs': { getFluxNodeStatus: getFluxNodeStatusStub },
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
-        getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
         getFluxNodePublicKey: getFluxNodePublicKeyStub,
         onLocalSocketAddressKnown: (listener) => { ownAddressKnown = listener; },
         onLocalSocketAddressChange: (listener) => { ownAddressChanged = listener; },
@@ -483,91 +480,6 @@ describe('nodeConfirmationService', () => {
       await clock.tickAsync(0);
 
       expect(getLocalSocketAddressStub.callCount).to.equal(reads);
-    });
-  });
-
-  describe('whenNotConfirmedHere', () => {
-    const settled = async (promise) => {
-      let done = false;
-      promise.then(() => { done = true; });
-      await clock.tickAsync(0);
-      return done;
-    };
-
-    function confirmedAt(ip) {
-      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, ip } });
-    }
-
-    it('resolves when fluxd first reports the node not confirmed', async () => {
-      const notConfirmed = service.whenNotConfirmedHere();
-      expect(await settled(notConfirmed), 'resolved before fluxd reported').to.equal(false);
-      setupNotConfirmed();
-      await service.start();
-      expect(await settled(notConfirmed)).to.equal(true);
-    });
-
-    it('resolves at once where fluxd has reported the node not confirmed', async () => {
-      setupNotConfirmed();
-      await service.start();
-      expect(await settled(service.whenNotConfirmedHere())).to.equal(true);
-    });
-
-    it('waits through a node confirmed at its own address, and resolves when fluxd stops confirming it', async () => {
-      setupConfirmed();
-      confirmedAt('1.2.3.4:16127');
-      await service.start();
-      const notConfirmed = service.whenNotConfirmedHere();
-      expect(await settled(notConfirmed), 'resolved for a node confirmed here').to.equal(false);
-      setupNotConfirmed();
-      await advancePoll();
-      expect(await settled(notConfirmed)).to.equal(true);
-    });
-
-    it('waits through a node fluxd lists by its bare IP, on the default API port', async () => {
-      setupConfirmed();
-      confirmedAt('1.2.3.4');
-      await service.start();
-      expect(await settled(service.whenNotConfirmedHere())).to.equal(false);
-    });
-
-    it('resolves for a node whose collateral fluxd confirms at another address', async () => {
-      setupConfirmed();
-      const notConfirmed = service.whenNotConfirmedHere();
-      confirmedAt('5.6.7.8:16167');
-      await service.start();
-      expect(service.isConfirmed()).to.equal(true);
-      expect(await settled(notConfirmed)).to.equal(true);
-    });
-
-    it('resolves for a listing at the same IP on another API port', async () => {
-      setupConfirmed();
-      confirmedAt('1.2.3.4:16137');
-      await service.start();
-      expect(await settled(service.whenNotConfirmedHere())).to.equal(true);
-    });
-
-    it('resolves once the node learns its own address, where fluxd confirms it elsewhere', async () => {
-      getKnownLocalSocketAddressStub.returns(null);
-      setupConfirmed();
-      confirmedAt('5.6.7.8:16167');
-      await service.start();
-      const notConfirmed = service.whenNotConfirmedHere();
-      expect(await settled(notConfirmed), 'resolved before the node knew its address').to.equal(false);
-
-      getKnownLocalSocketAddressStub.returns('1.2.3.4:16127');
-      ownAddressKnown('1.2.3.4:16127');
-      expect(await settled(notConfirmed)).to.equal(true);
-    });
-
-    it('resolves when fluxd moves the listing away from the node\'s own address', async () => {
-      setupConfirmed();
-      confirmedAt('1.2.3.4:16127');
-      await service.start();
-      const notConfirmed = service.whenNotConfirmedHere();
-
-      confirmedAt('5.6.7.8:16167');
-      await advancePoll();
-      expect(await settled(notConfirmed)).to.equal(true);
     });
   });
 

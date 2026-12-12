@@ -468,23 +468,15 @@ async function startFluxFunctions() {
     nodeStatusMonitor.initialize(appQueryService.installedApps, appUninstaller.removeAppLocally);
     // App startup manager owns all boot-time container lifecycle decisions:
     // Locations expired → remove all. Otherwise wait for daemon/DB, then reconcile.
-    // What boot needs by its deadline, beside fluxd naming this node's collateral.
-    // The router's ports only where FluxOS maps them itself (no flux-upnpd).
+    // What the node needs by boot's deadline to be in service, beside fluxd naming
+    // its collateral. The router's ports only where FluxOS maps them itself (no
+    // flux-upnpd). The app database is not among them: one not ready by then
+    // removes the apps (appStartupManager), and the node serves on without them.
     const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
     bootDeadline.start([
       { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
-      // Only a node fluxd confirms at its own address serves apps there, and only one
-      // listed there is heard by the peers the app database is built from. One listed
-      // elsewhere comes here by a confirmation its benchmark signs, and a benchmark
-      // does not pass on a node held out of service.
-      {
-        name: 'the app database ready',
-        isMet: () => globalState.dbReady === true,
-        whenMet: () => Promise.race([globalState.waitForDbReady(), nodeConfirmationService.whenNotConfirmedHere()]),
-      },
       { name: 'this node\'s address', isMet: () => fluxNetworkHelper.getKnownLocalSocketAddress() !== null, whenMet: () => fluxNetworkHelper.waitForLocalSocketAddress() },
       ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
-      { name: 'boot deciding the installed apps', isMet: () => globalState.bootAppsDecided === true, whenMet: () => globalState.waitForBootAppsDecided() },
     ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
       log.error(`App startup manager error: ${error.message}`);
