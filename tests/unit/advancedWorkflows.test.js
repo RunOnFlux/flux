@@ -7758,7 +7758,7 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(appInstaller, 'verifyAndPullImage').resolves();
       sinon.stub(appsRuntimeState, 'setVolumeOwed').resolves();
       // A volume whose size the update changes takes the new size unless a test says otherwise.
-      sinon.stub(volumeService, 'checkResize').resolves({ fits: true, reason: null });
+      sinon.stub(volumeService, 'checkResize').resolves({ fits: true, refusal: null });
       sinon.stub(volumeService, 'resizeVolume').resolves('grown');
     });
 
@@ -7955,7 +7955,7 @@ describe('advancedWorkflows tests', () => {
       });
 
       it('declines a resize its volume cannot take, touching nothing', async () => {
-        volumeService.checkResize.resolves({ fits: false, reason: 'the volume of fluxmyapp holds 4.6 GB, more than fits in 3 GB' });
+        volumeService.checkResize.resolves({ fits: false, refusal: 'the volume of fluxmyapp holds 4.6 GB, more than fits in 3 GB' });
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 3 });
 
         await updateInstalledApps();
@@ -8382,7 +8382,7 @@ describe('advancedWorkflows tests', () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       const replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
       const publish = sinon.spy(fluxEventBus, 'publish');
-      volumeService.checkResize.resolves({ fits: false, reason: 'the volume of fluxweb_myapp holds 4.6 GB, more than fits in 4 GB' });
+      volumeService.checkResize.resolves({ fits: false, refusal: 'the volume of fluxweb_myapp holds 4.6 GB, more than fits in 4 GB' });
       dbHelper.findOneInDatabase.resolves({ ...newSpec, compose: [{ ...newSpec.compose[0], hdd: 4 }] });
 
       await updateInstalledApps();

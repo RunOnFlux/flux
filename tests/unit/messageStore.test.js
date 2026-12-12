@@ -6,6 +6,7 @@ const { REGISTRY_CACHE_GROUP } = require('../../ZelBack/src/services/utils/regis
 const proxyquire = require('proxyquire').noCallThru();
 const fluxService = require('../../ZelBack/src/services/fluxService');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
+const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const { MAX_ENTERPRISE_LENGTH, INSTALL_ERROR_MAX_LENGTH } = require('../../ZelBack/src/services/utils/appConstants');
 
 describe('messageStore tests', () => {
@@ -317,7 +318,7 @@ describe('messageStore tests', () => {
           fluxEventBusPublished = [];
           messageStore = proxyquire('../../ZelBack/src/services/appMessaging/messageStore', {
             ...messageStoreStubs,
-            '../utils/fluxEventBus': { publish: (...args) => fluxEventBusPublished.push(args) },
+            '../utils/fluxEventBus': { publish: (...args) => fluxEventBusPublished.push(args), isMessageWithheld: () => false },
           });
           if (before === undefined) delete process.env.FLUXOS_PATH;
           else process.env.FLUXOS_PATH = before;
@@ -363,6 +364,18 @@ describe('messageStore tests', () => {
           sinon.assert.notCalled(unpaidAdmissionStub.admitUnpaid);
           sinon.assert.calledOnce(dbHelperStub.insertOneToDatabase);
         });
+      });
+
+      it('takes no message withheld from this node, and says why', async () => {
+        dbHelperStub.findOneInDatabase.resolves({ height: 900, txid: 't', value: 1 });
+        sinon.stub(fluxEventBus, 'isMessageWithheld').callsFake((hash) => hash === pending.hash);
+        const onRefusal = sinon.stub();
+
+        const result = await messageStore.storeAppTemporaryMessage(pending, { onRefusal });
+
+        expect(result).to.equal(false);
+        sinon.assert.notCalled(dbHelperStub.insertOneToDatabase);
+        sinon.assert.calledOnceWithExactly(onRefusal, 'it is withheld from this node');
       });
 
       it('takes an unpaid message from any link on a node that is not Arcane', async () => {

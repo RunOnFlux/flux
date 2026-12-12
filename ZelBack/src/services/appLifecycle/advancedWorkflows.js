@@ -4300,9 +4300,9 @@ async function mayReplace(appSpecifications, { images, resizes = [] }, op) {
   // A volume is resized in place, keeping what it holds, only when what it holds fits.
   for (const { appId, hdd } of resizes) {
     // eslint-disable-next-line no-await-in-loop
-    const resize = await volumeService.checkResize(appId, hdd).catch((error) => ({ fits: false, reason: error.message }));
+    const resize = await volumeService.checkResize(appId, hdd).catch((error) => ({ fits: false, refusal: error.message }));
     if (!resize.fits) {
-      decline(resize.reason);
+      decline(resize.refusal);
       return false;
     }
   }
