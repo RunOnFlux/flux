@@ -16,13 +16,17 @@
 //   node framework/upgrade-base.js --list       every declaring suite in tests/, the
 //                                               transitional ones marked
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import {
+  closeSync, openSync, readSync, readdirSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const RUNNER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLONE = path.resolve(RUNNER, '../..');
 const MARKER = /^\/\/ upgrades-from: (release|v\d+\.\d+\.\d+)$/;
+// Longer than any first line the marker can be.
+const FIRST_LINE_BYTES = 128;
 const RELEASE_TAG = /^v\d+\.\d+\.\d+$/;
 
 function git(...args) {
@@ -35,7 +39,15 @@ function git(...args) {
  * @returns {string|null}
  */
 export function upgradesFrom(file) {
-  const [first] = readFileSync(file, 'utf8').split('\n', 1);
+  const head = Buffer.alloc(FIRST_LINE_BYTES);
+  const fd = openSync(file, 'r');
+  let read;
+  try {
+    read = readSync(fd, head, 0, FIRST_LINE_BYTES, 0);
+  } finally {
+    closeSync(fd);
+  }
+  const [first] = head.toString('utf8', 0, read).split('\n', 1);
   return MARKER.exec(first)?.[1] ?? null;
 }
 

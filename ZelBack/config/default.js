@@ -146,6 +146,7 @@ module.exports = {
         appsInstallingLocations: 'appsinstallinglocations', // stores install location of flux apps as documents containing name, ip, obtainedAt
         appsInstallingErrorsLocations: 'appsInstallingErrorsLocations', // stores install errors location of flux apps as documents containing name, hash, ip, obtainedAt
         appStateEvents: 'appstateevents', // event log for running app state (apprunning, sigterm, appremoved, evicted)
+        nodeOperators: 'nodeoperators', // the latest fluxnodeoperator announcement of each listed node, by collateral
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts', // stores signed appinstalling broadcasts for sync
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts', // stores signed appinstalling error broadcasts for sync
         // session revocations, each held as the signed line it was verified from until
@@ -725,6 +726,9 @@ module.exports = {
     // answer. The largest app message the validator allows is under 3 MB
     // (tests/unit/gossipMessageSize.test.js).
     gossipMessageMaxBytes: 8 * 1024 * 1024,
+    // how long a set sync (services/setSync.js) waits for a peer's next answer
+    // before it moves on to the next peer
+    setSyncAnswerTimeoutMs: 30000,
     // the largest websocket message a node takes, from a peer or a browser: a
     // sync answer of syncAnswerBatchBytes of events, a separator per event and
     // its envelope. ws closes the connection on one over it before it is parsed.

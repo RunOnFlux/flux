@@ -770,6 +770,20 @@ export function dbClient(nodeNum) {
     // deliberately, since a node already running on a bundle only loses it at the next boot.
     // So this answers null for a node that has adopted and not yet stored. Poll it; a single
     // sample compared across nodes reports a level fleet as out of step.
+    // The node operator announcements this node keeps (nodeOperators.js), one per listed
+    // node: { collateral, socketAddress, operator, broadcastedAt }, operator null where the
+    // node announced none.
+    async nodeOperators() {
+      const globalDb = await db('appsGlobal');
+      const members = await globalDb.collection('nodeoperators').find({}).toArray();
+      return members.map((m) => ({
+        collateral: m._id,
+        socketAddress: m.message.data.socketAddress,
+        operator: m.message.data.operator,
+        broadcastedAt: m.message.data.broadcastedAt,
+      }));
+    },
+
     async policyBundle() {
       const localDb = await db('local');
       return localDb.collection('policydocuments').findOne({ _id: 'networkPolicy' });

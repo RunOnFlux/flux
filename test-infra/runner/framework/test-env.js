@@ -1139,7 +1139,7 @@ export function fleetSyncOverrides({
 // nothing else should.
 export async function createTestEnv({
   hookCtx = null, nodes = 1, deferredNodes = 0, legacyNodes = [], unprivilegedNodes = [], stubPeers = [], syncedNodes = null, silentSyncPeers = [],
-  unverifiableSyncPeers = [], answeringSyncPeers = [], policyUnawarePeers = [], arcaneStubPeers = [], stubPeeredWith = null,
+  unverifiableSyncPeers = [], answeringSyncPeers = [], policyUnawarePeers = [], arcaneStubPeers = [], stubCapabilities = {}, stubPeeredWith = null,
   configOverrides = null, nodeConfigOverrides = {}, nodeTiers = null, dataCenter = true,
   tickerAutostart = false, discoveryAutostart = false, nodeStatusOverrides = {},
   // How many blocks after its last confirmation each node confirms again: 1, or
@@ -1394,6 +1394,17 @@ export async function createTestEnv({
       throw new Error(`createTestEnv: policyUnawarePeers index ${index} is not one of stubPeers [${stubPeers.join(', ')}]`);
     }
   }
+  // Capabilities a stub claims beyond its own, by stub index: a node then sends it what it
+  // sends only to peers claiming them. The stub implements none of their protocols, so a
+  // question a node puts to it under one goes unanswered.
+  for (const [index, names] of Object.entries(stubCapabilities)) {
+    if (!stubPeers.includes(Number(index))) {
+      throw new Error(`createTestEnv: stubCapabilities names ${index}, which is not one of stubPeers [${stubPeers.join(', ')}]`);
+    }
+    if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && /^[A-Za-z]+$/.test(name))) {
+      throw new Error(`createTestEnv: stubCapabilities for ${index} is not a list of capability names`);
+    }
+  }
   // A stub that speaks as an Arcane node: it advertises arcaneLink, authenticates
   // its links and MACs what it sends, so what it relays is taken as from any
   // Arcane peer. Every other stub stays unauthenticated, as a legacy node is.
@@ -1489,6 +1500,7 @@ export async function createTestEnv({
   env.unlistedNodes = Object.keys(collateralOf).map((nodeNumber) => Number(nodeNumber) - 1);
   env.releaseImageNodes = releaseImageNodes(nodeImageTags);
   env.answeringSyncPeers = answeringSyncPeers;
+  env.stubCapabilities = stubCapabilities;
   activeEnvs.add(env);
   // A previous env's death must not fail this one's waits.
   clearInfraDeath();
@@ -2216,6 +2228,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
         UNVERIFIABLE_APP_STATE_SYNC: String(unverifiableSyncPeers.includes(stubIdx)),
         ANSWERING_APP_STATE_SYNC: String(env.answeringSyncPeers.includes(stubIdx)),
         POLICY_UNAWARE: String(policyUnawarePeers.includes(stubIdx)),
+        EXTRA_CAPABILITIES: (env.stubCapabilities[stubIdx] ?? []).join(','),
         ARCANE_LINK: String(arcaneStubPeers.includes(stubIdx)),
         // Where the stub asks for the node-auth encryption, as FluxOS asks.
         BENCH_URL: `http://${DAEMON_IP}:16224/`,

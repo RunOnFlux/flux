@@ -1042,6 +1042,24 @@ describe('FluxPeerManager tests', () => {
   // difference between the spawner starting and never starting: observed, a
   // node asked its own address, timed out at zero completions, and never
   // published SPAWNER_READY.
+  describe('getCapablePeers', () => {
+    const withCapabilities = (m, ip, capabilities) => {
+      const ws = createMockWs(ip, '16127');
+      const peer = m.add(ws, ip, '16127', { source: PEER_SOURCE.RANDOM });
+      capabilities.forEach((capability) => peer.remoteCapabilities.add(capability));
+      return peer;
+    };
+
+    it('offers only the peers that claim the capability, never this node', () => {
+      withCapabilities(manager, '10.0.0.1', ['nodeOperators']);
+      withCapabilities(manager, '10.0.0.2', ['appStateSync']);
+      withCapabilities(manager, '10.0.0.3', ['nodeOperators']);
+      manager.setOwnSocketAddress('10.0.0.3:16127');
+
+      expect(manager.getCapablePeers('nodeOperators').map((p) => p.key)).to.deep.equal(['10.0.0.1:16127']);
+    });
+  });
+
   describe('getPolicyCapablePeers', () => {
     const withCapabilities = (m, ip, capabilities) => {
       const ws = createMockWs(ip, '16127');
@@ -3803,6 +3821,20 @@ describe('FluxPeerManager tests', () => {
     });
 
     describe('broadcastHash', () => {
+      it('should announce only to the peers that claim the capability it is given', () => {
+        const capable = createMockWs('44.0.0.1');
+        manager.add(capable, '44.0.0.1', '16127', { source: PEER_SOURCE.RANDOM, remoteCapabilities: ['nodeOperators'] });
+        const older = createMockWs('45.0.0.1');
+        manager.add(older, '45.0.0.1', '16127', { source: PEER_SOURCE.RANDOM, remoteCapabilities: ['binaryMessages'] });
+        capable.send.resetHistory();
+        older.send.resetHistory();
+
+        manager.broadcastHash('abcdef0123456789abcdef0123456789abcdef01', null, undefined, 'nodeOperators');
+
+        sinon.assert.calledOnce(capable.send);
+        sinon.assert.notCalled(older.send);
+      });
+
       it('should announce to nobody it is told to skip', () => {
         const told = createMockWs('44.0.0.1');
         manager.add(told, '44.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });

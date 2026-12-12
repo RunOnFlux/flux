@@ -309,6 +309,12 @@ export function nodeClient(nodeNum) {
         // driven by it - the location table is fetched on this, not on a timer - so a suite
         // proving that wiring needs the two facts in order, not just both eventually.
         'policy:bundleChanged',
+        // a set sync round with one peer and its outcome (setSync.js)
+        'setSync:round',
+        // this node announcing its operator; a peer's announcement stored; departed nodes' evicted
+        'nodeOperators:announced',
+        'nodeOperators:stored',
+        'nodeOperators:evicted',
         // The node consulted the published source because its peers could not settle what
         // it holds. Nothing downstream carries that: a source serving nothing produces no
         // bundle change and leaves the held sequence where it was.

@@ -30,6 +30,9 @@ const ANSWERING_APP_STATE_SYNC = process.env.ANSWERING_APP_STATE_SYNC === 'true'
 // neither asks it for policy nor announces an adoption to it - the state of every peer on a
 // node in the first wave of a rollout.
 const POLICY_UNAWARE = process.env.POLICY_UNAWARE === 'true';
+// Capabilities claimed beyond the stub's own, so a node sends it what it sends only to peers
+// claiming them. The stub implements none of their protocols.
+const EXTRA_CAPABILITIES = (process.env.EXTRA_CAPABILITIES || '').split(',').filter(Boolean);
 const DIAL_TARGETS = (process.env.DIAL_TARGETS || '').split(',').filter(Boolean);
 const { PRIVATE_KEY, PUBLIC_KEY, NODE_IP } = process.env;
 // Speak as an Arcane node: advertise arcaneLink, authenticate each link and MAC
@@ -74,6 +77,11 @@ let policyAsksAnswered = 0;
 // only way a suite can see the difference.
 let policyAnnouncementsReceived = 0;
 let unverifiableResponsesSent = 0;
+// What nodes have sent this peer: the count of each signed message type, and every hash
+// announced to it. A node relays a type only to peers that claim its capability, so these
+// say which relays reached this peer.
+const typesReceived = {};
+const hashesAnnounced = new Set();
 // Each fluxapprequest: { timestamp, from (the asking node's address), hashes, served }.
 const requestLog = [];
 
@@ -375,6 +383,10 @@ async function handleMessage(ws, received, peerIp) {
   // Binary frames are the peer protocol's own encoding - hash traffic and the
   // app-state sync requests. This stub speaks the second only when asked to,
   // and a JSON parse error per incoming request is noise rather than a finding.
+  if (rawData[0] === peerCodec.MSG_TYPE.HASH_PRESENT) {
+    hashesAnnounced.add(peerCodec.decodeHashPresent(rawData).hash);
+    return;
+  }
   if (rawData[0] !== 0x7b) {
     if (UNVERIFIABLE_APP_STATE_SYNC) await handleSyncRequest(ws, rawData);
     else if (ANSWERING_APP_STATE_SYNC) await answerSyncRequest(ws, rawData);
@@ -383,6 +395,8 @@ async function handleMessage(ws, received, peerIp) {
   try {
     const msg = JSON.parse(rawData);
     const { data } = msg;
+    if (typeof msg.messageHashPresent === 'string') hashesAnnounced.add(msg.messageHashPresent);
+    if (typeof data?.type === 'string') typesReceived[data.type] = (typesReceived[data.type] ?? 0) + 1;
 
     // A node telling its peers what it adopted. Counted and not answered: an announcement
     // asks for nothing.
@@ -444,6 +458,7 @@ function ownCapabilities() {
     'peerExchange',
     ...(answersAppStateSync ? ['appStateSync'] : []),
     ...(POLICY_UNAWARE ? [] : ['policyBundle']),
+    ...EXTRA_CAPABILITIES,
     ...(ARCANE_LINK ? [linkCrypto.CAPABILITY] : []),
   ].join(',');
 }
@@ -829,6 +844,8 @@ const controlServer = http.createServer(async (req, res) => {
         broadcastsSent,
         policyAsksAnswered,
         policyAnnouncementsReceived,
+        typesReceived,
+        hashesAnnounced: [...hashesAnnounced],
         connectedNodes: connectedNodes.size,
         availabilityAsks,
       }));

@@ -5,7 +5,7 @@ const ROUTES_PATH = '../../ZelBack/src/services/utils/messageRoutes';
 // Loaded for its side effect: the transport declares its types as it loads.
 require('../../ZelBack/src/services/fluxCommunication');
 const {
-  registeredTypes, isOrdered, handlerFor, declaredIntent,
+  registeredTypes, isOrdered, handlerFor, declaredIntent, declaredRelayCapability,
 } = require(ROUTES_PATH);
 const { INTENT } = require('../../ZelBack/src/services/utils/messageIntent');
 
@@ -22,7 +22,8 @@ const GOSSIP_TYPES = [
   'fluxapprunning', 'fluxipchanged', 'fluxappremoved', 'fluxappinstalling',
   'fluxappinstallingerror', 'fluxnodesigterm', 'fluxapprequest',
   'fluxpolicyrequest', 'fluxpolicyseq', 'fluxpolicy',
-  'fluxlinknonce', 'fluxlinkconfirm', 'fluxsessionrevoke', 'fluxappinstruction',
+  'fluxlinknonce', 'fluxlinkconfirm', 'fluxsessionrevoke', 'fluxappinstruction', 'fluxnodeoperator',
+  'fluxsetindexrequest', 'fluxsetindex', 'fluxsetrequest', 'fluxsetsync', 'fluxsetchanged',
 ];
 
 const ORDERED_TYPES = [
@@ -63,9 +64,26 @@ describe('messageRoutes tests', () => {
       // thing that stops one copy becoming one per peer per hop.
       ['zelappregister', 'zelappupdate', 'fluxappregister', 'fluxappupdate',
         'fluxapprunning', 'fluxipchanged', 'fluxappremoved', 'fluxappinstalling',
-        'fluxappinstallingerror', 'fluxnodesigterm'].forEach((type) => {
+        'fluxappinstallingerror', 'fluxnodesigterm', 'fluxnodeoperator'].forEach((type) => {
         expect(declaredIntent(type), type).to.equal(INTENT.ANNOUNCE);
       });
+    });
+
+    it('limits the relay of a node operator announcement to the peers that keep them, and no other type', () => {
+      // A peer without the capability has no handler for the type: told of it, it fetches,
+      // verifies and drops it.
+      expect(declaredRelayCapability('fluxnodeoperator')).to.equal('nodeOperators');
+      registeredTypes().filter((type) => type !== 'fluxnodeoperator').forEach((type) => {
+        expect(declaredRelayCapability(type), type).to.equal(null);
+      });
+    });
+
+    it('declares the set sync a question and its answer, never relayed', () => {
+      expect(declaredIntent('fluxsetindexrequest')).to.equal(INTENT.ASK);
+      expect(declaredIntent('fluxsetrequest')).to.equal(INTENT.ASK);
+      expect(declaredIntent('fluxsetchanged')).to.equal(INTENT.ASK);
+      expect(declaredIntent('fluxsetindex')).to.equal(INTENT.ANSWER);
+      expect(declaredIntent('fluxsetsync')).to.equal(INTENT.ANSWER);
     });
 
     it('claims nothing it was not given', () => {
