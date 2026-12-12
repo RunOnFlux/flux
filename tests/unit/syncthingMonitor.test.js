@@ -1840,6 +1840,42 @@ describe('syncthingMonitor tests', () => {
       expect(built[0]).to.deep.equal(['10.0.0.2:16127', '10.0.0.3:16127']);
     });
 
+    describe('a g: folder whose holders\' generation changes between its read and its write', () => {
+      const putIds = () => syncthingServiceMock.adjustConfigFolders.getCalls()
+        .filter((c) => c.args[0] === 'put' && Array.isArray(c.args[1]))
+        .flatMap((c) => c.args[1].map((f) => f.id));
+
+      const passBuilding = async ({ generationChangesMidPass }) => {
+        writesAFolder();
+        syncthingServiceMock.adjustConfigFolders.resetHistory();
+        syncthingMonitorHelpersMock.buildDeviceConfiguration.callsFake(async () => {
+          if (generationChangesMidPass) syncthingFolderWrites.generationChanged(['testapp']);
+          return [];
+        });
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+      };
+
+      it('is not written with the holders it read', async () => {
+        await passBuilding({ generationChangesMidPass: true });
+        expect(putIds()).to.not.include('testapp');
+      });
+
+      it('is not written when the generation changes just after the monitor read it', async () => {
+        appsRuntimeStateMock.generationOf.withArgs('testapp').callsFake(async () => {
+          syncthingFolderWrites.generationChanged(['testapp']);
+          return null;
+        });
+        await passBuilding({ generationChangesMidPass: false });
+        expect(putIds()).to.not.include('testapp');
+      });
+
+      it('is written when the generation stays as it read it', async () => {
+        await passBuilding({ generationChangesMidPass: false });
+        expect(putIds()).to.include('testapp');
+      });
+    });
+
     it('holds a g: folder out of the pass when its generation cannot be read', async () => {
       writesAFolder();
       dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }]);
