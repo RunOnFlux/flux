@@ -54,7 +54,6 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
   const onePart = `e2eswapb${stamp}`;
   let appA;
   let appB;
-  let spawnerHeld = false;
 
   const sh = async (command) => execInContainer(node.container, command);
   const chunk = (n) => `${POOL}/chunk-${String(n).padStart(4, '0')}.swap`;
@@ -104,9 +103,12 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
     });
   });
 
+  // Each case's own holds go; the spawner's stays, as releasing it resumes a spawn
+  // already parked there.
   afterEach(async function () {
-    await node?.releaseAllCheckpoints();
-    if (spawnerHeld) await node.holdCheckpoint(BEFORE_SPAWN, twoParts);
+    if (!node) return;
+    await node.releaseCheckpoint(BEFORE_CONTAINERS, twoParts);
+    await node.releaseCheckpoint(BEFORE_SWAPOFF);
   });
 
   afterTeardown(async function () {
@@ -163,7 +165,6 @@ describe('an app\'s swap is there before its containers, and a shrink holds noth
   it('removes an app and installs the next while a chunk it no longer needs is still being switched off', async function () {
     this.timeout(420000);
     const [kept] = await poolFiles();
-    spawnerHeld = true;
     await node.holdCheckpoint(BEFORE_SPAWN, twoParts);
     const mark = node.getLastEventId();
     await node.holdCheckpoint(BEFORE_SWAPOFF);
