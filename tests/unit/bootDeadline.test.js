@@ -69,14 +69,14 @@ describe('bootDeadline', () => {
     sinon.assert.notCalled(nodeDosState.setStickyDos);
   });
 
-  // The node's app database is ready, then not, when its peers go: boot was done.
+  // The node's address is known, then not: boot was done.
   it('is cancelled once every condition is met: a condition lost after that holds nothing', async () => {
-    const database = condition('the app database ready');
-    bootDeadline.start([database]);
+    const address = condition('this node\'s address');
+    bootDeadline.start([address]);
     ownCollateral.set(COLLATERAL);
-    database.meet();
+    address.meet();
     await clock.tickAsync(0);
-    database.lose();
+    address.lose();
 
     await clock.tickAsync(DEADLINE_MS);
 
@@ -86,9 +86,9 @@ describe('bootDeadline', () => {
 
   it('holds the node out of service at the deadline, naming every condition not met', async () => {
     const fluxd = condition('fluxd ready');
-    const database = condition('the app database ready');
-    bootDeadline.start([fluxd, database]);
-    database.meet();
+    const address = condition('this node\'s address');
+    bootDeadline.start([fluxd, address]);
+    address.meet();
 
     await clock.tickAsync(DEADLINE_MS - 1001);
     sinon.assert.notCalled(nodeDosState.setStickyDos);
@@ -112,6 +112,33 @@ describe('bootDeadline', () => {
     ownCollateral.set(COLLATERAL);
     await clock.tickAsync(0);
     sinon.assert.calledOnceWithExactly(nodeDosState.clearStickyDos, 'boot');
+  });
+
+  describe('whenPassed', () => {
+    const settled = async (promise) => {
+      let done = false;
+      promise.then(() => { done = true; });
+      await clock.tickAsync(0);
+      return done;
+    };
+
+    it('resolves when the deadline falls, whether or not every condition is met', async () => {
+      const fluxd = condition('fluxd ready');
+      bootDeadline.start([fluxd]);
+      ownCollateral.set(COLLATERAL);
+      fluxd.meet();
+      const passed = bootDeadline.whenPassed();
+
+      await clock.tickAsync(DEADLINE_MS - 1001);
+      expect(await settled(passed), 'resolved before the deadline').to.equal(false);
+      await clock.tickAsync(1);
+      expect(await settled(passed)).to.equal(true);
+    });
+
+    it('resolves at once after the deadline', async () => {
+      clock.tick(DEADLINE_MS);
+      expect(await settled(bootDeadline.whenPassed())).to.equal(true);
+    });
   });
 
   describe('standing', () => {
