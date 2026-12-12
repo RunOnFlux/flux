@@ -1,8 +1,5 @@
-const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
-const verificationHelper = require('../verificationHelper');
-const { Privilege, authOf } = require('../utils/privileges');
 
 let response = messageHelper.createErrorMessage();
 
@@ -64,13 +61,8 @@ async function listFluxNodes(req, res) {
  * @returns {object} Message.
  */
 async function listFluxNodeConf(req, res) { // practically useless
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
   let { filter } = req.params;
   filter = filter || req.query.filter;
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res.json(response);
-  }
   const rpccall = 'listzelnodeconf'; // listfluxnodeconf
   const rpcparameters = [];
   if (filter) {
@@ -80,25 +72,6 @@ async function listFluxNodeConf(req, res) { // practically useless
   response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
 
   return res.json(response);
-}
-
-/**
- * To create node key. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function createFluxNodeKey(req, res) { // practically useless
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized === true) {
-    const rpccall = 'createzelnodekey'; // createfluxnodekey
-
-    response = await daemonServiceUtils.executeCall(rpccall);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
-
-  return res ? res.json(response) : response;
 }
 
 /**
@@ -226,70 +199,10 @@ async function getStartList(req, res) {
  * @returns {object} Message.
  */
 async function getFluxNodeOutputs(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res ? res.json(response) : response;
-  }
   const rpccall = 'getzelnodeoutputs'; // getfluxnodeoutputs
   response = await daemonServiceUtils.executeCall(rpccall);
 
   return res ? res.json(response) : response;
-}
-
-/**
- * To start deterministic node. Alias required as a parameter for RPC call if not already specified. Optional lock wallet configuration can be included as a parameter for RPC call. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function startDeterministicFluxNode(req, res) {
-  let { alias, lockwallet } = req.params;
-  alias = alias || req.query.alias;
-  lockwallet = lockwallet ?? req.query.lockwallet ?? false;
-  lockwallet = serviceHelper.ensureBoolean(lockwallet);
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized === true) {
-    const rpccall = 'startdeterministiczelnode'; // startdeterministicfluxnode
-    const rpcparameters = [];
-    rpcparameters.push(alias);
-    rpcparameters.push(lockwallet);
-
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
-
-  return res.json(response);
-}
-
-/**
- * To start node. Set and lock wallet configurations required as parameters for RPC call if not already specified. Optional alias can be included as a parameter for RPC call. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function startFluxNode(req, res) {
-  let { set, lockwallet, alias } = req.params;
-  set = set || req.query.set;
-  lockwallet = lockwallet ?? req.query.lockwallet;
-  alias = alias || req.query.alias;
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized === true) {
-    const rpccall = 'startzelnode'; // startfluxnode
-    const rpcparameters = [];
-    rpcparameters.push(set);
-    rpcparameters.push(lockwallet);
-    if (alias) {
-      rpcparameters.push(alias);
-    }
-
-    response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-  } else {
-    response = messageHelper.errUnauthorizedMessage();
-  }
-
-  return res.json(response);
 }
 
 /**
@@ -348,7 +261,6 @@ async function createConfirmationTransaction(req, res) {
 
 module.exports = {
   createConfirmationTransaction,
-  createFluxNodeKey,
   getFluxNodeCount,
   getFluxNodeOutputs,
   getFluxNodeStatus,
@@ -358,8 +270,6 @@ module.exports = {
   getIdentityKey,
   getIdentityState,
   listFluxNodes,
-  startDeterministicFluxNode,
-  startFluxNode,
   viewDeterministicFluxNodeList,
   fluxNodeCurrentWinner,
   getDOSList,

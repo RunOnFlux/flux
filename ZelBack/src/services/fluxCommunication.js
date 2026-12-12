@@ -64,7 +64,8 @@ const { wellFormed } = require('./utils/broadcastShape');
 const globalState = require('./utils/globalState');
 const verifyPool = require('./utils/verifyPool');
 const tempMessageHold = require('./appMessaging/tempMessageHold');
-const { Privilege, authOf } = require('./utils/privileges');
+const sessionRevocations = require('./sessionGrants/sessionRevocations');
+const appInstructions = require('./appInstructions/appInstructions');
 
 // The random peers discovery keeps beyond the deterministic ring (fluxapps).
 const DISCOVERY = {
@@ -252,17 +253,15 @@ async function batchVerifyBroadcasts(broadcasts, label) {
 
 async function handleTempSyncResponse(message, peerSocket) {
   try {
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'apptemp')) return;
     const peerKey = peerSocket.key;
     if (!message.data || message.data.type !== 'fluxapptempsync') return;
     const { messages, done, refused } = message.data;
-    // A peer whose own app state is not authoritative holds an unknown fraction
-    // of the network's pending registrations, and says so rather than sending
-    // the fraction. A refusal is an answer and not a completion - see
-    // handleAppRunningSyncResponse - and a peer refuses all four streams or
-    // none, so whichever refusal arrives first ends the request.
+    // A peer that does not yet hold every pending registration says so rather
+    // than sending the fraction it has. A refusal is an answer and not a
+    // completion - see handleAppRunningSyncResponse.
     if (refused) {
-      log.info(`handleTempSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleTempSyncResponse - ${peerKey} declined: it does not yet hold all of apptemp`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'apptemp', peerKey);
       return;
     }
@@ -275,13 +274,9 @@ async function handleTempSyncResponse(message, peerSocket) {
       // What this peer sent is not all kept, so its request ends here and another
       // peer is asked; the rest of its answer is not read.
       log.warn(`handleTempSyncResponse - a write failed, ending ${peerKey}'s request: ${err.message}`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apptemp', peerKey);
       return;
     }
-    // COUNTED LIKE THE REST. A peer is credited once it has delivered every
-    // stream it was asked for, so the record that admits its responses stays
-    // open until this one has ended too - the three surveys finishing first no
-    // longer cuts off what is still arriving here.
     if (done) {
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, 'apptemp', peerKey);
       log.info('handleTempSyncResponse - Sync complete');
@@ -292,31 +287,33 @@ async function handleTempSyncResponse(message, peerSocket) {
 }
 
 /**
- * Ends the request of a peer whose sync response threw part way: what it sent is
- * not all recorded, so another peer is asked, and the rest of its answer is not
- * read. A peer whose response this node no longer wants has no request to end.
+ * Ends a peer's request for one stream whose response threw part way: what it
+ * sent is not all recorded, so another peer is asked for the stream, and the rest
+ * of this answer is not read. A response this node no longer wants has no request
+ * to end.
  * @param {{key: string, connectionId?: number}} peerSocket
  * @param {string} handler Names the handler in the log.
+ * @param {string} stream utils/syncStreams name
  * @returns {void}
  */
-function endUnrecordedRequest(peerSocket, handler) {
-  if (!peerManager.isSyncResponseWanted(peerSocket)) return;
-  log.warn(`${handler} - the response was not all recorded, ending ${peerSocket.key}'s request`);
-  appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerSocket.key);
+function endUnrecordedRequest(peerSocket, handler, stream) {
+  if (!peerManager.isSyncResponseWanted(peerSocket, stream)) return;
+  log.warn(`${handler} - the response was not all recorded, ending ${peerSocket.key}'s ${stream} request`);
+  appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, stream, peerSocket.key);
 }
 
 async function handleAppRunningSyncResponse(message, peerSocket) {
   try {
     if (!message.data || message.data.type !== 'fluxapprunningsync') return;
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'apprunning')) return;
     const peerKey = peerSocket.key;
     const { messages, done, refused } = message.data;
-    // A peer that says its own app state is not worth surveying has ANSWERED,
-    // and the answer is not a completion. Marking it declined stops it being
-    // offered again on this connection, which opens a deficit in the pool of
-    // outstanding requests and gets another peer asked.
+    // A peer that says it does not yet hold the stream has ANSWERED, and the
+    // answer is not a completion. Marking it declined stops it being asked for
+    // this stream again on this connection, which opens a deficit in the
+    // stream's pool and gets another peer asked for it.
     if (refused) {
-      log.info(`handleAppRunningSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleAppRunningSyncResponse - ${peerKey} declined: it does not yet hold all of apprunning`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'apprunning', peerKey);
       return;
     }
@@ -409,7 +406,7 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
       // What this peer sent is not all recorded, so its request ends here and
       // another peer is asked; the rest of its answer is not read.
       log.warn(`handleAppRunningSyncResponse - a location write failed, ending ${peerKey}'s request`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apprunning', peerKey);
       return;
     }
     await messageStore.pruneAppRunningLocations(newestByIp);
@@ -446,19 +443,19 @@ async function handleAppRunningSyncResponse(message, peerSocket) {
     }
   } catch (error) {
     log.error(error);
-    endUnrecordedRequest(peerSocket, 'handleAppRunningSyncResponse');
+    endUnrecordedRequest(peerSocket, 'handleAppRunningSyncResponse', 'apprunning');
   }
 }
 
 async function handleAppInstallingSyncResponse(message, peerSocket) {
   try {
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'appinstalling')) return;
     const peerKey = peerSocket.key;
     if (!message.data || message.data.type !== 'fluxappinstallingsync') return;
     const { messages, done, refused } = message.data;
     // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
     if (refused) {
-      log.info(`handleAppInstallingSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleAppInstallingSyncResponse - ${peerKey} declined: it does not yet hold all of appinstalling`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'appinstalling', peerKey);
       return;
     }
@@ -477,7 +474,7 @@ async function handleAppInstallingSyncResponse(message, peerSocket) {
       // What this peer sent is not all recorded, so its request ends here and
       // another peer is asked; the rest of its answer is not read.
       log.warn(`handleAppInstallingSyncResponse - a write failed, ending ${peerKey}'s request`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'appinstalling', peerKey);
       return;
     }
     if (done) {
@@ -486,19 +483,19 @@ async function handleAppInstallingSyncResponse(message, peerSocket) {
     }
   } catch (error) {
     log.error(error);
-    endUnrecordedRequest(peerSocket, 'handleAppInstallingSyncResponse');
+    endUnrecordedRequest(peerSocket, 'handleAppInstallingSyncResponse', 'appinstalling');
   }
 }
 
 async function handleAppInstallingErrorsSyncResponse(message, peerSocket) {
   try {
-    if (!peerManager.isSyncResponseWanted(peerSocket)) return;
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'apperrors')) return;
     const peerKey = peerSocket.key;
     if (!message.data || message.data.type !== 'fluxappinstallingerrorssync') return;
     const { messages, done, refused } = message.data;
     // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
     if (refused) {
-      log.info(`handleAppInstallingErrorsSyncResponse - ${peerKey} declined: its app state is not authoritative yet`);
+      log.info(`handleAppInstallingErrorsSyncResponse - ${peerKey} declined: it does not yet hold all of apperrors`);
       appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'apperrors', peerKey);
       return;
     }
@@ -517,7 +514,7 @@ async function handleAppInstallingErrorsSyncResponse(message, peerSocket) {
       // What this peer sent is not all recorded, so its request ends here and
       // another peer is asked; the rest of its answer is not read.
       log.warn(`handleAppInstallingErrorsSyncResponse - a write failed, ending ${peerKey}'s request`);
-      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, peerKey);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, 'apperrors', peerKey);
       return;
     }
     if (done) {
@@ -526,7 +523,83 @@ async function handleAppInstallingErrorsSyncResponse(message, peerSocket) {
     }
   } catch (error) {
     log.error(error);
-    endUnrecordedRequest(peerSocket, 'handleAppInstallingErrorsSyncResponse');
+    endUnrecordedRequest(peerSocket, 'handleAppInstallingErrorsSyncResponse', 'apperrors');
+  }
+}
+
+/**
+ * A peer's answer to a request for the session revocations: each line is verified
+ * and recorded as a gossiped one is (sessionGrants/sessionRevocations.js). A line
+ * that does not verify is not recorded and the rest of the answer is taken; one this
+ * node could not record ends the request, as for every stream.
+ * @param {object} message
+ * @param {{key: string, connectionId?: number}} peerSocket
+ */
+async function handleSessionRevocationsSyncResponse(message, peerSocket) {
+  try {
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'sessionrevocations')) return;
+    const peerKey = peerSocket.key;
+    if (!message.data || message.data.type !== 'fluxsessionrevocationssync') return;
+    const { messages, done, refused } = message.data;
+    // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
+    if (refused) {
+      log.info(`handleSessionRevocationsSyncResponse - ${peerKey} declined: it does not yet hold all of sessionrevocations`);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'sessionrevocations', peerKey);
+      return;
+    }
+    if (!Array.isArray(messages) || messages.length > 2500) return;
+    let skipped = 0;
+    for (const { line, sig } of messages) {
+      // eslint-disable-next-line no-await-in-loop
+      const result = await sessionRevocations.recordRevocation({ line, sig }, { via: 'sync' });
+      if (result.outcome === 'refused') skipped += 1;
+    }
+    if (skipped) log.warn(`handleSessionRevocationsSyncResponse - ${skipped} of ${messages.length} revocations from ${peerKey} did not verify`);
+    if (done) {
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, 'sessionrevocations', peerKey);
+      log.info('handleSessionRevocationsSyncResponse - Sync complete');
+    }
+  } catch (error) {
+    log.error(error);
+    endUnrecordedRequest(peerSocket, 'handleSessionRevocationsSyncResponse', 'sessionrevocations');
+  }
+}
+
+/**
+ * A peer's answer to a request for the app instructions: each is verified against
+ * this node's registry and recorded as a gossiped one is (appInstructions). One
+ * that does not verify is not recorded and the rest of the answer is taken; one this
+ * node could not record ends the request, as for every stream.
+ * @param {object} message
+ * @param {{key: string, connectionId?: number}} peerSocket
+ */
+async function handleAppInstructionsSyncResponse(message, peerSocket) {
+  try {
+    if (!peerManager.isSyncResponseWanted(peerSocket, 'appinstructions')) return;
+    const peerKey = peerSocket.key;
+    if (!message.data || message.data.type !== 'fluxappinstructionssync') return;
+    const { messages, done, refused } = message.data;
+    // A refusal is an answer and not a completion - see handleAppRunningSyncResponse.
+    if (refused) {
+      log.info(`handleAppInstructionsSyncResponse - ${peerKey} declined: it does not yet hold all of appinstructions`);
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_REFUSED, 'appinstructions', peerKey);
+      return;
+    }
+    if (!Array.isArray(messages) || messages.length > 2500) return;
+    let skipped = 0;
+    for (const signed of messages) {
+      // eslint-disable-next-line no-await-in-loop
+      const result = await appInstructions.recordInstruction(signed);
+      if (result.outcome === 'refused' || result.outcome === 'unready') skipped += 1;
+    }
+    if (skipped) log.warn(`handleAppInstructionsSyncResponse - ${skipped} of ${messages.length} instructions from ${peerKey} were not recorded`);
+    if (done) {
+      appSyncEvents.emit(SYNC_EVENTS.EPHEMERAL_SYNC_COMPLETE, 'appinstructions', peerKey);
+      log.info('handleAppInstructionsSyncResponse - Sync complete');
+    }
+  } catch (error) {
+    log.error(error);
+    endUnrecordedRequest(peerSocket, 'handleAppInstructionsSyncResponse', 'appinstructions');
   }
 }
 
@@ -1004,6 +1077,55 @@ async function handleAppRemovedMessage(message, fromIP, port) {
  * @param {string} fromIP Sender's IP address.
  * @param {string} port Sender's node Api port.
  */
+/**
+ * A session revocation from a peer: recorded, and relayed only if it is new to this
+ * node. Recorded whether or not this node's switch admits grants, so it crosses
+ * nodes still running with grants off.
+ * @param {object} message Message.
+ * @param {string} fromIP Sender's IP address.
+ * @param {string} port Sender's node Api port.
+ */
+async function handleSessionRevocation(message, fromIP, port) {
+  try {
+    const { line, sig } = message.data;
+    const result = await sessionRevocations.recordRevocation({ line, sig }, { via: 'gossip' });
+    if (result.outcome === 'refused') {
+      log.info(`handleSessionRevocation - refused a revocation from ${fromIP}:${port}: ${result.message}`);
+      return;
+    }
+    if (result.outcome !== 'recorded') return;
+    if (fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, Date.now(), 240000)) {
+      announceToPeers(message, `${fromIP}:${port}`);
+    }
+  } catch (error) {
+    log.error(error);
+  }
+}
+
+/**
+ * An app instruction gossiped by a peer: verified and recorded as one posted to this
+ * node is (appInstructions), and announced to this node's peers only when it was new
+ * here and is still fresh, so a stale or repeated one goes no further.
+ * @param {object} message Message.
+ * @param {string} fromIP Sender's IP address.
+ * @param {string} port Sender's node Api port.
+ */
+async function handleAppInstruction(message, fromIP, port) {
+  try {
+    const result = await appInstructions.recordInstruction(message.data);
+    if (result.outcome === 'refused' || result.outcome === 'unready') {
+      log.info(`handleAppInstruction - did not record an instruction from ${fromIP}:${port}: ${result.message}`);
+      return;
+    }
+    if (result.outcome !== 'recorded') return;
+    if (fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, Date.now(), 240000)) {
+      announceToPeers(message, `${fromIP}:${port}`);
+    }
+  } catch (error) {
+    log.error(error);
+  }
+}
+
 async function handleNodeSigtermMessage(message, fromIP, port) {
   try {
     const { ip, broadcastedAt } = message.data;
@@ -1187,8 +1309,6 @@ function noteNetworkPath(messageHash, msgObj) {
  * @returns {Promise<object>} The response.
  */
 async function getNetworkPaths(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (!authorized) return res.json(messageHelper.errUnauthorizedMessage());
   const ownAddress = peerManager.getOwnSocketAddress();
   const addressesOf = async (pubKey) => [...((await networkStateService.getFluxnodesByPubkey(pubKey))?.keys() ?? [])];
   const paths = await Promise.all(recentNetworkPaths.map(async (received) => ({
@@ -1516,6 +1636,8 @@ register('fluxappremoved', (msg, peer) => handleAppRemovedMessage(msg, peer.ip, 
 register('fluxappinstalling', (msg, peer) => handleAppInstallingMessage(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 register('fluxappinstallingerror', (msg, peer) => handleAppInstallingErrorMessage(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 register('fluxnodesigterm', (msg, peer) => handleNodeSigtermMessage(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
+register(sessionRevocations.GOSSIP_TYPE, (msg, peer) => handleSessionRevocation(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
+register(appInstructions.GOSSIP_TYPE, (msg, peer) => handleAppInstruction(msg, peer.ip, peer.port), ROUTE.GOSSIP, INTENT.ANNOUNCE);
 // An ask delivered by broadcast. Delivery is not the classifier: it goes to every peer,
 // and it is still a question from one node that each of them answers separately.
 register('fluxapprequest', (msg, peer) => fluxCommunicationMessagesSender.respondWithAppMessage(msg, peer), ROUTE.GOSSIP, INTENT.ASK);
@@ -1545,6 +1667,8 @@ register('fluxapptempsync', handleTempSyncResponse, ROUTE.ORDERED, INTENT.ANSWER
 register('fluxapprunningsync', handleAppRunningSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
 register('fluxappinstallingsync', handleAppInstallingSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
 register('fluxappinstallingerrorssync', handleAppInstallingErrorsSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
+register('fluxsessionrevocationssync', handleSessionRevocationsSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
+register('fluxappinstructionssync', handleAppInstructionsSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
 
 peerManager.messageDispatcher = dispatchFluxMessage;
 // A link that joins authenticated is marked and told this node's authenticated
@@ -1675,8 +1799,27 @@ peerManager.hashHandlers = {
       fluxCommunicationMessagesSender.respondWithAppInstallingErrorsMessages(peer, decoded.sinceTimestamp);
     });
   },
+  handleSessionRevocationsRequest: (peer, decoded) => {
+    const now = Date.now();
+    const last = peer.lastSessionRevocationsSyncResponse || 0;
+    if (now - last < (config.fluxapps.syncResponseThrottleMs ?? 300000)) return;
+    peer.lastSessionRevocationsSyncResponse = now;
+    setImmediate(async () => {
+      if (!await verifySyncRequest(peer, decoded)) return;
+      fluxCommunicationMessagesSender.respondWithSessionRevocations(peer, decoded.sinceTimestamp);
+    });
+  },
+  handleAppInstructionsRequest: (peer, decoded) => {
+    const now = Date.now();
+    const last = peer.lastAppInstructionsSyncResponse || 0;
+    if (now - last < (config.fluxapps.syncResponseThrottleMs ?? 300000)) return;
+    peer.lastAppInstructionsSyncResponse = now;
+    setImmediate(async () => {
+      if (!await verifySyncRequest(peer, decoded)) return;
+      fluxCommunicationMessagesSender.respondWithAppInstructions(peer, decoded.sinceTimestamp);
+    });
+  },
 };
-
 
 /**
  * To get IP addresses for all outgoing connected peers.
@@ -1755,14 +1898,6 @@ async function removePeer(req, res) {
     let { ip } = req.params;
     ip = ip || req.query.ip;
 
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-
-    if (authorized !== true) {
-      const message = messageHelper.errUnauthorizedMessage();
-      res.json(message);
-      return;
-    }
-
     const parsed = parseSocketAddress(ip);
 
     if (!parsed) {
@@ -1798,14 +1933,6 @@ async function removeIncomingPeer(req, res) {
   try {
     let { ip } = req.params;
     ip = ip || req.query.ip;
-
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-
-    if (authorized !== true) {
-      const message = messageHelper.errUnauthorizedMessage();
-      res.json(message);
-      return;
-    }
 
     const parsed = parseSocketAddress(ip);
 
@@ -2094,17 +2221,6 @@ async function addPeer(req, res) {
   try {
     let { ip } = req.params;
     ip = ip || req.query.ip;
-
-    const authorized = await verificationHelper.verifyPrivilege(
-      Privilege.NODE_OPERATOR_OR_FLUX_TEAM,
-      authOf(req),
-    );
-
-    if (authorized !== true) {
-      const message = messageHelper.errUnauthorizedMessage();
-      res.json(message);
-      return;
-    }
 
     const parsed = parseSocketAddress(ip);
 
@@ -2444,10 +2560,6 @@ fluxEventBus.snapshot('discovery', () => ({ running: discoveryRunning }));
 
 async function startDiscoveryApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-    if (authorized !== true) {
-      return res.json(messageHelper.errUnauthorizedMessage());
-    }
     startDiscovery();
     return res.json(messageHelper.createSuccessMessage('Discovery started'));
   } catch (error) {
@@ -2776,10 +2888,6 @@ function getUnstableNodes(req, res) {
  * @param {object} res Response.
  */
 async function getPeerHistory(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
   const { ip, code, event, limit, since } = req.query;
   const filters = {};
   if (since) filters.since = Number(since);
@@ -2901,6 +3009,10 @@ module.exports = {
   noteOwnMoveHeardBack,
   handleAppRemovedMessage,
   handleNodeSigtermMessage,
+  handleSessionRevocation,
+  handleAppInstruction,
+  handleSessionRevocationsSyncResponse,
+  handleAppInstructionsSyncResponse,
   initiateAndHandleConnection,
   addOutgoingPeer,
   getPeers,

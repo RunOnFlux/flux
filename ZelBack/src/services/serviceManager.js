@@ -89,6 +89,9 @@ const nodeConfirmationService = require('./nodeConfirmationService');
 const appTamperingDetectionService = require('./appTamperingDetectionService');
 const appsRuntimeState = require('./appManagement/appsRuntimeState');
 const appPlacements = require('./appManagement/appPlacements');
+const appliedInstructions = require('./appInstructions/appliedInstructions');
+const appInstructions = require('./appInstructions/appInstructions');
+const instructionApplier = require('./appInstructions/instructionApplier');
 const upnpMappingRecord = require('./upnpMappingRecord');
 const imageUpdateService = require('./imageUpdateService');
 const { version: fluxVersion } = require('../../../package.json');
@@ -161,6 +164,10 @@ async function prepareDatabaseSchema() {
     { key: { createdAt: 1 }, expireAfterSeconds: 60 },
     { key: { loginPhrase: 1 } },
   ]);
+  // Each replay row is keyed by _id and expires at its own expireAt.
+  await dbHelper.ensureIndexes(database.collection(config.database.local.collections.sessionReplay), [
+    { key: { expireAt: 1 }, expireAfterSeconds: 0 },
+  ]);
   // legacy pre-incident-schema rows expire via detectedAt; current incident
   // documents expire via lastSeen. The tamper service purges pre-schema
   // rows at startup, so the detectedAt pair only matters where old code
@@ -186,6 +193,8 @@ async function prepareDatabaseSchema() {
   await appsRuntimeState.prepareCollection();
   // appPlacements (localzelapps): one record per app
   await appPlacements.prepareCollection();
+  // the app instructions this node carried out (localzelapps): one record per app
+  await appliedInstructions.prepareCollection();
   // the UPnP mappings this node made at boot, before the database was connected
   await upnpMappingRecord.writeWaiting();
   // The explorer's collections: their indexes are the explorer's to declare.
@@ -292,6 +301,17 @@ async function prepareDatabaseSchema() {
     { key: { 'data.name': 1, 'data.hash': 1, 'data.ip': 1 }, unique: true, recover: dbHelper.dedupeByKey },
   ]);
   log.info('Signed app installing errors broadcasts collection prepared');
+  // Each revocation expires at its own expireAt; a sync answer reads them in the order received.
+  await dbHelper.ensureIndexes(databaseTemp.collection(config.database.appsglobal.collections.sessionRevocations), [
+    { key: { expireAt: 1 }, expireAfterSeconds: 0 },
+    { key: { receivedAt: 1 } },
+  ]);
+  // One record per app, by the registry's spelling of its name; a sync answer reads
+  // each app's instructions in the order received.
+  await dbHelper.ensureIndexes(databaseTemp.collection(config.database.appsglobal.collections.appInstructions), [
+    { key: { name: 1 }, unique: true },
+    { key: { receivedAt: 1 } },
+  ]);
 
   await enterpriseRows.blankStoredEnterpriseSecrets(db.db(config.database.appslocal.database).collection(config.database.appslocal.collections.appsInformation));
 
@@ -526,7 +546,9 @@ async function startFluxFunctions() {
     const orchestrator = new AppSyncOrchestrator({
       blockEmitter: explorerService.getBlockEmitter(),
       getEligibleSyncPeers: () => peerManager.getEligibleSyncPeers()
-        .map((p) => ({ key: p.key, connectionId: p.connectionId, send: (msg) => p.send(msg) })),
+        .map((p) => ({
+          key: p.key, connectionId: p.connectionId, remoteCapabilities: p.remoteCapabilities, send: (msg) => p.send(msg),
+        })),
       onPeerEvent: (event, cb) => peerManager.on(event, cb),
       offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
       isAboveThreshold: () => peerManager.isAboveThreshold(),
@@ -536,7 +558,7 @@ async function startFluxFunctions() {
     // The orchestrator issues the sync requests and holds their deadlines, so
     // it is the only thing that knows whether an arriving answer is still
     // wanted. The peer manager asks rather than keeping its own copy.
-    peerManager.syncResponseWanted = (peerSocket) => orchestrator.isSyncResponseWanted(peerSocket);
+    peerManager.syncResponseWanted = (peerSocket, stream) => orchestrator.isSyncResponseWanted(peerSocket, stream);
     peerManager.syncArrivalWanted = (peerSocket) => orchestrator.isSyncArrivalWanted(peerSocket);
     await untilSucceeds('Held message count', () => tempMessageHold.start(fluxCommunication.settleHeldAppMessage));
 
@@ -620,6 +642,13 @@ async function startFluxFunctions() {
     peerNotification.initialize();
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    // a component an install creates takes its app's instructed stop before anything
+    // starts it; an instruction new to this node is carried out here; and at boot
+    // every installed app is brought to what it holds
+    appInstaller.setInstructedStop((appName, id) => instructionApplier.holdIfInstructedStopped(appName, id));
+    appInstructions.setOnRecorded((appName) => instructionApplier.applyInstructionsSoon(appName));
+    instructionApplier.setOnApplied(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    instructionApplier.applyInstalledApps().catch((error) => log.error(`instructionApplier - boot pass failed: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));

@@ -12,7 +12,6 @@
 
 const fs = require('node:fs');
 const nodePath = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const { expect } = require('chai');
 const espree = require('espree');
@@ -23,8 +22,9 @@ const ROOT = nodePath.join(__dirname, '../..');
 const MEMBERS = new Set(Object.keys(Privilege));
 const SCOPED = new Set(Object.entries(Privilege).filter(([, v]) => APP_SCOPED.includes(v)).map(([k]) => k));
 
-const sourceFiles = () => execFileSync('git', ['-C', ROOT, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-  .split('\n').filter((f) => f.endsWith('.js'));
+const sourceFiles = () => fs.readdirSync(nodePath.join(ROOT, 'ZelBack/src'), { recursive: true })
+  .filter((f) => f.endsWith('.js'))
+  .map((f) => nodePath.join('ZelBack/src', f));
 
 function callSites() {
   const sites = [];
@@ -66,11 +66,18 @@ require('./realCommands').runsPrograms(__filename, ['git']);
 describe('privilege call shape', () => {
   const sites = callSites();
 
-  it('finds every call site, and there are as many as the tree has', () => {
-    // A floor, so this fails loudly if the sweep silently stops finding them -
-    // set well below the real count rather than at it, so it catches a broken
-    // sweep and not ordinary route churn.
-    expect(sites.length).to.be.greaterThan(120);
+  // The router's check is the one every route passes through, so a sweep that
+  // does not find it has stopped finding call sites at all.
+  it('finds the router\'s call site', () => {
+    expect(sites.map(({ where }) => where.split(':')[0])).to.include('ZelBack/src/routeBuilder.js');
+  });
+
+  // Who may call a route or raise a socket event is declared in its table and
+  // checked by the router or the socket server, before the handler runs; nothing
+  // else asks.
+  it('is asked by the router and the socket server alone', () => {
+    const askers = [...new Set(sites.map(({ where }) => where.split(':')[0]))].sort();
+    expect(askers).to.deep.equal(['ZelBack/src/lib/socketIoServer.js', 'ZelBack/src/routeBuilder.js']);
   });
 
   it('names a privilege by its member, never by the string behind it', () => {
@@ -87,7 +94,8 @@ describe('privilege call shape', () => {
   it('hands over the auth a request carries, never the request', () => {
     const wrong = sites.filter(({ args, text }) => {
       const second = text(args[1]);
-      return !/^authOf\((req|request)\)$/.test(second) && second !== 'zelidauth' && second !== 'authDetails';
+      return !/^(authOf|nodeCallerOf)\((req|request)\)$/.test(second) && second !== 'authOfSocket(socket, zelidauth)'
+        && second !== 'zelidauth' && second !== 'authDetails';
     }).map(({ where, args, text }) => `${where}  ${text(args[1])}`);
     expect(wrong).to.deep.equal([]);
   });

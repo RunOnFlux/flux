@@ -23,6 +23,8 @@ const {
   encodeRequestAppRunning,
   encodeRequestAppInstalling,
   encodeRequestAppInstallingErrors,
+  encodeRequestSessionRevocations,
+  encodeRequestAppInstructions,
   decodeSignedSyncRequest,
   buildSyncSignatureMessage,
   buildSyncSignatureMessageV2,
@@ -338,6 +340,24 @@ describe('peerCodec', () => {
       expect(buf[0]).to.equal(MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS);
       const decoded = decodeSignedSyncRequest(buf);
       expect(decoded.type).to.equal(MSG_TYPE.REQUEST_APP_INSTALLING_ERRORS);
+      expect(decoded.sinceTimestamp).to.equal(1777626000000);
+    });
+
+    it('should encode and decode REQUEST_SESSION_REVOCATIONS', () => {
+      const buf = encodeRequestSessionRevocations(1777626000000, testRequestTs, testPubkey, testSig);
+      expect(buf[0]).to.equal(MSG_TYPE.REQUEST_SESSION_REVOCATIONS);
+      expect(MSG_TYPE.REQUEST_SESSION_REVOCATIONS).to.equal(0x24);
+      const decoded = decodeSignedSyncRequest(buf);
+      expect(decoded.type).to.equal(MSG_TYPE.REQUEST_SESSION_REVOCATIONS);
+      expect(decoded.sinceTimestamp).to.equal(1777626000000);
+    });
+
+    it('should encode and decode REQUEST_APP_INSTRUCTIONS', () => {
+      const buf = encodeRequestAppInstructions(1777626000000, testRequestTs, testPubkey, testSig);
+      expect(buf[0]).to.equal(MSG_TYPE.REQUEST_APP_INSTRUCTIONS);
+      expect(MSG_TYPE.REQUEST_APP_INSTRUCTIONS).to.equal(0x25);
+      const decoded = decodeSignedSyncRequest(buf);
+      expect(decoded.type).to.equal(MSG_TYPE.REQUEST_APP_INSTRUCTIONS);
       expect(decoded.sinceTimestamp).to.equal(1777626000000);
     });
 

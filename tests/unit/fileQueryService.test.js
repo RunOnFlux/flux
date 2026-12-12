@@ -3,7 +3,6 @@ const sinon = require('sinon');
 const fs = require('fs').promises;
 const path = require('path');
 const fileQueryService = require('../../ZelBack/src/services/appQuery/fileQueryService');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const IOUtils = require('../../ZelBack/src/services/IOUtils');
@@ -188,24 +187,6 @@ describe('fileQueryService tests', () => {
 
       const listed = res.json.firstCall.args[0].data.map((entry) => entry.name);
       expect(listed).to.deep.equal(['.stignore', 'notes.txt']);
-    });
-
-    it('should reject unauthorized request', async () => {
-      const req = {
-        params: { appname: 'TestApp', component: 'Component1' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-      };
-
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-      sinon.stub(messageHelper, 'errUnauthorizedMessage').returns({ status: 'error', data: { code: 401 } });
-
-      await fileQueryService.getAppsFolder(req, res);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].data.code).to.equal(401);
     });
 
     it('should throw error if appname not specified', async () => {
@@ -616,15 +597,5 @@ describe('fileQueryService tests', () => {
     // appownerorfluxteam admits the app's owner and the flux team, and refuses the
     // node operator - so the string this asks for is the whole of the policy.
     // A listing of a customer's app volume is theirs, not their host's.
-    it('gates the listing on the privilege that refuses the node operator', async () => {
-      const req = { params: { appname: 'TestApp', component: 'Component1' }, query: {} };
-      const res = { json: sinon.stub() };
-
-      const verifyPrivilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-
-      await fileQueryService.getAppsFolder(req, res);
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'TestApp' });
-    });
   });
 });

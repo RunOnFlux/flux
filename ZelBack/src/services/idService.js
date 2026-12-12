@@ -5,7 +5,6 @@ const { browserMessage } = require('../lib/browserSocketMessage');
 const serviceHelper = require('./serviceHelper');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
-const verificationHelper = require('./verificationHelper');
 const verificationHelperUtils = require('./verificationHelperUtils');
 const nodeHealthService = require('./nodeHealthService');
 const signatureVerifier = require('./signatureVerifier');
@@ -87,7 +86,6 @@ async function claimLoginPhrase(phrase) {
     { $set: { usedAt: new Date() } },
   ));
 }
-
 
 /**
  * To return a JSON response with the user's login phrase.
@@ -357,25 +355,19 @@ async function provideSign(req, res) {
  */
 async function activeLoginPhrases(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (authorized === true) {
-      const db = dbHelper.databaseConnection();
+    const db = dbHelper.databaseConnection();
 
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.activeLoginPhrases;
-      const query = UNUSED_PHRASE;
-      const projection = {
-        projection: {
-          _id: 0, loginPhrase: 1, createdAt: 1, expireAt: 1,
-        },
-      };
-      const results = await dbHelper.findInDatabase(database, collection, query, projection);
-      const resultsResponse = messageHelper.createDataMessage(results);
-      res.json(resultsResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.activeLoginPhrases;
+    const query = UNUSED_PHRASE;
+    const projection = {
+      projection: {
+        _id: 0, loginPhrase: 1, createdAt: 1, expireAt: 1,
+      },
+    };
+    const results = await dbHelper.findInDatabase(database, collection, query, projection);
+    const resultsResponse = messageHelper.createDataMessage(results);
+    res.json(resultsResponse);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -390,24 +382,18 @@ async function activeLoginPhrases(req, res) {
  */
 async function loggedUsers(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (authorized === true) {
-      const db = dbHelper.databaseConnection();
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.loggedUsers;
-      const query = {};
-      const projection = {
-        projection: {
-          _id: 0, zelid: 1, loginPhrase: 1, createdAt: 1, expireAt: 1,
-        },
-      };
-      const results = await dbHelper.findInDatabase(database, collection, query, projection);
-      const resultsResponse = messageHelper.createDataMessage(results);
-      res.json(resultsResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const db = dbHelper.databaseConnection();
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.loggedUsers;
+    const query = {};
+    const projection = {
+      projection: {
+        _id: 0, zelid: 1, loginPhrase: 1, createdAt: 1, expireAt: 1,
+      },
+    };
+    const results = await dbHelper.findInDatabase(database, collection, query, projection);
+    const resultsResponse = messageHelper.createDataMessage(results);
+    res.json(resultsResponse);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -422,27 +408,21 @@ async function loggedUsers(req, res) {
  */
 async function loggedSessions(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (authorized === true) {
-      const db = dbHelper.databaseConnection();
+    const db = dbHelper.databaseConnection();
 
-      const auth = serviceHelper.ensureObject(authOf(req));
-      const queryFluxID = auth.zelid;
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.loggedUsers;
-      const query = { zelid: queryFluxID };
-      const projection = {
-        projection: {
-          _id: 0, zelid: 1, loginPhrase: 1, createdAt: 1, expireAt: 1,
-        },
-      };
-      const results = await dbHelper.findInDatabase(database, collection, query, projection);
-      const resultsResponse = messageHelper.createDataMessage(results);
-      res.json(resultsResponse);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const auth = serviceHelper.ensureObject(authOf(req));
+    const queryFluxID = auth.zelid;
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.loggedUsers;
+    const query = { zelid: queryFluxID };
+    const projection = {
+      projection: {
+        _id: 0, zelid: 1, loginPhrase: 1, createdAt: 1, expireAt: 1,
+      },
+    };
+    const results = await dbHelper.findInDatabase(database, collection, query, projection);
+    const resultsResponse = messageHelper.createDataMessage(results);
+    res.json(resultsResponse);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -457,22 +437,16 @@ async function loggedSessions(req, res) {
  */
 async function logoutCurrentSession(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (authorized === true) {
-      const auth = serviceHelper.ensureObject(authOf(req));
-      const db = dbHelper.databaseConnection();
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.loggedUsers;
-      const query = { $and: [{ loginPhrase: auth.loginPhrase }, { zelid: auth.zelid }] };
-      const projection = {};
-      await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
-      // console.log(results)
-      const message = messageHelper.createSuccessMessage('Successfully logged out');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const auth = serviceHelper.ensureObject(authOf(req));
+    const db = dbHelper.databaseConnection();
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.loggedUsers;
+    const query = { $and: [{ loginPhrase: auth.loginPhrase }, { zelid: auth.zelid }] };
+    const projection = {};
+    await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
+    // console.log(results)
+    const message = messageHelper.createSuccessMessage('Successfully logged out');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -487,26 +461,20 @@ async function logoutCurrentSession(req, res) {
  */
 async function logoutSpecificSession(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (authorized === true) {
-      const processedBody = req.body;
-      const obtainedLoginPhrase = processedBody.loginPhrase;
-      const db = dbHelper.databaseConnection();
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.loggedUsers;
-      const query = { loginPhrase: obtainedLoginPhrase };
-      const projection = {};
-      const result = await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
-      if (result.value === null) {
-        const message = messageHelper.createWarningMessage('Specified user was already logged out');
-        res.json(message);
-      }
-      const message = messageHelper.createSuccessMessage('Session successfully logged out');
+    const processedBody = req.body;
+    const obtainedLoginPhrase = processedBody.loginPhrase;
+    const db = dbHelper.databaseConnection();
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.loggedUsers;
+    const query = { loginPhrase: obtainedLoginPhrase };
+    const projection = {};
+    const result = await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
+    if (result.value === null) {
+      const message = messageHelper.createWarningMessage('Specified user was already logged out');
       res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
     }
+    const message = messageHelper.createSuccessMessage('Session successfully logged out');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -521,21 +489,15 @@ async function logoutSpecificSession(req, res) {
  */
 async function logoutAllSessions(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (authorized === true) {
-      const auth = serviceHelper.ensureObject(authOf(req));
-      const db = dbHelper.databaseConnection();
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.loggedUsers;
-      const query = { zelid: auth.zelid };
-      await dbHelper.removeDocumentsFromCollection(database, collection, query);
-      // console.log(result)
-      const message = messageHelper.createSuccessMessage('Successfully logged out all sessions');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const auth = serviceHelper.ensureObject(authOf(req));
+    const db = dbHelper.databaseConnection();
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.loggedUsers;
+    const query = { zelid: auth.zelid };
+    await dbHelper.removeDocumentsFromCollection(database, collection, query);
+    // console.log(result)
+    const message = messageHelper.createSuccessMessage('Successfully logged out all sessions');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -550,19 +512,13 @@ async function logoutAllSessions(req, res) {
  */
 async function logoutAllUsers(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (authorized === true) {
-      const db = dbHelper.databaseConnection();
-      const database = db.db(config.database.local.database);
-      const collection = config.database.local.collections.loggedUsers;
-      const query = {};
-      await dbHelper.removeDocumentsFromCollection(database, collection, query);
-      const message = messageHelper.createSuccessMessage('Successfully logged out all users');
-      res.json(message);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    const db = dbHelper.databaseConnection();
+    const database = db.db(config.database.local.database);
+    const collection = config.database.local.collections.loggedUsers;
+    const query = {};
+    await dbHelper.removeDocumentsFromCollection(database, collection, query);
+    const message = messageHelper.createSuccessMessage('Successfully logged out all users');
+    res.json(message);
   } catch (error) {
     log.error(error);
     const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
@@ -745,66 +701,25 @@ async function wsRespondSignature(ws, message) {
   searchDatabase();
 }
 
+/** What /id/checkprivilege answers for each privilege the router found its caller to hold. */
+const PRIVILEGE_ANSWER = Object.freeze({
+  [Privilege.NODE_OPERATOR]: PRIVILEGE_RESPONSE.NODE_OPERATOR,
+  [Privilege.FLUX_TEAM]: PRIVILEGE_RESPONSE.FLUX_TEAM,
+  [Privilege.USER]: PRIVILEGE_RESPONSE.USER,
+});
+
 /**
- * To check the privilege level a user (Flux ID). The privilege level is either admin, flux team or user.
+ * The privilege its caller holds - admin, flux team or user - as the router found it
+ * (`req.callerPrivilege`). A caller holding none is answered `none` in `message`,
+ * which the frontend reads as the privilege and on which it ends the session.
  * @param {object} req Request.
  * @param {object} res Response.
  */
-
-async function checkLoggedUser(req, res) {
-  try {
-    const processedBody = req.body;
-    const { zelid, signature } = processedBody;
-    const loggedPhrase = processedBody.loginPhrase;
-    if (!zelid) {
-      throw new Error('No user Flux ID specificed');
-    }
-    if (!loggedPhrase) {
-      throw new Error('No user loginPhrase specificed');
-    }
-    if (!signature) {
-      throw new Error('No user Flux ID signature specificed');
-    }
-    // Serialised because a privilege check takes the header's value, and a
-    // header value is a string. ensureObject parses it back on the other side.
-    const zelidauth = JSON.stringify({ zelid, loginPhrase: loggedPhrase, signature });
-    const isAdmin = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, zelidauth);
-    if (isAdmin) {
-      const message = messageHelper.createSuccessMessage(PRIVILEGE_RESPONSE.NODE_OPERATOR);
-      res.json(message);
-      return;
-    }
-    const isFluxTeam = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, zelidauth);
-    if (isFluxTeam) {
-      const message = messageHelper.createSuccessMessage(PRIVILEGE_RESPONSE.FLUX_TEAM);
-      res.json(message);
-      return;
-    }
-    const isUser = await verificationHelper.verifyPrivilege(Privilege.USER, zelidauth);
-    if (isUser) {
-      const message = messageHelper.createSuccessMessage(PRIVILEGE_RESPONSE.USER);
-      res.json(message);
-      return;
-    }
-    const message = messageHelper.createErrorMessage(PRIVILEGE_RESPONSE.NONE);
-    res.json(message);
-  } catch (error) {
-    log.error(error);
-    // `message` stays inside the PRIVILEGE_RESPONSE contract even here, because
-    // the frontend reads it AS the privilege whether the status says success or
-    // error, and logs the user out on exactly 'none' (fluxos-frontend
-    // guards.js). A thrown error's text landing in that field set the privilege
-    // to something like 'No user Flux ID specificed' - not 'none' - so the stale
-    // zelidauth stayed in localStorage instead of being cleared, and every later
-    // navigation repeated the same failure. Access still failed closed, since no
-    // route's privilege list contains an error string, but the session never
-    // ended.
-    //
-    // The error is not lost. It is logged above, and `name`/`code` still
-    // separate a failure from a plain refusal, which carries neither.
-    const errMessage = messageHelper.createErrorMessage(PRIVILEGE_RESPONSE.NONE, error.name, error.code);
-    res.json(errMessage);
-  }
+function checkLoggedUser(req, res) {
+  const answer = PRIVILEGE_ANSWER[req.callerPrivilege];
+  res.json(answer
+    ? messageHelper.createSuccessMessage(answer)
+    : messageHelper.createErrorMessage(PRIVILEGE_RESPONSE.NONE));
 }
 
 module.exports = {

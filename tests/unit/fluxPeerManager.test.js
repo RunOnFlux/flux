@@ -8,7 +8,7 @@ const proxyquire = require('proxyquire');
 const { expect } = chai;
 
 const {
-  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, arrivedAuthenticated,
+  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, arrivedAuthenticated, FLUX_CAPABILITIES,
 } = require('../../ZelBack/src/services/utils/FluxPeerSocket');
 const { FluxPeerManager, peerManager } = require('../../ZelBack/src/services/utils/FluxPeerManager');
 const peerCodec = require('../../ZelBack/src/services/utils/peerCodec');
@@ -1209,14 +1209,14 @@ describe('FluxPeerManager tests', () => {
       expect(manager.isSyncResponseWanted(peer)).to.equal(false);
     });
 
-    it('puts the question to whoever owns the requests, socket and all', () => {
+    it('puts the question to whoever owns the requests, socket and stream and all', () => {
       const ws = createMockWs('10.0.0.1', '16127');
       const peer = manager.add(ws, '10.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
       const owner = sinon.stub().returns(true);
       manager.syncResponseWanted = owner;
 
-      expect(manager.isSyncResponseWanted(peer)).to.equal(true);
-      expect(owner.calledOnceWithExactly(peer), 'the socket is what was asked about').to.equal(true);
+      expect(manager.isSyncResponseWanted(peer, 'apprunning')).to.equal(true);
+      expect(owner.calledOnceWithExactly(peer, 'apprunning'), 'the socket and stream are what was asked about').to.equal(true);
     });
 
     it('takes the owner\'s no for an answer', () => {
@@ -3735,6 +3735,25 @@ describe('FluxPeerManager tests', () => {
         expect(received).to.not.be.null;
         expect(received.hash).to.equal(hexHash);
         expect(received.peer).to.equal(peer);
+      });
+
+      it('should dispatch a request for the app instructions to its own handler, and to no other', () => {
+        const ws = createMockWs('44.0.0.1');
+        const peer = manager.add(ws, '44.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
+        manager.hashHandlers = {
+          handleAppInstructionsRequest: sinon.stub(),
+          handleSessionRevocationsRequest: sinon.stub(),
+        };
+        manager.handleBinaryMessage(peer, peerCodec.encodeRequestAppInstructions(5, 1777626000000, '04aa', 'c2ln'));
+        sinon.assert.calledOnce(manager.hashHandlers.handleAppInstructionsRequest);
+        const [to, decoded] = manager.hashHandlers.handleAppInstructionsRequest.firstCall.args;
+        expect(to).to.equal(peer);
+        expect(decoded).to.include({ type: peerCodec.MSG_TYPE.REQUEST_APP_INSTRUCTIONS, sinceTimestamp: 5 });
+        sinon.assert.notCalled(manager.hashHandlers.handleSessionRevocationsRequest);
+      });
+
+      it('advertises that this build serves the app instructions stream', () => {
+        expect(FLUX_CAPABILITIES).to.include('appInstructionsSync');
       });
 
       it('should dispatch HASH_REQUEST to hashHandlers', () => {

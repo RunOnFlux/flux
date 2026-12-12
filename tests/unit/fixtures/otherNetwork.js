@@ -31,6 +31,7 @@ module.exports = {
   minimumFluxOSAllowedVersion: '8.26.0',
   fluxTeamFluxID: LAB_TEAM_FLUXID,
   fluxSupportTeamFluxID: [LAB_TEAM_FLUXID],
+  sessionRevocationsFromHeight: 0,
   fluxapps: {
     // Every app rule applies from the first block.
     minimumInstancesV8Block: 0,
@@ -84,7 +85,12 @@ module.exports = {
     appSyncDegradedThreshold: 1,
     appSyncMinCompletions: 1,
     appSyncMinPeerUptime: 0,
-    appSyncFallbackMinutes: 5,
+    appSyncListenMinutes: {
+      apptemp: 5,
+      apprunning: 5,
+      appinstalling: 5,
+      apperrors: 5,
+    },
     daemonPONFork: 2,
   },
   enterprisePublicKeys: [],

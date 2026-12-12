@@ -1,8 +1,6 @@
 const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
-const verificationHelper = require('../verificationHelper');
-const { Privilege, authOf } = require('../utils/privileges');
 
 let response = messageHelper.createErrorMessage();
 
@@ -313,31 +311,6 @@ async function getTxOutSetInfo(req, res) {
 }
 
 /**
- * To verify chain. Check level and number of blocks required as parameters for RPC call. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function verifyChain(req, res) {
-  let { checklevel, numblocks } = req.params;
-  checklevel = checklevel || req.query.checklevel || 3;
-  numblocks = numblocks || req.query.numblocks || 288;
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
-    response = messageHelper.errUnauthorizedMessage();
-    return res.json(response);
-  }
-  checklevel = serviceHelper.ensureNumber(checklevel);
-  numblocks = serviceHelper.ensureNumber(numblocks);
-  const rpccall = 'verifyChain';
-  const rpcparameters = [checklevel, numblocks];
-
-  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
-  return res.json(response);
-}
-
-/**
  * To verify transaction output proof. Proof required as parameter for RPC call.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -419,7 +392,6 @@ module.exports = {
   getTxOut,
   getTxOutProof,
   getTxOutSetInfo,
-  verifyChain,
   verifyTxOutProof,
   getSpentInfo, // experimental feature, insight explorer
   getSpentInfoPost, // experimental feature, insight explorer

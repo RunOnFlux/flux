@@ -12,7 +12,7 @@ const { extractIp, extractPort } = require('../utils/socketAddressUtils');
 const fluxEventBus = require('../utils/fluxEventBus');
 const mountParser = require('../utils/mountParser');
 const log = require('../../lib/log');
-const { Privilege, authOf } = require('../utils/privileges');
+const { authOf } = require('../utils/privileges');
 const { appNameRegex } = require('../utils/appIdentity');
 const operationRegistry = require('../utils/operationRegistry');
 
@@ -133,9 +133,13 @@ async function runGlobalCommandHere(runHere, appname, paramA) {
  * unless its router supports hairpinning, so this node's share runs in process
  * through runHere instead. Without runHere, this node is left out.
  *
+ * A grant-authenticated caller's command runs here and is sent to no other node:
+ * its grant is signed for this node alone, and its client signs one request for
+ * each node it addresses.
+ *
  * @param {string} appname - Application name
  * @param {string} command - Command to execute
- * @param {string} zelidauth - Authorization header
+ * @param {string|import('../sessionGrants/sessionCaller').SessionCaller} zelidauth - `authOf(req)`
  * @param {string} [paramA] - Additional parameter to append to URL
  * @param {Function} [runHere] - This node's share, called as runHere(appname, paramA)
  * @returns {Promise<void>}
@@ -147,6 +151,11 @@ async function executeAppGlobalCommand(appname, command, zelidauth, paramA, runH
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
     const localIp = extractIp(localSocketAddr);
     const localPort = extractPort(localSocketAddr);
+    if (typeof zelidauth !== 'string') {
+      const holdsHere = locations.some((instance) => extractIp(instance.ip) === localIp && extractPort(instance.ip) === localPort);
+      if (holdsHere && runHere) runGlobalCommandHere(runHere, appname, paramA);
+      return;
+    }
     // eslint-disable-next-line no-restricted-syntax
     for (const appInstance of locations) {
       const instanceIp = extractIp(appInstance.ip);
@@ -288,13 +297,17 @@ function asOwnerAction(appname, action) {
  * @param {boolean} [options.awaitPass] hold until the reconcile pass has run
  * @param {boolean} [options.force] a stop is a hard kill, not a graceful stop
  * @param {boolean} [options.alsoRestart] raise the restart generation with the lock
+ * @param {number} [options.at] when the owner made the change, ms; this node's clock
+ *   when the command is to this node (appsRuntimeState.setOperatorStopped)
  * @returns {Promise<{ids: string[], actuated: boolean, appName: string}>}
  */
 function setAppOperatorStopped(appname, stopped, options = {}) {
   return asOwnerAction(appname, () => writeOperatorStopped(appname, stopped, options));
 }
 
-async function writeOperatorStopped(appname, stopped, { awaitPass = false, force = false, alsoRestart = false } = {}) {
+async function writeOperatorStopped(appname, stopped, {
+  awaitPass = false, force = false, alsoRestart = false, at = Date.now(),
+} = {}) {
   const { ids, appName, electedIds } = await operatorTargetIds(appname);
   // Components come up in compose order and go down in the reverse of it, so a
   // dependency outlives what writes to it: the database stops after the server it
@@ -321,12 +334,12 @@ async function writeOperatorStopped(appname, stopped, { awaitPass = false, force
       // would be held by nothing until the election next ran, and a standby
       // could take it in between. See appsRuntimeState.requestOperatorStart.
       const elected = electedIds.includes(id);
-      awaitsElection = !stopped && elected && await appsRuntimeState.requestOperatorStart(id);
+      awaitsElection = !stopped && elected && await appsRuntimeState.requestOperatorStart(id, { at });
       // Read inside the slot, so no pass moves the container between this read
       // and the lock. A container docker cannot read is not one known to run.
       const lockOptions = stopped && elected
-        ? { force, asPrimary: await holdsElectedApp(electedIds) }
-        : { force };
+        ? { force, asPrimary: await holdsElectedApp(electedIds), at }
+        : { force, at };
       if (!awaitsElection) await appsRuntimeState.setOperatorStopped(id, stopped, lockOptions);
       // A start is the owner accepting the component's data as it is, including
       // a folder a restore left half-replaced. A restart is not: it is what a
@@ -496,20 +509,6 @@ async function appStart(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    // Use dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const verificationHelper = require('../verificationHelper');
-    // This refuses the node operator, and whether someone
-    // else's app runs is not theirs to decide. The same gate appkill and
-    // appremove ask for; the argument is on verifyAppOwnerOrFluxTeamSession.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
-
     if (global) {
       executeAppGlobalCommand(appname, 'appstart', authOf(req), undefined, startHere); // do not wait
       const appResponse = messageHelper.createSuccessMessage(`${appname} queried for global start`);
@@ -581,21 +580,6 @@ async function appStop(req, res) {
 
     if (!appname) {
       throw new Error('No Flux App specified');
-    }
-    // eslint-disable-next-line global-require
-
-    const mainAppName = appname.split('_')[1] || appname;
-
-    // Use dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const verificationHelper = require('../verificationHelper');
-    // This refuses the node operator, and whether someone
-    // else's app runs is not theirs to decide. The same gate appkill and
-    // appremove ask for; the argument is on verifyAppOwnerOrFluxTeamSession.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
     }
 
     if (global) {
@@ -671,20 +655,6 @@ async function appRestart(req, res) {
 
     if (!appname) {
       throw new Error('No Flux App specified');
-    }
-
-    const mainAppName = appname.split('_')[1] || appname;
-
-    // Use dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const verificationHelper = require('../verificationHelper');
-    // This refuses the node operator, and whether someone
-    // else's app runs is not theirs to decide. The same gate appkill and
-    // appremove ask for; the argument is on verifyAppOwnerOrFluxTeamSession.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
     }
 
     // Another instance's restore asks this one to read the data it replaced: what
@@ -764,20 +734,6 @@ async function appKill(req, res) {
       throw new Error('No Flux App specified');
     }
 
-    const mainAppName = appname.split('_')[1] || appname;
-
-    // Use dynamic require to avoid circular dependency
-    // eslint-disable-next-line global-require
-    const verificationHelper = require('../verificationHelper');
-    // This refuses the node operator, and a hard kill of
-    // someone else's app is not theirs to order. The owner and the flux team
-    // only, as for every other verb that decides whether the app runs.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
-
     // A kill is a stop that carries a signal, so it is the same desired state
     // with a mode: the lock, plus force. The reconciler reads the mode where it
     // stops the container, which keeps the choice of signal beside the decision
@@ -837,14 +793,6 @@ async function deprecatedPauseResponse(req, res) {
       // been received.
       if (typeof appname !== 'string') {
         throw new Error('Invalid Flux App name specified');
-      }
-      const mainAppName = appname.split('_')[1] || appname;
-      // eslint-disable-next-line global-require
-      const verificationHelper = require('../verificationHelper');
-      const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-      if (!authorized) {
-        const errMessage = messageHelper.errUnauthorizedMessage();
-        return res.json(errMessage);
       }
     }
 
@@ -979,13 +927,6 @@ async function componentStates(req, res) {
     if (!appname) {
       throw new Error('No Flux App specified');
     }
-    const mainAppName = appname.split('_')[1] || appname;
-    // eslint-disable-next-line global-require
-    const verificationHelper = require('../verificationHelper');
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: mainAppName });
-    if (!authorized) {
-      return res.json(messageHelper.errUnauthorizedMessage());
-    }
     const { ids } = await operatorTargetIds(appname);
     const states = await Promise.all(ids.map(async (id) => {
       const actual = await appReconciler.dockerActual(id);
@@ -1014,7 +955,9 @@ async function componentStates(req, res) {
 
 module.exports = {
   componentStates,
+  operatorTargetIds,
   restartUnlessStopped,
+  setAppOperatorStopped,
   executeAppGlobalCommand,
   deliverGlobalCommand,
   appStart,

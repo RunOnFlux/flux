@@ -7,7 +7,6 @@ const { resetGlobalState } = require('./fixtures/globalState');
 // would run its commands on the machine the tests run on.
 const testRunStub = () => ({ run: sinon.stub().resolves(true) });
 
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { InstallOutcome } = require('../../ZelBack/src/services/utils/installOutcome');
 const { folderStates: folderStateMap } = require('../../ZelBack/src/services/utils/globalState');
 const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
@@ -51,7 +50,6 @@ describe('appInstaller tests', () => {
   // The same stub map the default instance is built from, so a test that needs one
   // more seam spreads it rather than restating eighty lines of it.
   let baseStubs;
-  let verificationHelperStub;
   let messageHelperStub;
   let dbHelperStub;
   let logStub;
@@ -106,9 +104,6 @@ describe('appInstaller tests', () => {
     globalStateStub.policyReady = true;
 
     // Stubs
-    verificationHelperStub = {
-      verifyPrivilege: sinon.stub(),
-    };
 
     // the messages the installer writes are the real ones; a test overrides one where it needs to
     messageHelperStub = {
@@ -163,7 +158,6 @@ describe('appInstaller tests', () => {
       './appTestRun': testRunStub(),
       '../appManagement/appPlacements': appPlacementsStub,
       config: configStub,
-      '../verificationHelper': verificationHelperStub,
       '../messageHelper': messageHelperStub,
       '../dbHelper': dbHelperStub,
       '../serviceHelper': {
@@ -455,6 +449,38 @@ describe('appInstaller tests', () => {
         expect(said).to.include('web_myapp is not started: a restore of its data did not finish');
         expect(said).to.not.include('Starting component');
       });
+
+      it('asks the app\'s instructions of a component created with start false, and leaves one they keep stopped', async () => {
+        const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() });
+        const instructedStop = sinon.stub().resolves(true);
+        installer.setInstructedStop(instructedStop);
+        const spec = {
+          name: 'web', repotag: 'a/b:1', containerData: 's:/data', ports: [], domains: [], environmentParameters: [], commands: [],
+        };
+        const res = { write: sinon.stub(), flush: sinon.stub() };
+
+        const started = await installer.installApplicationSoft(spec, 'myapp', true, res, { name: 'myapp', compose: [spec] }, { start: false });
+
+        expect(started).to.equal(false);
+        sinon.assert.calledOnceWithExactly(instructedStop, 'myapp', 'web_myapp');
+        expect(written(res)).to.include('component web of Flux App myapp is created and not started here: its app\'s instructions keep it stopped');
+      });
+    });
+
+    it('does not start a component its app\'s instructions keep stopped', async () => {
+      const installer = softInstaller({ ensureMountPathsExist: sinon.stub().resolves() }, { ensureStignoreCovers: sinon.stub().resolves() });
+      const instructedStop = sinon.stub().resolves(true);
+      installer.setInstructedStop(instructedStop);
+      const { appDockerStart } = baseStubs['../dockerService'];
+      appDockerStart.resetHistory();
+      const spec = {
+        name: 'web', repotag: 'a/b:1', containerData: '/data', ports: [], domains: [], environmentParameters: [], commands: [],
+      };
+
+      await installer.installApplicationSoft(spec, 'myapp', true, null, { name: 'myapp', compose: [spec] }, { start: true });
+
+      sinon.assert.calledOnceWithExactly(instructedStop, 'myapp', 'web_myapp');
+      expect(appDockerStart.called, 'the instructed stop was started').to.equal(false);
     });
 
     it('clears the record of a removal once the container is created', async () => {
@@ -585,25 +611,6 @@ describe('appInstaller tests', () => {
   });
 
   describe('installAppLocally', () => {
-    it('should reject unauthorized users', async () => {
-      const req = {
-        params: { appname: 'testapp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-        end: sinon.stub(),
-        writableEnded: false,
-      };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.installAppLocally(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.calledWith(Privilege.FLUX_TEAM, authOf(req))).to.be.true;
-    });
 
     it('should handle missing appname parameter', async () => {
       const req = {
@@ -636,9 +643,6 @@ describe('appInstaller tests', () => {
         writableEnded: false,
       };
 
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
-
       const mockDb = { db: sinon.stub().returns('database') };
       dbHelperStub.databaseConnection.returns(mockDb);
       dbHelperStub.findOneInDatabase.resolves(null);
@@ -657,66 +661,10 @@ describe('appInstaller tests', () => {
   // removing one is not, and an app not yet paid for is never placed: it is
   // tried out through the test-install route, which tears it down again.
   describe('local install is not the node operator\'s to make', () => {
-    const nameInstall = () => ({ params: { appname: 'someCustomerApp' }, query: {} });
-
-    it('refuses a node admin installing a registered app by name', async () => {
-      const req = nameInstall();
-      const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      // the node operator's own privilege - held, and no longer sufficient here
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-      messageVerifierStub.checkAppTemporaryMessageExistence.resolves(null);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.installAppLocally(req, res);
-
-      expect(verificationHelperStub.verifyPrivilege.calledWith(Privilege.FLUX_TEAM, authOf(req)), 'the gate must ask for fluxteam').to.be.true;
-      expect(res.json.calledOnce).to.be.true;
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-    });
-
-    it('refuses a node admin on the test-install route too', async () => {
-      const req = nameInstall();
-      const res = { json: sinon.stub(), setHeader: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-      messageVerifierStub.checkAppTemporaryMessageExistence.resolves(null);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.testAppInstall(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-    });
-
-    it('refuses a logged-in user installing an app by its temporary message', async () => {
-      const req = { params: { appname: 'a1b2c3hash' }, query: {}, headers: { zelidauth: JSON.stringify({ zelid: 'someone' }) } };
-      const res = { json: sinon.stub(), setHeader: sinon.stub(), write: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-      messageVerifierStub.checkAppTemporaryMessageExistence.resolves({
-        hash: 'a1b2c3hash',
-        appSpecifications: { name: 'apptest', version: 3, owner: 'someone' },
-      });
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.installAppLocally(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-      expect(dbHelperStub.insertOneToDatabase.called, 'nothing is installed').to.be.false;
-    });
 
     it('does not install a temporary message for the flux team either', async () => {
       const req = { params: { appname: 'a1b2c3hash' }, query: {} };
       const res = { json: sinon.stub(), setHeader: sinon.stub(), write: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
       messageVerifierStub.checkAppTemporaryMessageExistence.resolves({
         hash: 'a1b2c3hash',
         appSpecifications: { name: 'apptest', version: 3, owner: 'someone' },
@@ -737,8 +685,6 @@ describe('appInstaller tests', () => {
     it('refuses a specification that carries no height', async () => {
       const req = { params: { appname: 'noheightapp' }, query: {} };
       const res = { json: sinon.stub(), setHeader: sinon.stub(), write: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
       baseStubs['../appDatabase/registryManager'].availableApps.resolves([{ name: 'noheightapp', version: 3, owner: 'someone' }]);
       dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('database') });
       dbHelperStub.findInDatabase.resolves([]);
@@ -755,8 +701,6 @@ describe('appInstaller tests', () => {
     it('installs a permanent-lasting local app, whose height is zero', async () => {
       const req = { params: { appname: 'foreverapp' }, query: {} };
       const res = { json: sinon.stub(), setHeader: sinon.stub(), write: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
       baseStubs['../appDatabase/registryManager'].availableApps.resolves([{ name: 'foreverapp', version: 3, owner: 'someone', height: 0 }]);
       dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('database') });
       dbHelperStub.findInDatabase.resolves([]);
@@ -771,8 +715,6 @@ describe('appInstaller tests', () => {
     it('installs a permanent message with the hash and height the message carries', async () => {
       const req = { params: { appname: 'permhash' }, query: {} };
       const res = { json: sinon.stub(), setHeader: sinon.stub(), write: sinon.stub(), end: sinon.stub(), writableEnded: false };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
       messageVerifierStub.checkAppMessageExistence.withArgs('permhash').resolves({
         hash: 'permhash',
         height: 2000000,
@@ -816,46 +758,40 @@ describe('appInstaller tests', () => {
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
     });
 
-    it('lets the owner test it', async () => {
-      const req = requestAs(owner);
-      const res = response();
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
+    // Whose key signs a pending message: the router admits that caller to test it.
+    describe('the owner whose key signs it', () => {
+      it('is the owner a registration names', async () => {
+        expect(await appInstaller.pendingMessageSignerOf('temphash')).to.equal(owner);
+      });
 
-      await appInstaller.testAppInstall(req, res);
+      it('is the app\'s current owner for an update, whatever owner the update names', async () => {
+        messageVerifierStub.checkAppTemporaryMessageExistence.withArgs('temphash').resolves({
+          ...tempMessage, type: 'fluxappupdate', appSpecifications: { ...tempMessage.appSpecifications, owner: '1NewOwnerNamedInTheUpdate' },
+        });
+        baseStubs['../appDatabase/registryManager'].getApplicationGlobalSpecifications
+          .withArgs('trialapp').resolves({ ...tempMessage.appSpecifications, owner: '1CurrentOwner' });
 
-      expect(pastTheGate()).to.equal(true);
-      expect(res.json.calledWithMatch({ data: { message: 'Unauthorized' } })).to.equal(false);
-    });
+        expect(await appInstaller.pendingMessageSignerOf('temphash')).to.equal('1CurrentOwner');
+      });
 
-    it('refuses another logged-in user', async () => {
-      const req = requestAs('1SomeoneElse');
-      const res = response();
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
+      it('is nobody for an update of an app that is not registered', async () => {
+        messageVerifierStub.checkAppTemporaryMessageExistence.withArgs('temphash').resolves({ ...tempMessage, type: 'fluxappupdate' });
+        baseStubs['../appDatabase/registryManager'].getApplicationGlobalSpecifications.withArgs('trialapp').resolves(null);
 
-      await appInstaller.testAppInstall(req, res);
+        expect(await appInstaller.pendingMessageSignerOf('temphash')).to.equal(null);
+      });
 
-      expect(pastTheGate()).to.equal(false);
-      expect(res.json.calledOnce).to.equal(true);
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-    });
+      it('is nobody for a name no pending message has', async () => {
+        messageVerifierStub.checkAppTemporaryMessageExistence.resolves(null);
 
-    it('lets the flux team test it', async () => {
-      const req = requestAs('1FluxTeam');
-      const res = response();
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
-
-      await appInstaller.testAppInstall(req, res);
-
-      expect(pastTheGate()).to.equal(true);
+        expect(await appInstaller.pendingMessageSignerOf('someCustomerApp')).to.equal(null);
+        expect(await appInstaller.pendingMessageSignerOf(undefined)).to.equal(null);
+      });
     });
 
     it('refuses to test an app this node holds, before it takes the node', async () => {
       const req = requestAs(owner);
       const res = response();
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
       dbHelperStub.databaseConnection.returns({ db: sinon.stub().returns('database') });
       dbHelperStub.findOneInDatabase.resolves({ name: 'trialapp' });
 
@@ -872,7 +808,6 @@ describe('appInstaller tests', () => {
       });
       const req = requestAs(owner);
       const res = response();
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
 
       await appInstaller.testAppInstall(req, res);
 
@@ -884,8 +819,6 @@ describe('appInstaller tests', () => {
     it('refuses a permanent message whose enterprise specification carries its compose in plain', async () => {
       const req = { params: { appname: 'permhash' }, query: {}, headers: {} };
       const res = response();
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
       messageVerifierStub.checkAppMessageExistence.withArgs('permhash').resolves({
         hash: 'permhash',
         height: 2000000,
@@ -900,98 +833,9 @@ describe('appInstaller tests', () => {
     });
 
     // An update is signed by the app's owner as registered, whatever owner it names.
-    describe('an update that hands the app to a new owner', () => {
-      const current = '1CurrentOwner';
-      const named = '1NewOwnerNamedInTheUpdate';
-
-      beforeEach(() => {
-        messageVerifierStub.checkAppTemporaryMessageExistence.withArgs('temphash').resolves({
-          ...tempMessage, type: 'fluxappupdate', appSpecifications: { ...tempMessage.appSpecifications, owner: named },
-        });
-        baseStubs['../appDatabase/registryManager'].getApplicationGlobalSpecifications
-          .withArgs('trialapp').resolves({ ...tempMessage.appSpecifications, owner: current });
-      });
-
-      it('lets the current owner test it', async () => {
-        const req = requestAs(current);
-        const res = response();
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-
-        await appInstaller.testAppInstall(req, res);
-
-        expect(pastTheGate()).to.equal(true);
-      });
-
-      it('refuses the owner it names, who does not own the app yet', async () => {
-        const req = requestAs(named);
-        const res = response();
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-
-        await appInstaller.testAppInstall(req, res);
-
-        expect(pastTheGate()).to.equal(false);
-        expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-      });
-
-      it('refuses a session that names no address when the app is not registered', async () => {
-        baseStubs['../appDatabase/registryManager'].getApplicationGlobalSpecifications.withArgs('trialapp').resolves(null);
-        const req = requestAs(null);
-        const res = response();
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-
-        await appInstaller.testAppInstall(req, res);
-
-        expect(pastTheGate()).to.equal(false);
-      });
-
-      it('refuses everyone but the flux team when the app is not registered', async () => {
-        baseStubs['../appDatabase/registryManager'].getApplicationGlobalSpecifications.withArgs('trialapp').resolves(null);
-        const req = requestAs(current);
-        const res = response();
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-        verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(false);
-
-        await appInstaller.testAppInstall(req, res);
-
-        expect(pastTheGate()).to.equal(false);
-      });
-    });
-
-    it('refuses a caller with no session at all', async () => {
-      const req = { params: { appname: 'temphash' }, query: {} };
-      const res = response();
-      verificationHelperStub.verifyPrivilege.resolves(false);
-
-      await appInstaller.testAppInstall(req, res);
-
-      expect(pastTheGate()).to.equal(false);
-      expect(res.json.firstCall.args[0].data.message).to.equal('Unauthorized');
-    });
   });
 
   describe('testAppInstall', () => {
-    it('should reject unauthorized users', async () => {
-      const req = {
-        params: { appname: 'testapp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-        end: sinon.stub(),
-        writableEnded: false,
-      };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error', data: { message: 'Unauthorized' } });
-
-      await appInstaller.testAppInstall(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.calledWith(Privilege.USER, authOf(req))).to.be.true;
-    });
 
     it('should handle missing appname parameter', async () => {
       const req = {
@@ -1023,9 +867,6 @@ describe('appInstaller tests', () => {
         end: sinon.stub(),
         writableEnded: false,
       };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
 
       const mockDb = { db: sinon.stub().returns('database') };
       dbHelperStub.databaseConnection.returns(mockDb);
@@ -1073,9 +914,6 @@ describe('appInstaller tests', () => {
         end: sinon.stub(),
         writableEnded: false,
       };
-
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.USER, authOf(req)).resolves(true);
-      verificationHelperStub.verifyPrivilege.withArgs(Privilege.FLUX_TEAM, authOf(req)).resolves(true);
 
       const mockDb = { db: sinon.stub().returns('database') };
       dbHelperStub.databaseConnection.returns(mockDb);
@@ -1153,7 +991,6 @@ describe('appInstaller tests', () => {
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
-        '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStub,
         '../serviceHelper': {
@@ -1202,8 +1039,6 @@ describe('appInstaller tests', () => {
           promisify: (fn) => fn,
         },
       });
-
-      verificationHelperStub.verifyPrivilege.resolves(true);
 
       await appInstallerForArchTest.testAppInstall(req, res);
 
@@ -1269,7 +1104,6 @@ describe('appInstaller tests', () => {
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
-        '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStub,
         '../serviceHelper': {
@@ -1360,8 +1194,6 @@ describe('appInstaller tests', () => {
           promisify: (fn) => fn,
         },
       });
-
-      verificationHelperStub.verifyPrivilege.resolves(true);
 
       try {
         await appInstallerForArchTest.testAppInstall(req, res);
@@ -1481,7 +1313,6 @@ describe('appInstaller tests', () => {
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
-        '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStub,
         '../serviceHelper': {
@@ -1683,7 +1514,6 @@ describe('appInstaller tests', () => {
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
-        '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStubLocal,
         '../serviceHelper': {
@@ -2032,7 +1862,6 @@ describe('appInstaller tests', () => {
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         config: configStub,
-        '../verificationHelper': verificationHelperStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStubSuccess,
         '../serviceHelper': {
@@ -2139,6 +1968,22 @@ describe('appInstaller tests', () => {
         expect(said).to.not.include('Starting');
         sinon.assert.notCalled(dockerService.appDockerStart);
       });
+
+      it('asks the app\'s instructions before the primary election can start a g: container, and leaves one they keep stopped', async () => {
+        const dockerService = makeDockerServiceStub();
+        const installer = buildSucceedingInstaller(dockerService);
+        const instructedStop = sinon.stub().resolves(true);
+        installer.setInstructedStop(instructedStop);
+        const spec = { ...appSpec, containerData: 'g:/config' };
+        const res = { write: sinon.stub(), flush: sinon.stub() };
+
+        const started = await installer.installApplicationHard(spec, 'testapp', false, res, spec);
+
+        expect(started).to.equal(false);
+        sinon.assert.calledOnceWithExactly(instructedStop, 'testapp', 'testapp');
+        expect(written(res)).to.include('Flux App testapp is created and not started here: its app\'s instructions keep it stopped');
+        sinon.assert.notCalled(dockerService.appDockerStart);
+      });
     });
 
     describe('the line an install closes with', () => {
@@ -2228,6 +2073,20 @@ describe('appInstaller tests', () => {
 
         expect(result).to.equal(InstallOutcome.INSTALLED);
         expect(heldAtStart).to.include({ kind: portClaims.ClaimKind.INSTALL, owner: 'testapp' });
+      });
+
+      it('starts no container its app\'s instructions keep stopped, and installs it', async () => {
+        const dockerService = makeDockerServiceStub();
+        const installer = buildSucceedingInstaller(dockerService);
+        const instructedStop = sinon.stub().resolves(true);
+        installer.setInstructedStop(instructedStop);
+
+        const result = await installer.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() });
+
+        expect(result).to.equal(InstallOutcome.INSTALLED);
+        sinon.assert.calledWith(instructedStop, appSpec.name);
+        sinon.assert.notCalled(dockerService.appDockerStart);
+        sinon.assert.called(dockerService.appDockerCreate);
       });
 
       it('releases the app\'s ports when the install fails', async () => {

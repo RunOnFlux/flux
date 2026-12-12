@@ -970,22 +970,6 @@ describe('idService tests', () => {
       sinon.restore();
     });
 
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.loggedUsers(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-    });
-
     it('should return the found item from DB', async () => {
       verifyPrivilegeStub.returns(true);
       const dbStub = sinon.stub(dbHelper, 'findInDatabase').resolves('item found');
@@ -1009,22 +993,6 @@ describe('idService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.loggedSessions(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return the found item from DB', async () => {
@@ -1055,22 +1023,6 @@ describe('idService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.logoutCurrentSession(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return the found item from DB', async () => {
@@ -1108,22 +1060,6 @@ describe('idService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should return error when unauthorized ', async () => {
-      const res = generateResponse();
-      verifyPrivilegeStub.returns(false);
-      const expectedResponse = {
-        data: {
-          code: 401,
-          message: 'Unauthorized. Access denied.',
-          name: 'Unauthorized',
-        },
-        status: 'error',
-      };
-      await idService.logoutAllSessions(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
     it('should return the found item from DB', async () => {
@@ -1670,181 +1606,30 @@ describe('idService tests', () => {
     });
   });
 
+  // Which privilege its caller holds is decided by the router (routeBuilder's
+  // reportPrivilege); the handler answers it in the frontend's vocabulary.
   describe('checkLoggedUser tests', () => {
-    let verifyPrivilegeStub;
+    [
+      [Privilege.NODE_OPERATOR, 'admin'],
+      [Privilege.FLUX_TEAM, 'fluxteam'],
+      [Privilege.USER, 'user'],
+    ].forEach(([privilege, answer]) => {
+      it(`answers ${answer} for a caller the router found to hold ${privilege}`, () => {
+        const res = generateResponse();
 
-    beforeEach(async () => {
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
-    });
+        idService.checkLoggedUser({ callerPrivilege: privilege }, res);
 
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should answer none, not the thrown text, if no zelid parameter is passed', async () => {
-      const res = generateResponse();
-      const params = {
-        loginPhrase: 'phrase',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: undefined,
-          name: 'Error',
-          message: 'none',
-        },
+        sinon.assert.calledOnceWithExactly(res.json, { status: 'success', data: { code: undefined, name: undefined, message: answer } });
       });
     });
 
-    it('should answer none, not the thrown text, if no loggedPhrase parameter is passed', async () => {
+    // The frontend reads `message` as the privilege and ends the session on none.
+    it('answers none for a caller holding none', () => {
       const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
 
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
+      idService.checkLoggedUser({ callerPrivilege: null }, res);
 
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: undefined,
-          name: 'Error',
-          message: 'none',
-        },
-      });
-    });
-
-    it('should answer none, not the thrown text, if no signature parameter is passed', async () => {
-      const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        loginPhrase: 'loginphrase',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: undefined,
-          name: 'Error',
-          message: 'none',
-        },
-      });
-    });
-
-    it('should return peroper success message if user is an admin', async () => {
-      verifyPrivilegeStub.withArgs(Privilege.NODE_OPERATOR, sinon.match.string).returns(true);
-      const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        loginPhrase: 'loginphrase',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'success',
-        data: { code: undefined, name: undefined, message: 'admin' },
-      });
-    });
-
-    it('should return peroper success message if user is fluxteam', async () => {
-      verifyPrivilegeStub.withArgs(Privilege.NODE_OPERATOR, sinon.match.string).returns(false);
-      verifyPrivilegeStub.withArgs(Privilege.FLUX_TEAM, sinon.match.string).returns(true);
-      const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        loginPhrase: 'loginphrase',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'success',
-        data: { code: undefined, name: undefined, message: 'fluxteam' },
-      });
-    });
-
-    it('should return peroper success message if user is an ordinary user', async () => {
-      verifyPrivilegeStub.withArgs(Privilege.NODE_OPERATOR, sinon.match.string).returns(false);
-      verifyPrivilegeStub.withArgs(Privilege.FLUX_TEAM, sinon.match.string).returns(false);
-      verifyPrivilegeStub.withArgs(Privilege.USER, sinon.match.string).returns(true);
-      const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        loginPhrase: 'loginphrase',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'success',
-        data: { code: undefined, name: undefined, message: 'user' },
-      });
-    });
-
-    it('should answer none when the privilege check itself throws, so the session is cleared', async () => {
-      verifyPrivilegeStub.throws(new Error('database unavailable'));
-      const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        loginPhrase: 'loginphrase',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      // 'none' is the only value that makes the frontend drop zelidauth, and a
-      // thrown error is exactly when the session should end. `name` is what
-      // still separates this from the refusal below, which carries none.
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: { code: undefined, name: 'Error', message: 'none' },
-      });
-    });
-
-    it('should return error message if user has no privileges', async () => {
-      verifyPrivilegeStub.withArgs(Privilege.NODE_OPERATOR, sinon.match.string).returns(false);
-      verifyPrivilegeStub.withArgs(Privilege.FLUX_TEAM, sinon.match.string).returns(false);
-      verifyPrivilegeStub.withArgs(Privilege.USER, sinon.match.string).returns(false);
-      const res = generateResponse();
-      const params = {
-        zelid: '1zel12343434',
-        loginPhrase: 'loginphrase',
-        signature: 'signature',
-      };
-      const mockStream = requestWithBody(JSON.stringify(params));
-
-      await idService.checkLoggedUser(mockStream, res);
-      await serviceHelper.delay(150);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: { code: undefined, name: undefined, message: 'none' },
-      });
+      sinon.assert.calledOnceWithExactly(res.json, { status: 'error', data: { code: undefined, name: undefined, message: 'none' } });
     });
   });
 });

@@ -3,6 +3,7 @@ const nodeHttps = require('node:https');
 
 const express = require('express');
 const cors = require('cors');
+const { corsPolicy } = require('./corsPolicy');
 const morgan = require('morgan');
 const compression = require('compression');
 const fs = require('node:fs/promises');
@@ -15,9 +16,9 @@ const { MESSAGE_LOG_CONTENT_TYPE } = require('../services/appMessaging/permanent
 
 const { socketHandlers, admitUpgrade } = require('./socketHandlers');
 const socketIoHandlers = require('./socketIoHandlers');
+const { authenticateSocket } = require('../services/sessionGrants/sessionSockets');
 const { FluxWebsocketServer } = require('./socketServer');
 const { FluxSocketIoServer } = require('./socketIoServer');
-const { requestBody } = require('../services/utils/requestBody');
 
 /**
  * Combines an http(s) server, classic websocket server, and socket.io server
@@ -46,8 +47,7 @@ class FluxServer {
   static defaultMiddlewares = [
     compression({ filter: FluxServer.shouldCompress }),
     morgan('combined'),
-    cors(),
-    requestBody,
+    cors(corsPolicy),
     analyticsMiddleware,
     requireDatabaseFirst,
   ];
@@ -121,6 +121,10 @@ class FluxServer {
       errorHandler: this.errorHandler,
     });
 
+    // A grant-authenticated connection is verified in its handshake; the events of
+    // each namespace act within the delegation scope named here.
+    this.socketIoServer.getNamespace('applogs').use(authenticateSocket('view'));
+    this.socketIoServer.getNamespace('terminal').use(authenticateSocket('console'));
     this.socketIoServer.attachNamespaceListeners();
 
     // remove the socket.io listener (so we only handle upgrade once)

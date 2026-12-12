@@ -2,8 +2,6 @@ const http = require('node:http');
 const { expect } = require('chai');
 const config = require('config');
 const sinon = require('sinon');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
-const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
 const { FluxHttpTestServer } = require('../../ZelBack/src/services/utils/fluxHttpTestServer');
 const { FluxUdpTestServer } = require('../../ZelBack/src/services/utils/fluxUdpTestServer');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
@@ -213,12 +211,6 @@ describe('checkAppAvailability probes the address that asked', () => {
     server = new FluxHttpTestServer(TOKEN);
     await new Promise((resolve) => server.listen(0, HERE, resolve));
     ({ port } = server.address());
-
-    // A listed Fluxnode signed the body. That is all this endpoint has ever
-    // established, and it is not a statement about the address.
-    sandbox.stub(fluxCommunicationUtils, 'deterministicFluxList').resolves([{ ip: '198.51.100.7:16127' }]);
-    sandbox.stub(verificationHelper, 'verifyMessage').returns(true);
-    sandbox.stub(verificationHelper, 'verifyPrivilege').resolves(false);
   });
 
   afterEach(async () => {
@@ -227,8 +219,10 @@ describe('checkAppAvailability probes the address that asked', () => {
     server = null;
   });
 
-  const ask = (body, remoteAddress) => {
-    const req = { body, socket: { remoteAddress }, headers: {} };
+  const ask = (body, remoteAddress, admittedAs = Privilege.FLUX_NODE) => {
+    const req = {
+      body, socket: { remoteAddress }, headers: {}, admittedAs,
+    };
 
     let answer;
     const answered = new Promise((resolve) => { answer = resolve; });
@@ -277,36 +271,16 @@ describe('checkAppAvailability probes the address that asked', () => {
   });
 
   it('lets Flux team name an address by hand', async () => {
-    verificationHelper.verifyPrivilege.resolves(true);
-
     const answer = await ask(
       {
         ip: HERE, port: 16127, ports: [port], pubKey: 'k', signature: 's', echo: true,
       },
       SOMEWHERE_ELSE,
+      Privilege.FLUX_TEAM,
     );
 
     expect(answer.status, 'the carve-out was lost').to.equal('success');
     expect(answer.data.answered[port]).to.include(TOKEN);
-  });
-
-  // Skipping the signature and choosing the address are the same question, so
-  // there is one privilege and it is not node-local. NODE_OPERATOR_OR_FLUX_TEAM
-  // would put a fetch primitive aimed anywhere behind thousands of separate
-  // credentials, one per node, for a Flux team diagnostic.
-  it('asks for Flux team, not for a privilege every node operator holds', async () => {
-    await ask(
-      {
-        ip: HERE, port: 16127, ports: [port], pubKey: 'k', signature: 's', echo: true,
-      },
-      SOMEWHERE_ELSE,
-    );
-
-    sinon.assert.calledWith(verificationHelper.verifyPrivilege, Privilege.FLUX_TEAM);
-    sinon.assert.neverCalledWith(
-      verificationHelper.verifyPrivilege,
-      Privilege.NODE_OPERATOR_OR_FLUX_TEAM,
-    );
   });
 
   it('probes each port over UDP when asked, handing back what replied', async () => {
@@ -483,9 +457,6 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
 
   beforeEach(() => {
     sandbox = sinon.createSandbox();
-    sandbox.stub(fluxCommunicationUtils, 'deterministicFluxList').resolves([{ ip: `${HERE}:16127` }]);
-    sandbox.stub(verificationHelper, 'verifyMessage').returns(true);
-    sandbox.stub(verificationHelper, 'verifyPrivilege').resolves(false);
     // The connect-back to the caller's API port is the one observable that
     // carries the address; the pokes themselves return nothing to anyone.
     sandbox.stub(serviceHelper, 'axiosGet').resolves({ data: {} });
@@ -493,8 +464,10 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
 
   afterEach(() => sandbox.restore());
 
-  const ask = async (body, remoteAddress) => {
-    const req = { body, socket: { remoteAddress }, headers: {} };
+  const ask = async (body, remoteAddress, admittedAs = Privilege.FLUX_NODE) => {
+    const req = {
+      body, socket: { remoteAddress }, headers: {}, admittedAs,
+    };
     const res = { status: sinon.stub().returnsThis(), end: sinon.stub() };
     await fluxNetworkHelper.keepUPNPPortsOpen(req, res);
     return res;
@@ -526,30 +499,9 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
   });
 
   it('lets Flux team name an address by hand', async () => {
-    verificationHelper.verifyPrivilege.resolves(true);
-
-    await ask(signedBody(), HERE);
+    await ask(signedBody(), HERE, Privilege.FLUX_TEAM);
 
     expect(connectedBackTo()).to.equal(`http://${SOMEWHERE_ELSE}:16127/flux/uptime`);
-  });
-
-  it('asks for Flux team, not for a privilege every node operator holds', async () => {
-    await ask(signedBody(), HERE);
-
-    sinon.assert.calledWith(verificationHelper.verifyPrivilege, Privilege.FLUX_TEAM);
-    sinon.assert.neverCalledWith(
-      verificationHelper.verifyPrivilege,
-      Privilege.NODE_OPERATOR_OR_FLUX_TEAM,
-    );
-  });
-
-  it('refuses an ask that is neither signed by a listed Fluxnode nor from Flux team', async () => {
-    verificationHelper.verifyMessage.returns(false);
-
-    const res = await ask(signedBody(), HERE);
-
-    sinon.assert.calledWith(res.status, 401);
-    sinon.assert.notCalled(serviceHelper.axiosGet);
   });
 
   // maxAppsPerNode x MAX_TESTABLE_PORTS + the four node service ports: a bound

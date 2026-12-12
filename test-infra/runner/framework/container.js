@@ -137,6 +137,22 @@ export async function unblockPeerAccess(container, peerIps, apiPort) {
   }
 }
 
+/**
+ * Cut one node of a fleet off from every other, both ways, or heal the cut: neither side
+ * can open a connection to the other.
+ * @param {object} env
+ * @param {number} index - the node cut off
+ * @param {{heal?: boolean}} [options]
+ * @returns {Promise<void>}
+ */
+export async function isolateNode(env, index, { heal = false } = {}) {
+  const others = env.clients.filter((_, i) => i !== index);
+  const node = env.clients[index];
+  const apply = heal ? unblockPeerAccess : blockPeerAccess;
+  await apply(node.container, others.map((o) => o.ip), node.port);
+  await Promise.all(others.map((o) => apply(o.container, [node.ip], o.port)));
+}
+
 // A router that forwards by port alone, as seen from the node behind it: every
 // call this node makes to `ports` on one of `toIps` arrives at `landsOn` instead,
 // port for port. A DNAT in the node's own nat OUTPUT chain, so it moves only

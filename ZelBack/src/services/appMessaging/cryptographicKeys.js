@@ -1,11 +1,9 @@
 // Cryptographic Keys Service - Manages public keys for application encryption
 const messageHelper = require('../messageHelper');
-const verificationHelper = require('../verificationHelper');
 const serviceHelper = require('../serviceHelper');
 const benchmarkService = require('../benchmarkService');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const log = require('../../lib/log');
-const { Privilege, authOf } = require('../utils/privileges');
 const { verifyAppNameAndOwner } = require('../utils/appIdentity');
 
 // Check if running on Arcane OS
@@ -51,12 +49,6 @@ async function getAppPublicKey(fluxID, appName, blockHeight) {
  */
 async function getPublicKey(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
-
     const processedBody = req.body;
     let appSpecification = processedBody;
     appSpecification = serviceHelper.ensureObject(appSpecification);

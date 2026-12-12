@@ -13,6 +13,7 @@ const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const appTamperingDetectionService = require('../../ZelBack/src/services/appTamperingDetectionService');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
+const appliedInstructions = require('../../ZelBack/src/services/appInstructions/appliedInstructions');
 const explorerService = require('../../ZelBack/src/services/explorerService');
 const upnpMappingRecord = require('../../ZelBack/src/services/upnpMappingRecord');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
@@ -59,6 +60,7 @@ describe('serviceManager prepareDatabaseSchema', () => {
     sinon.stub(appTamperingDetectionService, 'checkNodeReboot').resolves();
     sinon.stub(appsRuntimeState, 'prepareCollection').resolves();
     sinon.stub(appPlacements, 'prepareCollection').resolves();
+    sinon.stub(appliedInstructions, 'prepareCollection').resolves();
     const written = sinon.stub(upnpMappingRecord, 'writeWaiting').resolves();
     // the step after the record's, to end the preparation there
     sinon.stub(explorerService, 'prepareCollections').rejects(new Error('stop here'));
@@ -84,6 +86,7 @@ describe('serviceManager prepareDatabaseSchema, temp messages and install errors
     sinon.stub(appTamperingDetectionService, 'checkNodeReboot').resolves();
     sinon.stub(appsRuntimeState, 'prepareCollection').resolves();
     sinon.stub(appPlacements, 'prepareCollection').resolves();
+    sinon.stub(appliedInstructions, 'prepareCollection').resolves();
     sinon.stub(upnpMappingRecord, 'writeWaiting').resolves();
     sinon.stub(explorerService, 'prepareCollections').resolves();
     const dropped = sinon.stub(messageStore, 'dropMalformedStoredEvents').resolves(0);
@@ -117,6 +120,12 @@ describe('serviceManager prepareDatabaseSchema, temp messages and install errors
     const specs = specsOf(indexes, 'zelappsheldmessages');
     expect(specs.find((s) => s.key.key === 1).unique).to.equal(true);
     expect(specs.find((s) => s.key.expireAt === 1).expireAfterSeconds).to.equal(0);
+  });
+
+  it('holds one instruction record per app name', async () => {
+    const { indexes } = await prepared();
+    const specs = specsOf(indexes, 'appinstructions');
+    expect(specs.find((s) => s.key.name === 1).unique).to.equal(true);
   });
 
   it('gives the stored events their app names lowercased, once their indexes are in place', async () => {

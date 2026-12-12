@@ -56,7 +56,6 @@ const { PassThrough } = require('stream');
 const path = require('path');
 const { formidable } = require('formidable');
 const messageHelper = require('../messageHelper');
-const verificationHelper = require('../verificationHelper');
 const serviceHelper = require('../serviceHelper');
 const IOUtils = require('../IOUtils');
 const log = require('../../lib/log');
@@ -66,9 +65,9 @@ const { isRequestRefusal } = require('./requestRefusal');
 const { openVolume, SPACE_HEADROOM } = require('./volumeSession');
 const { sendFile } = require('../utils/fileTransfer');
 const executor = require('./volumeExecutor');
+const { hashStream } = require('../utils/requestBody');
 const jobRegistry = require('../utils/jobRegistry');
 const operationsController = require('../appManagement/operationsController');
-const { Privilege, authOf } = require('../utils/privileges');
 
 /**
  * Reclaim an upload's operation slot if the request stops sending bytes at the
@@ -312,72 +311,66 @@ async function downloadAppsFolder(req, res) {
   try {
     let { appname } = req.params;
     appname = appname || req.query.appname || '';
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized) {
-      let { folder } = req.params;
-      folder = folder || req.query.folder;
-      let { component } = req.params;
-      component = component || req.query.component;
-      if (!folder || !component) {
-        const errorResponse = messageHelper.createErrorMessage('folder and component parameters are mandatory');
-        res.json(errorResponse);
-        return;
-      }
-      let folderpath;
-      const { mounts } = await IOUtils.getVolumeInfo(appname, component, 'B', 'mount', 0);
-      if (mounts.length > 0) {
-        // Use appid level to access appdata and all other mount points
-        // Sanitize folder path to prevent directory traversal attacks
-        folderpath = sanitizePath(folder, mounts[0].mount);
-        // Verify real path after symlink resolution to prevent symlink escape attacks
-        const realPath = await verifyRealPathOfExistingPath(folderpath, mounts[0].mount);
-        // Inside the volume is not the same as the owner's: an archive of an operation's
-        // scratch is FluxOS's working state, and building it walks the tree twice.
-        if (await reachesReservedName(realPath, mounts[0].mount)) {
-          throw new Error('Folder is not accessible');
-        }
-      } else {
-        throw new Error('Application volume not found');
-      }
-      const folderName = path.basename(folderpath);
-      const zip = archiver('zip');
-      // The download name is set through content-disposition, which encodes it,
-      // so a name the application chose reaches the header as ASCII. Interpolated
-      // into the header directly it throws on any byte the header grammar
-      // forbids, from a stream callback this function's catch cannot reach.
-      res.attachment(`${folderName}.zip`);
-      // No Content-Length: the archive streams as it is built, so its size is
-      // not known ahead of time, and an app writing to its own volume during the
-      // download cannot make the body contradict an announced length.
-      zip.on('error', (error) => {
-        // An archiver error - the folder is a file, a member vanishes mid-read -
-        // arrives on the stream after this function has returned; unhandled it
-        // reaches the process. Headers are already sent, so a reset is what
-        // tells the client the archive is not whole.
-        log.error(error);
-        res.destroy();
-      });
-      // pipe ends the destination but does not destroy the source when the
-      // destination dies, so a client that aborts would otherwise leave the
-      // archiver reading the volume.
-      res.on('close', () => zip.destroy());
-      zip.pipe(res);
-      // The volume root carries entries that are not the owner's data - staging
-      // dirs, syncthing markers, filesystem recovery - which the browse endpoint
-      // hides. A root download excludes them too, so it matches what a root
-      // listing shows. Reserved at the root only: the same name inside a
-      // subfolder is the owner's, so the filter is applied only there.
-      const atRoot = path.resolve(folderpath) === path.resolve(mounts[0].mount);
-      if (atRoot) {
-        zip.directory(folderpath, false, (entry) => (isReservedName(String(entry.name).split('/')[0]) ? false : entry));
-      } else {
-        zip.directory(folderpath, false);
-      }
-      zip.finalize();
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    let { folder } = req.params;
+    folder = folder || req.query.folder;
+    let { component } = req.params;
+    component = component || req.query.component;
+    if (!folder || !component) {
+      const errorResponse = messageHelper.createErrorMessage('folder and component parameters are mandatory');
+      res.json(errorResponse);
+      return;
     }
+    let folderpath;
+    const { mounts } = await IOUtils.getVolumeInfo(appname, component, 'B', 'mount', 0);
+    if (mounts.length > 0) {
+      // Use appid level to access appdata and all other mount points
+      // Sanitize folder path to prevent directory traversal attacks
+      folderpath = sanitizePath(folder, mounts[0].mount);
+      // Verify real path after symlink resolution to prevent symlink escape attacks
+      const realPath = await verifyRealPathOfExistingPath(folderpath, mounts[0].mount);
+      // Inside the volume is not the same as the owner's: an archive of an operation's
+      // scratch is FluxOS's working state, and building it walks the tree twice.
+      if (await reachesReservedName(realPath, mounts[0].mount)) {
+        throw new Error('Folder is not accessible');
+      }
+    } else {
+      throw new Error('Application volume not found');
+    }
+    const folderName = path.basename(folderpath);
+    const zip = archiver('zip');
+    // The download name is set through content-disposition, which encodes it,
+    // so a name the application chose reaches the header as ASCII. Interpolated
+    // into the header directly it throws on any byte the header grammar
+    // forbids, from a stream callback this function's catch cannot reach.
+    res.attachment(`${folderName}.zip`);
+    // No Content-Length: the archive streams as it is built, so its size is
+    // not known ahead of time, and an app writing to its own volume during the
+    // download cannot make the body contradict an announced length.
+    zip.on('error', (error) => {
+      // An archiver error - the folder is a file, a member vanishes mid-read -
+      // arrives on the stream after this function has returned; unhandled it
+      // reaches the process. Headers are already sent, so a reset is what
+      // tells the client the archive is not whole.
+      log.error(error);
+      res.destroy();
+    });
+    // pipe ends the destination but does not destroy the source when the
+    // destination dies, so a client that aborts would otherwise leave the
+    // archiver reading the volume.
+    res.on('close', () => zip.destroy());
+    zip.pipe(res);
+    // The volume root carries entries that are not the owner's data - staging
+    // dirs, syncthing markers, filesystem recovery - which the browse endpoint
+    // hides. A root download excludes them too, so it matches what a root
+    // listing shows. Reserved at the root only: the same name inside a
+    // subfolder is the owner's, so the filter is applied only there.
+    const atRoot = path.resolve(folderpath) === path.resolve(mounts[0].mount);
+    if (atRoot) {
+      zip.directory(folderpath, false, (entry) => (isReservedName(String(entry.name).split('/')[0]) ? false : entry));
+    } else {
+      zip.directory(folderpath, false);
+    }
+    zip.finalize();
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -404,38 +397,32 @@ async function downloadAppsFile(req, res) {
   try {
     let { appname } = req.params;
     appname = appname || req.query.appname || '';
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized) {
-      let { file } = req.params;
-      file = file || req.query.file;
-      let { component } = req.params;
-      component = component || req.query.component;
-      if (!file || !component) {
-        const errorResponse = messageHelper.createErrorMessage('file and component parameters are mandatory');
-        res.json(errorResponse);
-        return;
-      }
-      let filepath;
-      const { mounts } = await IOUtils.getVolumeInfo(appname, component, 'B', 'mount', 0);
-      if (mounts.length > 0) {
-        // Use appid level to access appdata and all other mount points
-        // Sanitize file path to prevent directory traversal attacks
-        filepath = sanitizePath(file, mounts[0].mount);
-        // Verify real path after symlink resolution to prevent symlink escape attacks
-        const realPath = await verifyRealPathOfExistingPath(filepath, mounts[0].mount);
-        // Inside the volume is not the same as the owner's - see getAppsFolder.
-        if (await reachesReservedName(realPath, mounts[0].mount)) {
-          throw new Error('File is not accessible');
-        }
-      } else {
-        throw new Error('Application volume not found');
-      }
-      const fileName = path.basename(filepath);
-      await sendFile(res, filepath, fileName);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
+    let { file } = req.params;
+    file = file || req.query.file;
+    let { component } = req.params;
+    component = component || req.query.component;
+    if (!file || !component) {
+      const errorResponse = messageHelper.createErrorMessage('file and component parameters are mandatory');
+      res.json(errorResponse);
+      return;
     }
+    let filepath;
+    const { mounts } = await IOUtils.getVolumeInfo(appname, component, 'B', 'mount', 0);
+    if (mounts.length > 0) {
+      // Use appid level to access appdata and all other mount points
+      // Sanitize file path to prevent directory traversal attacks
+      filepath = sanitizePath(file, mounts[0].mount);
+      // Verify real path after symlink resolution to prevent symlink escape attacks
+      const realPath = await verifyRealPathOfExistingPath(filepath, mounts[0].mount);
+      // Inside the volume is not the same as the owner's - see getAppsFolder.
+      if (await reachesReservedName(realPath, mounts[0].mount)) {
+        throw new Error('File is not accessible');
+      }
+    } else {
+      throw new Error('Application volume not found');
+    }
+    const fileName = path.basename(filepath);
+    await sendFile(res, filepath, fileName);
   } catch (error) {
     log.error(error);
     const errorResponse = messageHelper.createErrorMessage(
@@ -990,6 +977,10 @@ function uploadFolder(req) {
  * Each file is published atomically on its own, so one that fails leaves the
  * others alone and leaves nothing half-written at its destination.
  *
+ * A grant-authenticated request has signed the digest of its whole body. Its
+ * files are held in staging until the body has ended and hashes to that digest,
+ * then each is published; otherwise every held file is removed and none is.
+ *
  * The request holds ONE operation slot however many files it carries, and the
  * files are handled one at a time inside it. A slot per file would refuse the
  * second one; a slot per file with no serialisation would put an unbounded
@@ -1076,6 +1067,11 @@ async function uploadAppsFiles(req, res) {
   // can settle the operation waiting on it rather than leaving a container
   // holding an input nothing will ever close.
   let receiving = null;
+  // The SHA-256 a grant-authenticated request signed for its body (sessionAuth),
+  // the hash of the body as it arrives, and the files held until the two agree.
+  const signedDigest = req.sessionContentDigest ?? null;
+  let bodyDigest = null;
+  const held = [];
 
   const receiveOne = async (file, incoming) => {
     if (failure) {
@@ -1090,10 +1086,11 @@ async function uploadAppsFiles(req, res) {
       const name = validateFilename(uploadNames.get(file));
       const destination = await volume.resolve(path.posix.join(folder, name));
       const staging = volume.staging();
+      const landing = signedDigest ? volume.staging() : destination;
 
       await executor.run(volume, [], {
         input: incoming,
-        publish: { staging, destination },
+        publish: { staging, destination: landing },
         maxBytes: ceiling,
         slotHeld: true,
         inheritOwner: true,
@@ -1103,6 +1100,10 @@ async function uploadAppsFiles(req, res) {
         status: 'Uploading...',
       });
 
+      if (signedDigest) {
+        held.push({ name, landing, destination });
+        return;
+      }
       res.write(serviceHelper.ensureString(name));
       if (res.flush) res.flush();
     } catch (error) {
@@ -1143,6 +1144,33 @@ async function uploadAppsFiles(req, res) {
   // client went away - and it has to run exactly once from whichever arrives
   // first. Missing one of them leaks the app's operation slot for as long as
   // FluxOS runs, which takes that app's whole file browser with it.
+  const publishHeld = async () => {
+    if (!signedDigest) return;
+    if (!bodyDigest().equals(Buffer.from(signedDigest))) {
+      const error = new Error('The upload is not the body its signature covers');
+      error.name = 'Unauthorized';
+      error.code = 401;
+      throw error;
+    }
+    while (held.length) {
+      const { name, landing, destination } = held.shift();
+      // eslint-disable-next-line no-await-in-loop
+      await executor.run(volume, [], {
+        publish: { source: landing, destination }, slotHeld: true, parents: true, status: 'Uploading...',
+      });
+      res.write(serviceHelper.ensureString(name));
+      if (res.flush) res.flush();
+    }
+  };
+  // Whatever is still held when the upload settles was never published.
+  const discardHeld = async () => {
+    while (held.length) {
+      const { landing } = held.shift();
+      // eslint-disable-next-line no-await-in-loop
+      await executor.run(volume, ['rm', '-rf', landing], { slotHeld: true }).catch((error) => log.error(error));
+    }
+  };
+
   let settled = false;
   // Cumulative bytes the parser has received, and the floor watching them. A
   // held slot must always see bytes at the floor rate - see startSlotFloor.
@@ -1155,6 +1183,11 @@ async function uploadAppsFiles(req, res) {
     // After the queue, not before: the last container is still running long
     // after the parser has finished with the request.
     queue
+      .then(() => (failure ? undefined : publishHeld()))
+      .catch((error) => {
+        failure = failure || error;
+      })
+      .then(discardHeld)
       .then(() => {
         releaseSlot();
         if (failure) fail(failure);
@@ -1209,6 +1242,7 @@ async function uploadAppsFiles(req, res) {
   // unhandled, that rejection takes the process down; routed to abandon, which
   // settles once whichever reports first, it also covers a failure that never
   // reaches the event, such as headers the parser refuses.
+  if (signedDigest) bodyDigest = hashStream(req);
   form.parse(req).catch(abandon);
 }
 

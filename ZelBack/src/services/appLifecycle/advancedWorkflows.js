@@ -10,7 +10,6 @@ const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
-const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('../daemonService/daemonServiceUtils');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
@@ -70,7 +69,7 @@ const operationRegistry = require('../utils/operationRegistry');
 const fluxosTrial = require('../utils/fluxosTrial');
 const folderStates = require('../appMonitoring/folderStates');
 const appNetworkLinker = require('./appNetworkLinker');
-const { Privilege, authOf } = require('../utils/privileges');
+const { authOf } = require('../utils/privileges');
 const { AsyncLock } = require('../utils/asyncLock');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
 const admissionQuorum = require('../appMessaging/admissionQuorum');
@@ -1808,18 +1807,6 @@ async function redeployComponentAPI(req, res) {
     force = force || req.query.force || false;
     force = serviceHelper.ensureBoolean(force);
 
-    // This refuses the node operator, and a redeploy is an
-    // uninstall followed by a reinstall. With force it is the hard one, which
-    // unmounts the component's volume and rm -rf's it - the app's data on this
-    // node is gone. The same gate appremove asks for, which this would otherwise
-    // be the way around.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
-
     res.setHeader('Content-Type', 'application/json');
 
     // This response has one owner and it is here. The redeploy paths below write
@@ -1895,17 +1882,6 @@ async function redeployAPI(req, res) {
     force = force || req.query.force || false;
     force = serviceHelper.ensureBoolean(force);
 
-    // This refuses the node operator, and a redeploy is an
-    // uninstall followed by a reinstall. With force it is the hard one, which
-    // unmounts the component's volume and rm -rf's it - the app's data on this
-    // node is gone. The same gate appremove asks for, which this would otherwise
-    // be the way around.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     if (global) {
       // Dynamic require to avoid circular dependency
       // eslint-disable-next-line global-require
@@ -2464,167 +2440,160 @@ async function appendBackupTask(req, res) {
     return false;
   }
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized === true) {
-      // eslint-disable-next-line global-require
-      const registryManager = require('../appDatabase/registryManager');
-      const appDetails = await registryManager.getApplicationGlobalSpecifications(appname);
-      if (!appDetails) {
-        throw new Error(`Refused: no specifications found for ${appname}`);
-      }
-      const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
-      // A component an unfinished restore holds is not the app's data, and its
-      // archive would replace the last good one: no backup of it, forced or not.
-      const unfinished = [];
-      // eslint-disable-next-line no-restricted-syntax
-      for (const component of requested) {
-        // eslint-disable-next-line no-await-in-loop
-        if (await appsRuntimeState.isRestoreUnfinished(syncthingFolderIdForComponent(appname, component))) unfinished.push(component);
-      }
-      if (unfinished.length > 0) {
-        throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
-      }
-      const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
-      const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));
-
-      // An archive is only worth keeping if this instance holds a complete copy.
-      // A synced app's data lives on every instance, and a backup is deliberately
-      // taken from a standby - the quiescent one - so the question is never "is
-      // this the primary" but "is this copy whole". An index that is behind, or
-      // absent entirely (a folder syncthing was never configured with), yields an
-      // archive of whatever happens to be on disk, which can be nothing at all.
-      // Checked BEFORE anything is stopped: a refusal must not cost a healthy app
-      // an outage.
-      const incomplete = [];
-      // eslint-disable-next-line no-restricted-syntax
-      for (const { componentName, folderId } of syncedComponents) {
-        // eslint-disable-next-line no-await-in-loop
-        const { status: syncStatus, reason } = await syncthingFolderStateMachine
-          .probeFolderSyncCompletion(folderId);
-        if (reason === 'absent') {
-          incomplete.push(`${componentName}: no syncthing folder - this instance has never synced`);
-        } else if (reason === 'unknown') {
-          // Syncthing not answering says nothing about the data. Refusing is
-          // still right - an archive of an unverified copy is the thing that
-          // looks fine now and loses data when it is restored months later -
-          // but the reason given has to be the one that actually happened.
-          incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
-        } else if (syncStatus.globalBytes === 0) {
-          // With nothing in the global index there is nothing to be a fraction
-          // of, and the percentage defaults to 100 - which would tell an operator
-          // the copy is complete in the same breath as refusing it. isSynced is
-          // already false here for the same reason; only the wording was wrong.
-          incomplete.push(`${componentName}: nothing in the sync index yet - cannot confirm this copy holds the data`);
-        } else if (!syncStatus.isSynced) {
-          incomplete.push(`${componentName}: ${syncStatus.syncPercentage.toFixed(2)}% synced (${syncStatus.inSyncBytes}/${syncStatus.globalBytes} bytes)`);
-        }
-      }
-      if (incomplete.length > 0) {
-        const summary = incomplete.join('; ');
-        if (!force) {
-          throw new Error(`Refusing to back up an incomplete copy - ${summary}. Back up from a fully synced instance, or repeat with force to archive what is on disk anyway.`);
-        }
-        log.warn(`appendBackupTask - ${appname} forced over an incomplete copy - ${summary}`);
-        await sendChunk(res, `WARNING: backing up an incomplete copy - ${summary}\n`);
-      }
-
-      // Hold the data still by pausing the folders being archived - the folder
-      // runner stops, so nothing writes underneath the archive. Deleting them
-      // instead (as this once did) loses the folder config, and only the
-      // syncthing monitor's per-app pass ever puts it back; on a node where that
-      // pass cannot complete, the app silently stops being redundant forever.
-      // eslint-disable-next-line no-restricted-syntax
-      for (const { folderId } of syncedComponents) {
-        // eslint-disable-next-line no-await-in-loop
-        await sendChunk(res, `Pausing syncthing folder ${folderId}\n`);
-        // eslint-disable-next-line no-await-in-loop
-        const held = await setSyncthingFolderPaused(folderId, true);
-        if (held === 'held') pausedFolderIds.push(folderId);
-        // An unheld folder is still pulling, so the archive would be taken over
-        // data that moves underneath it. A torn archive is the thing this whole
-        // path exists to stop being created.
-        if (held === 'failed') {
-          throw new Error(`Refused: ${folderId} could not be held still, so an archive taken now could be inconsistent`);
-        }
-      }
-
-      operationRegistry.throwIfPreempted(signal);
-      await sendChunk(res, 'Stopping application...\n');
-      const stopVerdict = await stopApplication(appname, (line) => sendChunk(res, `${line}\n`), (ids) => { heldIds = ids; });
-      operationRegistry.throwIfPreempted(signal);
-      // Same reason the folders are held: an archive taken while a container is
-      // still writing is torn, and a torn archive is what this path exists to
-      // stop being created.
-      if (!stopVerdict.stopped) {
-        throw new Error(`Refused: ${stopVerdict.refusal}, so an archive taken now could be inconsistent - try again`);
-      }
-      await pauseUnlessStopped(5 * 1000, signal);
-      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BACKUP_BEFORE_ARCHIVE, appname);
-      // eslint-disable-next-line global-require
-      const IOUtils = require('../IOUtils');
-      // eslint-disable-next-line no-restricted-syntax
-      for (const component of backup) {
-        operationRegistry.throwIfPreempted(signal);
-        if (component.backup) {
-          // eslint-disable-next-line no-await-in-loop
-          const { error: mountError, mounts } = await IOUtils.getVolumeInfo(appname, component.component, 'B', 0, 'mount');
-          if (mountError || !mounts.length) {
-            throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
-          }
-          const targetPath = `${mounts[0].mount}/appdata`;
-          const tarGzPath = `${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`;
-          // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const existStatus = await IOUtils.checkFileExists(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          if (existStatus === true) {
-            // eslint-disable-next-line no-await-in-loop
-            await sendChunk(res, `Removing exists backup archive for ${component.component.toLowerCase()}...\n`);
-            // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-          }
-          // eslint-disable-next-line no-await-in-loop
-          await sendChunk(res, `Creating backup archive for ${component.component.toLowerCase()}...\n`);
-          // eslint-disable-next-line no-await-in-loop
-          await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
-          // eslint-disable-next-line no-await-in-loop
-          await requireRegularFile(tarGzPath);
-          // eslint-disable-next-line no-await-in-loop
-          const tarStatus = await IOUtils.createTarGz(targetPath, tarGzPath, { signal });
-          if (tarStatus.status === false) {
-            // eslint-disable-next-line no-await-in-loop
-            await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
-            operationRegistry.throwIfPreempted(signal);
-            throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${tarStatus.error}`);
-          }
-        }
-      }
-      await pauseUnlessStopped(5 * 1000, signal);
-      // the archive is written - let the folders sync again before the app is
-      // brought back, so redundancy is restored at the earliest safe moment
-      // eslint-disable-next-line no-restricted-syntax
-      for (const folderId of pausedFolderIds) {
-        // eslint-disable-next-line no-await-in-loop
-        await setSyncthingFolderPaused(folderId, false);
-      }
-      pausedFolderIds.length = 0;
-      await sendChunk(res, 'Starting application...\n');
-      // The reconciler brings each component back where its other inputs put it:
-      // a g: component as its election decides, an operator-stopped one stays down.
-      const releasing = heldIds;
-      heldIds = [];
-      await startApplication(releasing);
-      await sendChunk(res, 'Finalizing...\n');
-      await pauseUnlessStopped(5 * 1000, signal);
-      res.end();
-      return true;
-      // eslint-disable-next-line no-else-return
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
+    // eslint-disable-next-line global-require
+    const registryManager = require('../appDatabase/registryManager');
+    const appDetails = await registryManager.getApplicationGlobalSpecifications(appname);
+    if (!appDetails) {
+      throw new Error(`Refused: no specifications found for ${appname}`);
     }
+    const requested = new Set(backup.filter((item) => item.backup).map((item) => item.component));
+    // A component an unfinished restore holds is not the app's data, and its
+    // archive would replace the last good one: no backup of it, forced or not.
+    const unfinished = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const component of requested) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await appsRuntimeState.isRestoreUnfinished(syncthingFolderIdForComponent(appname, component))) unfinished.push(component);
+    }
+    if (unfinished.length > 0) {
+      throw new Error(`Refused: a restore of ${unfinished.join(', ')} did not finish, so its data is not the app's. Restore it again, or start it to keep its data as it is, before backing it up.`);
+    }
+    const allSyncedComponents = syncedComponentsOfApp(appDetails, appname);
+    const syncedComponents = allSyncedComponents.filter((comp) => requested.has(comp.componentName));
+
+    // An archive is only worth keeping if this instance holds a complete copy.
+    // A synced app's data lives on every instance, and a backup is deliberately
+    // taken from a standby - the quiescent one - so the question is never "is
+    // this the primary" but "is this copy whole". An index that is behind, or
+    // absent entirely (a folder syncthing was never configured with), yields an
+    // archive of whatever happens to be on disk, which can be nothing at all.
+    // Checked BEFORE anything is stopped: a refusal must not cost a healthy app
+    // an outage.
+    const incomplete = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { componentName, folderId } of syncedComponents) {
+      // eslint-disable-next-line no-await-in-loop
+      const { status: syncStatus, reason } = await syncthingFolderStateMachine
+        .probeFolderSyncCompletion(folderId);
+      if (reason === 'absent') {
+        incomplete.push(`${componentName}: no syncthing folder - this instance has never synced`);
+      } else if (reason === 'unknown') {
+        // Syncthing not answering says nothing about the data. Refusing is
+        // still right - an archive of an unverified copy is the thing that
+        // looks fine now and loses data when it is restored months later -
+        // but the reason given has to be the one that actually happened.
+        incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
+      } else if (syncStatus.globalBytes === 0) {
+        // With nothing in the global index there is nothing to be a fraction
+        // of, and the percentage defaults to 100 - which would tell an operator
+        // the copy is complete in the same breath as refusing it. isSynced is
+        // already false here for the same reason; only the wording was wrong.
+        incomplete.push(`${componentName}: nothing in the sync index yet - cannot confirm this copy holds the data`);
+      } else if (!syncStatus.isSynced) {
+        incomplete.push(`${componentName}: ${syncStatus.syncPercentage.toFixed(2)}% synced (${syncStatus.inSyncBytes}/${syncStatus.globalBytes} bytes)`);
+      }
+    }
+    if (incomplete.length > 0) {
+      const summary = incomplete.join('; ');
+      if (!force) {
+        throw new Error(`Refusing to back up an incomplete copy - ${summary}. Back up from a fully synced instance, or repeat with force to archive what is on disk anyway.`);
+      }
+      log.warn(`appendBackupTask - ${appname} forced over an incomplete copy - ${summary}`);
+      await sendChunk(res, `WARNING: backing up an incomplete copy - ${summary}\n`);
+    }
+
+    // Hold the data still by pausing the folders being archived - the folder
+    // runner stops, so nothing writes underneath the archive. Deleting them
+    // instead (as this once did) loses the folder config, and only the
+    // syncthing monitor's per-app pass ever puts it back; on a node where that
+    // pass cannot complete, the app silently stops being redundant forever.
+    // eslint-disable-next-line no-restricted-syntax
+    for (const { folderId } of syncedComponents) {
+      // eslint-disable-next-line no-await-in-loop
+      await sendChunk(res, `Pausing syncthing folder ${folderId}\n`);
+      // eslint-disable-next-line no-await-in-loop
+      const held = await setSyncthingFolderPaused(folderId, true);
+      if (held === 'held') pausedFolderIds.push(folderId);
+      // An unheld folder is still pulling, so the archive would be taken over
+      // data that moves underneath it. A torn archive is the thing this whole
+      // path exists to stop being created.
+      if (held === 'failed') {
+        throw new Error(`Refused: ${folderId} could not be held still, so an archive taken now could be inconsistent`);
+      }
+    }
+
+    operationRegistry.throwIfPreempted(signal);
+    await sendChunk(res, 'Stopping application...\n');
+    const stopVerdict = await stopApplication(appname, (line) => sendChunk(res, `${line}\n`), (ids) => { heldIds = ids; });
+    operationRegistry.throwIfPreempted(signal);
+    // Same reason the folders are held: an archive taken while a container is
+    // still writing is torn, and a torn archive is what this path exists to
+    // stop being created.
+    if (!stopVerdict.stopped) {
+      throw new Error(`Refused: ${stopVerdict.refusal}, so an archive taken now could be inconsistent - try again`);
+    }
+    await pauseUnlessStopped(5 * 1000, signal);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BACKUP_BEFORE_ARCHIVE, appname);
+    // eslint-disable-next-line global-require
+    const IOUtils = require('../IOUtils');
+    // eslint-disable-next-line no-restricted-syntax
+    for (const component of backup) {
+      operationRegistry.throwIfPreempted(signal);
+      if (component.backup) {
+        // eslint-disable-next-line no-await-in-loop
+        const { error: mountError, mounts } = await IOUtils.getVolumeInfo(appname, component.component, 'B', 0, 'mount');
+        if (mountError || !mounts.length) {
+          throw new Error(`Refused: ${component.component} volume is not mounted, so it cannot be archived`);
+        }
+        const targetPath = `${mounts[0].mount}/appdata`;
+        const tarGzPath = `${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`;
+        // eslint-disable-next-line no-await-in-loop
+        await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
+        // eslint-disable-next-line no-await-in-loop
+        await requireRegularFile(tarGzPath);
+        // eslint-disable-next-line no-await-in-loop
+        const existStatus = await IOUtils.checkFileExists(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+        if (existStatus === true) {
+          // eslint-disable-next-line no-await-in-loop
+          await sendChunk(res, `Removing exists backup archive for ${component.component.toLowerCase()}...\n`);
+          // eslint-disable-next-line no-await-in-loop
+          await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await sendChunk(res, `Creating backup archive for ${component.component.toLowerCase()}...\n`);
+        // eslint-disable-next-line no-await-in-loop
+        await requirePlainDirectories(mounts[0].mount, ['appdata', 'backup', 'backup/local']);
+        // eslint-disable-next-line no-await-in-loop
+        await requireRegularFile(tarGzPath);
+        // eslint-disable-next-line no-await-in-loop
+        const tarStatus = await IOUtils.createTarGz(targetPath, tarGzPath, { signal });
+        if (tarStatus.status === false) {
+          // eslint-disable-next-line no-await-in-loop
+          await IOUtils.removeFile(`${mounts[0].mount}/backup/local/backup_${component.component.toLowerCase()}.tar.gz`);
+          operationRegistry.throwIfPreempted(signal);
+          throw new Error(`Error: Failed to create backup archive for ${component.component.toLowerCase()}, ${tarStatus.error}`);
+        }
+      }
+    }
+    await pauseUnlessStopped(5 * 1000, signal);
+    // the archive is written - let the folders sync again before the app is
+    // brought back, so redundancy is restored at the earliest safe moment
+    // eslint-disable-next-line no-restricted-syntax
+    for (const folderId of pausedFolderIds) {
+      // eslint-disable-next-line no-await-in-loop
+      await setSyncthingFolderPaused(folderId, false);
+    }
+    pausedFolderIds.length = 0;
+    await sendChunk(res, 'Starting application...\n');
+    // The reconciler brings each component back where its other inputs put it:
+    // a g: component as its election decides, an operator-stopped one stays down.
+    const releasing = heldIds;
+    heldIds = [];
+    await startApplication(releasing);
+    await sendChunk(res, 'Finalizing...\n');
+    await pauseUnlessStopped(5 * 1000, signal);
+    res.end();
+    return true;
   } catch (error) {
     log.error(error);
     // eslint-disable-next-line no-restricted-syntax
@@ -2728,11 +2697,6 @@ async function appendRestoreTask(req, res) {
     return false;
   }
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
     // eslint-disable-next-line global-require
     const registryManager = require('../appDatabase/registryManager');
     const appDetails = await registryManager.getApplicationGlobalSpecifications(appname);
@@ -3365,12 +3329,6 @@ async function updateAppGlobaly(params) {
  */
 async function updateAppGlobalyApi(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.USER, authOf(req));
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     // eslint-disable-next-line global-require
     const { peerManager } = require('../utils/peerState');
     if (peerManager.outboundCount < config.fluxapps.minOutgoing) {

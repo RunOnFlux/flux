@@ -1,9 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const systemIntegration = require('../../ZelBack/src/services/appSystem/systemIntegration');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const messageHelper = require('../../ZelBack/src/services/messageHelper');
-const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
 
@@ -95,21 +93,7 @@ describe('systemIntegration tests', () => {
   });
 
   describe('createFluxNetworkAPI tests', () => {
-    it('should return unauthorized if user not authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-      sinon.stub(messageHelper, 'errUnauthorizedMessage').returns({
-        status: 'error',
-        data: { code: 401, message: 'Unauthorized' },
-      });
-
-      await systemIntegration.createFluxNetworkAPI(req, res);
-
-      sinon.assert.calledOnce(res.json);
-      expect(res.json.firstCall.args[0].status).to.equal('error');
-    });
-
-    it('should create flux network if authorized', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+    it('should create the flux network', async () => {
       sinon.stub(dockerService, 'createFluxDockerNetwork').resolves({
         message: 'Network created',
       });
@@ -124,21 +108,7 @@ describe('systemIntegration tests', () => {
       expect(res.json.firstCall.args[0].status).to.equal('success');
     });
 
-    it('should verify adminandfluxteam privilege', async () => {
-      const verifyStub = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(dockerService, 'createFluxDockerNetwork').resolves({});
-      sinon.stub(messageHelper, 'createDataMessage').returns({
-        status: 'success',
-        data: {},
-      });
-
-      await systemIntegration.createFluxNetworkAPI(req, res);
-
-      sinon.assert.calledWith(verifyStub, Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    });
-
     it('should handle errors', async () => {
-      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       sinon.stub(dockerService, 'createFluxDockerNetwork').rejects(new Error('Network error'));
       sinon.stub(messageHelper, 'createErrorMessage').returns({
         status: 'error',

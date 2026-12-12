@@ -10,10 +10,8 @@ const log = require('../lib/log');
 const { logDir } = require('../../runtimePaths');
 const { callerAddress, socketPath } = require('./utils/apiSocket');
 const publicPorts = require('./utils/publicPorts');
-const configManager = require('./utils/configManager');
 const packageJson = require('../../../package.json');
 const serviceHelper = require('./serviceHelper');
-const verificationHelper = require('./verificationHelper');
 const verificationHelperUtils = require('./verificationHelperUtils');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
@@ -44,7 +42,6 @@ const { answerDaemonUnavailable } = require('./utils/routeGuards');
 const zlib = require('node:zlib');
 const stream = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { Privilege, authOf } = require('./utils/privileges');
 const fluxEventBus = require('./utils/fluxEventBus');
 
 const isArcane = Boolean(process.env.FLUXOS_PATH);
@@ -82,8 +79,6 @@ function controlOffArcane(control, req, res) {
   return isArcane ? res.json(daemonControlRefusal()) : control(req, res);
 }
 
-const stopDaemon = (req, res) => controlOffArcane(daemonServiceControlRpcs.stop, req, res);
-const stopBenchmark = (req, res) => controlOffArcane(benchmarkService.stop, req, res);
 const startBenchmarkByDaemon = (req, res) => controlOffArcane(daemonServiceBenchmarkRpcs.startBenchmarkD, req, res);
 const stopBenchmarkByDaemon = (req, res) => controlOffArcane(daemonServiceBenchmarkRpcs.stopBenchmarkD, req, res);
 
@@ -352,11 +347,6 @@ async function ensurePm2KillTimeout() {
  * @returns {Promise<object>} Message.
  */
 async function getCurrentCommitIdApi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
-
   try {
     return res.json(messageHelper.createSuccessMessage(await getCurrentCommitId()));
   } catch (error) {
@@ -393,11 +383,6 @@ async function getCurrentBranch() {
  * @returns {Promise<object>} Message.
  */
 async function getCurrentBranchApi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
-
   try {
     return res.json(messageHelper.createSuccessMessage(await getCurrentBranch()));
   } catch (error) {
@@ -548,10 +533,6 @@ async function enterMaster() {
  * @returns {Promise<object>} Message.
  */
 async function enterMasterApi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
   const refusal = selfUpdateRefusal(isArcane);
   if (refusal) return res.json(refusal);
 
@@ -585,10 +566,6 @@ async function enterDevelopment() {
  * @returns {Promise<object>} Message.
  */
 async function enterDevelopmentApi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
   const refusal = selfUpdateRefusal(isArcane);
   if (refusal) return res.json(refusal);
 
@@ -611,11 +588,6 @@ async function enterDevelopmentApi(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function updateFlux(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
   const refusal = selfUpdateRefusal(isArcane);
   if (refusal) return res.json(refusal);
 
@@ -653,10 +625,6 @@ async function softUpdateFlux() {
  * @returns {Promise<object>} Message.
  */
 async function softUpdateFluxApi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
   const refusal = selfUpdateRefusal(isArcane);
   if (refusal) return res.json(refusal);
 
@@ -689,10 +657,6 @@ async function softUpdateFluxInstall() {
  * @returns {Promise<object>} Message.
  */
 async function softUpdateFluxInstallApi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    return res.json(messageHelper.errUnauthorizedMessage());
-  }
   const refusal = selfUpdateRefusal(isArcane);
   if (refusal) return res.json(refusal);
 
@@ -712,11 +676,6 @@ async function softUpdateFluxInstallApi(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function hardUpdateFlux(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
   const refusal = selfUpdateRefusal(isArcane);
   if (refusal) return res ? res.json(refusal) : refusal;
 
@@ -742,12 +701,6 @@ async function hardUpdateFlux(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function rebuildUi(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   // Refused on ArcaneOS, where the watchdog owns CloudUI: the periodic check
   // stands aside there for that reason, and this must not walk under that by
   // reaching the script directly. Answered rather than done quietly, so the
@@ -792,12 +745,6 @@ async function rebuildUi(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function updateDaemon(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   if (isArcane) return res.json(daemonControlRefusal());
 
   const cwd = path.join(__dirname, '../../../helpers');
@@ -822,12 +769,6 @@ async function updateDaemon(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function updateBenchmark(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   if (isArcane) return res.json(daemonControlRefusal());
 
   const cwd = path.join(__dirname, '../../../helpers');
@@ -852,12 +793,6 @@ async function updateBenchmark(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function startBenchmark(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   if (isArcane) return res.json(daemonControlRefusal());
 
   const bin = await fs
@@ -884,12 +819,6 @@ async function startBenchmark(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function restartBenchmark(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   if (isArcane) return res.json(daemonControlRefusal());
 
   const cwd = path.join(__dirname, '../../../helpers');
@@ -914,12 +843,6 @@ async function restartBenchmark(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function startDaemon(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   if (isArcane) return res.json(daemonControlRefusal());
 
   const bin = await fs
@@ -946,12 +869,6 @@ async function startDaemon(req, res) {
  */
 // eslint-disable-next-line consistent-return
 async function restartDaemon(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
   if (isArcane) return res.json(daemonControlRefusal());
 
   const cwd = path.join(__dirname, '../../../helpers');
@@ -975,29 +892,6 @@ async function restartDaemon(req, res) {
  * @returns {Proise<object>} Message.
  */
 // eslint-disable-next-line consistent-return
-async function reindexDaemon(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
-
-  if (isArcane) return res.json(daemonControlRefusal());
-
-  const cwd = path.join(__dirname, '../../../helpers');
-  const scriptPath = path.join(cwd, 'reindexDaemon.sh');
-
-  const { error } = await serviceHelper.runCommand(scriptPath, { cwd });
-
-  if (error) {
-    const errMessage = messageHelper.createErrorMessage(`Error reindexing Daemon: ${error.message}`, error.name, error.code);
-    return res ? res.json(errMessage) : errMessage;
-  }
-
-  const message = messageHelper.createSuccessMessage('Daemon successfully reindexing');
-  return res ? res.json(message) : message;
-}
-
 /**
  * To show FluxOS version.
  * @param {object} req Request.
@@ -1215,11 +1109,6 @@ async function fluxdDirs() {
  * @returns {Promise<object>} Debug.log file for Flux daemon.
  */
 async function daemonDebug(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
   const { debuglog, owner } = await fluxdDirs();
   const { handle, stats } = await fluxdFiles.openFluxdFile(debuglog, owner);
   res.attachment('debug.log');
@@ -1240,11 +1129,6 @@ async function daemonDebug(req, res) {
  * @returns {Promise<object>} Debug.log file for Flux benchmark.
  */
 async function benchmarkDebug(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    return res.json(errMessage);
-  }
   const homeDirPath = path.join(__dirname, '../../../../');
   const newBenchmarkPath = process.env.FLUXBENCH_PATH || path.join(homeDirPath, '.fluxbenchmark');
 
@@ -1264,13 +1148,6 @@ async function benchmarkDebug(req, res) {
  * @param {object} res Response.
  */
 async function tailDaemonDebug(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    res.json(errMessage);
-    return;
-  }
-
   const { debuglog, owner } = await fluxdDirs();
 
   let lines;
@@ -1297,13 +1174,6 @@ async function tailDaemonDebug(req, res) {
  * @param {object} res Response.
  */
 async function tailBenchmarkDebug(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    res.json(errMessage);
-    return;
-  }
-
   const homeDirPath = path.join(__dirname, '../../../../');
   const newBenchmarkPath = process.env.FLUXBENCH_PATH || path.join(homeDirPath, '.fluxbenchmark');
 
@@ -1348,12 +1218,6 @@ async function fluxLog(res, filelog) {
  */
 async function fluxErrorLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     fluxLog(res, 'error');
   } catch (error) {
     log.error(error);
@@ -1368,12 +1232,6 @@ async function fluxErrorLog(req, res) {
  */
 async function fluxWarnLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     fluxLog(res, 'warn');
   } catch (error) {
     log.error(error);
@@ -1388,12 +1246,6 @@ async function fluxWarnLog(req, res) {
  */
 async function fluxInfoLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     fluxLog(res, 'info');
   } catch (error) {
     log.error(error);
@@ -1408,12 +1260,6 @@ async function fluxInfoLog(req, res) {
  */
 async function fluxDebugLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized !== true) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-      return;
-    }
     fluxLog(res, 'debug');
   } catch (error) {
     log.error(error);
@@ -1427,13 +1273,6 @@ async function fluxDebugLog(req, res) {
  * @param {Promise<string>} logfile Log file name (excluding `.log`).
  */
 async function tailFluxLog(req, res, logfile) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    res.json(errMessage);
-    return;
-  }
-
   const filepath = path.join(logDir(), `${logfile}.log`);
 
   const { stdout, error } = await serviceHelper.runCommand('tail', {
@@ -1457,13 +1296,7 @@ async function tailFluxLog(req, res, logfile) {
  */
 async function tailFluxErrorLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await tailFluxLog(req, res, 'error');
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await tailFluxLog(req, res, 'error');
   } catch (error) {
     log.error(error);
   }
@@ -1476,13 +1309,7 @@ async function tailFluxErrorLog(req, res) {
  */
 async function tailFluxWarnLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await tailFluxLog(req, res, 'warn');
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await tailFluxLog(req, res, 'warn');
   } catch (error) {
     log.error(error);
   }
@@ -1495,13 +1322,7 @@ async function tailFluxWarnLog(req, res) {
  */
 async function tailFluxInfoLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await tailFluxLog(req, res, 'info');
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await tailFluxLog(req, res, 'info');
   } catch (error) {
     log.error(error);
   }
@@ -1514,13 +1335,7 @@ async function tailFluxInfoLog(req, res) {
  */
 async function tailFluxDebugLog(req, res) {
   try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-    if (authorized === true) {
-      await tailFluxLog(req, res, 'debug');
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
+    await tailFluxLog(req, res, 'debug');
   } catch (error) {
     log.error(error);
   }
@@ -1787,114 +1602,6 @@ async function getFluxInfo(req, res) {
 }
 
 /**
- * To update the current Kadena account (address/public key and chain ID) that is being used with FluxOS. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function adjustKadenaAccount(req, res) {
-  try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (authorized === true) {
-      let { account } = req.params;
-      account = account || req.query.account;
-      let { chainid } = req.params;
-      chainid = chainid || req.query.chainid;
-      if (!account) {
-        throw new Error('No Kadena Account provided');
-      }
-      if (!chainid) {
-        throw new Error('No Kadena Chain ID provided');
-      }
-      const chainIDNumber = serviceHelper.ensureNumber(chainid);
-      if (chainIDNumber > 20 || chainIDNumber < 0 || Number.isNaN(chainIDNumber)) {
-        throw new Error(`Invalid Chain ID ${chainid} provided.`);
-      }
-      const kadenaURI = `kadena:${account}?chainid=${chainid}`;
-      await configManager.writeInitial({ kadena: kadenaURI });
-
-      const successMessage = messageHelper.createSuccessMessage('Kadena account adjusted');
-      res.json(successMessage);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
-  } catch (error) {
-    log.error(error);
-    const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
-    res.json(errMessage);
-  }
-}
-
-/**
- * To update the current routerIP that is being used with FluxOS. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function adjustRouterIP(req, res) {
-  try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (authorized === true) {
-      if (isArcane) {
-        res.json(messageHelper.createErrorMessage('The router address is set in the node\'s configuration'));
-        return;
-      }
-      let { routerip } = req.params;
-      routerip = routerip || req.query.routerip || '';
-
-      await configManager.writeInitial({ routerIP: routerip });
-
-      const successMessage = messageHelper.createSuccessMessage('Router IP adjusted');
-      res.json(successMessage);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
-  } catch (error) {
-    log.error(error);
-    const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
-    res.json(errMessage);
-  }
-}
-
-/**
- * To update the current api port that is being used with FluxOS. Only accessible by admins.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function adjustAPIPort(req, res) {
-  try {
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR, authOf(req));
-    if (authorized === true) {
-      if (isArcane) {
-        res.json(messageHelper.createErrorMessage('The API port is set in the node\'s configuration'));
-        return;
-      }
-      let { apiport } = req.params;
-      apiport = apiport || req.query.apiport || '';
-
-      const allowedAPIPorts = [16127, 16137, 16147, 16157, 16167, 16177, 16187, 16197];
-      if (!allowedAPIPorts.includes(+apiport)) {
-        const errMessage = messageHelper.createErrorMessage('API Port not valid');
-        res.json(errMessage);
-        return;
-      }
-
-      await configManager.writeInitial({ apiport: Number(+apiport) });
-
-      const successMessage = messageHelper.createSuccessMessage('API Port adjusted. A restart of FluxOS is necessary');
-      res.json(successMessage);
-    } else {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      res.json(errMessage);
-    }
-  } catch (error) {
-    log.error(error);
-    const errMessage = messageHelper.createErrorMessage(error.message, error.name, error.code);
-    res.json(errMessage);
-  }
-}
-
-/**
  * To get the tier of the FluxNode (Cumulus, Nimbus or Stratus). Checks the node tier against the node collateral.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -1919,13 +1626,6 @@ async function getNodeTier(req, res) {
  * @param {object} res Response.
  */
 async function restartFluxOS(req, res) {
-  const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-  if (authorized !== true) {
-    const errMessage = messageHelper.errUnauthorizedMessage();
-    res.json(errMessage);
-    return;
-  }
-
   if (isArcane) {
     res.json(messageHelper.createErrorMessage('FluxOS is managed by the system on ArcaneOS'));
     return;
@@ -2419,16 +2119,11 @@ async function isArcaneOs(req, res) {
 module.exports = {
   runNewCode,
   startBenchmarkByDaemon,
-  stopBenchmark,
   stopBenchmarkByDaemon,
-  stopDaemon,
   ensurePm2KillTimeout,
   PM2_KILL_TIMEOUT_MS,
   PM2_LIST_TIMEOUT_MS,
   PM2_RESTART_WAIT_MS,
-  adjustAPIPort,
-  adjustKadenaAccount,
-  adjustRouterIP,
   benchmarkDebug,
   checkoutBranch,
   daemonDebug,
@@ -2464,7 +2159,6 @@ module.exports = {
   selfUpdateRefusal,
   isStaticIPapi,
   rebuildUi,
-  reindexDaemon,
   restartBenchmark,
   restartDaemon,
   restartFluxOS,
