@@ -1,14 +1,21 @@
 // An app on several holders, and how an update reaches each of them: prepared (images pulled,
-// booked into its half's slot), switched, settled, or asked again later.
+// booked into its half's slot), switched, settled, or asked again later. Slots are timed from the
+// update block's chain timestamp, so a rollout is waited for in time while the chain moves at
+// the ticker's pace.
 import { REGISTRY_REPO_HOST } from './subnet-config.js';
 import { pushTestApp } from './registry-helper.js';
 import { buildSeedableApp } from './seed-helper.js';
 import { installOnNodes } from './reconciler-suite.js';
 import { isAppContainerRunning } from './container.js';
-import { stopTicker, getState } from './daemon-control.js';
-import { driveFleetUntil } from './fleet-chain.js';
+import { stopTicker } from './daemon-control.js';
+import { mineFleetBlock } from './fleet-chain.js';
 import { dbClient } from './db-client.js';
 import { waitFor } from './wait.js';
+
+// A block every 5 s, the ticker's pace, while a rollout is waited for.
+export const ROLLOUT_BLOCK_MS = 5000;
+// A slot's length per changed component, as the node books it.
+export const SLOT_MS_PER_COMPONENT = 30000;
 
 /**
  * A one-component app's component at an image tag.
@@ -92,21 +99,47 @@ export async function installedHash(i, appName) {
 }
 
 /**
- * Mines a block at a time until every node named has installed `hash`, recording every block at
- * which no holder ran the app.
- * @param {object} env
- * @param {{appName: string, holders: number[], hash: string, blocks: number, nodes?: number[]}} options
- *   `nodes` are the holders that must install it, every holder by default.
- * @returns {Promise<number[]>} the heights at which every holder was down
+ * When an update's switch fell against its booked slot: the half's slot it was in, by the update
+ * block's time, and how far into that slot it began.
+ * @param {object} ready the node's `update:ready`
+ * @param {object} switching the node's `update:switching`
+ * @returns {{slot: number, intoSlotMs: number}} slot 0 is the update block's, 1 the next, ...
  */
-export async function driveUntilInstalled(env, {
-  appName, holders, hash, blocks, nodes = holders,
+export function slotOf(ready, switching) {
+  const slot = Math.floor((switching.at - ready.startsAt) / ready.gap);
+  return { slot, intoSlotMs: switching.at - (ready.startsAt + slot * ready.gap) };
+}
+
+/**
+ * Whether a node has finished updating an app to `hash`: its new row is written before its
+ * containers are made again, and `app:updated` comes once they are.
+ */
+export function hasUpdated(env, i, appName, hash) {
+  return env.clients[i].getEventBuffer().some((e) => e.event === 'app:updated' && e.data?.name === appName && e.data?.hash === hash);
+}
+
+/**
+ * Waits until every node named has finished updating the app to `hash`, mining a block every
+ * ROLLOUT_BLOCK_MS, and records every moment, sampled every 500 ms, at which no holder ran the app.
+ * @param {object} env
+ * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[]}} options
+ *   `nodes` are the holders that must install it, every holder by default.
+ * @returns {Promise<number[]>} the times (ms) at which every holder was down
+ */
+export async function untilUpdated(env, {
+  appName, holders, hash, withinMs, nodes = holders,
 }) {
   const downTogether = [];
-  await driveFleetUntil(env, async () => {
+  let minedAt = Date.now();
+  await waitFor(async () => {
     const running = await Promise.all(holders.map((i) => isAppContainerRunning(env.clients[i].container, appName)));
-    if (!running.some(Boolean)) downTogether.push((await getState()).currentHeight);
-    return (await Promise.all(nodes.map((i) => installedHash(i, appName)))).every((installed) => installed === hash);
-  }, { blocks, label: `nodes ${nodes} install ${appName} at ${hash.slice(0, 8)}` });
+    if (!running.some(Boolean)) downTogether.push(Date.now());
+    if (nodes.every((i) => hasUpdated(env, i, appName, hash))) return true;
+    if (Date.now() - minedAt >= ROLLOUT_BLOCK_MS) {
+      await mineFleetBlock(env, { label: `while ${appName} rolls out` });
+      minedAt = Date.now();
+    }
+    return false;
+  }, { timeout: withinMs, interval: 500, label: `nodes ${nodes} update ${appName} to ${hash.slice(0, 8)}` });
   return downTogether;
 }
