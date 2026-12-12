@@ -616,7 +616,7 @@ describe('primary election under a divergent placement order', function () {
     // promoted: the target's copy is given the data a real syncthing would have
     // pulled.
     const filled = await execInContainer(env.clients[target].container,
-      `sh -c 'printf held > /mnt/appdata/flux-apps/${folder}/appdata/held-data'`);
+      `sh -c 'mkdir -p /mnt/appdata/flux-apps/${folder}/appdata && printf held > /mnt/appdata/flux-apps/${folder}/appdata/held-data'`);
     expect(filled.exitCode, `fixture: the target's copy could not be filled: ${filled.output}`).to.equal(0);
     const emptied = env.clients[target].getEventBuffer().filter((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp).pop();
     if (emptied) await env.clients[target].waitForEvent('syncthing:folderReady', (d) => d.folder === folder, 240000, { afterId: emptied.id });
