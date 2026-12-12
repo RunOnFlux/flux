@@ -51,7 +51,7 @@ describe('a take-over waits without starting until it holds what its holders hel
   });
 
   afterEach(async function () {
-    await client(A)?.releaseAllCheckpoints().catch(() => {});
+    if (fleet) await client(A)?.releaseAllCheckpoints().catch(() => {});
   });
 
   afterTeardown(async function () {

@@ -57,7 +57,7 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
   });
 
   afterTeardown(async function () {
-    await client(A)?.releaseAllCheckpoints().catch(() => {});
+    if (fleet) await client(A)?.releaseAllCheckpoints().catch(() => {});
     fleet?.stop();
     if (frozen) await wake(fleet.env, B).catch(() => {});
     await resetFdm().catch(() => {});
