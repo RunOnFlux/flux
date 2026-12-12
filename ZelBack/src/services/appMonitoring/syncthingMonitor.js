@@ -368,18 +368,20 @@ async function processContainerData(params) {
   }
   locations = sortAndFilterLocations(locations, localSocketAddr);
 
-  // A holder another took the app over from stays out of its g: folders until it
-  // has reset them (copyExclusion): what it wrote while gone must reach no copy.
+  // A g: folder is shared only with the holders this node's generation of the app
+  // admits (folderGeneration).
   if (mountParser.isGComponent(containerData)) {
-    let excluded;
+    let generation;
     try {
-      excluded = await appsRuntimeState.excludedCopiesOf(installedAppName);
+      generation = await appsRuntimeState.generationOf(installedAppName);
     } catch (error) {
-      log.warn(`processContainerData - ${appId} exclusions could not be read (${error.message}); leaving the folder as it is this cycle`);
+      log.warn(`processContainerData - ${appId} generation could not be read (${error.message}); leaving the folder as it is this cycle`);
       unsafeFolderIds.add(appId);
       return;
     }
-    locations = locations.filter((location) => !excluded.some(({ peer }) => socketAddressesMatch(peer, location.ip)));
+    if (generation) {
+      locations = locations.filter((location) => generation.members.some((member) => socketAddressesMatch(member, location.ip)));
+    }
   }
 
   // Build device configuration (parallelized internally)

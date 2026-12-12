@@ -236,6 +236,53 @@ describe('appsRuntimeState: the app level', () => {
     });
   });
 
+  describe('the generation of an app\'s g: folders', () => {
+    it('is none for an app that holds none, and nothing is answered for it', async () => {
+      expect(await appsRuntimeState.generationOf('web')).to.equal(null);
+      expect(await appsRuntimeState.resetGenerationOf('web')).to.equal(null);
+      expect(await appsRuntimeState.generationAnswers()).to.deep.equal({ generation: {}, reset: {} });
+    });
+
+    it('is the one last recorded, members and all', async () => {
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
+      expect(await appsRuntimeState.generationOf('web')).to.deep.equal({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
+    });
+
+    it('records the generation a reset was made in, and none for a reset made outside any', async () => {
+      await appsRuntimeState.recordFolderReset('web', { n: 3, by: '10.0.0.2:16127', members: ['ignored'] });
+      expect(await appsRuntimeState.resetGenerationOf('web')).to.deep.equal({ n: 3, by: '10.0.0.2:16127' });
+      await appsRuntimeState.recordFolderReset('web', null);
+      expect(await appsRuntimeState.resetGenerationOf('web')).to.equal(null);
+    });
+
+    it('answers, per app, the generation held and the one reset in', async () => {
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      await appsRuntimeState.recordFolderReset('web', { n: 2, by: '10.0.0.1:16127' });
+      await appsRuntimeState.setGeneration('game', { n: 5, by: '10.0.0.4:16127', members: ['10.0.0.4:16127'] });
+      await appsRuntimeState.setFenced('solo');
+
+      expect(await appsRuntimeState.generationAnswers()).to.deep.equal({
+        generation: { web: { n: 2, by: '10.0.0.1:16127' }, game: { n: 5, by: '10.0.0.4:16127' } },
+        reset: { web: { n: 2, by: '10.0.0.1:16127' } },
+      });
+    });
+
+    it('keeps the opening state of a generation this node opened, and drops it once written without', async () => {
+      const opening = { previous: null, freed: ['10.0.0.2:16127'], sequences: { '10.0.0.3:16127': { fluxweb_web: 4 } } };
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'], opening });
+      expect((await appsRuntimeState.generationOf('web')).opening).to.deep.equal(opening);
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      expect(await appsRuntimeState.generationOf('web')).to.deep.equal({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+    });
+
+    it('goes with the app', async () => {
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      await appsRuntimeState.removeApp('web');
+      expect(await appsRuntimeState.generationOf('web')).to.equal(null);
+    });
+  });
+
   describe('the fence', () => {
     it('is none for an app this node has not fenced', async () => {
       expect(await appsRuntimeState.fencedOf('web')).to.equal(null);

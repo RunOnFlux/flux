@@ -52,7 +52,7 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
 const cutoffFence = require('./cutoffFence');
-const copyExclusion = require('./copyExclusion');
+const folderGeneration = require('./folderGeneration');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
@@ -4980,8 +4980,11 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
  * Begins the start of each given g: component this node may run, in compose
  * order: an operator-started one through its stop lock, any other as primary.
  * A holder this node counted free by its silence alone may be cut off or frozen
- * and still writing: it is taken out of the app's folders everywhere first, and
- * nothing starts while it cannot be taken out here.
+ * and still writing: this node first opens a generation of the app's folders
+ * without it, and starts only once that is done (folderGeneration). With no such
+ * holder it starts within the generation it holds when every other holder holds
+ * that one too, and opens a new one otherwise. A generation it opened and has not
+ * started on is gone on with (folderGeneration.openGeneration).
  * @param {string} appName
  * @param {object[]} members The components to start.
  * @param {string[]} runHere The components this node runs (runningHere).
@@ -4990,10 +4993,10 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
  */
 async function startMembers(appName, members, runHere, appMembers = members) {
   const silent = [...new Set(appMembers.flatMap((member) => peersFreedBySilence(member.identifier)))];
-  if (silent.length
-    && !(await copyExclusion.excludeEverywhere(appName, appMembers, silent, await fluxNetworkHelper.getLocalSocketAddress()))) {
-    return false;
-  }
+  const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
+  const opening = await folderGeneration.openingHere(appName, localSocketAddr).catch(() => false);
+  const within = !opening && !silent.length && await folderGeneration.startsWithin(appName, localSocketAddr).catch(() => false);
+  if (!within && !(await folderGeneration.openGeneration(appName, appMembers, silent, localSocketAddr))) return false;
   let begun = false;
   // eslint-disable-next-line no-restricted-syntax
   for (const member of members) {
@@ -5266,7 +5269,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
         // Before FDM is asked: a node cut off from the network cannot reach it, and
         // must neither start a g: component nor release a fence on its answer.
         cutoffFence.noteMembers(installedApp.name, members);
-        copyExclusion.noteMembers(installedApp.name, members);
+        folderGeneration.noteMembers(installedApp.name, members);
         // eslint-disable-next-line no-await-in-loop
         const fenceGate = await cutoffFence.gate(installedApp.name, members, async () => componentStateOnOtherHolders(
           (name) => registryManagerModule.appLocation(name),
@@ -5278,8 +5281,22 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
         // eslint-disable-next-line no-continue
         if (fenceGate === cutoffFence.Gate.HOLD) continue;
         // eslint-disable-next-line no-await-in-loop
-        await copyExclusion.readmitPass(installedApp.name, members, await fluxNetworkHelper.getLocalSocketAddress())
-          .catch((error) => log.warn(`masterSlaveApps: ${installedApp.name}: the excluded holders could not be asked: ${error.message}`));
+        await folderGeneration.generationPass(installedApp.name, members, await fluxNetworkHelper.getLocalSocketAddress())
+          .catch((error) => log.warn(`masterSlaveApps: ${installedApp.name}: its folders' generation could not be kept: ${error.message}`));
+        // A take-over this node began, opening a generation the other holders joined,
+        // goes on until it starts, whatever the old primary does meanwhile: the old
+        // primary is outside the generation, and is put outside once it answers.
+        // eslint-disable-next-line no-await-in-loop
+        if (await folderGeneration.openingHere(installedApp.name, await fluxNetworkHelper.getLocalSocketAddress()).catch(() => false)) {
+          // eslint-disable-next-line no-await-in-loop
+          const runHere = await runningHere(members);
+          // eslint-disable-next-line no-await-in-loop
+          if (runHere !== null && await startMembers(installedApp.name, members, runHere)) {
+            log.info(`masterSlaveApps: starting docker component:${members.map((member) => member.identifier).join(', ')} on the generation it opened`);
+          }
+          // eslint-disable-next-line no-continue
+          continue;
+        }
         // operator explicitly stopped every g: component of the app; don't elect
         // or act on it until they start one. A component stopped on its own stays
         // down by its lock, and the election decides the rest.
