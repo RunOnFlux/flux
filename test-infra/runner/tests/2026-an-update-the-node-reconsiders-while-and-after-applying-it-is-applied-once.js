@@ -91,9 +91,8 @@ describe('2026: an update the node reconsiders while and after applying it is ap
     });
     await stopTicker();
 
-    updated = await buildSeedableUpdate(app, (spec) => {
-      spec.compose = [component('web'), component('db', 2)];
-    });
+    // db's disk, and nothing else: web is left as it runs.
+    updated = await buildSeedableUpdate(app, (spec) => { spec.compose[1].hdd = 2; });
     const first = subject().getLastEventId();
     await subject().holdCheckpoint(AFTER_TEARDOWN, appName);
     await deliverApp(env, updated, [SUBJECT]);
@@ -108,7 +107,8 @@ describe('2026: an update the node reconsiders while and after applying it is ap
 
     const finishing = subject().getLastEventId();
     await subject().releaseCheckpoint(AFTER_TEARDOWN, appName);
-    await subject().waitForEvent('app:updated', (d) => d.name === appName && d.hash === updated.hash, FINISHED_MS, { afterId: finishing });
+    const applied = await subject().waitForEvent('app:updated', (d) => d.name === appName && d.hash === updated.hash, FINISHED_MS, { afterId: finishing });
+    expect(applied.data.replaced, 'the components the update replaced').to.deep.equal(['db']);
     await waitFor(async () => Boolean(await containerOf('db')), {
       timeout: 120000, interval: 2000, label: 'db runs on its new volume',
     });
