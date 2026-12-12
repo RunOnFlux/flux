@@ -15,6 +15,7 @@ import { pushTestApp } from '../framework/registry-helper.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A node whose IP changes a second time inside the limit's window is out of
 // service until the chain is 2400 blocks past the change: the hold is the
@@ -87,6 +88,7 @@ describe('a node over the limit on IP changes stays out of service until the cha
     this.timeout(600000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 3,
       tickerAutostart: false,
       configOverrides: { fluxapps: { nodeMonitorIntervalMs: NODE_MONITOR_INTERVAL_MS } },

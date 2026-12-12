@@ -16,13 +16,14 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A node's move of its own address is recorded once, before anything acts on
 // it, and finished by a reconcile that runs on each node list refresh. A
 // confirmation the daemon refuses is asked for again on a later pass; a node
 // that stops after recording the move and before acting on it finishes the
 // move once it is back. Either way the move is counted once and told with the
-// time it was recorded.
+// time its address switched, as the node recorded it.
 //
 // Node 0 has its confirmation refused once; node 1 is crashed between
 // recording its move and acting on it. Node 2 is a bystander that holds the
@@ -88,7 +89,7 @@ describe('a move a failure or a crash interrupted is finished once', function ()
     expect(record.socketAddress, `node ${i}'s recorded address`).to.equal(to);
     expect(record.ipChangeHeights, `node ${i}'s IP changes counted`).to.have.lengthOf(1);
     const held = await bystanderHolds(i, { from, to });
-    expect(held.data.broadcastedAt, `the time node ${i}'s move is told with`).to.equal(record.movedAt);
+    expect(held.data.broadcastedAt, `the time node ${i}'s move is told with`).to.equal(record.switchedAt);
     expect(await configuredIpOf(client(i).container), `node ${i}'s configured IP`).to.equal(to.split(':')[0]);
   }
 
@@ -96,6 +97,7 @@ describe('a move a failure or a crash interrupted is finished once', function ()
     this.timeout(600000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 3,
       tickerAutostart: false,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1 } },

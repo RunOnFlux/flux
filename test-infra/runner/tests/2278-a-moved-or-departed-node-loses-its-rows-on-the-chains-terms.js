@@ -15,6 +15,7 @@ import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // The node list and the chain's record of moves decide when a node's location
 // rows go, and every peer reads the same two.
@@ -114,6 +115,7 @@ describe('a moved or departed node loses its rows on the chain\'s terms', functi
     this.timeout(900000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 7,
       tickerAutostart: false,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S, addressMoveWaitMs: ADDRESS_MOVE_WAIT_MS } },

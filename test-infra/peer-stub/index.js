@@ -742,8 +742,9 @@ const wsServer = http.createServer(async (req, res) => {
   }
 });
 
+// A peer connection at /ws/flux/<port> or /ws/flux, the two paths a node serves it on.
 wsServer.on('upgrade', (req, socket, head) => {
-  if (req.url.startsWith('/ws/flux/')) {
+  if (/^\/ws\/flux(\/|$)/.test(req.url)) {
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req);
     });
@@ -769,9 +770,9 @@ wsServer.listen(WS_PORT, () => {
 // exactly as it did: acquiring connections a suite did not ask for would change
 // peer counts under fleets that were written against the old behaviour.
 function askToBeDialled() {
-  const ask = (ip) => {
+  const ask = (target) => {
     const req = http.get(
-      `http://${ip}:${WS_PORT}/flux/addoutgoingpeer/${NODE_IP}:${WS_PORT}`,
+      `http://${target}/flux/addoutgoingpeer/${NODE_IP}:${WS_PORT}`,
       { timeout: 5000 },
       (res) => { res.resume(); },
     );

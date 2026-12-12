@@ -11,6 +11,7 @@ import { socketAddr } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A second machine starts on the collateral of a single-writer app's primary. It
 // is not listed - the network lists the collateral at the primary - and while the
@@ -50,7 +51,9 @@ describe('a second machine on a primary\'s collateral', function () {
       hookCtx: this,
       appName,
       sigtermExpiryS: SIGTERM_EXPIRY_S,
-      env: { nodes: 4, deferredNodes: 1, collateralOf: { [COPY + 1]: B + 1 } },
+      env: {
+        nodes: 4, deferredNodes: 1, collateralOf: { [COPY + 1]: B + 1 }, confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
+      },
     });
     await fleet.env.startNode(COPY);
   });

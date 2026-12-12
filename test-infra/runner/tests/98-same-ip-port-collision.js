@@ -18,6 +18,8 @@ import { dbClient } from '../framework/db-client.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { enableUpnpGateway } from '../framework/external-http-control.js';
+import { forwardPortsTo } from '../framework/node-address.js';
 
 // Several Flux nodes commonly share one public IP - four behind one home router
 // is an ordinary setup. Each is its own machine with its own docker and its own
@@ -42,11 +44,12 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //
 // The topology is REAL, not simulated. setNodeAddress moves what benchmark tells
 // a node about itself and what the network carries for it, leaving the container
-// where it is - so a node genuinely reports itself at another node's address on
-// its own api port, which is exactly the production shape (several nodes, one
-// address, different api ports). Its sibling is a real FluxOS answering the real
-// endpoint.
-const SIBLING_API_PORT = 16137;
+// where it is, and the sibling's address forwards the asker's ports to it as a
+// router does - so a node serving on its own api port genuinely is at another
+// node's address, which is exactly the production shape (several nodes, one
+// address, different api ports, the ports mapped by UPnP). Its sibling is a real
+// FluxOS answering the real endpoint.
+const ASKER_API_PORT = 16137;
 
 // The port the sibling holds, and the one the spawner is then offered.
 const HELD_PORT = 31111;
@@ -347,13 +350,20 @@ describe('a port another Flux node at this address holds, asked by a node that s
     subnet = getSubnetConfig();
     siblingIp = subnet.nodeIp(SIBLING + 1);
     env = await createTestEnv({
-      hookCtx: this, nodes: 5, deferredNodes: 1, stubPeers: SHARED_STUB_PEERS, configuredIp: { [ASKER + 1]: siblingIp },
+      hookCtx: this,
+      nodes: 5,
+      deferredNodes: 1,
+      stubPeers: SHARED_STUB_PEERS,
+      configuredIp: { [ASKER + 1]: siblingIp },
+      apiPorts: { [ASKER]: ASKER_API_PORT },
     });
     await bootAndPeer(env);
     await installOnNodes(env, await appWanting('heldportapp', HELD_PORT), [SIBLING]);
-    await setNodeAddress(subnet.nodeIp(ASKER + 1), `${siblingIp}:${SIBLING_API_PORT}`, { scope: 'all' });
+    await enableUpnpGateway(subnet.nodeIp(ASKER + 1));
+    await setNodeAddress(subnet.nodeIp(ASKER + 1), `${siblingIp}:${ASKER_API_PORT}`, { scope: 'all' });
     await env.startNode(ASKER);
-    await waitFor(async () => (await dbClient(ASKER + 1).ownAddressRecord())?.socketAddress === `${siblingIp}:${SIBLING_API_PORT}`, {
+    await forwardPortsTo(env, { at: SIBLING, to: ASKER, apiPort: ASKER_API_PORT });
+    await waitFor(async () => (await dbClient(ASKER + 1).ownAddressRecord())?.socketAddress === `${siblingIp}:${ASKER_API_PORT}`, {
       timeout: 180000, interval: 3000, label: 'the asker holds the sibling\'s address as its own',
     });
     const record = await dbClient(ASKER + 1).ownAddressRecord();

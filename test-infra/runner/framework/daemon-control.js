@@ -226,12 +226,15 @@ export async function clearDaemonBehind(node) {
  * `scope: 'publicip'` moves only benchmark's public-IP probe, leaving the
  * node listed and reporting itself where it was: the state a node is in the moment
  * its address moves, and the only one in which it can notice.
+ * `benchmarkPort`, under `benchmark`: benchmark's report keeps this port while the
+ * node's confirmation carries `reported`'s, as FluxBench's report lags the port it
+ * countersigns.
  *
  * @param {string} node Where the node really is.
  * @param {string} reported The address the network should now carry for it.
  */
-export async function setNodeAddress(node, reported, { scope = 'all' } = {}) {
-  return post(`/node-address/${String(node).split(':')[0]}`, { reported, scope });
+export async function setNodeAddress(node, reported, { scope = 'all', benchmarkPort = null } = {}) {
+  return post(`/node-address/${String(node).split(':')[0]}`, { reported, scope, benchmarkPort });
 }
 
 /**
@@ -613,4 +616,22 @@ export async function releaseAllRpc() {
 
 export async function resetAll() {
   return post('/reset');
+}
+
+/**
+ * A node's pooled confirmation, and the next one it sends, stays in the mempool unmined
+ * for `blocks` blocks.
+ * @param {string} node Where the node really is.
+ * @param {number} blocks
+ */
+export async function holdConfirmation(node, blocks) {
+  return post(`/confirmation-hold/${String(node).split(':')[0]}`, { blocks });
+}
+
+/**
+ * A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
+ * @param {string} node Where the node really is.
+ */
+export async function dropConfirmation(node) {
+  return post(`/confirmation-drop/${String(node).split(':')[0]}`, {});
 }

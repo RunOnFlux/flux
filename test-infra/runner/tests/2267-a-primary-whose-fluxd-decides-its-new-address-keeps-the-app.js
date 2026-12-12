@@ -23,6 +23,7 @@ import { waitForUp, waitForElectionDecisions, electionDecisionCount } from '../f
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, B } from '../framework/silent-primary.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 const SIGTERM_EXPIRY_S = 120;
 // fluxd's answer is read through FluxOS's call cache and the node's address cache.
@@ -41,7 +42,9 @@ describe('a primary whose fluxd decides its new address keeps the app', function
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({
+      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, env: { confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS },
+    });
     oldIp = client(B).ip;
     movedIp = oldIp.replace(/\.\d+$/, '.241');
     await setDecidedAddress(oldIp, oldIp);

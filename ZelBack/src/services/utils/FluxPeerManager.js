@@ -2039,6 +2039,7 @@ class FluxPeerManager extends EventEmitter {
     this.#pendingAdds.outbound.clear();
     this.#pendingAdds.inbound.clear();
     this.#pendingRemoves.clear();
+    this.#ownSocketAddress = null;
     if (this.#peerUpdateTimer) { clearTimeout(this.#peerUpdateTimer); this.#peerUpdateTimer = null; }
     if (this.networkHealthMonitor) this.networkHealthMonitor.reset();
     this.#history = new Array(HISTORY_BUFFER_SIZE);

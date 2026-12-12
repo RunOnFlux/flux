@@ -16,6 +16,7 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
+const { networkHealthMonitor, HEALTH_STATUS } = require('../../ZelBack/src/services/utils/NetworkHealthMonitor');
 
 const OWN = '129.3.3.3:16127';
 const COLLATERAL = 'COutPoint(38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174, 0)';
@@ -350,6 +351,60 @@ describe('fluxNetworkHelper own standing tests', () => {
 
       expect(afterFirst).to.be.closeTo(0.13, 0.001);
       expect(dos().dosState - afterFirst).to.be.closeTo(0.65, 0.01);
+    });
+  });
+
+  describe('a node whose peer connections fall away together', () => {
+    let diagnosed;
+    // the asks of the availability check made before the first ask for the public IP
+    const asksBeforePublicIp = () => axiosGet.getCalls()
+      .filter((call) => String(call.args[0]).includes('/flux/checkfluxavailability')
+        && (!benchmarkService.getPublicIp.called || call.calledBefore(benchmarkService.getPublicIp.firstCall))).length;
+
+    beforeEach(async () => {
+      sinon.stub(networkHealthMonitor, 'onHealthEvent').callsFake((listener) => {
+        diagnosed = listener;
+        return () => { diagnosed = null; };
+      });
+      answerable();
+      fluxNetworkHelper.startOwnStandingWatch();
+      await clock.tickAsync(0);
+      axiosGet.resetHistory();
+      benchmarkService.getPublicIp.resetHistory();
+      axiosGet.resolves(unreachable);
+      benchmarkService.getPublicIp.resolves({ status: 'success', data: '129.3.3.3' });
+    });
+
+    it('checks its availability at once, and asks for its public IP on the first observer that cannot reach it', async () => {
+      diagnosed({ status: HEALTH_STATUS.IP_CHANGE });
+      for (let i = 0; i < 100 && !benchmarkService.getPublicIp.called; i += 1) {
+        await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+      }
+
+      sinon.assert.called(benchmarkService.getPublicIp);
+      expect(asksBeforePublicIp(), 'observers asked before the public IP').to.equal(1);
+    });
+
+    it('asks for its public IP only on a later observer of a check no wave started', async () => {
+      await fluxNetworkHelper.requestAvailabilityCheck();
+
+      expect(asksBeforePublicIp(), 'observers asked before the public IP').to.equal(5);
+    });
+
+    it('checks nothing at once for a wave diagnosed as anything but an IP change', async () => {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const status of [HEALTH_STATUS.NETWORK_LOSS, HEALTH_STATUS.DEGRADED, HEALTH_STATUS.NOT_AFFECTED]) {
+        diagnosed({ status });
+      }
+      await clock.tickAsync(0);
+
+      expect(availabilityAsks()).to.equal(0);
+    });
+
+    it('stops hearing the diagnosis when the watch stops', () => {
+      fluxNetworkHelper.stopOwnStandingWatch();
+
+      expect(diagnosed).to.equal(null);
     });
   });
 
