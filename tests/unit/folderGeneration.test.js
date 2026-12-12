@@ -690,6 +690,27 @@ describe('folderGeneration tests', () => {
       expect(stored.members).to.deep.equal([SELF, OTHER]);
     });
 
+    it('admits, as the writer its owner stopped, a holder that reset holding its generation', async () => {
+      build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 2, by: SELF }) } });
+      stored = gen(2, SELF, [SELF, OTHER]);
+      s.folderWrites.folderConfig.resolves({ type: 'sendreceive', devices: devices.map(({ deviceID }) => ({ deviceID })) });
+
+      await mod.generationPass('game', members, SELF);
+
+      expect(stored.members).to.deep.equal([SELF, OTHER, OLD]);
+    });
+
+    it('admits no one as a member whose folder receives and that is not the primary', async () => {
+      build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 2, by: SELF }) } });
+      stored = gen(2, SELF, [SELF, OTHER]);
+      s.folderWrites.folderConfig.resolves({ type: 'receiveonly', devices: devices.map(({ deviceID }) => ({ deviceID })) });
+
+      await mod.generationPass('game', members, SELF);
+
+      expect(stored.members).to.deep.equal([SELF, OTHER]);
+      expect(asked('/apps/heldcomponents')).to.deep.equal([]);
+    });
+
     it('hands its generation, as the primary, to a holder on an older one', async () => {
       build({ held: { [OLD]: heldAnswer(null, null) } });
       stored = gen(2, SELF, [SELF, OTHER]);
