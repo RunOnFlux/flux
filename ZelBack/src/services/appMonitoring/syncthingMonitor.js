@@ -382,7 +382,11 @@ async function processContainerData(params) {
       unsafeFolderIds.add(appId);
       return;
     }
-    if (generation) {
+    // A copy its generation leaves out shares with no holder: it is emptied as it
+    // enters, and a member's list may name it before then.
+    if (generation && !generation.members.some((member) => socketAddressesMatch(member, localSocketAddr))) {
+      locations = [];
+    } else if (generation) {
       locations = locations.filter((location) => generation.members.some((member) => socketAddressesMatch(member, location.ip)));
     }
   }

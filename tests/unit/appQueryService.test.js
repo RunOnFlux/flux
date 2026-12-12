@@ -849,7 +849,7 @@ describe('appQueryService tests', () => {
       sinon.stub(appReconciler, 'committedIdentifiers').returns([]);
       sinon.stub(appsRuntimeState, 'operatorHeldIdentifiers').resolves([]);
       sinon.stub(appsRuntimeState, 'leavingApps').resolves([]);
-      sinon.stub(appsRuntimeState, 'generationAnswers').resolves({ generation: {}, reset: {} });
+      sinon.stub(appsRuntimeState, 'generationAnswers').resolves({ generation: {}, ready: {} });
       messageHelperStub.createDataMessage.callsFake((data) => ({ status: 'success', data }));
       messageHelperStub.createErrorMessage.callsFake((message) => ({ status: 'error', data: { message } }));
       sealWith((fields) => Promise.resolve({ ...fields, sealed: true }));
@@ -861,7 +861,7 @@ describe('appQueryService tests', () => {
       const answer = await appQueryService.heldComponentsAnswer(req, res());
 
       expect(answer).to.deep.equal({
-        status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], leaving: [], generation: {}, reset: {}, sealed: true },
+        status: 'success', data: { held: ['fluxwww_App'], decided: ['fluxwww_App'], leaving: [], generation: {}, ready: {}, sealed: true },
       });
       sinon.assert.calledOnceWithExactly(peerIdentityServiceStub.answerSealer, 'held', req.body);
     });
@@ -935,17 +935,18 @@ describe('appQueryService tests', () => {
       expect(dockerServiceStub.dockerListContainers.callCount).to.equal(1);
     });
 
-    // The app's primary admits a holder that reset holding its generation, so the
-    // answer it reads is the one standing now.
-    it('gives the generation of each app it holds and the one it reset in, read at every call', async () => {
-      const g = { n: 2, by: '10.0.0.1:16127' };
-      appsRuntimeState.generationAnswers.resolves({ generation: {}, reset: {} });
+    // The app's primary admits a holder ready for its generation, so the answer it
+    // reads is the one standing now.
+    it('gives the generation of each app it holds and the one it is ready for, read at every call', async () => {
+      const g = { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] };
+      const ready = { n: 2, by: '10.0.0.1:16127' };
+      appsRuntimeState.generationAnswers.resolves({ generation: {}, ready: {} });
       const first = await appQueryService.heldComponentsAnswer({}, res());
-      appsRuntimeState.generationAnswers.resolves({ generation: { Game: g }, reset: { Game: g } });
+      appsRuntimeState.generationAnswers.resolves({ generation: { Game: g }, ready: { Game: ready } });
       const second = await appQueryService.heldComponentsAnswer({}, res());
 
-      expect([first.data.generation, first.data.reset]).to.deep.equal([{}, {}]);
-      expect([second.data.generation, second.data.reset]).to.deep.equal([{ Game: g }, { Game: g }]);
+      expect([first.data.generation, first.data.ready]).to.deep.equal([{}, {}]);
+      expect([second.data.generation, second.data.ready]).to.deep.equal([{ Game: g }, { Game: ready }]);
     });
 
     it('fails the answer when its generations cannot be read, rather than answering it holds none', async () => {

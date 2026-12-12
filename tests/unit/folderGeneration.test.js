@@ -17,7 +17,8 @@ describe('folderGeneration tests', () => {
   let s;
   let calls;
   let stored;
-  let resetIn;
+  let readyIn;
+  let fenced;
   let changes;
   let clock;
   const members = [{ identifier: 'world_game', appId: 'fluxworld_game', unsyncedSubdirs: ['ml-cache'] }];
@@ -28,11 +29,14 @@ describe('folderGeneration tests', () => {
   const gen = (n, by, list) => ({ n, by, members: list });
 
   // answers: holder -> what its /apps/foldergeneration and /apps/heldcomponents say
-  function build({ answers = {}, held = {} } = {}) {
+  // A holder the election freed by its silence does not answer unless a test says so.
+  function build({ answers: given = {}, held = {} } = {}) {
+    const answers = { [OLD]: { verdict: 'unreachable' }, ...given };
     calls = [];
     changes = [];
     stored = null;
-    resetIn = null;
+    readyIn = null;
+    fenced = null;
     const cache = new Map();
     s = {
       cache,
@@ -54,8 +58,9 @@ describe('folderGeneration tests', () => {
           stored = g ? JSON.parse(JSON.stringify(g)) : null;
           calls.push(g ? ['set', g.n, g.by, [...g.members]] : ['set', null]);
         }),
-        recordFolderReset: sinon.stub().callsFake(async (name, g) => { resetIn = g; calls.push(['recordReset', g]); }),
-        resetGenerationOf: sinon.stub().callsFake(async () => resetIn),
+        recordReady: sinon.stub().callsFake(async (name, g) => { readyIn = g; calls.push(['recordReady', g]); }),
+        readyGenerationOf: sinon.stub().callsFake(async () => readyIn),
+        fencedOf: sinon.stub().callsFake(async () => fenced),
       },
       syncthing: {
         getConfigDevices: sinon.stub().resolves(devices),
@@ -138,7 +143,7 @@ describe('folderGeneration tests', () => {
   });
 
   describe('resetFolders', () => {
-    it('drops every g: folder, has it taken back receiving, and records the generation it reset in', async () => {
+    it('drops every g: folder and empties its synced data, has it taken back receiving, and announces the generation it held', async () => {
       build();
       stored = gen(3, OTHER, [OTHER]);
       s.cache.set('fluxworld_game', { restarted: true });
@@ -147,7 +152,6 @@ describe('folderGeneration tests', () => {
       expect(calls).to.deep.equal([
         ['delete', 'fluxworld_game'],
         ['rm', '-rf', `${appsFolder}fluxworld_game/appdata`],
-        ['recordReset', { n: 3, by: OTHER }],
       ]);
       expect(s.cache.get('fluxworld_game')).to.deep.equal({ restarted: false, numberOfExecutions: 0 });
       expect(published('copy:reset')).to.deep.equal([{ appName: 'game', folders: ['fluxworld_game'], generation: { n: 3, by: OTHER } }]);
@@ -158,7 +162,6 @@ describe('folderGeneration tests', () => {
       s.folderWrites.deleteFolder.resolves({ status: 'error', data: { httpStatus: 404 } });
 
       expect(await mod.resetFolders('game', members)).to.equal(true);
-      expect(resetIn).to.equal(null);
     });
 
     // A receiving folder's revert keeps a file this node itself wrote once it holds
@@ -171,12 +174,12 @@ describe('folderGeneration tests', () => {
       expect(calls.filter((c) => c[0] === 'rm')).to.deep.equal([['rm', '-rf', `${appsFolder}fluxworld_game/appdata`]]);
     });
 
-    it('records nothing when the synced data could not be emptied', async () => {
+    it('announces nothing when the synced data could not be emptied', async () => {
       build();
       s.run.withArgs('rm').resolves({ error: new Error('busy') });
 
       expect(await mod.resetFolders('game', members)).to.equal(false);
-      expect(s.runtime.recordFolderReset.called).to.equal(false);
+      expect(published('copy:reset')).to.deep.equal([]);
     });
 
     it('empties nothing when the folder could not be dropped', async () => {
@@ -188,12 +191,11 @@ describe('folderGeneration tests', () => {
       expect(calls.filter((c) => c[0] === 'rm')).to.deep.equal([]);
     });
 
-    it('records nothing when a folder could not be dropped', async () => {
+    it('announces nothing when a folder could not be dropped', async () => {
       build();
       s.folderWrites.deleteFolder.resolves({ status: 'error', data: { httpStatus: 500 } });
 
       expect(await mod.resetFolders('game', members)).to.equal(false);
-      expect(s.runtime.recordFolderReset.called).to.equal(false);
       expect(published('copy:reset')).to.deep.equal([]);
     });
   });
@@ -214,7 +216,9 @@ describe('folderGeneration tests', () => {
         ['set', 3, SELF, [SELF]],
         ['share', 'fluxworld_game', ['SELFDEV']],
       ]);
-      expect(s.runtime.setGeneration.firstCall.args[1].opening).to.deep.equal({ previous: { n: 2, by: OLD }, freed: [OLD], sequences: {} });
+      expect(s.runtime.setGeneration.firstCall.args[1].opening).to.deep.equal({
+        previous: { n: 2, by: OLD }, previousMembers: [OLD, SELF, OTHER], freed: [OLD], sequences: {},
+      });
       expect(published('generation:opened')).to.deep.equal([{ appName: 'game', generation: { n: 3, by: SELF }, freed: [OLD] }]);
     });
 
@@ -227,7 +231,7 @@ describe('folderGeneration tests', () => {
       expect(stored.opening.decision).to.equal('primaryResumed');
     });
 
-    it('asks every holder but itself and the ones it freed to join, naming the generation it opened from', async () => {
+    it('asks every holder but itself to join, the ones it freed included, naming the generation it opened from', async () => {
       build();
       stored = gen(2, OLD, [OLD, SELF, OTHER, LATE]);
       s.registry.appLocation.resolves([{ ip: SELF }, { ip: OLD }, { ip: OTHER }, { ip: LATE }]);
@@ -235,6 +239,7 @@ describe('folderGeneration tests', () => {
       await mod.openGeneration('game', members, [OLD], SELF);
 
       expect(asked('/apps/foldergeneration').map((c) => [c[1], c[3]])).to.deep.equal([
+        [OLD, { n: 3, members: [SELF, OLD] }],
         [OTHER, { n: 3, members: [SELF, OTHER] }],
         [LATE, { n: 3, members: [SELF, LATE] }],
       ]);
@@ -242,8 +247,8 @@ describe('folderGeneration tests', () => {
       expect(body.previous).to.deep.equal({ n: 2, by: OLD });
     });
 
-    it('admits the holders that joined and shares with them, leaving out the ones that did not', async () => {
-      build({ answers: { [LATE]: { verdict: VERIFIED, answer: { joined: false, refused: 'running', generation: null } } } });
+    it('admits the holders that joined and shares with them, leaving out the ones that did not answer', async () => {
+      build({ answers: { [LATE]: { verdict: 'unreachable' } } });
       s.registry.appLocation.resolves([{ ip: SELF }, { ip: OLD }, { ip: OTHER }, { ip: LATE }]);
 
       expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(true);
@@ -300,22 +305,109 @@ describe('folderGeneration tests', () => {
       expect(stored).to.deep.equal(gen(1, SELF, [SELF]));
     });
 
-    it('never asks a holder it freed, on any pass', async () => {
+    it('asks a holder it freed again on each pass, and admits it once it joins', async () => {
       build();
       stored = opening(1, [SELF], {});
+      s.identity.askSigned.callsFake(async (holder, path, purpose, fields) => {
+        const body = await fields('c'.repeat(32));
+        calls.push(['ask', holder, path]);
+        return { verdict: VERIFIED, answer: { joined: true, generation: { n: body.generation.n, by: body.generation.by }, sequences: {} } };
+      });
 
-      await mod.openGeneration('game', members, [], SELF);
+      expect(await mod.openGeneration('game', members, [], SELF)).to.equal(true);
 
-      expect(asked('/apps/foldergeneration').map((c) => c[1])).to.deep.equal([OTHER]);
+      expect(asked('/apps/foldergeneration').map((c) => c[1])).to.deep.equal([OLD, OTHER]);
+      expect(stored.members).to.deep.equal([SELF, OLD, OTHER]);
     });
 
-    it('does not start, and goes on with it, when a holder answers from a newer generation than it opened from', async () => {
-      build({ answers: { [OTHER]: { verdict: VERIFIED, answer: { joined: false, refused: 'another generation', generation: { n: 4, by: LATE } } } } });
+    // A member of the generation it opened from holds that world's data.
+    it('does not start while a member of the generation it opened from answers without joining, running or not', async () => {
+      const refusing = (refused) => ({ verdict: VERIFIED, answer: { joined: false, refused, generation: gen(2, OLD, [OLD, SELF, OTHER]) } });
+      // eslint-disable-next-line no-restricted-syntax
+      for (const refused of ['running', 'fenced', 'opening']) {
+        build({ answers: { [OTHER]: refusing(refused) } });
+        stored = gen(2, OLD, [OLD, SELF, OTHER]);
+
+        // eslint-disable-next-line no-await-in-loop
+        expect(await mod.openGeneration('game', members, [OLD], SELF), refused).to.equal(false);
+        sinon.assert.calledWith(s.bus.count, 'masterSlave:decision', 'world_game', 'generationAwaitsMember');
+        expect(stored.opening, refused).to.not.equal(undefined);
+      }
+    });
+
+    it('starts once the member it waited for joins', async () => {
+      let refuse = true;
+      build({
+        answers: {
+          [OTHER]: (body) => (refuse
+            ? { verdict: VERIFIED, answer: { joined: false, refused: 'running', generation: gen(2, OLD, [OLD, SELF, OTHER]) } }
+            : { verdict: VERIFIED, answer: { joined: true, generation: { n: body.generation.n, by: body.generation.by }, sequences: {} } }),
+        },
+      });
+      stored = gen(2, OLD, [OLD, SELF, OTHER]);
+
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
+      refuse = false;
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(true);
+      expect(stored).to.deep.equal(gen(3, SELF, [SELF, OTHER]));
+    });
+
+    it('waits for no holder outside the generation it opened from, nor for one that does not answer', async () => {
+      build({
+        answers: {
+          [OTHER]: { verdict: VERIFIED, answer: { joined: false, refused: 'not ready', generation: gen(2, OLD, [OLD, SELF]) } },
+          [LATE]: { verdict: 'unreachable' },
+        },
+      });
+      stored = gen(2, OLD, [OLD, SELF, LATE]);
+      s.registry.appLocation.resolves([{ ip: SELF }, { ip: OLD }, { ip: OTHER }, { ip: LATE }]);
+
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(true);
+    });
+
+    it('does not start, and goes on with it, when a holder answers from a newer generation another node is still opening', async () => {
+      build({
+        answers: {
+          [OTHER]: {
+            verdict: VERIFIED,
+            answer: {
+              joined: false, refused: 'opening', generation: { ...gen(3, OTHER, [OTHER]), opening: { previous: { n: 2, by: OLD } } },
+            },
+          },
+        },
+      });
       stored = gen(2, OLD, [OLD, SELF, OTHER]);
 
       expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
       expect(stored).to.deep.include({ n: 3, by: SELF });
       expect(stored.opening).to.not.equal(undefined);
+    });
+
+    it('gives its take-over up for a newer started generation a member of it holds, taking it outside it', async () => {
+      build({ answers: { [OTHER]: { verdict: VERIFIED, answer: { joined: false, refused: 'another generation', generation: gen(4, LATE, [LATE, OTHER]) } } } });
+      stored = gen(2, OLD, [OLD, SELF, OTHER]);
+
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
+
+      expect(stored).to.deep.equal(gen(4, LATE, [LATE, OTHER]));
+      expect(calls.filter((c) => c[0] === 'share').pop()).to.deep.equal(['share', 'fluxworld_game', ['SELFDEV']]);
+      expect(published('generation:gaveWay')).to.deep.equal([{ appName: 'game', generation: { n: 3, by: SELF }, to: { n: 4, by: LATE } }]);
+      expect(calls.filter((c) => c[0] === 'delete'), 'its copy is kept').to.deep.equal([]);
+    });
+
+    it('keeps its take-over when the newer generation is answered by a holder outside it, or a holder joined its own', async () => {
+      const outsider = { verdict: VERIFIED, answer: { joined: false, refused: 'not ready', generation: gen(4, LATE, [LATE]) } };
+      build({ answers: { [OTHER]: outsider } });
+      stored = gen(2, OLD, [OLD, SELF, OTHER]);
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
+      expect(stored).to.deep.include({ n: 3, by: SELF });
+
+      const member = { verdict: VERIFIED, answer: { joined: false, refused: 'another generation', generation: gen(4, LATE, [LATE, OTHER]) } };
+      build({ answers: { [OTHER]: member } });
+      stored = opening(3, [SELF, LATE], { previous: { n: 2, by: OLD }, previousMembers: [OLD, SELF, OTHER], sequences: { [LATE]: {} } });
+      s.registry.appLocation.resolves([{ ip: SELF }, { ip: OTHER }, { ip: LATE }]);
+      expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
+      expect(stored).to.deep.include({ n: 3, by: SELF });
     });
 
     it('starts without a holder that answers from an older generation', async () => {
@@ -326,29 +418,46 @@ describe('folderGeneration tests', () => {
       expect(stored.members).to.deep.equal([SELF]);
     });
 
-    it('does not take the app over while its own generation leaves it out and it has not reset holding it', async () => {
+    it('does not take the app over while its own generation leaves it out and it is not ready for it', async () => {
       build();
       stored = gen(2, OLD, [OLD]);
-      resetIn = { n: 1, by: OTHER };
+      readyIn = { n: 1, by: OTHER };
 
       expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
       expect(s.runtime.setGeneration.called).to.equal(false);
       expect(asked('/apps/foldergeneration')).to.deep.equal([]);
     });
 
-    it('takes the app over from outside its generation once it has reset holding it, while no member answers holding it', async () => {
+    it('takes the app over from outside its generation on the copy it kept once ready for it, while no member answers holding it, asking no member', async () => {
       build();
       stored = gen(2, OLD, [OLD]);
-      resetIn = { n: 2, by: OLD };
+      readyIn = { n: 2, by: OLD };
 
       expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(true);
       expect(stored).to.deep.include({ n: 3, by: SELF });
+      expect(asked('/apps/foldergeneration').map((c) => c[1])).to.deep.equal([OTHER]);
+      expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
+    });
+
+    it('does not start a take-over opened from outside while a member of the generation it was opened from answers holding it', async () => {
+      build();
+      stored = opening(3, [SELF], {
+        previous: { n: 2, by: OLD }, previousMembers: [OLD], outside: true, freed: [OLD],
+      });
+      s.identity.askSigned.callsFake(async (holder, path) => {
+        calls.push(['ask', holder, path]);
+        if (path === '/apps/heldcomponents') return { verdict: VERIFIED, answer: { generation: { game: { n: 2, by: OLD } }, ready: {} } };
+        return { verdict: 'unreachable' };
+      });
+
+      expect(await mod.openGeneration('game', members, [], SELF)).to.equal(false);
+      expect(asked('/apps/foldergeneration').map((c) => c[1])).to.deep.equal([OTHER]);
     });
 
     it('does not take the app over from outside its generation while a member answers holding it', async () => {
-      build({ held: { [LATE]: { verdict: VERIFIED, answer: { generation: { game: { n: 2, by: OLD } }, reset: {} } } } });
+      build({ held: { [LATE]: { verdict: VERIFIED, answer: { generation: { game: { n: 2, by: OLD } }, ready: {} } } } });
       stored = gen(2, OLD, [OLD, LATE]);
-      resetIn = { n: 2, by: OLD };
+      readyIn = { n: 2, by: OLD };
 
       expect(await mod.openGeneration('game', members, [OLD], SELF)).to.equal(false);
       expect(s.runtime.setGeneration.called).to.equal(false);
@@ -411,7 +520,7 @@ describe('folderGeneration tests', () => {
   });
 
   describe('startsWithin', () => {
-    const heldAnswer = (generation) => ({ verdict: VERIFIED, answer: { generation: generation ? { game: generation } : {}, reset: {} } });
+    const heldAnswer = (generation) => ({ verdict: VERIFIED, answer: { generation: generation ? { game: generation } : {}, ready: {} } });
 
     it('starts within no generation when no holder holds one', async () => {
       build({ held: { [OLD]: heldAnswer(null), [OTHER]: heldAnswer(null) } });
@@ -512,11 +621,11 @@ describe('folderGeneration tests', () => {
 
       const answer = await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF])), res());
 
-      expect(answer.data).to.deep.include({ joined: false, refused: 'older', generation: { n: 4, by: LATE } });
+      expect(answer.data).to.deep.include({ joined: false, refused: 'older', generation: gen(4, LATE, [LATE, SELF]) });
       expect(stored).to.deep.equal(gen(4, LATE, [LATE, SELF]));
     });
 
-    it('takes a newer generation that leaves it out, running or not, and shares with no holder outside it', async () => {
+    it('takes a newer generation that leaves it out, running or not, keeping its copy and sharing it with no holder', async () => {
       build();
       s.reconciler.dockerActual.resolves({ running: true });
 
@@ -524,30 +633,58 @@ describe('folderGeneration tests', () => {
 
       expect(answer.data).to.deep.include({ joined: false, generation: { n: 2, by: OTHER } });
       expect(stored).to.deep.equal(gen(2, OTHER, [OTHER]));
-      expect(calls.filter((c) => c[0] === 'share')).to.deep.equal([['share', 'fluxworld_game', ['OTHERDEV', 'SELFDEV']]]);
+      expect(calls.filter((c) => c[0] === 'share')).to.deep.equal([['share', 'fluxworld_game', ['SELFDEV']]]);
+      expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
       expect(published('generation:joined')).to.deep.equal([{ appName: 'game', generation: { n: 2, by: OTHER }, member: false }]);
     });
 
-    it('is admitted to its generation once it reset holding it', async () => {
+    it('enters its generation by a list that names it once ready for it, emptying its copy before it shares', async () => {
       build();
       stored = gen(2, OTHER, [OTHER]);
-      resetIn = { n: 2, by: OTHER };
+      readyIn = { n: 2, by: OTHER };
 
       const answer = await mod.folderGeneration(offer(gen(2, OTHER, [OTHER, SELF])), res());
 
       expect(answer.data).to.deep.include({ joined: true });
       expect(stored.members).to.deep.equal([OTHER, SELF]);
+      expect(calls.map((c) => c[0])).to.deep.equal(['delete', 'rm', 'set', 'share']);
+      expect(published('copy:reset')).to.deep.equal([{ appName: 'game', folders: ['fluxworld_game'], generation: { n: 2, by: OTHER } }]);
     });
 
-    it('is not admitted to its generation on a reset made in another', async () => {
+    it('does not enter its generation while not ready for it, and keeps its copy', async () => {
       build();
       stored = gen(2, OTHER, [OTHER]);
-      resetIn = { n: 1, by: OLD };
+      readyIn = { n: 1, by: OLD };
 
       const answer = await mod.folderGeneration(offer(gen(2, OTHER, [OTHER, SELF])), res());
 
-      expect(answer.data).to.deep.include({ joined: false, refused: 'not reset' });
+      expect(answer.data).to.deep.include({ joined: false, refused: 'not ready' });
       expect(stored.members).to.deep.equal([OTHER]);
+      expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
+    });
+
+    it('does not enter, and stays outside, when its copy could not be emptied', async () => {
+      build();
+      stored = gen(2, OTHER, [OTHER]);
+      readyIn = { n: 2, by: OTHER };
+      s.folderWrites.deleteFolder.resolves({ status: 'error', data: { httpStatus: 500 } });
+
+      const answer = await mod.folderGeneration(offer(gen(2, OTHER, [OTHER, SELF])), res());
+
+      expect(answer.data).to.deep.include({ joined: false, refused: 'not emptied' });
+      expect(stored.members).to.deep.equal([OTHER]);
+    });
+
+    // A fenced copy holds what its cut-off world wrote; once released it resets.
+    it('refuses to join a take-over while fenced', async () => {
+      build();
+      stored = gen(2, OLD, [OLD, SELF]);
+      fenced = { since: new Date(0) };
+
+      const answer = await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF]), { n: 2, by: OLD }), res());
+
+      expect(answer.data).to.deep.include({ joined: false, refused: 'fenced' });
+      expect(stored).to.deep.equal(gen(2, OLD, [OLD, SELF]));
     });
 
     it('takes its generation\'s new list while a member', async () => {
@@ -585,24 +722,74 @@ describe('folderGeneration tests', () => {
       stored = gen(1, OLD, [OLD, SELF]);
 
       expect((await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF]), { n: 2, by: OTHER }), res())).data)
-        .to.deep.include({ joined: false, refused: 'another generation', generation: { n: 1, by: OLD } });
+        .to.deep.include({ joined: false, refused: 'another generation', generation: gen(1, OLD, [OLD, SELF]) });
       expect((await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF])), res())).data)
         .to.deep.include({ joined: false, refused: 'another generation' });
       expect(stored).to.deep.equal(gen(1, OLD, [OLD, SELF]));
     });
 
-    it('does not join from a generation that leaves it out until it has reset holding it', async () => {
+    it('does not join from a generation that leaves it out until ready for it, and empties its copy as it joins', async () => {
       build();
       stored = gen(2, OLD, [OLD, OTHER]);
 
       expect((await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF]), { n: 2, by: OLD }), res())).data)
-        .to.deep.include({ joined: false, refused: 'not reset' });
+        .to.deep.include({ joined: false, refused: 'not ready' });
       expect(stored).to.deep.equal(gen(2, OLD, [OLD, OTHER]));
 
-      resetIn = { n: 2, by: OLD };
+      readyIn = { n: 2, by: OLD };
       expect((await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF]), { n: 2, by: OLD }), res())).data)
         .to.deep.include({ joined: true });
       expect(stored).to.deep.equal(gen(3, OTHER, [OTHER, SELF]));
+      expect(calls.filter((c) => c[0] === 'delete')).to.have.lengthOf(1);
+    });
+
+    describe('a take-over this node opened and has not started on', () => {
+      const P = { n: 2, by: OLD };
+      const mine = (extra = {}) => ({
+        ...gen(3, SELF, [SELF]), opening: { previous: P, previousMembers: [OLD, SELF, OTHER], freed: [OLD], sequences: {}, ...extra },
+      });
+
+      it('gives way to one opened from the same generation that orders after it, joining it with the copy it holds', async () => {
+        build();
+        stored = mine();
+
+        const answer = await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF]), P), res());
+
+        expect(answer.data).to.deep.include({ joined: true, sequences: { fluxworld_game: 7 } });
+        expect(stored).to.deep.equal(gen(3, OTHER, [OTHER, SELF]));
+        expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
+        expect(published('generation:gaveWay')).to.deep.equal([{ appName: 'game', generation: { n: 3, by: SELF }, to: { n: 3, by: OTHER } }]);
+      });
+
+      it('gives way to one opened from it', async () => {
+        build();
+        stored = mine();
+
+        const answer = await mod.folderGeneration(offer(gen(4, OTHER, [OTHER, SELF]), { n: 3, by: SELF }), res());
+
+        expect(answer.data).to.deep.include({ joined: true });
+        expect(stored).to.deep.equal(gen(4, OTHER, [OTHER, SELF]));
+      });
+
+      it('keeps its own against one that orders before it, one opened from another generation, and once a holder joined it', async () => {
+        build();
+        stored = mine();
+        expect((await mod.folderGeneration(offer(gen(3, '10.0.0.0:16127', ['10.0.0.0:16127', SELF]), P), res())).data.refused).to.equal('older');
+        expect((await mod.folderGeneration(offer(gen(4, OTHER, [OTHER, SELF]), { n: 3, by: LATE }), res())).data.refused).to.equal('opening');
+
+        stored = { ...mine(), members: [SELF, LATE] };
+        expect((await mod.folderGeneration(offer(gen(3, OTHER, [OTHER, SELF]), P), res())).data)
+          .to.deep.include({ joined: false, refused: 'opening', generation: { ...gen(3, SELF, [SELF, LATE]), opening: { previous: P } } });
+        expect(stored.opening).to.not.equal(undefined);
+      });
+
+      it('never gives way when it opened it from outside the generation it held', async () => {
+        build();
+        stored = mine({ outside: true });
+
+        expect((await mod.folderGeneration(offer(gen(4, OTHER, [OTHER, SELF]), { n: 3, by: SELF }), res())).data.refused).to.equal('opening');
+        expect(stored.opening).to.not.equal(undefined);
+      });
     });
 
     it('answers an error for a malformed previous generation', async () => {
@@ -631,7 +818,7 @@ describe('folderGeneration tests', () => {
   });
 
   describe('generationPass', () => {
-    const heldAnswer = (generation, reset) => ({ verdict: VERIFIED, answer: { generation: { game: generation }, reset: { game: reset } } });
+    const heldAnswer = (generation, ready) => ({ verdict: VERIFIED, answer: { generation: { game: generation }, ready: { game: ready } } });
 
     it('does nothing for an app it holds no generation of', async () => {
       build();
@@ -639,7 +826,7 @@ describe('folderGeneration tests', () => {
       expect(calls).to.deep.equal([]);
     });
 
-    it('stops what it runs when its generation leaves it out, and resets nothing yet', async () => {
+    it('stops what it runs when its generation leaves it out, and is not yet ready', async () => {
       build();
       stored = gen(2, OTHER, [OTHER]);
       s.role.isPrimary.returns(true);
@@ -650,40 +837,30 @@ describe('folderGeneration tests', () => {
       expect(published('generation:outside')).to.deep.equal([{ appName: 'game', generation: { n: 2, by: OTHER }, stopped: ['world_game'] }]);
     });
 
-    it('resets its folders, outside its generation and running nothing, once for that generation', async () => {
-      build({ held: { [OTHER]: heldAnswer({ n: 2, by: OTHER }, null) } });
+    it('is ready, outside its generation and running nothing, once for that generation, keeping its copy', async () => {
+      build();
       stored = gen(2, OTHER, [OTHER]);
 
       await mod.generationPass('game', members, SELF);
       await mod.generationPass('game', members, SELF);
 
-      expect(calls.filter((c) => c[0] === 'delete')).to.have.lengthOf(1);
-      expect(resetIn).to.deep.equal({ n: 2, by: OTHER });
+      expect(calls).to.deep.equal([['recordReady', { n: 2, by: OTHER }]]);
+      expect(published('copy:ready')).to.deep.equal([{ appName: 'game', generation: { n: 2, by: OTHER } }]);
       expect(s.role.standDown.called).to.equal(false);
     });
 
-    it('resets again on a newer generation that leaves it out', async () => {
-      build({ held: { [LATE]: heldAnswer({ n: 3, by: LATE }, null) } });
+    it('is ready again for a newer generation that leaves it out', async () => {
+      build();
       stored = gen(3, LATE, [LATE]);
-      resetIn = { n: 2, by: OTHER };
+      readyIn = { n: 2, by: OTHER };
 
       await mod.generationPass('game', members, SELF);
 
-      expect(calls.filter((c) => c[0] === 'delete')).to.have.lengthOf(1);
-      expect(resetIn).to.deep.equal({ n: 3, by: LATE });
-    });
-
-    it('keeps its copy, outside its generation, while no member of the generation answers holding it', async () => {
-      build({ held: { [OTHER]: heldAnswer({ n: 1, by: OLD }, null) } });
-      stored = gen(2, OTHER, [OTHER]);
-
-      await mod.generationPass('game', members, SELF);
-
+      expect(readyIn).to.deep.equal({ n: 3, by: LATE });
       expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
-      expect(resetIn).to.equal(null);
     });
 
-    it('does not reset while docker cannot say whether it runs a component', async () => {
+    it('is not ready while docker cannot say whether it runs a component', async () => {
       build();
       stored = gen(2, OTHER, [OTHER]);
       s.reconciler.dockerActual.rejects(new Error('docker down'));
@@ -691,7 +868,7 @@ describe('folderGeneration tests', () => {
 
       await mod.generationPass('game', members, SELF);
 
-      expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
+      expect(readyIn).to.equal(null);
     });
 
     it('hands its generation to no holder, as a member that is not the primary', async () => {
@@ -705,7 +882,7 @@ describe('folderGeneration tests', () => {
       expect(stored.members).to.deep.equal([SELF, OTHER]);
     });
 
-    it('admits, as the writer its owner stopped, a holder that reset holding its generation', async () => {
+    it('admits, as the writer its owner stopped, a holder ready for its generation', async () => {
       build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 2, by: SELF }) } });
       stored = gen(2, SELF, [SELF, OTHER]);
       s.folderWrites.folderConfig.resolves({ type: 'sendreceive', devices: devices.map(({ deviceID }) => ({ deviceID })) });
@@ -736,7 +913,7 @@ describe('folderGeneration tests', () => {
       expect(asked('/apps/foldergeneration').map((c) => [c[1], c[3]])).to.deep.include([OLD, { n: 2, members: [SELF, OTHER] }]);
     });
 
-    it('admits, as the primary, a holder that reset holding its generation, and hands every member the new list', async () => {
+    it('admits, as the primary, a holder ready for its generation, and hands every member the new list', async () => {
       build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 2, by: SELF }) } });
       stored = gen(2, SELF, [SELF, OTHER]);
       s.role.isPrimary.returns(true);
@@ -751,7 +928,7 @@ describe('folderGeneration tests', () => {
       ]);
     });
 
-    it('does not admit a holder that reset in another generation, and tells it its own', async () => {
+    it('does not admit a holder ready for another generation, and tells it its own', async () => {
       build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 1, by: OLD }) } });
       stored = gen(2, SELF, [SELF, OTHER]);
       s.role.isPrimary.returns(true);
@@ -800,7 +977,7 @@ describe('folderGeneration tests', () => {
   });
 
   describe('standsDownFor', () => {
-    const answers = (generation) => ({ verdict: VERIFIED, answer: { generation: generation ? { game: generation } : {}, reset: {} } });
+    const answers = (generation) => ({ verdict: VERIFIED, answer: { generation: generation ? { game: generation } : {}, ready: {} } });
 
     it('stands down for any named node while it holds no generation, asking nobody', async () => {
       build();
@@ -851,7 +1028,7 @@ describe('folderGeneration tests', () => {
     });
 
     it('stops them when a holder is admitted', async () => {
-      const heldAnswer = (generation, reset) => ({ verdict: VERIFIED, answer: { generation: { game: generation }, reset: { game: reset } } });
+      const heldAnswer = (generation, ready) => ({ verdict: VERIFIED, answer: { generation: { game: generation }, ready: { game: ready } } });
       build({ held: { [OLD]: heldAnswer({ n: 2, by: SELF }, { n: 2, by: SELF }) } });
       stored = gen(2, SELF, [SELF, OTHER]);
       s.role.isPrimary.returns(true);

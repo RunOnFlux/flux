@@ -21,11 +21,22 @@
 //
 // Every other holder - the replaced primary, one the ask did not reach, one placed
 // later - comes in one way: a member hands it the generation, which does not admit
-// it; it stops any g: component it runs, drops its g: folders and takes them back
-// receiving; the primary admits it once it answers that it reset holding that
-// generation, and hands the new list to every member. A reset drops the folder's
-// sync records with it: a folder only made receive-only keeps announcing what it
+// it; it stops any g: component it runs, keeps its copy and shares it with no
+// holder, and answers that it is ready; the primary admits it and hands the new
+// list to every member; the holder empties its g: folders as it takes the list that
+// names it, and takes them back receiving. Its copy is the app's only one until
+// then if the generation's members are lost. Emptying drops the folder's sync
+// records with it: a folder only made receive-only keeps announcing what it
 // scanned while sending.
+//
+// A take-over waits for every member of the generation it opened from that answers,
+// until it joins; one that does not answer is given up
+// once the election counts it free by its silence. It asks every holder again on
+// each pass. Two take-overs never wait on each other: one opened from the same
+// generation as another, with no holder joined to it, gives way to it when that one
+// orders after it, and one this node opened and never started gives way to a
+// take-over opened from it; one that meets a member of a newer started generation
+// gives its own up and takes that generation, outside it.
 
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -135,8 +146,7 @@ async function dropSyncedData(appId, unsyncedSubdirs = []) {
  * has them taken back as receive-only: the folder monitor creates a folder it finds
  * missing as a new receiving copy, which takes the holders' data. A receiving
  * folder's revert keeps a file this node itself wrote once it holds the holders'
- * index, so the copy is emptied rather than reverted. Records the generation it
- * was made in.
+ * index, so the copy is emptied rather than reverted.
  * @param {string} appName
  * @param {Array<{identifier: string, appId: string, unsyncedSubdirs?: string[]}>} members
  * @returns {Promise<boolean>} Whether every folder was dropped.
@@ -156,7 +166,6 @@ async function resetFolders(appName, members) {
   }));
   if (!dropped.every(Boolean)) return false;
   const generation = idOf(await appsRuntimeState.generationOf(appName));
-  await appsRuntimeState.recordFolderReset(appName, generation);
   log.info(`folderGeneration - ${appName}: dropped its g: folders; they come back receiving the holders' copy`);
   fluxEventBus.publish('copy:reset', { appName, folders: members.map(({ appId }) => appId), generation });
   return true;
@@ -232,10 +241,11 @@ async function openingHere(appName, localSocketAddr) {
  * Opens a generation of the app's folders to take the app over, or goes on with
  * the one this node opened and has not started on, and says whether this node
  * now holds everything the holders that joined it held when they last answered.
- * Once it does, the generation is this node's to start on. A generation once
- * opened is never given up: each election pass goes on with it until it starts,
- * or until a newer one replaces it. A node its own generation leaves out opens one
- * only once it has reset holding it, and while no member of it answers holding it.
+ * Once it does, the generation is this node's to start on. Each pass asks every
+ * other holder in the app's locations to join, and does not start while a member
+ * of the generation it was opened from answers without joining. A node its own generation leaves out opens one only once it is
+ * ready for it and while no member of it answers holding it; it asks only holders
+ * outside it, and starts on the copy it kept.
  * @param {string} appName
  * @param {Array<{identifier: string, appId: string}>} members Every g: component of the app.
  * @param {string[]} freed The holders counted free by their silence.
@@ -251,14 +261,13 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
     generation = await locked(appName, async () => {
       const held = await appsRuntimeState.generationOf(appName);
       if (held?.opening && socketAddressesMatch(held.by, own)) return held;
-      if (held && !admits(held, own)) {
-        if (compare(await appsRuntimeState.resetGenerationOf(appName), held) !== 0) {
-          log.info(`folderGeneration - ${appName}: not taking it over, generation ${held.n} of ${held.by} leaves this node out and it has not reset since`);
+      const outside = Boolean(held) && !admits(held, own);
+      if (outside) {
+        if (compare(await appsRuntimeState.readyGenerationOf(appName), held) !== 0) {
+          log.info(`folderGeneration - ${appName}: not taking it over, generation ${held.n} of ${held.by} leaves this node out and it is not ready for it`);
           return null;
         }
-        // A member holds the generation's data and shares it; this copy holds none.
-        const answers = await Promise.all(held.members.filter((member) => !socketAddressesMatch(member, own)).map((member) => heldOn(member)));
-        if (answers.some((answer) => compare(answer?.generation?.[appName] ?? null, held) === 0)) {
+        if (await memberHolds(appName, held, own)) {
           log.info(`folderGeneration - ${appName}: not taking it over, a member of generation ${held.n} answers holding it`);
           return null;
         }
@@ -272,7 +281,12 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
         by: own,
         members: [own],
         opening: {
-          previous: idOf(held), freed: freed.map(normalizeSocketAddress), sequences: {}, ...(decision ? { decision } : {}),
+          previous: idOf(held),
+          previousMembers: held ? [...held.members] : null,
+          ...(outside ? { outside: true } : {}),
+          freed: freed.map(normalizeSocketAddress),
+          sequences: {},
+          ...(decision ? { decision } : {}),
         },
       };
       await setMembers(appName, members, opened);
@@ -287,11 +301,14 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
   if (!generation) return false;
 
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GENERATION_BEFORE_ASKS, appName);
-  const { previous, freed: left } = generation.opening;
+  const { previous, previousMembers = null, outside = false } = generation.opening;
   const locations = await registryManager.appLocation(appName).catch(() => null);
   if (!locations) return false;
+  // Taken over from outside, on the copy it kept: a member of the generation it was
+  // opened from holds that generation's data, and neither joins nor starts beside it.
   const holders = locations.map((location) => normalizeSocketAddress(location.ip))
-    .filter((ip) => ip && !socketAddressesMatch(ip, own) && !left.some((peer) => socketAddressesMatch(ip, peer)));
+    .filter((ip) => ip && !socketAddressesMatch(ip, own)
+      && !(outside && (previousMembers ?? []).some((member) => socketAddressesMatch(member, ip))));
   const answers = await Promise.all(holders.map(async (holder) => {
     const asked = await askHolder(holder, {
       folder: members[0].appId, generation: { ...idOf(generation), members: [own, holder] }, previous,
@@ -302,12 +319,34 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
     return {
       peer: holder,
       joined,
+      answered,
+      theirs: answered && !joined ? (asked.answer?.generation ?? null) : null,
       sequences: joined ? asked.answer.sequences : null,
-      ahead: answered && !joined && compare(asked.answer?.generation ?? null, previous) > 0,
     };
   }));
-  if (answers.some(({ ahead }) => ahead)) {
-    log.warn(`folderGeneration - ${appName}: a holder holds a newer generation than the one this node opened generation ${generation.n} from; not starting`);
+
+  const newer = answers.find(({ answered, joined, theirs }) => answered && !joined && theirs
+    && compare(theirs, previous) > 0 && compare(theirs, generation) !== 0);
+  if (newer) {
+    const { theirs, peer } = newer;
+    if (!theirs.opening && Array.isArray(theirs.members) && admits(theirs, peer) && generation.members.length === 1) {
+      return adopt(appName, members, generation, theirs, peer);
+    }
+    log.warn(`folderGeneration - ${appName}: ${peer} holds a newer generation than the one this node opened generation ${generation.n} from; not starting`);
+    return false;
+  }
+  // A member of the generation it was opened from that answers holds that world's
+  // data: the take-over waits until it joins.
+  const awaited = answers.filter(({
+    peer, answered, joined, theirs,
+  }) => answered && !joined && compare(theirs, previous) === 0 && (!theirs || admits(theirs, peer)));
+  if (awaited.length) {
+    log.info(`folderGeneration - ${appName}: not starting generation ${generation.n} yet, ${awaited.map(({ peer }) => peer).join(', ')} of the generation it was opened from has not joined`);
+    fluxEventBus.count('masterSlave:decision', members[0].identifier, 'generationAwaitsMember');
+    return false;
+  }
+  if (outside && await memberHolds(appName, previous && { ...previous, members: previousMembers ?? [] }, own)) {
+    log.info(`folderGeneration - ${appName}: not starting generation ${generation.n}, a member of the generation it was opened from answers holding it`);
     return false;
   }
 
@@ -352,6 +391,34 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
   }
   fluxEventBus.publish('generation:started', { appName, generation: { n: generation.n, by: generation.by, members: generation.members } });
   return true;
+}
+
+// Whether a member of the given generation, other than this node, answers holding it.
+async function memberHolds(appName, generation, own) {
+  if (!generation) return false;
+  const answers = await Promise.all(generation.members.filter((member) => !socketAddressesMatch(member, own)).map((member) => heldOn(member)));
+  return answers.some((answer) => compare(answer?.generation?.[appName] ?? null, generation) === 0);
+}
+
+// Gives up a take-over no holder joined for a newer started generation a member of
+// it answers holding, outside it: the generation's writer admits this node later.
+async function adopt(appName, members, opened, theirs, peer) {
+  try {
+    const taken = await locked(appName, async () => {
+      const held = await appsRuntimeState.generationOf(appName);
+      if (compare(held, opened) !== 0 || !held.opening || held.members.length !== 1) return false;
+      await setMembers(appName, members, { n: theirs.n, by: theirs.by, members: [...theirs.members] });
+      await shareOnlyWith(members, []);
+      return true;
+    });
+    if (taken) {
+      log.warn(`folderGeneration - ${appName}: gave up generation ${opened.n}, which no holder joined, for generation ${theirs.n} of ${theirs.by} that ${peer} holds; outside it`);
+      fluxEventBus.publish('generation:gaveWay', { appName, generation: idOf(opened), to: idOf(theirs) });
+    }
+  } catch (error) {
+    log.error(`folderGeneration - ${appName}: generation ${theirs.n} could not be taken: ${error.message}`);
+  }
+  return false;
 }
 
 /**
@@ -405,11 +472,12 @@ const told = new Map();
 /**
  * One election pass of the app's generation, on a node whose election runs.
  *
- * A node outside its own generation stops the g: components it runs and resets
- * its folders. The generation's writer - the primary, running or stopped by its
- * owner, whose folder sends - hands its generation to each holder it does not
- * admit that holds it or an older one, admits one that reset holding it, and
- * hands the list to every member that does not yet hold it.
+ * A node outside its own generation stops the g: components it runs and, running
+ * none, is ready to be admitted, keeping its copy. The generation's writer - the
+ * primary, running or stopped by its owner, whose folder sends - hands its
+ * generation to each holder it does not admit that holds it or an older one,
+ * admits one ready for it, and hands the list to every member that does not yet
+ * hold it.
  * @param {string} appName
  * @param {Array<{identifier: string, appId: string, free?: boolean}>} members
  * @param {string} localSocketAddr
@@ -430,14 +498,10 @@ async function generationPass(appName, members, localSocketAddr) {
       return;
     }
     if (running.some(Boolean)) return;
-    if (compare(await appsRuntimeState.resetGenerationOf(appName), generation) === 0) return;
-    // The copy is thrown away only for one a member of the generation holds.
-    const answers = await Promise.all(generation.members.map((member) => heldOn(member)));
-    if (!answers.some((answer) => compare(answer?.generation?.[appName] ?? null, generation) === 0)) {
-      log.info(`folderGeneration - ${appName}: no member of generation ${generation.n} answers holding it; this copy is kept for now`);
-      return;
-    }
-    await resetFolders(appName, members);
+    if (compare(await appsRuntimeState.readyGenerationOf(appName), generation) === 0) return;
+    await appsRuntimeState.recordReady(appName, idOf(generation));
+    log.info(`folderGeneration - ${appName}: outside generation ${generation.n} of ${generation.by}; ready to be admitted, its copy kept until then`);
+    fluxEventBus.publish('copy:ready', { appName, generation: idOf(generation) });
     return;
   }
 
@@ -459,7 +523,7 @@ async function generationPass(appName, members, localSocketAddr) {
     const theirs = answer.generation?.[appName] ?? null;
     const order = compare(theirs, generation);
     if (order > 0) continue;
-    if (order === 0 && compare(answer.reset?.[appName] ?? null, generation) === 0) {
+    if (order === 0 && compare(answer.ready?.[appName] ?? null, generation) === 0) {
       // eslint-disable-next-line no-await-in-loop
       generation = await locked(appName, async () => {
         const held = await appsRuntimeState.generationOf(appName);
@@ -470,7 +534,7 @@ async function generationPass(appName, members, localSocketAddr) {
         return admitted;
       });
       if (admits(generation, holder)) {
-        log.info(`folderGeneration - ${appName}: ${holder} reset its folders holding generation ${generation.n}; admitted`);
+        log.info(`folderGeneration - ${appName}: ${holder} is ready for generation ${generation.n}; admitted`);
         fluxEventBus.publish('generation:admitted', { appName, peer: holder, generation: idOf(generation) });
       }
       continue;
@@ -529,8 +593,37 @@ function readPrevious(body) {
 }
 
 /**
+ * Whether a take-over this node opened and has not started on gives way to the
+ * offered one, which names it: one opened from the generation this node's was, with
+ * no holder joined to this node's, that orders after it; or one opened from this
+ * node's own. A take-over this node opened from outside its generation never does.
+ * @param {object} held This node's generation, opening.
+ * @param {object} offered
+ * @param {{n: number, by: string}|null} previous The generation the offered one was opened from.
+ * @returns {boolean}
+ */
+function givesWayTo(held, offered, previous) {
+  if (held.opening.outside) return false;
+  if (compare(previous, idOf(held)) === 0) return true;
+  return compare(previous, held.opening.previous ?? null) === 0 && held.members.length === 1 && compare(offered, held) > 0;
+}
+
+// The answer to an offer this node does not join: the generation it holds, as
+// /apps/heldcomponents gives it (appsRuntimeState.generationAnswers).
+function refusal(held, refused) {
+  return {
+    generation: held ? {
+      n: held.n, by: held.by, members: [...held.members], ...(held.opening ? { opening: { previous: held.opening.previous ?? null } } : {}),
+    } : null,
+    joined: false,
+    ...(refused ? { refused } : {}),
+  };
+}
+
+/**
  * Takes a generation another holder hands this node, when it is newer than the
- * one held or is the held one's list.
+ * one held or is the held one's list. A copy outside the generation it held is
+ * emptied as it enters the offered one.
  * @param {object} app { appName, members }
  * @param {object} offered The generation.
  * @param {string} own This node's socket address.
@@ -541,30 +634,41 @@ async function take(app, offered, own, { previous } = {}) {
   const held = await appsRuntimeState.generationOf(appName);
   const order = compare(offered, held);
   const named = admits(offered, own);
-  if (order < 0) return { generation: idOf(held), joined: false, refused: 'older' };
+  if (order < 0) return refusal(held, 'older');
+  const outside = Boolean(held) && !admits(held, own);
+  const opening = Boolean(held?.opening) && socketAddressesMatch(held.by, own);
   if (order > 0 && named) {
-    // It joins only from the world the opener held: a holder on another generation,
-    // or outside its own and not reset since, holds what that world must not take.
-    if (compare(held, previous ?? null) !== 0) return { generation: idOf(held), joined: false, refused: 'another generation' };
-    if (held && !admits(held, own) && compare(await appsRuntimeState.resetGenerationOf(appName), held) !== 0) {
-      return { generation: idOf(held), joined: false, refused: 'not reset' };
+    if (opening) {
+      if (!givesWayTo(held, offered, previous ?? null)) return refusal(held, 'opening');
+    } else {
+      // It joins only from the world the opener held: a holder on another generation,
+      // or outside its own and not ready for it, holds what that world must not take.
+      if (compare(held, previous ?? null) !== 0) return refusal(held, 'another generation');
+      if (outside && compare(await appsRuntimeState.readyGenerationOf(appName), held) !== 0) return refusal(held, 'not ready');
+      // A fenced copy holds what its cut-off world wrote: it is released first.
+      if (await appsRuntimeState.fencedOf(appName)) return refusal(held, 'fenced');
+      if (await runsAny(members)) return refusal(held, 'running');
     }
-    if (await runsAny(members)) return { generation: idOf(held), joined: false, refused: 'running' };
   }
-  if (order === 0 && named && !admits(held, own)
-    && compare(await appsRuntimeState.resetGenerationOf(appName), offered) !== 0) {
-    return { generation: idOf(held), joined: false, refused: 'not reset' };
+  if (order === 0 && named && outside
+    && compare(await appsRuntimeState.readyGenerationOf(appName), offered) !== 0) {
+    return refusal(held, 'not ready');
   }
-  if (order === 0 && !named && !admits(held, own)) return { generation: idOf(held), joined: false };
+  if (order === 0 && !named && outside) return refusal(held);
 
+  if (named && outside && !(await resetFolders(appName, members))) return refusal(held, 'not emptied');
   await setMembers(appName, members, offered);
-  await shareOnlyWith(members, offered.members);
+  await shareOnlyWith(members, named ? offered.members : []);
   fluxEventBus.publish('generation:joined', { appName, generation: idOf(offered), member: named });
+  if (opening && order > 0) {
+    log.info(`folderGeneration - ${appName}: gave up generation ${held.n}, which it opened and never started on, for generation ${offered.n} of ${offered.by}`);
+    fluxEventBus.publish('generation:gaveWay', { appName, generation: idOf(held), to: idOf(offered) });
+  }
   if (named) {
     log.info(`folderGeneration - ${appName}: in generation ${offered.n} of ${offered.by}`);
     return { generation: idOf(offered), joined: true, sequences: await sequencesOf(members) };
   }
-  log.warn(`folderGeneration - ${appName}: generation ${offered.n} of ${offered.by} does not admit this node; it shares with no holder until admitted`);
+  log.warn(`folderGeneration - ${appName}: generation ${offered.n} of ${offered.by} does not admit this node; it keeps its copy and shares with no holder until admitted`);
   return { generation: idOf(offered), joined: false };
 }
 
