@@ -120,12 +120,13 @@ describe('updateRollout', () => {
 
       const state = updateRollout.stateOf('myapp');
       const half = halfFor('new');
+      // ready from the next block, the first it can act at
       expect(state).to.include({
-        state: 'ready', half, gap: 2, readyAt: 1000,
+        state: 'ready', half, gap: 2, readyAt: 1001,
       });
       expect(state.switchAt).to.equal(updateRollout.switchHeight({
         height: 990, half, gap: 2, gApp: false,
-      }, 1000));
+      }, 1001));
     });
 
     it('puts the two holders in different halves', async () => {
@@ -152,7 +153,7 @@ describe('updateRollout', () => {
 
       await updateRollout.evaluate('myapp');
 
-      expect(updateRollout.stateOf('myapp')).to.include({ switchAt: 1000, half: 0 });
+      expect(updateRollout.stateOf('myapp')).to.include({ switchAt: 1001, half: 0 });
     });
 
     it('prepares once for two evaluations of the same update', async () => {
@@ -226,12 +227,25 @@ describe('updateRollout', () => {
       let finish;
       applyAppUpdate.withArgs('myapp').returns(new Promise((resolve) => { finish = resolve; }));
 
-      updateRollout.onBlock(1000);
       updateRollout.onBlock(1001);
+      updateRollout.onBlock(1002);
       await settle();
 
       expect(applyAppUpdate.getCalls().filter((call) => call.args.length === 1)).to.have.length(1);
       finish({ kind: 'switched' });
+    });
+
+    it('books its half\'s next slot, switching nothing, at a block past its slot', async () => {
+      applyAppUpdate.resolves({ kind: 'ready', changed: 1, gApp: false });
+      await updateRollout.evaluate('myapp');
+      const { switchAt, gap } = updateRollout.stateOf('myapp');
+      applyAppUpdate.resetHistory();
+
+      updateRollout.onBlock(switchAt + gap);
+      await settle();
+
+      sinon.assert.notCalled(applyAppUpdate);
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: switchAt + 2 * gap });
     });
 
     it('asks again later each time an update is declined, at most 64 blocks apart', async () => {
@@ -263,11 +277,13 @@ describe('updateRollout', () => {
       applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
       applyAppUpdate.withArgs('myapp').resolves({ kind: 'busy' });
       await updateRollout.evaluate('myapp');
+      height = 1001;
 
-      updateRollout.onBlock(1000);
+      updateRollout.onBlock(1001);
       await settle();
 
-      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: 1001 });
+      sinon.assert.calledWithExactly(applyAppUpdate, 'myapp');
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: 1002 });
     });
 
     it('prepares again after a switch that left the app out of date', async () => {
@@ -275,7 +291,7 @@ describe('updateRollout', () => {
       applyAppUpdate.withArgs('myapp').resolves({ kind: 'declined' });
       await updateRollout.evaluate('myapp');
 
-      updateRollout.onBlock(1000);
+      updateRollout.onBlock(1001);
       await settle();
 
       sinon.assert.calledTwice(applyAppUpdate.withArgs('myapp', { prepareOnly: true }));
