@@ -49,6 +49,7 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
+const appSwapPoolService = require('../../ZelBack/src/services/appLifecycle/appSwapPoolService');
 const fluxCaching = require('../../ZelBack/src/services/utils/cacheManager');
 
 // The operator stop lock as appsRuntimeState.operatorStopState answers it.
@@ -8103,6 +8104,7 @@ describe('advancedWorkflows tests', () => {
       let hardUninstallComponent;
       let installApplicationSoft;
       let replaceRow;
+      let reconcileSwapPool;
       let enqueue;
       let publish;
 
@@ -8123,6 +8125,7 @@ describe('advancedWorkflows tests', () => {
         registerAppLocally = sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
         installApplicationSoft = sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
         replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
+        reconcileSwapPool = sinon.stub(appSwapPoolService, 'reconcile').resolves();
         sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
         sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
         sinon.stub(registryManager, 'getApplicationSpecifications');
@@ -8331,6 +8334,26 @@ describe('advancedWorkflows tests', () => {
         await advancedWorkflows.reinstallOldApplications();
 
         expect(unrunnableSpecifications.reasonFor('myapp', 'olderhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
+      });
+
+      it('covers the swap of the components the new row names before any of them is installed', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledOnce(reconcileSwapPool);
+        sinon.assert.calledOnce(registerAppLocally);
+        sinon.assert.callOrder(replaceRow, reconcileSwapPool, registerAppLocally);
+      });
+
+      it('resizes the swap pool for an update that only drops a component', async () => {
+        update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(registerAppLocally);
+        sinon.assert.calledOnce(reconcileSwapPool);
+        sinon.assert.callOrder(replaceRow, reconcileSwapPool);
       });
 
       it('removes a component the update drops with its data, and leaves the one it keeps running', async () => {

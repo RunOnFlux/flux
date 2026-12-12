@@ -1862,6 +1862,21 @@ describe('dockerService tests', () => {
       expect(dockerStub.firstCall.args[0].HostConfig.NanoCPUs).to.equal(100000000);
     });
 
+    it('lets the container swap exactly the GB of swap its component paid for', async () => {
+      const nodeApp = {
+        ...baseNodeApp,
+        containerPorts: [],
+        ports: [],
+        version: 3,
+      };
+
+      await dockerService.appDockerCreate(nodeApp, appName, true);
+
+      const { Memory, MemorySwap } = dockerStub.firstCall.args[0].HostConfig;
+      expect(Memory).to.equal(1800 * 1024 * 1024);
+      expect(MemorySwap - Memory).to.equal(config.fluxapps.defaultSwap * 1000 * 1000 * 1000);
+    });
+
     // The link the door approved is the link the fetch requests. Read by
     // splitting on the marker, a second occurrence of it inside the query
     // truncates the URL, and the node then asks for something nothing

@@ -446,9 +446,14 @@ async function nodeKindShortfall(appSpecs) {
  * @param {object} appSpecs App specifications.
  * @param {object} [options]
  * @param {string} [options.replacing] Name of an installed app whose resources are not counted.
+ * @param {boolean} [options.newInstall] The app is not installed here. Defaults to
+ *   true when nothing is replaced. Only a new install is admitted against the swap
+ *   pool's disk beyond what is paid: an update or redeploy refused here removes
+ *   an app the node runs.
  * @returns {Promise<string|null>}
  */
 async function hwShortfall(appSpecs, options = {}) {
+  const newInstall = options.newInstall ?? !options.replacing;
   // appSpecs has hdd, cpu and ram assigned to correct tier
   const tier = await generalService.nodeTier();
   const resourcesLocked = await appsResources({ excludeApp: options.replacing });
@@ -464,7 +469,8 @@ async function hwShortfall(appSpecs, options = {}) {
     throw new Error('Unable to obtain the storage of this Flux Node from its benchmarks. Aborting.');
   }
   const useableSpaceOnNode = totalSpaceOnNode * 0.95 - config.lockedSystemResources.hdd - config.lockedSystemResources.extrahdd;
-  const hddLockedByApps = resourcesLocked.data.appsHddLocked;
+  const hddLockedByApps = resourcesLocked.data.appsHddLocked
+    + (newInstall ? resourcesLocked.data.swapPoolHddHeld || 0 : 0);
   const availableSpaceForApps = useableSpaceOnNode - hddLockedByApps;
   // bigger or equal so we have the 1 gb free...
   if (appHWrequirements.hdd > availableSpaceForApps) {
@@ -496,6 +502,7 @@ async function hwShortfall(appSpecs, options = {}) {
  * @param {object} appSpecs App specifications.
  * @param {object} [options]
  * @param {string} [options.replacing] Name of an installed app whose resources are not counted.
+ * @param {boolean} [options.newInstall] As hwShortfall.
  * @returns {boolean} True if all checks passed.
  */
 async function checkAppHWRequirements(appSpecs, options = {}) {
@@ -509,14 +516,16 @@ async function checkAppHWRequirements(appSpecs, options = {}) {
  * the app, as one step among admissions, so two apps cannot both be admitted into
  * room for one. The app's current row and reservation are left out of the check.
  * @param {object} appSpecs App specifications, decrypted.
+ * @param {object} [options]
+ * @param {boolean} [options.newInstall] The app is not installed here (hwShortfall).
  * @returns {Promise<void>} Rejects with the reason the app does not fit.
  */
-function admitApp(appSpecs) {
+function admitApp(appSpecs, { newInstall = false } = {}) {
   // eslint-disable-next-line global-require
   const resourceQueryService = require('../appQuery/resourceQueryService');
   return admissionControl.admit(
     appSpecs.name,
-    () => checkAppHWRequirements(appSpecs, { replacing: appSpecs.name }),
+    () => checkAppHWRequirements(appSpecs, { replacing: appSpecs.name, newInstall }),
     async () => resourceQueryService.appFootprint(appSpecs, await generalService.nodeTier()),
   );
 }

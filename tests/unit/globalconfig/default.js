@@ -341,6 +341,7 @@ module.exports = {
     imageReapPeriod: 720, // every day remove the images nothing wants
     hddFileSystemMinimum: 10, // right now 10, to be decreased to a minimum of 5GB of free space on hdd for docker with v8 specs activation
     defaultSwap: 2, // 2gb swap memory minimum, this is in gb
+    swapPoolMaxAreas: 24, // swap areas the kernel switches on at once (MAX_SWAPFILES of the Arcane kernels)
     applyMinimumPriceOn3Instances: 1691000, // after this block we use the min. usd price on prices per 3 instances.
     applyMinimumForExtraInstances: 1890000,
     minHashSyncPeers: 12,

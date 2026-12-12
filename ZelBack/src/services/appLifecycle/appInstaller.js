@@ -52,6 +52,7 @@ const volumeService = require('../utils/volumeService');
 const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
 const { Privilege, authOf } = require('../utils/privileges');
+const appSwapPoolService = require('./appSwapPoolService');
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -455,7 +456,7 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
     // Room on the node for the app, reserved until the operation holding it ends;
     // an install that no longer fits touches nothing.
     try {
-      await hwRequirements.admitApp(appSpecs);
+      await hwRequirements.admitApp(appSpecs, { newInstall: !isComponent });
     } catch (error) {
       const rStatus = messageHelper.createErrorMessage(error.message);
       log.error(rStatus);
@@ -514,6 +515,8 @@ async function attemptRegisterAppLocally(appSpecs, componentSpecs, res, sendRemo
         throw new Error(`CRITICAL: Failed to create database entry for ${appSpecifications.name}. Database insert returned undefined - likely duplicate key error or database failure. Aborting installation to prevent orphaned Docker containers.`);
       }
       log.info(`Database entry created for ${appSpecifications.name} BEFORE Docker container creation`);
+      // the swap pool covers every component the row names before any container exists
+      await appSwapPoolService.reconcile();
       // Installed from here: a peer deciding a cold-start seed waits on this node
       // until its monitor has measured what it holds.
       folderStates.installed(appSpecifications);

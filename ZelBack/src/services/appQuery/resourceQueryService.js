@@ -76,9 +76,14 @@ async function fluxUsage(req, res) {
  * of them means this node cannot account for itself. It does not leave the
  * process: the API halves publish the totals alone.
  *
+ * `componentsLocked` is the number of components counted, reservations included.
+ * Each reserves `config.fluxapps.defaultSwap` of disk for its swap, which the app
+ * swap pool provisions. `swapPoolHddHeld` (GB) is the pool's disk beyond that,
+ * which a new install is admitted against and an update is not.
+ *
  * @param {object} [options]
  * @param {string} [options.excludeApp] Name of an installed app left out of the totals.
- * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, unreadable}.
+ * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, componentsLocked, swapPoolHddHeld, unreadable}.
  *   Rejects with the original error when the installed apps cannot be read: a
  *   node that cannot count what it has committed has no totals to give.
  */
@@ -101,19 +106,29 @@ async function appsResources({ excludeApp } = {}) {
   let appsCpusLocked = 0;
   let appsRamLocked = 0;
   let appsHddLocked = 0;
-  const count = ({ cpu, ram, hdd }) => {
+  let componentsLocked = 0;
+  const count = ({
+    cpu, ram, hdd, components,
+  }) => {
     appsCpusLocked += cpu;
     appsRamLocked += ram;
     appsHddLocked += hdd;
+    componentsLocked += components;
   };
   // An app holding a reservation is counted by it, not by its row.
   const apps = Array.isArray(appsResult) ? appsResult : [];
   apps.filter((app) => !reservations.has(app.name)).forEach((app) => count(appFootprint(app, tier)));
   reservations.forEach(count);
+  // eslint-disable-next-line global-require
+  const appSwapPoolService = require('../appLifecycle/appSwapPoolService');
+  const paidSwapBytes = componentsLocked * config.fluxapps.defaultSwap * appSwapPoolService.GB;
+  const swapPoolHddHeld = appSwapPoolService.heldBeyondPaid(paidSwapBytes) / appSwapPoolService.GB;
   const appsUsage = {
     appsCpusLocked,
     appsRamLocked,
     appsHddLocked,
+    componentsLocked,
+    swapPoolHddHeld,
     unreadable: unreadable.map((app) => app.name),
   };
   return messageHelper.createDataMessage(appsUsage);
@@ -121,10 +136,11 @@ async function appsResources({ excludeApp } = {}) {
 
 /**
  * What an app takes of the node: its cpu cores, ram (MB) and disk (GB), with the
- * filesystem minimum and swap each component's volume carries.
+ * filesystem minimum and swap each component's volume carries, and how many
+ * components carry them.
  * @param {object} app App specification, decrypted.
  * @param {string|undefined} tier The node's tier; undefined counts untiered sizes.
- * @returns {{cpu: number, ram: number, hdd: number}}
+ * @returns {{cpu: number, ram: number, hdd: number, components: number}}
  */
 function appFootprint(app, tier) {
   const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
@@ -134,12 +150,15 @@ function appFootprint(app, tier) {
       cpu: serviceHelper.ensureNumber(tiered ? spec[`cpu${tier}`] || spec.cpu : spec.cpu) || 0,
       ram: serviceHelper.ensureNumber(tiered ? spec[`ram${tier}`] || spec.ram : spec.ram) || 0,
       hdd: (serviceHelper.ensureNumber(tiered ? spec[`hdd${tier}`] || spec.hdd : spec.hdd) || 0) + perVolume,
+      components: 1,
     };
   };
   if (app.version >= 4) {
     return app.compose.map(sized).reduce((sum, each) => ({
-      cpu: sum.cpu + each.cpu, ram: sum.ram + each.ram, hdd: sum.hdd + each.hdd,
-    }), { cpu: 0, ram: 0, hdd: 0 });
+      cpu: sum.cpu + each.cpu, ram: sum.ram + each.ram, hdd: sum.hdd + each.hdd, components: sum.components + each.components,
+    }), {
+      cpu: 0, ram: 0, hdd: 0, components: 0,
+    });
   }
   return sized(app);
 }
