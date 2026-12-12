@@ -165,6 +165,33 @@ function queryFieldsRead(modulePath, fnName) {
   return [...fields];
 }
 
+// A limit keys each request by its caller, as callerAddress reads it: req.ip. Every
+// request in these tests connects from 127.0.0.1, which every host has, and names the
+// caller it plays in CALLER_HEADER; asCaller, ahead of a route's chain, puts that where
+// the socket's address would be read, so the limits key it as they key a real caller.
+const CALLER_HEADER = 'x-test-caller';
+
+function asCaller(req, res, next) {
+  Object.defineProperty(req, 'ip', { value: req.headers[CALLER_HEADER], configurable: true });
+  next();
+}
+
+// A request as `from`. `answered` settles with its status; a request that could not be
+// made is recorded in `failures` and rejects `answered`, so it is never mistaken for one
+// the route held.
+function openAs(url, requestPath, from, failures) {
+  const req = http.get(`${url}${requestPath}`, { headers: { [CALLER_HEADER]: from } });
+  req.answered = new Promise((resolve, reject) => {
+    req.on('response', function readStatus(res) {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('error', reject);
+  });
+  req.answered.catch((error) => failures.push(error));
+  return req;
+}
+
 describe('route wiring', () => {
   let table;
 
@@ -384,13 +411,15 @@ describe('route wiring', () => {
     let server;
     let url;
     let held;
+    let failures;
 
     async function serveRoute(routePath) {
       const route = table.find((entry) => entry.path === routePath && entry.method === 'get');
       expect(route, `${routePath} is not registered as a GET`).to.not.equal(undefined);
       held = [];
+      failures = [];
       const app = express();
-      app.get(routePath, ...route.chain.slice(0, -1), function holdRequest(req, res) {
+      app.get(routePath, asCaller, ...route.chain.slice(0, -1), function holdRequest(req, res) {
         held.push(res);
       });
       server = http.createServer(app);
@@ -410,17 +439,9 @@ describe('route wiring', () => {
       clearCache();
     });
 
-    // `from` is the caller's address: any 127.0.0.x reaches the server on 127.0.0.1.
+    // `from` is the caller the request plays.
     function open(requestPath, from = '127.0.0.1') {
-      const req = http.get(`${url}${requestPath}`, { localAddress: from });
-      req.answered = new Promise((resolve) => {
-        req.on('response', function readStatus(res) {
-          res.resume();
-          resolve(res.statusCode);
-        });
-      });
-      req.on('error', () => {});
-      return req;
+      return openAs(url, requestPath, from, failures);
     }
 
     async function untilHeld(count) {
@@ -429,6 +450,7 @@ describe('route wiring', () => {
         // eslint-disable-next-line no-await-in-loop
         await new Promise((resolve) => { setTimeout(resolve, 5); });
       }
+      expect(failures, 'requests that could not be made').to.deep.equal([]);
       expect(held).to.have.lengthOf(count);
     }
 
