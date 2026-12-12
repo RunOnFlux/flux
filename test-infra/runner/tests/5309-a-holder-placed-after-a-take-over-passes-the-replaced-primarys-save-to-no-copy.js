@@ -122,8 +122,9 @@ describe('a holder placed after a take-over passes the replaced primary\'s save 
     await client(D).releaseCheckpoint(BEFORE_TAKE);
     const told = await client(D).waitForEvent('generation:joined', (d) => d.appName === appName && d.member === false, 240000, { afterId: lateFrom });
     expect(told.data.generation).to.deep.equal({ n: opened.data.generation.n, by: opened.data.generation.by });
-    await client(D).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: lateFrom });
+    await client(D).waitForEvent('copy:ready', (d) => d.appName === appName, 300000, { afterId: lateFrom });
     await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(D), 180000, { afterId: newFrom });
+    await client(D).waitForEvent('copy:reset', (d) => d.appName === appName, 180000, { afterId: lateFrom });
     await waitFor(async () => (await readPath(client(D), saved)) === null && (await readPath(client(D), `/mnt/appdata/flux-apps/${folder}/appdata/seed-data`)) !== null, {
       timeout: 240000, interval: 3000, label: 'the holder placed later holding the new primary\'s copy and not the save',
     });
@@ -139,8 +140,9 @@ describe('a holder placed after a take-over passes the replaced primary\'s save 
     await restoreSyncthing(fleet.env, B, [A]);
     cut = false;
     await client(B).releaseCheckpoint(BEFORE_TAKE);
-    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
+    await client(B).waitForEvent('copy:ready', (d) => d.appName === appName, 300000, { afterId: oldFrom });
     await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(B), 180000, { afterId: newFrom });
+    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 180000, { afterId: oldFrom });
     await waitFor(async () => (await readPath(client(B), saved)) === null, {
       timeout: 180000, interval: 3000, label: 'the save reverted on the replaced primary',
     });

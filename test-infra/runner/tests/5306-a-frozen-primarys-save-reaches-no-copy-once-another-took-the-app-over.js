@@ -108,13 +108,14 @@ describe('a frozen primary\'s save reaches no copy once another took the app ove
     expect(await readPath(client(C), onWake), 'the woken primary\'s save on the second standby').to.equal(null);
   });
 
-  it('is admitted only once it has reset its folder holding the generation, and then holds the new primary\'s copy', async function () {
+  it('is admitted once ready for the generation, empties its folder as it enters, and then holds the new primary\'s copy', async function () {
     this.timeout(400000);
 
-    const reset = await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
-    expect(reset.data.generation, 'reset holding the generation').to.deep.equal(idOf(opened.data.generation));
-    expect(await fleet.isUp(B), 'the woken primary running when it reset').to.equal(false);
+    const ready = await client(B).waitForEvent('copy:ready', (d) => d.appName === appName, 300000, { afterId: oldFrom });
+    expect(ready.data.generation, 'ready for the generation').to.deep.equal(idOf(opened.data.generation));
+    expect(await fleet.isUp(B), 'the woken primary running when it was ready').to.equal(false);
     const admitted = await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(B), 180000, { afterId: newFrom });
+    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 180000, { afterId: oldFrom });
     expect(admitted.data.generation).to.deep.equal(idOf(opened.data.generation));
     await waitFor(async () => (await readPath(client(B), onWake)) === null, {
       timeout: 180000, interval: 3000, label: 'the woken primary\'s own save reverted',
