@@ -28,6 +28,9 @@ function requestOverSocket(socketPath, options) {
   });
 }
 
+// Reads which source files the tree tracks.
+require('./realCommands').runsPrograms(__filename, ['git']);
+
 describe('apiSocket tests', () => {
   const before = process.env.FLUXOS_API_SOCKET;
 

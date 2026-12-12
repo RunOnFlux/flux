@@ -13,6 +13,9 @@ const { expect } = chai;
 
 const { sendFile } = require('../../ZelBack/src/services/utils/fileTransfer');
 
+// Builds a named pipe to refuse.
+require('./realCommands').runsPrograms(__filename, ['mkfifo']);
+
 describe('fileTransfer tests', () => {
   let directory;
   let res;

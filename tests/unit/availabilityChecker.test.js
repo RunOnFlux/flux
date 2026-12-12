@@ -1081,6 +1081,7 @@ describe('availabilityChecker tests', () => {
 
     it('should handle errors gracefully and retry', async () => {
       sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').throws(new Error('Service error'));
+      sinon.stub(fluxNetworkHelper, 'isFirewallActive').resolves(false);
 
       await availabilityChecker.checkMyAppsAvailability(
         mockInstalledAppsFn,

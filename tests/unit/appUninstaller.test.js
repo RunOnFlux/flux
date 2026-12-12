@@ -1085,6 +1085,8 @@ describe('appUninstaller tests', () => {
         seedMarks: new Map(),
       };
       return proxyquire('../../ZelBack/src/services/appLifecycle/appUninstaller', {
+        // A node's crontab with no jobs.
+        crontab: { load: (callback) => callback(null, { jobs: () => [], remove: () => {}, save: (done) => done?.() }) },
         './imageReaper': { reclaimImages: sinon.stub().resolves({ removed: 0, kept: 0, deferred: 0 }) },
         '../appManagement/appPlacements': appPlacementsStub,
         '../utils/globalState': globalStateStub,

@@ -5496,6 +5496,8 @@ describe('advancedWorkflows tests', () => {
       const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
       sinon.stub(serviceHelper, 'delay').resolves();
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      // syncthing's folders cannot be read unless a test says what they are
+      sinon.stub(syncthingService, 'getConfigFolders').rejects(new Error('syncthing is not asked in a unit test'));
       sinon.stub(registryManager, 'getApplicationGlobalSpecifications').resolves({
         version: 8,
         name: appname,
@@ -5713,7 +5715,7 @@ describe('advancedWorkflows tests', () => {
         status: { isSynced: true, syncPercentage: 100, inSyncBytes: 1000, globalBytes: 1000 },
         reason: 'ok',
       });
-      const folders = sinon.stub(syncthingService, 'getConfigFolders').resolves([{ id: folderId, path: `${appsFolder}${folderId}`, type: 'sendreceive', paused: true }]);
+      const folders = syncthingService.getConfigFolders.resolves([{ id: folderId, path: `${appsFolder}${folderId}`, type: 'sendreceive', paused: true }]);
 
       const result = await advancedWorkflows.appendBackupTask(backupReq(), makeRes());
 
@@ -7679,6 +7681,7 @@ describe('advancedWorkflows tests', () => {
     // failure, whatever the installer wrote before it.
     it('does not end a failed hard redeploy on the teardown\'s success message', async () => {
       sinon.stub(appInstaller, 'checkAppRequirements').resolves();
+      sinon.stub(appUninstaller, 'hardUninstallComponent').resolves();
       sinon.stub(appInstaller, 'registerAppLocally').callsFake(async (spec, component, response) => {
         if (response) {
           response.write(serviceHelper.ensureString(
@@ -8553,6 +8556,7 @@ describe('advancedWorkflows tests', () => {
       it('lets the pass go on to the next app when its rebuild does not complete', async () => {
         const rebuildApp = sinon.stub(appRebuild, 'rebuildApp').resolves('failed');
         const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+        sinon.stub(appInstaller, 'installApplicationSoft').resolves();
         sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
         const other = { ...installedApp, name: 'otherapp' };
         // a query by name answers that app, as the database does

@@ -722,6 +722,8 @@ describe('dockerService tests', () => {
       const remove = sinon.stub(networkProto, 'remove').resolves();
       sinon.stub(Dockerode.prototype, 'listNetworks').resolves(listing('fluxDockerNetwork_gone'));
       answerReads(() => ({ Name: 'fluxDockerNetwork_gone', Containers: {} }));
+      // the container firewall applied afresh once the network has gone
+      sinon.stub(fluxNetworkHelper, 'applyContainerEgressRules').resolves(true);
 
       const reclaimed = await dockerService.reclaimAppNetworks(new Set());
 

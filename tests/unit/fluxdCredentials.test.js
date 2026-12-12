@@ -12,6 +12,9 @@ const fluxdCredentials = require('../../ZelBack/src/services/daemonService/fluxd
 chai.use(chaiAsPromised);
 const { expect } = chai;
 
+// Builds a named pipe to refuse.
+require('./realCommands').runsPrograms(__filename, ['mkfifo']);
+
 describe('fluxdCredentials tests', () => {
   let dir;
 
