@@ -3769,10 +3769,20 @@ async function nodeFirewallRules() {
   const apiPort = publicPorts.getApiPort();
   const ports = [apiPort, +apiPort - 1, +apiPort + 1, +apiPort + 2, 80, 443, config.daemon.port, ...config.server.allowedPorts];
   const rules = [['delete', 'allow', 'in', 'proto', 'udp', 'to', 'any', 'port', '53']];
-  // this should also be limit, but existing nodes use allow (needs to be updated)
-  if (isArcane) rules.push(['prepend', 'allow', 'to', 'any', 'app', 'FluxadmSSH']);
-  // the OpenSSH profile exists only where openssh-server is installed
-  rules.push(['prepend', 'limit', 'to', 'any', 'app', 'OpenSSH']);
+  if (isArcane) {
+    // the image's fail2ban jail bans repeated failed logins on both SSH ports. ufw takes a rule
+    // with the match of one it holds as that rule: the prepend adds OpenSSH's allow where there is
+    // no OpenSSH rule, and the allow turns the image's limit into an allow where it stands.
+    rules.push(
+      ['prepend', 'allow', 'to', 'any', 'app', 'FluxadmSSH'],
+      ['prepend', 'allow', 'to', 'any', 'app', 'OpenSSH'],
+      ['allow', 'to', 'any', 'app', 'OpenSSH'],
+    );
+  } else {
+    // keeps SSH reachable whatever else removed its rule; the OpenSSH profile exists only where
+    // openssh-server is installed
+    rules.push(['prepend', 'limit', 'to', 'any', 'app', 'OpenSSH']);
+  }
 
   const { stdout: routes } = await serviceHelper.runCommand('ip', { logError: false, params: ['route'] });
   const routerIP = serviceHelper.ensureString(routes).split('\n')[0].trim().split(/\s+/)[2] || '';
@@ -4021,17 +4031,25 @@ async function applyContainerEgressRules(bridges) {
 // Re-exported here for backward compatibility.
 
 /**
- * Allow Node to bind to privileged without sudo
+ * Lets FluxOS bind an app's port below 1024 for the app's port tests, on a legacy
+ * node, where it runs as the operator's account. On ArcaneOS FluxOS runs as root,
+ * which binds any port, and a file capability on the image's node would be written
+ * to the overlay and hide later images' node.
  */
 async function allowNodeToBindPrivilegedPorts() {
-  // Behind the front proxy FluxOS binds no port.
-  if (socketPath()) return;
+  if (isArcane || socketPath()) {
+    fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'skipped' });
+    return;
+  }
   try {
     const cmdAsync = util.promisify(nodecmd.run);
     const exec = "sudo setcap 'cap_net_bind_service=+ep' `which node`";
     await cmdAsync(exec);
+    log.info('Node allowed to bind privileged ports');
+    fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'set' });
   } catch (error) {
     log.error(error);
+    fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'failed' });
   }
 }
 

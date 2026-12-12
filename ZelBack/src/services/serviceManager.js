@@ -643,7 +643,6 @@ async function startFluxFunctions() {
     log.info('App Spawner initialized');
 
     fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
-    log.info('Node allowed to bind privileged ports');
     fluxCommunication.keepConnectionsAlive();
     log.info('Connections polling prepared');
     fluxNetworkHelper.initClockOffsetCache();

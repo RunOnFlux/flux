@@ -1887,7 +1887,8 @@ describe('checkInstallingAppPortAvailable decides on every way of running out', 
 
     const result = await withPeers([UNREACHABLE, UNREACHABLE, UNREACHABLE, UNREACHABLE, UNREACHABLE]);
 
-    expect(result).to.deep.equal({ ok: false, reason: 'error' });
+    expect(result).to.include({ ok: false, reason: 'error' });
+    expect(result.error).to.match(/^Failed to create map UPNP port: /);
     sinon.assert.notCalled(axios.post);
     sinon.assert.calledWith(removeMapping, port, 'Flux_App_web');
   });
@@ -2132,6 +2133,21 @@ describe('checkInstallingAppPortAvailable decides on every way of running out', 
     expect(fluxNetworkHelper.getUdpReachability()).to.deep.equal({ reachable: false, port, peers: ['10.0.0.1', '10.0.0.2'] });
   });
 
+  it('names why it could not listen on a port, and asks no peer', async () => {
+    fluxHttpTestServer.FluxHttpTestServer.restore();
+    sinon.stub(fluxHttpTestServer, 'FluxHttpTestServer').callsFake(() => {
+      const server = new EventEmitter();
+      server.listen = () => { setImmediate(() => server.emit('error', new Error(`listen EACCES: permission denied 0.0.0.0:${port}`))); return server; };
+      server.close = (callback) => { if (callback) setImmediate(callback); return server; };
+      return server;
+    });
+
+    const result = await withPeers([answering('ours')]);
+
+    expect(result).to.deep.equal({ ok: false, reason: 'error', error: `listen EACCES: permission denied 0.0.0.0:${port}` });
+    sinon.assert.notCalled(axios.post);
+  });
+
   it('closes its UDP test servers when the test fails', async () => {
     fluxNetworkHelper.getLocalSocketAddress.resolves('1.2.3.4:16127');
     fluxUdpTestServer.FluxUdpTestServer.callsFake(() => {
@@ -2142,7 +2158,7 @@ describe('checkInstallingAppPortAvailable decides on every way of running out', 
 
     const result = await withPeers([answering('ours')]);
 
-    expect(result).to.deep.equal({ ok: false, reason: 'error' });
+    expect(result).to.deep.equal({ ok: false, reason: 'error', error: 'EADDRINUSE' });
     sinon.assert.calledOnce(udpServers[0].close);
   });
 
@@ -2175,7 +2191,7 @@ describe('checkInstallingAppPortAvailable decides on every way of running out', 
 
       const result = await withPeers([UNREACHABLE]);
 
-      expect(result).to.deep.equal({ ok: false, reason: 'error' });
+      expect(result).to.deep.equal({ ok: false, reason: 'error', error: 'EADDRINUSE' });
     });
 
     it('tests nothing on a port another installation holds, and says which port', async () => {

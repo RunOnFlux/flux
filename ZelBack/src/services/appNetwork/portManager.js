@@ -1676,7 +1676,7 @@ async function checkInstallingAppPortAvailable(portsToTest = [], appName = '', {
       })),
     );
     log.error(error);
-    return { ok: false, reason: 'error' };
+    return { ok: false, reason: 'error', error: String(error?.message ?? error) };
   } finally {
     portClaims.release(portClaim);
   }

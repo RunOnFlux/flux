@@ -4065,6 +4065,31 @@ describe('fluxNetworkHelper tests', () => {
       expect(appliedRules()).to.deep.include(['allow', 'from', '172.23.0.0/16', 'proto', 'tcp', 'to', '169.254.43.43/32', 'port', '16102']);
     });
 
+    it('on ArcaneOS allows both SSH ports, turning the OpenSSH limit into an allow', async () => {
+      process.env.FLUXOS_PATH = '/usr/lib/fluxos';
+      let arcaneHelper;
+      try {
+        arcaneHelper = proxyquire('../../ZelBack/src/services/fluxNetworkHelper', {});
+      } finally {
+        delete process.env.FLUXOS_PATH;
+      }
+      firewallEnabled(true);
+      answered({ removed: 0, applied: true });
+
+      await arcaneHelper.adjustFirewall();
+
+      expect(appliedRules().slice(0, 4)).to.deep.equal([
+        ['delete', 'allow', 'in', 'proto', 'udp', 'to', 'any', 'port', '53'],
+        ['prepend', 'allow', 'to', 'any', 'app', 'FluxadmSSH'],
+        ['prepend', 'allow', 'to', 'any', 'app', 'OpenSSH'],
+        ['allow', 'to', 'any', 'app', 'OpenSSH'],
+      ]);
+      expect(appliedRules()).to.not.deep.include(['prepend', 'limit', 'to', 'any', 'app', 'OpenSSH']);
+      expect(appliedRules().filter(([verb]) => verb === 'delete'), 'no rule of SSH is deleted').to.deep.equal([
+        ['delete', 'allow', 'in', 'proto', 'udp', 'to', 'any', 'port', '53'],
+      ]);
+    });
+
     it('opens the network\'s daemon port', async () => {
       const labHelper = proxyquire('../../ZelBack/src/services/fluxNetworkHelper', {
         config: configWith({ daemon: { port: networks.labnet.daemon.port } }),
@@ -5053,6 +5078,41 @@ describe('fluxNetworkHelper tests', () => {
       await fluxNetworkHelper.addFluxNodeServiceIpToLoopback();
 
       sinon.assert.calledOnceWithMatch(run, 'sudo ip addr add 169.254.43.43/32 dev lo');
+    });
+  });
+
+  describe('allowNodeToBindPrivilegedPorts tests', () => {
+    const nodecmd = require('node-cmd');
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('gives node the capability on a legacy node', async () => {
+      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+      const infoSpy = sinon.spy(log, 'info');
+
+      await fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
+
+      sinon.assert.calledOnceWithMatch(run, "sudo setcap 'cap_net_bind_service=+ep' `which node`");
+      sinon.assert.calledWith(infoSpy, 'Node allowed to bind privileged ports');
+    });
+
+    it('sets no file capability on ArcaneOS', async () => {
+      process.env.FLUXOS_PATH = '/usr/lib/fluxos';
+      let arcaneHelper;
+      try {
+        arcaneHelper = proxyquire('../../ZelBack/src/services/fluxNetworkHelper', {});
+      } finally {
+        delete process.env.FLUXOS_PATH;
+      }
+      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+      const infoSpy = sinon.spy(log, 'info');
+
+      await arcaneHelper.allowNodeToBindPrivilegedPorts();
+
+      sinon.assert.notCalled(run);
+      sinon.assert.neverCalledWith(infoSpy, 'Node allowed to bind privileged ports');
     });
   });
 });
