@@ -27,6 +27,8 @@ const resourceQueryService = require('../appQuery/resourceQueryService');
 const POOL_DIR = '/dat/app-swap';
 const GIB = 1024 * 1024 * 1024;
 const CHUNK_NAME = /^chunk-\d+\.swap$/;
+// A chunk being made, renamed to its chunk name once it is a formatted swap file.
+const PARTIAL_NAME = /^chunk-\d+\.swap\.part$/;
 
 // Chunks match the per-component reservation until there are SMALL_CHUNKS of
 // them, then LARGE_CHUNK_GB each. MAX_CHUNKS stays under the kernel's 32 swap
@@ -79,16 +81,33 @@ async function rootCmd(cmd, params) {
   return res;
 }
 
-async function listChunks() {
-  let entries;
+async function readPool() {
   try {
-    entries = await fs.readdir(POOL_DIR);
+    return await fs.readdir(POOL_DIR);
   } catch (error) {
     // Only a missing directory is an empty pool: read as empty, an unreadable one
     // would be grown with names its active chunks already hold.
     if (error.code === 'ENOENT') return [];
     throw error;
   }
+}
+
+/**
+ * Reconciles run one at a time, so a partial chunk found here was left by a
+ * FluxOS that stopped while making it.
+ */
+async function removePartialChunks() {
+  const partials = (await readPool()).filter((n) => PARTIAL_NAME.test(n));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of partials) {
+    // eslint-disable-next-line no-await-in-loop
+    await rootCmd('rm', ['-f', path.join(POOL_DIR, name)]);
+    log.info(`appSwapPool - removed ${name}, left part made`);
+  }
+}
+
+async function listChunks() {
+  const entries = await readPool();
   const chunks = [];
   // eslint-disable-next-line no-restricted-syntax
   for (const name of entries.filter((n) => CHUNK_NAME.test(n))) {
@@ -124,17 +143,19 @@ function nextChunkGb(count) {
 }
 
 /**
- * A chunk is only left on disk once it is a formatted swap file: a failed step
- * removes it, so a chunk that is listed always counts as capacity.
+ * A chunk is made under a partial name and takes its chunk name only once it is
+ * a formatted swap file, so a chunk that is listed always counts as capacity.
  */
 async function addChunk(name, sizeGb) {
   const fullPath = path.join(POOL_DIR, name);
+  const partialPath = `${fullPath}.part`;
   try {
-    await rootCmd('fallocate', ['-l', `${sizeGb}G`, fullPath]);
-    await rootCmd('chmod', ['600', fullPath]);
-    await rootCmd('mkswap', [fullPath]);
+    await rootCmd('fallocate', ['-l', `${sizeGb}G`, partialPath]);
+    await rootCmd('chmod', ['600', partialPath]);
+    await rootCmd('mkswap', [partialPath]);
+    await rootCmd('mv', ['-T', partialPath, fullPath]);
   } catch (error) {
-    await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-f', fullPath], logError: false });
+    await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-f', partialPath], logError: false });
     throw error;
   }
   return { name, fullPath, sizeGb };
@@ -183,6 +204,7 @@ async function doReconcile() {
 
   await rootCmd('mkdir', ['-p', POOL_DIR]);
   await rootCmd('chmod', ['700', POOL_DIR]);
+  await removePartialChunks();
 
   const { needGb, complete } = await computeNeed();
 

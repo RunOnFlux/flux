@@ -151,11 +151,14 @@ describe('appSwapPoolService tests', () => {
 
       const fallocate = calls(runCommand, 'fallocate');
       expect(fallocate.map((c) => c.args[1].params)).to.deep.equal([
-        ['-l', `${SWAP}G`, `${POOL_DIR}/chunk-0000.swap`],
-        ['-l', `${SWAP}G`, `${POOL_DIR}/chunk-0001.swap`],
-        ['-l', `${SWAP}G`, `${POOL_DIR}/chunk-0002.swap`],
+        ['-l', `${SWAP}G`, `${POOL_DIR}/chunk-0000.swap.part`],
+        ['-l', `${SWAP}G`, `${POOL_DIR}/chunk-0001.swap.part`],
+        ['-l', `${SWAP}G`, `${POOL_DIR}/chunk-0002.swap.part`],
       ]);
       expect(calls(runCommand, 'mkswap')).to.have.length(3);
+      expect(calls(runCommand, 'mv').map((c) => c.args[1].params)).to.deep.equal([0, 1, 2].map((i) => (
+        ['-T', `${POOL_DIR}/chunk-000${i}.swap.part`, `${POOL_DIR}/chunk-000${i}.swap`])));
+      expect(calls(runCommand, 'mkswap')[0].calledBefore(calls(runCommand, 'mv')[0]), 'formatted before it is named').to.equal(true);
       expect(swapons(runCommand).map((c) => c.args[1].params[0])).to.deep.equal([
         `${POOL_DIR}/chunk-0000.swap`, `${POOL_DIR}/chunk-0001.swap`, `${POOL_DIR}/chunk-0002.swap`,
       ]);
@@ -169,7 +172,7 @@ describe('appSwapPoolService tests', () => {
 
       await appSwapPoolService.doReconcile();
 
-      expect(calls(runCommand, 'fallocate').map((c) => c.args[1].params[2])).to.deep.equal([`${POOL_DIR}/chunk-0000.swap`]);
+      expect(calls(runCommand, 'fallocate').map((c) => c.args[1].params[2])).to.deep.equal([`${POOL_DIR}/chunk-0000.swap.part`]);
     });
 
     it('creates no chunk when the pool directory cannot be read', async () => {
@@ -227,8 +230,22 @@ describe('appSwapPoolService tests', () => {
       await appSwapPoolService.doReconcile().catch(() => {});
 
       const rm = calls(runCommand, 'rm');
-      expect(rm.map((c) => c.args[1].params)).to.deep.equal([['-f', `${POOL_DIR}/chunk-0000.swap`]]);
+      expect(rm.map((c) => c.args[1].params)).to.deep.equal([['-f', `${POOL_DIR}/chunk-0000.swap.part`]]);
+      expect(calls(runCommand, 'mv')).to.have.length(0);
       expect(swapons(runCommand)).to.have.length(0);
+    });
+
+    it('removes a chunk left part made by a FluxOS that stopped, before counting the pool', async () => {
+      installed(1);
+      sinon.stub(fs, 'readdir').resolves(['chunk-0000.swap.part']);
+      const runCommand = commands(hostIs());
+
+      await appSwapPoolService.doReconcile();
+
+      const rm = calls(runCommand, 'rm');
+      expect(rm.map((c) => c.args[1].params)).to.deep.equal([['-f', `${POOL_DIR}/chunk-0000.swap.part`]]);
+      expect(swapons(runCommand).map((c) => c.args[1].params[0])).to.deep.equal([`${POOL_DIR}/chunk-0000.swap`]);
+      expect(rm[0].calledBefore(calls(runCommand, 'fallocate')[0]), 'the partial chunk removed first').to.equal(true);
     });
 
     it('shrinks to the need, smallest chunks first, switching each off before deleting it', async () => {
