@@ -123,6 +123,12 @@ describe('a returning node waits paused until its role is decided', function () 
   };
   // FluxOS's event on node i after `afterId`, matching `match`.
   const fluxEvent = (i, name, match, afterId, timeout = 300000) => client(i).waitForEvent(name, match, timeout, { afterId });
+  // A copy emptied as it entered a generation pulls the primary's again before
+  // its election goes past readiness: a test that stops the primary waits for it.
+  const pulledAgain = async (i) => {
+    const emptied = client(i).getEventBuffer().filter((e) => e.event === 'copy:reset' && e.data?.appName === appName).pop();
+    if (emptied) await fluxEvent(i, 'syncthing:folderReady', (d) => d.folder === folder, emptied.id);
+  };
   const becamePrimary = (i, afterId, timeout) => fluxEvent(i, 'primaryRole:changed',
     (d) => d.identifier === identifier && d.to === 'primary', afterId, timeout);
   // What a returning primary does with what it wrote while away: it discards it
@@ -647,6 +653,7 @@ describe('a returning node waits paused until its role is decided', function () 
       });
       [primary] = await runners();
       [other] = HOLDERS.filter((i) => i !== primary);
+      await pulledAgain(other);
 
       // The other holder's election is held while the primary is down, so it
       // cannot take the component over before the primary is back to answer.
@@ -704,6 +711,7 @@ describe('a returning node waits paused until its role is decided', function () 
       });
       [primary] = await runners();
       [other] = HOLDERS.filter((i) => i !== primary);
+      await pulledAgain(other);
       const readAsEmptyFrom = await client(other).getDecisionCount('masterSlave:decision', identifier, 'peerOutOfService');
 
       const otherMark = client(other).getLastEventId();
