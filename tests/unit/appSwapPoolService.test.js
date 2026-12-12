@@ -330,9 +330,10 @@ describe('appSwapPoolService tests', () => {
       installed((2 * big) / COMPONENT + 1);
       const { runCommand } = host({ files: [big, big], others: MAX_AREAS - 3 });
 
-      await appSwapPoolService.doReconcile();
+      const outcome = await appSwapPoolService.doReconcile();
 
       expect(calls(runCommand, 'fallocate')).to.have.length(0);
+      expect(outcome.short).to.equal('merging would hold more than the system reserve');
     });
 
     it('gives back the chunks that fit the surplus, largest first, each switched off before it is deleted', async () => {
