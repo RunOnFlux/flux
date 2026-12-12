@@ -58,6 +58,7 @@ const {
 } = require('../appMonitoring/peerComponent');
 const syncthingFolderStateMachine = require('../appMonitoring/syncthingFolderStateMachine');
 const strandedIndex = require('../appMonitoring/strandedIndex');
+const emptyFolderProof = require('../appMonitoring/emptyFolderProof');
 const syncthingServiceModule = require('../syncthingService');
 const registryManagerModule = require('../appDatabase/registryManager');
 const { getContainerDataFlags, requiresSyncing } = require('../appMonitoring/syncthingMonitorHelpers');
@@ -2484,11 +2485,15 @@ async function appendBackupTask(req, res) {
         // but the reason given has to be the one that actually happened.
         incomplete.push(`${componentName}: syncthing did not answer - sync state could not be determined`);
       } else if (syncStatus.globalBytes === 0) {
-        // With nothing in the global index there is nothing to be a fraction
-        // of, and the percentage defaults to 100 - which would tell an operator
-        // the copy is complete in the same breath as refusing it. isSynced is
-        // already false here for the same reason; only the wording was wrong.
-        incomplete.push(`${componentName}: nothing in the sync index yet - cannot confirm this copy holds the data`);
+        // An empty index is a whole copy only when it is every sharing node's index.
+        // eslint-disable-next-line no-await-in-loop
+        const empty = await emptyFolderProof.emptyOnEveryNode(folderId, appname);
+        fluxEventBus.publish('backup:emptyFolder', {
+          appName: appname, component: componentName, folderId, code: empty.code, reason: empty.reason,
+        });
+        if (empty.code !== emptyFolderProof.EmptyFolderCode.EMPTY_EVERYWHERE) {
+          incomplete.push(`${componentName}: nothing in the sync index yet - cannot confirm this copy holds the data (${empty.reason})`);
+        }
       } else if (!syncStatus.isSynced) {
         incomplete.push(`${componentName}: ${syncStatus.syncPercentage.toFixed(2)}% synced (${syncStatus.inSyncBytes}/${syncStatus.globalBytes} bytes)`);
       }
