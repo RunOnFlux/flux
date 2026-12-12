@@ -228,7 +228,7 @@ async function openingHere(appName, localSocketAddr) {
  * Once it does, the generation is this node's to start on. A generation once
  * opened is never given up: each election pass goes on with it until it starts,
  * or until a newer one replaces it. A node its own generation leaves out opens one
- * only once it has reset holding it.
+ * only once it has reset holding it, and while no member of it answers holding it.
  * @param {string} appName
  * @param {Array<{identifier: string, appId: string}>} members Every g: component of the app.
  * @param {string[]} freed The holders counted free by their silence.
@@ -242,9 +242,17 @@ async function openGeneration(appName, members, freed, localSocketAddr) {
     generation = await locked(appName, async () => {
       const held = await appsRuntimeState.generationOf(appName);
       if (held?.opening && socketAddressesMatch(held.by, own)) return held;
-      if (held && !admits(held, own) && compare(await appsRuntimeState.resetGenerationOf(appName), held) !== 0) {
-        log.info(`folderGeneration - ${appName}: not taking it over, generation ${held.n} of ${held.by} leaves this node out and it has not reset since`);
-        return null;
+      if (held && !admits(held, own)) {
+        if (compare(await appsRuntimeState.resetGenerationOf(appName), held) !== 0) {
+          log.info(`folderGeneration - ${appName}: not taking it over, generation ${held.n} of ${held.by} leaves this node out and it has not reset since`);
+          return null;
+        }
+        // A member holds the generation's data and shares it; this copy holds none.
+        const answers = await Promise.all(held.members.filter((member) => !socketAddressesMatch(member, own)).map((member) => heldOn(member)));
+        if (answers.some((answer) => compare(answer?.generation?.[appName] ?? null, held) === 0)) {
+          log.info(`folderGeneration - ${appName}: not taking it over, a member of generation ${held.n} answers holding it`);
+          return null;
+        }
       }
       if (!(await caughtUp(members))) {
         log.info(`folderGeneration - ${appName}: not taking it over yet, this copy has not pulled everything announced to it`);
