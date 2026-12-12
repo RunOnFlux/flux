@@ -36,7 +36,9 @@
 // generation as another, with no holder joined to it, gives way to it when that one
 // orders after it, and one this node opened and never started gives way to a
 // take-over opened from it; one that meets a member of a newer started generation
-// gives its own up and takes that generation, outside it.
+// gives its own up and takes that generation, outside it. One that meets a member
+// of the generation it opened from running the app gives its own up and goes back
+// to that generation, and so does every holder that joined it.
 
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -320,10 +322,18 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
       peer: holder,
       joined,
       answered,
+      refused: answered ? asked.answer?.refused : undefined,
       theirs: answered && !joined ? (asked.answer?.generation ?? null) : null,
       sequences: joined ? asked.answer.sequences : null,
     };
   }));
+
+  // A member of the generation it was opened from runs the app: the world it
+  // replaces is alive.
+  const runner = answers.find(({
+    peer, answered, joined, theirs, refused,
+  }) => answered && !joined && refused === 'running' && compare(theirs, previous) === 0 && (!theirs || admits(theirs, peer)));
+  if (runner) return giveWay(appName, members, generation, runner.peer);
 
   const newer = answers.find(({ answered, joined, theirs }) => answered && !joined && theirs
     && compare(theirs, previous) > 0 && compare(theirs, generation) !== 0);
@@ -391,6 +401,33 @@ async function openGeneration(appName, members, freed, localSocketAddr, { decisi
   }
   fluxEventBus.publish('generation:started', { appName, generation: { n: generation.n, by: generation.by, members: generation.members } });
   return true;
+}
+
+// Gives up a take-over not started for the generation it was opened from, a member
+// of which runs the app, and tells every holder that joined it to go back.
+async function giveWay(appName, members, opened, peer) {
+  const { previous, previousMembers = null } = opened.opening;
+  const back = previous ? { ...previous, members: [...(previousMembers ?? [])] } : null;
+  let joined = [];
+  try {
+    joined = await locked(appName, async () => {
+      const held = await appsRuntimeState.generationOf(appName);
+      if (compare(held, opened) !== 0 || !held.opening) return null;
+      await setMembers(appName, members, back);
+      if (back) await shareOnlyWith(members, back.members);
+      return held.members.filter((member) => !socketAddressesMatch(member, opened.by));
+    });
+  } catch (error) {
+    log.error(`folderGeneration - ${appName}: generation ${opened.n} could not be given up: ${error.message}`);
+    return false;
+  }
+  if (!joined) return false;
+  log.warn(`folderGeneration - ${appName}: gave up generation ${opened.n}, which it never started on, for generation ${previous?.n ?? 0} that ${peer} runs`);
+  fluxEventBus.publish('generation:gaveWay', { appName, generation: idOf(opened), to: idOf(back) });
+  await Promise.all(joined.map((member) => askHolder(member, {
+    folder: members[0].appId, generation: back, givenUp: idOf(opened),
+  }, opened.by)));
+  return false;
 }
 
 // Whether a member of the given generation, other than this node, answers holding it.
@@ -585,6 +622,13 @@ function readGeneration(body) {
   return { n: generation.n, by: normalizeSocketAddress(generation.by) ?? generation.by, members: generation.members.map(normalizeSocketAddress) };
 }
 
+function readGivenUp(body) {
+  const { givenUp } = body;
+  if (givenUp === null || givenUp === undefined) return null;
+  if (!Number.isInteger(givenUp.n) || typeof givenUp.by !== 'string') throw new Error('givenUp must be { n, by }');
+  return { n: givenUp.n, by: normalizeSocketAddress(givenUp.by) ?? givenUp.by };
+}
+
 function readPrevious(body) {
   const { previous } = body;
   if (previous === null || previous === undefined) return null;
@@ -621,6 +665,27 @@ function refusal(held, refused) {
 }
 
 /**
+ * Goes back to the generation a take-over this node joined was opened from, once
+ * its opener gave it up, while this node holds that take-over's generation and
+ * runs nothing.
+ * @param {object} app { appName, members }
+ * @param {object|null} held
+ * @param {object|null} back The generation the take-over was opened from.
+ * @param {{n: number, by: string}} givenUp The take-over's generation.
+ * @returns {Promise<object>} The answer.
+ */
+async function goBack(app, held, back, givenUp) {
+  const { appName, members } = app;
+  if (compare(held, givenUp) !== 0) return refusal(held, 'another generation');
+  if (await runsAny(members)) return refusal(held, 'running');
+  await setMembers(appName, members, back);
+  if (back) await shareOnlyWith(members, back.members);
+  log.info(`folderGeneration - ${appName}: generation ${givenUp.n} of ${givenUp.by} was given up; back in generation ${back?.n ?? 0}`);
+  fluxEventBus.publish('generation:gaveWay', { appName, generation: idOf(givenUp), to: idOf(back) });
+  return { generation: idOf(back), joined: true };
+}
+
+/**
  * Takes a generation another holder hands this node, when it is newer than the
  * one held or is the held one's list. A copy outside the generation it held is
  * emptied as it enters the offered one.
@@ -629,9 +694,10 @@ function refusal(held, refused) {
  * @param {string} own This node's socket address.
  * @returns {Promise<object>} The answer.
  */
-async function take(app, offered, own, { previous } = {}) {
+async function take(app, offered, own, { previous, givenUp } = {}) {
   const { appName, members } = app;
   const held = await appsRuntimeState.generationOf(appName);
+  if (givenUp) return goBack(app, held, offered, givenUp);
   const order = compare(offered, held);
   const named = admits(offered, own);
   if (order < 0) return refusal(held, 'older');
@@ -675,8 +741,9 @@ async function take(app, offered, own, { previous } = {}) {
 /**
  * POST /apps/foldergeneration: another holder of the app hands this node a
  * generation of the app's folders - to join a take-over, to admit it, to give
- * it the list, or to tell it that it is outside. The answer is signed for the
- * asker's challenge.
+ * it the list, to tell it that it is outside, or, with `givenUp`, to send it back
+ * to the generation a take-over it joined was opened from. The answer is signed
+ * for the asker's challenge.
  * @param {object} req
  * @param {object} res
  * @returns {Promise<object>}
@@ -685,7 +752,8 @@ async function folderGeneration(req, res) {
   try {
     const body = serviceHelper.ensureObject(req?.body) || {};
     if (typeof body.folder !== 'string') throw new Error('folder is required');
-    const offered = readGeneration(body);
+    const givenUp = readGivenUp(body);
+    const offered = givenUp && (body.generation === null || body.generation === undefined) ? null : readGeneration(body);
     const app = appOfFolder(body.folder);
     if (!app) throw new Error(`no g: app here holds ${body.folder}`);
     const seal = peerIdentityService.answerSealer(peerIdentityService.AnswerPurpose.FOLDER_GENERATION, body, nodeCallerOf(req)?.collateral);
@@ -693,7 +761,7 @@ async function folderGeneration(req, res) {
     const { getLocalSocketAddress } = require('../fluxNetworkHelper');
     const own = normalizeSocketAddress(await getLocalSocketAddress());
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GENERATION_BEFORE_TAKE, app.appName);
-    const answer = await locked(app.appName, () => take(app, offered, own, { previous: readPrevious(body) }));
+    const answer = await locked(app.appName, () => take(app, offered, own, { previous: readPrevious(body), givenUp }));
     return res.json(messageHelper.createDataMessage(await seal({ folder: body.folder, ...answer })));
   } catch (error) {
     log.error(error);
