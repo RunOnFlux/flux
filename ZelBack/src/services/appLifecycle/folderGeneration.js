@@ -41,6 +41,8 @@ const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const { signedPeerRequest } = require('../appMonitoring/peerFolderLiveness');
 const { nodeCallerOf } = require('../utils/privileges');
 const { normalizeSocketAddress, socketAddressesMatch } = require('../utils/socketAddressUtils');
+const { appsFolder } = require('../utils/appConstants');
+const { isSyncedRootName } = require('../appSystem/volumeReservedNames');
 const primaryRole = require('./primaryRole');
 
 const ASK_TIMEOUT_MS = 10000;
@@ -104,21 +106,46 @@ async function shareOnlyWith(members, peers) {
   }));
 }
 
+// Removes every entry at the root of a component's volume that syncthing syncs:
+// what the spec keeps off the network, and syncthing's own files, stay.
+async function dropSyncedData(appId, unsyncedSubdirs = []) {
+  const root = `${appsFolder}${appId}`;
+  const listed = await serviceHelper.runCommand('find', {
+    runAsRoot: true, params: [root, '-mindepth', '1', '-maxdepth', '1', '-printf', '%f\\n'],
+  });
+  if (listed.error) throw listed.error;
+  const names = String(listed.stdout || '').split('\n').filter((name) => name && isSyncedRootName(name, unsyncedSubdirs));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const name of names) {
+    // eslint-disable-next-line no-await-in-loop
+    const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', `${root}/${name}`] });
+    if (removed.error) throw removed.error;
+  }
+}
+
 /**
- * Drops this node's g: folders of an app and has them taken back as receive-only:
- * the folder monitor creates a folder it finds missing as a new receiving copy,
- * which takes the holders' data and reverts its own changes. Records the
- * generation it was made in.
+ * Drops this node's g: folders of an app, sync records and synced data both, and
+ * has them taken back as receive-only: the folder monitor creates a folder it finds
+ * missing as a new receiving copy, which takes the holders' data. A receiving
+ * folder's revert keeps a file this node itself wrote once it holds the holders'
+ * index, so the copy is emptied rather than reverted. Records the generation it
+ * was made in.
  * @param {string} appName
- * @param {Array<{identifier: string, appId: string}>} members
+ * @param {Array<{identifier: string, appId: string, unsyncedSubdirs?: string[]}>} members
  * @returns {Promise<boolean>} Whether every folder was dropped.
  */
 async function resetFolders(appName, members) {
-  const dropped = await Promise.all(members.map(async ({ appId }) => {
+  const dropped = await Promise.all(members.map(async ({ appId, unsyncedSubdirs }) => {
     const response = await syncthingFolderWrites.deleteFolder(appId).catch(() => null);
-    const gone = response?.status === 'success' || response?.data?.httpStatus === 404;
-    if (gone) globalState.receiveOnlySyncthingAppsCache.set(appId, { restarted: false, numberOfExecutions: 0 });
-    return gone;
+    if (response?.status !== 'success' && response?.data?.httpStatus !== 404) return false;
+    try {
+      await dropSyncedData(appId, unsyncedSubdirs);
+    } catch (error) {
+      log.error(`folderGeneration - ${appName}: ${appId} could not be emptied: ${error.message}`);
+      return false;
+    }
+    globalState.receiveOnlySyncthingAppsCache.set(appId, { restarted: false, numberOfExecutions: 0 });
+    return true;
   }));
   if (!dropped.every(Boolean)) return false;
   const generation = idOf(await appsRuntimeState.generationOf(appName));
@@ -367,7 +394,14 @@ async function generationPass(appName, members, localSocketAddr) {
       return;
     }
     if (running.some(Boolean)) return;
-    if (compare(await appsRuntimeState.resetGenerationOf(appName), generation) !== 0) await resetFolders(appName, members);
+    if (compare(await appsRuntimeState.resetGenerationOf(appName), generation) === 0) return;
+    // The copy is thrown away only for one a member of the generation holds.
+    const answers = await Promise.all(generation.members.map((member) => heldOn(member)));
+    if (!answers.some((answer) => compare(answer?.generation?.[appName] ?? null, generation) === 0)) {
+      log.info(`folderGeneration - ${appName}: no member of generation ${generation.n} answers holding it; this copy is kept for now`);
+      return;
+    }
+    await resetFolders(appName, members);
     return;
   }
 
@@ -427,7 +461,7 @@ const knownMembers = new Map();
  * @param {Array<{identifier: string, appId: string}>} members
  */
 function noteMembers(appName, members) {
-  knownMembers.set(appName, members.map(({ identifier, appId }) => ({ identifier, appId })));
+  knownMembers.set(appName, members.map(({ identifier, appId, unsyncedSubdirs }) => ({ identifier, appId, unsyncedSubdirs })));
 }
 
 function appOfFolder(folder) {

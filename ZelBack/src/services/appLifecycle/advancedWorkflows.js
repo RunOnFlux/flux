@@ -4892,18 +4892,23 @@ function staggerMs(places) {
 /**
  * An app's g: components as the election decides them, in compose order, each
  * with its operator stop lock. `free` is a component the election may run here:
- * not locked, or locked and started by its operator.
+ * not locked, or locked and started by its operator. `unsyncedSubdirs` names the
+ * volume-root entries the spec keeps off the network.
  * @param {object} installedApp Installed app specification, decrypted.
- * @returns {Promise<Array<{identifier: string, appId: string, stop: object, free: boolean}>>}
+ * @returns {Promise<Array<{identifier: string, appId: string, stop: object, free: boolean, unsyncedSubdirs: string[]}>>}
  */
 async function electedMembers(installedApp) {
   const identifiers = mountParser.gComponentIdentifiers(installedApp);
   const stops = await Promise.all(identifiers.map((identifier) => appsRuntimeState.operatorStopState(identifier)));
+  const containerDataOf = (identifier) => (installedApp.version <= 3
+    ? installedApp.containerData
+    : (installedApp.compose || []).find((comp) => `${comp.name}_${installedApp.name}` === identifier)?.containerData);
   return identifiers.map((identifier, index) => ({
     identifier,
     appId: dockerService.getAppIdentifier(identifier),
     stop: stops[index],
     free: !stops[index].stopped || stops[index].startRequested,
+    unsyncedSubdirs: mountParser.getUnsyncedSubdirs(containerDataOf(identifier) || ''),
   }));
 }
 

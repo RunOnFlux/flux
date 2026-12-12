@@ -3,6 +3,8 @@ process.env.NODE_CONFIG_DIR = `${process.cwd()}/tests/unit/globalconfig`;
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
+const volumeReservedNames = require('../../ZelBack/src/services/appSystem/volumeReservedNames');
 
 const VERIFIED = 'verified';
 const SELF = '10.0.0.1:16127';
@@ -17,7 +19,7 @@ describe('folderGeneration tests', () => {
   let stored;
   let resetIn;
   let clock;
-  const members = [{ identifier: 'world_game', appId: 'fluxworld_game' }];
+  const members = [{ identifier: 'world_game', appId: 'fluxworld_game', unsyncedSubdirs: ['ml-cache'] }];
   const devices = [
     { name: SELF, deviceID: 'SELFDEV' }, { name: OLD, deviceID: 'OLDDEV' },
     { name: OTHER, deviceID: 'OTHERDEV' }, { name: LATE, deviceID: 'LATEDEV' },
@@ -76,6 +78,11 @@ describe('folderGeneration tests', () => {
         standDown: sinon.stub().callsFake((identifier) => { calls.push(['standDown', identifier]); return true; }),
         Role: { PROMOTING: 'promoting' },
       },
+      run: sinon.stub().callsFake(async (cmd, { params }) => {
+        if (cmd === 'find') return { error: null, stdout: 'appdata\nml-cache\n.stfolder\n.stignore\n' };
+        calls.push([cmd, ...params]);
+        return { error: null, stdout: '' };
+      }),
       bus: {
         publish: sinon.stub(), count: sinon.stub(), checkpoint: sinon.stub().resolves(), Checkpoint: { GENERATION_BEFORE_ASKS: 'beforeAsks', GENERATION_BEFORE_TAKE: 'beforeTake' },
       },
@@ -85,13 +92,15 @@ describe('folderGeneration tests', () => {
       '../utils/fluxEventBus': s.bus,
       '../utils/globalState': { receiveOnlySyncthingAppsCache: cache },
       '../messageHelper': { createDataMessage: (data) => ({ status: 'success', data }), createErrorMessage: (message) => ({ status: 'error', data: { message } }) },
-      '../serviceHelper': { ensureObject: (o) => o },
+      '../serviceHelper': { ensureObject: (o) => o, runCommand: s.run },
       '../peerIdentityService': s.identity,
       '../syncthingService': s.syncthing,
       '../appManagement/appsRuntimeState': s.runtime,
       '../appDatabase/registryManager': s.registry,
       '../appMonitoring/appReconciler': s.reconciler,
       '../appMonitoring/syncthingFolderWrites': s.folderWrites,
+      '../utils/appConstants': { appsFolder },
+      '../appSystem/volumeReservedNames': volumeReservedNames,
       '../appMonitoring/peerFolderLiveness': { signedPeerRequest: async (holder, challenge, fields) => fields(2) },
       '../utils/privileges': { nodeCallerOf: () => ({ collateral: 'col' }) },
       '../fluxNetworkHelper': { getLocalSocketAddress: async () => SELF },
@@ -129,7 +138,11 @@ describe('folderGeneration tests', () => {
       s.cache.set('fluxworld_game', { restarted: true });
 
       expect(await mod.resetFolders('game', members)).to.equal(true);
-      expect(calls).to.deep.equal([['delete', 'fluxworld_game'], ['recordReset', { n: 3, by: OTHER }]]);
+      expect(calls).to.deep.equal([
+        ['delete', 'fluxworld_game'],
+        ['rm', '-rf', `${appsFolder}fluxworld_game/appdata`],
+        ['recordReset', { n: 3, by: OTHER }],
+      ]);
       expect(s.cache.get('fluxworld_game')).to.deep.equal({ restarted: false, numberOfExecutions: 0 });
       expect(published('copy:reset')).to.deep.equal([{ appName: 'game', folders: ['fluxworld_game'], generation: { n: 3, by: OTHER } }]);
     });
@@ -140,6 +153,33 @@ describe('folderGeneration tests', () => {
 
       expect(await mod.resetFolders('game', members)).to.equal(true);
       expect(resetIn).to.equal(null);
+    });
+
+    // A receiving folder's revert keeps a file this node itself wrote once it holds
+    // the holders' index: the copy's synced data goes with its records.
+    it('empties the synced data, leaving what the spec keeps off the network and syncthing\'s own files', async () => {
+      build();
+
+      await mod.resetFolders('game', members);
+
+      expect(calls.filter((c) => c[0] === 'rm')).to.deep.equal([['rm', '-rf', `${appsFolder}fluxworld_game/appdata`]]);
+    });
+
+    it('records nothing when the synced data could not be emptied', async () => {
+      build();
+      s.run.withArgs('rm').resolves({ error: new Error('busy') });
+
+      expect(await mod.resetFolders('game', members)).to.equal(false);
+      expect(s.runtime.recordFolderReset.called).to.equal(false);
+    });
+
+    it('empties nothing when the folder could not be dropped', async () => {
+      build();
+      s.folderWrites.deleteFolder.resolves({ status: 'error', data: { httpStatus: 500 } });
+
+      await mod.resetFolders('game', members);
+
+      expect(calls.filter((c) => c[0] === 'rm')).to.deep.equal([]);
     });
 
     it('records nothing when a folder could not be dropped', async () => {
@@ -587,7 +627,7 @@ describe('folderGeneration tests', () => {
     });
 
     it('resets its folders, outside its generation and running nothing, once for that generation', async () => {
-      build();
+      build({ held: { [OTHER]: heldAnswer({ n: 2, by: OTHER }, null) } });
       stored = gen(2, OTHER, [OTHER]);
 
       await mod.generationPass('game', members, SELF);
@@ -599,7 +639,7 @@ describe('folderGeneration tests', () => {
     });
 
     it('resets again on a newer generation that leaves it out', async () => {
-      build();
+      build({ held: { [LATE]: heldAnswer({ n: 3, by: LATE }, null) } });
       stored = gen(3, LATE, [LATE]);
       resetIn = { n: 2, by: OTHER };
 
@@ -607,6 +647,16 @@ describe('folderGeneration tests', () => {
 
       expect(calls.filter((c) => c[0] === 'delete')).to.have.lengthOf(1);
       expect(resetIn).to.deep.equal({ n: 3, by: LATE });
+    });
+
+    it('keeps its copy, outside its generation, while no member of the generation answers holding it', async () => {
+      build({ held: { [OTHER]: heldAnswer({ n: 1, by: OLD }, null) } });
+      stored = gen(2, OTHER, [OTHER]);
+
+      await mod.generationPass('game', members, SELF);
+
+      expect(calls.filter((c) => c[0] === 'delete')).to.deep.equal([]);
+      expect(resetIn).to.equal(null);
     });
 
     it('does not reset while docker cannot say whether it runs a component', async () => {
