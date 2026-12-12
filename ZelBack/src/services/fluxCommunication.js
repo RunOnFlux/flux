@@ -1661,6 +1661,7 @@ register('fluxpolicyrequest', (msg, peer) => fluxCommunicationMessagesSender.res
 // The set sync's questions and answers (setSync.js), each between two peers and never relayed.
 register(setSync.TYPE.INDEX_REQUEST, setSync.handleIndexRequest, ROUTE.GOSSIP, INTENT.ASK);
 register(setSync.TYPE.REQUEST, setSync.handleRequest, ROUTE.GOSSIP, INTENT.ASK);
+register(setSync.TYPE.CHANGED, setSync.handleChanged, ROUTE.GOSSIP, INTENT.ASK);
 register(setSync.TYPE.INDEX, setSync.handleIndex, ROUTE.GOSSIP, INTENT.ANSWER);
 register(setSync.TYPE.SYNC, setSync.handleSync, ROUTE.GOSSIP, INTENT.ANSWER);
 // The one type sent both ways: news when a node announces what it adopted, an answer when

@@ -5017,7 +5017,10 @@ describe('a version 2 message from a peer', () => {
     };
     const peer = { key: '5.6.7.8:16127' };
 
-    afterEach(() => sinon.restore());
+    afterEach(() => {
+      sinon.restore();
+      cacheManager.announcementStore.clear();
+    });
 
     it('is relayed only to the peers that keep node operators, once it is the node\'s latest', async () => {
       sinon.stub(nodeOperators, 'receive').resolves(true);

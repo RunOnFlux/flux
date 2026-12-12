@@ -154,7 +154,7 @@ describe('node operator announcements reach every node that keeps them', functio
 
     const round = await client.waitForEvent('setSync:round',
       (e) => e.set === 'nodeOperators' && e.outcome === 'pulled' && e.stored > 0, 240000);
-    expect(round.stored).to.be.at.least(CHAIN.length);
+    expect(round.data.stored).to.be.at.least(CHAIN.length);
     await waitFor(async () => (await heldOperator(LATE_NODE, RELAY)) === RELAY_ID
       && (await heldOperator(LATE_NODE, ANNOUNCER)) === configured.get(ANNOUNCER)
       && (await heldOperator(LATE_NODE, TWO_HOPS)) === configured.get(TWO_HOPS), {
@@ -187,8 +187,8 @@ describe('node operator announcements reach every node that keeps them', functio
     const relayRound = await env.clients[RELAY].waitForEvent('setSync:round',
       (e) => e.set === 'nodeOperators' && addressIp(e.peer) === ipOf(TWO_HOPS),
       180000, { afterId: relayRoundMark });
-    expect(['matched', 'pulled']).to.include(relayRound.outcome);
-    expect(relayRound.stored, 'the relay took nothing older than it held').to.equal(0);
+    expect(['matched', 'pulled']).to.include(relayRound.data.outcome);
+    expect(relayRound.data.stored, 'the relay took nothing older than it held').to.equal(0);
     expect(await heldOperator(RELAY, ANNOUNCER)).to.equal(null);
   });
 
