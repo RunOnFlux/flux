@@ -60,6 +60,9 @@ function callSites() {
   return sites;
 }
 
+// Reads which source files the tree tracks.
+require('./realCommands').runsPrograms(__filename, ['git']);
+
 describe('privilege call shape', () => {
   const sites = callSites();
 

@@ -24,6 +24,7 @@ const apicache = require('apicache');
 const sinon = require('sinon');
 
 const registerRoutes = require('../../ZelBack/src/routes');
+const routeTable = require('../../ZelBack/src/routeTableV1');
 const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
@@ -83,79 +84,45 @@ const walk = (node, visit, state) => {
   }
 };
 
-/** Local name -> module path, from routes.js's own requires. */
-const requiredModules = (ast) => {
-  const found = new Map();
-  walk(ast, (node) => {
-    if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier'
-        && node.init && node.init.type === 'CallExpression'
-        && node.init.callee.name === 'require'
-        && typeof node.init.arguments[0]?.value === 'string') {
-      found.set(node.id.name, node.init.arguments[0].value);
-    }
-    return null;
-  });
-  return found;
-};
-
-const METHODS = new Set(['get', 'post', 'put', 'delete', 'ws', 'use']);
+// The table's module, and through it the modules it required: their
+// filenames hold for the objects the table was built with, even after another
+// test reloads one of them.
+const tableModule = module.children.find((child) => child.exports === routeTable);
 
 /**
- * Every registration routes.js makes, read from its own source.
- *
- * The recorded table above answers neither of the two questions this is read
- * for. By the time express holds a chain entry it is a closure, so the module
- * function behind it is gone; and the wrapper asyncRoute returns is a
- * three-argument middleware indistinguishable from any other.
- * @returns {Array<{method: string, path: string, cached: boolean, cacheQuery: string[]|null, wrapped: boolean, handlers: Array<{module: string, fn: string}>}>}
+ * The file a module the table required was read from, as a path under
+ * ZelBack/src without its extension.
+ * @param {object} loaded a module's exports, as the table holds it
+ * @returns {string|null}
  */
-function recordRegistrations() {
-  const ast = parse(fs.readFileSync(path.join(SRC_DIR, 'routes.js'), 'utf8'));
-  const modules = requiredModules(ast);
-  const registrations = [];
-
-  walk(ast, (node) => {
-    if (node.type !== 'CallExpression' || node.callee.type !== 'MemberExpression') return null;
-    if (node.callee.object.name !== 'app' || !METHODS.has(node.callee.property.name)) return null;
-    if (typeof node.arguments[0]?.value !== 'string' || node.arguments.length < 2) return null;
-
-    const chain = node.arguments.slice(1);
-    // Whatever is registered last is the handler; everything ahead of it is
-    // middleware express runs first.
-    const handler = chain[chain.length - 1];
-    const handlers = [];
-    chain.forEach((arg) => walk(arg, (inner) => {
-      if (inner.type === 'MemberExpression' && inner.object.type === 'Identifier'
-          && modules.has(inner.object.name) && inner.property.type === 'Identifier') {
-        handlers.push({ module: modules.get(inner.object.name), fn: inner.property.name });
-      }
-      return null;
-    }));
-
-    const cacheCall = chain.find((arg) => arg.type === 'CallExpression' && arg.callee.name === 'cache');
-    const queryOption = cacheCall?.arguments[1]?.properties?.find((prop) => prop.key?.name === 'query');
-    registrations.push({
-      method: node.callee.property.name,
-      path: node.arguments[0].value,
-      cached: Boolean(cacheCall),
-      // the query parameters a cached route declares it reads; null on a route with no cache
-      cacheQuery: cacheCall ? (queryOption?.value.elements ?? []).map((element) => element.value) : null,
-      wrapped: handler.type === 'CallExpression' && handler.callee.type === 'Identifier'
-        && handler.callee.name === 'asyncRoute',
-      handlers,
-    });
-    return null;
-  });
-
-  return registrations;
+function modulePathOf(loaded) {
+  const child = tableModule.children.find((c) => c.exports === loaded);
+  return child ? `./${path.relative(SRC_DIR, child.filename).replace(/\.js$/, '')}` : null;
 }
 
+/**
+ * Every route of the table, with the service module and function its handler
+ * names. The recorded table answers neither question this is read for: by the
+ * time express holds a chain entry it is a closure, so the module function
+ * behind it is gone.
+ * @returns {Array<{method: string, path: string, cached: boolean, cacheQuery: string[]|null, handlers: Array<{module: string, fn: string}>}>}
+ */
+function recordRegistrations() {
+  return routeTable.map((route) => ({
+    method: route.method,
+    path: route.path,
+    cached: Boolean(route.cache),
+    // the query parameters a cached route declares it reads; null on a route with no cache
+    cacheQuery: route.cache ? (route.cache.query ?? []) : null,
+    handlers: [{ module: modulePathOf(route.module), fn: route.fn }],
+  }));
+}
 
 /**
  * The query fields a handler reads, following the request into the functions of
  * its own module it hands it to. A read of the whole query, or a request handed to
  * another module, is named as such, so it cannot pass unseen.
- * @param {string} modulePath routes.js's require path for the handler's module
+ * @param {string} modulePath the handler's module as a path under ZelBack/src (modulePathOf)
  * @param {string} fnName
  * @returns {string[]}
  */
@@ -196,6 +163,33 @@ function queryFieldsRead(modulePath, fnName) {
   if (!fn) return [`[${fnName} not found]`];
   if (fn.params[0]?.type === 'Identifier') read(fn, fn.params[0].name);
   return [...fields];
+}
+
+// A limit keys each request by its caller, as callerAddress reads it: req.ip. Every
+// request in these tests connects from 127.0.0.1, which every host has, and names the
+// caller it plays in CALLER_HEADER; asCaller, ahead of a route's chain, puts that where
+// the socket's address would be read, so the limits key it as they key a real caller.
+const CALLER_HEADER = 'x-test-caller';
+
+function asCaller(req, res, next) {
+  Object.defineProperty(req, 'ip', { value: req.headers[CALLER_HEADER], configurable: true });
+  next();
+}
+
+// A request as `from`. `answered` settles with its status; a request that could not be
+// made is recorded in `failures` and rejects `answered`, so it is never mistaken for one
+// the route held.
+function openAs(url, requestPath, from, failures) {
+  const req = http.get(`${url}${requestPath}`, { headers: { [CALLER_HEADER]: from } });
+  req.answered = new Promise((resolve, reject) => {
+    req.on('response', function readStatus(res) {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('error', reject);
+  });
+  req.answered.catch((error) => failures.push(error));
+  return req;
 }
 
 describe('route wiring', () => {
@@ -417,13 +411,15 @@ describe('route wiring', () => {
     let server;
     let url;
     let held;
+    let failures;
 
     async function serveRoute(routePath) {
       const route = table.find((entry) => entry.path === routePath && entry.method === 'get');
       expect(route, `${routePath} is not registered as a GET`).to.not.equal(undefined);
       held = [];
+      failures = [];
       const app = express();
-      app.get(routePath, ...route.chain.slice(0, -1), function holdRequest(req, res) {
+      app.get(routePath, asCaller, ...route.chain.slice(0, -1), function holdRequest(req, res) {
         held.push(res);
       });
       server = http.createServer(app);
@@ -443,17 +439,9 @@ describe('route wiring', () => {
       clearCache();
     });
 
-    // `from` is the caller's address: any 127.0.0.x reaches the server on 127.0.0.1.
+    // `from` is the caller the request plays.
     function open(requestPath, from = '127.0.0.1') {
-      const req = http.get(`${url}${requestPath}`, { localAddress: from });
-      req.answered = new Promise((resolve) => {
-        req.on('response', function readStatus(res) {
-          res.resume();
-          resolve(res.statusCode);
-        });
-      });
-      req.on('error', () => {});
-      return req;
+      return openAs(url, requestPath, from, failures);
     }
 
     async function untilHeld(count) {
@@ -462,6 +450,7 @@ describe('route wiring', () => {
         // eslint-disable-next-line no-await-in-loop
         await new Promise((resolve) => { setTimeout(resolve, 5); });
       }
+      expect(failures, 'requests that could not be made').to.deep.equal([]);
       expect(held).to.have.lengthOf(count);
     }
 
@@ -740,33 +729,21 @@ describe('route wiring', () => {
     });
   });
 
-  // A handler that rejects without express hearing about it is not a 500 - it
-  // is an unhandled rejection, apiServer's handler, and process.exit. asyncRoute
-  // is the wrapper that makes it a 500, and until this nothing said routes.js
-  // used it: two registrations reverted to the bare arrow left every other
-  // assertion in this file green, which is the blindness the header describes.
-  //
-  // Read from the source, because the wrapper asyncRoute returns cannot be told
-  // apart from any other middleware once express holds it.
-  describe('routes whose handler fails', () => {
-    let registrations;
-
-    before(() => {
-      registrations = recordRegistrations();
+  // routes.js registers the table and nothing else, through routeBuilder, which
+  // wraps every handler so a rejection answers 500 (routeBuilder.test.js).
+  describe('what routes.js registers', () => {
+    it('is the route table, every route in order, through routeBuilder', () => {
+      expect(table.map((entry) => `${entry.method} ${entry.path}`))
+        .to.deep.equal(routeTable.map((route) => `${route.method} ${route.path}`));
     });
 
-    it('are read from a route file that registered something, so an empty read cannot pass', () => {
-      expect(registrations.length).to.be.greaterThan(300);
-    });
-
-    it('answer the caller, rather than taking the node down with them', () => {
-      const dropped = registrations
-        .filter((route) => !route.wrapped)
+    it('names every handler by a module it can read', () => {
+      const unnamed = recordRegistrations().filter((route) => route.handlers[0].module === null)
         .map((route) => `${route.method} ${route.path}`);
-
-      expect(dropped, 'these discard the promise their handler returns').to.deep.equal([]);
+      expect(unnamed).to.deep.equal([]);
     });
   });
+
   // The daemon RPCs a node publishes, as a whole list rather than a set of
   // absences. FluxOS used to proxy every wallet RPC fluxd has - key export and
   // import, spending, signing, the shielded pool - and a fluxnode has no wallet
@@ -808,7 +785,6 @@ describe('route wiring', () => {
       'get /daemon/getblockhashes/:high?/:low?/:noorphans?/:logicaltimes?',
       'get /daemon/getblockheader/:hash?/:verbose?',
       'get /daemon/getblocksubsidy/:height?',
-      'get /daemon/getblocktemplate/:jsonrequestobject?',
       'get /daemon/getconnectioncount',
       'get /daemon/getdeprecationinfo',
       'get /daemon/getdifficulty',
@@ -819,13 +795,10 @@ describe('route wiring', () => {
       'get /daemon/getidentitykey/:txid?/:index?/:height?',
       'get /daemon/getidentitystate/:txid?/:index?',
       'get /daemon/getinfo',
-      'get /daemon/getlocalsolps',
       'get /daemon/getmempoolinfo',
       'get /daemon/getmininginfo',
       'get /daemon/getnettotals',
-      'get /daemon/getnetworkhashps/:blocks?/:height?',
       'get /daemon/getnetworkinfo',
-      'get /daemon/getnetworksolps/:blocks?/:height?',
       'get /daemon/getpeerinfo',
       'get /daemon/getrawmempool/:verbose?',
       'get /daemon/getrawtransaction/:txid?/:verbose?',
@@ -858,7 +831,6 @@ describe('route wiring', () => {
       'get /daemon/startzelnode/:set?/:lockwallet?/:alias?',
       'get /daemon/stop',
       'get /daemon/stopbenchmark',
-      'get /daemon/submitblock/:hexdata?/:jsonparametersobject?',
       'get /daemon/validateaddress/:fluxaddress?',
       'get /daemon/verifychain/:checklevel?/:numblocks?',
       'get /daemon/verifymessage/:fluxaddress?/:signature?/:message?',
@@ -878,7 +850,6 @@ describe('route wiring', () => {
       'post /daemon/getblockhashes',
       'post /daemon/getspentinfo',
       'post /daemon/sendrawtransaction',
-      'post /daemon/submitblock',
       'post /daemon/verifymessage',
     ];
 

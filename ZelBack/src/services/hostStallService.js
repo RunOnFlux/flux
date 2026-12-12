@@ -61,6 +61,7 @@ let keeping = Promise.resolve();
 const DEFAULT_PATHS = {
   procRoot: '/proc',
   stateFile: '/run/fluxos/host-stall.json',
+  files: fs,
 };
 let paths = { ...DEFAULT_PATHS };
 // What the state file holds with nothing stuck and no trip.
@@ -71,8 +72,9 @@ let keptText = NOTHING_KEPT;
 let queuedText = null;
 
 /**
- * @param {{procRoot?: string, stateFile?: string}} options
- *   Where /proc and the kept state are; each one given replaces it.
+ * @param {{procRoot?: string, stateFile?: string, files?: object}} options
+ *   Where /proc and the kept state are, and the filesystem (fs.promises) they
+ *   are read and written through; each one given replaces it.
  */
 function usePaths(options) {
   paths = { ...paths, ...options };
@@ -80,19 +82,21 @@ function usePaths(options) {
 
 /**
  * @param {string} file
+ * @param {object} files The filesystem it is read through.
  * @returns {Promise<string|null>} The file's text, or null when it is gone.
  */
-async function readOrNull(file) {
-  return fs.readFile(file, 'utf8').catch(() => null);
+async function readOrNull(file, files) {
+  return files.readFile(file, 'utf8').catch(() => null);
 }
 
 /**
  * One thread's state, start time, context switches and wait point, or null
  * when it exited while it was read.
  * @param {string} taskDir /proc/<pid>/task/<tid>
+ * @param {object} files The filesystem it is read through.
  */
-async function readThread(taskDir) {
-  const [stat, status, wchan] = await Promise.all(['stat', 'status', 'wchan'].map((name) => readOrNull(path.join(taskDir, name))));
+async function readThread(taskDir, files) {
+  const [stat, status, wchan] = await Promise.all(['stat', 'status', 'wchan'].map((name) => readOrNull(path.join(taskDir, name), files)));
   if (stat === null || status === null) return null;
   // the command name inside the parentheses may itself hold spaces or ')'
   const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
@@ -124,29 +128,30 @@ function namespaceDepth(status) {
 /**
  * Every thread of every dependency process in this PID namespace.
  * @param {string} procRoot The /proc this reading reads, fixed when it starts.
+ * @param {object} files The filesystem it is read through, fixed with it.
  * @returns {Promise<Array<{process: string, pid: string, tid: string, state: string, startTime: string, switches: number, wchan: string}>>}
  */
-async function readDependencyThreads(procRoot) {
-  const ownDepth = namespaceDepth(await readOrNull(path.join(procRoot, 'self', 'status')));
-  const pids = (await fs.readdir(procRoot)).filter((entry) => /^\d+$/.test(entry));
+async function readDependencyThreads(procRoot, files) {
+  const ownDepth = namespaceDepth(await readOrNull(path.join(procRoot, 'self', 'status'), files));
+  const pids = (await files.readdir(procRoot)).filter((entry) => /^\d+$/.test(entry));
   const threads = [];
   // eslint-disable-next-line no-restricted-syntax
   for (const pid of pids) {
     const pidDir = path.join(procRoot, pid);
     // eslint-disable-next-line no-await-in-loop
-    const comm = (await readOrNull(path.join(pidDir, 'comm')))?.trim();
+    const comm = (await readOrNull(path.join(pidDir, 'comm'), files))?.trim();
     // eslint-disable-next-line no-continue
     if (!DEPENDENCIES.has(comm)) continue;
     // eslint-disable-next-line no-await-in-loop
-    const depth = namespaceDepth(await readOrNull(path.join(pidDir, 'status')));
+    const depth = namespaceDepth(await readOrNull(path.join(pidDir, 'status'), files));
     // eslint-disable-next-line no-continue
     if (depth === null || depth !== ownDepth) continue;
     // eslint-disable-next-line no-await-in-loop
-    const tids = await fs.readdir(path.join(pidDir, 'task')).catch(() => []);
+    const tids = await files.readdir(path.join(pidDir, 'task')).catch(() => []);
     // eslint-disable-next-line no-restricted-syntax
     for (const tid of tids) {
       // eslint-disable-next-line no-await-in-loop
-      const thread = await readThread(path.join(pidDir, 'task', tid));
+      const thread = await readThread(path.join(pidDir, 'task', tid), files);
       if (thread) threads.push({ process: comm, pid, tid, ...thread });
     }
   }
@@ -159,8 +164,8 @@ async function readDependencyThreads(procRoot) {
  * @param {string} procRoot
  * @returns {Promise<number|null>} Milliseconds, or null when it cannot be read.
  */
-async function readUptimeMs(procRoot) {
-  const seconds = Number((await readOrNull(path.join(procRoot, 'uptime')))?.split(' ')[0]);
+async function readUptimeMs(procRoot, files) {
+  const seconds = Number((await readOrNull(path.join(procRoot, 'uptime'), files))?.split(' ')[0]);
   return Number.isFinite(seconds) ? seconds * 1000 : null;
 }
 
@@ -205,10 +210,11 @@ function describe(thread) {
  * Make the state file's directory. /run is root's: a FluxOS that is not root
  * makes it through sudo, owned by its own account, and writes in it directly.
  * @param {string} dir
+ * @param {object} files The filesystem it is made through.
  */
-async function makeStateDirectory(dir) {
+async function makeStateDirectory(dir, files) {
   try {
-    await fs.mkdir(dir, { recursive: true, mode: 0o755 });
+    await files.mkdir(dir, { recursive: true, mode: 0o755 });
     return;
   } catch (error) {
     if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
@@ -225,13 +231,14 @@ async function makeStateDirectory(dir) {
  * Write the state file, once every write asked for before has ended.
  * @param {string} text
  * @param {string} stateFile The file as it was when the write was asked for.
+ * @param {object} files The filesystem as it was when the write was asked for.
  */
-async function writeState(text, stateFile) {
+async function writeState(text, stateFile, files) {
   const staged = `${stateFile}.tmp`;
   try {
-    await makeStateDirectory(path.dirname(stateFile));
-    await fs.writeFile(staged, text);
-    await fs.rename(staged, stateFile);
+    await makeStateDirectory(path.dirname(stateFile), files);
+    await files.writeFile(staged, text);
+    await files.rename(staged, stateFile);
     keptText = text;
   } catch (error) {
     log.error(`hostStall - the state could not be kept: ${error.message}`);
@@ -251,13 +258,13 @@ function keepState() {
   const text = JSON.stringify({ trip, threads: [...tracked] });
   if (text === (queuedText ?? keptText)) return;
   queuedText = text;
-  const { stateFile } = paths;
-  keeping = keeping.then(() => writeState(text, stateFile));
+  const { stateFile, files } = paths;
+  keeping = keeping.then(() => writeState(text, stateFile, files));
 }
 
 /** Restore what an earlier FluxOS in this boot kept: the trip, and every thread's count. */
 async function restoreState() {
-  const text = await readOrNull(paths.stateFile);
+  const text = await readOrNull(paths.stateFile, paths.files);
   keptText = text === null ? NOTHING_KEPT : null;
   if (text === null) return;
   try {
@@ -290,12 +297,13 @@ async function act() {
 /** Take one reading, act on it, and ask for what it found to be kept. */
 async function takeReading() {
   const startedIn = generation;
-  const nowMs = await readUptimeMs(paths.procRoot);
+  const { procRoot, files } = paths;
+  const nowMs = await readUptimeMs(procRoot, files);
   if (nowMs === null) {
     log.error('hostStall - the uptime could not be read; this reading is not taken');
     return;
   }
-  const threads = await readDependencyThreads(paths.procRoot);
+  const threads = await readDependencyThreads(procRoot, files);
   if (startedIn !== generation) return;
   tracked = carryForward(threads, nowMs);
   await act();

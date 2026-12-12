@@ -13,6 +13,9 @@ const RELEASE_PATH = '/repos/RunOnFlux/fluxos-frontend/releases/latest';
 // throwaway project root, so what is exercised is the install on disk: where the build
 // lands, what CloudUI points at, and what is left behind when a run fails or is killed.
 // The script needs GNU mv and flock, so this runs on Linux only.
+// Runs the update script, which is what it tests, and builds its archives and checks with tar and mv.
+require('./realCommands').runsPrograms(__filename, ['bash', 'tar', 'mv']);
+
 describe('update-cloudui.sh', function updateCloudUiScript() {
   this.timeout(30000);
 
