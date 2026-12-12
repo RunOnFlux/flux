@@ -22,6 +22,7 @@ import { syncthingSeedIndex, placementOrderWithSeedAt } from '../framework/g-app
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { loadSharedConfig, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { dbClient } from '../framework/db-client.js';
 
 // MUST-PASS gate. Primary election when the election order DISAGREES with the
 // syncthing seed order - the one arrangement the other g: suites cannot make.
@@ -600,10 +601,11 @@ describe('primary election under a divergent placement order', function () {
     const identifier = identifierOf(fdmApp);
     const folder = folderOf(fdmApp);
     // The syncthing stub refills no copy, and an emptied copy is rightly never
-    // promoted: the target is a stood-down holder whose copy was never emptied.
-    const emptied = (i) => env.clients[i].getEventBuffer().some((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp);
+    // promoted: the target is a stood-down holder never outside a generation, so
+    // never emptied as it entered one.
     const runningAtStart = await Promise.all(holders.map((i) => isUp(env.clients[i], fdmApp)));
-    const target = holders.find((i, k) => !runningAtStart[k] && !emptied(i));
+    const everOutside = await Promise.all(holders.map(async (i) => (await dbClient(i + 1).folderGeneration(fdmApp)).readyIn !== null));
+    const target = holders.find((i, k) => !runningAtStart[k] && !everOutside[k]);
     expect(target, 'fixture: an earlier test left no stood-down holder whose copy was never emptied').to.not.equal(undefined);
     const targetIp = subnet.nodeIp(target + 1);
     const client = env.clients[target];
