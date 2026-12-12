@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const generalService = require('../../ZelBack/src/services/generalService');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const daemonServiceBlockchainRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceBlockchainRpcs');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
@@ -17,6 +18,10 @@ const OTHER = '10.0.0.2:16127';
 // The update's hash and the half each of OWN and OTHER falls in for it, by sha256(hash + address).
 const rankKey = (hash, address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
 const halfFor = (hash) => ([OWN, OTHER].sort((a, b) => rankKey(hash, a).localeCompare(rankKey(hash, b))).indexOf(OWN) % 2);
+const SLOT = updateRollout.SLOT_MS_PER_COMPONENT;
+// The update's block was stamped at UPDATE_BLOCK_S; the node is ready 5 s later.
+const UPDATE_BLOCK_S = 1800000000;
+const NOW = UPDATE_BLOCK_S * 1000 + 5000;
 
 describe('updateRollout', () => {
   let height;
@@ -25,6 +30,14 @@ describe('updateRollout', () => {
   let locations;
   let applyAppUpdate;
   let checkSynced;
+  let getBlock;
+  let clock;
+  let now;
+  // Moves the wall clock and the timers together.
+  const advance = (ms) => {
+    now += ms;
+    clock.tick(ms);
+  };
 
   // Lets every chained evaluation settle.
   const settle = async () => {
@@ -35,12 +48,18 @@ describe('updateRollout', () => {
   };
 
   beforeEach(() => {
+    now = NOW;
+    clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    sinon.stub(Date, 'now').callsFake(() => now);
     height = 1000;
     installed = { myapp: { hash: 'old' } };
     inForce = { myapp: { hash: 'new', height: 990 } };
     locations = { myapp: [{ ip: OWN }, { ip: OTHER }] };
     updateRollout.clearForTests();
     sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').callsFake(() => ({ data: { synced: true, height } }));
+    // a block every 30 s, block 990 at UPDATE_BLOCK_S
+    getBlock = sinon.stub(daemonServiceBlockchainRpcs, 'getBlock').callsFake(async ({ params }) => (
+      { status: 'success', data: { height: params.hashheight, time: UPDATE_BLOCK_S + (params.hashheight - 990) * 30 } }));
     sinon.stub(fluxNetworkHelper, 'getKnownLocalSocketAddress').returns(OWN);
     checkSynced = sinon.stub(generalService, 'checkSynced').resolves(true);
     sinon.stub(upnpd, 'upnpKnown').returns(true);
@@ -58,24 +77,28 @@ describe('updateRollout', () => {
   });
 
   describe('the slot an update switches in', () => {
-    const update = (half, gap, gApp = false) => ({
-      height: 100, half, gap, gApp,
+    const update = (half, gap, { gApp = false, alone = false } = {}) => ({
+      startsAt: 100000, half, gap, gApp, alone,
     });
 
-    it('is the update\'s block for half A and one gap later for half B, when the node is ready by then', () => {
-      expect(updateRollout.switchHeight(update(0, 3), 100)).to.equal(100);
-      expect(updateRollout.switchHeight(update(1, 3), 100)).to.equal(103);
+    it('starts at the update\'s block time for half A and one gap later for half B, when the node is ready by then', () => {
+      expect(updateRollout.switchTime(update(0, 3000), 100000)).to.equal(100000);
+      expect(updateRollout.switchTime(update(1, 3000), 100000)).to.equal(103000);
     });
 
     it('is the half\'s first slot after the node is ready, the slots alternating A, B', () => {
-      // A: 100, 106, 112 ... B: 103, 109, 115 ...
-      expect(updateRollout.switchHeight(update(0, 3), 101)).to.equal(106);
-      expect(updateRollout.switchHeight(update(1, 3), 104)).to.equal(109);
-      expect(updateRollout.switchHeight(update(1, 3), 109)).to.equal(109);
+      // A: 100000, 106000, 112000 ... B: 103000, 109000, 115000 ...
+      expect(updateRollout.switchTime(update(0, 3000), 100001)).to.equal(106000);
+      expect(updateRollout.switchTime(update(1, 3000), 104000)).to.equal(109000);
+      expect(updateRollout.switchTime(update(1, 3000), 109000)).to.equal(109000);
     });
 
-    it('is the block the node is ready at for an app with a primary/standby component', () => {
-      expect(updateRollout.switchHeight(update(1, 3, true), 151)).to.equal(151);
+    it('is the time the node is ready for an app with a primary/standby component', () => {
+      expect(updateRollout.switchTime(update(1, 3000, { gApp: true }), 151000)).to.equal(151000);
+    });
+
+    it('is the time the node is ready for the app\'s only holder', () => {
+      expect(updateRollout.switchTime(update(1, 3000, { alone: true }), 151000)).to.equal(151000);
     });
   });
 
@@ -113,20 +136,34 @@ describe('updateRollout', () => {
       expect(updateRollout.stateOf('myapp')).to.equal(null);
     });
 
-    it('books the switch in its half\'s slot, the gap being the components the update changes', async () => {
+    it('books the switch in its half\'s slot from the update block\'s time, a slot per component the update changes', async () => {
       applyAppUpdate.resolves({ kind: 'ready', changed: 2, gApp: false });
 
       await updateRollout.evaluate('myapp');
 
       const state = updateRollout.stateOf('myapp');
       const half = halfFor('new');
-      // ready from the next block, the first it can act at
       expect(state).to.include({
-        state: 'ready', half, gap: 2, readyAt: 1001,
+        state: 'ready', half, alone: false, gap: 2 * SLOT, startsAt: UPDATE_BLOCK_S * 1000, readyAt: NOW,
       });
-      expect(state.switchAt).to.equal(updateRollout.switchHeight({
-        height: 990, half, gap: 2, gApp: false,
-      }, 1001));
+      // half A's first slot began 5 s before it was ready, so A books its next, a cycle of A and B on
+      expect(state.switchAt).to.equal(UPDATE_BLOCK_S * 1000 + (half === 0 ? 4 : 2) * SLOT);
+    });
+
+    it('switches at once on the app\'s only holder', async () => {
+      locations.myapp = [{ ip: OWN }];
+
+      await updateRollout.evaluate('myapp');
+
+      expect(updateRollout.stateOf('myapp')).to.include({ alone: true, switchAt: NOW });
+    });
+
+    it('asks again on the next block when the update\'s block time cannot be read', async () => {
+      getBlock.resolves({ status: 'error', data: { message: 'busy' } });
+
+      await updateRollout.evaluate('myapp');
+
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: 1001 });
     });
 
     it('puts the two holders in different halves', async () => {
@@ -153,7 +190,7 @@ describe('updateRollout', () => {
 
       await updateRollout.evaluate('myapp');
 
-      expect(updateRollout.stateOf('myapp')).to.include({ switchAt: 1001, half: 0 });
+      expect(updateRollout.stateOf('myapp')).to.include({ switchAt: NOW, half: 0 });
     });
 
     it('prepares once for two evaluations of the same update', async () => {
@@ -201,53 +238,131 @@ describe('updateRollout', () => {
     });
   });
 
-  describe('a block at the tip', () => {
+  describe('its slot', () => {
     it('switches nothing before the slot, and switches in it', async () => {
-      applyAppUpdate.resolves({ kind: 'ready', changed: 1, gApp: false });
       await updateRollout.evaluate('myapp');
       const { switchAt } = updateRollout.stateOf('myapp');
+      expect(switchAt, 'canary: the slot is ahead').to.be.above(NOW);
       applyAppUpdate.resetHistory();
 
-      if (switchAt > 1000) {
-        updateRollout.onBlock(switchAt - 1);
-        await settle();
-        sinon.assert.notCalled(applyAppUpdate);
-      }
+      advance(switchAt - NOW - 1);
+      await settle();
+      sinon.assert.notCalled(applyAppUpdate);
       installed.myapp.hash = 'new';
-      updateRollout.onBlock(switchAt);
+      advance(1);
       await settle();
 
       sinon.assert.calledOnceWithExactly(applyAppUpdate, 'myapp');
       expect(updateRollout.stateOf('myapp')).to.equal(null);
     });
 
-    it('starts a switch once however many blocks arrive while it runs', async () => {
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
+    it('switches nothing on a block, however many arrive before its slot', async () => {
       await updateRollout.evaluate('myapp');
-      let finish;
-      applyAppUpdate.withArgs('myapp').returns(new Promise((resolve) => { finish = resolve; }));
+      applyAppUpdate.resetHistory();
 
-      updateRollout.onBlock(1001);
-      updateRollout.onBlock(1002);
+      for (let h = 1001; h < 1010; h += 1) updateRollout.onBlock(h);
       await settle();
 
-      expect(applyAppUpdate.getCalls().filter((call) => call.args.length === 1)).to.have.length(1);
-      finish({ kind: 'switched' });
+      sinon.assert.notCalled(applyAppUpdate);
     });
 
-    it('books its half\'s next slot, switching nothing, at a block past its slot', async () => {
-      applyAppUpdate.resolves({ kind: 'ready', changed: 1, gApp: false });
+    it('books its half\'s next slot, switching nothing, when its time comes past its slot', async () => {
       await updateRollout.evaluate('myapp');
       const { switchAt, gap } = updateRollout.stateOf('myapp');
       applyAppUpdate.resetHistory();
-
-      updateRollout.onBlock(switchAt + gap);
+      // the timer runs only once the whole slot has passed
+      now = switchAt + gap;
+      clock.tick(switchAt - NOW);
       await settle();
 
       sinon.assert.notCalled(applyAppUpdate);
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: switchAt + 2 * gap });
     });
 
+    it('never switches an update a newer one replaced before its slot', async () => {
+      await updateRollout.evaluate('myapp');
+      const { switchAt } = updateRollout.stateOf('myapp');
+      inForce.myapp = { hash: 'newer', height: 1000 };
+      await updateRollout.evaluate('myapp');
+      applyAppUpdate.resetHistory();
+
+      advance(switchAt - NOW);
+      await settle();
+
+      expect(updateRollout.stateOf('myapp')).to.include({ hash: 'newer', state: 'ready' });
+      sinon.assert.notCalled(applyAppUpdate);
+    });
+
+    it('never switches an update a newer one replaced and is still preparing', async () => {
+      await updateRollout.evaluate('myapp');
+      const { switchAt } = updateRollout.stateOf('myapp');
+      inForce.myapp = { hash: 'newer', height: 1000 };
+      checkSynced.resolves(false);
+      await updateRollout.evaluate('myapp');
+      applyAppUpdate.resetHistory();
+
+      advance(switchAt - NOW);
+      await settle();
+
+      expect(updateRollout.stateOf('myapp')).to.include({ hash: 'newer', state: 'waiting' });
+      sinon.assert.notCalled(applyAppUpdate);
+    });
+
+    it('never switches an update the app reached another way before its slot', async () => {
+      await updateRollout.evaluate('myapp');
+      const { switchAt } = updateRollout.stateOf('myapp');
+      installed.myapp.hash = 'new';
+      await updateRollout.evaluate('myapp');
+      applyAppUpdate.resetHistory();
+
+      advance(switchAt - NOW);
+      await settle();
+
+      expect(updateRollout.stateOf('myapp')).to.equal(null);
+      sinon.assert.notCalled(applyAppUpdate);
+    });
+
+    it('starts a switch once', async () => {
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
+      let finish;
+      applyAppUpdate.withArgs('myapp').returns(new Promise((resolve) => { finish = resolve; }));
+      await updateRollout.evaluate('myapp');
+
+      advance(0);
+      await updateRollout.evaluate('myapp');
+      updateRollout.onBlock(1001);
+      await settle();
+
+      expect(applyAppUpdate.getCalls().filter((call) => call.args.length === 1)).to.have.length(1);
+      finish({ kind: 'switched' });
+    });
+
+    it('books the next slot when the switch finds the app busy', async () => {
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: false });
+      applyAppUpdate.withArgs('myapp').resolves({ kind: 'busy' });
+      await updateRollout.evaluate('myapp');
+      const { switchAt, gap } = updateRollout.stateOf('myapp');
+
+      advance(switchAt - NOW);
+      await settle();
+
+      sinon.assert.calledWithExactly(applyAppUpdate, 'myapp');
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: switchAt + 2 * gap });
+    });
+
+    it('prepares again after a switch that left the app out of date', async () => {
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
+      applyAppUpdate.withArgs('myapp').resolves({ kind: 'declined' });
+      await updateRollout.evaluate('myapp');
+
+      advance(0);
+      await settle();
+
+      sinon.assert.calledTwice(applyAppUpdate.withArgs('myapp', { prepareOnly: true }));
+    });
+  });
+
+  describe('a block at the tip', () => {
     it('asks again later each time an update is declined, at most 64 blocks apart', async () => {
       applyAppUpdate.resolves({ kind: 'declined' });
       await updateRollout.evaluate('myapp');
@@ -271,30 +386,6 @@ describe('updateRollout', () => {
       await updateRollout.evaluate('myapp');
 
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: 1001 });
-    });
-
-    it('books the next slot when the switch finds the app busy', async () => {
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
-      applyAppUpdate.withArgs('myapp').resolves({ kind: 'busy' });
-      await updateRollout.evaluate('myapp');
-      height = 1001;
-
-      updateRollout.onBlock(1001);
-      await settle();
-
-      sinon.assert.calledWithExactly(applyAppUpdate, 'myapp');
-      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: 1002 });
-    });
-
-    it('prepares again after a switch that left the app out of date', async () => {
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
-      applyAppUpdate.withArgs('myapp').resolves({ kind: 'declined' });
-      await updateRollout.evaluate('myapp');
-
-      updateRollout.onBlock(1001);
-      await settle();
-
-      sinon.assert.calledTwice(applyAppUpdate.withArgs('myapp', { prepareOnly: true }));
     });
   });
 });
