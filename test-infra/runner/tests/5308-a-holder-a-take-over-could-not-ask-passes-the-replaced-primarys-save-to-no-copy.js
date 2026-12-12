@@ -103,8 +103,9 @@ describe('a holder a take-over could not ask passes the replaced primary\'s save
     const newFrom = client(A).getLastEventId();
 
     await client(C).releaseCheckpoint(BEFORE_TAKE, appName);
-    await client(C).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: secondFrom });
+    await client(C).waitForEvent('copy:ready', (d) => d.appName === appName, 300000, { afterId: secondFrom });
     await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(C), 180000, { afterId: newFrom });
+    await client(C).waitForEvent('copy:reset', (d) => d.appName === appName, 180000, { afterId: secondFrom });
     await waitFor(async () => (await readPath(client(C), saved)) === null, {
       timeout: 180000, interval: 3000, label: 'the save reverted on the holder that never joined',
     });
@@ -120,8 +121,9 @@ describe('a holder a take-over could not ask passes the replaced primary\'s save
     cut = false;
     await releaseFluxos(client(B).container);
     held = false;
-    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
+    await client(B).waitForEvent('copy:ready', (d) => d.appName === appName, 300000, { afterId: oldFrom });
     await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(B), 180000, { afterId: newFrom });
+    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 180000, { afterId: oldFrom });
     await waitFor(async () => (await readPath(client(B), saved)) === null, {
       timeout: 180000, interval: 3000, label: 'the save reverted on the replaced primary',
     });

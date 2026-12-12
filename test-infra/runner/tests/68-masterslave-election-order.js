@@ -599,8 +599,12 @@ describe('primary election under a divergent placement order', function () {
     // it owns - here the folder's devices - and must leave the type the role set.
     const identifier = identifierOf(fdmApp);
     const folder = folderOf(fdmApp);
-    const target = fdmPrimary;
-    expect(target, 'fixture: an earlier test left no stood-down holder').to.not.equal(undefined);
+    // The syncthing stub refills no copy, and an emptied copy is rightly never
+    // promoted: the target is a stood-down holder whose copy was never emptied.
+    const emptied = (i) => env.clients[i].getEventBuffer().some((e) => e.event === 'copy:reset' && e.data?.appName === fdmApp);
+    const runningAtStart = await Promise.all(holders.map((i) => isUp(env.clients[i], fdmApp)));
+    const target = holders.find((i, k) => !runningAtStart[k] && !emptied(i));
+    expect(target, 'fixture: an earlier test left no stood-down holder whose copy was never emptied').to.not.equal(undefined);
     const targetIp = subnet.nodeIp(target + 1);
     const client = env.clients[target];
     expect((await getFolderConfig(targetIp, folder))?.type, 'fixture: the stood-down holder\'s folder receives').to.equal('receiveonly');

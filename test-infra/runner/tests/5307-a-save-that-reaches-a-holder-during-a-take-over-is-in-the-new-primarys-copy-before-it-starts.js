@@ -124,8 +124,9 @@ describe('a save reaching a holder during a take-over is in the new primary befo
     await client(B).waitForEvent('generation:outside', (d) => d.appName === appName, 300000, { afterId: oldFrom });
     expect(await readPath(client(A), later), 'the later save on the new primary').to.equal(null);
     expect(await readPath(client(C), later), 'the later save on the second standby').to.equal(null);
-    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 300000, { afterId: oldFrom });
+    await client(B).waitForEvent('copy:ready', (d) => d.appName === appName, 300000, { afterId: oldFrom });
     await client(A).waitForEvent('generation:admitted', (d) => d.appName === appName && d.peer === socket(B), 180000, { afterId: newFrom });
+    await client(B).waitForEvent('copy:reset', (d) => d.appName === appName, 180000, { afterId: oldFrom });
     await waitFor(async () => (await readPath(client(B), later)) === null && (await readPath(client(B), unsent)) === 'unsent\n', {
       timeout: 180000, interval: 3000, label: 'the replaced primary holding the new primary\'s copy',
     });
