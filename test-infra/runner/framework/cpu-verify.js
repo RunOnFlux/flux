@@ -18,13 +18,14 @@ const DIST = join(dirname(fileURLToPath(import.meta.url)), '../../flux-cpuverify
 export const CpuAnswer = Object.freeze({ PASS: 'pass', WRONG: 'wrong', HANG: 'hang' });
 
 const STAND_IN = `#!/bin/sh
-began=$(date +%s%3N)
+now_ms() { date +%s%N | cut -c1-13; }
+began=$(now_ms)
 apps=$(docker ps --format '{{.Names}}' | grep -E '^(flux|zel)' | tr '\\n' ' ')
 answer=$(cat ${STATE}/answer)
 [ "$answer" = hang ] && exec sleep 600
 touch ${STATE}/running
 sleep "$(cat ${STATE}/takes)"
-echo "$began $(date +%s%3N) $answer $apps" >> ${STATE}/runs
+echo "$began $(now_ms) $answer $apps" >> ${STATE}/runs
 rm -f ${STATE}/running
 if [ "$answer" = wrong ]; then
   echo '{"result":"wrong","rounds":1000,"wrong":7,"cpus":[{"cpu":0,"wrong":0},{"cpu":3,"wrong":7}]}'

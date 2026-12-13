@@ -9594,6 +9594,22 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       sinon.assert.callOrder(appsRuntimeState.setLeaving, stayingCopies.stayingCopies);
     });
 
+    it('needs one other copy of an app that moves by its full count too', async () => {
+      stays('5.6.7.8:16127');
+      registryManager.getApplicationGlobalSpecifications.resolves({
+        name: 'a',
+        version: 8,
+        instances: 3,
+        description: 'a game geolocationMode:keep',
+        geolocation: ['acEU_GB'],
+        compose: [{ name: 'server', containerData: 'g:/data' }],
+      });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['appone', 'apptwo']);
+    });
+
     it('keeps the only copy, and takes its leaving mark back', async () => {
       stays();
 

@@ -269,10 +269,12 @@ exit "$c"`);
     exits(1, 1, 0, 2, 0, 0);
     await boot();
 
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       // eslint-disable-next-line no-await-in-loop
       await next(10 * 60 * 1000);
     }
+    expect(service.isBad(), 'two passes and a check with no answer').to.equal(true);
+    await next(10 * 60 * 1000);
 
     expect(service.isBad()).to.equal(false);
   });
@@ -316,7 +318,7 @@ exit "$c"`);
   });
 
   it('is held all the same when the verdict cannot be stored, and stores it at the next check', async () => {
-    exits(1);
+    exits(1, 1, 2);
     stored = new Error('db down');
     // what is read back is an error object, spread into nothing
     await boot();
