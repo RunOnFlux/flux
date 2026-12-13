@@ -1817,6 +1817,7 @@ describe('fluxService tests', () => {
       expect(result.data.flux.dosStaging).to.equal(null);
       expect(result.data.flux.uplink).to.eql({ tunnel: 'unknown', mtu: null, rttMs: null });
       expect(result.data.flux.kernel).to.eql({ tainted: 4736, flags: ['D', 'W', 'O'] });
+      expect(result.data.flux.cpu).to.eql({ state: 'unchecked', bad: false, cpus: [] });
       expect(result.data.flux.cloudUI).to.eql({ tag: 'v3.20.22', sha256: 'abc123' });
       expect(result.data.flux.dockerVersion).to.equal('27.5.1');
       expect(result.data.flux.mongoDbVersion).to.equal('7.0.14');

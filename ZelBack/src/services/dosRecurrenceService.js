@@ -21,7 +21,7 @@ const {
 //   - the 4th and later: held out for LONG_HOLD_BLOCKS, then the same.
 //
 // A failure is the node not doing what a node must: its ports not answering, its
-// router refusing it, its host stalled, its peers dropping. A DOS a policy sets
+// router refusing it, its host stalled, its peers dropping, its CPU wrong. A DOS a policy sets
 // on purpose (residential, tampering, a version floor, a second machine on the
 // collateral, a misconfigured fluxd, the IP change limit) is not one: it ends
 // when its condition does, and repeating it says nothing about the node failing.
@@ -47,6 +47,7 @@ const FAILURE_OWNERS = [
   nodeDosState.StickyDosOwner.BOOT,
   nodeDosState.StickyDosOwner.HOST_STALL,
   nodeDosState.StickyDosOwner.PEER_SET_STABILITY,
+  nodeDosState.StickyDosOwner.CPU,
 ];
 
 // The record as last stored: the heights of the episodes in the window, each hold

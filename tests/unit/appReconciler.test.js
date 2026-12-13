@@ -1143,6 +1143,20 @@ describe('appReconciler tests', () => {
       expect((await appReconciler.desiredRunState('db_App')).reason).to.equal('fenced');
     });
 
+    it('starts no component of any kind while this node refuses starts, and says so', async () => {
+      const containerStartGate = require('../../ZelBack/src/services/utils/containerStartGate');
+      containerStartGate.refuse('this machine\'s CPU returned wrong results');
+      try {
+        await appReconciler.reconcile('www_App');
+        expect(stubs.dockerService.appDockerStart.called).to.be.false;
+        expect((await appReconciler.desiredRunState('www_App')).reason).to.equal('startsRefused');
+      } finally {
+        containerStartGate.refuse(null);
+      }
+      await appReconciler.reconcile('www_App');
+      expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App'), 'canary: it starts once they are not refused').to.be.true;
+    });
+
     it('does not read a fence for a component that is not g:', async () => {
       stubs.appsRuntimeState.isFenced.resolves(true);
       expect((await appReconciler.desiredRunState('www_App')).reason).to.not.equal('fenced');

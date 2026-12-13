@@ -94,6 +94,7 @@ const LeavingReason = Object.freeze({
   UNSUITED: 'UNSUITED',
   EVACUATION: 'EVACUATION',
   SURPLUS: 'SURPLUS',
+  BAD_CPU: 'BAD_CPU',
 });
 
 // crash-recovery backoff ladder: immediate, 30s, 5m, 15m, 30m cap. Tunable via
