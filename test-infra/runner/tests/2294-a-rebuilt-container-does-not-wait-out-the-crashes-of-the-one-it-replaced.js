@@ -61,16 +61,19 @@ describe('a rebuilt container does not wait out old crashes', function () {
   const isUp = async (component, name) => (await listAppContainers(primary().container))
     .some((c) => c.name === `flux${component}_${name}` && c.status?.startsWith('Up'));
 
+  const answerSince = (identifier, from) => primary().waitForEvent('reconciler:actuated', (d) => d?.identifier === identifier
+    && ['started', 'backoff'].includes(d?.action), START_MS, { afterId: from });
   // What the reconciler does about one crash of a running container.
   const crash = async (component, name) => {
     await waitFor(() => isUp(component, name), { timeout: START_MS, interval: 1000, label: `${component} runs before it is crashed` });
     const from = primary().getLastEventId();
     const killed = await crashAppContainer(primary().container, name, component);
     expect(killed.exitCode, `fixture: ${component} was killed (${killed.output})`).to.equal(0);
-    return primary().waitForEvent('reconciler:actuated', (d) => d?.identifier === `${component}_${name}`
-      && ['started', 'backoff'].includes(d?.action), START_MS, { afterId: from });
+    return answerSince(`${component}_${name}`, from);
   };
+  // A component that is down owes the wait already: nothing else keeps one down here.
   const oweTheWait = async (component, name) => {
+    if (!(await isUp(component, name))) return;
     let answer = await crash(component, name);
     if (answer.data.action === 'started') answer = await crash(component, name);
     expect(answer.data.action, `fixture: ${component} owes a wait`).to.equal('backoff');
@@ -145,7 +148,7 @@ describe('a rebuilt container does not wait out old crashes', function () {
 
   it('starts a g: component on its primary once that component is redeployed', async function () {
     this.timeout(400000);
-    if (await isUp('db', appName)) await oweTheWait('db', appName);
+    await oweTheWait('db', appName);
     const from = primary().getLastEventId();
     await primary().redeployComponent(appName, 'db', await ownerAuth(PRIMARY));
     const ended = await primary().waitForEvent('app:componentRedeployed', (d) => d?.identifier === DB, START_MS, { afterId: from });
@@ -163,7 +166,8 @@ describe('a rebuilt container does not wait out old crashes', function () {
     expect(removed.exitCode, `fixture: db's container was removed (${removed.output})`).to.equal(0);
 
     const recreated = await waitForReconcileActuated(primary(), DB, 'recreated', 180000, { afterId: from });
-    const paced = await waitForReconcileActuated(primary(), DB, 'backoff', START_MS, { afterId: recreated.id });
+    const paced = await answerSince(DB, recreated.id);
+    expect(paced.data.action, 'what became of the recreated db').to.equal('backoff');
     expect(paced.data.waitMs, 'the wait the recreated db owes').to.be.greaterThan(10 * START_MS);
     expect(await getAppContainerId(primary().container, appName, 'db'), 'canary: db has a container').to.not.equal(null);
     await holdsFor(START_MS, { [PRIMARY]: [], [STANDBY]: [] });
@@ -173,7 +177,7 @@ describe('a rebuilt container does not wait out old crashes', function () {
 
   it('starts a g: component on its primary once an update rebuilds it', async function () {
     this.timeout(900000);
-    if (await isUp('db', appName)) await oweTheWait('db', appName);
+    await oweTheWait('db', appName);
     await stopTicker();
     const updated = await buildSeedableUpdate(app, (spec) => {
       spec.compose[0].environmentParameters = [...spec.compose[0].environmentParameters, 'FIXED=yes'];
@@ -191,12 +195,14 @@ describe('a rebuilt container does not wait out old crashes', function () {
   it('starts nothing on the standby when the app is redeployed there', async function () {
     this.timeout(300000);
     const standby = env.clients[STANDBY];
+    const before = await oneHolderAtMost();
     const from = standby.getLastEventId();
     await standby.redeployApp(appName, await ownerAuth(STANDBY));
     const ended = await standby.waitForEvent('app:softRedeployed', (d) => d?.name === appName, START_MS, { afterId: from });
     expect(ended.data.outcome, 'canary: the standby redeployed the app').to.equal('installed');
     await standby.waitForEvent('reconciler:swept', () => true, 120000, { afterId: ended.id });
-    await holdsFor(15000, { [PRIMARY]: ['db'], [STANDBY]: [] });
+    expect(before[STANDBY], 'canary: the standby ran nothing before').to.deep.equal([]);
+    await holdsFor(15000, before);
   });
 
   it('meets the first crash of a component rebuilt on a new volume with a restart', async function () {
