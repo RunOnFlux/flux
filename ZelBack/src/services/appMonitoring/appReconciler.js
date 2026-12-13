@@ -15,6 +15,7 @@ const containerHealthMonitor = require('./containerHealthMonitor');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const { localAppsInformation } = require('../utils/appConstants');
+const containerStartGate = require('../utils/containerStartGate');
 
 // The single, level-based actuator for app containers. Every trigger (docker
 // die event, stream reconnect, hourly tick, boot, post-install, and the
@@ -479,6 +480,8 @@ async function effectiveDesiredRunning(identifier, spec, exitCode) {
     const reason = operatorStop.startRequested ? 'startAwaitsElection' : 'operatorStopped';
     return { desired: false, reason, force: operatorStop.force };
   }
+  // This node starts no app, whatever asks for one (containerStartGate).
+  if (containerStartGate.refusedBecause()) return { desired: false, reason: 'startsRefused', force: false };
   // Rejects when the read fails, as the lock does: an unread mark is not a cleared one.
   if (await appsRuntimeState.isRestoreUnfinished(identifier)) {
     return { desired: false, reason: 'restoreUnfinished', force: false };

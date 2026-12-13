@@ -72,6 +72,7 @@ const backupRestoreService = require('./services/backupRestoreService');
 const appTamperingDetectionService = require('./services/appTamperingDetectionService');
 const uplinkService = require('./services/uplinkService');
 const kernelService = require('./services/kernelService');
+const cpuVerifyService = require('./services/cpuVerifyService');
 const fluxEventBus = require('./services/utils/fluxEventBus');
 const sessionRevocations = require('./services/sessionGrants/sessionRevocations');
 const appInstructions = require('./services/appInstructions/appInstructions');
@@ -209,6 +210,7 @@ module.exports = [
   // Uncached: the answer depends on who is asking.
   { method: 'get', path: '/flux/uplink', guards: ['rejectQueryParameters'], auth: TEAM_CHANGE, module: uplinkService, fn: 'uplinkAPI' },
   { method: 'get', path: '/flux/kernel', guards: ['rejectQueryParameters'], cache: '60 seconds', auth: ANYONE, module: kernelService, fn: 'kernelAPI' },
+  { method: 'get', path: '/flux/cpu', guards: ['rejectQueryParameters'], cache: '60 seconds', auth: ANYONE, module: cpuVerifyService, fn: 'cpuAPI' },
   { method: 'get', path: '/flux/zelid', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxZelID' }, // DEPERCATED
   { method: 'get', path: '/flux/id', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxZelID' },
   { method: 'get', path: '/flux/fluxids', cache: '30 seconds', auth: ANYONE, module: fluxService, fn: 'getFluxIds' },

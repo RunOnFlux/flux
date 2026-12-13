@@ -589,6 +589,49 @@ describe('primaryRole', () => {
       sinon.assert.calledWith(t.bus.count, 'primaryRole:returned', APP, 'heldPaused');
     });
 
+    // A node that starts no app: its data reaches the other holders, and none of them
+    // takes it for free while it still sends.
+    describe('on a node that starts no app', () => {
+      const hold = (t, state) => t.role.holdAsStandby(APP, FOLDER, { mayRun: false, othersHold: async () => state });
+
+      it('unpauses the folder, still sending, and starts nothing', async () => {
+        const t = loadRole({ folder: PAUSED_SENDING });
+
+        await hold(t, PeerComponent.NOT_RUNNING);
+        await t.role.whenSettled(APP);
+
+        expect(t.calls).to.deep.equal([['patch', FOLDER, { paused: false }]]);
+        expect(t.reconciler.committed).to.deep.equal([]);
+        expect(returned(t)).to.deep.equal([{ identifier: APP, outcome: 'keptDown' }]);
+      });
+
+      [PeerComponent.NOT_RUNNING, PeerComponent.UNKNOWN].forEach((state) => {
+        it(`leaves a sending folder sending while the other holders are ${state}`, async () => {
+          const t = loadRole({ folder: { ...PAUSED_SENDING, paused: false } });
+
+          await hold(t, state);
+
+          expect(t.calls).to.deep.equal([]);
+        });
+      });
+
+      it('makes a sending folder receive once another holder runs the component', async () => {
+        const t = loadRole({ folder: { ...PAUSED_SENDING, paused: false } });
+
+        await hold(t, PeerComponent.RUNNING);
+
+        expect(t.calls).to.deep.equal([['folder', FOLDER, 'receiveonly', 'scanFirst']]);
+      });
+
+      it('discards a paused copy another holder has replaced, as any node does', async () => {
+        const t = loadRole({ folder: PAUSED_SENDING });
+
+        await hold(t, PeerComponent.RUNNING);
+
+        expect(t.calls).to.deep.equal([['folder', FOLDER, 'receiveonly', 'unpause']]);
+      });
+    });
+
     it('stays paused when its caller cannot ask the other holders', async () => {
       const t = loadRole({ folder: PAUSED_SENDING });
 

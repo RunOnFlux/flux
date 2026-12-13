@@ -1089,6 +1089,24 @@ describe('appStartupManager tests', () => {
       });
     });
 
+    it('starts no app before the check of its CPUs has answered', async () => {
+      const cpuVerifyService = require('../../ZelBack/src/services/cpuVerifyService');
+      let answer;
+      sinon.stub(cpuVerifyService, 'whenFirstChecked').returns(new Promise((resolve) => { answer = resolve; }));
+      const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      for (let i = 0; i < 20; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+      sinon.assert.calledOnce(cpuVerifyService.whenFirstChecked);
+      expect(globalStateStub.bootContainerStateSettled, 'containers may start').to.not.equal(true);
+
+      answer();
+      await boot;
+
+      expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+    });
+
     it('removes every app, and settles, when boot has not decided its apps by the deadline', async () => {
       const clock = sinon.useFakeTimers({ toFake: ['Date'] });
       try {

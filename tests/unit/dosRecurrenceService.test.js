@@ -263,14 +263,18 @@ describe('dosRecurrenceService tests', () => {
     expect(placementHeld()).to.equal(false);
   });
 
-  it('counts a failure a sticky owner holds the node out for', async () => {
-    const { BOOT } = nodeDosState.StickyDosOwner;
-    nodeDosState.setStickyDos(BOOT, 'boot did not meet fluxd ready within 300s of FluxOS\'s start');
-    await service.settled();
-    nodeDosState.clearStickyDos(BOOT);
-    await service.settled();
+  [
+    ['BOOT', 'boot did not meet fluxd ready within 300s of FluxOS\'s start'],
+    ['CPU', 'This machine\'s CPU returned wrong results when checked'],
+  ].forEach(([owner, reason]) => {
+    it(`counts a failure ${owner} holds the node out for`, async () => {
+      nodeDosState.setStickyDos(nodeDosState.StickyDosOwner[owner], reason);
+      await service.settled();
+      nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner[owner]);
+      await service.settled();
 
-    expect(stored.episodeHeights).to.deep.equal([1000]);
-    expect(placementHeld()).to.equal(true);
+      expect(stored.episodeHeights).to.deep.equal([1000]);
+      expect(placementHeld()).to.equal(true);
+    });
   });
 });
