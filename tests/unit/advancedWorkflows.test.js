@@ -9616,7 +9616,11 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
 
       expect(removed()).to.deep.equal([]);
-      sinon.assert.calledWith(appsRuntimeState.clearLeaving, 'appone');
+      // the last word on the mark: left standing, no other holder would count this copy
+      ['appone', 'apptwo'].forEach((name) => {
+        const marks = [...appsRuntimeState.setLeaving.getCalls(), ...appsRuntimeState.clearLeaving.getCalls()].filter((call) => call.args[0] === name);
+        expect(marks.sort((a, b) => a.callId - b.callId).pop().proxy, name).to.equal(appsRuntimeState.clearLeaving);
+      });
     });
 
     it('keeps an app whose specification it cannot read, and goes on to the next', async () => {
