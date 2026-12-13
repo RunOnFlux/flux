@@ -107,6 +107,9 @@ function otherHostCount(locations, localSocketAddr) {
  *   identifier is running on this node right now. Required.
  * @param {Set<string>} [deps.handedBack] Identifiers of the components an attempt
  *   has stopped, scanned and proven (leavingCopy).
+ * @param {boolean} [deps.runsNothing] Whether this node starts no app. Its copy then
+ *   counts for nothing in the app's strength, and every synced component is scanned
+ *   and proven: what a primary wrote before it went down may not be indexed yet.
  * @returns {Promise<{safe: boolean, code: string, reason: string}>} `code` is
  *   the machine-readable verdict - a refusal because the election cannot answer
  *   reads identically to an idle pass without it, and a node stuck that way
@@ -123,6 +126,7 @@ async function canSafelyRemoveApp(appName, deps) {
     isComponentRunningLocally,
     shuttingDownDevices,
     handedBack = new Set(),
+    runsNothing = false,
   } = deps;
 
   try {
@@ -161,7 +165,7 @@ async function canSafelyRemoveApp(appName, deps) {
     // releases the next one. Acting while it is ALREADY short would take a
     // second copy off an app that is mid-replacement.
     const required = requiredInstances(spec);
-    if (locations.length < required) {
+    if (!runsNothing && locations.length < required) {
       return {
         safe: false,
         code: 'BELOW_INSTANCE_COUNT',
@@ -263,7 +267,7 @@ async function canSafelyRemoveApp(appName, deps) {
     // The other copies of an r: or s: component run alongside this one, so there is no
     // role to hand over: everything else has passed, and what is left is that this
     // copy can write after any check. `stop` names what the attempt stops.
-    const stop = synced.filter((component) => component.syncMode !== 'g' && !handedBack.has(component.identifier));
+    const stop = synced.filter((component) => (runsNothing || component.syncMode !== 'g') && !handedBack.has(component.identifier));
     if (stop.length) {
       return {
         safe: false,

@@ -299,9 +299,13 @@ function heldByOperation(identifier) {
  * @param {object} [opts]
  * @param {() => Promise<string>} [opts.othersHold] The PeerComponent state of the
  *   other holders.
+ * @param {boolean} [opts.mayRun] False on a node that starts no app. Its sending
+ *   folder then stays so while no other holder runs the component, unpaused and with
+ *   nothing started: what it wrote last reaches the other holders, and none of them
+ *   starts on a copy that lacks it until this node gives the app up.
  * @returns {Promise<void>}
  */
-async function holdAsStandby(identifier, appId, { othersHold } = {}) {
+async function holdAsStandby(identifier, appId, { othersHold, mayRun = true } = {}) {
   if (changes.get(identifier) || isPrimary(identifier)) return;
   // A fenced copy's folder is its fence's alone (cutoffFence), and while its fence
   // cannot be read it is not released.
@@ -336,10 +340,12 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
     log.info(`primaryRole - ${identifier} returned as primary and no other holder runs it; it resumes as primary`);
     const unpaused = await syncthingFolderWrites.patchFolder(appId, { paused: false });
     if (unpaused?.status !== 'success') return;
-    fluxEventBus.publish('primaryRole:returned', { identifier, outcome: 'kept' });
-    promote(identifier, appId);
+    fluxEventBus.publish('primaryRole:returned', { identifier, outcome: mayRun ? 'kept' : 'keptDown' });
+    if (mayRun) promote(identifier, appId);
     return;
   }
+  if (!mayRun && folder?.type === 'sendreceive'
+    && (!othersHold || await othersHold() !== PeerComponent.RUNNING)) return;
   await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly', { scanFirst: true });
 }
 

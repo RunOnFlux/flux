@@ -34,6 +34,7 @@ const dockerService = require('./dockerService');
 const upnpService = require('./upnpService');
 const uplinkService = require('./uplinkService');
 const kernelService = require('./kernelService');
+const cpuVerifyService = require('./cpuVerifyService');
 const containerRuntimeService = require('./containerRuntimeService');
 const enterpriseConfig = require('./utils/enterpriseConfig');
 const { answerDaemonUnavailable } = require('./utils/routeGuards');
@@ -1503,6 +1504,7 @@ async function getFluxInfo(req, res) {
     info.flux.staticIp = geolocationService.isStaticIP();
     info.flux.uplink = uplinkService.getUplinkSummary();
     info.flux.kernel = await kernelService.getTaintSummary();
+    info.flux.cpu = cpuVerifyService.getSummary();
     // How far this node is through being staged out of service, or null. Read
     // beside `dos` below, which reports the last stage: the three read together
     // as HOLD, then EVACUATE, then EVACUATE with a DOS.

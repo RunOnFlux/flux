@@ -15,6 +15,7 @@ const fluxEventBus = require('./utils/fluxEventBus');
 const cpuBurstHelper = require('./utils/cpuBurstHelper');
 const LogFrameDecoder = require('./utils/logFrameDecoder');
 const appSlice = require('./appLifecycle/appSlice');
+const containerStartGate = require('./utils/containerStartGate');
 const { requirePlainMountSources } = require('./utils/plainPaths');
 const { appsFolder } = require('./utils/appConstants');
 
@@ -1473,7 +1474,7 @@ async function appDockerStart(idOrName) {
     await requirePlainBindSources(await dockerContainer.inspect({ abortSignal: deadline(PROBE_TIMEOUT_MS) }));
 
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }); // may throw
+    await containerStartGate.start(idOrName, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) })); // may throw
 
     // Apply CFS burst after start — cgroup paths only exist once the container
     // is running. Eligibility was decided at appDockerCreate time and stamped
@@ -1557,7 +1558,7 @@ async function appDockerRestart(idOrName) {
   if (!containerInfo.State.Running) {
     // If stopped, start it instead of restarting
     globalState.stoppingContainers.delete(getDockerName(idOrName));
-    await dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) });
+    await containerStartGate.start(idOrName, () => dockerContainer.start({ abortSignal: deadline(REQUEST_TIMEOUT_MS) }));
     return `Flux App ${idOrName} was stopped, successfully started.`;
   }
 

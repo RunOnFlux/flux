@@ -33,6 +33,7 @@ const { getNonGComponentIdentifiers, parseContainerName, appLocationLapsesAt } =
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
 const bootDeadline = require('../utils/bootDeadline');
 const ownLocationLapse = require('./ownLocationLapse');
+const cpuVerifyService = require('../cpuVerifyService');
 
 /**
  * Get all installed apps from local database
@@ -619,6 +620,10 @@ async function manageAppsOnBoot(bootContext) {
       log.error('appStartupManager - This node\'s address was not known by boot\'s deadline; removing all apps');
       return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
     }
+
+    // A node whose CPU returns wrong results starts no app, and the check runs only
+    // while none does: boot starts none until it has answered.
+    await cpuVerifyService.whenFirstChecked();
 
     log.info('appStartupManager - Daemon, DB, address and node confirmed, reconciling apps');
     await openInstalledAppPorts();

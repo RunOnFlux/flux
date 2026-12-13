@@ -33,6 +33,15 @@ module.exports = {
     stuckIntervals: 6,
     stopWindowMs: 60 * 1000,
   },
+  cpuVerify: {
+    program: '/usr/libexec/flux/flux-cpuverifyd',
+    seconds: 2,
+    killAfterMs: 15000,
+    passesToReturn: 3,
+    goodIntervalMs: 21600000,
+    badIntervalMs: 600000,
+    watchMs: 3600000,
+  },
   // The least time between two fetches of the node list: under the 30 s block
   // time, so the list refreshes on every block.
   networkState: {
