@@ -9596,6 +9596,8 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
     it('needs one other copy of an app that moves by its full count too', async () => {
       stays('5.6.7.8:16127');
+      const hw = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+      sinon.stub(hw, 'appGeolocationVerdict').resolves({ verdict: hw.GeoVerdict.PASS, source: hw.GeoSource.TABLE });
       registryManager.getApplicationGlobalSpecifications.resolves({
         name: 'a',
         version: 8,
@@ -9621,6 +9623,16 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
         const marks = [...appsRuntimeState.setLeaving.getCalls(), ...appsRuntimeState.clearLeaving.getCalls()].filter((call) => call.args[0] === name);
         expect(marks.sort((a, b) => a.callId - b.callId).pop().proxy, name).to.equal(appsRuntimeState.clearLeaving);
       });
+    });
+
+    it('gives an app up though it cannot read where the app belongs', async () => {
+      stays('5.6.7.8:16127');
+      const hw = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+      sinon.stub(hw, 'appGeolocationVerdict').rejects(new Error('location table unreadable'));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['appone', 'apptwo']);
     });
 
     it('keeps an app whose specification it cannot read, and goes on to the next', async () => {
