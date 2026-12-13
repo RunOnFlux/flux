@@ -3836,18 +3836,19 @@ async function checkAndRemoveApplicationInstance({
       };
     };
     const readPlacement = async (appName) => {
+      let rule = null;
       try {
         const spec = await registeredSpecification(appName);
         if (!spec) return {
           misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
         };
-        const geo = await hwRequirements.appGeolocationVerdict(spec);
-        const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
         // What a copy leaving the app counts, read from its registered
         // specification; an app whose specification this node cannot read
         // moves nothing. A node that does not run ArcaneOS never decrypts: an
         // app registered as enterprise is handed back (readUnfit).
-        const rule = decryptable(spec) ? await placementRule.placementRuleOf(spec) : null;
+        rule = decryptable(spec) ? await placementRule.placementRuleOf(spec) : null;
+        const geo = await hwRequirements.appGeolocationVerdict(spec);
+        const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
         return {
           spec: rule?.readable ?? spec,
           rule,
@@ -3857,8 +3858,9 @@ async function checkAndRemoveApplicationInstance({
         };
       } catch (error) {
         log.warn(`Give-up-an-app pass: geolocation of ${appName} unreadable: ${error.message}`);
+        // Where the app belongs is unknown; what its copies are is not.
         return {
-          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
+          spec: rule?.readable, misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
         };
       }
     };
