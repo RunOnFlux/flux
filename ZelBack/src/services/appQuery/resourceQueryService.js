@@ -77,17 +77,20 @@ async function fluxUsage(req, res) {
  *
  * `componentsLocked` is the number of components counted, reservations included.
  * Each reserves `config.fluxapps.defaultSwap` of disk for its swap, which the app
- * swap pool provisions. `swapPoolHddHeld` (GB) is the pool's disk beyond that,
- * which a new install is admitted against and an update is not. `excludedHdd` is
+ * swap pool provisions. `swapPoolHddHeld` (GB) is the pool's disk beyond that and
+ * beyond the swap of `arrivingComponents`, which capacity the pool has to spare
+ * covers: a new install is admitted against it and an update is not. `excludedHdd` is
  * the disk the app left out holds as it is installed, 0 when it has no row.
  *
  * @param {object} [options]
  * @param {string} [options.excludeApp] Name of an installed app left out of the totals.
+ * @param {number} [options.arrivingComponents] Components of the app being admitted,
+ *   counted in none of the totals.
  * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, componentsLocked, swapPoolHddHeld, excludedHdd, unreadable}.
  *   Rejects with the original error when the installed apps cannot be read: a
  *   node that cannot count what it has committed has no totals to give.
  */
-async function appsResources({ excludeApp } = {}) {
+async function appsResources({ excludeApp, arrivingComponents = 0 } = {}) {
   log.info('Checking appsResources');
   const dbopen = dbHelper.databaseConnection();
   const appsDatabase = dbopen.db(config.database.appslocal.database);
@@ -134,7 +137,7 @@ async function appsResources({ excludeApp } = {}) {
   reservations.forEach(count);
   // eslint-disable-next-line global-require
   const appSwapPoolService = require('../appLifecycle/appSwapPoolService');
-  const paidSwapBytes = componentsLocked * config.fluxapps.defaultSwap * appSwapPoolService.GB;
+  const paidSwapBytes = (componentsLocked + arrivingComponents) * config.fluxapps.defaultSwap * appSwapPoolService.GB;
   const swapPoolHddHeld = appSwapPoolService.heldBeyondPaid(paidSwapBytes) / appSwapPoolService.GB;
   const appsUsage = {
     appsCpusLocked,

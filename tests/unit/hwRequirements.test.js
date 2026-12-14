@@ -514,6 +514,35 @@ describe('hwRequirements tests', () => {
       });
     });
 
+    it('asks what the swap pool holds with a new install\'s components arriving, and an update\'s not', async () => {
+      const appsResources = sinon.stub().resolves({
+        status: 'success',
+        data: { appsCpusLocked: 0, appsRamLocked: 0, appsHddLocked: 0 },
+      });
+      const node = proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+        '../serviceHelper': serviceHelperStub,
+        '../benchmarkService': {
+          getBenchmarks: sinon.stub().resolves({ status: 'success', data: { cpucores: 8, ram: 16000, ssd: 880 } }),
+        },
+        '../generalService': { nodeTier: sinon.stub().resolves('stratus') },
+        '../appQuery/resourceQueryService': { appsResources },
+        '../../lib/log': logStub,
+        config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
+          lockedSystemResources: {
+            cpu: 0, ram: 0, hdd: 0, extrahdd: 0,
+          },
+        },
+      });
+      const twoComponents = { version: 8, compose: [1, 1].map((hdd) => ({ cpu: 1, ram: 100, hdd })) };
+
+      await node.hwShortfall(twoComponents);
+      await node.hwShortfall(twoComponents, { replacing: 'explorer' });
+
+      expect(appsResources.firstCall.args[0]).to.deep.equal({ excludeApp: undefined, arrivingComponents: 2 });
+      expect(appsResources.secondCall.args[0]).to.deep.equal({ excludeApp: 'explorer' });
+    });
+
     describe('the disk an app is compared by', () => {
       // 880 GB benchmarked leaves 836 for apps.
       const onNode = (usage) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {

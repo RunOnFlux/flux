@@ -301,6 +301,30 @@ describe('resourceQueryService tests', () => {
       expect(usage.data.appsHddLocked).to.equal(10 + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap);
     });
 
+    // Swap the pool has to spare becomes the arriving app's, which its own footprint
+    // already charges it for.
+    it('counts the swap of the components arriving as paid for, in what the pool holds alone', async () => {
+      const collection = config.database.appslocal.collections.appsInformation;
+      try {
+        await database.collection(collection).drop();
+      } catch (err) {
+        // Collection doesn't exist
+      }
+      await dbHelper.insertManyToDatabase(database, collection, [
+        {
+          name: 'Plain', version: 3, tiered: false, cpu: 1, ram: 1000, hdd: 10,
+        },
+      ]);
+      sinon.stub(messageHelper, 'createDataMessage').callsFake((data) => ({ status: 'success', data }));
+      const heldBeyondPaid = sinon.stub(appSwapPoolService, 'heldBeyondPaid').returns(0);
+
+      const usage = await resourceQueryService.appsResources({ arrivingComponents: 2 });
+
+      sinon.assert.calledOnceWithExactly(heldBeyondPaid, 3 * config.fluxapps.defaultSwap * appSwapPoolService.GB);
+      expect(usage.data.componentsLocked).to.equal(1);
+      expect(usage.data.appsHddLocked).to.equal(10 + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap);
+    });
+
     describe('an app holding a reservation', () => {
       const collection = config.database.appslocal.collections.appsInformation;
       const rows = [

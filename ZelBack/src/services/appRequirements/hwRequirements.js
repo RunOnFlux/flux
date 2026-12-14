@@ -482,7 +482,7 @@ async function nodeKindShortfall(appSpecs) {
  * @param {string} [options.replacing] Name of an installed app whose resources are not counted.
  * @param {boolean} [options.newInstall] The app is not installed here. Defaults to
  *   true when nothing is replaced. Only a new install is admitted against the swap
- *   pool's disk beyond what is paid: an update or redeploy refused here removes
+ *   pool's disk beyond what is paid, its own swap included: an update or redeploy refused here removes
  *   an app the node runs.
  * @returns {Promise<string|null>}
  */
@@ -490,13 +490,16 @@ async function hwShortfall(appSpecs, options = {}) {
   const newInstall = options.newInstall ?? !options.replacing;
   // appSpecs has hdd, cpu and ram assigned to correct tier
   const tier = await generalService.nodeTier();
-  const resourcesLocked = await appsResources({ excludeApp: options.replacing });
+  const needed = appFootprint(appSpecs, tier);
+  const resourcesLocked = await appsResources({
+    excludeApp: options.replacing,
+    ...(newInstall && { arrivingComponents: needed.components }),
+  });
 
   if (resourcesLocked.status !== 'success') {
     throw new Error('Unable to obtain locked system resources by Flux Apps. Aborting.');
   }
 
-  const needed = appFootprint(appSpecs, tier);
   const specs = await getNodeSpecs();
   const totalSpaceOnNode = specs.ssdStorage;
   if (totalSpaceOnNode === 0) {
