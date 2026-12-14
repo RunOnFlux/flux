@@ -163,7 +163,7 @@ describe('an update shrinks a volume only while nothing uses it', function () {
 
     const { updated, mark } = await shrinkTo(3);
     const busy = () => appEvents(env, HOLDER, 'update:retry', appName, mark).filter((d) => d.kind === 'busy' && d.hash === updated.hash);
-    await driveFleetUntil(env, async () => busy().length >= 3, { blocks: 20, label: 'the update found the volume in use three times' });
+    await driveFleetUntil(env, async () => busy().length >= 3, { timeoutMs: UPDATED_MS, label: 'the update found the volume in use three times' });
 
     expect(await fileOperation(), 'fixture: the file operation ended by itself').to.equal(operation);
     const switches = appEvents(env, HOLDER, 'update:switching', appName, mark);
