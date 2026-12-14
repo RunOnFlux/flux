@@ -2,7 +2,8 @@ const childProcess = require('child_process');
 const path = require('path');
 const util = require('util');
 
-// Root hooks for the unit suite (mocha --require, beside timerLeftovers.js).
+// Root hooks for the unit suite. The first mocha --require: the other hooks load
+// FluxOS modules, which keep the child_process functions they find.
 //
 // A unit test runs no program on the host. Every way FluxOS starts one (its own
 // runCommand, node-cmd, child_process used directly) ends in child_process, so
