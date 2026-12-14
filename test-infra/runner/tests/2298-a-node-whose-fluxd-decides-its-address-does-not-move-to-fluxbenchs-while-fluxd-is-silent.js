@@ -34,7 +34,9 @@ describe('a node whose fluxd decides its address, while fluxd does not answer', 
   const node = (i) => env.clients[i];
   const record = (i) => dbClient(i + 1).ownAddressRecord();
   const elsewhere = (i) => node(i).ip.replace(/\.\d+$/, `.${230 + i}`);
-  const movesOf = (i, afterId) => node(i).getEventBuffer().filter((e) => e.event === 'locations:moved' && e.id > afterId);
+  // A node's own move, as it applies it: it applies every other node's too.
+  const movesFrom = (address, i, afterId) => node(i).getEventBuffer()
+    .filter((e) => e.event === 'locations:moved' && e.data.from === address && e.id > afterId);
 
   before(async function () {
     this.timeout(600000);
@@ -81,7 +83,7 @@ describe('a node whose fluxd decides its address, while fluxd does not answer', 
     }
 
     expect(await record(SUBJECT), 'the subject\'s own address').to.deep.equal(home);
-    expect(movesOf(SUBJECT, mark), 'moves of the subject').to.have.length(0);
+    expect(movesFrom(home.socketAddress, SUBJECT, mark), 'moves of the subject').to.have.length(0);
   });
 
   it('follows fluxd once it answers', async function () {
