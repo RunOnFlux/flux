@@ -1179,7 +1179,6 @@ describe('appUninstaller tests', () => {
         },
         '../appManagement/appsRuntimeState': runtimeStateStub,
         './appSlice': appSliceStub,
-        'node-cmd': { run: sinon.stub().callsFake((cmd, cb) => cb(null, '', '')) },
       });
     }
 

@@ -6,7 +6,7 @@ const util = require('util');
 // FluxOS modules, which keep the child_process functions they find.
 //
 // A unit test runs no program on the host. Every way FluxOS starts one (its own
-// runCommand, node-cmd, child_process used directly) ends in child_process, so
+// runCommand, child_process used directly) ends in child_process, so
 // each of its functions is replaced here, before any module under test loads
 // and keeps a reference to it. A call runs nothing, in a test or while the test
 // files load: it throws, as a program that could not be started does, and the

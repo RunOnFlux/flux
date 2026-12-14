@@ -94,9 +94,6 @@ describe('appInspector tests', () => {
       '../utils/appUtilities': appUtilitiesStub,
       '../utils/cpuBurstHelper': cpuBurstHelperStub,
       '../utils/cpuThrottleExemption': cpuThrottleExemptionStub,
-      'node-cmd': {
-        run: (cmd, callback) => callback(null, 'data', 'stderr'),
-      },
     });
   });
 
@@ -894,9 +891,6 @@ describe('appInspector tests', () => {
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
         },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
-        },
       });
 
       const req = {
@@ -948,9 +942,6 @@ describe('appInspector tests', () => {
         },
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
-        },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
         },
       });
 
@@ -1089,9 +1080,6 @@ describe('appInspector tests', () => {
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
         },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
-        },
       });
 
       const req = {
@@ -1145,9 +1133,6 @@ describe('appInspector tests', () => {
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
         },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
-        },
       });
 
       const req = {
@@ -1198,9 +1183,6 @@ describe('appInspector tests', () => {
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
         },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
-        },
       });
 
       const req = {
@@ -1250,9 +1232,6 @@ describe('appInspector tests', () => {
         },
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
-        },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
         },
       });
 
@@ -1331,9 +1310,6 @@ describe('appInspector tests', () => {
         },
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
-        },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
         },
       });
 
@@ -1734,7 +1710,6 @@ describe('appInspector tests', () => {
         '../utils/appConstants': { appConstants: {} },
         '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
         '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
       });
     }
 
@@ -1785,7 +1760,6 @@ describe('appInspector tests', () => {
         '../utils/appConstants': { appConstants: {} },
         '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
         '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
       });
 
       await inspector.appMonitorAPI(req, res);
@@ -1846,9 +1820,6 @@ describe('appInspector tests', () => {
         },
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
-        },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
         },
       });
 
@@ -2012,9 +1983,6 @@ describe('appInspector tests', () => {
         },
         '../utils/appUtilities': {
           getContainerStorage: sinon.stub().returns(0),
-        },
-        'node-cmd': {
-          run: (cmd, callback) => callback(null, 'data', 'stderr'),
         },
       });
 
@@ -2773,7 +2741,6 @@ describe('appInspector tests', () => {
           '../utils/appConstants': { appConstants: {} },
           '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
           '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-          'node-cmd': { run: sinon.stub() },
         });
 
         const req = { params: { appname: 'myapp' }, query: {} };
@@ -2809,7 +2776,6 @@ describe('appInspector tests', () => {
         '../utils/appConstants': { appConstants: {} },
         '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
         '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
       });
 
       // The handler accumulates the body itself, so deliver it the way http does
@@ -2857,7 +2823,6 @@ describe('appInspector tests', () => {
         '../utils/appConstants': { appConstants: {} },
         '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
         '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
       });
 
       const handlers = {};
@@ -2907,7 +2872,6 @@ describe('appInspector tests', () => {
         '../utils/appConstants': { appConstants: {} },
         '../utils/appUtilities': { getContainerStorage: sinon.stub().returns(0) },
         '../utils/cpuBurstHelper': { isBurstActive: sinon.stub().resolves(false) },
-        'node-cmd': { run: sinon.stub() },
       });
 
       const handlers = {};
