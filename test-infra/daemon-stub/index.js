@@ -1609,8 +1609,9 @@ control.post('/add-block-fixture', (req, res) => {
 });
 
 // Replaces the active chain from fromHeight to the tip with a branch of the same
-// length: new hashes, and none of the replaced blocks' transactions. The replaced
-// blocks' headers stay answerable, as fluxd's do for a stale branch.
+// length: new hashes, and none of the replaced blocks' transactions. The branch's first
+// block carries a payment of each of `appHashes`. The replaced blocks' headers stay
+// answerable, as fluxd's do for a stale branch.
 control.post('/mempool', (req, res) => {
   mempool = Array.isArray(req.body?.txids) ? req.body.txids : [];
   res.json({ mempool });
@@ -1632,6 +1633,21 @@ control.post('/fork', (req, res) => {
     forkedHashes.set(height, `000000000000fork${forkCount}h${height}`);
   });
   pendingBlocks = pendingBlocks.filter((b) => b.height < fromHeight);
+  const { appHashes = [] } = req.body;
+  if (appHashes.length) {
+    pendingBlocks.push({
+      hash: hashAt(fromHeight),
+      size: 1000,
+      height: fromHeight,
+      version: 4,
+      merkleroot: '0000000000000000000000000000000000000000000000000000000000000000',
+      tx: appHashes.map((appHash) => buildAppRegistrationTx(appHash, fromHeight)),
+      time: blockTimeOf(fromHeight),
+      nonce: 0,
+      difficulty: 1000,
+      previousblockhash: hashAt(fromHeight - 1),
+    });
+  }
   console.log(`Fork ${forkCount}: blocks ${fromHeight}..${currentHeight} replaced`);
   return res.json({ fromHeight, tip: currentHeight, replaced: replaced.map((b) => b.hash) });
 });
