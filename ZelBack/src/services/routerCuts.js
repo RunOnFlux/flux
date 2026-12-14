@@ -5,13 +5,13 @@ const serviceHelper = require('./serviceHelper');
 const upnpMappingRecord = require('./upnpMappingRecord');
 const fluxEventBus = require('./utils/fluxEventBus');
 const { SEEN, judge } = require('./utils/cutJudgement');
+// the clock each peer's lastMessageMono is on
+const { monotonicMs } = require('./utils/FluxPeerSocket');
 
 // Some routers cut every inbound TCP connection on a port when a mapping they hold for it
 // is added again. Whether this node's does is learned at the refresh of its api port, from
 // which of its peers fall silent. On one that does, long-lived mappings are permanent, and
 // a held one is never added again (upnpRouter.mapProtocol).
-
-const monotonicMs = () => Number(process.hrtime.bigint() / 1000000n);
 
 // The refreshes in a row that must look like a cut. A fault that silences only inbound
 // peers has to last through all of them to be taken for the router.
@@ -152,7 +152,8 @@ async function watchRefresh(port, peers, limits = {
 
 /**
  * The router took an add over a mapping it held for this node.
- * @param {{port: number, protocol: string, sentMs: number, answeredMs: number}} readd
+ * @param {{port: number, protocol: string, sentMs: number, answeredMs: number}} readd times
+ *   on monotonicMs
  */
 function readded({
   port, protocol, sentMs, answeredMs,
@@ -162,6 +163,7 @@ function readded({
 }
 
 module.exports = {
+  monotonicMs,
   STRIKES,
   verdict,
   identityOf,

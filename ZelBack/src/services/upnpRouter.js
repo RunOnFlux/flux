@@ -10,8 +10,6 @@ const routerCuts = require('./routerCuts');
 // entry, and the router refusing to remove a mapping that is not this node's.
 const RECORD_ENDING_FAULTS = new Set([606, 714]);
 
-const monotonicMs = () => Number(process.hrtime.bigint() / 1000000n);
-
 // The lane turn a call is made in (portReconciler.onRouter): its signal, with
 // which every request the client sends in that turn is aborted, and the
 // controller its pauses sleep on, aborted with it.
@@ -56,11 +54,11 @@ class RecordingClient extends natUpnp.Client {
     const protocol = options.protocol || 'TCP';
     const held = upnpMappingRecord.lastAdd(port, protocol) !== null;
     await upnpMappingRecord.mapping(port, protocol, options.description || '', options.ttl || 0);
-    const sentMs = monotonicMs();
+    const sentMs = routerCuts.monotonicMs();
     const answer = await super.createMapping(options);
     if (held) {
       routerCuts.readded({
-        port, protocol, sentMs, answeredMs: monotonicMs(),
+        port, protocol, sentMs, answeredMs: routerCuts.monotonicMs(),
       });
     }
     return answer;

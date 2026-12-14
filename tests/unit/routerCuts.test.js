@@ -1,13 +1,14 @@
 const { expect } = require('chai');
+const { EventEmitter } = require('node:events');
 const sinon = require('sinon');
 const WebSocket = require('ws');
 const upnpMappingRecord = require('../../ZelBack/src/services/upnpMappingRecord');
 const routerCuts = require('../../ZelBack/src/services/routerCuts');
+const { FluxPeerSocket, PEER_SOURCE } = require('../../ZelBack/src/services/utils/FluxPeerSocket');
 
 const ROUTER = { UDN: 'uuid:a', manufacturer: 'Maker', modelName: 'Box' };
 const OTHER = { ...ROUTER, UDN: 'uuid:b' };
 const API_PORT = 16127;
-const monotonicMs = () => Number(process.hrtime.bigint() / 1000000n);
 const CUT = { seen: 'cut', why: null };
 const CLEAN = { seen: 'clean', why: null };
 const NOTHING = { seen: 'nothing', why: 'too few inbound connections' };
@@ -112,25 +113,26 @@ describe('routerCuts tests', () => {
 
     beforeEach(() => {
       peers = [];
-      ['inbound', 'outbound'].forEach((direction, way) => {
+      [PEER_SOURCE.INBOUND, PEER_SOURCE.DETERMINISTIC].forEach((source, way) => {
         for (let n = 0; n < 5; n += 1) {
-          peers.push({
-            direction, ip: `203.0.${way}.${n + 1}`, lastMessageMono: null, silent: false, ws: { readyState: WebSocket.OPEN },
-          });
+          const ws = Object.assign(new EventEmitter(), { readyState: WebSocket.OPEN });
+          const peer = new FluxPeerSocket(ws, `203.0.${way}.${n + 1}`, '16127', {});
+          peer.source = source;
+          peers.push(peer);
         }
       });
     });
 
     const manager = () => ({
       allValues: () => peers,
-      pingAll: sinon.spy(() => peers.filter((p) => !p.silent).forEach((p) => { p.lastMessageMono = monotonicMs(); })),
+      pingAll: sinon.spy(() => peers.filter((p) => !p.silent).forEach((p) => p.ws.emit('pong'))),
     });
 
     // a refresh 350 ms into the watch, after which `cut` peers are never heard
     const watched = async (cut, { protocol = 'TCP', port = API_PORT } = {}) => {
       const watch = routerCuts.watchRefresh(API_PORT, manager(), LIMITS);
       await new Promise((resolve) => { setTimeout(resolve, 350); });
-      const sentMs = monotonicMs();
+      const sentMs = routerCuts.monotonicMs();
       peers.filter(cut).forEach((p) => { p.silent = true; });
       routerCuts.readded({
         port, protocol, sentMs, answeredMs: sentMs + 5,

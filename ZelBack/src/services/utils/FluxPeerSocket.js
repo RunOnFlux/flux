@@ -758,5 +758,6 @@ const FLUX_CAPABILITIES = Object.freeze([
 ]);
 
 module.exports = {
+  monotonicMs,
   FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES, arrivedAuthenticated,
 };
