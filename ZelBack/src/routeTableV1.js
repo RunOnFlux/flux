@@ -507,7 +507,7 @@ module.exports = [
   { method: 'get', path: '/flux/streamchainpreparation', module: fluxService, fn: 'streamChainPreparation' },
   { method: 'post', path: '/flux/streamchain', module: fluxService, fn: 'streamChain' },
   // POST PROTECTED API - USER LEVEL
-  { method: 'post', path: '/id/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // requires the knowledge of a session loginPhrase so users level is sufficient and user cannot logout another user as he does not know the loginPhrase.
+  { method: 'post', path: '/id/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // ends only a login of the caller's own Flux ID
   { method: 'post', path: '/zelid/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
   { method: 'post', path: '/apps/checkdockerexistance', guards: ['refuseBannedCaller'], module: imageManager, fn: 'checkDockerAccessibility' },
   { method: 'post', path: '/apps/appregister', guards: ['refuseBannedCaller'], module: registryManager, fn: 'registerAppGlobalyApi' },
