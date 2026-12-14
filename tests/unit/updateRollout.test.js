@@ -377,15 +377,115 @@ describe('updateRollout', () => {
       expect(switched(), 'switches tried after the next block').to.equal(2);
     });
 
-    it('prepares again after a switch that left the app out of date', async () => {
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
-      applyAppUpdate.withArgs('myapp').resolves({ kind: 'declined' });
-      await updateRollout.evaluate('myapp');
+    describe('that leaves the app out of date', () => {
+      const switched = () => applyAppUpdate.getCalls().filter((call) => call.args.length === 1).length;
+      // Whatever the switch answers, the app's installed version is what says it was applied.
+      const switchAnswers = (answer) => applyAppUpdate.withArgs('myapp').callsFake(async () => {
+        if (answer instanceof Error) throw answer;
+        return answer;
+      });
+      // The update's switch, then the block its next is asked at.
+      async function failOnce() {
+        advance(0);
+        await settle();
+        const { state, retryAt } = updateRollout.stateOf('myapp');
+        expect(state).to.equal('waiting');
+        const waited = retryAt - height;
+        height = retryAt;
+        updateRollout.onBlock(height);
+        await settle();
+        return waited;
+      }
 
-      advance(0);
-      await settle();
+      beforeEach(() => {
+        applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
+      });
 
-      sinon.assert.calledTwice(applyAppUpdate.withArgs('myapp', { prepareOnly: true }));
+      [
+        ['switched, with the app as it was', { kind: 'switched' }],
+        ['declined', { kind: 'declined' }],
+        ['an error', new Error('docker does not answer')],
+      ].forEach(([what, answer]) => {
+        it(`waits longer before each next one, at most 64 blocks, when it answers ${what}`, async () => {
+          switchAnswers(answer);
+          await updateRollout.evaluate('myapp');
+
+          const waits = [];
+          for (let i = 0; i < 9; i += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            waits.push(await failOnce());
+          }
+
+          expect(waits).to.deep.equal([1, 2, 4, 8, 16, 32, 64, 64, 64]);
+          expect(switched()).to.equal(9);
+        });
+      });
+
+      it('is not tried again before its block, however long that takes', async () => {
+        switchAnswers({ kind: 'switched' });
+        await updateRollout.evaluate('myapp');
+        advance(0);
+        await settle();
+
+        advance(60 * 60 * 1000);
+        await settle();
+
+        expect(switched()).to.equal(1);
+      });
+
+      it('does not count a switch that found the app busy', async () => {
+        switchAnswers({ kind: 'switched' });
+        await updateRollout.evaluate('myapp');
+        expect(await failOnce()).to.equal(1);
+        switchAnswers({ kind: 'busy' });
+        expect(await failOnce()).to.equal(1);
+        switchAnswers({ kind: 'switched' });
+        expect(await failOnce()).to.equal(2);
+      });
+
+      it('holds up no newer update', async () => {
+        switchAnswers({ kind: 'switched' });
+        await updateRollout.evaluate('myapp');
+        for (let i = 0; i < 4; i += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await failOnce();
+        }
+        advance(0);
+        await settle();
+        expect(updateRollout.stateOf('myapp').retryAt - height).to.equal(16);
+
+        inForce.myapp = { hash: 'newer', height };
+        await updateRollout.evaluate('myapp');
+        expect(updateRollout.stateOf('myapp')).to.include({ hash: 'newer', state: 'ready' });
+        expect(await failOnce(), 'the newer update\'s own first wait').to.equal(1);
+      });
+
+      it('takes up a newer update that came while it switched', async () => {
+        applyAppUpdate.withArgs('myapp').callsFake(async () => {
+          inForce.myapp = { hash: 'newer', height };
+          await updateRollout.evaluate('myapp');
+          return { kind: 'switched' };
+        });
+        await updateRollout.evaluate('myapp');
+
+        advance(0);
+        await settle();
+
+        expect(updateRollout.stateOf('myapp')).to.include({ hash: 'newer', state: 'ready' });
+      });
+
+      it('is settled once the app is at the update', async () => {
+        applyAppUpdate.withArgs('myapp').callsFake(async () => {
+          installed.myapp = { hash: 'new' };
+          return { kind: 'switched' };
+        });
+        await updateRollout.evaluate('myapp');
+
+        advance(0);
+        await settle();
+
+        expect(updateRollout.stateOf('myapp')).to.equal(null);
+      });
     });
   });
 

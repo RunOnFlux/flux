@@ -24,13 +24,14 @@ const generalService = require('../generalService');
 const upnpd = require('../upnpd');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
 
-// A declined update is tried again after 1, 2, 4 ... blocks, at most this many.
+// An update that is declined, or whose switch leaves the app out of date, is tried again after
+// 1, 2, 4 ... blocks, at most this many.
 const MAX_RETRY_BLOCKS = 64;
 // A slot's length per component the update changes. A switch takes about 20 s per component.
 const SLOT_MS_PER_COMPONENT = 30000;
 
 // appName -> { hash, height, state: 'preparing'|'ready'|'waiting'|'switching', startsAt, readyAt,
-//   half, gap, alone, retryAt, attempts }; times in ms since the epoch, gap in ms.
+//   half, gap, alone, retryAt, attempts, failedSwitches }; times in ms since the epoch, gap in ms.
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
 const timers = new Map();
@@ -215,6 +216,25 @@ async function prepare(appName, update) {
   });
 }
 
+/**
+ * Whether a switch to an update left the app out of date: installed, and at another hash than the
+ * update, which is still the one in force. One that cannot be read counts as out of date: asked
+ * again, the update is found applied.
+ * @param {string} appName
+ * @param {string} hash the update's
+ * @returns {Promise<boolean>}
+ */
+async function leftOutOfDate(appName, hash) {
+  try {
+    // eslint-disable-next-line no-use-before-define
+    const { installed, inForce } = await versionsOf(appName);
+    return Boolean(installed) && installed.hash !== hash && inForce?.hash === hash && !globalState.departingApps.has(appName);
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: whether its update was applied cannot be read: ${error.message}`);
+    return true;
+  }
+}
+
 async function switchNow(appName, update) {
   updates.set(appName, { ...update, state: 'switching' });
   fluxEventBus.publish('update:switching', {
@@ -227,22 +247,45 @@ async function switchNow(appName, update) {
     log.error(`updateRollout - ${appName}: its update failed: ${error.message}`);
     outcome = { kind: 'declined' };
   }
+  const askAgain = (asked, kind) => {
+    const height = currentHeight();
+    retryLater(appName, asked, height);
+    fluxEventBus.publish('update:retry', {
+      name: appName, hash: update.hash, kind, height, retryAt: updates.get(appName).retryAt,
+    });
+  };
+  // What the app is at is read while the update is still held as switching, so an update that
+  // comes meanwhile is left to the evaluation below.
+  const failed = outcome.kind !== 'busy' && outcome.kind !== 'deferred' && await leftOutOfDate(appName, update.hash);
   if (updates.get(appName)?.hash !== update.hash) return;
-  updates.delete(appName);
-  if (outcome.kind === 'busy') {
-    if (update.gApp || update.alone) {
-      // It has no slot to wait for: asked again at the next block, as while preparing.
-      retryLater(appName, { ...update, attempts: 0 }, currentHeight());
-      fluxEventBus.publish('update:retry', {
-        name: appName, hash: update.hash, kind: outcome.kind, retryAt: updates.get(appName).retryAt,
-      });
-      return;
-    }
+  if (failed) {
+    // Each switch takes the app's components down, so each that fails waits longer than the last.
+    const failedSwitches = (update.failedSwitches ?? 0) + 1;
+    log.warn(`updateRollout - ${appName}: its update was not applied (${failedSwitches} in a row)`);
+    askAgain({ ...update, failedSwitches, attempts: failedSwitches - 1 }, 'failed');
+  } else if (outcome.kind === 'busy' && !update.gApp && !update.alone) {
     book(appName, { ...update, state: 'ready', switchAt: switchTime(update, Date.now() + 1) });
-    return;
+  } else if (outcome.kind === 'busy' || outcome.kind === 'deferred') {
+    // It has no slot to wait for: asked again at the next block, as while preparing.
+    askAgain({ ...update, attempts: 0 }, outcome.kind);
+  } else {
+    updates.delete(appName);
   }
+  // An update that came while this one switched.
   // eslint-disable-next-line no-use-before-define
   await evaluate(appName);
+}
+
+/**
+ * The version of an app this node has installed and the one in force.
+ * @param {string} appName
+ * @returns {Promise<{installed: ({hash: string}|null), inForce: ({hash: string, height: number}|null)}>}
+ */
+async function versionsOf(appName) {
+  const db = dbHelper.databaseConnection();
+  const installed = await dbHelper.findOneInDatabase(db.db(config.database.appslocal.database), localAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1 } });
+  const inForce = await dbHelper.findOneInDatabase(db.db(config.database.appsglobal.database), globalAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1, height: 1 } });
+  return { installed, inForce };
 }
 
 /**
@@ -252,9 +295,7 @@ async function switchNow(appName, update) {
  * @returns {Promise<void>}
  */
 async function evaluateNow(appName) {
-  const db = dbHelper.databaseConnection();
-  const installed = await dbHelper.findOneInDatabase(db.db(config.database.appslocal.database), localAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1 } });
-  const inForce = await dbHelper.findOneInDatabase(db.db(config.database.appsglobal.database), globalAppsInformation, { name: appName }, { projection: { _id: 0, hash: 1, height: 1 } });
+  const { installed, inForce } = await versionsOf(appName);
   const held = updates.get(appName);
   const decided = (decision) => fluxEventBus.count('update:evaluate', appName, decision);
   if (!installed || !inForce || installed.hash === inForce.hash || globalState.departingApps.has(appName)) {
