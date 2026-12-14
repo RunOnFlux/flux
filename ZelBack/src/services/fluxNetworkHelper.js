@@ -1204,13 +1204,19 @@ function notePublicAddress(note) {
   log.debug(note);
 }
 
+// Whether this node's fluxd decides its address, as it last answered; null before it has.
+// Only a fluxd that decides none leaves the address to FluxBench, whose IP can be one the
+// node has left: taken while a fluxd that decides is silent, it reads as a move.
+let fluxdDecidesAddress = null;
+
 /**
- * Forgets what was last logged about the address source, so the next lookup
- * logs its own.
+ * Forgets what is known of the address source: what was last logged, and whether
+ * fluxd decides the address.
  * @returns {void}
  */
-function resetPublicAddressNote() {
+function resetAddressSource() {
   publicAddressNote = null;
+  fluxdDecidesAddress = null;
 }
 
 /**
@@ -1229,6 +1235,7 @@ async function getDecidedAddress() {
     return null;
   }
   const decided = response.data?.decided_address;
+  fluxdDecidesAddress = Boolean(decided);
   if (!decided) {
     notePublicAddress('Public address: fluxd does not decide addresses');
     return null;
@@ -1251,29 +1258,39 @@ async function getDecidedAddress() {
 const RPC_METHOD_NOT_FOUND = -32601;
 
 /**
- * This node's public IP address: fluxd's decided address, otherwise FluxBench's
- * public-IP probe. FluxBench 6.5.0 and later have no probe and are packaged only
- * with a fluxd that decides addresses, so a FluxBench without one means the
- * address is fluxd's alone to give, and its absence is "not yet".
- * @returns {Promise<object>} `{status: 'success', data: ip}`; a warning message
- *   while fluxd has no address and FluxBench has no probe, which is "not yet",
- *   never a failure; or otherwise FluxBench's own response.
+ * This node's public IP address: fluxd's decided address, or FluxBench's public-IP
+ * probe where fluxd has said it decides none. Where fluxd decides it, or has not yet
+ * said, the address is fluxd's alone to give, and its absence is "not yet". So it is
+ * beside a FluxBench without a probe, which is packaged only with a fluxd that decides.
+ * @returns {Promise<object>} `{status: 'success', data: ip}`; a warning message for
+ *   "not yet", which is never a failure; or otherwise FluxBench's own response.
  */
 async function getPublicIp() {
   const address = await getDecidedAddress();
   if (address) return messageHelper.createDataMessage(address);
+  const notYet = messageHelper.createWarningMessage('fluxd has no address for this node yet');
+  if (fluxdDecidesAddress !== false) return notYet;
   const probed = await benchmarkService.getPublicIp();
-  if (probed?.status === 'error' && probed.data?.code === RPC_METHOD_NOT_FOUND) {
-    return messageHelper.createWarningMessage('fluxd has no address for this node yet');
-  }
+  if (probed?.status === 'error' && probed.data?.code === RPC_METHOD_NOT_FOUND) return notYet;
   return probed;
 }
 
 /**
- * Get this node's socket address (ip:port): fluxd's decided IP when fluxd has one,
- * otherwise the IP in FluxBench's benchmarks, at FluxOS's own API port. The port is
- * FluxOS's whatever FluxBench reports: FluxOS chooses it, and FluxBench reports the
- * port it last read.
+ * This node has no address now.
+ * @returns {null}
+ */
+function addressUnresolved() {
+  setLocalSocketAddress(null);
+  localSocketAddressEvents.emit('unresolved');
+  return null;
+}
+
+/**
+ * Get this node's socket address (ip:port): fluxd's decided IP, or the IP in
+ * FluxBench's benchmarks where fluxd has said it decides none, at FluxOS's own API
+ * port. While a fluxd that decides gives none, the node keeps the address it has. The
+ * port is FluxOS's whatever FluxBench reports: FluxOS chooses it, and FluxBench reports
+ * the port it last read.
  * @returns {Promise<string|null>} Normalized socket address (always ip:port) or null.
  */
 async function getLocalSocketAddress(options = {}) {
@@ -1281,7 +1298,7 @@ async function getLocalSocketAddress(options = {}) {
   // "what is this node's address", and for the callers below that is all the
   // question is. It is not all of it for a caller reading the ANSWER'S ABSENCE as a
   // fact about the node now: served from memory, a null that meant "no address
-  // right now" (fluxd has decided none and FluxBench's benchmarks carry none)
+  // right now" (fluxd decides none and FluxBench's benchmarks carry none)
   // becomes the last address the node had, for as long as the window lasts.
   const { fresh = false } = options;
 
@@ -1297,6 +1314,10 @@ async function getLocalSocketAddress(options = {}) {
   }
   const decided = await getDecidedAddress();
   if (decided) return reportLocalSocketAddress(`${decided}:${publicPorts.getApiPort()}`);
+  if (fluxdDecidesAddress !== false) {
+    if (localSocketAddress) return localSocketAddress;
+    return addressUnresolved();
+  }
   const benchmarkResponse = await benchmarkService.getBenchmarks();
   const { status, data: { ipaddress = null } = {} } = benchmarkResponse;
   // The benchmark IP can be a bare IP or ip:port depending on the node's API port,
@@ -1304,11 +1325,7 @@ async function getLocalSocketAddress(options = {}) {
   // ":<port>" - the latter is truthy but useless. parseSocketAddress accepts a real
   // bare-IP or ip:port and rejects those unresolved forms, so callers (e.g. the
   // masterSlave election) never act on a bogus own-IP.
-  if (status !== 'success' || !parseSocketAddress(ipaddress)) {
-    setLocalSocketAddress(null);
-    localSocketAddressEvents.emit('unresolved');
-    return null;
-  }
+  if (status !== 'success' || !parseSocketAddress(ipaddress)) return addressUnresolved();
   return reportLocalSocketAddress(`${extractIp(ipaddress)}:${publicPorts.getApiPort()}`);
 }
 
@@ -4159,7 +4176,7 @@ module.exports = {
   checkFluxAvailability,
   getDecidedAddress,
   getPublicIp,
-  resetPublicAddressNote,
+  resetAddressSource,
   getLocalSocketAddress,
   getKnownLocalSocketAddress,
   waitForLocalSocketAddress,

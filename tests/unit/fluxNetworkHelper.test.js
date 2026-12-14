@@ -103,7 +103,7 @@ describe('fluxNetworkHelper tests', () => {
     // address comes from the benchmark stubs each case sets up.
     getNetworkInfoStub = sinon.stub(daemonServiceNetworkRpcs, 'getNetworkInfo').resolves(NETWORK_INFO_WITHOUT_DECIDED);
     // Each case logs its own address source.
-    fluxNetworkHelper.resetPublicAddressNote();
+    fluxNetworkHelper.resetAddressSource();
     sinon.stub(upnpService, 'isUPNP').returns(false);
     // The installed copy of the ufw helper is the one to run (utils/ufwHelper has its own tests).
     sinon.stub(ufwHelper, 'path').resolves(ufwHelper.UFW_HELPER);
@@ -352,7 +352,7 @@ describe('fluxNetworkHelper tests', () => {
       benchmarksStub = sinon.stub(benchmarkService, 'getBenchmarks').resolves({ status: 'success', data: { ipaddress: '198.51.100.9:16137' } });
       debugStub = sinon.stub(log, 'debug');
       fluxNetworkHelper.setLocalSocketAddress(null);
-      fluxNetworkHelper.resetPublicAddressNote();
+      fluxNetworkHelper.resetAddressSource();
     });
 
     afterEach(() => {
@@ -429,8 +429,53 @@ describe('fluxNetworkHelper tests', () => {
       expect(lines()[2]).to.equal('Public address: fluxd now reports 203.0.113.7');
     });
 
-    describe('while fluxd does not answer', () => {
-      beforeEach(() => {
+    describe('while a fluxd that decides the address gives none', () => {
+      const SILENT = { status: 'error', data: { code: 'ECONNREFUSED', name: 'Error', message: 'connect ECONNREFUSED' } };
+
+      [['does not answer', SILENT], ['has decided none yet', decidedNetworkInfo('')]].forEach(([which, answer]) => {
+        it(`keeps the address the node has when fluxd ${which}, whatever FluxBench reports`, async () => {
+          getNetworkInfoStub.resolves(decidedNetworkInfo('203.0.113.7'));
+          await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+
+          getNetworkInfoStub.resolves(answer);
+
+          expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`203.0.113.7:${apiPort()}`);
+          expect((await fluxNetworkHelper.getPublicIp()).status).to.equal('warning');
+          sinon.assert.notCalled(benchmarksStub);
+          sinon.assert.notCalled(benchPublicIpStub);
+        });
+      });
+
+      it('has no address before fluxd has ever given one', async () => {
+        getNetworkInfoStub.resolves(decidedNetworkInfo(''));
+
+        expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(null);
+        sinon.assert.notCalled(benchmarksStub);
+      });
+
+      it('takes FluxBench\'s once a fluxd that decides none is put in its place', async () => {
+        getNetworkInfoStub.resolves(decidedNetworkInfo('203.0.113.7'));
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+
+        getNetworkInfoStub.resolves(NETWORK_INFO_WITHOUT_DECIDED);
+
+        expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`198.51.100.9:${apiPort()}`);
+      });
+    });
+
+    it('is not FluxBench\'s to give before fluxd has said whether it decides the address', async () => {
+      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+
+      expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(null);
+      expect((await fluxNetworkHelper.getPublicIp()).data.message).to.equal('fluxd has no address for this node yet');
+      sinon.assert.notCalled(benchmarksStub);
+      sinon.assert.notCalled(benchPublicIpStub);
+    });
+
+    describe('while a fluxd that decides none does not answer', () => {
+      beforeEach(async () => {
+        await fluxNetworkHelper.getPublicIp();
+        benchPublicIpStub.resetHistory();
         getNetworkInfoStub.resolves({ status: 'error', data: { code: 'ECONNREFUSED', name: 'Error', message: 'connect ECONNREFUSED' } });
       });
 
@@ -2108,9 +2153,11 @@ describe('fluxNetworkHelper tests', () => {
       }
     });
 
-    it('asks FluxBench while fluxd does not answer, and counts its failure', async () => {
-      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+    it('asks FluxBench while a fluxd that decides no address does not answer, and counts its failure', async () => {
       const benchPublicIp = sinon.stub(benchmarkService, 'getPublicIp').returns({ status: 'error' });
+      await fluxNetworkHelper.getPublicIp();
+      benchPublicIp.resetHistory();
+      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
       sinon.stub(serviceHelper, 'axiosGet').resolves({ data: { status: 'error', data: { message: 'all is good!' } } });
       getRandomExternalObserver.resolves('1.2.3.4:16127');
 
@@ -2128,8 +2175,10 @@ describe('fluxNetworkHelper tests', () => {
     });
 
     it('should return false when no peer reaches the node and fluxd does not answer beside a FluxBench without a probe, with no penalty for the lookup', async () => {
-      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
       const benchPublicIp = sinon.stub(benchmarkService, 'getPublicIp').resolves(FLUXBENCH_WITHOUT_PROBE);
+      await fluxNetworkHelper.getPublicIp();
+      benchPublicIp.resetHistory();
+      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
       sinon.stub(serviceHelper, 'axiosGet').resolves({ data: { status: 'error', data: { message: 'all is good!' } } });
       getRandomExternalObserver.resolves('1.2.3.4:16127');
 
