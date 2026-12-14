@@ -58,7 +58,8 @@ describe('requestBody', () => {
   });
 
   it('reads a body with no Content-Type header as it reads text: JSON, otherwise form fields', async () => {
-    const server = app.listen(0, '127.0.0.1');
+    const server = http.createServer(app);
+    await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
     const send = (text) => new Promise((resolve, reject) => {
       const req = http.request({ port: server.address().port, host: '127.0.0.1', path: '/echo', method: 'POST' }, (res) => {
         let received = '';
