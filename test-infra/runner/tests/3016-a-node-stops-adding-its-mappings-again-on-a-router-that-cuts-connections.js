@@ -112,6 +112,8 @@ describe('a router that cuts connections when a mapping is added again', functio
   afterEach(async function () {
     const stopping = router;
     router = null;
+    // an outage left in place cuts the node off in every test after it
+    if (client) await releaseAll(client);
     await stopping?.stop();
   });
 
