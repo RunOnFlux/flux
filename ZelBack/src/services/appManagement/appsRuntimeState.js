@@ -783,7 +783,7 @@ async function remove(rawIdentifier) {
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false,
+    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null,
   });
 }
 
@@ -817,6 +817,40 @@ async function isVolumeOwed(rawIdentifier) {
   const identifier = canonical(rawIdentifier);
   const state = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { identifier }, { projection: { _id: 0 } });
   return state?.volumeOwed === true;
+}
+
+/**
+ * Records the size an update owes the component's volume, or null once it has it: set
+ * before the update's row is written, so a resize that fails or that a restart cuts short is
+ * made later (volumeResizes). A new volume is owed none: recording its image clears it.
+ *
+ * Rejects when the record cannot be written.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {number|null} hdd GB.
+ */
+async function setResizeOwed(identifier, hdd) {
+  await setFields(identifier, { resizeOwed: hdd });
+}
+
+/**
+ * The size owed to the component's volume (setResizeOwed), or null. Rejects when the record
+ * cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<number|null>}
+ */
+async function getResizeOwed(rawIdentifier) {
+  return (await getState(rawIdentifier))?.resizeOwed ?? null;
+}
+
+/**
+ * Every component whose volume is owed a size.
+ *
+ * @returns {Promise<Array<{identifier: string, resizeOwed: number}>>}
+ */
+async function resizesOwed() {
+  return dbHelper.findInDatabase(collection(), appsRuntimeState, { resizeOwed: { $gt: 0 } }, { projection: { _id: 0, identifier: 1, resizeOwed: 1 } });
 }
 
 /**
@@ -1019,6 +1053,9 @@ module.exports = {
   setVolumeImage,
   setVolumeImageRemovedByFluxOs,
   setVolumeOwed,
+  setResizeOwed,
+  getResizeOwed,
+  resizesOwed,
   isVolumeOwed,
   getVolumeImage,
   remove,

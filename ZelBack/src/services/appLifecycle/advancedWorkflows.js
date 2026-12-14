@@ -23,6 +23,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/addressMoveEvents');
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
+const volumeResizes = require('./volumeResizes');
 const imageReaper = require('./imageReaper');
 const appSwapPoolService = require('./appSwapPoolService');
 const generalService = require('../generalService');
@@ -1386,6 +1387,7 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
     tell(appRedeployResponse);
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appSpecs.name);
 
+    await volumeResizes.settleWhileDown(appSpecs);
     await appInstaller.ensureAppDockerNetwork(appSpecs.name, res);
     await createContainersSoft(appSpecs, appSpecs.name, false, appSpecs, tier, res, op.signal, { imagesPulled: true });
     await appNetworkLinker.reconnectLinkedApps(appSpecs.name);
@@ -4286,21 +4288,6 @@ async function mayReplace(appSpecifications, { images, resizes = [] }, op) {
 }
 
 /**
- * Brings a stopped component's volume to the size its update gives it. A volume that cannot be is
- * left as it was, holding what it held, and the component is installed on it.
- * @param {string} appId
- * @param {number} hdd
- * @returns {Promise<void>}
- */
-async function resizeKeepingData(appId, hdd) {
-  try {
-    await volumeService.resizeVolume(appId, hdd);
-  } catch (error) {
-    log.error(`${appId} keeps its volume at its old size, with what it holds: ${error.message}`);
-  }
-}
-
-/**
  * Holds the volumes an update shrinks against file operations, all of them or none.
  * @param {string} appName
  * @param {string[]} appIds
@@ -4476,14 +4463,16 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     if (!releaseVolumes) return { kind: 'busy' };
 
     try {
+      await volumeResizes.owe(resizes);
       await installedSpecRecord.writeInstalledSpec(appSpecifications.name, withoutEnterpriseSecrets([appSpecifications])[0]);
 
       log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
       await appUninstaller.softUninstallApplication(appSpecifications.name, legacyId, appSpecifications, null, stopAppMonitoring);
-      if (resizes.length) await resizeKeepingData(legacyId, appSpecifications.hdd);
+      if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd);
     } finally {
       releaseVolumes();
     }
+    if (!resizes.length) await volumeResizes.settleWhileDown(appSpecifications);
     await appInstaller.installApplicationSoft(appSpecifications, appSpecifications.name, false, null, appSpecifications, { signal: op.signal, imagePulled: true });
   } else {
     // composed application
@@ -4602,6 +4591,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
         await appsRuntimeState.setVolumeOwed(`${name}_${appSpecifications.name}`);
       }
 
+      await volumeResizes.owe(resizes);
+
       // The app's row becomes the new specification in one write, before any
       // container is created: until it lands the row still holds the old one,
       // so the app always has a row describing it.
@@ -4633,9 +4624,10 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       // eslint-disable-next-line no-restricted-syntax
       for (const { appId, hdd } of resizes) {
         // eslint-disable-next-line no-await-in-loop
-        await resizeKeepingData(appId, hdd);
+        await volumeResizes.settle(appId, hdd);
       }
       releaseVolumes();
+      await volumeResizes.settleWhileDown(appSpecifications, changedImages.map(({ specs }) => specs.name));
 
       let allComponentsBack = true;
       const replaced = [];

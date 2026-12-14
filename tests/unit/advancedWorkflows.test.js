@@ -7763,6 +7763,8 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(volumeService, 'resizeVolume').resolves('grown');
       // By the size its image has, as installed, unless a test says otherwise.
       sinon.stub(volumeService, 'wouldShrink').resolves(false);
+      sinon.stub(appsRuntimeState, 'setResizeOwed').resolves();
+      sinon.stub(appsRuntimeState, 'getResizeOwed').resolves(null);
     });
 
     afterEach(() => {
@@ -8258,6 +8260,18 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(hardUninstallComponent);
         sinon.assert.notCalled(registerAppLocally);
         expect(updated()[0]).to.deep.include({ replaced: ['web'] });
+        sinon.assert.calledOnceWithExactly(appsRuntimeState.setResizeOwed, 'fluxweb_myapp', web.hdd + 5);
+        sinon.assert.callOrder(appsRuntimeState.setResizeOwed, replaceRow);
+      });
+
+      it('owes a resize from before the row names it until it is made', async () => {
+        update(v8([web], 'oldhash'), v8([{ ...web, hdd: web.hdd + 5 }], 'newhash'));
+
+        await updateInstalledApps();
+
+        expect(appsRuntimeState.setResizeOwed.args).to.deep.equal([['fluxweb_myapp', web.hdd + 5], ['web_myapp', null]]);
+        expect(appsRuntimeState.setResizeOwed.firstCall.calledBefore(replaceRow.firstCall)).to.equal(true);
+        expect(appsRuntimeState.setResizeOwed.secondCall.calledAfter(volumeService.resizeVolume.firstCall)).to.equal(true);
       });
 
       it('checks the image of every component the update installs before it touches the app, and declines one this node cannot run', async () => {
