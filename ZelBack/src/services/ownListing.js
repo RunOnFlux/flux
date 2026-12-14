@@ -38,11 +38,11 @@ async function fluxdConfirmsOwnAddress() {
 
 /**
  * @param {string} txid
- * @returns {Promise<boolean|null>} Whether fluxd's mempool holds the transaction; null when
- *   fluxd does not answer.
+ * @returns {Promise<boolean|null>} Whether fluxd's mempool holds the transaction now; null
+ *   when fluxd does not answer.
  */
 async function inMempool(txid) {
-  const response = await daemonServiceUtils.executeCall('getRawMemPool', [false]);
+  const response = await daemonServiceUtils.executeCall('getRawMemPool', [false], { useCache: false });
   if (response?.status !== 'success' || !Array.isArray(response.data)) return null;
   return response.data.includes(txid);
 }
@@ -83,16 +83,20 @@ async function askForConfirmation(held, height, lastConfirmed, store) {
  * @returns {Promise<boolean>} Whether the chain lists the node at `held`, settled.
  */
 async function settleOwnListing(held, store) {
+  const record = (await store.read()) ?? {};
+  const { confirmation } = record;
+  // The mempool is read before the listing. A confirmation leaves it mined or dropped, and
+  // fluxd lists a mined one before it leaves, so one gone from the mempool that the listing
+  // read after does not show was dropped. Read the other way round, a block between the two
+  // makes a mined confirmation look dropped.
+  const pooled = confirmation?.txid ? await inMempool(confirmation.txid) : false;
   const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
   if (status?.status !== 'success') return false;
   const listed = status.data?.ip ?? null;
   const lastConfirmed = Number(status.data?.last_confirmed_height ?? 0);
-  const record = (await store.read()) ?? {};
-  const { confirmation } = record;
 
   if (confirmation) {
     if (lastConfirmed <= confirmation.recordHeightBefore) {
-      const pooled = confirmation.txid ? await inMempool(confirmation.txid) : false;
       if (pooled !== false) return false;
       log.info(`own listing - the confirmation of ${confirmation.address} is neither mined nor in fluxd's mempool: dropped`);
       await store.write({ confirmation: null });

@@ -29,7 +29,7 @@ describe('ownListing tests', () => {
     status = sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus');
     create = sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction')
       .resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'tx1' } });
-    mempool = sinon.stub(daemonServiceUtils, 'executeCall').withArgs('getRawMemPool', [false]).resolves({ status: 'success', data: [] });
+    mempool = sinon.stub(daemonServiceUtils, 'executeCall').withArgs('getRawMemPool', [false], { useCache: false }).resolves({ status: 'success', data: [] });
     networkInfo = sinon.stub(daemonServiceNetworkRpcs, 'getNetworkInfo').resolves({ status: 'success', data: {} });
     height = sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1000);
   });
@@ -93,6 +93,32 @@ describe('ownListing tests', () => {
 
     sinon.assert.calledOnce(create);
     expect(record.confirmation.address).to.equal(A);
+  });
+
+  it('takes a confirmation mined between its two reads as mined, not as dropped', async () => {
+    record.confirmation = {
+      address: B, txid: 'tx1', askedAtHeight: 995, recordHeightBefore: 990,
+    };
+    // fluxd as each read finds it: the confirmation is pooled until the first answer is
+    // given, and mined from then on.
+    let mined = false;
+    const answered = (value) => { mined = true; return value; };
+    mempool.callsFake(async () => answered({ status: 'success', data: mined ? [] : ['tx1'] }));
+    status.callsFake(async () => answered({ status: 'success', data: mined ? { ip: B, last_confirmed_height: 1000 } : { ip: A, last_confirmed_height: 990 } }));
+    height.returns(1005);
+
+    expect(await ownListing.settleOwnListing(A, store), 'settled at the address it is no longer listed at').to.equal(false);
+
+    sinon.assert.calledOnce(create);
+    expect(record.confirmation.address).to.equal(A);
+  });
+
+  it('asks fluxd for its mempool only while a confirmation is tracked', async () => {
+    listedAt(A, 990);
+
+    await ownListing.settleOwnListing(A, store);
+
+    sinon.assert.notCalled(daemonServiceUtils.executeCall);
   });
 
   it('clears a confirmation neither mined nor in the mempool, and asks again', async () => {
