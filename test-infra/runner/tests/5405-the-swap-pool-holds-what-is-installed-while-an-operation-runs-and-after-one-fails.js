@@ -123,9 +123,10 @@ describe('5405: the swap pool holds what is installed, through an update and a f
 
     const beside = node.getLastEventId();
     await installOnNodes(env, apps.beside, [SUBJECT], { timeout: 240000 });
-    const covered = await pool.covered(beside, (data) => data.added.length > 0 || data.given.length > 0);
-    expect(covered.data.needBytes, 'both components the row names, and the app beside').to.equal(3 * GB);
-    expect(covered.data.capacityBytes).to.equal(3 * GB);
+    const reconciles = node.getEventBuffer().filter((e) => e.id > beside && e.event === 'appSwapPool:covered');
+    expect(reconciles, 'reconciles since the app beside was asked for').to.not.be.empty;
+    expect(reconciles.at(-1).data.needBytes, 'both components the row names, and the app beside').to.equal(3 * GB);
+    expect(total(await pool.files()), 'the swap on disk for them').to.equal(3 * GB);
 
     const released = node.getLastEventId();
     await node.releaseCheckpoint(AFTER_TEARDOWN, names.shrinking);
