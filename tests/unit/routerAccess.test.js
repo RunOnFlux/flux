@@ -6,17 +6,15 @@
 
 const fs = require('node:fs');
 const nodePath = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const { expect } = require('chai');
 const espree = require('espree');
 
+const { sourceFiles } = require('./sourceFiles');
+
 const ROOT = nodePath.join(__dirname, '../..');
 // what upnpRouter exports that sends a request to the router
 const ROUTER_CALLS = new Set(['client', 'mapProtocol', 'removeProtocol']);
-
-const sourceFiles = () => execFileSync('git', ['-C', ROOT, 'ls-files', 'ZelBack/src', 'apiServer.js'], { encoding: 'utf8' })
-  .split('\n').filter((f) => f.endsWith('.js'));
 
 const requiredPath = (node) => (node?.type === 'CallExpression'
   && node.callee.type === 'Identifier' && node.callee.name === 'require'
@@ -32,7 +30,7 @@ const isRequireOf = (node, name) => nodePath.basename(requiredPath(node) ?? '') 
 function routerAccess() {
   const calls = new Map();
   const clients = [];
-  sourceFiles().forEach((rel) => {
+  ['apiServer.js', ...sourceFiles()].forEach((rel) => {
     const src = fs.readFileSync(nodePath.join(ROOT, rel), 'utf8');
     if (!src.includes('upnpRouter') && !src.includes('nat-upnp')) return;
     const ast = espree.parse(src, { ecmaVersion: 2022, sourceType: 'script' });
@@ -96,7 +94,12 @@ function routerAccess() {
 }
 
 describe('router access tests', () => {
-  const { calls, clients } = routerAccess();
+  let calls;
+  let clients;
+
+  before(() => {
+    ({ calls, clients } = routerAccess());
+  });
 
   it('only portReconciler takes the router client or a call that uses it from upnpRouter', () => {
     expect(Object.fromEntries(calls)).to.deep.equal({

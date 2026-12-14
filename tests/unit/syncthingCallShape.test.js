@@ -14,10 +14,11 @@
 
 const fs = require('node:fs');
 const nodePath = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const { expect } = require('chai');
 const espree = require('espree');
+
+const { sourceFiles } = require('./sourceFiles');
 
 const ROOT = nodePath.join(__dirname, '../..');
 const SERVICE = 'ZelBack/src/services/syncthingService.js';
@@ -39,9 +40,6 @@ function walk(node, visit, enclosing = null) {
     else if (value && typeof value.type === 'string') walk(value, visit, next);
   }
 }
-
-const sourceFiles = () => execFileSync('git', ['-C', ROOT, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-  .split('\n').filter((f) => f.endsWith('.js'));
 
 // name -> declared parameter names, for every top-level function in the service
 function serviceFunctions() {
@@ -109,9 +107,15 @@ function internalCalls(params) {
 }
 
 describe('syncthing call shape', () => {
-  const params = serviceFunctions();
-  const external = externalCalls();
-  const internal = internalCalls(params);
+  let params;
+  let external;
+  let internal;
+
+  before(() => {
+    params = serviceFunctions();
+    external = externalCalls();
+    internal = internalCalls(params);
+  });
 
   // a sweep that resolves nothing passes every assertion below it, so name the
   // callers this exists to police and fail if any of them went unseen
