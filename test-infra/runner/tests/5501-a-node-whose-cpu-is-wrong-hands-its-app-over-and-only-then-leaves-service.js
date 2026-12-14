@@ -8,6 +8,8 @@
  * answers as the suite tells it (framework/cpu-verify.js). The node is restarted with
  * it, as a machine is found bad at boot: the app's containers are down, its folder is
  * still the sending one, and the standby starts nothing while this node holds the app.
+ * Its give-up pass is held from each start of FluxOS until the suite lets it go, so the
+ * node holds the app for as long as the standby is watched.
  *
  * The last write is made with the primary's syncthing stopped, so no index anywhere
  * names it: it reaches the standby only if the primary's folder is scanned and sent
@@ -20,7 +22,9 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
-import { waitFor, waitHolding } from '../framework/wait.js';
+import {
+  electionDecisionCount, waitFor, waitForElectionDecisions, waitHolding,
+} from '../framework/wait.js';
 import {
   getFolderConfig, isDaemonUp, isFolderSynced, readPath, stopDaemon,
 } from '../framework/syncthing-real.js';
@@ -38,6 +42,10 @@ const APP_UID = 1000;
 const BAD = 1;
 const STANDBY = 2;
 const HOLDERS = [BAD, STANDBY];
+const GIVEUP_BEFORE_PASS = 'giveUp:beforePass';
+// More of the standby's election passes than FDM takes to stop naming a primary that no
+// longer holds the app, and the standby to start it after that.
+const PASSES_WATCHED = 10;
 
 describe('a node whose CPU is wrong', function () {
   let env;
@@ -71,6 +79,7 @@ describe('a node whose CPU is wrong', function () {
           handbackTurnMs: RESIDENTIAL_PACING.handbackTurnMs,
         },
       },
+      nodeConfigOverrides: { [BAD]: { testCheckpointsHeldAtStart: [GIVEUP_BEFORE_PASS] } },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
     await Promise.all(env.clients.map((c, i) => waitFor(() => isDaemonUp(c), {
@@ -113,13 +122,26 @@ describe('a node whose CPU is wrong', function () {
 
     const info = await bad().get('/flux/info');
     expect(info.data.flux.cpu).to.deep.equal({ state: 'failed', bad: true, cpus: [3] });
-    if (!since('app:removed', restarted, (d) => d.name === appName).length) {
-      expect(outOfService(restarted).map((e) => e.data), 'out of service while it holds the app').to.deep.equal([]);
-    }
+    expect(outOfService(restarted).map((e) => e.data), 'out of service while it holds the app').to.deep.equal([]);
+  });
+
+  it('holds the app until it gives it up: its standby has the last thing it wrote, and does not start', async function () {
+    this.timeout(300000);
+    await waitForElectionDecisions(bad(), DB, 'startsRefused', 2, { timeout: 120000 });
+    await waitFor(async () => (await readPath(env.clients[STANDBY], `${root}/appdata/last.sav`))?.trim() === 'last', {
+      timeout: 120000, interval: 2000, label: 'the standby has the last write',
+    });
+    const from = await electionDecisionCount(env.clients[STANDBY], DB, 'evaluated');
+    await waitHolding(async () => {
+      expect(await runningOn(STANDBY), 'the standby runs the app while the node with the bad CPU holds it').to.deep.equal([]);
+      return await electionDecisionCount(env.clients[STANDBY], DB, 'evaluated') >= from + PASSES_WATCHED;
+    }, { timeout: 120000, interval: 1000, label: `${PASSES_WATCHED} election passes of the standby` });
+    expect(since('app:removed', restarted, (d) => d.name === appName), 'canary: the node still holds the app').to.deep.equal([]);
   });
 
   it('hands the app to its standby with the last thing it wrote', async function () {
     this.timeout(600000);
+    await bad().releaseCheckpoint(GIVEUP_BEFORE_PASS);
     const removed = await bad().waitForEvent('app:removed', (d) => d.name === appName, 400000, { afterId: restarted });
     const gave = since('giveUp:considered', restarted, (d) => d.appName === appName && d.giveUp);
     expect(gave.map((e) => e.data.reason), 'why it gave the app up').to.include('BAD_CPU');
