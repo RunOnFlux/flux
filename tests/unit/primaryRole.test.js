@@ -8,6 +8,7 @@ const proxyquire = require('proxyquire').noCallThru();
 
 const peerComponent = require('../../ZelBack/src/services/appMonitoring/peerComponent');
 const { RunRequest } = require('../../ZelBack/src/services/appMonitoring/appReconciler');
+const containerStartGate = require('../../ZelBack/src/services/utils/containerStartGate');
 
 const { PeerComponent } = peerComponent;
 
@@ -592,7 +593,9 @@ describe('primaryRole', () => {
     // A node that starts no app: its data reaches the other holders, and none of them
     // takes it for free while it still sends.
     describe('on a node that starts no app', () => {
-      const hold = (t, state) => t.role.holdAsStandby(APP, FOLDER, { mayRun: false, othersHold: async () => state });
+      const hold = (t, state) => t.role.holdAsStandby(APP, FOLDER, { othersHold: async () => state });
+      beforeEach(() => containerStartGate.refuse('its CPU is bad'));
+      afterEach(() => containerStartGate.refuse(null));
 
       it('unpauses the folder, still sending, and starts nothing', async () => {
         const t = loadRole({ folder: PAUSED_SENDING });

@@ -5383,7 +5383,6 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           for (const member of members.filter((each) => each.free)) {
             // eslint-disable-next-line no-await-in-loop
             await primaryRole.holdAsStandby(member.identifier, member.appId, {
-              mayRun: false,
               // eslint-disable-next-line no-loop-func
               othersHold: async () => componentStateOnOtherHolders(
                 (name) => registryManagerModule.appLocation(name),
