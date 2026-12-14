@@ -3,11 +3,12 @@ const crypto = require('node:crypto');
 const express = require('express');
 const request = require('supertest');
 const apicache = require('apicache');
+const { SpecConstraintsV9 } = require('@runonflux/flux-spec');
 
 const {
-  registerRoutes, chainFor, LIMITS, NODE_BODY_BYTES,
+  registerRoutes, chainFor, DEFAULT_BODY_BYTES, LIMITS, NODE_BODY_BYTES,
 } = require('../../ZelBack/src/routeBuilder');
-const { MAX_BODY_BYTES } = require('../../ZelBack/src/services/utils/requestBody');
+const routeTable = require('../../ZelBack/src/routeTableV1');
 const { requireBootSettled, rejectQueryParameters } = require('../../ZelBack/src/services/utils/routeGuards');
 const cacheGroups = require('../../ZelBack/src/services/utils/cacheGroups');
 const sinon = require('sinon');
@@ -83,7 +84,7 @@ describe('routeBuilder', () => {
   describe('the body', () => {
     afterEach(() => sinon.restore());
 
-    const OVER = 'x'.repeat(MAX_BODY_BYTES + 1);
+    const OVER = 'x'.repeat(DEFAULT_BODY_BYTES + 1);
     const TEAM_ROUTE = Object.freeze({ privilege: Privilege.FLUX_TEAM, teamApproval: false });
     const OWNER_ROUTE = Object.freeze({ privilege: Privilege.APP_OWNER_OR_FLUX_TEAM, app: 'appname', teamApproval: false });
 
@@ -135,6 +136,53 @@ describe('routeBuilder', () => {
 
       expect((await request(app).post('/small').send({ a: 'x'.repeat(200) })).status).to.equal(413);
       expect((await request(app).post('/small').send({ a: 'x' })).body).to.deep.equal({ answered: 'answer' });
+    });
+
+    it('is read up to DEFAULT_BODY_BYTES on a route that declares no limit', async () => {
+      const app = appWith([{
+        method: 'post', path: '/x', auth: NONE, module: handlers, fn: 'answer',
+      }]);
+      const send = (bytes) => request(app).post('/x').set('Content-Type', 'application/json').send(JSON.stringify({ a: 'x'.repeat(bytes - 8) }));
+
+      expect((await send(DEFAULT_BODY_BYTES)).status).to.equal(200);
+      const over = await send(DEFAULT_BODY_BYTES + 1);
+      expect(over.status).to.equal(413);
+      expect(over.body.data.message).to.equal(`A request body is at most ${DEFAULT_BODY_BYTES} bytes`);
+    });
+
+    it('is a form or an upload only on a route that declares it', async () => {
+      const route = { method: 'post', auth: NONE, module: handlers, fn: 'answer' };
+      const app = appWith([{ ...route, path: '/json' }, { ...route, path: '/form', form: true }, { ...route, path: '/upload', upload: true }]);
+      const form = (path) => request(app).post(path).type('form').send('a=1');
+      const upload = (path) => request(app).post(path).attach('file', Buffer.from('content'), 'a.txt');
+
+      expect([(await form('/json')).status, (await form('/form')).status, (await form('/upload')).status]).to.deep.equal([415, 200, 415]);
+      expect([(await upload('/json')).status, (await upload('/form')).status, (await upload('/upload')).status]).to.deep.equal([415, 415, 200]);
+    });
+
+    it('is refused at registration when declared as anything but true, or on a route that takes none', () => {
+      const route = { path: '/x', auth: NONE, module: handlers, fn: 'answer' };
+      for (const bad of [{ method: 'post', form: 'yes' }, { method: 'post', upload: false }, { method: 'get', form: true }]) {
+        expect(() => chainFor({ ...route, ...bad }), JSON.stringify(bad)).to.throw('route');
+      }
+    });
+
+    it('is a form on the routes clients send one to, and an upload on the upload route', () => {
+      const declaring = (key) => routeTable.filter((route) => route[key]).map((route) => route.path.split('/:')[0]).sort();
+      expect(declaring('form')).to.deep.equal([
+        '/apps/getpublickey',
+        '/id/checkprivilege', '/id/logoutspecificsession', '/id/providesign', '/id/verifylogin',
+        '/zelid/checkprivilege', '/zelid/logoutspecificsession', '/zelid/providesign', '/zelid/verifylogin',
+      ]);
+      expect(declaring('upload')).to.deep.equal(['/ioutils/fileupload']);
+    });
+
+    it('has room for the largest app specification on every route that carries one', () => {
+      const largest = SpecConstraintsV9.maxEncryptedSpecBytes;
+      for (const path of ['/apps/appregister', '/apps/appupdate', '/apps/verifyappregistrationspecifications', '/apps/verifyappupdatespecifications',
+        '/apps/calculateprice', '/apps/calculatefiatandfluxprice', '/id/providesign', '/zelid/providesign']) {
+        expect(routeTable.find((route) => route.method === 'post' && route.path === path).bodyLimit, path).to.be.greaterThan(largest);
+      }
     });
 
     it('is read up to NODE_BODY_BYTES on a route a Flux node calls', async () => {

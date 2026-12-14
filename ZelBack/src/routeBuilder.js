@@ -19,9 +19,7 @@ const {
 const { alwaysRespond, isLocal } = require('./middlewares');
 const { refuseBannedCaller } = require('./services/appSecurity/clientBans');
 const { authenticateFor, checkSignedBody } = require('./services/sessionGrants/sessionAuth');
-const {
-  MAX_BODY_BYTES, noBody, parseBody, readBodyUpTo,
-} = require('./services/utils/requestBody');
+const { bodySteps, noBody } = require('./services/utils/requestBody');
 const { NodeForm, identifyNodeFor } = require('./services/nodeRequests/nodeRequest');
 const appQueryService = require('./services/appQuery/appQueryService');
 const appInstaller = require('./services/appLifecycle/appInstaller');
@@ -51,8 +49,11 @@ const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.he
  *
  * Who is calling is decided from the request's headers before its body is read, so
  * a caller a route does not admit costs it no read. A POST route reads a body up to
- * MAX_BODY_BYTES, a route a Flux node calls up to NODE_BODY_BYTES, and a route may
- * declare less in `bodyLimit`; any other route reads none. Where the authorisation
+ * DEFAULT_BODY_BYTES, a route a Flux node calls up to NODE_BODY_BYTES, and a route
+ * that needs another limit declares it in `bodyLimit`; any other route reads none.
+ * The body is JSON. A route that also takes form fields declares `form`, for values
+ * that are all plain text, and one that takes a multipart upload `upload`; any other
+ * refuses them. Where the authorisation
  * needs the body - a Flux node's signature is in it, and a POST may name its app
  * there - the headers decide as much as they can (a POST naming an app is refused
  * a caller who is not signed in) and the authorisation is completed once the body
@@ -73,8 +74,9 @@ const heldByThisNode = async () => (await appQueryService.holdingsAccount())?.he
  * The handler is read from its module on every request, so what the module
  * exports at that moment answers. Registration refuses a route whose guard or
  * limit is unknown, whose cache names an option cache does not take, whose
- * module has no such function, or whose `auth` (what it asks of a
- * grant-authenticated caller) is missing or malformed.
+ * module has no such function, whose body is declared on a route that takes none or
+ * as anything but `true`, or whose `auth` (what it asks of a grant-authenticated
+ * caller) is missing or malformed.
  */
 
 const GUARDS = Object.freeze({
@@ -131,6 +133,9 @@ const PRIVILEGES = new Set(Object.values(Privilege));
 
 const NODE_FORMS = new Set(Object.values(NodeForm));
 
+/** The largest body of a route that declares no other limit. */
+const DEFAULT_BODY_BYTES = 100 * 1024;
+
 /** The largest body a Flux node sends: a list of ports, or a folder's item names. */
 const NODE_BODY_BYTES = 1024 * 1024;
 
@@ -142,7 +147,22 @@ const NODE_BODY_BYTES = 1024 * 1024;
 function bodyLimitOf(route) {
   if (route.bodyLimit !== undefined) return route.bodyLimit;
   if (route.method !== 'post') return 0;
-  return route.auth.nodeForms ? NODE_BODY_BYTES : MAX_BODY_BYTES;
+  return route.auth.nodeForms ? NODE_BODY_BYTES : DEFAULT_BODY_BYTES;
+}
+
+/**
+ * The steps that read a route's body.
+ * @param {object} route a route table entry
+ * @returns {Function[]} express middleware
+ */
+function bodyFor(route) {
+  const { form, upload } = route;
+  const limit = bodyLimitOf(route);
+  const declared = [form, upload].filter((value) => value !== undefined);
+  if (declared.some((value) => value !== true) || (declared.length > 0 && limit === 0)) {
+    throw new Error(`route ${routeName(route)} declares a form or an upload other than as true on a route that takes a body`);
+  }
+  return limit > 0 ? bodySteps({ limit, form, upload }) : [noBody];
 }
 
 /**
@@ -387,8 +407,7 @@ function chainFor(route) {
     const fromHeaders = authoriseFromHeadersFor(route);
     if (fromHeaders) chain.push(fromHeaders);
   }
-  const bodyLimit = bodyLimitOf(route);
-  chain.push(...(bodyLimit > 0 ? [readBodyUpTo(bodyLimit), parseBody] : [noBody]), checkSignedBody);
+  chain.push(...bodyFor(route), checkSignedBody);
   if (route.auth.nodeForms) chain.push(identifyNodeFor(route));
   if (route.auth.reportsPrivilege) chain.push(reportPrivilege);
   if (fromBody && authorise) chain.push(authorise);
@@ -414,6 +433,7 @@ function registerRoutes(app, table) {
 }
 
 module.exports = {
+  DEFAULT_BODY_BYTES,
   GUARDS,
   LIMITS,
   NODE_BODY_BYTES,

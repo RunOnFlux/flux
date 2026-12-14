@@ -6,13 +6,12 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const express = require('express');
 const request = require('supertest');
-const {
-  readBodyUpTo, parseBody, noBody, MAX_BODY_BYTES, BODY_IDLE_MS,
-} = require('../../ZelBack/src/services/utils/requestBody');
+const { bodySteps, noBody, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
 const { sourceFiles } = require('./sourceFiles');
 
-// A route's body steps, as routeBuilder registers them on a POST route.
-const requestBody = [readBodyUpTo(MAX_BODY_BYTES), parseBody];
+const MAX_BODY_BYTES = 1024 * 1024;
+// The body steps of a route that takes every kind of body, as routeBuilder registers them.
+const requestBody = bodySteps({ limit: MAX_BODY_BYTES, form: true, upload: true });
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
@@ -259,12 +258,44 @@ describe('requestBody', () => {
   it('refuses a body over the limit its route declares', async () => {
     const small = express();
     small.set('env', 'test');
-    small.post('/small', readBodyUpTo(100), parseBody, (req, res) => res.json({ body: req.body }));
+    small.post('/small', bodySteps({ limit: 100 }), (req, res) => res.json({ body: req.body }));
 
     expect((await request(small).post('/small').send({ a: 'x'.repeat(50) })).status).to.equal(200);
     const over = await request(small).post('/small').send({ a: 'x'.repeat(200) });
     expect(over.status).to.equal(413);
     expect(over.body.data.message).to.equal('A request body is at most 100 bytes');
+  });
+
+  describe('a route that takes JSON alone', () => {
+    const jsonOnly = express();
+    jsonOnly.set('env', 'test');
+    jsonOnly.post('/json', bodySteps({ limit: MAX_BODY_BYTES }), (req, res) => res.json({ body: req.body }));
+    const form = 'hexstring=00ff';
+
+    it('refuses form fields with 415, whatever their content type', async () => {
+      for (const type of ['application/x-www-form-urlencoded', 'text/plain']) {
+        const res = await request(jsonOnly).post('/json').set('Content-Type', type).send(form);
+        expect(res.status, type).to.equal(415);
+        expect(res.body.data.message).to.equal('This route takes a JSON object or array, not form fields');
+      }
+    });
+
+    it('takes a JSON object or array, whatever its content type', async () => {
+      for (const type of ['application/json', 'application/x-www-form-urlencoded', 'text/plain']) {
+        const res = await request(jsonOnly).post('/json').set('Content-Type', type).send(` ${json}`);
+        expect(res.body, type).to.deep.equal({ body: object });
+      }
+      expect((await request(jsonOnly).post('/json').set('Content-Type', 'text/plain').send('[1]')).body).to.deep.equal({ body: [1] });
+    });
+
+    it('takes a request with no body as {}', async () => {
+      expect((await request(jsonOnly).post('/json')).body).to.deep.equal({ body: {} });
+    });
+
+    it('refuses a multipart body with 415 before reading it, and closes the connection', async () => {
+      const res = await declaring(http.createServer(jsonOnly), '/json', 100, 'multipart/form-data; boundary=x');
+      expect(res).to.deep.equal({ status: 415, connection: 'close' });
+    });
   });
 
   describe('a route that takes no body', () => {

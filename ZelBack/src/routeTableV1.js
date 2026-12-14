@@ -78,6 +78,11 @@ const { NodeForm } = require('./services/nodeRequests/nodeRequest');
 const { HEALTH_CACHE_GROUP } = nodeHealthService;
 const { REGISTRY_CACHE_GROUP } = require('./services/utils/registryCache');
 
+// The largest body of a route that carries an app specification or a raw transaction:
+// room for the largest specification, a v9 one encrypted (2,797,227 bytes), and the
+// message around it.
+const SPEC_BODY_LIMIT = 3 * 1024 * 1024;
+
 // Who may call each route. A team change (teamApproval) needs a wallet-signed approval
 // from a grant-authenticated team caller; a route a browser opens as a link (signedUrl)
 // may carry its grant in its URL.
@@ -365,11 +370,11 @@ module.exports = [
   { method: 'get', path: '/apps/installinglocations', guards: ['requireInstallingLocationsReady'], cache: '30 seconds', auth: ANYONE, module: appQueryService, fn: 'getAppsInstallingLocations' },
   { method: 'get', path: '/apps/installingerrorslocation/:appname?', guards: ['requireInstallErrorsReady'], cache: { duration: '30 seconds', query: ['appname'] }, auth: ANYONE, module: registryManager, fn: 'getAppInstallingErrorsLocation' },
   { method: 'get', path: '/apps/installingerrorslocations', guards: ['requireInstallErrorsReady'], cache: '30 seconds', auth: ANYONE, module: registryManager, fn: 'getAppsInstallingErrorsLocations' },
-  { method: 'post', path: '/apps/calculateprice', guards: ['refuseBannedCaller'], auth: ANYONE, module: appSpecHelpers, fn: 'getAppPrice' }, // returns price in flux for both new registration of app and update of app
-  { method: 'post', path: '/apps/calculatefiatandfluxprice', guards: ['refuseBannedCaller'], auth: ANYONE, module: appSpecHelpers, fn: 'getAppFiatAndFluxPrice' }, // returns price in usd and flux for both new registration of app and update of app
+  { method: 'post', path: '/apps/calculateprice', bodyLimit: SPEC_BODY_LIMIT, guards: ['refuseBannedCaller'], auth: ANYONE, module: appSpecHelpers, fn: 'getAppPrice' }, // returns price in flux for both new registration of app and update of app
+  { method: 'post', path: '/apps/calculatefiatandfluxprice', bodyLimit: SPEC_BODY_LIMIT, guards: ['refuseBannedCaller'], auth: ANYONE, module: appSpecHelpers, fn: 'getAppFiatAndFluxPrice' }, // returns price in usd and flux for both new registration of app and update of app
   { method: 'get', path: '/apps/whitelistedrepositories', cache: '30 seconds', auth: ANYONE, module: generalService, fn: 'whitelistedRepositories' }, // deprecated: whitelist retired, always returns []
-  { method: 'post', path: '/apps/verifyappregistrationspecifications', guards: ['refuseBannedCaller'], auth: ANYONE, module: appValidator, fn: 'verifyAppRegistrationParameters' }, // returns formatted app specifications
-  { method: 'post', path: '/apps/verifyappupdatespecifications', guards: ['refuseBannedCaller'], auth: ANYONE, module: appValidator, fn: 'verifyAppUpdateApi' }, // returns formatted app specifications
+  { method: 'post', path: '/apps/verifyappregistrationspecifications', bodyLimit: SPEC_BODY_LIMIT, guards: ['refuseBannedCaller'], auth: ANYONE, module: appValidator, fn: 'verifyAppRegistrationParameters' }, // returns formatted app specifications
+  { method: 'post', path: '/apps/verifyappupdatespecifications', bodyLimit: SPEC_BODY_LIMIT, guards: ['refuseBannedCaller'], auth: ANYONE, module: appValidator, fn: 'verifyAppUpdateApi' }, // returns formatted app specifications
   { method: 'post', path: '/apps/placementfeasibility', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: placementFeasibility, fn: 'placementFeasibilityAPI' }, // fault domains and per-domain instance share for a prospective spec
   { method: 'get', path: '/apps/placementlocations', guards: ['rejectQueryParameters'], cache: '30 seconds', auth: ANYONE, module: placementFeasibility, fn: 'placementLocationsAPI' }, // node, fault-domain and tier counts per continent/country
   { method: 'get', path: '/apps/deploymentinformation', cache: '30 seconds', auth: ANYONE, module: deploymentInfoService, fn: 'deploymentInformation' },
@@ -416,7 +421,7 @@ module.exports = [
   { method: 'get', path: '/backup/downloadlocalfile/:filepath?/:appname?', auth: download('files'), module: backupRestoreService, fn: 'downloadLocalFile' },
   { method: 'post', path: '/apps/appendbackuptask', auth: app('files', true), module: advancedWorkflows, fn: 'appendBackupTask' },
   { method: 'post', path: '/apps/appendrestoretask', auth: app('files', true), module: advancedWorkflows, fn: 'appendRestoreTask' },
-  { method: 'post', path: '/ioutils/fileupload/:type?/:appname?/:component?/:folder?/:filename?', guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'uploadAppsFiles' },
+  { method: 'post', path: '/ioutils/fileupload/:type?/:appname?/:component?/:folder?/:filename?', upload: true, guards: ['requireBootSettled'], auth: app('files', true), module: fileSystemManager, fn: 'uploadAppsFiles' },
   // GET PROTECTED API - Fluxnode Owner
   { method: 'get', path: '/daemon/listfluxnodeconf/:filter?', auth: OPERATOR, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' },
   { method: 'get', path: '/daemon/listzelnodeconf/:filter?', auth: OPERATOR, module: daemonServiceNodeRpcs, fn: 'listFluxNodeConf' }, // DEPRECATED
@@ -547,23 +552,23 @@ module.exports = [
   { method: 'get', path: '/syncthing/metrics/history/:limit?', auth: TEAM, module: syncthingService, fn: 'getSyncthingMetricsHistory' },
   { method: 'get', path: '/syncthing/peer/diagnostics', auth: TEAM, module: syncthingService, fn: 'getPeerSyncDiagnosticsApi' },
   // POST PUBLIC methods route
-  { method: 'post', path: '/id/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' },
-  { method: 'post', path: '/id/providesign', auth: ANYONE, module: idService, fn: 'provideSign' },
-  { method: 'post', path: '/id/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' },
+  { method: 'post', path: '/id/verifylogin', form: true, auth: ANYONE, module: idService, fn: 'verifyLogin' },
+  { method: 'post', path: '/id/providesign', form: true, bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: idService, fn: 'provideSign' },
+  { method: 'post', path: '/id/checkprivilege', form: true, auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' },
   { method: 'post', path: '/session/revoke', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
   { method: 'post', path: '/apps/instruction', guards: ['requireRegistryReady'], auth: ANYONE, module: appInstructions, fn: 'postInstruction' },
   { method: 'get', path: '/apps/instructions/:appname', guards: ['requireRegistryReady', 'requireInstructionsReady'], auth: ANYONE, module: appInstructions, fn: 'getInstructions' },
   { method: 'get', path: '/session/revocation/:fluxid', auth: ANYONE, module: sessionRevocations, fn: 'getGrantRevocation' },
-  { method: 'post', path: '/zelid/verifylogin', auth: ANYONE, module: idService, fn: 'verifyLogin' }, // DEPRECATED
-  { method: 'post', path: '/zelid/providesign', auth: ANYONE, module: idService, fn: 'provideSign' }, // DEPRECATED
-  { method: 'post', path: '/zelid/checkprivilege', auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
+  { method: 'post', path: '/zelid/verifylogin', form: true, auth: ANYONE, module: idService, fn: 'verifyLogin' }, // DEPRECATED
+  { method: 'post', path: '/zelid/providesign', form: true, bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: idService, fn: 'provideSign' }, // DEPRECATED
+  { method: 'post', path: '/zelid/checkprivilege', form: true, auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' }, // DEPRECATED
   // The rendezvous a wallet posts to, addressed by the sites that open it.
   { method: 'get', path: '/payment/paymentrequest', auth: ANYONE, module: paymentRelayService, fn: 'paymentRequest' },
   { method: 'post', path: '/payment/verifypayment', bodyLimit: paymentRelayService.MAX_BODY_SIZE, auth: ANYONE, module: paymentRelayService, fn: 'receivePaymentCallback' },
-  { method: 'post', path: '/daemon/createrawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'createRawTransactionPost' },
-  { method: 'post', path: '/daemon/decoderawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransactionPost' },
-  { method: 'post', path: '/daemon/decodescript', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeScriptPost' },
-  { method: 'post', path: '/daemon/sendrawtransaction', auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'sendRawTransactionPost' },
+  { method: 'post', path: '/daemon/createrawtransaction', bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'createRawTransactionPost' },
+  { method: 'post', path: '/daemon/decoderawtransaction', bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeRawTransactionPost' },
+  { method: 'post', path: '/daemon/decodescript', bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'decodeScriptPost' },
+  { method: 'post', path: '/daemon/sendrawtransaction', bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: daemonServiceTransactionRpcs, fn: 'sendRawTransactionPost' },
   { method: 'post', path: '/daemon/createmultisig', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'createMultiSigPost' },
   { method: 'post', path: '/daemon/verifymessage', auth: ANYONE, module: daemonServiceUtilityRpcs, fn: 'verifyMessagePost' },
   { method: 'post', path: '/daemon/getblockhashes', auth: ANYONE, module: daemonServiceBlockchainRpcs, fn: 'getBlockHashesPost' },
@@ -576,12 +581,12 @@ module.exports = [
   { method: 'get', path: '/flux/streamchainpreparation', auth: ANYONE, module: fluxService, fn: 'streamChainPreparation' },
   { method: 'post', path: '/flux/streamchain', auth: ANYONE, module: fluxService, fn: 'streamChain' },
   // POST PROTECTED API - USER LEVEL
-  { method: 'post', path: '/id/logoutspecificsession', auth: SIGNED_IN, module: idService, fn: 'logoutSpecificSession' }, // ends only a login of the caller's own Flux ID
-  { method: 'post', path: '/zelid/logoutspecificsession', auth: SIGNED_IN, module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
+  { method: 'post', path: '/id/logoutspecificsession', form: true, auth: SIGNED_IN, module: idService, fn: 'logoutSpecificSession' }, // ends only a login of the caller's own Flux ID
+  { method: 'post', path: '/zelid/logoutspecificsession', form: true, auth: SIGNED_IN, module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
   { method: 'post', path: '/apps/checkdockerexistance', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: imageManager, fn: 'checkDockerAccessibility' },
-  { method: 'post', path: '/apps/appregister', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: registryManager, fn: 'registerAppGlobalyApi' },
-  { method: 'post', path: '/apps/appupdate', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: advancedWorkflows, fn: 'updateAppGlobalyApi' },
-  { method: 'post', path: '/apps/getpublickey', guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: cryptographicKeys, fn: 'getPublicKey' },
+  { method: 'post', path: '/apps/appregister', bodyLimit: SPEC_BODY_LIMIT, guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: registryManager, fn: 'registerAppGlobalyApi' },
+  { method: 'post', path: '/apps/appupdate', bodyLimit: SPEC_BODY_LIMIT, guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: advancedWorkflows, fn: 'updateAppGlobalyApi' },
+  { method: 'post', path: '/apps/getpublickey', form: true, guards: ['refuseBannedCaller'], auth: SIGNED_IN, module: cryptographicKeys, fn: 'getPublicKey' },
   // POST PROTECTED API - FluxNode owner level
   // POST PROTECTED API - FluxTeam
   { method: 'post', path: '/flux/broadcastmessage', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUserPost' },
