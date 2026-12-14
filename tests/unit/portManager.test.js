@@ -1213,6 +1213,7 @@ describe('portManager tests', () => {
 
     it('should listen to the node\'s peers around each refresh on a node that maps through UPnP, waiting on none of it', async () => {
       upnpService.isUPNP.returns(true);
+      sinon.stub(portReconciler, 'desiredAppPorts').returns([]);
       sinon.stub(upnpService, 'setupUPNP').resolves(true);
       sinon.stub(upnpService, 'listenAroundRefresh').returns(new Promise(() => {}));
 
