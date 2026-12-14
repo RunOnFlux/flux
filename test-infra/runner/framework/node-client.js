@@ -228,6 +228,7 @@ export function nodeClient(nodeNum) {
         'explorer:ready',
         'explorer:appPayment',
         'explorer:bootstrapped',
+        'explorer:bootstrapFailed',
         'app:specApplied',
         'app:paidMessageNotHeld',
         // a block that did not follow the last processed one, and the height the records were restored to
