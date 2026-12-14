@@ -799,7 +799,7 @@ describe('fluxCommunication tests', () => {
 
     beforeEach(() => {
       cacheManager.announcementSeen.clear();
-      verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.NODE_NOT_FOUND);
+      verify = sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.MOVE_REFUSED);
       sinon.stub(fluxCommunicationUtils, 'moveSignerCollateral').resolves(COLLATERAL_ID);
       confirmed = null;
       sinon.stub(fluxnodeAddressRecord, 'onConfirmed').callsFake((listener) => {
@@ -856,6 +856,28 @@ describe('fluxCommunication tests', () => {
       await peerManager.messageDispatcher(copy(at), peerSocket);
 
       expect(verify.callCount).to.equal(2);
+    });
+
+    Object.entries(fluxCommunicationUtils.VerifyResult)
+      .filter(([, result]) => ![fluxCommunicationUtils.VerifyResult.OK, fluxCommunicationUtils.VerifyResult.UNREADABLE, fluxCommunicationUtils.VerifyResult.MOVE_REFUSED].includes(result))
+      .forEach(([name, result]) => {
+        it(`holds nothing for a move refused as ${name}, which its node may not have signed`, async () => {
+          verify.resolves(result);
+          const at = Date.now();
+
+          await peerManager.messageDispatcher(copy(at), peerSocket);
+          await peerManager.messageDispatcher(copy(at), peerSocket);
+
+          expect(verify.callCount).to.equal(2);
+        });
+      });
+
+    it('is not counted against the peer that relayed it', async () => {
+      peerSocket.badMessageTimestamps.length = 0;
+
+      await peerManager.messageDispatcher(copy(Date.now()), peerSocket);
+
+      expect(peerSocket.badMessageTimestamps).to.have.length(0);
     });
 
     it('holds nothing for a move whose signer no address it names lists', async () => {

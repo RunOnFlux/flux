@@ -101,14 +101,14 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
     it('is dropped when the chain has its node at the new address and never at the one it left', async () => {
       listed(NEW, await confirmed(NEW));
 
-      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.NODE_NOT_FOUND);
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.MOVE_REFUSED);
     });
 
     it('is dropped when the chain moved its node from another address', async () => {
       await confirmed(ELSEWHERE);
       listed(NEW, await confirmed(NEW));
 
-      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.NODE_NOT_FOUND);
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.MOVE_REFUSED);
     });
 
     // One key serves an owner's whole fleet: the move speaks for the node listed
@@ -118,7 +118,7 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
       await confirmed(NEW, OTHER_COLLATERAL);
       listed(NEW, await confirmed(NEW));
 
-      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.NODE_NOT_FOUND);
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.MOVE_REFUSED);
     });
 
     it('is accepted when the address it left was evicted before the move arrived', async () => {

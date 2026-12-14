@@ -358,6 +358,7 @@ export function nodeClient(nodeNum) {
         'upnpd:desiredSent',
         'collision:judged',
         'network:originatorNotListed',
+        'gossip:moveRefused',
         'syncthing:namesVisible',
         'syncthing:localChangesReverted',
         'syncthing:localChangesKept',
