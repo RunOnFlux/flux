@@ -119,12 +119,12 @@ describe('the check of a node\'s CPUs', function () {
     const ended = (await cpuCheckRuns(node())).length;
     await node().appControl('appstart', appName, auth);
     await waitFor(() => up(), { timeout: 60000, interval: 300, label: 'the app runs' });
+    await waitFor(async () => (await cpuCheckRuns(node())).length > ended, { timeout: 60000, interval: 300, label: 'the check the start was asked for in has ended' });
 
     const runs = await cpuCheckRuns(node());
     const started = await startedMs();
     const during = runs[ended];
     expect(ended, 'canary: checks had ended before').to.be.at.least(before);
-    expect(during, 'canary: the check the start was asked for in').to.not.equal(undefined);
     expect(started, 'the app started before the check had ended').to.be.at.least(during.endedMs);
     expect(runs.filter((run) => run.apps.length), 'checks that ran beside an app').to.deep.equal([]);
   });
