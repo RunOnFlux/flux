@@ -593,11 +593,17 @@ export async function clearSeededData() {
 // any one cycle, and what a suite then observes is not the overlap it named.
 /**
  * Hold a method for one node: every call of it from that node blocks until released.
+ * The daemon handles a held call as it is released, as one that had not got to it yet;
+ * with `handled` it has done what the call asks and only the answer is late, so what
+ * the call changed is there for every other call meanwhile.
  * @param {string} ip Node's fleet IP, without a port.
  * @param {string} method RPC method name, e.g. 'getbenchmarks'.
+ * @param {{handled?: boolean}} [options]
  */
-export async function holdRpc(ip, method) {
-  return post(`/rpc-hold/${ip}`, { method });
+export async function holdRpc(ip, method, { handled = false } = {}) {
+  const answer = await post(`/rpc-hold/${ip}`, { method, handled });
+  if (answer.handled !== handled) throw new Error(`holdRpc ${ip} ${method}: ${JSON.stringify(answer)}`);
+  return answer;
 }
 
 /**
