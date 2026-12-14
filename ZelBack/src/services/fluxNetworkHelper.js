@@ -2382,8 +2382,12 @@ async function reconcileMoveSteps(record) {
 
 // Work on this node's own address, one piece at a time in the order it came.
 let ownAddressWork = Promise.resolve();
+let ownAddressWorkInHand = 0;
 function serialiseOwnAddressWork(work) {
-  const run = ownAddressWork.then(work).catch((error) => log.error(`own address - ${error.message}`));
+  ownAddressWorkInHand += 1;
+  const run = ownAddressWork.then(work)
+    .catch((error) => log.error(`own address - ${error.message}`))
+    .finally(() => { ownAddressWorkInHand -= 1; });
   ownAddressWork = run;
   return run;
 }
@@ -2492,6 +2496,34 @@ async function fluxGoneFrom(socketAddress) {
 }
 
 /**
+ * Acts on the collision check's verdict that nothing is at `listed`, where the chain lists
+ * this node's collateral, while what it judged still stands: no other work on this node's
+ * address is in hand, the node is at `held`, and the chain lists the collateral at `listed`.
+ * Otherwise it does nothing, and the next pass of the check judges afresh.
+ * @param {string} listed
+ * @param {string} held The address this node held when the check judged.
+ * @param {function(): Promise<void>} act
+ * @returns {Promise<void>}
+ */
+async function actOnEmptyListing(listed, held, act) {
+  // Waiting for the work in hand would age the verdict by as long as that takes.
+  if (ownAddressWorkInHand) {
+    log.info(`own address - the listing at ${listed} is left to the next pass: this node's address is being worked on`);
+    return;
+  }
+  await serialiseOwnAddressWork(async () => {
+    const current = await getLocalSocketAddress({ fresh: true });
+    const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
+    const stillListed = status?.status === 'success' && socketAddressesMatch(status.data?.ip, listed);
+    if (!stillListed || !socketAddressesMatch(current, held) || pendingOwnMove()) {
+      log.info(`own address - the listing at ${listed} is left to the next pass: it or this node's address has changed`);
+      return;
+    }
+    await act();
+  });
+}
+
+/**
  * Adopts `current` in place of `previous`, the configured address, which this
  * node has no record of leaving. Told to the network as a move only when this
  * node ran apps there. While that cannot be read nothing is adopted: the
@@ -2502,11 +2534,25 @@ async function fluxGoneFrom(socketAddress) {
  * @returns {Promise<void>}
  */
 function leaveConfiguredAddress(previous, current) {
-  return serialiseOwnAddressWork(async () => {
+  return actOnEmptyListing(previous, current, async () => {
     const from = normalizeSocketAddress(previous);
     const ran = await ranAppsAt(from);
     if (ran === null) return;
     await adjustExternalIp(from, current, { announceMove: ran });
+  });
+}
+
+/**
+ * Has the chain list this node at `current` in place of `listed`, another machine's
+ * address.
+ * @param {string} listed
+ * @param {string} current
+ * @returns {Promise<void>}
+ */
+function takeOverListing(listed, current) {
+  return actOnEmptyListing(listed, current, async () => {
+    await confirmOwnAddress(current);
+    releaseDosOwnedBy(isCollisionMessage);
   });
 }
 
@@ -3141,8 +3187,7 @@ async function checkDeterministicNodesCollisions() {
           } else if (errorCall) {
             // Other node is confirmed offline after grace period - take over the collateral
             log.info(`Other node at ${askingIP}:${askingIpPort} confirmed offline. Taking over the collateral at ${localSocketAddr}`);
-            await confirmOwnAddress(localSocketAddr);
-            releaseDosOwnedBy(isCollisionMessage);
+            await takeOverListing(nodeCollateralDifferentIp.ip, localSocketAddr);
           } else if (peersFind === PeerFinding.UNKNOWN) {
             log.info(`Whether the node at ${askingIP}:${askingIpPort} is gone cannot be said yet; the next pass asks again`);
           } else {

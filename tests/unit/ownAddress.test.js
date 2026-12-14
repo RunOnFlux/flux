@@ -840,6 +840,8 @@ describe('fluxNetworkHelper own address tests', () => {
 
       await fluxNetworkHelper.handleOwnAddress('198.51.100.62:16127');
       const { movedAt } = await fullRecord();
+      sinon.stub(benchmarkService, 'getBenchmarks').resolves({ status: 'success', data: { ipaddress: '198.51.100.62:16127' } });
+      daemonServiceFluxnodeRpcs.getFluxNodeStatus.resolves({ status: 'success', data: { ip: '198.51.100.61:16127' } });
       await fluxNetworkHelper.leaveConfiguredAddress('198.51.100.61:16127', '198.51.100.62:16127');
 
       expect((await fullRecord()).movedAt).to.equal(movedAt);
@@ -1319,6 +1321,74 @@ describe('fluxNetworkHelper own address tests', () => {
       sinon.assert.notCalled(moved);
       sinon.assert.calledOnce(daemonServiceFluxnodeRpcs.createConfirmationTransaction);
       sinon.assert.notCalled(fs.writeFile);
+    });
+
+    it('takes over nothing when its own address changes while the other address is being judged', async () => {
+      configure('198.51.100.71');
+      await adopt('198.51.100.71:16127');
+      fluxNetworkHelper.setLocalSocketAddress('198.51.100.71:16127');
+      collateralListedAt('198.51.100.72:16127', '198.51.100.71:16127');
+      serviceHelper.delay.callsFake(async () => {
+        benchmarkService.getBenchmarks.resolves({ status: 'success', data: { ipaddress: '198.51.100.73:16127' } });
+      });
+
+      await fluxNetworkHelper.checkDeterministicNodesCollisions();
+
+      sinon.assert.called(serviceHelper.delay);
+      sinon.assert.notCalled(daemonServiceFluxnodeRpcs.createConfirmationTransaction);
+      expect(await record()).to.deep.equal({ socketAddress: '198.51.100.71:16127', movedFrom: null });
+    });
+
+    it('records no move from its configured address when its own address changes while that one is being judged', async () => {
+      configure('198.51.100.74');
+      await adopt('198.51.100.75:16127');
+      fluxNetworkHelper.setLocalSocketAddress('198.51.100.75:16127');
+      collateralListedAt('198.51.100.74:16127', '198.51.100.75:16127');
+      serviceHelper.delay.callsFake(async () => {
+        benchmarkService.getBenchmarks.resolves({ status: 'success', data: { ipaddress: '198.51.100.76:16127' } });
+      });
+
+      await fluxNetworkHelper.checkDeterministicNodesCollisions();
+
+      sinon.assert.called(serviceHelper.delay);
+      sinon.assert.notCalled(daemonServiceFluxnodeRpcs.createConfirmationTransaction);
+      expect(await record()).to.deep.equal({ socketAddress: '198.51.100.75:16127', movedFrom: null });
+    });
+
+    it('takes over nothing when the chain lists its collateral somewhere else by the time the address is judged', async () => {
+      configure('198.51.100.77');
+      collateralListedAt('198.51.100.78:16127', '198.51.100.77:16127');
+      serviceHelper.delay.callsFake(async () => {
+        daemonServiceFluxnodeRpcs.getFluxNodeStatus.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: 'C', ip: '198.51.100.79:16127' } });
+      });
+
+      await fluxNetworkHelper.checkDeterministicNodesCollisions();
+
+      sinon.assert.called(serviceHelper.delay);
+      sinon.assert.notCalled(daemonServiceFluxnodeRpcs.createConfirmationTransaction);
+    });
+
+    it('takes over nothing, and waits for nothing, while other work on its own address is in hand', async () => {
+      configure('198.51.100.81');
+      await records.insertOne({
+        _id: 'own', socketAddress: '198.51.100.81:16127', movedFrom: '198.51.100.81:16157', movedAt: 1, ipChanged: false, announce: false,
+      });
+      fluxNetworkHelper.setLocalSocketAddress('198.51.100.81:16127');
+      collateralListedAt('198.51.100.82:16127', '198.51.100.81:16127');
+      let finish;
+      const held = new Promise((resolve) => { finish = resolve; });
+      sinon.stub(fluxEventBus, 'checkpoint').returns(held);
+      let working;
+      serviceHelper.delay.callsFake(async () => {
+        working ??= fluxNetworkHelper.handleOwnAddress('198.51.100.81:16127');
+      });
+
+      await fluxNetworkHelper.checkDeterministicNodesCollisions();
+
+      expect(working, 'work in hand').to.not.equal(undefined);
+      sinon.assert.notCalled(daemonServiceFluxnodeRpcs.createConfirmationTransaction);
+      finish();
+      await working;
     });
 
     it('holds itself out of service while something answers at the address its collateral is listed at', async () => {
