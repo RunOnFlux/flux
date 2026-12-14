@@ -8474,12 +8474,18 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       const removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new MongoNetworkTimeoutError('connection timed out'));
-      sinon.stub(appReconciler, 'componentIdsOf').resolves(['web_myapp']);
+      sinon.stub(appReconciler, 'componentIdsOf').resolves(['web_myapp', 'db_myapp']);
       const enqueue = sinon.stub(appReconciler, 'enqueue');
+      // The update took web down; db runs on, with whatever backoff it has earned.
+      sinon.stub(appsRuntimeState, 'isRemovedByFluxOs').callsFake(async (identifier) => identifier === 'web_myapp');
+      const clearLadder = sinon.stub(appsRuntimeState, 'clearRestartLadder').resolves();
 
       await updateInstalledApps();
 
       sinon.assert.calledWith(enqueue, 'web_myapp');
+      sinon.assert.calledWith(enqueue, 'db_myapp');
+      sinon.assert.calledOnceWithExactly(clearLadder, 'web_myapp');
+      expect(clearLadder.firstCall.calledBefore(enqueue.firstCall)).to.equal(true);
 
       expect(removeAppLocally.called, 'an app was uninstalled with its data because the database did not answer').to.be.false;
     });

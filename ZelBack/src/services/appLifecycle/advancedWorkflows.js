@@ -900,6 +900,9 @@ async function createContainersSoft(specificationsToInstall, appName, isComponen
  * that did not bring them back: it recreates each from the app's row, keeps one
  * that has run here down when it cannot, and removes the app only for one that
  * never ran here. Nothing is removed here.
+ *
+ * A component whose container FluxOS took down did not crash: its crash-recovery
+ * backoff is cleared, or a few failed tries would have it wait minutes to start.
  * @param {object} appSpecs The app's specification, as its row holds it.
  * @param {string} [componentName] One component, else every component.
  * @returns {Promise<void>}
@@ -911,7 +914,15 @@ async function handToReconciler(appSpecs, componentName = null) {
       log.error(`handToReconciler - the components of ${appSpecs.name} could not be listed: ${error.message}`);
       return [];
     });
-  identifiers.forEach((identifier) => appReconciler.enqueue(identifier));
+  for (const identifier of identifiers) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      if (await appsRuntimeState.isRemovedByFluxOs(identifier)) await appsRuntimeState.clearRestartLadder(identifier);
+    } catch (error) {
+      log.error(`handToReconciler - the restart backoff of ${identifier} was not cleared: ${error.message}`);
+    }
+    appReconciler.enqueue(identifier);
+  }
 }
 
 /**
