@@ -3106,6 +3106,7 @@ describe('fluxNetworkHelper tests', () => {
         data: {
           status: 'CONFIRMED',
           collateral: sharedCollateral,
+          ip: otherIp,
         },
       });
 
@@ -3132,7 +3133,7 @@ describe('fluxNetworkHelper tests', () => {
       getBenchmarksStub.resolves({ status: 'success', data: { ipaddress: movedTo } });
       isDaemonSyncedStub.returns({ data: { synced: true } });
       deterministicFluxListStub.returns([{ ...deterministicFluxnodeListResponse[0], collateral, ip: `${formerIp}:16127` }]);
-      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral } });
+      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral, ip: `${formerIp}:16127` } });
       peersFindNothing(sinon.stub(serviceHelper, 'axiosGet').rejects(new Error('Connection refused')));
 
       try {
@@ -3159,7 +3160,7 @@ describe('fluxNetworkHelper tests', () => {
       getBenchmarksStub.resolves({ status: 'success', data: { ipaddress: `${ip}:16157` } });
       isDaemonSyncedStub.returns({ data: { synced: true } });
       deterministicFluxListStub.returns([{ ...deterministicFluxnodeListResponse[0], collateral, ip: `${ip}:16127` }]);
-      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral } });
+      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral, ip: `${ip}:16127` } });
       peersFindNothing(sinon.stub(serviceHelper, 'axiosGet').rejects(new Error('Connection refused')));
 
       try {
