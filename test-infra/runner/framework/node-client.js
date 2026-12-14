@@ -229,6 +229,8 @@ export function nodeClient(nodeNum) {
         'explorer:ready',
         'explorer:appPayment',
         'explorer:bootstrapped',
+        'volume:resized',
+        'volume:resizeFailed',
         'explorer:bootstrapFailed',
         'app:specApplied',
         'app:paidMessageNotHeld',
