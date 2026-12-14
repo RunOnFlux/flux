@@ -171,9 +171,10 @@ describe('a node that moved back is listed where it is, whatever became of the c
     this.timeout(900000);
     await moveAwayAsking(() => holdRpc(node().ip, ASK, { handled: true }));
 
+    const back = node().getLastEventId();
     await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
     // The move back is taken up once the node has given up on the answer.
-    await node().waitForEvent('locations:moved', (d) => d.to === at(HOME_PORT), ANSWER_MS + 30000);
+    await node().waitForEvent('locations:moved', (d) => d.to === at(HOME_PORT), ANSWER_MS + 30000, { afterId: back });
     await releaseRpc(node().ip);
 
     await listedHomeOnceMined();
