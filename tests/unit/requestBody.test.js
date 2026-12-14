@@ -57,6 +57,27 @@ describe('requestBody', () => {
     expect(res.body.digest).to.equal(sha256(form));
   });
 
+  it('reads a body with no Content-Type header as it reads text: JSON, otherwise form fields', async () => {
+    const server = app.listen(0, '127.0.0.1');
+    const send = (text) => new Promise((resolve, reject) => {
+      const req = http.request({ port: server.address().port, host: '127.0.0.1', path: '/echo', method: 'POST' }, (res) => {
+        let received = '';
+        res.on('data', (chunk) => { received += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(received) }));
+      });
+      req.on('error', reject);
+      req.end(text);
+    });
+    try {
+      const form = await send('zelid=1abc&signature=H%2Babc');
+      expect(form).to.deep.equal({ status: 200, body: { body: { zelid: '1abc', signature: 'H+abc' }, digest: sha256('zelid=1abc&signature=H%2Babc') } });
+      expect((await send(json)).body.body).to.deep.equal(object);
+      expect((await send('{"a":')).status).to.equal(400);
+    } finally {
+      server.close();
+    }
+  });
+
   it('takes a form of 100 fields and refuses one of 101 with 413', async () => {
     const fields = (n) => Array.from({ length: n }, (_, i) => `f${i}=${i}`).join('&');
     const send = (form) => request(app).post('/echo').set('Content-Type', 'application/x-www-form-urlencoded').send(form);

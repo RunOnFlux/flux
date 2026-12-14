@@ -12,10 +12,10 @@ const { MAX_FORM_FIELDS, formFields } = require('./formFields');
  * with no body has 0 bytes and the digest of the empty body).
  * It is then parsed into `req.body` by its content type:
  *
- *   - `application/json`, `application/*+json`, or no content type: JSON;
- *   - `application/x-www-form-urlencoded` or `text/plain`: JSON when the text is
- *     a JSON object or array, as browsers and nodes that stringify an object
- *     send it, otherwise form fields;
+ *   - `application/json` or `application/*+json`: JSON;
+ *   - `application/x-www-form-urlencoded`, `text/plain`, or no content type: JSON
+ *     when the text is a JSON object or array, as browsers and nodes that
+ *     stringify an object send it, otherwise form fields;
  *   - `multipart/*`: not read, and `req.body` is `{}`. The route reads its own
  *     stream (an upload).
  *
@@ -66,7 +66,7 @@ function parseText(text, kind) {
  * @returns {'json'|'form'|'stream'|null} null for a type no route takes
  */
 function kindOf(req) {
-  if (!req.headers['content-type']) return 'json';
+  if (!req.headers['content-type']) return 'form';
   if (req.is('multipart/*')) return 'stream';
   if (req.is('application/json') || req.is('application/*+json')) return 'json';
   if (req.is('application/x-www-form-urlencoded') || req.is('text/plain')) return 'form';
