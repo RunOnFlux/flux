@@ -2207,8 +2207,10 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       const container = await n.builder.start();
       started.push(container);
       if (fluxosHeldNodes.includes(n.index)) {
-        const booted = await execInContainer(container, 'systemctl is-system-running --wait');
-        if (booted.stdout.trim() === 'starting') throw new Error(`createTestEnv: held node ${n.index} never finished booting`);
+        // systemd answers nothing until its bus is up, so it is asked until it says how
+        // the boot ended.
+        const booted = await execInContainer(container, 'timeout 90 sh -c \'until systemctl is-system-running --wait 2>/dev/null | grep -qxE "running|degraded"; do sleep 0.2; done\'');
+        if (booted.exitCode !== 0) throw new Error(`createTestEnv: held node ${n.index} never finished booting`);
       }
       return { ...n, container };
     });
