@@ -4,8 +4,8 @@
  * left, the node asks again for the address it holds, and the chain lists it there.
  *
  * The node's fluxd decides no address, so FluxOS confirms, and the daemon stub keeps
- * fluxd's rules for a confirmation: one pooled per node, another address only five
- * blocks after the node's last. The fleet reconfirms every 600 blocks, so nothing but
+ * fluxd's rules for a confirmation: one pooled per node, the later of two, another
+ * address only five blocks after the node's last and the listed one only 500 after. The fleet reconfirms every 600 blocks, so nothing but
  * the node's own confirmations moves its listing here. The node runs behind the front
  * proxy, which moves its API port 16127 to 16197 and back while the confirmation of
  * 16197 is held in the mempool; it is then mined. A node that read the listing at 16127,
@@ -85,7 +85,7 @@ describe('a node that moves back before its confirmation is mined', function () 
       mark = (await node(SUBJECT).waitForEvent('networkstate:updated', () => true, 60000, { afterId: mark })).id;
     }
     expect(await listed()).to.equal(at(HOME_PORT));
-    expect(await confirmationsAsked(), 'one confirmation pooled per node').to.equal(asked);
+    expect(await confirmationsAsked(), 'confirmations asked for while one is on its way').to.equal(asked);
   });
 
   it('is listed where it is once the confirmation of where it was is mined', async function () {

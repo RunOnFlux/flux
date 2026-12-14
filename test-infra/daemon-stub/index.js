@@ -703,13 +703,15 @@ const rpcHandlers = {
     const realIp = node.ip.split(':')[0];
     const aliased = aliasedOwnAddress(sourceIp, node);
     const address = aliased ?? (o ? o.reported : node.ip);
-    const txid = `stubconfirm${currentHeight + 1}${node.txhash}`;
+    confirmationsSent += 1;
+    const txid = `stubconfirm${currentHeight + 1}n${confirmationsSent}${node.txhash}`;
     if (FLUXD_CONFIRMATION_RULES && confirmationRefusal(node, address)) {
       console.log(`Confirmation of ${address} for ${realIp} refused: ${confirmationRefusal(node, address)}`);
       return { status: 'Fail to send', txid, raw: 'stub-confirmation-tx-hex' };
     }
     pendingConfirmations.set(realIp, address);
     pooledConfirmationTxids.set(realIp, txid);
+    pooledConfirmationSeconds.set(realIp, signedSecond());
     if (aliased) confirmationsFromAliases.add(realIp);
     else confirmationsFromAliases.delete(realIp);
     return { status: 'Successfully Sent', txid, raw: 'stub-confirmation-tx-hex' };
@@ -875,11 +877,9 @@ async function answerRpc(handlers, request, sourceIp, port) {
     return { body: { result: null, error: { code: -1, message: `${lowerMethod} failed by the harness` }, id } };
   }
 
-  const heldMethods = rpcHolds.get(cleanIp);
-  const waiters = heldMethods && heldMethods.get(lowerMethod);
-  if (waiters) {
-    await new Promise((resolve) => { waiters.add(resolve); });
-  }
+  const hold = rpcHolds.get(cleanIp)?.get(lowerMethod);
+  const released = hold && new Promise((resolve) => { hold.waiters.add(resolve); });
+  if (hold && !hold.handled) await released;
 
   const handler = handlers[lowerMethod];
 
@@ -890,6 +890,7 @@ async function answerRpc(handlers, request, sourceIp, port) {
 
   try {
     const result = typeof handler === 'function' ? handler.call(handlers, params || [], sourceIp) : handler;
+    if (hold?.handled) await released;
     return { body: { result, error: null, id } };
   } catch (e) {
     console.error(`RPC error for ${method} from ${sourceIp}:`, e.message);
@@ -961,10 +962,16 @@ benchd.listen(BENCHD_PORT, () => console.log(`Fluxbenchd stub listening on port 
 // the txid each is pooled under until mined.
 const pendingConfirmations = new Map();
 const pooledConfirmationTxids = new Map();
+// real ip -> the second its pooled confirmation was signed in
+const pooledConfirmationSeconds = new Map();
+const signedSecond = () => Math.floor(Date.now() / 1000);
+let confirmationsSent = 0;
 // real ip -> blocks a node's pooled confirmation stays unmined (/confirmation-hold)
 const confirmationHolds = new Map();
 // fluxd's mempool rules for a confirmation, applied when FLUXD_CONFIRMATION_RULES is set:
-// FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1 and the same-address reconfirm floor.
+// FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1 and the same-address reconfirm floor,
+// and of two confirmations of one node the one signed in a later second stays: a
+// valid one sent while another is pooled takes its place.
 const FLUXD_CONFIRMATION_RULES = process.env.FLUXD_CONFIRMATION_RULES === 'true';
 const CONFIRM_ADDRESS_CHANGE_BLOCKS = 5;
 const CONFIRM_SAME_ADDRESS_BLOCKS = 500;
@@ -977,11 +984,11 @@ const CONFIRM_SAME_ADDRESS_BLOCKS = 500;
  */
 function confirmationRefusal(node, address) {
   const realIp = node.ip.split(':')[0];
-  if (pendingConfirmations.has(realIp)) return 'the node has a confirmation pooled';
   const listed = listedAddressFor(realIp) ?? node.ip;
   const since = currentHeight - (lastConfirmedHeights.get(realIp) ?? 0);
   if (address !== listed && since < CONFIRM_ADDRESS_CHANGE_BLOCKS) return `another address ${since} blocks after its last confirmation`;
   if (address === listed && since <= CONFIRM_SAME_ADDRESS_BLOCKS) return `the listed address ${since} blocks after its last confirmation`;
+  if (pendingConfirmations.has(realIp) && signedSecond() <= pooledConfirmationSeconds.get(realIp)) return 'signed no later than the one pooled';
   return null;
 }
 // Real ips of listed nodes whose pending confirmation another machine on the same
@@ -1688,7 +1695,7 @@ function releaseHolds(ip) {
   const heldMethods = rpcHolds.get(ip);
   if (!heldMethods) return 0;
   let released = 0;
-  for (const waiters of heldMethods.values()) {
+  for (const { waiters } of heldMethods.values()) {
     for (const resolve of waiters) {
       resolve();
       released += 1;
@@ -1735,13 +1742,13 @@ control.delete('/rpc-fail-method/:ip', (req, res) => {
 
 control.post('/rpc-hold/:ip', (req, res) => {
   if (req.params.ip === 'all') return res.status(500).json({ error: 'route order regressed: /rpc-hold/all must be registered first' });
-  const { method } = req.body;
+  const { method, handled = false } = req.body;
   if (!method) return res.status(400).json({ error: 'method is required' });
   const lower = String(method).toLowerCase();
   if (!rpcHolds.has(req.params.ip)) rpcHolds.set(req.params.ip, new Map());
   const heldMethods = rpcHolds.get(req.params.ip);
-  if (!heldMethods.has(lower)) heldMethods.set(lower, new Set());
-  return res.json({ ip: req.params.ip, method: lower, held: true });
+  if (!heldMethods.has(lower)) heldMethods.set(lower, { handled: Boolean(handled), waiters: new Set() });
+  return res.json({ ip: req.params.ip, method: lower, handled: heldMethods.get(lower).handled, held: true });
 });
 
 control.delete('/rpc-hold/:ip', (req, res) => {
