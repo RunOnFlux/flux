@@ -116,10 +116,20 @@ async function appsResources({ excludeApp } = {}) {
     appsHddLocked += hdd;
     componentsLocked += components;
   };
-  // An app holding a reservation is counted by it, not by its row.
+  // An app holding a reservation is counted at the larger of it and its row: until
+  // its operation replaces the row, the node still holds what the row describes.
   const apps = Array.isArray(appsResult) ? appsResult : [];
-  apps.filter((app) => app.name !== excludeApp && !reservations.has(app.name))
-    .forEach((app) => count(hwRequirements.appFootprint(app, tier)));
+  apps.filter((app) => app.name !== excludeApp).forEach((app) => {
+    const footprint = hwRequirements.appFootprint(app, tier);
+    const reservation = reservations.get(app.name) ?? footprint;
+    reservations.delete(app.name);
+    count({
+      cpu: Math.max(footprint.cpu, reservation.cpu),
+      ram: Math.max(footprint.ram, reservation.ram),
+      hdd: Math.max(footprint.hdd, reservation.hdd),
+      components: Math.max(footprint.components, reservation.components),
+    });
+  });
   const excluded = excludeApp && apps.find((app) => app.name === excludeApp);
   reservations.forEach(count);
   // eslint-disable-next-line global-require

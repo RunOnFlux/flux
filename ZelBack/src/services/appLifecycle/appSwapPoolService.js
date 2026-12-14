@@ -8,8 +8,9 @@
  * belongs to the kernel, and a node in a container shares its host's.
  *
  * Reconciled where the installed components change - an app's row inserted,
- * replaced by a composed update or deleted - at boot before any app starts, and
- * after a chunk is switched off while the pool is not yet exact.
+ * replaced by a composed update or deleted - when an operation's reservation ends,
+ * which the need counts until then, at boot before any app starts, and after a chunk
+ * is switched off while the pool is not yet exact.
  *
  * - Grow: one chunk of exactly the shortfall. With no swap area to spare, the
  *   smallest chunk is merged into one new chunk with the shortfall.
@@ -36,6 +37,7 @@ const config = require('config');
 const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const resourceQueryService = require('../appQuery/resourceQueryService');
+const admissionControl = require('../utils/admissionControl');
 const fluxEventBus = require('../utils/fluxEventBus');
 
 const POOL_DIR = '/dat/app-swap';
@@ -434,6 +436,8 @@ function resetSupportCache() {
   chunks.clear();
   plan = null;
 }
+
+admissionControl.onFreed(() => { reconcile(); });
 
 module.exports = {
   POOL_DIR,

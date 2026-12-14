@@ -61,6 +61,19 @@ describe('admissionControl tests', () => {
     expect(admissionControl.reserved().has('app1')).to.equal(false);
   });
 
+  it('tells of a reservation\'s end once it no longer counts, and of no operation that held none', async () => {
+    const told = [];
+    admissionControl.onFreed((appName) => told.push([appName, admissionControl.reserved().has(appName)]));
+    const reserving = operationRegistry.acquire('app1', 'install', 'test');
+    const idle = operationRegistry.acquire('app2', 'backup', 'test');
+    await admissionControl.admit('app1', async () => {}, footprint(1));
+
+    operationRegistry.release('app2', idle);
+    expect(told).to.deep.equal([]);
+    operationRegistry.release('app1', reserving);
+    expect(told).to.deep.equal([['app1', false]]);
+  });
+
   describe('a later step of an operation that holds a reservation', () => {
     const noRoom = async () => { throw new Error('no room'); };
     const reserved = {

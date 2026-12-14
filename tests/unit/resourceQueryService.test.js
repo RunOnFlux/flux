@@ -332,14 +332,18 @@ describe('resourceQueryService tests', () => {
         operationRegistry.clear();
       });
 
-      it('is counted by its reservation, not its row', async () => {
+      // The reservation takes more cpu and components than the row, and less ram and
+      // disk: until the operation writes the new row, the old one is still held.
+      it('is counted once, at the larger of its reservation and its row', async () => {
+        const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
         await reserve('App1', 5, 100);
 
         const { data } = await resourceQueryService.appsResources();
 
-        expect(data.appsCpusLocked).to.equal(6);
-        expect(data.appsRamLocked).to.equal(2100);
-        expect(data.componentsLocked).to.equal(4);
+        expect(data.appsCpusLocked).to.equal(5 + 1);
+        expect(data.appsRamLocked).to.equal(4000 + 2000);
+        expect(data.appsHddLocked).to.equal(50 + 25 + 2 * perVolume);
+        expect(data.componentsLocked).to.equal(3 + 1);
       });
 
       it('is counted while it has no row', async () => {

@@ -8,6 +8,8 @@ const { expect } = chai;
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
 const appSwapPoolService = require('../../ZelBack/src/services/appLifecycle/appSwapPoolService');
+const admissionControl = require('../../ZelBack/src/services/utils/admissionControl');
+const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 
 const { POOL_DIR, GB } = appSwapPoolService;
 const SWAP = config.fluxapps.defaultSwap;
@@ -516,6 +518,46 @@ describe('appSwapPoolService tests', () => {
       await appSwapPoolService.reconcile();
 
       sinon.assert.calledThrice(appsResources);
+    });
+  });
+
+  describe('the end of an operation that reserved room', () => {
+    afterEach(() => {
+      admissionControl.clear();
+      operationRegistry.clear();
+    });
+
+    const turns = async (done) => {
+      for (let i = 0; i < 200 && !done(); i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+    };
+
+    // What an install that failed leaves: its row is gone, and the reconcile at the
+    // row's delete still counted its reservation.
+    it('gives back the swap only the reservation was counted for', async () => {
+      const { disk } = host({ files: [COMPONENT] });
+      installed(0);
+      const token = operationRegistry.acquire('failed', 'install', 'test');
+      await admissionControl.admit('failed', async () => {}, async () => ({
+        cpu: 1, ram: 1, hdd: 1, components: 1,
+      }));
+
+      operationRegistry.release('failed', token);
+      await turns(() => disk.size === 0);
+
+      expect(sizes(disk)).to.deep.equal({});
+    });
+
+    it('leaves the pool alone for an operation that reserved nothing', async () => {
+      host({ files: [COMPONENT] });
+      const appsResources = installed(0);
+
+      operationRegistry.release('app', operationRegistry.acquire('app', 'backup', 'test'));
+      await turns(() => appsResources.called);
+
+      sinon.assert.notCalled(appsResources);
     });
   });
 
