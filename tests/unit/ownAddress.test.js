@@ -814,7 +814,7 @@ describe('fluxNetworkHelper own address tests', () => {
       configure('198.51.100.55');
       await adopt('198.51.100.55:16127');
       const confirm = daemonServiceFluxnodeRpcs.createConfirmationTransaction;
-      confirm.onFirstCall().resolves({ status: 'error', data: { message: 'benchmark unreachable' } });
+      confirm.onFirstCall().resolves({ status: 'error', data: { code: -25, message: 'Benchmark failed to sign new confirmation transaction' } });
       confirm.onSecondCall().resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'confirmtx' } });
 
       await fluxNetworkHelper.handleOwnAddress('198.51.100.56:16127');
