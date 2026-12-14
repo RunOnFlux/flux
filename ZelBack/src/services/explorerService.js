@@ -54,6 +54,10 @@ let tipReported = false;
 // to it, so the next block must name its hash as parent. Null when no block has
 // been processed since the scanned height was last set without a hash.
 let lastScannedBlock = null;
+// When an explorer reading block by block after a bootstrap that failed tries the
+// bootstrap again: { waitMs, dueAt }, dueAt on performance.now()'s clock. Null when the
+// last one did not fail.
+let bootstrapRetry = null;
 
 // fluxd refuses a reorganisation of this many blocks or more (MAX_REORG_LENGTH, main.h).
 const MAX_REORG_BLOCKS = 40;
@@ -107,7 +111,7 @@ async function getVerboseBlock(heightOrHash, verbosity = 2) {
 // full, so the bootstrap and the record's rebuild ask again before they give up.
 const DAEMON_ATTEMPTS = 5;
 const DAEMON_RETRY_MS = 2_000;
-// How long after a bootstrap fails it runs again.
+// How long after a bootstrap fails on an explorer that has scanned nothing it runs again.
 const BOOTSTRAP_RETRY_MS = 60_000;
 // How long after a recovery fails it runs again.
 const RECOVERY_RETRY_MS = config.fluxapps.explorerRecoveryRetryMs;
@@ -639,6 +643,12 @@ async function processBlock(blockHeight) {
       await dbHelper.updateOneInDatabase(database, scannedHeightCollection, query, update, options);
       fluxEventBus.publish('block:processed', { height: scannedHeight });
       blockEmitter.emit('syncProgress', scannedHeight);
+      // Here alone, as the scanned height is stored: the bootstrap goes on from the stored
+      // height, so started at another block it would lose the blocks read since.
+      if (bootstrapRetry && performance.now() >= bootstrapRetry.dueAt) {
+        lastScannedBlock = { height: scannedHeight, hash: blockDataVerbose.hash };
+        return after(Step.init(false, false));
+      }
     }
     lastScannedBlock = { height: scannedHeight, hash: blockDataVerbose.hash };
     if (blockDataVerbose.confirmations > 1) return after(Step.block(blockDataVerbose.height + 1));
@@ -1284,8 +1294,27 @@ async function recoverAndRestart(restoreDatabase, deepRestore) {
 }
 
 /**
+ * Has the explorer read block by block after a bootstrap that failed, and try it again
+ * while it is still that far behind: after explorerBootstrapRetryMs, doubled at each
+ * failure up to explorerBootstrapRetryMaxMs.
+ * @param {number} scannedHeight
+ * @param {Error} error Why the bootstrap failed.
+ * @returns {void}
+ */
+function retryBootstrapLater(scannedHeight, error) {
+  const { explorerBootstrapRetryMs, explorerBootstrapRetryMaxMs } = config.fluxapps;
+  const waitMs = bootstrapRetry
+    ? Math.min(bootstrapRetry.waitMs * 2, explorerBootstrapRetryMaxMs)
+    : explorerBootstrapRetryMs;
+  bootstrapRetry = { waitMs, dueAt: performance.now() + waitMs };
+  log.error(`Bootstrap failed, reading block by block from ${scannedHeight + 1} and trying it again in ${waitMs / 1000}s: ${error.message}`);
+  fluxEventBus.publish('explorer:bootstrapFailed', { scannedHeight, retryMs: waitMs });
+}
+
+/**
  * The block processor's first step: the collections and records the scan needs,
- * then the bootstrap from the address index when nothing is scanned.
+ * then the bootstrap from the address index when the explorer is further behind than
+ * the fluxnode address record's blocks.
  * @param {boolean} restoreDatabase
  * @param {boolean} deepRestore Restore explorerDeepRestoreBlocks below the scanned height.
  * @returns {Promise<{next: object, waitMs: (number|symbol)}>}
@@ -1369,16 +1398,24 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
     // record's blocks: processing them records them, with the payments they carry.
     const bootstrapHeight = daemonHeight - fluxnodeAddressRecord.RECORD_BLOCKS;
     const bootstrapFrom = Math.max(scannedBlockHeight + 1, config.fluxapps.epochstart);
-    if (bootstrapHeight >= bootstrapFrom) {
-      // A bootstrap that fails leaves the scanned height where it was, so the
-      // recovery runs it again.
+    if (bootstrapHeight < bootstrapFrom) {
+      bootstrapRetry = null;
+    } else {
       log.info('Bootstrap: Using address-index fast path');
-      // A record from before the blocks passed over would read each node's first
-      // confirmation after them as a change of address: it starts again.
-      if (scannedBlockHeight !== 0) await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
-      await bootstrapAppHashes(bootstrapHeight, bootstrapFrom);
-      log.info(`Bootstrap complete, processing the blocks from ${bootstrapHeight + 1}`);
-      return after(Step.block(bootstrapHeight + 1));
+      try {
+        // A record from before the blocks passed over would read each node's first
+        // confirmation after them as a change of address: it starts again.
+        if (scannedBlockHeight !== 0) await fluxnodeAddressRecord.clear();
+        await bootstrapAppHashes(bootstrapHeight, bootstrapFrom);
+        bootstrapRetry = null;
+        log.info(`Bootstrap complete, processing the blocks from ${bootstrapHeight + 1}`);
+        return after(Step.block(bootstrapHeight + 1));
+      } catch (error) {
+        // With nothing scanned there is no block to go on from: the recovery runs it again.
+        if (scannedBlockHeight === 0) throw error;
+        // The scanned height is where it was, and a payment already recorded stands.
+        retryBootstrapLater(scannedBlockHeight, error);
+      }
     }
     if (scannedBlockHeight < config.fluxapps.epochstart - 1) {
       scannedBlockHeight = config.fluxapps.epochstart - 1;
@@ -1839,6 +1876,7 @@ module.exports = {
   resetBlockCadenceForTests: () => { cadence = new BlockCadence(); },
   settleReplacedPayments,
   forgetScannedBlockForTests: () => { lastScannedBlock = null; },
+  forgetBootstrapRetryForTests: () => { bootstrapRetry = null; },
   reindexExplorer,
   rescanExplorer,
   stopBlockProcessing,

@@ -38,6 +38,7 @@ describe('explorerService tests', () => {
   beforeEach(() => {
     explorerService.resetBlockCadenceForTests();
     explorerService.forgetScannedBlockForTests();
+    explorerService.forgetBootstrapRetryForTests();
   });
 
   before(requireMongo);
@@ -1877,6 +1878,120 @@ describe('explorerService tests', () => {
       sinon.assert.callCount(executeCallStub.withArgs('getaddressdeltas'), 10);
       sinon.assert.calledWithMatch(logInfoSpy, 'Explorer has scanned nothing, bootstrapping again in 60s');
       sinon.assert.notCalled(daemonServiceBlockchainRpcs.getBlock);
+    });
+
+    describe('a bootstrap that fails on an explorer that has scanned blocks', () => {
+      const SCANNED = 1000000;
+      const TIP = 2000000;
+      let clock;
+      let executeCallStub;
+      let published;
+
+      const scannedAt = (height) => findInDatabaseStub.returns({ generalScannedHeight: height });
+      const fluxdAnswers = (answers) => executeCallStub.resolves(answers
+        ? { status: 'success', data: [] }
+        : { status: 'error', data: { message: 'RPC unavailable' } });
+      const bootstrap = () => runStep(Step.init(false, false));
+      const block = (height) => {
+        daemonServiceBlockchainRpcs.getBlock.returns({
+          status: 'success', data: { tx: [], height, hash: `h${height}`, confirmations: TIP - height + 1, time: 1700000000 },
+        });
+        return runStep(Step.block(height));
+      };
+      const retries = () => published.withArgs('explorer:bootstrapFailed').args.map(([, { retryMs }]) => retryMs);
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['performance'] });
+        sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        sinon.stub(dbHelper, 'updateInDatabase').resolves(true);
+        sinon.stub(dbHelper, 'removeDocumentsFromCollection').resolves(true);
+        sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
+        sinon.stub(fluxnodeAddressRecord, 'resumeAt');
+        sinon.stub(fluxnodeAddressRecord, 'recordBlock').resolves();
+        sinon.stub(serviceHelper, 'delay').resolves();
+        published = sinon.spy(fluxEventBus, 'publish');
+        fakeDatabase(sinon.fake.returns({
+          collection: sinon.fake.returns({
+            createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+            find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+          }),
+        }));
+        getBlockCountStub.returns({ status: 'success', data: TIP });
+        executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall');
+        sinon.stub(daemonServiceUtils, 'executeBatchCall').resolves({ status: 'success', data: [] });
+        fluxdAnswers(false);
+        scannedAt(SCANNED);
+      });
+
+      afterEach(() => clock.restore());
+
+      it('reads on at once from the block after its scanned height, restoring nothing', async () => {
+        expect(await bootstrap()).to.deep.equal({ next: Step.block(SCANNED + 1), waitMs: 0 });
+
+        sinon.assert.notCalled(dbHelper.removeDocumentsFromCollection);
+        sinon.assert.neverCalledWithMatch(dbHelper.updateOneInDatabase, sinon.match.object, 'scannedheight');
+        sinon.assert.calledWithMatch(published, 'explorer:bootstrapFailed', { scannedHeight: SCANNED, retryMs: 30000 });
+      });
+
+      it('is tried again at the first block that stores the scanned height once its wait is over', async () => {
+        await bootstrap();
+
+        clock.tick(29999);
+        expect((await block(SCANNED + 500)).next, 'before its wait is over').to.deep.equal(Step.block(SCANNED + 501));
+        clock.tick(1);
+        expect((await block(SCANNED + 501)).next, 'at a block that stores no height').to.deep.equal(Step.block(SCANNED + 502));
+        expect(await block(SCANNED + 1000)).to.deep.equal({ next: Step.init(false, false), waitMs: 0 });
+      });
+
+      it('goes on from the height the explorer has read to', async () => {
+        await bootstrap();
+        scannedAt(SCANNED + 1000);
+        fluxdAnswers(true);
+        executeCallStub.resetHistory();
+
+        const step = await bootstrap();
+
+        const bootstrapHeight = TIP - fluxnodeAddressRecord.RECORD_BLOCKS;
+        const asked = executeCallStub.args.filter(([rpc]) => rpc === 'getaddressdeltas').map(([, [{ start, end }]]) => [start, end]);
+        expect(asked.length, 'the address index was not asked').to.be.greaterThan(0);
+        asked.forEach((range) => expect(range).to.deep.equal([SCANNED + 1001, bootstrapHeight]));
+        expect(step).to.deep.equal({ next: Step.block(bootstrapHeight + 1), waitMs: 0 });
+        clock.tick(60 * 60 * 1000);
+        expect((await block(TIP - 500)).next, 'tried again after it succeeded').to.deep.equal(Step.block(TIP - 499));
+      });
+
+      it('waits twice as long after each failure, up to its limit', async () => {
+        for (let failure = 0; failure < 8; failure += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await bootstrap();
+        }
+
+        expect(retries()).to.deep.equal([30000, 60000, 120000, 240000, 480000, 960000, 1800000, 1800000]);
+      });
+
+      it('starts again from its first wait once a bootstrap has succeeded', async () => {
+        await bootstrap();
+        await bootstrap();
+        fluxdAnswers(true);
+        await bootstrap();
+        fluxdAnswers(false);
+        await bootstrap();
+
+        expect(retries()).to.deep.equal([30000, 60000, 30000]);
+      });
+
+      it('is not tried again by an explorer that has read to within the record\'s blocks of the tip', async () => {
+        await bootstrap();
+        clock.tick(30000);
+        scannedAt(TIP - 500);
+        executeCallStub.resetHistory();
+
+        expect((await bootstrap()).next).to.deep.equal(Step.block(TIP - 499));
+        sinon.assert.neverCalledWith(executeCallStub, 'getaddressdeltas');
+        clock.tick(60 * 60 * 1000);
+        expect((await block(TIP - 500)).next).to.deep.equal(Step.block(TIP - 499));
+      });
     });
 
     describe('the recovery when fluxd fails', () => {
