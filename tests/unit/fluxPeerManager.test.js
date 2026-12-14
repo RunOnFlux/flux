@@ -28,13 +28,13 @@ require('../../ZelBack/src/services/fluxCommunication');
  * Creates a mock WebSocket object suitable for FluxPeerSocket tests.
  * Extends EventEmitter so on/removeListener/emit work natively.
  */
-function createMockWs(ip = '192.168.1.1') {
+function createMockWs(ip = '192.168.1.1', method = () => sinon.stub()) {
   const ws = new EventEmitter();
   ws.readyState = WebSocket.OPEN;
-  ws.ping = sinon.stub();
-  ws.send = sinon.stub();
-  ws.close = sinon.stub();
-  ws.terminate = sinon.stub();
+  ws.ping = method();
+  ws.send = method();
+  ws.close = method();
+  ws.terminate = method();
   ws.onclose = null;
   ws.onerror = null;
   ws.onmessage = null;
@@ -3349,10 +3349,11 @@ describe('FluxPeerManager tests', () => {
     });
 
     it('should wrap around when buffer is full', () => {
-      // Fill buffer beyond capacity
+      // Fill buffer beyond capacity. Plain functions: nothing reads what these
+      // sockets were sent, and a thousand sockets of stubs are slow to make.
       for (let i = 0; i < 1005; i += 1) {
         const ip = `10.0.${Math.floor(i / 256)}.${i % 256}`;
-        const ws = createMockWs(ip);
+        const ws = createMockWs(ip, () => () => {});
         manager.add(ws, ip, '16127', { source: PEER_SOURCE.RANDOM });
       }
 
