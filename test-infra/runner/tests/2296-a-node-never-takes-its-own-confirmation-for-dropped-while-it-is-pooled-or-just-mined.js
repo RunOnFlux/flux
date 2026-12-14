@@ -11,9 +11,9 @@
  * with the confirmation of the port it left mined and the node listed again at its own.
  *
  * The first case holds fluxd's answer to the confirmation the node asks for, reads the
- * mempool through the node's public API while that confirmation is not in it yet, and
- * moves the node back; the answer is released within the 20 s the node keeps what the API
- * read. The second holds fluxd's answer about its mempool while a block mines the
+ * mempool through the node's public API while that confirmation is not in it yet,
+ * releases the answer and moves the node back, all within the 20 s the node keeps what
+ * the API read. The second holds fluxd's answer about its mempool while a block mines the
  * confirmation.
  */
 import {
@@ -36,6 +36,8 @@ const HOME_PORT = 16127;
 const AWAY_PORT = 16197;
 // Longer than a case takes to move the node back.
 const HELD_BLOCKS = 1000;
+// daemonGenericCache (ZelBack/src/services/utils/cacheManager.js).
+const KEPT_MS = 20000;
 const ASK = 'createconfirmationtransaction';
 const MEMPOOL = 'getrawmempool';
 
@@ -91,12 +93,19 @@ describe('a node never takes its own confirmation for dropped while it is pooled
     await moveProxiedApiPort(env, SUBJECT, AWAY_PORT);
     await waitFor(async () => await calls(ASK) === 1, { timeout: 120000, interval: 500, label: 'the node asks for a confirmation of its new port' });
 
-    await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
     await clearJournal();
+    const toldAt = Date.now();
     const told = await node().get('/daemon/getrawmempool/false');
     expect(told.data, 'the mempool the API was told of').to.deep.equal([]);
     expect(await calls(MEMPOOL), 'the API read fluxd').to.equal(1);
     await releaseRpc(node().ip);
+
+    // The stub answers the request, and pools its confirmation, as it is released.
+    const back = node().getLastEventId();
+    await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
+    await node().waitForEvent('locations:moved', (d) => d.to === at(HOME_PORT), 30000, { afterId: back });
+    await listUpdates(1);
+    expect(Date.now() - toldAt, 'the node judged its move while it kept what the API read').to.be.below(KEPT_MS);
 
     await listUpdates(3);
     await mined();
