@@ -126,10 +126,11 @@ describe('a node whose confirmation is not known by boot\'s deadline', function 
 
   it('goes on starting once fluxd answers', async function () {
     this.timeout(420000);
+    const early = holder.getEventBuffer().filter((e) => e.event === 'confirmation:changed' && e.id > anchor);
+    expect(early, 'fixture: the confirmation was read before fluxd answered').to.have.length(0);
+    const answered = holder.getLastEventId();
     await clearRpcFailures(holder.ip);
-    await waitFor(async () => Number.isInteger(await position()), {
-      timeout: 60000, interval: 1000, label: 'the payment\'s position is recorded again',
-    });
+    await holder.waitForEvent('confirmation:changed', (d) => d.confirmed === true, 60000, { afterId: answered });
     await waitFor(async () => (await holder.getTestState('orchestrator'))?.dbReady === true, {
       timeout: 300000, interval: 2000, label: 'the node\'s app database is ready',
     });
