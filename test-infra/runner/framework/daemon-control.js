@@ -644,3 +644,14 @@ export async function holdConfirmation(node, blocks) {
 export async function dropConfirmation(node) {
   return post(`/confirmation-drop/${String(node).split(':')[0]}`, {});
 }
+
+/**
+ * A node's own fluxd no longer holds its pooled confirmation, as after a restart, while
+ * its peers' do: it is still mined.
+ * @param {string} node Where the node really is.
+ */
+export async function forgetConfirmation(node) {
+  const answer = await post(`/confirmation-forget/${String(node).split(':')[0]}`, {});
+  if (!answer.forgotten || !answer.pending) throw new Error(`forgetConfirmation ${node}: ${JSON.stringify(answer)}`);
+  return answer;
+}

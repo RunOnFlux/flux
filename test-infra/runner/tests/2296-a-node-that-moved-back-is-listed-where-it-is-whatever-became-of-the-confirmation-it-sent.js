@@ -1,20 +1,24 @@
 /*
- * A node that has moved back is settled at the address it holds only once no confirmation
- * of its own is on its way: one in fluxd's mempool is seen there whatever a reader of the
- * node's API was told moments before, and one a block mines while the node is asking is
- * seen as mined. A node that took either for dropped would be settled where it is, and
- * then be listed for good at the address it left, once that confirmation is mined.
+ * A node that moved away, asked for a confirmation there and moved back ends listed where
+ * it is, whatever it was told of that confirmation: the confirmation is mined, listing the
+ * node at the address it left, and the node asks again. It is settled only once no
+ * confirmation of its own can still move its listing, and its fluxd's mempool does not say
+ * when that is.
  *
  * As in 2288, FluxOS confirms, the daemon stub keeps fluxd's rules for a confirmation and
  * the fleet reconfirms every 600 blocks, so only the node's own confirmations move its
- * listing. The front proxy moves the node's API port away and back, and each case ends
- * with the confirmation of the port it left mined and the node listed again at its own.
+ * listing. The front proxy moves the node's API port away and back. Each case hides the
+ * confirmation from the node in its own way, gives the node the passes in which it would
+ * settle, and then has it mined:
  *
- * The first case holds fluxd's answer to the confirmation the node asks for, reads the
- * mempool through the node's public API while that confirmation is not in it yet,
- * releases the answer and moves the node back, all within the 20 s the node keeps what
- * the API read. The second holds fluxd's answer about its mempool while a block mines the
- * confirmation.
+ *   the mempool the node keeps for its API's callers is from before it was sent;
+ *   a block mines it while the node asks about it;
+ *   the node crashed before fluxd's answer came;
+ *   fluxd's answer came too late for the node to hear it;
+ *   the node's fluxd restarted, and its peers still hold it.
+ *
+ * That the node stops watching once a confirmation is too old to be mined is the unit
+ * suite's: it is two hours of blocks.
  */
 import {
   describe, it, before, after, afterEach,
@@ -23,9 +27,10 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import {
-  clearJournal, getJournal, holdConfirmation, holdRpc, releaseRpc,
+  clearJournal, forgetConfirmation, getJournal, holdConfirmation, holdRpc, releaseRpc,
 } from '../framework/daemon-control.js';
 import { listedAddressOf, moveProxiedApiPort } from '../framework/node-address.js';
+import { crashFluxos, releaseFluxos } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
@@ -40,8 +45,10 @@ const HELD_BLOCKS = 1000;
 const KEPT_MS = 20000;
 const ASK = 'createconfirmationtransaction';
 const MEMPOOL = 'getrawmempool';
+// How long FluxOS waits for an answer of fluxd's (ZelBack/src/services/utils/fluxRpc.js).
+const ANSWER_MS = 60000;
 
-describe('a node never takes its own confirmation for dropped while it is pooled or just mined', function () {
+describe('a node that moved back is listed where it is, whatever became of the confirmation it sent', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
@@ -85,7 +92,7 @@ describe('a node never takes its own confirmation for dropped while it is pooled
     await env?.teardown();
   });
 
-  it('sees its confirmation in the mempool though the API was told of a mempool without it', async function () {
+  it('though the mempool it keeps for its API\'s callers is from before it was sent', async function () {
     this.timeout(600000);
     await holdConfirmation(node().ip, HELD_BLOCKS);
     await clearJournal();
@@ -112,7 +119,7 @@ describe('a node never takes its own confirmation for dropped while it is pooled
     await waitListedAt(HOME_PORT, 'the node is listed again at the port it holds');
   });
 
-  it('sees its confirmation as mined when a block mines it while the node asks about it', async function () {
+  it('though a block mines it while the node asks about it', async function () {
     this.timeout(600000);
     await holdConfirmation(node().ip, HELD_BLOCKS);
     await clearJournal();
@@ -128,5 +135,57 @@ describe('a node never takes its own confirmation for dropped while it is pooled
     await releaseRpc(node().ip);
 
     await waitListedAt(HOME_PORT, 'the node is listed again at the port it holds');
+  });
+
+  // Moves the node away with a confirmation there sent, `hold` in place before it asks.
+  async function moveAwayAsking(hold = async () => {}) {
+    await holdConfirmation(node().ip, HELD_BLOCKS);
+    await clearJournal();
+    await hold();
+    await moveProxiedApiPort(env, SUBJECT, AWAY_PORT);
+    await waitFor(async () => await calls(ASK) >= 1, { timeout: 180000, interval: 500, label: 'the node asks for a confirmation of its new port' });
+  }
+
+  // The passes in which the node would settle, then the confirmation mined.
+  async function listedHomeOnceMined() {
+    await listUpdates(4);
+    await mined();
+    await waitListedAt(HOME_PORT, 'the node is listed again at the port it holds');
+  }
+
+  it('though it crashed before fluxd answered that it was sent', async function () {
+    this.timeout(900000);
+    await moveAwayAsking(() => holdRpc(node().ip, ASK, { handled: true }));
+
+    node().disconnectEventStream();
+    await crashFluxos(node().container, { hold: true });
+    await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
+    await releaseRpc(node().ip);
+    await releaseFluxos(node().container);
+    await node().connectEventStream();
+
+    await listedHomeOnceMined();
+  });
+
+  it('though fluxd answered too late for it to hear', async function () {
+    this.timeout(900000);
+    await moveAwayAsking(() => holdRpc(node().ip, ASK, { handled: true }));
+
+    await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
+    // The move back is taken up once the node has given up on the answer.
+    await node().waitForEvent('locations:moved', (d) => d.to === at(HOME_PORT), ANSWER_MS + 30000);
+    await releaseRpc(node().ip);
+
+    await listedHomeOnceMined();
+  });
+
+  it('though its fluxd restarted and only its peers still hold it', async function () {
+    this.timeout(900000);
+    await moveAwayAsking();
+    await waitFor(async () => (await forgetConfirmation(node().ip)).forgotten, { timeout: 30000, interval: 500, label: 'the confirmation pooled, and gone from the node\'s own mempool' });
+
+    await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
+
+    await listedHomeOnceMined();
   });
 });

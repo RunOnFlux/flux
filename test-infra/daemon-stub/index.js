@@ -1434,6 +1434,13 @@ control.post('/confirmation-drop/:ip', (req, res) => {
   return res.json({ node: key, dropped });
 });
 
+// A node's pooled confirmation leaves its own fluxd's mempool and stays in its peers', as
+// a restart of its fluxd leaves it: it is still mined.
+control.post('/confirmation-forget/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  return res.json({ node: key, forgotten: pooledConfirmationTxids.delete(key), pending: pendingConfirmations.has(key) });
+});
+
 control.post('/node-address/:ip', (req, res) => {
   const key = String(req.params.ip).split(':')[0];
   const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === key);

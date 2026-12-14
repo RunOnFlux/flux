@@ -95,19 +95,19 @@ describe('ownListing tests', () => {
     expect(record.confirmation.address).to.equal(A);
   });
 
-  it('takes a confirmation mined between its two reads as mined, not as dropped', async () => {
+  it('is not settled by a confirmation a block mines between its two reads', async () => {
     record.confirmation = {
       address: B, txid: 'tx1', askedAtHeight: 995, recordHeightBefore: 990,
     };
-    // fluxd as each read finds it: the confirmation is pooled until the first answer is
-    // given, and mined from then on.
+    // fluxd as each read finds it: pooled until the first answer is given, mined after it.
     let mined = false;
     const answered = (value) => { mined = true; return value; };
     mempool.callsFake(async () => answered({ status: 'success', data: mined ? [] : ['tx1'] }));
     status.callsFake(async () => answered({ status: 'success', data: mined ? { ip: B, last_confirmed_height: 1000 } : { ip: A, last_confirmed_height: 990 } }));
     height.returns(1005);
 
-    expect(await ownListing.settleOwnListing(A, store), 'settled at the address it is no longer listed at').to.equal(false);
+    expect(await ownListing.settleOwnListing(A, store)).to.equal(false);
+    await ownListing.settleOwnListing(A, store);
 
     sinon.assert.calledOnce(create);
     expect(record.confirmation.address).to.equal(A);
@@ -121,19 +121,109 @@ describe('ownListing tests', () => {
     sinon.assert.notCalled(daemonServiceUtils.executeCall);
   });
 
-  it('clears a confirmation neither mined nor in the mempool, and asks again', async () => {
+  it('asks again, five blocks on, for a confirmation neither mined nor in the mempool', async () => {
     record.confirmation = {
-      address: A, txid: 'tx0', askedAtHeight: 995, recordHeightBefore: 990,
+      address: A, txid: 'tx0', askedAtHeight: 996, recordHeightBefore: 990,
     };
     listedAt(B, 990);
 
     await ownListing.settleOwnListing(A, store);
+    sinon.assert.notCalled(create);
 
+    height.returns(1001);
+    await ownListing.settleOwnListing(A, store);
     sinon.assert.calledOnce(create);
     expect(record.confirmation.txid).to.equal('tx1');
   });
 
-  it('takes a confirmation that was being asked for when the node stopped as dropped unless mined', async () => {
+  // The node is back at A, where the chain lists it, with a confirmation of B sent.
+  describe('a confirmation for another address that fluxd\'s mempool does not hold', () => {
+    [
+      ['with its txid known, as after a fluxd restart', 'tx1'],
+      ['whose answer never came', null],
+    ].forEach(([which, txid]) => {
+      beforeEach(() => {
+        record.confirmation = {
+          address: B, txid, askedAtHeight: 1000, recordHeightBefore: 990,
+        };
+        listedAt(A, 990);
+      });
+
+      it(`${which}, leaves the node unsettled until it can no longer be mined`, async () => {
+        height.returns(1000 + ownListing.CONFIRMATION_LIFE_BLOCKS - 1);
+        expect(await ownListing.settleOwnListing(A, store)).to.equal(false);
+        expect(record.confirmation?.address).to.equal(B);
+
+        height.returns(1000 + ownListing.CONFIRMATION_LIFE_BLOCKS);
+        expect(await ownListing.settleOwnListing(A, store)).to.equal(true);
+        expect(record.confirmation).to.equal(null);
+        sinon.assert.notCalled(create);
+      });
+
+      it(`${which}, is answered by a confirmation of where the node is once it is mined`, async () => {
+        expect(await ownListing.settleOwnListing(A, store)).to.equal(false);
+
+        listedAt(B, 1003);
+        height.returns(1003);
+        expect(await ownListing.settleOwnListing(A, store)).to.equal(false);
+        sinon.assert.notCalled(create);
+
+        height.returns(1008);
+        await ownListing.settleOwnListing(A, store);
+        sinon.assert.calledOnce(create);
+        expect(record.confirmation.address).to.equal(A);
+      });
+    });
+
+    it('stays tracked while the chain height is not known', async () => {
+      record.confirmation = {
+        address: B, txid: 'tx1', askedAtHeight: 1000, recordHeightBefore: 990,
+      };
+      listedAt(A, 990);
+      height.returns(0);
+
+      expect(await ownListing.settleOwnListing(A, store)).to.equal(false);
+      expect(record.confirmation?.address).to.equal(B);
+    });
+  });
+
+  it('is settled where it is listed though a confirmation of the same address is still about', async () => {
+    record.confirmation = {
+      address: A, txid: 'tx1', askedAtHeight: 998, recordHeightBefore: 990,
+    };
+    listedAt(A, 990);
+
+    expect(await ownListing.settleOwnListing(A, store)).to.equal(true);
+    expect(record.confirmation).to.equal(null);
+  });
+
+  it('keeps a confirmation asked for when fluxd does not answer', async () => {
+    listedAt(B, 990);
+    create.resolves({ status: 'error', data: { code: 'ECONNABORTED', message: 'timeout of 60000ms exceeded' } });
+
+    await ownListing.settleOwnListing(A, store);
+
+    expect(record.confirmation).to.deep.equal({
+      address: A, txid: null, askedAtHeight: 1000, recordHeightBefore: 990,
+    });
+  });
+
+  it('goes on tracking the confirmation before one fluxd refuses', async () => {
+    const C = '203.0.113.1:16137';
+    const sent = {
+      address: B, txid: 'tx0', askedAtHeight: 994, recordHeightBefore: 989,
+    };
+    record.confirmation = { ...sent };
+    listedAt(A, 989);
+    create.resolves({ status: 'error', data: { code: -25, message: 'Benchmark failed to sign new confirmation transaction' } });
+
+    await ownListing.settleOwnListing(C, store);
+
+    sinon.assert.calledOnce(create);
+    expect(record.confirmation).to.deep.equal(sent);
+  });
+
+  it('takes a confirmation that was being asked for when the node stopped as mined once the listing shows it', async () => {
     record.confirmation = {
       address: A, txid: null, askedAtHeight: 995, recordHeightBefore: 990,
     };
