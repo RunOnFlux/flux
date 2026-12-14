@@ -2,7 +2,6 @@
 const config = require('config');
 const dbHelper = require('../dbHelper');
 const messageHelper = require('../messageHelper');
-const serviceHelper = require('../serviceHelper');
 const generalService = require('../generalService');
 const registryManager = require('../appDatabase/registryManager');
 const hwRequirements = require('../appRequirements/hwRequirements');
@@ -76,72 +75,80 @@ async function fluxUsage(req, res) {
  * of them means this node cannot account for itself. It does not leave the
  * process: the API halves publish the totals alone.
  *
+ * `componentsLocked` is the number of components counted, reservations included.
+ * Each reserves `config.fluxapps.defaultSwap` of disk for its swap, which the app
+ * swap pool provisions. `swapPoolHddHeld` (GB) is the pool's disk beyond that and
+ * beyond the swap of `arrivingComponents`, which capacity the pool has to spare
+ * covers: a new install is admitted against it and an update is not. `excludedHdd` is
+ * the disk the app left out holds as it is installed, 0 when it has no row.
+ *
  * @param {object} [options]
  * @param {string} [options.excludeApp] Name of an installed app left out of the totals.
- * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, unreadable}.
+ * @param {number} [options.arrivingComponents] Components of the app being admitted,
+ *   counted in none of the totals.
+ * @returns {object} Message carrying {appsCpusLocked, appsRamLocked, appsHddLocked, componentsLocked, swapPoolHddHeld, excludedHdd, unreadable}.
  *   Rejects with the original error when the installed apps cannot be read: a
  *   node that cannot count what it has committed has no totals to give.
  */
-async function appsResources({ excludeApp } = {}) {
+async function appsResources({ excludeApp, arrivingComponents = 0 } = {}) {
   log.info('Checking appsResources');
   const dbopen = dbHelper.databaseConnection();
   const appsDatabase = dbopen.db(config.database.appslocal.database);
-  const appsQuery = excludeApp ? { name: { $ne: excludeApp } } : {};
+  // Read before the rows: an install ending in between is then counted by its
+  // reservation, and never by neither.
+  const reservations = admissionControl.reserved();
+  if (excludeApp) reservations.delete(excludeApp);
   const appsProjection = { projection: { _id: 0 } };
-  const stored = await dbHelper.findInDatabase(appsDatabase, appConstants.localAppsInformation, appsQuery, appsProjection);
+  const stored = await dbHelper.findInDatabase(appsDatabase, appConstants.localAppsInformation, {}, appsProjection);
 
   // eslint-disable-next-line global-require
   const { decryptEnterpriseApps } = require('./appQueryService');
   const { inPlace: appsResult, unreadable } = await decryptEnterpriseApps(stored, { formatSpecs: false });
 
   const tier = await generalService.nodeTier().catch((error) => log.error(error));
-  const reservations = admissionControl.reserved();
-  if (excludeApp) reservations.delete(excludeApp);
 
   let appsCpusLocked = 0;
   let appsRamLocked = 0;
   let appsHddLocked = 0;
-  const count = ({ cpu, ram, hdd }) => {
+  let componentsLocked = 0;
+  const count = ({
+    cpu, ram, hdd, components,
+  }) => {
     appsCpusLocked += cpu;
     appsRamLocked += ram;
     appsHddLocked += hdd;
+    componentsLocked += components;
   };
-  // An app holding a reservation is counted by it, not by its row.
+  // An app holding a reservation is counted at the larger of it and its row: until
+  // its operation replaces the row, the node still holds what the row describes.
   const apps = Array.isArray(appsResult) ? appsResult : [];
-  apps.filter((app) => !reservations.has(app.name)).forEach((app) => count(appFootprint(app, tier)));
+  apps.filter((app) => app.name !== excludeApp).forEach((app) => {
+    const footprint = hwRequirements.appFootprint(app, tier);
+    const reservation = reservations.get(app.name) ?? footprint;
+    reservations.delete(app.name);
+    count({
+      cpu: Math.max(footprint.cpu, reservation.cpu),
+      ram: Math.max(footprint.ram, reservation.ram),
+      hdd: Math.max(footprint.hdd, reservation.hdd),
+      components: Math.max(footprint.components, reservation.components),
+    });
+  });
+  const excluded = excludeApp && apps.find((app) => app.name === excludeApp);
   reservations.forEach(count);
+  // eslint-disable-next-line global-require
+  const appSwapPoolService = require('../appLifecycle/appSwapPoolService');
+  const paidSwapBytes = (componentsLocked + arrivingComponents) * config.fluxapps.defaultSwap * appSwapPoolService.GB;
+  const swapPoolHddHeld = appSwapPoolService.heldBeyondPaid(paidSwapBytes) / appSwapPoolService.GB;
   const appsUsage = {
     appsCpusLocked,
     appsRamLocked,
     appsHddLocked,
-    unreadable: unreadable.map((app) => app.name),
+    componentsLocked,
+    swapPoolHddHeld,
+    excludedHdd: excluded ? hwRequirements.appFootprint(excluded, tier).hdd : 0,
+    unreadable: unreadable.map((app) => app.name).filter((name) => name !== excludeApp),
   };
   return messageHelper.createDataMessage(appsUsage);
-}
-
-/**
- * What an app takes of the node: its cpu cores, ram (MB) and disk (GB), with the
- * filesystem minimum and swap each component's volume carries.
- * @param {object} app App specification, decrypted.
- * @param {string|undefined} tier The node's tier; undefined counts untiered sizes.
- * @returns {{cpu: number, ram: number, hdd: number}}
- */
-function appFootprint(app, tier) {
-  const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
-  const sized = (spec) => {
-    const tiered = spec.tiered && tier;
-    return {
-      cpu: serviceHelper.ensureNumber(tiered ? spec[`cpu${tier}`] || spec.cpu : spec.cpu) || 0,
-      ram: serviceHelper.ensureNumber(tiered ? spec[`ram${tier}`] || spec.ram : spec.ram) || 0,
-      hdd: (serviceHelper.ensureNumber(tiered ? spec[`hdd${tier}`] || spec.hdd : spec.hdd) || 0) + perVolume,
-    };
-  };
-  if (app.version >= 4) {
-    return app.compose.map(sized).reduce((sum, each) => ({
-      cpu: sum.cpu + each.cpu, ram: sum.ram + each.ram, hdd: sum.hdd + each.hdd,
-    }), { cpu: 0, ram: 0, hdd: 0 });
-  }
-  return sized(app);
 }
 
 /**
@@ -207,7 +214,6 @@ function publicResourceView(usage) {
 module.exports = {
   fluxUsage,
   appsResources,
-  appFootprint,
   unaccountedApps,
   appsResourcesApi,
   publicResourceView,

@@ -49,6 +49,7 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
+const appSwapPoolService = require('../../ZelBack/src/services/appLifecycle/appSwapPoolService');
 const fluxCaching = require('../../ZelBack/src/services/utils/cacheManager');
 
 // The operator stop lock as appsRuntimeState.operatorStopState answers it.
@@ -5023,7 +5024,6 @@ describe('advancedWorkflows tests', () => {
       volGlobalState.receiveOnlySyncthingAppsCache.clear();
       volGlobalState.folderStates.clear();
       volGlobalState.seedMarks.clear();
-      sinon.stub(hwRequirements, 'getNodeSpecs').resolves({ ssdStorage: 10000 });
       // The volume search reads the real mount table through findmnt. Stubbing
       // it keeps these cases about the synced-mark rather than about whichever
       // disks the machine running the suite happens to have.
@@ -5052,8 +5052,6 @@ describe('advancedWorkflows tests', () => {
       let volSvc;
 
       beforeEach(() => {
-        const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-        sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
         const svcHelper = require('../../ZelBack/src/services/serviceHelper');
         commands = sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (
           cmd === 'fallocate' ? { error: new Error('reached the allocation') } : {}));
@@ -5117,8 +5115,6 @@ describe('advancedWorkflows tests', () => {
       let recorded;
 
       beforeEach(() => {
-        const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-        sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
         const svcHelper = require('../../ZelBack/src/services/serviceHelper');
         commands = sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
         // eslint-disable-next-line global-require
@@ -5191,8 +5187,6 @@ describe('advancedWorkflows tests', () => {
       // test cannot pin this - the converge repairs .stignore within a monitor pass, so
       // by the time any assertion runs the two are indistinguishable.
       const syncComponent = { name: 'frontend', hdd: 1, containerData: 'g:/appdata|ml:cache:/var/cache' };
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
       sinon.stub(svcHelper, 'runCommand').resolves({});
       // The new volume is recorded against the component before the folder is seeded,
@@ -5219,8 +5213,6 @@ describe('advancedWorkflows tests', () => {
 
     it('clears an unfinished restore of the data the new volume replaces', async () => {
       const syncComponent = { name: 'frontend', hdd: 1, containerData: 'g:/appdata' };
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
       sinon.stub(svcHelper, 'runCommand').callsFake(commandsSucceed);
       // eslint-disable-next-line global-require
@@ -5238,14 +5230,13 @@ describe('advancedWorkflows tests', () => {
     });
 
     it('preserves the synced-mark when the pre-flight aborts before any volume is touched', async () => {
-      // a recreate whose pre-flight fails (a resources-query blip, or out of
-      // space - the LIKELY population for failed recreates) leaves the existing
+      // a recreate whose pre-flight fails (no disk with room for the volume) leaves the existing
       // volume and its data untouched. Stripping the mark there would hand
       // intact data to the not-in-cache skip / second-encounter chain, which
       // clears it.
       armSyncedMark();
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'error' });
+      // eslint-disable-next-line global-require
+      require('../../ZelBack/src/services/utils/volumeService').placementVolumesInGib.resolves([]);
 
       let thrown = null;
       try {
@@ -5253,7 +5244,7 @@ describe('advancedWorkflows tests', () => {
       } catch (error) { thrown = error; }
 
       expect(thrown, 'the pre-flight abort did not fire').to.not.equal(null);
-      expect(thrown.message).to.include('Unable to obtain locked system resources');
+      expect(thrown.message).to.equal('Insufficient space on Flux Node. No useable volume found.');
       expect(
         volGlobalState.receiveOnlySyncthingAppsCache.has(identifier),
         'an aborted pre-flight stripped the synced-mark of an app whose data is intact',
@@ -5263,8 +5254,6 @@ describe('advancedWorkflows tests', () => {
     // The node decides the UUID rather than reading one back, so the pair it
     // records is known before anything can be substituted for the image.
     it('stamps the filesystem and records the pair against the component', async () => {
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       // eslint-disable-next-line global-require
       const volumeService = require('../../ZelBack/src/services/utils/volumeService');
       const record = sinon.stub(volumeService, 'recordNewVolumeImage').resolves();
@@ -5299,8 +5288,6 @@ describe('advancedWorkflows tests', () => {
     // exists - and left there it refuses the real volume at every mount, for
     // good. The install fails instead, where it still rolls back.
     it('fails the install when the new volume cannot be recorded', async () => {
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       // eslint-disable-next-line global-require
       const volumeService = require('../../ZelBack/src/services/utils/volumeService');
       sinon.stub(volumeService, 'recordNewVolumeImage').rejects(new Error('mongo unavailable'));
@@ -5322,8 +5309,6 @@ describe('advancedWorkflows tests', () => {
       // skip the new-install receiveonly protection and read as instantly
       // ready to become g: primary.
       armSyncedMark();
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       // let the flow reach the point of no return, then block the allocation
       // itself - the drop must already have happened by then
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -5351,8 +5336,8 @@ describe('advancedWorkflows tests', () => {
       // Same reasoning as the synced-mark above: the existing volume and its data
       // are untouched, so what this node says it holds is still true.
       armHolding();
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'error' });
+      // eslint-disable-next-line global-require
+      require('../../ZelBack/src/services/utils/volumeService').placementVolumesInGib.resolves([]);
 
       let thrown = null;
       try {
@@ -5372,8 +5357,6 @@ describe('advancedWorkflows tests', () => {
       // the seed on it - so it outranks a node that still holds the app and seeds
       // an empty folder over the owner's world.
       armHolding();
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       const svcHelper = require('../../ZelBack/src/services/serviceHelper');
       sinon.stub(svcHelper, 'runCommand').callsFake(async (cmd) => (
         cmd === 'fallocate' ? { error: new Error('fallocate blocked by test') } : {}));
@@ -5405,10 +5388,6 @@ describe('advancedWorkflows tests', () => {
     const component = { name: 'frontend', hdd: 1, containerData: '/data' };
 
     const withVolume = (availableGib) => {
-      sinon.stub(hwRequirements, 'getNodeSpecs').resolves({ ssdStorage: 10000 });
-      // eslint-disable-next-line global-require
-      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
-      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 0 } });
       // eslint-disable-next-line global-require
       const volumeService = require('../../ZelBack/src/services/utils/volumeService');
       sinon.stub(volumeService, 'placementVolumesInGib').resolves([{
@@ -5444,6 +5423,18 @@ describe('advancedWorkflows tests', () => {
       // Reaching the allocation is the proof it was placed - the volume is a
       // stub, so the allocation itself has nowhere real to go.
       expect(thrown, 'the flow never reached the allocation').to.not.equal(null);
+      expect(thrown.message).to.equal('reached the allocation');
+    });
+
+    // Whether the node can hold the app is decided at admission, before anything is
+    // taken down. Asked again here, a node over its limit could not put back an app
+    // it has just removed to rebuild.
+    it('places the app on a disk with room, whatever the node\'s apps add up to', async () => {
+      withVolume(900);
+      // eslint-disable-next-line global-require
+      const resourceQueryService = require('../../ZelBack/src/services/appQuery/resourceQueryService');
+      sinon.stub(resourceQueryService, 'appsResources').resolves({ status: 'success', data: { appsHddLocked: 100000 } });
+      const thrown = await attempt();
       expect(thrown.message).to.equal('reached the allocation');
     });
   });
@@ -8106,6 +8097,7 @@ describe('advancedWorkflows tests', () => {
       let hardUninstallComponent;
       let installApplicationSoft;
       let replaceRow;
+      let reconcileSwapPool;
       let enqueue;
       let publish;
 
@@ -8126,6 +8118,7 @@ describe('advancedWorkflows tests', () => {
         registerAppLocally = sinon.stub(appInstaller, 'registerAppLocally').resolves(InstallOutcome.INSTALLED);
         installApplicationSoft = sinon.stub(appInstaller, 'installApplicationSoft').resolves(true);
         replaceRow = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves({ acknowledged: true });
+        reconcileSwapPool = sinon.stub(appSwapPoolService, 'reconcile').resolves();
         sinon.stub(appNetworkLinker, 'checkAppNetworkRequirements').resolves();
         sinon.stub(appNetworkLinker, 'reconnectLinkedApps').resolves();
         sinon.stub(registryManager, 'getApplicationSpecifications');
@@ -8334,6 +8327,26 @@ describe('advancedWorkflows tests', () => {
         await advancedWorkflows.reinstallOldApplications();
 
         expect(unrunnableSpecifications.reasonFor('myapp', 'olderhash')).to.equal('Architecture amd64 not supported by nginx:1.0');
+      });
+
+      it('covers the swap of the components the new row names before any of them is installed', async () => {
+        update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.calledOnce(reconcileSwapPool);
+        sinon.assert.calledOnce(registerAppLocally);
+        sinon.assert.callOrder(replaceRow, reconcileSwapPool, registerAppLocally);
+      });
+
+      it('resizes the swap pool for an update that only drops a component', async () => {
+        update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
+
+        await advancedWorkflows.reinstallOldApplications();
+
+        sinon.assert.notCalled(registerAppLocally);
+        sinon.assert.calledOnce(reconcileSwapPool);
+        sinon.assert.callOrder(replaceRow, reconcileSwapPool);
       });
 
       it('removes a component the update drops with its data, and leaves the one it keeps running', async () => {
@@ -10808,7 +10821,6 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
 
     it('is reserved before the app is taken down', async () => {
       const admit = sinon.stub(hwRequirements, 'admitApp').resolves();
-      sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
 
       await advancedWorkflows.hardRedeploy('plainapp', res);
 
@@ -10816,21 +10828,26 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
       sinon.assert.callOrder(admit, appUninstaller.removeAppLocally);
     });
 
-    it('leaves the redeploy to its own check when no room could be reserved', async () => {
-      sinon.stub(hwRequirements, 'admitApp').rejects(new Error('Insufficient RAM on Flux Node to spawn an application'));
-      sinon.stub(appInstaller, 'checkAppRequirements').resolves(true);
+    it('is what the redeploy waits on: refused, the app is left running', async () => {
+      const admit = sinon.stub(hwRequirements, 'admitApp').rejects(new Error('Insufficient RAM on Flux Node to spawn an application'));
 
       await advancedWorkflows.hardRedeploy('plainapp', res);
 
-      sinon.assert.called(appUninstaller.removeAppLocally);
+      sinon.assert.calledOnce(admit);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
     });
 
-    it('is reserved before a soft redeploy takes the app down', async () => {
-      const admit = sinon.stub(hwRequirements, 'admitApp').resolves();
+    it('is reserved before a soft redeploy pulls anything, and a refusal is its answer', async () => {
+      sinon.stub(generalService, 'nodeTier').resolves('cumulus');
+      const pull = sinon.stub(appInstaller, 'verifyAndPullImage').rejects(new Error('stop here'));
+      const admit = sinon.stub(hwRequirements, 'admitApp').rejects(new Error('Insufficient RAM on Flux Node to spawn an application'));
 
       await advancedWorkflows.softRedeploy('plainapp', res);
 
+      sinon.assert.calledOnce(admit);
       sinon.assert.calledWithMatch(admit, { name: 'plainapp' });
+      sinon.assert.notCalled(pull);
+      expect(res.write.lastCall.args[0]).to.include('Insufficient RAM');
     });
   });
 });

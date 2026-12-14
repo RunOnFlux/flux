@@ -1354,7 +1354,9 @@ async function appDockerCreate(appSpecifications, appName, isComponent, fullAppS
     HostConfig: {
       NanoCPUs: nanoCpus,
       Memory: Math.round(appSpecifications.ram * 1024 * 1024),
-      MemorySwap: Math.round((appSpecifications.ram + (config.fluxapps.defaultSwap * 1000)) * 1024 * 1024), // default 2GB swap
+      // Memory plus exactly the swap the component paid for: defaultSwap GB, the
+      // disk admission locks for it and the app swap pool holds.
+      MemorySwap: Math.round(appSpecifications.ram * 1024 * 1024) + config.fluxapps.defaultSwap * 1000 * 1000 * 1000,
       // StorageOpt: { size: '5G' }, // root fs has max default 5G size, v8 is 5G + specified as per config.fluxapps.hddFileSystemMinimum
       Mounts: constructedVolumes, // Using modern Mount objects instead of legacy Binds
       Ulimits: [

@@ -46,6 +46,18 @@ for i in $(seq 0 255); do
   [ -e "/dev/loop$i" ] || mknod -m660 "/dev/loop$i" b 7 "$i" 2>/dev/null || true
 done
 
+# A node that keeps the app swap pool, as an Arcane host does: /dat an XFS mount
+# and no container marker. Its swap chunks are the host kernel's swap devices, so
+# a suite with such a node runs alone (E2E_HOST_KERNEL=1). The image is sparse and
+# lives on the node's volume, so a restarted node mounts the same pool again.
+if [ "$FLUX_E2E_SWAP_POOL" = "true" ]; then
+  img=/mnt/appdata/dat-xfs.img
+  mkdir -p /mnt/appdata /dat
+  [ -f "$img" ] || { truncate -s 32G "$img" && mkfs.xfs -q "$img"; }
+  mountpoint -q /dat || mount -o loop "$img" /dat
+  rm -f /.dockerenv
+fi
+
 mkdir -p /dat/var/lib/fluxd \
          /dat/usr/lib/syncthing \
          /dat/usr/lib/fluxbenchd \
