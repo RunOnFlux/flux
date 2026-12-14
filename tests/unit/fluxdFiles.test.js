@@ -159,10 +159,8 @@ describe('fluxdFiles tests', () => {
       const found = {};
       await tar.list({
         file: out,
-        onReadEntry: (entry) => {
-          const chunks = [];
-          entry.on('data', (chunk) => chunks.push(chunk));
-          entry.on('end', () => { found[entry.path] = entry.type === 'File' ? Buffer.concat(chunks) : entry.type; });
+        onEntry: async (entry) => {
+          found[entry.path] = entry.type === 'File' ? Buffer.from(await entry.bytes()) : entry.type;
         },
       });
       return found;
@@ -185,7 +183,7 @@ describe('fluxdFiles tests', () => {
       const order = [];
       const out = path.join(dir, 'archive.tar');
       await fs.writeFile(out, await archive(base, uid));
-      await tar.list({ file: out, onReadEntry: (entry) => order.push(entry.path) });
+      await tar.list({ file: out, onEntry: (entry) => order.push(entry.path) });
       expect(order.filter((p) => folders.includes(p.slice(0, -1)))).to.eql(['determ_zelnodes/', 'chainstate/', 'blocks/']);
     });
 

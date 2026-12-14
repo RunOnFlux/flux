@@ -1255,7 +1255,7 @@ describe('fileSystemManager tests', () => {
         setImmediate(() => zip.emit('error', Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' })));
       });
       const logStub = { error: sinon.stub(), info: sinon.stub(), warn: sinon.stub() };
-      const subject = subjectWith({ archiver: () => zip, stream, '../../lib/log': logStub });
+      const subject = subjectWith({ archiver: { ZipArchive: function ZipArchive() { return zip; } }, stream, '../../lib/log': logStub });
       const res = {
         attachment: sinon.stub(), destroy: sinon.stub(), on: sinon.stub(), json: sinon.stub(), write: sinon.stub(), end: sinon.stub(),
       };
@@ -1288,7 +1288,7 @@ describe('fileSystemManager tests', () => {
     it('excludes reserved root entries from a root download', async () => {
       const zip = capturingZip();
       const subject = subjectWith({
-        archiver: () => zip,
+        archiver: { ZipArchive: function ZipArchive() { return zip; } },
         stream,
         '../utils/pathSecurity': { sanitizePath: () => MOUNT, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
       });
@@ -1307,7 +1307,7 @@ describe('fileSystemManager tests', () => {
     it('does not filter a subfolder download', async () => {
       const zip = capturingZip();
       const subject = subjectWith({
-        archiver: () => zip,
+        archiver: { ZipArchive: function ZipArchive() { return zip; } },
         stream,
         '../utils/pathSecurity': { sanitizePath: () => `${MOUNT}/photos`, verifyRealPathOfExistingPath: sinon.stub().callsFake(async (target) => target) },
       });

@@ -51,7 +51,7 @@
 // file replace. A merge is not atomic (it is a sequence of renames), which is the
 // trade for overlaying rather than replacing an occupied directory.
 const config = require('config');
-const archiver = require('archiver');
+const { ZipArchive } = require('archiver');
 const { PassThrough } = require('stream');
 const path = require('path');
 const { formidable } = require('formidable');
@@ -340,7 +340,7 @@ async function downloadAppsFolder(req, res) {
         throw new Error('Application volume not found');
       }
       const folderName = path.basename(folderpath);
-      const zip = archiver('zip');
+      const zip = new ZipArchive();
       // The download name is set through content-disposition, which encodes it,
       // so a name the application chose reaches the header as ASCII. Interpolated
       // into the header directly it throws on any byte the header grammar

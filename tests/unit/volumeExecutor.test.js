@@ -35,6 +35,7 @@ describe('volumeExecutor tests', () => {
   const INDEX_ID = 'sha256:9999999999999999999999999999999999999999999999999999999999999999';
 
   let dockerServiceStub;
+  let peerImageArchiveStub;
   let deviceHelperStub;
   let serviceHelperStub;
   let containerStub;
@@ -133,10 +134,11 @@ describe('volumeExecutor tests', () => {
       imageExists: sinon.stub().callsFake(async () => pulled),
       pullImage: sinon.stub().callsFake(async () => { pulled = true; }),
       tagImage: sinon.stub().resolves(),
-      // What this node's own serve path produces: an archive addressed by id,
-      // which declares no names at all.
-      archiveNames: sinon.stub().resolves([]),
     };
+
+    // What this node's own serve path produces: an archive addressed by id,
+    // which declares no names at all.
+    peerImageArchiveStub = { archiveNames: sinon.stub().resolves([]) };
 
     serviceHelperStub = {
       ensureString: sinon.stub().callsFake((v) => (typeof v === 'string' ? v : JSON.stringify(v))),
@@ -182,8 +184,8 @@ describe('volumeExecutor tests', () => {
     // the transfer is bounded by size and by silence and inspected before the
     // daemon sees it - so nothing touches a real disk: a full one, or a
     // permission, would fail these for a reason that is not the code. Where a
-    // real archive IS the thing under test, it is dockerService.archiveNames
-    // that tests it, against real tars.
+    // real archive IS the thing under test, it is peerImageArchive's
+    // tests that use one.
     // Not the real bus: what these assert is what the module SAYS happened, and
     // a shared emitter would carry it between tests.
 
@@ -210,6 +212,7 @@ describe('volumeExecutor tests', () => {
       'node:fs/promises': fsStub,
       'node:fs': nodeFsStub,
       '../dockerService': dockerServiceStub,
+      '../utils/peerImageArchive': peerImageArchiveStub,
       '../deviceHelper': deviceHelperStub,
       '../serviceHelper': serviceHelperStub,
       '../networkStateService': networkStateStub,
@@ -569,7 +572,7 @@ describe('volumeExecutor tests', () => {
       // archive that declares anything is doing something we never do.
       dockerServiceStub.imageExists = sinon.stub().resolves(false);
       dockerServiceStub.pullImage.rejects(new Error('offline'));
-      dockerServiceStub.archiveNames = sinon.stub().resolves(['ghcr.io/someone/theirapp:v1']);
+      peerImageArchiveStub.archiveNames.resolves(['ghcr.io/someone/theirapp:v1']);
       dockerServiceStub.loadImage = sinon.stub().resolves({ ids: [IMAGE_ID], tags: [] });
       networkStateStub.getRandomSocketAddress.resolves('31.200.0.5:16127');
       // The fetch must SUCCEED for this to test anything: with the shared
@@ -580,7 +583,7 @@ describe('volumeExecutor tests', () => {
       const vol = await openSession();
       await expect(volumeExecutor.run(vol, ['true'])).to.be.rejected;
 
-      expect(dockerServiceStub.archiveNames.called, 'the archive was never inspected').to.equal(true);
+      expect(peerImageArchiveStub.archiveNames.called, 'the archive was never inspected').to.equal(true);
       expect(dockerServiceStub.loadImage.called, 'the daemon was given an archive that names things').to.equal(false);
     });
 
@@ -1787,6 +1790,7 @@ describe('volumeExecutor tests', () => {
       sweeper = proxyquire('../../ZelBack/src/services/appSystem/volumeExecutor', {
         config: configStub,
         '../dockerService': dockerServiceStub,
+        '../utils/peerImageArchive': peerImageArchiveStub,
         '../deviceHelper': deviceHelperStub,
         '../serviceHelper': serviceHelperStub,
         '../../lib/log': logStub,

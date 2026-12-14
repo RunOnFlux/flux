@@ -17,6 +17,7 @@ const { Writable, pipeline } = require('node:stream');
 const { createWriteStream, createReadStream } = require('node:fs');
 const { AsyncLock } = require('../utils/asyncLock');
 const { measureTree } = require('../utils/treeSize');
+const peerImageArchive = require('../utils/peerImageArchive');
 const { appsFolder } = require('../utils/appConstants');
 const {
   VolumePath, VolumeSession, WORK_ROOT,
@@ -641,7 +642,7 @@ async function fetchImageFromPeer(expected) {
       // any is doing something we never do, and is refused rather than
       // repaired.
       // eslint-disable-next-line no-await-in-loop
-      const declared = await dockerService.archiveNames(archivePath);
+      const declared = await peerImageArchive.archiveNames(archivePath);
       if (declared.length) {
         throw new Error(`archive names ${declared.join(', ')}, which this node does not accept from a peer`);
       }
