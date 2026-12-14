@@ -12,6 +12,7 @@ import { enableUpnpGateway, setUpnpCapacity, upnpGatewayState } from '../framewo
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { waitFor, waitForBootSettled } from '../framework/wait.js';
+import { failedPasses, outOfServiceAfter } from '../framework/port-check.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { loadSharedConfig } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -49,10 +50,11 @@ const APPS_PORT_CHECK = {
   },
   thresholds: { dos: DOS_THRESHOLD, portsHighEdge: 3, portsLowEdge: 1 },
 };
-// each refused pass adds 4 (availabilityChecker.countPortFailure); a pass waits
-// ERROR_WAIT_MS after a refusal, and takes as long again
+// each refused pass adds 4 (availabilityChecker.countPortFailure)
 const PASSES_TO_DOS = DOS_THRESHOLD / 4;
-const OUT_WITHIN_MS = PASSED_WAIT_MS + 2 * PASSES_TO_DOS * ERROR_WAIT_MS + 30000;
+// the longest the check may go between two refused passes before it is stuck
+const STUCK_MS = 60 * 1000;
+const OUT_WITHIN_MS = PASSES_TO_DOS * STUCK_MS;
 const BACK_WITHIN_MS = DOS_WAIT_MS + 60000;
 // The node's short-lived mappings (upnpRouter's test mapping names): each comes
 // and goes within a pass, so a table capped while one is on it has a slot again
@@ -94,8 +96,12 @@ describe('a node that keeps going out of service is held out longer each time', 
     const mark = node().getLastEventId();
     const before = (await recurrence()).record.episodeHeights.length;
     const { mappings } = await upnpGatewayState(nodeIp);
+    const from = await failedPasses(node());
     await setUpnpCapacity(nodeIp, mappings.filter((m) => !isTestMapping(m)).length);
-    await node().waitForEvent('dos:changed', (d) => d.dosState >= DOS_THRESHOLD && d.dosMessage === UPNP_DOS, OUT_WITHIN_MS, { afterId: mark });
+    await outOfServiceAfter(node(), UPNP_DOS, {
+      passes: PASSES_TO_DOS, from, stuckMs: STUCK_MS, label: 'the node out of service for its router',
+    });
+    await node().waitForEvent('dos:changed', (d) => d.dosState >= DOS_THRESHOLD && d.dosMessage === UPNP_DOS, 30000, { afterId: mark });
     const { data } = await node().waitForEvent('dosRecurrence:changed', (d) => d.episodeHeights.length === before + 1, 30000, { afterId: mark });
     return data;
   }

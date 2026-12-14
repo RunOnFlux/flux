@@ -128,6 +128,7 @@ function isOwnDosMessage(message) {
 function countPortFailure(dosState, threshold, message) {
   // eslint-disable-next-line no-param-reassign
   dosState.portFailureScore = Math.min((dosState.portFailureScore ?? 0) + 4, threshold);
+  fluxEventBus.count('availability:failureCounted', dosState.portFailureScore < threshold ? 'below' : 'reached');
   if (dosState.portFailureScore < threshold) return false;
   if (dosState.dosMessage && !isOwnDosMessage(dosState.dosMessage)) return false;
   // eslint-disable-next-line no-param-reassign
