@@ -4689,9 +4689,10 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       log.error(error);
       if (dbHelper.isDatabaseError(error)) {
         // The components' data is still on disk, and a database that did not
-        // answer says nothing about the app: it is left for a later pass, never
-        // uninstalled with its data.
-        log.warn(`Redeployment of ${appSpecifications.name} stopped: the database did not answer (${error.message}). The app is not uninstalled.`);
+        // answer says nothing about the app: the reconciler recreates it from its
+        // row once that reads, and it is never uninstalled with its data.
+        log.warn(`Redeployment of ${appSpecifications.name} stopped: the database did not answer (${error.message}). The app is not uninstalled, and the reconciler recreates what is missing.`);
+        await handToReconciler(appSpecifications);
         return;
       }
       // The row describes the app, by its old specification or by the new one

@@ -7961,13 +7961,11 @@ describe('advancedWorkflows tests', () => {
         volumeService.wouldShrink.withArgs('fluxmyapp', 3).resolves(true);
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 3 });
         // eslint-disable-next-line global-require
-        const release = require('../../ZelBack/src/services/appSystem/volumeExecutor').acquireSlot('fluxmyapp');
-        try {
-          expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
-        } finally {
-          release();
-        }
+        const reserve = sinon.stub(require('../../ZelBack/src/services/appSystem/volumeExecutor'), 'reserveVolume').returns(null);
 
+        expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
+
+        sinon.assert.calledOnceWithExactly(reserve, 'fluxmyapp');
         sinon.assert.notCalled(softUninstall);
         sinon.assert.notCalled(volumeService.resizeVolume);
         sinon.assert.notCalled(dbHelper.updateOneInDatabase);
@@ -8170,11 +8168,13 @@ describe('advancedWorkflows tests', () => {
         const reader = { ...web, containerData: '/data|0:/db' };
         const shrunk = { ...db, hdd: db.hdd - 1 };
         const identifiers = (stub) => stub.getCalls().map((call) => call.args[1]);
-        let volumeExecutor;
+        let reserve;
+        let release;
 
         beforeEach(() => {
+          release = sinon.stub();
           // eslint-disable-next-line global-require
-          volumeExecutor = require('../../ZelBack/src/services/appSystem/volumeExecutor');
+          reserve = sinon.stub(require('../../ZelBack/src/services/appSystem/volumeExecutor'), 'reserveVolume').returns(release);
           volumeService.wouldShrink.withArgs(DB, shrunk.hdd).resolves(true);
           update(v8([db, reader], 'oldhash'), v8([shrunk, reader], 'newhash'));
         });
@@ -8202,18 +8202,19 @@ describe('advancedWorkflows tests', () => {
           expect(updated()[0].replaced).to.deep.equal(['db']);
         });
 
-        it('is refused to file operations from before anything is taken down until it has its new size', async () => {
-          const refused = () => {
-            try { volumeExecutor.acquireSlot(DB)(); return false; } catch (error) { return error.kind === 'busy'; }
-          };
-          const seen = [];
-          softUninstallComponent.callsFake(async () => { seen.push(['down', refused()]); });
-          volumeService.resizeVolume.callsFake(async () => { seen.push(['resize', refused()]); return 'shrunk'; });
-          installApplicationSoft.callsFake(async () => { seen.push(['up', refused()]); return true; });
+        it('is held against file operations from before anything is taken down until it has its new size', async () => {
+          await updateInstalledApps();
+
+          sinon.assert.calledOnceWithExactly(reserve, DB);
+          sinon.assert.callOrder(reserve, softUninstallComponent, volumeService.resizeVolume, release, installApplicationSoft);
+        });
+
+        it('is not held for a volume that grows', async () => {
+          update(v8([db, reader], 'oldhash'), v8([{ ...db, hdd: db.hdd + 1 }, reader], 'newhash'));
 
           await updateInstalledApps();
 
-          expect(seen).to.deep.equal([['down', true], ['down', true], ['resize', true], ['up', false], ['up', false]]);
+          sinon.assert.notCalled(reserve);
         });
 
         it('is let go when the update fails', async () => {
@@ -8221,20 +8222,29 @@ describe('advancedWorkflows tests', () => {
 
           await updateInstalledApps();
 
-          volumeExecutor.acquireSlot(DB)();
+          sinon.assert.called(release);
+          sinon.assert.notCalled(volumeService.resizeVolume);
         });
 
         it('waits for the file operation running on it, touching nothing', async () => {
-          const release = volumeExecutor.acquireSlot(DB);
-          try {
-            expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
-          } finally {
-            release();
-          }
+          reserve.returns(null);
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
 
           sinon.assert.notCalled(softUninstallComponent);
           sinon.assert.notCalled(replaceRow);
           sinon.assert.notCalled(volumeService.resizeVolume);
+        });
+
+        it('lets go of the volumes it holds when a file operation runs on another', async () => {
+          volumeService.wouldShrink.resolves(true);
+          update(v8([db, web], 'oldhash'), v8([shrunk, { ...web, hdd: web.hdd - 1 }], 'newhash'));
+          reserve.withArgs('fluxweb_myapp').returns(null);
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
+
+          sinon.assert.calledOnce(release);
+          sinon.assert.notCalled(softUninstallComponent);
         });
       });
 
@@ -8457,8 +8467,12 @@ describe('advancedWorkflows tests', () => {
       sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       const removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
       sinon.stub(dbHelper, 'replaceOneInDatabase').rejects(new MongoNetworkTimeoutError('connection timed out'));
+      sinon.stub(appReconciler, 'componentIdsOf').resolves(['web_myapp']);
+      const enqueue = sinon.stub(appReconciler, 'enqueue');
 
       await updateInstalledApps();
+
+      sinon.assert.calledWith(enqueue, 'web_myapp');
 
       expect(removeAppLocally.called, 'an app was uninstalled with its data because the database did not answer').to.be.false;
     });

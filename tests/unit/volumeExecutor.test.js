@@ -2725,6 +2725,43 @@ describe('volumeExecutor tests', () => {
       expect(dockerServiceStub.createContainer.called, 'a container was created').to.equal(false);
     });
 
+    describe('a volume held against file operations', () => {
+      const ID = 'fluxdata_app';
+
+      it('refuses one as busy, with a wait, until it is let go', () => {
+        const release = volumeExecutor.reserveVolume(ID);
+
+        let refusal;
+        try { volumeExecutor.acquireSlot(ID); } catch (error) { refusal = error; }
+        expect(refusal).to.include({ kind: 'busy' });
+        expect(refusal.message).to.match(/is being resized/);
+        expect(refusal.retryAfterMs).to.be.greaterThan(0);
+
+        release();
+        volumeExecutor.acquireSlot(ID)();
+      });
+
+      it('is not held while one runs on it', () => {
+        const ends = volumeExecutor.acquireSlot(ID);
+        expect(volumeExecutor.reserveVolume(ID)).to.equal(null);
+
+        ends();
+        volumeExecutor.reserveVolume(ID)();
+      });
+
+      it('is held once at a time', () => {
+        const release = volumeExecutor.reserveVolume(ID);
+        expect(volumeExecutor.reserveVolume(ID)).to.equal(null);
+        release();
+      });
+
+      it('leaves every other volume to its file operations', () => {
+        const release = volumeExecutor.reserveVolume(ID);
+        volumeExecutor.acquireSlot('fluxother_app')();
+        release();
+      });
+    });
+
     it('runs inside a slot the caller already holds, without taking a second', async () => {
       const vol = await openSession();
       const release = volumeExecutor.acquireSlot(vol.identifier);
