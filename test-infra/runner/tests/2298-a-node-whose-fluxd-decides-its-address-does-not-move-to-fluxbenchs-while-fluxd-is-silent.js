@@ -46,6 +46,11 @@ describe('a node whose fluxd decides its address, while fluxd does not answer', 
     await Promise.all([SUBJECT, CANARY].map((i) => waitFor(async () => Boolean((await record(i))?.socketAddress), {
       timeout: 120000, interval: 1000, label: `node ${i} has adopted its address`,
     })));
+    // The subject asks fluxd as it boots, which can be before its fluxd is one that decides.
+    await clearJournal();
+    await waitFor(async () => (await getJournal({ method: 'getnetworkinfo', sourceIp: node(SUBJECT).ip })).total >= 1, {
+      timeout: 120000, interval: 1000, label: 'the subject hears that its fluxd decides its address',
+    });
   });
 
   after(async function () {
