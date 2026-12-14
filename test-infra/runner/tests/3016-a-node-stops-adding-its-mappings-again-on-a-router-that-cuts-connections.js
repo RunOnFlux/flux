@@ -211,8 +211,14 @@ describe('a router that cuts connections when a mapping is added again', functio
     this.timeout(VERDICT_MS + 120000);
     const mark = await restartBehind({ udn: 'uuid:flux-e2e-another-router' });
 
-    const { data } = await judgedOnce((d) => d.cuts !== null, mark);
-
-    expect(data).to.include({ cuts: false });
+    // a refresh is listened to only while it is not known whether the router cuts; by now some
+    // peers have seen this node go too often to dial it again, so too few may be left to say
+    const { data } = await judgedOnce(() => true, mark);
+    expect(data).to.include({ strikes: 0 });
+    expect(data.cuts).to.not.equal(true);
+    const since = Date.now();
+    await waitFor(async () => (await readds(APP_PORT, since)).some((r) => r.lease === LONG_LEASE_S), {
+      timeout: 4 * REFRESH_MS, interval: 1000, label: 'the app\'s port leased and refreshed again',
+    });
   });
 });
