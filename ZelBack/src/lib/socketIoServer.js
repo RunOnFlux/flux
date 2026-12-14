@@ -108,7 +108,7 @@ class FluxSocketIoServer {
   }
 
   addListener(event, listener, options = {}) {
-    const namespace = `/${options.namespace}` || '/';
+    const namespace = `/${options.namespace ?? ''}`;
     // A namespace emits its socket as the first argument, so the connection
     // handler is guarded against the socket it was handed - and that socket
     // guards everything the handler goes on to register on it.
@@ -129,7 +129,7 @@ class FluxSocketIoServer {
   }
 
   getRoom(room, options = {}) {
-    const namespace = `/${options.namespace}` || '/';
+    const namespace = `/${options.namespace ?? ''}`;
     return this.io.of(namespace).to(room);
   }
 
