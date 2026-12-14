@@ -45,6 +45,7 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
     .filter((e) => e.event === 'daemon:polled' && e.id > afterId);
   const nextRead = (i, afterId, timeout) => node(i).waitForEvent('daemon:polled', () => true, timeout, { afterId });
   const readOf = (i, height, afterId, timeout) => node(i).waitForEvent('daemon:polled', (d) => d.height === height, timeout, { afterId });
+  const modeAfter = (i, mode, afterId, timeout) => node(i).waitForEvent('daemon:heightMode', (d) => d.mode === mode, timeout, { afterId });
   const processed = (i, height, afterId, timeout) => node(i).waitForEvent('block:processed', (d) => d.height === height, timeout, { afterId });
 
   // Lets `count` intervals pass, by the reads of the node that reads on nothing else.
@@ -134,6 +135,7 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
     expect(readsSince(ANNOUNCED, last)[0].id, 'the first read after the last announced block').to.equal(silent.id);
     expect(waitedMs).to.be.at.least(SILENCE_MS - SLACK_MS);
     await processed(ANNOUNCED, unannounced, last, SLACK_MS);
+    await modeAfter(ANNOUNCED, 'polling', last, SLACK_MS);
 
     // Still nothing announced: the height is read each interval.
     const { currentHeight: second } = await advanceBlock();
@@ -141,8 +143,10 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
     await processed(ANNOUNCED, second, silent.id, SLACK_MS);
 
     await muteZmqTopic('hashblockheight', false);
+    const resumed = node(ANNOUNCED).getLastEventId();
     const { read } = await announcedBlock();
-    // The read the gap in the sequence asks for and the announced block's are one run.
+    await modeAfter(ANNOUNCED, 'announced', resumed, SLACK_MS);
+    // The gap in the sequence and the announced block each ask for a read.
     await intervalsPass(1);
     const settled = readsSince(ANNOUNCED, read.id).at(-1)?.id ?? read.id;
     await assertNoEvent(node(ANNOUNCED), 'daemon:polled', () => true, 2 * INTERVAL_MS, { afterId: settled });
@@ -159,6 +163,7 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
       // eslint-disable-next-line no-await-in-loop
       await processed(NEVER_PUBLISHED, currentHeight, mark, SLACK_MS);
     }
+    expect(node(NEVER_PUBLISHED).getEventBuffer().filter((e) => e.event === 'daemon:heightMode'), 'the node left polling').to.have.length(0);
   });
 
   it('processes no block while its fluxd is behind, and goes on from where it was once fluxd is synced', async function () {
@@ -193,6 +198,7 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
 
     // Well inside the silence, which is what a node that saw only the missing blocks waits out.
     const unreachable = await node(ANNOUNCED).waitForEvent('daemon:unreachable', () => true, INTERVAL_MS, { afterId: mark });
+    await modeAfter(ANNOUNCED, 'polling', mark, SLACK_MS);
 
     await startFluxd(node(ANNOUNCED));
     await restartZmqPublisher();

@@ -6,6 +6,7 @@ const log = require('../../lib/log');
 const daemonServiceUtils = require('./daemonServiceUtils');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { createFluxdSubscriber } = require('../utils/fluxdSubscriber');
+const { subscriberAddress } = require('../utils/zmqAddress');
 
 const TOPICS = {
   hashBlockHeight: 'hashblockheight',
@@ -32,21 +33,24 @@ const handlers = new Map();
 const subscribers = [];
 
 /**
- * The address fluxd publishes a topic on.
+ * The address FluxOS connects to for a topic.
  * @param {string} topic Topic name, without the `zmqpub` prefix.
- * @returns {string|null}
+ * @returns {string|null} Null where fluxd publishes it nowhere.
  */
 function topicEndpoint(topic) {
-  return daemonServiceUtils.getConfigValue(`zmqpub${topic}`) || null;
+  return subscriberAddress(daemonServiceUtils.getConfigValue(`zmqpub${topic}`), config.daemon.host);
 }
 
 /**
- * Whether fluxd publishes a topic.
+ * Whether fluxd publishes a topic, at an address it can be published on.
  * @param {string} topic Topic name, without the `zmqpub` prefix.
  * @returns {boolean}
  */
 function isTopicAvailable(topic) {
-  return topicEndpoint(topic) !== null;
+  if (topicEndpoint(topic)) return true;
+  const published = daemonServiceUtils.getConfigValue(`zmqpub${topic}`);
+  if (published) log.warn(`daemonSubscriptions - fluxd cannot publish ${topic} on ${published}`);
+  return false;
 }
 
 /**
@@ -86,7 +90,9 @@ function tellDisconnected(topics) {
 }
 
 /**
- * Opens one socket per address for the topics consumers asked for.
+ * Opens one socket per address for the topics consumers asked for. An address the
+ * socket refuses leaves its topics unsubscribed: a node starts whatever its flux.conf
+ * names.
  * @returns {string[]} The topics subscribed.
  */
 function start() {
@@ -120,12 +126,18 @@ function start() {
       },
       onDisconnect: () => tellDisconnected(topics),
     });
-    subscriber.start();
+    try {
+      subscriber.start();
+    } catch (error) {
+      log.error(`daemonSubscriptions - ${topics.join(', ')} not followed, ${endpoint} refused: ${error.message}`);
+      subscriber.stop();
+      return;
+    }
     subscribers.push(subscriber);
     log.info(`daemonSubscriptions - ${topics.join(', ')} on ${endpoint}`);
   });
 
-  const subscribed = [...byEndpoint.values()].flat();
+  const subscribed = subscribers.flatMap((subscriber) => subscriber.subscribedTopics());
   fluxEventBus.publish('daemon:subscriptionsStarted', { topics: subscribed });
   return subscribed;
 }

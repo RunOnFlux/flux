@@ -7,15 +7,17 @@ const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/dae
 describe('daemonSubscriptionService tests', () => {
   let published;
   let created;
+  let refused;
   let service;
 
   function load() {
     created = [];
+    refused = null;
     return proxyquire('../../ZelBack/src/services/daemonService/daemonSubscriptionService', {
       '../utils/fluxdSubscriber': {
         createFluxdSubscriber: (options) => {
           const subscriber = {
-            options, start: sinon.spy(), stop: sinon.spy(), subscribedTopics: () => [...options.topics],
+            options, start: sinon.spy(() => { if (options.endpoint === refused) throw new Error('Invalid argument'); }), stop: sinon.spy(), subscribedTopics: () => [...options.topics],
           };
           created.push(subscriber);
           return subscriber;
@@ -66,6 +68,36 @@ describe('daemonSubscriptionService tests', () => {
       ['tcp://127.0.0.1:16123', ['hashblock']],
       ['tcp://127.0.0.1:16124', ['hashblockheight']],
     ]);
+  });
+
+  it('connects to this machine for a publisher on every interface', () => {
+    published.set('zmqpubhashblock', 'tcp://*:16123');
+    service.subscribe('hashblock', { onMessage: () => {} });
+
+    expect(service.isTopicAvailable('hashblock')).to.equal(true);
+    expect(service.start()).to.deep.equal(['hashblock']);
+    expect(created[0].options.endpoint).to.equal('tcp://127.0.0.1:16123');
+  });
+
+  it('takes a topic at an address nothing can publish on as not published', () => {
+    published.set('zmqpubhashblock', 'tcp:/127.0.0.1:16123');
+    service.subscribe('hashblock', { onMessage: () => {} });
+
+    expect(service.isTopicAvailable('hashblock')).to.equal(false);
+    expect(service.start()).to.deep.equal([]);
+    expect(created).to.have.length(0);
+  });
+
+  it('leaves the topics of an address the socket refuses, and follows the rest', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    published.set('zmqpubhashblockheight', 'tcp://127.0.0.1:16124');
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.subscribe('hashblockheight', { onMessage: () => {} });
+    refused = 'tcp://127.0.0.1:16123';
+
+    expect(service.start()).to.deep.equal(['hashblockheight']);
+    sinon.assert.calledOnce(created[0].stop);
+    sinon.assert.notCalled(created[1].stop);
   });
 
   it('opens no socket when fluxd publishes none of the topics asked for', () => {

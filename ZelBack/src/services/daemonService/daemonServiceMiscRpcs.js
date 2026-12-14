@@ -96,10 +96,11 @@ async function fluxDaemonBlockchainInfo() {
 let daemonReachable = null;
 
 /**
- * Reads fluxd's height and headers, and tells the height listeners.
+ * Reads fluxd's height and headers, and tells the height listeners. When it is read
+ * is daemonHeightSource's to say.
  * @returns {Promise<boolean>} Whether fluxd answered.
  */
-async function readDaemonHeight() {
+async function refreshDaemonHeight() {
   const succeeded = await fluxDaemonBlockchainInfo();
   if (daemonReachable !== succeeded) {
     const recovered = daemonReachable === false;
@@ -112,58 +113,6 @@ async function readDaemonHeight() {
     }
   }
   return succeeded;
-}
-
-// The read that comes when nothing asks for one sooner. Every read sets it again.
-let nextHeightRead = null;
-// The run of reads under way, and what has been asked for since its last one began.
-let heightReads = null;
-let heightReadAsked = null;
-
-async function runHeightReads() {
-  let nextReadMs;
-  while (heightReadAsked) {
-    const { announced } = heightReadAsked;
-    heightReadAsked = null;
-    // eslint-disable-next-line no-await-in-loop
-    const succeeded = await readDaemonHeight();
-    nextReadMs = announced && succeeded
-      ? config.daemon.subscriptions.silenceThresholdMs
-      : config.fluxapps.daemonInfoIntervalMs;
-  }
-  heightReads = null;
-  nextHeightRead = setTimeout(refreshDaemonHeight, nextReadMs);
-}
-
-/**
- * Reads fluxd's height now, and again when nothing has asked for a read in a
- * while: silenceThresholdMs after a read that an announced block asked for, since
- * the next announcement is due well before it, and daemonInfoIntervalMs after any
- * other. fluxd announces nothing while it first syncs, and a fluxd without the
- * topic never does, so only a block that was announced is taken as a sign that
- * the next one will be.
- *
- * Reads do not overlap: one asked for during another runs once after it, however
- * many ask.
- * @param {{announced?: boolean}} [options] announced: fluxd announced a block.
- * @returns {Promise<void>} Resolves once the height has been read.
- */
-function refreshDaemonHeight({ announced = false } = {}) {
-  heightReadAsked = { announced: announced || heightReadAsked?.announced === true };
-  if (!heightReads) {
-    clearTimeout(nextHeightRead);
-    heightReads = runHeightReads();
-  }
-  return heightReads;
-}
-
-/**
- * Starts reading fluxd's height, which goes on for the life of the process. A
- * further call is one more read: there is never a second timer.
- * @returns {Promise<void>} Resolves once the height has been read.
- */
-function daemonBlockchainInfoService() {
-  return refreshDaemonHeight();
 }
 
 /**
@@ -255,7 +204,6 @@ module.exports = {
   // == NON Daemon ==
   isDaemonSynced,
   chainHeight,
-  daemonBlockchainInfoService,
   onDaemonHeight,
   onDaemonRecovered,
   getIdentityUpgrade,

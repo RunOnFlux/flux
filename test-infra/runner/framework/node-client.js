@@ -217,6 +217,7 @@ export function nodeClient(nodeNum) {
         'confirmation:changed',
         'daemon:polled',
         'daemon:blockNotifications',
+        'daemon:heightMode',
         'daemon:subscriptionsStarted',
         'daemon:resync',
         'daemon:rpcAvailable',
