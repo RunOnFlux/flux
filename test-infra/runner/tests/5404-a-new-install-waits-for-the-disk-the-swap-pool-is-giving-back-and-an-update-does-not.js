@@ -1,22 +1,21 @@
 /*
  * While the app swap pool still holds a chunk it has given back, a new install is
  * admitted against that disk and refused when it leaves no room, and admitted once
- * the chunk is gone; an update is checked without it, as an update refused there
- * removes an app the node runs.
+ * the chunk is gone; an update and a hard redeploy of an app the node runs are not
+ * refused for it, and the app is kept.
  *
  * One pool node (createTestEnv swapPoolNodes), defaultSwap 1 and
- * hddFileSystemMinimum 2: an app's disk check compares its own hdd with the room
- * left by every other app's hdd + 3 GB, and its swap is one 1 GB chunk per
- * component. The node has U = 10 GB for apps (a cumulus benchmark of 240 GB,
- * x 0.95, less extrahdd 218). R (hdd 1) and P (hdd 1) install. The switch-off is
- * held (swapPool:beforeSwapoff), so a chunk given back stays on disk:
- * - P removed, 1 GB held: R's update to hdd 10 is checked against U = 10 with
- *   nothing else installed. It fits; counted with the held 1 GB it would be 9,
- *   refused, and R removed.
- * - R removed too, 2 GB held: Q (hdd 9) is checked against 10 - 2 = 8 and
- *   refused; once both chunks are gone, against 10, and admitted.
- * A removal frees an app's hdd + 3 GB at once, more than the 1 GB chunk the pool
- * still holds, so only an app growing into that room can tell the difference.
+ * hddFileSystemMinimum 2: a component is counted at its hdd + 3 GB, and its swap is
+ * 1 GB of the pool. The node has U = 16 GB for apps (a cumulus benchmark of 240 GB,
+ * x 0.95, less extrahdd 212). R (hdd 1) and P (three components of hdd 1) install.
+ * The switch-off is held (swapPool:beforeSwapoff), so a chunk given back stays on
+ * disk:
+ * - P removed, 3 GB held: R's update to hdd 13 takes 16 of 16, with nothing else
+ *   installed. Counted with the held 3 GB there would be 13.
+ * - R, now the whole of the node, redeployed hard: its own row is gone when it is
+ *   installed again, and its own chunk and the held 3 GB are still on disk.
+ * - R removed too, 4 GB held: Q (hdd 10, 13 counted) is checked against 12 and
+ *   refused; once both chunks are gone, against 16, and admitted.
  *
  * The chunks are swap areas of the host's kernel: E2E_HOST_KERNEL=1, alone on its host.
  */
@@ -43,9 +42,9 @@ const SUBJECT = 1;
 // again; held, the pool and the disk count only what a case installs.
 const BEFORE_SPAWN = 'spawner:beforeInstall';
 const BENCHMARKED_SSD = 240;
-const ROOM_FOR_10_GB = { lockedSystemResources: { hdd: 0, extrahdd: 218 } };
+const ROOM_FOR_16_GB = { lockedSystemResources: { hdd: 0, extrahdd: 212 } };
 
-describe('a new install waits for the disk the swap pool is giving back, and an update does not', function () {
+describe('a new install waits for the disk the swap pool is giving back, and an app the node runs does not', function () {
   let env;
   let node;
   let pool;
@@ -73,7 +72,7 @@ describe('a new install waits for the disk the swap pool is giving back, and an 
       hookCtx: this,
       nodes: 3,
       swapPoolNodes: [SUBJECT],
-      nodeConfigOverrides: { [SUBJECT]: { fluxapps: { defaultSwap: 1 }, ...ROOM_FOR_10_GB } },
+      nodeConfigOverrides: { [SUBJECT]: { fluxapps: { defaultSwap: 1 }, ...ROOM_FOR_16_GB } },
     });
     node = env.clients[SUBJECT];
     pool = swapPool(node);
@@ -82,20 +81,24 @@ describe('a new install waits for the disk the swap pool is giving back, and an 
     expect((await node.get('/benchmark/getbenchmarks')).data.ssd, 'the benchmarked disk the room is cut from').to.equal(BENCHMARKED_SSD);
 
     await Promise.all(Object.values(names).map((n) => pushTestApp(n, 'v1', 'testapp')));
-    const hdd = { r: 1, p: 1, q: 9 };
+    const compose = {
+      r: [poolComponent(names.r, 'web')],
+      p: ['web', 'db', 'worker'].map((name) => poolComponent(names.p, name)),
+      q: [poolComponent(names.q, 'web', { hdd: 10 })],
+    };
     await Promise.all(Object.entries(names).map(async ([key, name]) => {
       apps[key] = await buildSeedableApp({
-        env, name, instances: 1, compose: [poolComponent(name, 'web', { hdd: hdd[key] })],
+        env, name, instances: 1, compose: compose[key],
       });
     }));
     await installOnNodes(env, apps.r, [SUBJECT], { timeout: 240000 });
     await installOnNodes(env, apps.p, [SUBJECT], { timeout: 240000 });
-    expect(total(await pool.files()), 'one chunk each for R and P').to.equal(2 * GB);
+    expect(total(await pool.files()), 'a chunk each for R and P').to.equal(4 * GB);
 
     await node.holdCheckpoint(BEFORE_SWAPOFF);
     const mark = await remove(names.p);
     await node.waitForEvent('checkpoint:held', (data) => data.name === BEFORE_SWAPOFF, 60000, { afterId: mark });
-    expect(total(await pool.files()), 'P\'s chunk given back and held on disk').to.equal(2 * GB);
+    expect(total(await pool.files()), 'P\'s chunk given back and held on disk').to.equal(4 * GB);
   });
 
   afterTeardown(async function () {
@@ -107,7 +110,7 @@ describe('a new install waits for the disk the swap pool is giving back, and an 
   it('takes an update that grows an app into the room the pool still holds, keeping the app', async function () {
     this.timeout(1500000);
     const updated = await buildSeedableUpdate(apps.r, (spec) => {
-      spec.compose[0].hdd = 10;
+      spec.compose[0].hdd = 13;
     });
     await deliverApp(env, updated, [SUBJECT]);
     const mark = node.getLastEventId();
@@ -116,17 +119,28 @@ describe('a new install waits for the disk the swap pool is giving back, and an 
       await driveUntil(node, async () => {
         const res = await node.getInstalledApps();
         return (res.data ?? []).some((a) => a.name === names.r && a.hash === updated.hash);
-      }, { blocks: 108, label: 'the node takes R\'s update to hdd 10' });
+      }, { blocks: 108, label: 'the node takes R\'s update to hdd 13' });
     } finally {
       await startTicker();
     }
     expect(node.getEventBuffer().some((e) => e.id > mark && e.event === 'appSwapPool:chunkRemoved'), 'the given-back chunk was still held').to.equal(false);
   });
 
+  it('installs an app again that a hard redeploy removed, into the room it already had', async function () {
+    this.timeout(600000);
+    const mark = node.getLastEventId();
+    const auth = await authenticate(node.url, fluxTeamKey());
+    await node.redeployApp(names.r, auth.zelidauth, { force: true });
+    const rebuilt = await node.waitForEvent('app:rebuilt', (data) => data.name === names.r, 300000, { afterId: mark });
+    expect(rebuilt.data.outcome).to.equal('installed');
+    expect(await holds(names.r)).to.equal(true);
+    expect(total(await pool.files()), 'R\'s chunk kept and P\'s still held').to.equal(4 * GB);
+  });
+
   it('refuses a new install while the pool holds the disk it needs, and admits it once that disk is free', async function () {
     this.timeout(900000);
     await remove(names.r);
-    expect(total(await pool.files()), 'both chunks still on disk').to.equal(2 * GB);
+    expect(total(await pool.files()), 'both chunks still on disk').to.equal(4 * GB);
 
     let refusal = null;
     await installOnNodes(env, apps.q, [SUBJECT], { timeout: 120000 }).catch((error) => { refusal = error; });

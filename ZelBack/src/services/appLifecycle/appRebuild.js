@@ -15,7 +15,8 @@ const { InstallOutcome } = require('../utils/installOutcome');
  * Remove the app and install it again at appSpecs.
  *
  * Nothing is taken down unless the node can hold appSpecs, checked without the app
- * itself: a specification that does not fit leaves the app as it was. Nor while the
+ * itself and reserved in the same step, so the reinstall has its room: a
+ * specification that does not fit leaves the app as it was. Nor while the
  * node does not yet know whether it maps its ports through UPnP, which every install
  * waits for: the app is left as it was, DEFERRED, for a later attempt. Nothing is
  * installed unless the removal finished; a removal that stopped part way is

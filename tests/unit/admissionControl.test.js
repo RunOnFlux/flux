@@ -7,7 +7,9 @@ const admissionControl = require('../../ZelBack/src/services/utils/admissionCont
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 
 describe('admissionControl tests', () => {
-  const footprint = (cpu) => async () => ({ cpu, ram: 0, hdd: 0 });
+  const footprint = (cpu) => async () => ({
+    cpu, ram: 0, hdd: 0, components: 1,
+  });
   // A node with room for one app. The check reads what is reserved, then takes a
   // turn of the event loop before it answers, as a check reading the database does.
   const roomForOne = (appName) => async () => {
@@ -52,8 +54,43 @@ describe('admissionControl tests', () => {
     const token = operationRegistry.acquire('app1', 'redeploy', 'test');
     await admissionControl.admit('app1', async () => {}, footprint(2));
 
-    expect(admissionControl.reserved().get('app1')).to.deep.equal({ cpu: 2, ram: 0, hdd: 0 });
+    expect(admissionControl.reserved().get('app1')).to.deep.equal({
+      cpu: 2, ram: 0, hdd: 0, components: 1,
+    });
     operationRegistry.release('app1', token);
     expect(admissionControl.reserved().has('app1')).to.equal(false);
+  });
+
+  describe('a later step of an operation that holds a reservation', () => {
+    const noRoom = async () => { throw new Error('no room'); };
+    const reserved = {
+      cpu: 2, ram: 1000, hdd: 12, components: 1,
+    };
+
+    beforeEach(async () => {
+      operationRegistry.acquire('app1', 'redeploy', 'test');
+      await admissionControl.admit('app1', async () => {}, async () => reserved);
+    });
+
+    it('is admitted by it, unchecked', async () => {
+      await admissionControl.admit('app1', noRoom, async () => ({ ...reserved }));
+
+      expect(admissionControl.reserved().get('app1')).to.deep.equal(reserved);
+    });
+
+    ['cpu', 'ram', 'hdd', 'components'].forEach((resource) => {
+      it(`is checked when it takes more ${resource} than is reserved`, async () => {
+        const more = { ...reserved, [resource]: reserved[resource] + 1 };
+
+        await expect(admissionControl.admit('app1', noRoom, async () => more)).to.be.rejectedWith('no room');
+        expect(admissionControl.reserved().get('app1')).to.deep.equal(reserved);
+      });
+    });
+
+    it('admits no other app by it', async () => {
+      operationRegistry.acquire('app2', 'install', 'test');
+
+      await expect(admissionControl.admit('app2', noRoom, async () => reserved)).to.be.rejectedWith('no room');
+    });
   });
 });

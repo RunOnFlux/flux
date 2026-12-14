@@ -13,8 +13,8 @@
  * The node is sized so the difference decides it. A cumulus node's disk is
  * 240 GB, 228 usable; reserving 203 of that for the system leaves 25 for apps.
  * The app reserves 10 GB plus the 2 GB filesystem minimum, and its update asks
- * for 20: counted alone it fits (20 of 25), counted beside the old row it does
- * not (20 of 25 - 12). The hdd change also takes the HARD path, which is the path
+ * for 20, 22 with it: counted alone it fits (22 of 25), counted beside the old row
+ * it does not (22 of 25 - 12). The hdd change also takes the HARD path, which is the path
  * that removes the volume and so the one where a refusal costs the most.
  */
 import { describe, it, before } from 'mocha';

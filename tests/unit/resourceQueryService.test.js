@@ -350,6 +350,22 @@ describe('resourceQueryService tests', () => {
         expect(data.appsCpusLocked).to.equal(7);
       });
 
+      // Its row is written after the rows are read, and its operation ends before the
+      // totals are added up.
+      it('is counted when its install ends while the rows are being read', async () => {
+        await reserve('App3', 4, 1000);
+        const readRows = dbHelper.findInDatabase;
+        sinon.stub(dbHelper, 'findInDatabase').callsFake(async (...args) => {
+          const read = await readRows(...args);
+          admissionControl.release('App3');
+          return read;
+        });
+
+        const { data } = await resourceQueryService.appsResources();
+
+        expect(data.appsCpusLocked).to.equal(7);
+      });
+
       it('is left out, reservation and row, when it is the app asked to be left out', async () => {
         await reserve('App1', 5, 100);
 
@@ -386,6 +402,9 @@ describe('resourceQueryService tests', () => {
       expect(withoutApp1.data.appsCpusLocked).to.equal(1);
       expect(withoutApp1.data.appsRamLocked).to.equal(2000);
       expect(withoutApp1.data.appsHddLocked).to.be.lessThan(all.data.appsHddLocked - 49);
+      const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
+      expect(withoutApp1.data.excludedHdd, 'the disk the app left out holds').to.equal(50 + perVolume);
+      expect(all.data.excludedHdd, 'nothing was left out').to.equal(0);
     });
 
     it('should calculate resources for version 3 tiered apps', async () => {

@@ -53,6 +53,7 @@ describe('hwRequirements tests', () => {
       },
       '../../lib/log': logStub,
       config: {
+        fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
         fluxSpecifics: {
           cpu: {
             cumulus: 2,
@@ -379,6 +380,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -436,6 +438,7 @@ describe('hwRequirements tests', () => {
         '../appQuery/resourceQueryService': { appsResources },
         '../../lib/log': logStub,
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
             ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },
@@ -455,13 +458,14 @@ describe('hwRequirements tests', () => {
     });
 
     describe('the swap pool\'s disk beyond what is paid', () => {
-      // 880 GB benchmarked leaves 836 for apps: 820 locked, and 10 more the swap
-      // pool holds while it gives a chunk back. The app asks for 10.
+      // 880 GB benchmarked leaves 836 for apps: 810 locked, and 10 more the swap
+      // pool holds while it gives a chunk back. The app takes 22: its 10, and the 12
+      // its volume and swap are counted at.
       function withPoolHolding(swapPoolHddHeld) {
         const appsResources = sinon.stub().resolves({
           status: 'success',
           data: {
-            appsCpusLocked: 0, appsRamLocked: 0, appsHddLocked: 820, swapPoolHddHeld,
+            appsCpusLocked: 0, appsRamLocked: 0, appsHddLocked: 810, swapPoolHddHeld,
           },
         });
         return proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
@@ -473,6 +477,7 @@ describe('hwRequirements tests', () => {
           '../appQuery/resourceQueryService': { appsResources },
           '../../lib/log': logStub,
           config: {
+            fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
             fluxSpecifics: {
               cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
               ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },
@@ -506,6 +511,51 @@ describe('hwRequirements tests', () => {
         const shortfall = await withPoolHolding(10).hwShortfall(app, { replacing: 'explorer', newInstall: true });
 
         expect(shortfall).to.equal('Insufficient space on Flux Node to spawn an application');
+      });
+    });
+
+    describe('the disk an app is compared by', () => {
+      // 880 GB benchmarked leaves 836 for apps.
+      const onNode = (usage) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+        '../serviceHelper': serviceHelperStub,
+        '../benchmarkService': {
+          getBenchmarks: sinon.stub().resolves({ status: 'success', data: { cpucores: 8, ram: 16000, ssd: 880 } }),
+        },
+        '../generalService': { nodeTier: sinon.stub().resolves('stratus') },
+        '../appQuery/resourceQueryService': {
+          appsResources: sinon.stub().resolves({ status: 'success', data: { appsCpusLocked: 0, appsRamLocked: 0, ...usage } }),
+        },
+        '../../lib/log': logStub,
+        config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
+          lockedSystemResources: {
+            cpu: 0, ram: 0, hdd: 0, extrahdd: 0,
+          },
+        },
+      });
+      const threeComponents = (hdd) => ({
+        version: 8,
+        compose: [hdd, 10, 10].map((each) => ({ cpu: 1, ram: 100, hdd: each })),
+      });
+      const tooBig = 'Insufficient space on Flux Node to spawn an application';
+
+      it('is what it is counted at once admitted, each component\'s overhead included', async () => {
+        const node = onNode({ appsHddLocked: 0 });
+
+        expect(await node.hwShortfall(threeComponents(836 - 36 - 20))).to.equal(null);
+        expect(await node.hwShortfall(threeComponents(836 - 36 - 20 + 1))).to.equal(tooBig);
+      });
+
+      it('never leaves an installed app short of the disk it holds, on a node over its limit', async () => {
+        const node = onNode({ appsHddLocked: 800, excludedHdd: 66 });
+
+        expect(await node.hwShortfall(threeComponents(10), { replacing: 'explorer' })).to.equal(null);
+      });
+
+      it('refuses an installed app a specification that takes more than it holds and does not fit', async () => {
+        const node = onNode({ appsHddLocked: 800, excludedHdd: 66 });
+
+        expect(await node.hwShortfall(threeComponents(11), { replacing: 'explorer' })).to.equal(tooBig);
       });
     });
 
@@ -568,6 +618,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -670,6 +721,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -770,6 +822,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -859,6 +912,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: {
               cumulus: 2,
@@ -940,6 +994,7 @@ describe('hwRequirements tests', () => {
           totalmem: sinon.stub().returns(8000 * 1024 * 1024),
         },
         config: {
+          fluxapps: { hddFileSystemMinimum: 10, defaultSwap: 2 },
           fluxSpecifics: {
             cpu: { cumulus: 2, nimbus: 4, stratus: 8 },
             ram: { cumulus: 4000, nimbus: 8000, stratus: 16000 },

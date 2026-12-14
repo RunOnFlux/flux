@@ -627,7 +627,8 @@ async function openVolumeRoot(imageFile) {
 }
 
 /**
- * Create app volume with space checking
+ * Creates the app's volume on a disk with room for it. Whether the node can hold
+ * the app is decided before this, at admission.
  * @param {object} appSpecifications - App specifications
  * @param {string} appName - Application name
  * @param {boolean} isComponent - Whether this is a component
@@ -649,24 +650,6 @@ async function createAppVolume(appSpecifications, appName, isComponent, res) {
 
   const okVolumes = await volumeService.placementVolumesInGib();
 
-  // Dynamic require to avoid circular dependency
-  // eslint-disable-next-line global-require
-  const hwRequirements = require('../appRequirements/hwRequirements');
-  // eslint-disable-next-line global-require
-  const resourceQueryService = require('../appQuery/resourceQueryService');
-  const nodeSpecs = await hwRequirements.getNodeSpecs();
-  const totalSpaceOnNode = nodeSpecs.ssdStorage;
-  const useableSpaceOnNode = totalSpaceOnNode * 0.95 - config.lockedSystemResources.hdd - config.lockedSystemResources.extrahdd;
-  const resourcesLocked = await resourceQueryService.appsResources();
-  if (resourcesLocked.status !== 'success') {
-    throw new Error('Unable to obtain locked system resources by Flux App. Aborting.');
-  }
-  const hddLockedByApps = resourcesLocked.data.appsHddLocked;
-  const availableSpaceForApps = useableSpaceOnNode - hddLockedByApps + appSpecifications.hdd + config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap; // because our application is already accounted in locked resources
-  // bigger or equal so we have the 1 gb free...
-  if (appSpecifications.hdd >= availableSpaceForApps) {
-    throw new Error('Insufficient space on Flux Node to spawn an application');
-  }
   // Used adds up across the volumes: each row's used is its own, and the rows
   // that would share one - a bind mount, a btrfs subvolume - are already
   // collapsed into a single row. Free space does not add up the same way, so
@@ -1142,20 +1125,6 @@ async function mayTearDownToRebuild(appSpecs, res, op) {
 }
 
 /**
- * Reserves room for the specification a redeploy moves the app to, held until the
- * redeploy ends, so no other app's install takes the room its teardown frees. When
- * the specification does not fit, nothing is reserved and the redeploy's own
- * requirement check decides.
- * @param {object} appSpecs The specification redeployed to, decrypted.
- * @returns {Promise<void>}
- */
-async function reserveForRedeploy(appSpecs) {
-  await hwRequirements.admitApp(appSpecs).catch((error) => {
-    log.info(`${appSpecs.name}: no room reserved for its redeploy, its requirement check decides: ${error.message}`);
-  });
-}
-
-/**
  * Sends a redeploy of the app to its manager: it runs now when the app is free,
  * or once the operation holding the app ends; a removal stops it at its next
  * step. A refused or stopped redeploy is told to the caller and ends here. Once
@@ -1389,7 +1358,6 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
   let tornDown = false;
   try {
     if (!await mayTearDownToRebuild(appSpecs, res, op)) return SoftRedeployOutcome.NOT_STARTED;
-    await reserveForRedeploy(appSpecs);
 
     log.info('Starting softRedeploy');
     await fluxosTrial.settled();
@@ -1472,7 +1440,6 @@ async function hardRedeploy(appName, res, { parent = null, wait = true } = {}) {
 async function hardRedeployApp(appSpecs, res, op) {
   try {
     if (!await mayTearDownToRebuild(appSpecs, res, op)) return;
-    await reserveForRedeploy(appSpecs);
     log.warn(`REMOVAL REASON: Hard redeploy initiated - ${appSpecs.name} being removed as part of hard redeploy process (hardRedeploy)`);
     const outcome = await appRebuild.rebuildApp(appSpecs, res, { parent: op });
     if (outcome !== InstallOutcome.INSTALLED) {
@@ -1527,7 +1494,6 @@ async function softRedeployOneComponent(appSpecifications, componentName, res, o
     if (!await mayTearDownToRebuild(appSpecifications, res, op)) {
       return;
     }
-    await reserveForRedeploy(appSpecifications);
 
     // Find the component in the app specs
     if (!appSpecifications.compose || appSpecifications.compose.length === 0) {
@@ -1684,7 +1650,6 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
     if (!await mayTearDownToRebuild(appSpecifications, res, op)) {
       return;
     }
-    await reserveForRedeploy(appSpecifications);
 
     // Find the component in the app specs
     if (!appSpecifications.compose || appSpecifications.compose.length === 0) {
@@ -4439,7 +4404,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
   }
   // Specs differ - log for debugging purposes
   log.info(`Application ${installedApp.name} has actual specification changes, proceeding with redeployment.`);
-  await reserveForRedeploy(appSpecifications);
 
   // check if node is capable to run it according to specifications
   // run the verification

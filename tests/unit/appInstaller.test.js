@@ -550,6 +550,21 @@ describe('appInstaller tests', () => {
   });
 
   describe('checkAppRequirements', () => {
+    it('reserves the room it checks for an operation about to take the app down', async () => {
+      const appSpecs = { name: 'testapp' };
+
+      await appInstaller.checkAppRequirements(appSpecs, false, false, false, { replacing: 'testapp' });
+
+      sinon.assert.calledOnceWithExactly(hwRequirementsStub.admitApp, appSpecs);
+      sinon.assert.notCalled(hwRequirementsStub.checkAppHWRequirements);
+    });
+
+    it('reserves nothing for an app that is not installed', async () => {
+      await appInstaller.checkAppRequirements({ name: 'testapp' });
+
+      sinon.assert.notCalled(hwRequirementsStub.admitApp);
+    });
+
     it('should check all hardware requirements', async () => {
       const appSpecs = {
         name: 'testapp',

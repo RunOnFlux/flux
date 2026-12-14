@@ -2,6 +2,7 @@ const os = require('os');
 const config = require('config');
 const generalService = require('../generalService');
 const geolocationService = require('../geolocationService');
+const serviceHelper = require('../serviceHelper');
 const networkClassifier = require('../utils/networkClassifier');
 const ipLocationStore = require('../appPlacement/ipLocationStore');
 const geolocationRule = require('../appPlacement/geolocationRule');
@@ -113,6 +114,35 @@ function totalAppHWRequirements(appSpecifications, myNodeTier) {
   }
 
   return { cpu, ram, hdd };
+}
+
+/**
+ * What an app takes of the node: its cpu cores, ram (MB) and disk (GB), with the
+ * filesystem minimum and swap each component's volume carries, and how many
+ * components carry them.
+ * @param {object} app App specification, decrypted.
+ * @param {string|undefined} tier The node's tier; undefined counts untiered sizes.
+ * @returns {{cpu: number, ram: number, hdd: number, components: number}}
+ */
+function appFootprint(app, tier) {
+  const perVolume = config.fluxapps.hddFileSystemMinimum + config.fluxapps.defaultSwap;
+  const sized = (spec) => {
+    const tiered = spec.tiered && tier;
+    return {
+      cpu: serviceHelper.ensureNumber(tiered ? spec[`cpu${tier}`] || spec.cpu : spec.cpu) || 0,
+      ram: serviceHelper.ensureNumber(tiered ? spec[`ram${tier}`] || spec.ram : spec.ram) || 0,
+      hdd: (serviceHelper.ensureNumber(tiered ? spec[`hdd${tier}`] || spec.hdd : spec.hdd) || 0) + perVolume,
+      components: 1,
+    };
+  };
+  if (app.version >= 4) {
+    return app.compose.map(sized).reduce((sum, each) => ({
+      cpu: sum.cpu + each.cpu, ram: sum.ram + each.ram, hdd: sum.hdd + each.hdd, components: sum.components + each.components,
+    }), {
+      cpu: 0, ram: 0, hdd: 0, components: 0,
+    });
+  }
+  return sized(app);
 }
 
 /**
@@ -443,6 +473,10 @@ async function nodeKindShortfall(appSpecs) {
  * Why this node cannot hold an app's hardware, or null when it can.
  * Rejects when what the node has or holds cannot be read: an unread answer is
  * not a shortfall.
+ *
+ * The app is compared by its footprint, what it is counted at once admitted. An
+ * installed app is never short of the disk it already holds: on a node over its
+ * limit, only a specification that takes more is.
  * @param {object} appSpecs App specifications.
  * @param {object} [options]
  * @param {string} [options.replacing] Name of an installed app whose resources are not counted.
@@ -462,7 +496,7 @@ async function hwShortfall(appSpecs, options = {}) {
     throw new Error('Unable to obtain locked system resources by Flux Apps. Aborting.');
   }
 
-  const appHWrequirements = totalAppHWRequirements(appSpecs, tier);
+  const needed = appFootprint(appSpecs, tier);
   const specs = await getNodeSpecs();
   const totalSpaceOnNode = specs.ssdStorage;
   if (totalSpaceOnNode === 0) {
@@ -472,15 +506,14 @@ async function hwShortfall(appSpecs, options = {}) {
   const hddLockedByApps = resourcesLocked.data.appsHddLocked
     + (newInstall ? resourcesLocked.data.swapPoolHddHeld || 0 : 0);
   const availableSpaceForApps = useableSpaceOnNode - hddLockedByApps;
-  // bigger or equal so we have the 1 gb free...
-  if (appHWrequirements.hdd > availableSpaceForApps) {
+  if (needed.hdd > availableSpaceForApps && needed.hdd > (resourcesLocked.data.excludedHdd || 0)) {
     return 'Insufficient space on Flux Node to spawn an application';
   }
 
   const totalCpuOnNode = specs.cpuCores * 10;
   const useableCpuOnNode = totalCpuOnNode - config.lockedSystemResources.cpu;
   const cpuLockedByApps = resourcesLocked.data.appsCpusLocked * 10;
-  const adjustedAppCpu = appHWrequirements.cpu * 10;
+  const adjustedAppCpu = needed.cpu * 10;
   const availableCpuForApps = useableCpuOnNode - cpuLockedByApps;
   if (adjustedAppCpu > availableCpuForApps) {
     return 'Insufficient CPU power on Flux Node to spawn an application';
@@ -490,7 +523,7 @@ async function hwShortfall(appSpecs, options = {}) {
   const useableRamOnNode = totalRamOnNode - config.lockedSystemResources.ram;
   const ramLockedByApps = resourcesLocked.data.appsRamLocked;
   const availableRamForApps = useableRamOnNode - ramLockedByApps;
-  if (appHWrequirements.ram > availableRamForApps) {
+  if (needed.ram > availableRamForApps) {
     return 'Insufficient RAM on Flux Node to spawn an application';
   }
 
@@ -514,19 +547,18 @@ async function checkAppHWRequirements(appSpecs, options = {}) {
 /**
  * Checks the node has room for an app and reserves it for the operation holding
  * the app, as one step among admissions, so two apps cannot both be admitted into
- * room for one. The app's current row and reservation are left out of the check.
+ * room for one. The app's current row and reservation are left out of the check,
+ * and an operation that already reserved this much is not checked again.
  * @param {object} appSpecs App specifications, decrypted.
  * @param {object} [options]
  * @param {boolean} [options.newInstall] The app is not installed here (hwShortfall).
  * @returns {Promise<void>} Rejects with the reason the app does not fit.
  */
 function admitApp(appSpecs, { newInstall = false } = {}) {
-  // eslint-disable-next-line global-require
-  const resourceQueryService = require('../appQuery/resourceQueryService');
   return admissionControl.admit(
     appSpecs.name,
     () => checkAppHWRequirements(appSpecs, { replacing: appSpecs.name, newInstall }),
-    async () => resourceQueryService.appFootprint(appSpecs, await generalService.nodeTier()),
+    async () => appFootprint(appSpecs, await generalService.nodeTier()),
   );
 }
 
@@ -583,6 +615,7 @@ module.exports = {
   setNodeSpecs,
   returnNodeSpecs,
   totalAppHWRequirements,
+  appFootprint,
   hwShortfall,
   dataCenterShortfall,
   nodeKindShortfall,
