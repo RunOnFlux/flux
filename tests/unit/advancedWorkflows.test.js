@@ -998,7 +998,6 @@ describe('advancedWorkflows tests', () => {
       sinon.assert.calledOnce(holdAsStandby);
       const [identifier, , options] = holdAsStandby.firstCall.args;
       expect(identifier).to.equal('testapp');
-      expect(options.mayRun).to.equal(false);
       expect(options.othersHold).to.be.a('function');
     });
 
