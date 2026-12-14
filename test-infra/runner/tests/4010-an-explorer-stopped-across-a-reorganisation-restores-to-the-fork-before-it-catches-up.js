@@ -64,6 +64,17 @@ describe('an explorer stopped across a reorganisation', function () {
     timeout: CATCH_UP_MS, interval: 1000, label: `node ${i}'s explorer at the tip`,
   });
 
+  // Moves the chain on while the explorers are stopped. FluxOS answers the chain's height
+  // from its cache for some seconds, and an explorer started on the one before has no
+  // blocks to catch up.
+  async function moveOn(stopped) {
+    const height = (await tip()) + GAP;
+    await setHeight(height);
+    await Promise.all(stopped.map((i) => waitFor(async () => (await node(i).get('/daemon/getblockcount'))?.data === height, {
+      timeout: 120000, interval: 1000, label: `node ${i} reads the chain's new height`,
+    })));
+  }
+
   async function explorer(i, action) {
     auths[i] ??= (await authenticate(node(i).url, fluxTeamKey())).zelidauth;
     const answer = await node(i).request('GET', `/explorer/${action}`, { headers: { zelidauth: auths[i] } });
@@ -97,7 +108,7 @@ describe('an explorer stopped across a reorganisation', function () {
     await explorer(STOPPED, 'stop');
     await explorer(REFUSED, 'stop');
     await forkChain(forkAt, { appHashes: [replacement] });
-    await setHeight((await tip()) + GAP);
+    await moveOn([STOPPED, REFUSED]);
     await failRpc(node(REFUSED).ip, 'getblockhash', { times: ASKS });
     await explorer(STOPPED, 'start');
     await explorer(REFUSED, 'start');
@@ -147,7 +158,7 @@ describe('an explorer stopped across a reorganisation', function () {
     const read = await recordsOn(STOPPED);
     mark[STOPPED] = node(STOPPED).getLastEventId();
     await explorer(STOPPED, 'stop');
-    await setHeight(before + GAP);
+    await moveOn([STOPPED]);
     await explorer(STOPPED, 'start');
 
     const { data } = await node(STOPPED).waitForEvent('explorer:bootstrapped', () => true, CATCH_UP_MS, { afterId: mark[STOPPED] });

@@ -62,8 +62,9 @@ describe('an explorer whose catch-up from the address index fails', function () 
   const scannedBefore = {};
   const mark = {};
   let middle;
-  // What the node killed while it read had read to, and its failure before that.
-  let killed;
+  // Each node is taken through its failures as they come, all at once; its case awaits it.
+  let killing;
+  let answering;
 
   const node = (i) => env.clients[i];
   const tip = async () => (await getState()).currentHeight;
@@ -79,10 +80,11 @@ describe('an explorer whose catch-up from the address index fails', function () 
     const failed = await node(i).waitForEvent('explorer:bootstrapFailed', () => true, 240000, { afterId: mark[i] });
     await node(i).waitForEvent('block:processed', (d) => d.height > scannedBefore[i], 120000, { afterId: failed.id });
     await crashFluxos(node(i).container, { hold: true });
-    killed = { failedAt: failed.data.scannedHeight, readTo: await dbClient(i + 1).explorerHeight() };
+    const killed = { failedAt: failed.data.scannedHeight, readTo: await dbClient(i + 1).explorerHeight() };
     await clearRpcFailures(node(i).ip);
     mark[i] = node(i).getLastEventId();
     await releaseFluxos(node(i).container, { readyTimeoutMs: 180000 });
+    return killed;
   }
 
   async function answerAfterSecondFailure(i) {
@@ -122,7 +124,10 @@ describe('an explorer whose catch-up from the address index fails', function () 
       mark[i] = node(i).getLastEventId();
       await releaseFluxos(node(i).container, { readyTimeoutMs: 180000 });
     }));
-    await Promise.all([killWhileReading(RESTARTED), answerAfterSecondFailure(ANSWERED)]);
+    killing = killWhileReading(RESTARTED);
+    answering = answerAfterSecondFailure(ANSWERED);
+    // Awaited by their cases, which may start after one has failed.
+    [killing, answering].forEach((driven) => driven.catch(() => {}));
   });
 
   after(async function () {
@@ -133,8 +138,9 @@ describe('an explorer whose catch-up from the address index fails', function () 
   });
 
   it('killed while it reads, catches up as it starts again, from where it had read to', async function () {
-    this.timeout(400000);
+    this.timeout(900000);
     const i = RESTARTED;
+    const killed = await killing;
     expect(killed.failedAt, 'it failed where its explorer stood').to.equal(scannedBefore[i]);
     expect(killed.readTo, 'fixture: it read past the middle of the gap before it was killed').to.be.below(middle);
     const { data } = await node(i).waitForEvent('explorer:bootstrapped', () => true, 120000, { afterId: mark[i] });
@@ -145,8 +151,9 @@ describe('an explorer whose catch-up from the address index fails', function () 
   });
 
   it('answered after its second failure, catches up from where it has read to', async function () {
-    this.timeout(400000);
+    this.timeout(900000);
     const i = ANSWERED;
+    await answering;
     const { data } = await node(i).waitForEvent('explorer:bootstrapped', () => true, 120000, { afterId: mark[i] });
 
     const failures = events(i, 'explorer:bootstrapFailed');
