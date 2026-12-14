@@ -16,6 +16,7 @@ import { pushTestApp } from '../framework/registry-helper.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { waitFor } from '../framework/wait.js';
+import { PRODUCTION } from '../framework/coupled-knobs.js';
 import { gComponent } from '../framework/g-components.js';
 import { containerStartedAt, isAppContainerRunning } from '../framework/container.js';
 import { authenticate } from '../auth.js';
@@ -59,7 +60,15 @@ describe('the check of a node\'s CPUs', function () {
       tickerAutostart: false,
       configOverrides: {
         cpuVerify: { goodIntervalMs: GOOD_MS, killAfterMs: KILL_AFTER_MS },
-        fluxapps: { minOutgoing: 1, minIncoming: 1 },
+        fluxapps: {
+          minOutgoing: 1,
+          minIncoming: 1,
+          // Boot removes an app whose place lapsed while the node was down. A hung check
+          // holds boot for KILL_AFTER_MS, a small part of the shutdown grace in
+          // production and most of what is left of the fleet's.
+          absenceGraceS: PRODUCTION.absenceGraceS,
+          locationTtlS: PRODUCTION.locationTtlS,
+        },
       },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
