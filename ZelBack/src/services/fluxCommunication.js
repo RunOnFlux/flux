@@ -717,9 +717,10 @@ const OWN_MOVE_RESIGN_MS = 120 * 1000;
 
 // This node's latest move, while it is told to the network: sent to every peer as
 // it connects until this node's fluxd lists the node at the move's new address and
-// a peer has taken the move, which gossip carries on; until a later move replaces
-// it; or until it is too old to be applied. A replaced move is never sent again. The move keeps its time however often it is signed: that time decides
-// which rows it carries and where it falls among the node's moves.
+// enough peers have been sent the move (sentToEnoughPeers), which gossip carries on;
+// until a later move replaces it; or until it is too old to be applied. A replaced
+// move is never sent again. The move keeps its time however often it is signed: that
+// time decides which rows it carries and where it falls among the node's moves.
 // `recordedLoaded` is whether the moves recorded before this process started have
 // been read yet.
 let pendingOwnMove = null;
@@ -757,10 +758,21 @@ function setPendingOwnMove(oldIp, newIp, broadcastedAt) {
     type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
   };
   pendingOwnMove = {
-    oldIp, newIp, data, signed: null, signedAt: 0, taken: false, listed: false,
+    oldIp, newIp, data, signed: null, signedAt: 0, sentTo: new Set(), listed: false,
   };
   // eslint-disable-next-line no-use-before-define
   watchOwnListing();
+}
+
+/**
+ * Whether a move has been sent to as many peers as the node must hold outgoing
+ * connections. A send says nothing of whether the peer took the move: one with no node
+ * list yet, or a wrong clock, drops it.
+ * @param {object} move A pending move.
+ * @returns {boolean}
+ */
+function sentToEnoughPeers(move) {
+  return move.sentTo.size >= config.fluxapps.minOutgoing;
 }
 
 /**
@@ -788,8 +800,8 @@ async function fluxdListsOwnNodeAt(socketAddress) {
 
 /**
  * On each node list update while a move is told, notes when this node's fluxd lists
- * the node at its new address, and drops the move once a peer has taken it too:
- * from then on gossip carries the move, and the chain proves it to any peer that
+ * the node at its new address, and drops the move once enough peers have been sent it
+ * too: from then on gossip carries the move, and the chain proves it to any peer that
  * missed it.
  * @returns {void}
  */
@@ -801,7 +813,7 @@ function watchOwnListing() {
     try {
       if (!await fluxdListsOwnNodeAt(move.newIp) || pendingOwnMove !== move) return;
       move.listed = true;
-      if (move.taken) dropPendingOwnMove('is listed by the chain and taken by a peer');
+      if (sentToEnoughPeers(move)) dropPendingOwnMove('is listed by the chain and sent to enough peers');
     } catch (error) {
       log.warn(`Whether the chain lists this node at ${move.newIp} cannot be read: ${error.message}`);
     }
@@ -823,7 +835,7 @@ function dropExpiredOwnMove() {
  * status has said where the node key is, and again when that changes: a restart
  * between noticing a move and the chain listing it would otherwise leave the network
  * without it. A move to this address that another key signed is the previous
- * holder's. One the chain lists already is sent to the first peer that takes it.
+ * holder's. One the chain lists already is sent until enough peers have been sent it.
  */
 async function loadRecordedOwnMoves() {
   try {
@@ -860,8 +872,8 @@ async function sendOwnMovesTo(peerKey) {
       if (!move.signed || Date.now() - move.signedAt > OWN_MOVE_RESIGN_MS) await signOwnMove(move);
       if (move.signed && peer.send(move.signed)) {
         log.info(`Address move from ${move.oldIp} to ${move.newIp} sent to ${peerKey}`);
-        move.taken = true;
-        if (move.listed && pendingOwnMove === move) dropPendingOwnMove('is listed by the chain and taken by a peer');
+        move.sentTo.add(peerKey);
+        if (move.listed && sentToEnoughPeers(move) && pendingOwnMove === move) dropPendingOwnMove('is listed by the chain and sent to enough peers');
       }
     } catch (error) {
       log.error(`sendOwnMovesTo - the move from ${move.oldIp} to ${move.newIp} could not be sent to ${peerKey}: ${error.message}`);
@@ -900,7 +912,7 @@ function stopSendingOwnMovesWhenDone() {
  * Tell the network that this node moved. Every connection it holds was made to
  * its old address and carries nothing now, so all of them are dropped; the move
  * replaces any move told before it and goes to each peer as it connects at the
- * new address, until the chain lists the node there and a peer has taken it.
+ * new address, until the chain lists the node there and enough peers have been sent it.
  * @param {string} oldIp This node's former socket address.
  * @param {string} newIp Its new socket address.
  * @param {number} broadcastedAt The move's time: when the node's address switched (ms).
@@ -965,7 +977,8 @@ async function handleOwnAddressMove(oldIp, newIp, broadcastedAt) {
 
 /**
  * At startup, send the latest move this node recorded to the address it holds now
- * to each peer as it connects, until the chain lists the node there.
+ * to each peer as it connects, until the chain lists the node there and enough peers
+ * have been sent it.
  */
 function announceRecordedOwnMovesWhenConnected() {
   recordedLoaded = false;
