@@ -31,6 +31,7 @@ import {
 } from '../framework/swap-pool.js';
 
 const SUBJECT = 1;
+const BEFORE_CONTAINERS = 'install:beforeContainers';
 // installOnNodes pins an app to the node, so its spawner installs a removed app
 // again; held per app, the pool counts only what a case installs.
 const BEFORE_SPAWN = 'spawner:beforeInstall';
@@ -79,7 +80,9 @@ describe('the swap pool follows several apps and their components exactly', func
   });
 
   afterEach(async function () {
-    if (node) await node.releaseCheckpoint(BEFORE_SWAPOFF);
+    if (!node) return;
+    await node.releaseCheckpoint(BEFORE_SWAPOFF);
+    await node.releaseCheckpoint(BEFORE_CONTAINERS, names.one);
   });
 
   afterTeardown(async function () {
@@ -123,6 +126,7 @@ describe('the swap pool follows several apps and their components exactly', func
     });
     await deliverApp(env, updated, [SUBJECT]);
     const mark = node.getLastEventId();
+    await node.holdCheckpoint(BEFORE_CONTAINERS, names.one);
     await stopTicker();
     try {
       await driveUntil(node, async () => {
@@ -133,11 +137,15 @@ describe('the swap pool follows several apps and their components exactly', func
       await startTicker();
     }
 
+    await node.waitForEvent('checkpoint:held', (data) => data.name === BEFORE_CONTAINERS && data.key === names.one, 240000, { afterId: mark });
     const pass = await pool.covered(mark, (data) => data.needBytes === 5 * GB);
     expect(pass.data.added).to.have.length(1);
     expect((await pool.files())[pass.data.added[0]], 'the new component\'s swap').to.equal(GB);
-    const created = await node.waitForEvent('reconciler:actuated', (data) => data.identifier === `extra_${names.one}`, 240000, { afterId: mark });
-    expect(pass.id, 'the pool grew before the new component\'s container').to.be.below(created.id);
+    expect(await pool.containersOf(names.one), 'the new component has no container yet').to.have.length(1);
+
+    await node.releaseCheckpoint(BEFORE_CONTAINERS, names.one);
+    await node.waitForEvent('app:updated', (data) => data.name === names.one && data.added.includes('extra'), 240000, { afterId: mark });
+    expect(await pool.containersOf(names.one), 'both components of the updated app').to.have.length(2);
     expect(total(await pool.files())).to.equal(5 * GB);
   });
 

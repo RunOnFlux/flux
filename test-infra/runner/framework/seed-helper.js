@@ -244,6 +244,17 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
   // a version 3 specification has no compose
   if (spec.compose) spec.compose = spec.compose.map((component) => ({ ...component }));
   mutate(spec);
+  // A component the update adds takes its host ports here, as the app's own took
+  // theirs when it was built: no node accepts a specification with fewer ports than
+  // container ports, and one delivered with them has no container that can be made.
+  let added = bare.compose?.length ?? 0;
+  (spec.compose ?? []).forEach((component) => {
+    if (!component.containerPorts?.length || component.ports?.length) return;
+    component.ports = component.containerPorts.map(() => {
+      added += 1;
+      return allocatePortFor(spec.name, added - 1);
+    });
+  });
 
   if (JSON.stringify(spec) === before) {
     throw new Error(`buildSeedableUpdate: mutate left ${spec.name} unchanged, so its hash is unchanged and the node has nothing to notice`);
