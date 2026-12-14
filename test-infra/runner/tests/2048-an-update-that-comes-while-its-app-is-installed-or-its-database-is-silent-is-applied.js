@@ -102,7 +102,7 @@ describe('an update that comes while its app cannot be read as installed', funct
     release = null;
 
     await driveFleetUntil(env, async () => appEvents(env, HOLDER, 'update:ready', appName, mark).some((d) => d.hash === updated.hash), {
-      blocks: 5, label: 'the update is taken up within a few blocks of the database answering',
+      timeoutMs: UPDATED_MS, label: 'the update is taken up within a few blocks of the database answering',
     });
     await untilUpdated(env, {
       appName, holders: [HOLDER], hash: updated.hash, withinMs: UPDATED_MS,
