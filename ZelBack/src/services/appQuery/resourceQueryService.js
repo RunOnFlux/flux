@@ -2,7 +2,6 @@
 const config = require('config');
 const dbHelper = require('../dbHelper');
 const messageHelper = require('../messageHelper');
-const serviceHelper = require('../serviceHelper');
 const generalService = require('../generalService');
 const registryManager = require('../appDatabase/registryManager');
 const hwRequirements = require('../appRequirements/hwRequirements');
