@@ -110,6 +110,8 @@ describe('appsRuntimeState tests', () => {
     });
 
     it('counts two concurrent requests as two', async () => {
+      // The unique index start-up builds: without it two first writes make two documents.
+      await appsRuntimeState.prepareCollection();
       await Promise.all([
         appsRuntimeState.requestRestart('www_App'),
         appsRuntimeState.requestRestart('www_App'),
