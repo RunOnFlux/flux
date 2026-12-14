@@ -350,6 +350,33 @@ describe('updateRollout', () => {
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: switchAt + 2 * gap });
     });
 
+    it('asks again at the next block, and not before, when the switch of an app with no slot finds it busy', async () => {
+      locations.myapp = [{ ip: OWN }];
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: false });
+      const switches = applyAppUpdate.withArgs('myapp');
+      switches.resolves({ kind: 'busy' });
+      const switched = () => applyAppUpdate.getCalls().filter((call) => call.args.length === 1).length;
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+      expect(switched()).to.equal(1);
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: height + 1 });
+
+      for (let i = 0; i < 100; i += 1) {
+        advance(250);
+        // eslint-disable-next-line no-await-in-loop
+        await settle();
+      }
+      expect(switched(), 'switches tried between two blocks').to.equal(1);
+
+      height += 1;
+      updateRollout.onBlock(height);
+      await settle();
+      advance(0);
+      await settle();
+      expect(switched(), 'switches tried after the next block').to.equal(2);
+    });
+
     it('prepares again after a switch that left the app out of date', async () => {
       applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
       applyAppUpdate.withArgs('myapp').resolves({ kind: 'declined' });
