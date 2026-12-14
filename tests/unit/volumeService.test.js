@@ -919,9 +919,14 @@ describe('volumeService tests', () => {
         expect(ran[ran.length - 1]).to.equal('mount');
       });
 
-      it('changes nothing for the size it has', async () => {
+      it('brings the filesystem to the size its image has, which a resize cut short leaves behind', async () => {
         expect(await volumeService.resizeVolume('fluxweb_app', 5)).to.equal('unchanged');
-        sinon.assert.notCalled(serviceHelperStub.runCommand);
+
+        expect(commands().map(([command]) => command)).to.deep.equal(['fallocate', 'losetup', 'resize2fs']);
+        serviceHelperStub.runCommand.callsFake(async (command) => ({
+          error: command === 'resize2fs' ? new Error('no space') : null, stdout: '', stderr: '',
+        }));
+        await expect(volumeService.resizeVolume('fluxweb_app', 5)).to.be.rejectedWith(/could not be grown/);
       });
     });
   });
