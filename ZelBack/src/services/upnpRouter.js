@@ -216,8 +216,7 @@ function isLongLivedDescription(description) {
  * The lease a mapping with `description` is made with: a test mapping's on a
  * router not known to refuse one; a long-lived mapping's only on a router known
  * to renew a lease when the mapping is added again, as each refresh does, and not
- * known to cut the port's connections then; none
- * for every other mapping (some routers force a short one instead).
+ * known to cut the port's connections then; none for every other mapping (some routers force a short one instead).
  * @param {string} description
  * @returns {number} seconds; 0 for no lease
  */
@@ -258,8 +257,9 @@ async function heldToStay(port, protocol, description) {
 /**
  * Maps one protocol of a port to this node, port for port, with the lease
  * leaseFor gives it. On a router known to cut a port's connections when its mapping is
- * added again, a long-lived one it holds to stay (heldToStay) is left alone. A leased mapping the router refuses for a reason that may
- * be the lease is asked for once more without one, and when that is taken the
+ * added again, a long-lived one it holds to stay (heldToStay) is left alone. A leased
+ * mapping the router refuses for a reason that may be the lease is asked for once more
+ * without one, and when that is taken the
  * router is known to refuse leases. A refusal is no failure when the router
  * already maps the port here: some routers refuse to add an entry they hold,
  * and a full table refuses everything, the refresh of a working mapping
