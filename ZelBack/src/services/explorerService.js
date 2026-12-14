@@ -1137,6 +1137,20 @@ async function forkPoint(block) {
 }
 
 /**
+ * Whether a processed block is on fluxd's active chain.
+ * @param {{height: number, hash: string}} block
+ * @returns {Promise<boolean>} Rejects when fluxd does not answer.
+ */
+async function onActiveChain({ height, hash }) {
+  const active = await askDaemon(async () => {
+    const result = await daemonServiceBlockchainRpcs.getBlockHash({ params: { index: height } });
+    if (result.status !== 'success') throw new Error(`getblockhash failed: ${result.data?.message ?? result.data}`);
+    return result.data;
+  });
+  return active === hash;
+}
+
+/**
  * Keeps the payment records above `height` as replaced: a reorganisation returns
  * their transactions to fluxd's mempool, so each still counts as paid until it is mined
  * again, or leaves the mempool (settleReplacedPayments).
@@ -1403,6 +1417,13 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
     } else {
       log.info('Bootstrap: Using address-index fast path');
       try {
+        // The bootstrap reads no block that names the last processed one as its parent, so
+        // whether a reorganisation replaced it is asked here.
+        const scannedBlock = await scannedBlockAt(database, scannedBlockHeight);
+        if (scannedBlock && !await onActiveChain(scannedBlock)) {
+          await rewindToFork(database, scannedBlock);
+          return after(Step.init(false, false));
+        }
         // A record from before the blocks passed over would read each node's first
         // confirmation after them as a change of address: it starts again.
         if (scannedBlockHeight !== 0) await fluxnodeAddressRecord.clear();
