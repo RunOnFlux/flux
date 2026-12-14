@@ -35,6 +35,10 @@ const SLOT_MS_PER_COMPONENT = 30000;
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
 const timers = new Map();
+// Apps whose evaluation failed, evaluated again at the next block; EVERY_APP when the installed
+// apps could not be listed.
+const unevaluated = new Set();
+const EVERY_APP = Symbol('every app');
 // appName -> the evaluation in progress, so one app's evaluations run one after another.
 const evaluations = new Map();
 
@@ -320,7 +324,11 @@ async function evaluateNow(appName) {
 function evaluate(appName) {
   const running = (evaluations.get(appName) ?? Promise.resolve())
     .then(() => evaluateNow(appName))
-    .catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+    .catch((error) => {
+      log.error(`updateRollout - ${appName}: not evaluated, again at the next block: ${error.message}`);
+      unevaluated.add(appName);
+      fluxEventBus.count('update:evaluate', appName, 'failed');
+    });
   evaluations.set(appName, running);
   running.then(() => {
     if (evaluations.get(appName) === running) evaluations.delete(appName);
@@ -333,19 +341,30 @@ function evaluate(appName) {
  * @returns {Promise<void>}
  */
 async function evaluateAll() {
-  const database = dbHelper.databaseConnection().db(config.database.appslocal.database);
-  const rows = await dbHelper.findInDatabase(database, localAppsInformation, {}, { projection: { _id: 0, name: 1 } });
+  let rows;
+  try {
+    const database = dbHelper.databaseConnection().db(config.database.appslocal.database);
+    rows = await dbHelper.findInDatabase(database, localAppsInformation, {}, { projection: { _id: 0, name: 1 } });
+  } catch (error) {
+    log.error(`updateRollout - the installed apps could not be listed, again at the next block: ${error.message}`);
+    unevaluated.add(EVERY_APP);
+    return;
+  }
   for (const { name } of rows) {
     // eslint-disable-next-line no-await-in-loop
-    await evaluate(name).catch((error) => log.error(`updateRollout - ${name}: ${error.message}`));
+    await evaluate(name);
   }
 }
 
 /**
- * A block processed at the tip: asks again for each update whose retry is due.
+ * A block processed at the tip: asks again for each update whose retry is due, and evaluates
+ * again each app that could not be.
  * @param {number} height
  */
 function onBlock(height) {
+  const again = [...unevaluated];
+  unevaluated.clear();
+  again.forEach((appName) => (appName === EVERY_APP ? evaluateAll() : evaluate(appName)));
   // Each marks its update before its first wait, so a later block never starts it twice.
   for (const [appName, update] of [...updates]) {
     if (update.state === 'waiting' && height >= update.retryAt) {
@@ -364,6 +383,7 @@ module.exports = {
   clearForTests: () => {
     [...timers.keys()].forEach(cancelTimer);
     updates.clear();
+    unevaluated.clear();
   },
   stateOf: (appName) => updates.get(appName) ?? null,
 };
