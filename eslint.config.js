@@ -50,7 +50,6 @@ module.exports = [
     },
     rules: {
       ...js.configs.recommended.rules,
-      'no-constant-binary-expression': 'off',
       'no-useless-assignment': 'off',
       'preserve-caught-error': 'off',
       'no-constant-condition': ['error', { checkLoops: 'all' }],
