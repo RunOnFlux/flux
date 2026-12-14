@@ -1957,15 +1957,26 @@ control.post('/zmq/mute', (req, res) => {
   return res.json({ muted: [...mutedTopics] });
 });
 
-// Closes and binds the publisher again, its sequences from zero: a fluxd restart
-// as a subscriber sees one.
-control.post('/zmq/restart', async (req, res) => {
+async function closePublisher() {
   const closing = publisher;
   publisher = null;
   await sendChain.catch(() => {});
   closing?.close();
   nextSequence.clear();
   sendChain = Promise.resolve();
+}
+
+// Closes the publisher until /zmq/restart binds it: a fluxd that stopped, as a
+// subscriber sees one.
+control.post('/zmq/stop', async (req, res) => {
+  await closePublisher();
+  res.json({ stopped: true });
+});
+
+// Closes the publisher, where it is open, and binds it again with its sequences from
+// zero: a fluxd restart as a subscriber sees one.
+control.post('/zmq/restart', async (req, res) => {
+  await closePublisher();
   await bindPublisher();
   res.json({ restarted: true });
 });

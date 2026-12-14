@@ -143,6 +143,14 @@ export async function muteZmqTopic(topic, muted = true) {
 }
 
 /**
+ * Closes fluxd's publisher until restartZmqPublisher binds it again, as a fluxd that
+ * stopped looks to a subscriber.
+ */
+export async function stopZmqPublisher() {
+  return post('/zmq/stop');
+}
+
+/**
  * Closes fluxd's publisher and binds it again with its sequences from zero, as a
  * fluxd restart looks to a subscriber.
  */

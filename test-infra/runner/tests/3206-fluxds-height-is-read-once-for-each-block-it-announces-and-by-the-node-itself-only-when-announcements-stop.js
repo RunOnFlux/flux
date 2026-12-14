@@ -14,12 +14,14 @@
  * reads, INTERVAL_MS apart, measure the time the other nodes let pass. The property
  * is each node's alone, so the fleet does not peer.
  */
-import { describe, it, before, after } from 'mocha';
+import {
+  describe, it, before, after, afterEach,
+} from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { advanceBlock, getState, setDaemonBehind } from '../framework/daemon-control.js';
 import {
-  muteZmqTopic, restartZmqPublisher, startFluxd, stopFluxd,
+  muteZmqTopic, restartZmqPublisher, startFluxd, stopFluxd, stopZmqPublisher,
 } from '../framework/fluxd-control.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -89,6 +91,11 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
     await Promise.all([ANNOUNCED, NEVER_PUBLISHED, POLLING].map((i) => node(i).waitForEvent('explorer:ready', () => true, 300000)));
     const followed = async (i) => (await node(i).waitForEvent('daemon:blockNotifications', () => true, 30000)).data.topic;
     expect(await Promise.all([ANNOUNCED, NEVER_PUBLISHED, POLLING].map(followed))).to.deep.equal(['hashblockheight', 'hashblock', null]);
+  });
+
+  // A case that fails part way leaves the announced node announced to.
+  afterEach(async function () {
+    await muteZmqTopic('hashblockheight', false);
   });
 
   after(async function () {
@@ -180,13 +187,15 @@ describe('fluxd\'s height is read for each block announced, and by the node itse
     await announcing();
     const mark = node(ANNOUNCED).getLastEventId();
 
+    // The publisher stays gone, so no reconnection asks for a read.
     await stopFluxd(node(ANNOUNCED));
-    await restartZmqPublisher();
+    await stopZmqPublisher();
 
     // Well inside the silence, which is what a node that saw only the missing blocks waits out.
     const unreachable = await node(ANNOUNCED).waitForEvent('daemon:unreachable', () => true, INTERVAL_MS, { afterId: mark });
 
     await startFluxd(node(ANNOUNCED));
+    await restartZmqPublisher();
     await node(ANNOUNCED).waitForEvent('daemon:recovered', () => true, INTERVAL_MS + SLACK_MS, { afterId: unreachable.id });
     await announcing();
   });
