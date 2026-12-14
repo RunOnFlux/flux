@@ -10837,12 +10837,17 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
       sinon.assert.notCalled(appUninstaller.removeAppLocally);
     });
 
-    it('is reserved before a soft redeploy takes the app down', async () => {
-      const admit = sinon.stub(hwRequirements, 'admitApp').resolves();
+    it('is reserved before a soft redeploy pulls anything, and a refusal is its answer', async () => {
+      sinon.stub(generalService, 'nodeTier').resolves('cumulus');
+      const pull = sinon.stub(appInstaller, 'verifyAndPullImage').rejects(new Error('stop here'));
+      const admit = sinon.stub(hwRequirements, 'admitApp').rejects(new Error('Insufficient RAM on Flux Node to spawn an application'));
 
       await advancedWorkflows.softRedeploy('plainapp', res);
 
+      sinon.assert.calledOnce(admit);
       sinon.assert.calledWithMatch(admit, { name: 'plainapp' });
+      sinon.assert.notCalled(pull);
+      expect(res.write.lastCall.args[0]).to.include('Insufficient RAM');
     });
   });
 });
