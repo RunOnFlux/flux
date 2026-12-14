@@ -57,6 +57,9 @@ const appLocks = new Map();
 const liveContainerIds = new Set();
 const liveStagingPaths = new Set();
 
+// The volumes held against file operations, by component identifier (reserveVolume).
+const reservedVolumes = new Set();
+
 function lockForApp(identifier) {
   if (!appLocks.has(identifier)) appLocks.set(identifier, new AsyncLock(Number.MAX_SAFE_INTEGER));
   return appLocks.get(identifier);
@@ -123,6 +126,9 @@ function acquireSlot(identifier) {
     return error;
   };
 
+  if (reservedVolumes.has(identifier)) {
+    throw busy(`The volume of ${identifier} is being resized; try again shortly`);
+  }
   if (appLock.activeCount >= maxConcurrentPerApp) {
     const running = jobRegistry.runningForApp(identifier);
     throw busy(
@@ -147,6 +153,20 @@ function acquireSlot(identifier) {
     nodeLock.disable();
     if (!appLock.activeCount) appLocks.delete(identifier);
   };
+}
+
+/**
+ * Holds a component's volume against file operations, whose containers mount it: none is
+ * running on it now, and one asked for until the release is refused as busy.
+ *
+ * @param {string} identifier The component's identifier, e.g. fluxweb_myapp.
+ * @returns {(function(): void)|null} release, or null while a file operation runs on it or
+ *   it is held already.
+ */
+function reserveVolume(identifier) {
+  if (reservedVolumes.has(identifier) || appLocks.get(identifier)?.activeCount) return null;
+  reservedVolumes.add(identifier);
+  return () => reservedVolumes.delete(identifier);
 }
 
 /**
@@ -2235,5 +2255,6 @@ module.exports = {
   reapOrphanedContainers,
   sweepStagingDirectories,
   acquireSlot,
+  reserveVolume,
   EXECUTOR_LABELS,
 };
