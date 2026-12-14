@@ -17,6 +17,16 @@ const appTestRun = require('./appTestRun');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const { storeAppInstallingErrorMessage, storeSignedAppInstallingErrorBroadcast } = require('../appMessaging/messageStore');
 
+let onInstalled = null;
+/**
+ * Sets what is told the name of each app an install has put on this node, or put a component
+ * of, once the install no longer holds the app. Not awaited.
+ * @param {function(string): void} callback
+ */
+function setOnInstalled(callback) {
+  onInstalled = callback;
+}
+
 let onInstallComplete = null;
 function setOnInstallComplete(callback) {
   onInstallComplete = callback;
@@ -753,6 +763,7 @@ async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMess
     throw error;
   }
   announce(outcome);
+  if (outcome === InstallOutcome.INSTALLED && onInstalled) onInstalled(appSpecs.name);
   return outcome;
 }
 
@@ -1359,5 +1370,6 @@ module.exports = {
   checkAppRequirements,
   testAppInstall,
   setOnInstallComplete,
+  setOnInstalled,
   setupApplicationPorts,
 };

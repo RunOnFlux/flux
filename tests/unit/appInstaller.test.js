@@ -2357,6 +2357,26 @@ describe('appInstaller tests', () => {
       });
     });
 
+    it('tells of an app it installed once the install no longer holds it, and of none it did not install', async () => {
+      const held = [];
+      const onInstalled = sinon.stub().callsFake((name) => held.push(operationRegistry.isHeld(name)));
+      const installer = buildSucceedingInstaller();
+      installer.setOnInstalled(onInstalled);
+      const response = () => ({ write: sinon.stub(), end: sinon.stub() });
+
+      expect(await installer.registerAppLocally(appSpec, false, response())).to.equal(InstallOutcome.INSTALLED);
+      sinon.assert.calledOnceWithExactly(onInstalled, appSpec.name);
+      expect(held).to.deep.equal([false]);
+
+      const token = operationRegistry.acquire(appSpec.name, 'backup', 'test');
+      try {
+        expect(await installer.registerAppLocally(appSpec, false, response(), false, { wait: false })).to.equal(InstallOutcome.BUSY);
+      } finally {
+        operationRegistry.release(appSpec.name, token);
+      }
+      sinon.assert.calledOnce(onInstalled);
+    });
+
     it('runs the post-install broadcast only after releasing its port claims', async () => {
       // The announcement runs for as long as a broadcast cycle takes, and another
       // install waits on a port this install claims, so the claims are released

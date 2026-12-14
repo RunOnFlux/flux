@@ -227,6 +227,33 @@ describe('updateRollout', () => {
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: 1001 });
     });
 
+    it('evaluates an app again at the next block when its versions could not be read', async () => {
+      const answers = dbHelper.findOneInDatabase;
+      answers.onFirstCall().rejects(new Error('connection timed out'));
+      await updateRollout.evaluate('myapp');
+      sinon.assert.notCalled(applyAppUpdate);
+
+      updateRollout.onBlock(height + 1);
+      await settle();
+
+      sinon.assert.calledWith(applyAppUpdate, 'myapp', { prepareOnly: true });
+      const evaluated = answers.callCount;
+      updateRollout.onBlock(height + 2);
+      await settle();
+      expect(answers.callCount, 'evaluated again once it had been').to.equal(evaluated);
+    });
+
+    it('evaluates every installed app again at the next block when they could not be listed', async () => {
+      dbHelper.findInDatabase.onFirstCall().rejects(new Error('connection timed out'));
+      await updateRollout.evaluateAll();
+      sinon.assert.notCalled(applyAppUpdate);
+
+      updateRollout.onBlock(height + 1);
+      await settle();
+
+      sinon.assert.calledWith(applyAppUpdate, 'myapp', { prepareOnly: true });
+    });
+
     it('evaluates every installed app', async () => {
       installed.other = { hash: 'old2' };
       inForce.other = { hash: 'new2', height: 991 };
