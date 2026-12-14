@@ -501,21 +501,32 @@ describe('app volume file operations - a peer that does not play fair', function
       expect(idBefore.exitCode, 'FIXTURE: the app image is not on this node to steal').to.equal(0);
 
       const archive = archiveNaming([victim]);
-      let served = 0;
       behaviour = (req, res) => {
-        served += 1;
         res.setHeader('Content-Type', 'application/x-tar');
         res.end(archive);
       };
 
-      const { job } = await copyObject();
-      expect(job.status, JSON.stringify(job && job.error)).to.equal('Succeeded');
-      expect(served, 'FIXTURE: the peer was never asked').to.be.greaterThan(0);
+      // The node draws its peers at random, so it is asked again until it has drawn
+      // this one, and only its own word says that what this one sent was refused.
+      const refusal = new RegExp(`${RegExp.escape(rogueUrl)} could not provide the file operation image: (archive names|the archive is not one docker writes)`);
+      const before = env.nodeLogCount(0, refusal);
+      const refused = () => env.nodeLogCount(0, refusal) > before;
+      for (let attempt = 0; attempt < 5 && !refused(); attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await forgetImageOn(0);
+        // eslint-disable-next-line no-await-in-loop
+        const { job } = await copyObject();
+        expect(job.status, JSON.stringify(job && job.error)).to.equal('Succeeded');
+        // eslint-disable-next-line no-await-in-loop
+        await waitFor(refused, { timeout: 5000, interval: 500, label: 'the refusal' }).catch(() => {});
+      }
 
       const idAfter = await inNode(0, `docker image inspect ${victim} --format '{{.Id}}'`);
       expect(idAfter.exitCode, 'the app image lost its name to a peer').to.equal(0);
       expect(idAfter.stdout.trim(), 'the app image name was moved onto what a peer sent')
         .to.equal(idBefore.stdout.trim());
+      const said = env.nodeLogLines(0).filter((line) => /volumeExecutor - /.test(line)).slice(-12).join('\n');
+      expect(refused(), `node 0 never refused what the peer sent; it said:\n${said}`).to.equal(true);
     });
   });
 
