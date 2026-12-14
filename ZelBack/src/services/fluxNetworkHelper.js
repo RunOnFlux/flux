@@ -1018,6 +1018,7 @@ async function keepUPNPPortsOpen(req, res) {
     }
   } catch (error) {
     log.error(`keepUPNPPortsOpen error - ${error}`);
+    if (!res.headersSent) res.status(500).end();
   }
 }
 

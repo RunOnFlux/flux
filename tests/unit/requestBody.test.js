@@ -62,10 +62,11 @@ describe('requestBody', () => {
     expect(res.body).to.deep.equal({ body: {}, digest: sha256('') });
   });
 
-  it('leaves a multipart body unread, for the route to stream', async () => {
+  it('leaves a multipart body unread, for the route to stream, and its req.body is {}', async () => {
     const res = await request(app).post('/stream').attach('file', Buffer.from('file content'), 'a.txt');
     expect(res.status).to.equal(200);
     expect(res.body.received).to.include('file content');
+    expect(res.body.body).to.deep.equal({});
   });
 
   it('refuses a body that does not parse, a JSON value that is not an object or array, another type, or another charset', async () => {

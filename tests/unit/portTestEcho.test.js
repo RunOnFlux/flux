@@ -495,7 +495,7 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
 
   const ask = async (body, remoteAddress) => {
     const req = { body, socket: { remoteAddress }, headers: {} };
-    const res = { status: sinon.stub().returnsThis(), end: sinon.stub() };
+    const res = { headersSent: false, status: sinon.stub().returnsThis(), end: sinon.spy(() => { res.headersSent = true; }) };
     await fluxNetworkHelper.keepUPNPPortsOpen(req, res);
     return res;
   };
@@ -548,8 +548,17 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
 
     const res = await ask(signedBody(), HERE);
 
-    sinon.assert.calledWith(res.status, 401);
+    sinon.assert.calledOnceWithExactly(res.status, 401);
     sinon.assert.notCalled(serviceHelper.axiosGet);
+  });
+
+  it('answers 500 when it fails before it has answered', async () => {
+    verificationHelper.verifyPrivilege.rejects(new Error('no database'));
+
+    const res = await ask(signedBody(), HERE);
+
+    sinon.assert.calledOnceWithExactly(res.status, 500);
+    sinon.assert.calledOnce(res.end);
   });
 
   // maxAppsPerNode x MAX_TESTABLE_PORTS + the four node service ports: a bound

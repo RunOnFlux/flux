@@ -14,7 +14,8 @@ const messageHelper = require('../messageHelper');
  *   - `application/x-www-form-urlencoded` or `text/plain`: JSON when the text is
  *     a JSON object or array, as browsers and nodes that stringify an object
  *     send it, otherwise form fields;
- *   - `multipart/*`: not read. The route reads its own stream (an upload).
+ *   - `multipart/*`: not read, and `req.body` is `{}`. The route reads its own
+ *     stream (an upload).
  *
  * Any other content type, and a compressed body, is refused with 415, a body that
  * does not parse with 400. A body over the limit is refused with 413 and one that
@@ -87,6 +88,7 @@ function kindOf(req) {
 function parseBody(req, res, next) {
   const kind = kindOf(req);
   if (kind === 'stream') {
+    req.body = {};
     next();
     return;
   }
