@@ -19,6 +19,10 @@ module.exports = {
   // pause, which does not compress - 3001's four left-over test mappings take 2s of it.
   upnp: {
     gatewayUrl: 'http://25.192.0.6:3000/upnp/device.xml', nodeIp: '', removalRetryFirstMs: 2000, removalRetryMaxMs: 8000, cleanupCycleMs: 60000, verifyRetryFirstMs: 2000, verifyRetryMaxMs: 8000,
+    // portRestoreIntervalMs is 30 s here: listening either side of a refresh has to fit in it
+    cutWatch: {
+      listenMs: 9000, pingEveryMs: 1500, settleMs: 1000, recentMs: 3000, leastHeard: 3, leastOutbound: 1,
+    },
   },
   // Empty disables analytics. The app default is the live cloudaudit endpoint, which
   // the fleet must never report suite activity to.

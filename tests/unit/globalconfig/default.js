@@ -143,6 +143,14 @@ module.exports = {
     longLivedLeaseS: 35 * 60,
     renewalTestLeaseS: 60,
     turnLimitMs: 60 * 1000,
+    cutWatch: {
+      listenMs: 30 * 1000,
+      pingEveryMs: 5 * 1000,
+      settleMs: 3 * 1000,
+      recentMs: 10 * 1000,
+      leastHeard: 3,
+      leastOutbound: 4,
+    },
   },
   benchmark: {
     host: '127.0.0.1',

@@ -789,6 +789,7 @@ describe('portManager tests', () => {
         { name: 'App1', version: 3, ports: [30001] },
         { name: 'App2', version: 3, ports: [30002] },
       ]);
+      sinon.stub(upnpService, 'identifyRouter').resolves();
       sinon.stub(upnpService, 'isUPNP').returns(true);
       sinon.stub(portReconciler, 'declare').resolves();
       sinon.stub(portReconciler, 'keep').resolves(MAPPED);
@@ -1208,6 +1209,25 @@ describe('portManager tests', () => {
       await portManager.refreshPortsInSlot();
 
       expect(delays).to.deep.equal([0, config.fluxapps.portRestoreIntervalMs, config.fluxapps.portRestoreIntervalMs]);
+    });
+
+    it('should listen to the node\'s peers around each refresh on a node that maps through UPnP, waiting on none of it', async () => {
+      upnpService.isUPNP.returns(true);
+      sinon.stub(upnpService, 'setupUPNP').resolves(true);
+      sinon.stub(upnpService, 'listenAroundRefresh').returns(new Promise(() => {}));
+
+      await portManager.refreshPortsInSlot();
+
+      sinon.assert.calledWith(upnpService.listenAroundRefresh, 16127, 42000);
+      sinon.assert.calledTwice(fluxNetworkHelper.isFirewallActive);
+    });
+
+    it('should listen to nobody on a node that does not map through UPnP', async () => {
+      sinon.stub(upnpService, 'listenAroundRefresh').resolves();
+
+      await portManager.refreshPortsInSlot();
+
+      sinon.assert.notCalled(upnpService.listenAroundRefresh);
     });
 
     it('should not refresh when shutdown begins during its wait', async () => {

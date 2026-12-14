@@ -2,7 +2,10 @@ const { expect } = require('chai');
 const natUpnp = require('@runonflux/nat-upnp');
 const sinon = require('sinon');
 const upnpMappingRecord = require('../../ZelBack/src/services/upnpMappingRecord');
-const { client, mayStillBeThisNodes } = require('../../ZelBack/src/services/upnpRouter');
+const routerCuts = require('../../ZelBack/src/services/routerCuts');
+const {
+  client, mayStillBeThisNodes, mapProtocol, leaseFor, routerLeases,
+} = require('../../ZelBack/src/services/upnpRouter');
 
 describe('upnpRouter tests', () => {
   describe('the router client keeps the mapping record', () => {
@@ -141,6 +144,98 @@ describe('upnpRouter tests', () => {
         routerClient.getMapping.rejects(new Error('timeout of 10000ms exceeded'));
         expect(await ask(added)).to.equal(true);
       });
+    });
+  });
+
+  describe('a router that cuts connections when a held mapping is added again', () => {
+    const PORT = 31000;
+    const APP = 'Flux_App_web';
+    const held = (over = {}) => ({
+      local: true, enabled: true, private: { port: PORT }, description: APP, ttl: 0, ...over,
+    });
+    let create;
+    let lookup;
+
+    beforeEach(() => {
+      sinon.stub(upnpMappingRecord, 'mapping').resolves();
+      sinon.stub(routerLeases, 'renews').value(true);
+      sinon.stub(routerCuts, 'cutsConnections').returns(true);
+      create = sinon.stub(natUpnp.Client.prototype, 'createMapping').resolves();
+      lookup = sinon.stub(natUpnp.Client.prototype, 'getMapping').resolves(held());
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('is asked for long-lived mappings with no lease, though it renews one', () => {
+      expect(leaseFor(APP)).to.equal(0);
+      routerCuts.cutsConnections.returns(false);
+      expect(leaseFor(APP)).to.be.above(0);
+    });
+
+    it('is sent nothing for a permanent mapping it holds', async () => {
+      expect((await mapProtocol(PORT, 'TCP', APP)).mapped).to.equal(true);
+      sinon.assert.notCalled(create);
+    });
+
+    it('is sent nothing for a mapping it holds for a long lease of its own', async () => {
+      lookup.resolves(held({ ttl: 604000 }));
+      await mapProtocol(PORT, 'TCP', APP);
+      sinon.assert.notCalled(create);
+    });
+
+    [
+      ['it holds none', null],
+      ['its lease is about to end', held({ ttl: 2100 })],
+      ['it is another machine\'s', held({ local: false })],
+      ['it is disabled', held({ enabled: false })],
+      ['it leads to another port', held({ private: { port: PORT + 1 } })],
+      ['it is under another description', held({ description: 'Flux_App_other' })],
+    ].forEach(([what, entry]) => {
+      it(`is sent the mapping, with no lease, when ${what}`, async () => {
+        lookup.resolves(entry);
+        await mapProtocol(PORT, 'TCP', APP);
+        sinon.assert.calledOnce(create);
+        expect(create.firstCall.args[0]).to.include({ public: PORT, ttl: 0 });
+      });
+    });
+
+    it('is sent the mapping when it answers the lookup with a fault', async () => {
+      lookup.rejects(new natUpnp.UpnpError(501, 'ActionFailed', 'GetSpecificPortMappingEntry'));
+      await mapProtocol(PORT, 'TCP', APP);
+      sinon.assert.calledOnce(create);
+    });
+
+    it('is sent nothing when it does not answer the lookup, and the port counts as unanswered', async () => {
+      lookup.rejects(new Error('timeout'));
+      const result = await mapProtocol(PORT, 'TCP', APP);
+      expect(result).to.include({ mapped: false, code: null, routerWide: true });
+      sinon.assert.notCalled(create);
+    });
+
+    it('is not looked at first for a test\'s mapping', async () => {
+      await mapProtocol(PORT, 'TCP', 'Flux_Test_App');
+      sinon.assert.calledOnce(create);
+      sinon.assert.notCalled(lookup);
+    });
+
+    it('is told apart from every other: one that does not cut is sent the mapping with no lookup', async () => {
+      routerCuts.cutsConnections.returns(false);
+      await mapProtocol(PORT, 'TCP', APP);
+      sinon.assert.calledOnce(create);
+      sinon.assert.notCalled(lookup);
+    });
+
+    it('reports an add over a held mapping, and not a first one', async () => {
+      const readded = sinon.stub(routerCuts, 'readded');
+      const lastAdd = sinon.stub(upnpMappingRecord, 'lastAdd').returns(null);
+      await client.createMapping({ public: 16127, private: 16127, protocol: 'TCP' });
+      sinon.assert.notCalled(readded);
+      lastAdd.returns({ at: new Date(), lease: 0 });
+      await client.createMapping({ public: 16127, private: 16127, protocol: 'TCP' });
+      sinon.assert.calledOnce(readded);
+      expect(readded.firstCall.args[0]).to.include({ port: 16127, protocol: 'TCP' });
     });
   });
 });

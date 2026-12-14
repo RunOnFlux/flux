@@ -20,7 +20,7 @@ describe('upnpMappingRecord tests', () => {
     findOne: async (filter) => documents.get(filter._id) ?? null,
     find: (filter) => ({
       toArray: async () => [...documents.values()]
-        .filter((doc) => doc._id !== filter._id.$ne)
+        .filter((doc) => !filter._id.$nin.includes(doc._id))
         .map((doc) => {
           const rest = { ...doc };
           delete rest._id;
@@ -77,6 +77,22 @@ describe('upnpMappingRecord tests', () => {
 
     expect(await upnpMappingRecord.complete()).to.equal(true);
     expect(await upnpMappingRecord.all()).to.deep.equal([]);
+  });
+
+  it('names the router that cuts connections until told otherwise, and lists it as no mapping', async () => {
+    expect(await upnpMappingRecord.cuttingRouter()).to.equal(null);
+
+    await upnpMappingRecord.setCuttingRouter('uuid:a');
+    expect(await upnpMappingRecord.cuttingRouter()).to.equal('uuid:a');
+    expect(await upnpMappingRecord.all()).to.deep.equal([]);
+
+    await upnpMappingRecord.setCuttingRouter(null);
+    expect(await upnpMappingRecord.cuttingRouter()).to.equal(null);
+  });
+
+  it('cannot say which router cuts connections while the database is not connected', async () => {
+    dbHelper.databaseConnection.returns(null);
+    expect(await upnpMappingRecord.cuttingRouter()).to.equal(undefined);
   });
 
   it('logs a write it cannot make, and lets the map go ahead', async () => {

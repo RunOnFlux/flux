@@ -191,6 +191,7 @@ export function nodeClient(nodeNum) {
       });
 
       for (const name of [
+      'upnp:refreshJudged',
         'block:processed',
         'masterSlave:started',
         'masterSlave:operatorStartSettled',
