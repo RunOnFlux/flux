@@ -57,10 +57,11 @@ export async function mineBlock(tx) {
 }
 
 // Replaces the chain from fromHeight to the tip with a branch of the same length:
-// new hashes and none of the replaced blocks' transactions. The tip's height does
-// not change; the next block mined is the first a node can see the fork from.
-export async function forkChain(fromHeight) {
-  return post('/fork', { fromHeight });
+// new hashes and none of the replaced blocks' transactions. The branch's first block
+// carries a payment of each of `appHashes`. The tip's height does not change; the next
+// block mined is the first a node can see the fork from.
+export async function forkChain(fromHeight, { appHashes = [] } = {}) {
+  return post('/fork', { fromHeight, appHashes });
 }
 
 // The transactions getrawmempool answers with.
