@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const contentType = require('content-type');
 const getRawBody = require('raw-body');
 const messageHelper = require('../messageHelper');
 const { MAX_FORM_FIELDS, formFields } = require('./formFields');
@@ -73,6 +74,20 @@ function kindOf(req) {
 }
 
 /**
+ * The charset a request's content type names, in lower case; undefined when it
+ * names none or its parameters do not parse.
+ * @param {import('express').Request} req
+ * @returns {string|undefined}
+ */
+function charsetOf(req) {
+  try {
+    return contentType.parse(req).parameters.charset?.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Parses what readBody read.
  * @param {import('express').Request} req
  * @param {import('express').Response} res
@@ -97,8 +112,8 @@ function parseBody(req, res, next) {
     refuse(res, 415, `A request body of type ${req.headers['content-type']} is not accepted`, 'UnsupportedMediaType');
     return;
   }
-  const charset = (req.headers['content-type'] || '').match(/charset=([^;\s]+)/i)?.[1];
-  if (charset && !/^utf-?8$/i.test(charset)) {
+  const charset = charsetOf(req);
+  if (charset && charset !== 'utf-8' && charset !== 'utf8') {
     refuse(res, 415, 'A request body is UTF-8', 'UnsupportedMediaType');
     return;
   }
