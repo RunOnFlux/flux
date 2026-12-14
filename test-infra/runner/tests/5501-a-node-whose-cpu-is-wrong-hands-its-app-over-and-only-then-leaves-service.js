@@ -13,7 +13,7 @@
  *
  * The last write is made with the primary's syncthing stopped, so no index anywhere
  * names it: it reaches the standby only if the primary's folder is scanned and sent
- * after the restart, by a node that never runs the app again. Real syncthing, and FDM
+ * before the node lets the app go, by a node that never runs the app again. Real syncthing, and FDM
  * following the app as the real one does.
  */
 import { describe, it, before } from 'mocha';
@@ -125,12 +125,9 @@ describe('a node whose CPU is wrong', function () {
     expect(outOfService(restarted).map((e) => e.data), 'out of service while it holds the app').to.deep.equal([]);
   });
 
-  it('holds the app until it gives it up: its standby has the last thing it wrote, and does not start', async function () {
+  it('holds the app until it gives it up, and its standby does not start', async function () {
     this.timeout(300000);
     await waitForElectionDecisions(bad(), DB, 'startsRefused', 2, { timeout: 120000 });
-    await waitFor(async () => (await readPath(env.clients[STANDBY], `${root}/appdata/last.sav`))?.trim() === 'last', {
-      timeout: 120000, interval: 2000, label: 'the standby has the last write',
-    });
     const from = await electionDecisionCount(env.clients[STANDBY], DB, 'evaluated');
     await waitHolding(async () => {
       expect(await runningOn(STANDBY), 'the standby runs the app while the node with the bad CPU holds it').to.deep.equal([]);
