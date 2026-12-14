@@ -82,7 +82,6 @@ describe('fileSystemManager upload tests', () => {
     './volumeSession': { openVolume: sinon.stub().resolves(sessionStub), SPACE_HEADROOM: 1.05 },
     './volumeExecutor': executorStub,
     '../utils/fileTransfer': { sendFile: sinon.stub().resolves() },
-    archiver: sinon.stub(),
   });
 
   beforeEach(() => {
@@ -313,7 +312,6 @@ describe('fileSystemManager upload tests', () => {
         './volumeSession': volumeSession,
         './volumeExecutor': executorStub,
         '../utils/fileTransfer': { sendFile: sinon.stub().resolves() },
-        archiver: sinon.stub(),
       });
     };
 
@@ -461,7 +459,6 @@ describe('fileSystemManager upload tests', () => {
       './volumeSession': require('../../ZelBack/src/services/appSystem/volumeSession'),
       './volumeExecutor': executorStub,
       '../utils/fileTransfer': { sendFile: sinon.stub().resolves() },
-      archiver: sinon.stub(),
     });
 
     const done = concluded();
