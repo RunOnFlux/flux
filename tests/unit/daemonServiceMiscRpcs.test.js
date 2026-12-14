@@ -294,6 +294,8 @@ describe('daemonServiceMiscRpcs tests', () => {
     });
 
     it('reads fluxd\'s height when asked to, as a poll does', async () => {
+      // The read sets the one after it.
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const listener = sinon.stub();
       const stop = daemonServiceMiscRpcs.onDaemonHeight(listener);
       try {
@@ -305,6 +307,7 @@ describe('daemonServiceMiscRpcs tests', () => {
         expect(daemonServiceMiscRpcs.getCurrentDaemonHeight()).to.equal(123458);
         sinon.assert.calledOnceWithExactly(listener, 123458);
       } finally {
+        clock.restore();
         stop();
         daemonServiceMiscRpcs.setCurrentDaemonHeight(0);
       }
