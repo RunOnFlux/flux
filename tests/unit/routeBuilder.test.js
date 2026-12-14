@@ -350,7 +350,7 @@ describe('routeBuilder', () => {
         reporting.set('env', 'test');
         if (prepare) reporting.use(prepare);
         registerRoutes(reporting, [{
-          method: 'post', path: '/priv', auth: REPORTS, module: handlers, fn: 'privilege',
+          method: 'post', path: '/priv', form: true, auth: REPORTS, module: handlers, fn: 'privilege',
         }]);
         return reporting;
       };
