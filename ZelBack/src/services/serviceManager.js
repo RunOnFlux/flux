@@ -686,6 +686,9 @@ async function startFluxFunctions() {
       specApplied: (appName) => updateRollout.evaluate(appName),
       registryRebuilt: () => globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll()),
     });
+    // An install makes the specification its caller read, and an update that came before the app
+    // was recorded here found nothing to update.
+    appInstaller.setOnInstalled((appName) => updateRollout.evaluate(appName));
     explorerService.getBlockEmitter().on('blocksProcessed', (height) => updateRollout.onBlock(height));
     globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll())
       .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
