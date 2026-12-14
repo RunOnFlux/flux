@@ -1135,6 +1135,41 @@ describe('appStartupManager tests', () => {
       expect(globalStateStub.bootContainerStateSettled).to.equal(true);
     });
 
+    it('removes every app when whether the node is confirmed is not known by boot\'s deadline, holding nothing', async () => {
+      confirmationStub.waitForConfirmationStatus.returns(new Promise(() => {}));
+      confirmationStub.isConfirmed.returns(null);
+      let passDeadline;
+      bootDeadlineStub.whenPassed.returns(new Promise((resolve) => { passDeadline = resolve; }));
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(globalStateStub.bootContainerStateSettled, 'settled before the deadline').to.not.equal(true);
+      passDeadline();
+
+      expect(await boot).to.equal('appsUndecided');
+      await removalsRun();
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      sinon.assert.notCalled(globalStateStub.waitForDbReady);
+      expect(nodeDosStateStub.getStickyDosMessage(), 'the node is held out of service').to.equal(null);
+      expect(globalStateStub.bootContainerStateSettled).to.equal(true);
+    });
+
+    it('leaves its apps to the hold\'s removal when the node is held as the deadline passes, whether it is confirmed not known', async () => {
+      confirmationStub.waitForConfirmationStatus.returns(new Promise(() => {}));
+      let passDeadline;
+      bootDeadlineStub.whenPassed.returns(new Promise((resolve) => { passDeadline = resolve; }));
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      nodeDosStateStub.setStickyDos('boot', 'boot did not meet this node\'s address within 300s of FluxOS\'s start');
+      passDeadline();
+
+      expect(await boot).to.equal('outOfService');
+      sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    });
+
     it('removes every app when the node is not confirmed at boot', async () => {
       confirmationStub.isConfirmed.returns(false);
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });

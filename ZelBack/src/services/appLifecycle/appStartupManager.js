@@ -462,8 +462,9 @@ const DEADLINE_PASSED = Symbol('deadlinePassed');
  * Decide the apps this node runs after boot: remove them all when the node may
  * run none, otherwise wait for fluxd, confirmation, the app database and this
  * node's address and reconcile them, all by boot's deadline (utils/bootDeadline).
- * An app database not ready by then removes every app: their locations lapse
- * before the node could announce them, and the node stays in service. A node an
+ * Whether the chain confirms the node not known by then, or an app database not
+ * ready, removes every app: their locations lapse before the node could announce
+ * them, and the node stays in service. A node an
  * owner holds out of service, at any point of this, is left to the removal the
  * hold starts (nodeStatusMonitor.initialize): boot removes nothing for it and
  * starts nothing.
@@ -489,6 +490,12 @@ async function manageAppsOnBoot(bootContext) {
     const done = await work;
     return isOutOfService() ? OUT_OF_SERVICE : done;
   };
+  // As unlessTakenOut, and DEADLINE_PASSED when boot's deadline falls first: for a wait
+  // on what does not hold the node out of service at the deadline.
+  const byDeadline = (work) => unlessTakenOut(Promise.race([
+    work,
+    bootDeadline.whenPassed().then(() => DEADLINE_PASSED),
+  ]));
   const leaveToItsRemoval = () => {
     log.error(`appStartupManager - Node is out of service (${nodeDosState.getStickyDosMessage()}); its removal unloads the apps, and boot starts none`);
     return 'outOfService';
@@ -531,15 +538,20 @@ async function manageAppsOnBoot(bootContext) {
       }
     }
 
-    // Locations still valid — wait for daemon + sync then reconcile. Each wait ends
-    // when it is met or when boot's deadline holds the node out of service
-    // (utils/bootDeadline).
+    // Locations still valid: wait for fluxd, the confirmation and the app database,
+    // then reconcile. Boot's deadline ends each wait: fluxd not ready holds the node
+    // out of service (utils/bootDeadline), and the others remove the apps.
     if (await unlessTakenOut(globalState.waitForDaemonReady()) === OUT_OF_SERVICE) {
       return decide(leaveToItsRemoval());
     }
 
-    if (await unlessTakenOut(nodeConfirmationService.waitForConfirmationStatus()) === OUT_OF_SERVICE) {
-      return decide(leaveToItsRemoval());
+    // The confirmation is read once the startup steps before it are done, and a step
+    // that keeps failing is run again for as long as it fails (serviceManager).
+    const status = await byDeadline(nodeConfirmationService.waitForConfirmationStatus());
+    if (status === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+    if (status === DEADLINE_PASSED) {
+      log.error('appStartupManager - Whether the chain confirms this node was not known by boot\'s deadline, removing all apps');
+      return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
     }
     if (!nodeConfirmationService.isConfirmed()) {
       log.info('appStartupManager - Node not confirmed, removing all apps');
@@ -557,13 +569,10 @@ async function manageAppsOnBoot(bootContext) {
     // flux-upnpd's and boot waits on nothing of it.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const upnpNode = !upnpd.connection() && upnpService.isUPNP();
-    const ready = await unlessTakenOut(Promise.race([
-      Promise.all([
-        globalState.waitForDbReady(),
-        fluxNetworkHelper.waitForLocalSocketAddress(),
-        upnpNode ? upnpService.whenUPNPReady() : null,
-      ]),
-      bootDeadline.whenPassed().then(() => DEADLINE_PASSED),
+    const ready = await byDeadline(Promise.all([
+      globalState.waitForDbReady(),
+      fluxNetworkHelper.waitForLocalSocketAddress(),
+      upnpNode ? upnpService.whenUPNPReady() : null,
     ]));
     if (ready === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
     if (ready === DEADLINE_PASSED) {
