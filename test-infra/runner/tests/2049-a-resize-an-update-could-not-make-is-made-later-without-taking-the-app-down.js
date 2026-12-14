@@ -26,7 +26,7 @@ import {
 import {
   contentOf, folderVolumeImage, folderVolumeRoot, seedFolderFile,
 } from '../framework/volume-fixture.js';
-import { driveFleetUntil, mineFleetBlock } from '../framework/fleet-chain.js';
+import { mineAsAsked, mineFleetBlock } from '../framework/fleet-chain.js';
 import {
   rolloutComponent, installForRollout, markEvents, untilUpdated,
 } from '../framework/update-rollout.js';
@@ -66,6 +66,8 @@ describe('a resize an update could not make', function () {
   const container = () => getAppContainerId(node(), appName, 'web');
   const events = (name, afterId) => client().getEventBuffer()
     .filter((e) => e.id > afterId && e.event === name && e.data.identifier === identifier).map((e) => e.data);
+
+  const resizeWaitsFor = (afterId) => events('volume:resizeFailed', afterId).at(-1)?.retryAt;
 
   async function update(mutate) {
     const updated = await buildSeedableUpdate(app, (spec) => mutate(spec.compose[0]));
@@ -110,13 +112,13 @@ describe('a resize an update could not make', function () {
     expect(await filesystemGib()).to.equal(2);
     const updated = await container();
 
-    await driveFleetUntil(env, async () => events('volume:resizeFailed', mark).length >= 4, { timeoutMs: UPDATED_MS, label: 'the grow has failed four times' });
+    await mineAsAsked(env, () => events('volume:resizeFailed', mark).length >= 4, { waitingFor: () => resizeWaitsFor(mark), label: 'the grow has failed four times' });
     const waits = events('volume:resizeFailed', mark).map(({ height, retryAt }) => retryAt - height);
     expect(waits.slice(0, 4), 'blocks waited after each').to.deep.equal([1, 2, 4, 8]);
     expect(await container(), 'the app was taken down for a retry').to.equal(updated);
 
     await resizesWork();
-    await driveFleetUntil(env, async () => events('volume:resized', mark).length === 1, { timeoutMs: UPDATED_MS, label: 'the volume is grown' });
+    await mineAsAsked(env, () => events('volume:resized', mark).length === 1, { waitingFor: () => resizeWaitsFor(mark), label: 'the volume is grown' });
     expect(await filesystemGib()).to.equal(3);
     expect(await container(), 'the app was taken down to grow its volume').to.equal(updated);
     expect(await running()).to.equal(true);
@@ -134,7 +136,9 @@ describe('a resize an update could not make', function () {
     const mark = client().getLastEventId();
     await releaseFluxos(node(), { readyTimeoutMs: 180000 });
     await client().waitForEvent('boot:settled', () => true, 180000, { afterId: mark });
-    await driveFleetUntil(env, async () => events('volume:resized', mark).length === 1, { timeoutMs: UPDATED_MS, label: 'the volume is grown after the restart' });
+    // The size is looked at with the first block the restarted node processes at the tip.
+    await mineFleetBlock(env);
+    await mineAsAsked(env, () => events('volume:resized', mark).length === 1, { waitingFor: () => resizeWaitsFor(mark), label: 'the volume is grown after the restart' });
 
     expect(await filesystemGib()).to.equal(4);
     expect(await contentOf(node(), `${root}/${MARKER}`)).to.equal(markerText);

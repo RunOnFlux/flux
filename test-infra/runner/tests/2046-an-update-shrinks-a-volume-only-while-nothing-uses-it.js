@@ -32,9 +32,9 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { mirrorExecutorImage, executorImageReference } from '../framework/registry-helper.js';
 import { execInContainer, getAppContainerId } from '../framework/container.js';
 import { folderVolumeImage, folderVolumeRoot } from '../framework/volume-fixture.js';
-import { driveFleetUntil } from '../framework/fleet-chain.js';
+import { mineAsAsked } from '../framework/fleet-chain.js';
 import {
-  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated,
+  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated, updateWaitsFor,
 } from '../framework/update-rollout.js';
 import { waitFor, waitForOperation } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -163,7 +163,9 @@ describe('an update shrinks a volume only while nothing uses it', function () {
 
     const { updated, mark } = await shrinkTo(3);
     const busy = () => appEvents(env, HOLDER, 'update:retry', appName, mark).filter((d) => d.kind === 'busy' && d.hash === updated.hash);
-    await driveFleetUntil(env, async () => busy().length >= 3, { timeoutMs: UPDATED_MS, label: 'the update found the volume in use three times' });
+    await mineAsAsked(env, () => busy().length >= 3, {
+      waitingFor: () => updateWaitsFor(env, HOLDER, appName, mark), label: 'the update found the volume in use three times',
+    });
 
     expect(await fileOperation(), 'fixture: the file operation ended by itself').to.equal(operation);
     const switches = appEvents(env, HOLDER, 'update:switching', appName, mark);
@@ -187,9 +189,9 @@ describe('an update shrinks a volume only while nothing uses it', function () {
     const { updated, mark } = await shrinkTo(2);
     let refused;
     try {
-      await driveFleetUntil(env, async () => client().getEventBuffer()
+      await mineAsAsked(env, () => client().getEventBuffer()
         .some((e) => e.id > mark[HOLDER] && e.event === 'checkpoint:held' && e.data.name === AFTER_TEARDOWN && e.data.key === appName), {
-        timeoutMs: UPDATED_MS, label: 'the update has the components down',
+        waitingFor: () => updateWaitsFor(env, HOLDER, appName, mark), label: 'the update has the components down',
       });
       refused = await onFile('copyobject', 'refused.bin');
     } finally {
