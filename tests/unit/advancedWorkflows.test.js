@@ -7754,6 +7754,8 @@ describe('advancedWorkflows tests', () => {
       // A volume whose size the update changes takes the new size unless a test says otherwise.
       sinon.stub(volumeService, 'checkResize').resolves({ fits: true, refusal: null });
       sinon.stub(volumeService, 'resizeVolume').resolves('grown');
+      // By the size its image has, as installed, unless a test says otherwise.
+      sinon.stub(volumeService, 'wouldShrink').resolves(false);
     });
 
     afterEach(() => {
@@ -7948,6 +7950,22 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
       });
 
+      it('waits for the file operation running on a volume it shrinks, touching nothing', async () => {
+        volumeService.wouldShrink.withArgs('fluxmyapp', 3).resolves(true);
+        dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 3 });
+        // eslint-disable-next-line global-require
+        const release = require('../../ZelBack/src/services/appSystem/volumeExecutor').acquireSlot('fluxmyapp');
+        try {
+          expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
+        } finally {
+          release();
+        }
+
+        sinon.assert.notCalled(softUninstall);
+        sinon.assert.notCalled(volumeService.resizeVolume);
+        sinon.assert.notCalled(dbHelper.updateOneInDatabase);
+      });
+
       it('declines a resize its volume cannot take, touching nothing', async () => {
         volumeService.checkResize.resolves({ fits: false, refusal: 'the volume of fluxmyapp holds 4.6 GB, more than fits in 3 GB' });
         dbHelper.findOneInDatabase.resolves({ ...v3, hash: 'newhash', hdd: 3 });
@@ -8137,6 +8155,80 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.callOrder(softUninstallComponent, replaceRow, volumeService.resizeVolume);
         sinon.assert.notCalled(appsRuntimeState.setVolumeOwed);
         expect(updated()[0]).to.deep.include({ dropped: ['db'], replaced: ['web'] });
+      });
+
+      describe('a volume it shrinks', () => {
+        const DB = 'fluxdb_myapp';
+        // web mounts db's volume.
+        const reader = { ...web, containerData: '/data|0:/db' };
+        const shrunk = { ...db, hdd: db.hdd - 1 };
+        const identifiers = (stub) => stub.getCalls().map((call) => call.args[1]);
+        let volumeExecutor;
+
+        beforeEach(() => {
+          // eslint-disable-next-line global-require
+          volumeExecutor = require('../../ZelBack/src/services/appSystem/volumeExecutor');
+          volumeService.wouldShrink.withArgs(DB, shrunk.hdd).resolves(true);
+          update(v8([db, reader], 'oldhash'), v8([shrunk, reader], 'newhash'));
+        });
+
+        it('is in use by no component while it shrinks: each that mounts it comes down first and is installed after', async () => {
+          await updateInstalledApps();
+
+          expect(identifiers(softUninstallComponent)).to.deep.equal(['fluxweb_myapp', DB]);
+          sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, DB, shrunk.hdd);
+          expect(softUninstallComponent.lastCall.calledBefore(volumeService.resizeVolume.firstCall)).to.equal(true);
+          expect(volumeService.resizeVolume.firstCall.calledBefore(installApplicationSoft.firstCall)).to.equal(true);
+          expect(updated()[0].replaced).to.deep.equal(['db', 'web']);
+        });
+
+        it('counts the components that mount it among those the switch takes down', async () => {
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready', changed: 2 });
+        });
+
+        it('leaves a component that mounts it running when it grows', async () => {
+          update(v8([db, reader], 'oldhash'), v8([{ ...db, hdd: db.hdd + 1 }, reader], 'newhash'));
+
+          await updateInstalledApps();
+
+          expect(identifiers(softUninstallComponent)).to.deep.equal([DB]);
+          expect(updated()[0].replaced).to.deep.equal(['db']);
+        });
+
+        it('is refused to file operations from before anything is taken down until it has its new size', async () => {
+          const refused = () => {
+            try { volumeExecutor.acquireSlot(DB)(); return false; } catch (error) { return error.kind === 'busy'; }
+          };
+          const seen = [];
+          softUninstallComponent.callsFake(async () => { seen.push(['down', refused()]); });
+          volumeService.resizeVolume.callsFake(async () => { seen.push(['resize', refused()]); return 'shrunk'; });
+          installApplicationSoft.callsFake(async () => { seen.push(['up', refused()]); return true; });
+
+          await updateInstalledApps();
+
+          expect(seen).to.deep.equal([['down', true], ['down', true], ['resize', true], ['up', false], ['up', false]]);
+        });
+
+        it('is let go when the update fails', async () => {
+          softUninstallComponent.rejects(new Error('docker does not answer'));
+
+          await updateInstalledApps();
+
+          volumeExecutor.acquireSlot(DB)();
+        });
+
+        it('waits for the file operation running on it, touching nothing', async () => {
+          const release = volumeExecutor.acquireSlot(DB);
+          try {
+            expect(await advancedWorkflows.applyAppUpdate('myapp')).to.deep.equal({ kind: 'busy' });
+          } finally {
+            release();
+          }
+
+          sinon.assert.notCalled(softUninstallComponent);
+          sinon.assert.notCalled(replaceRow);
+          sinon.assert.notCalled(volumeService.resizeVolume);
+        });
       });
 
       it('installs a component whose volume could not be resized on the volume it has, with what it holds', async () => {
