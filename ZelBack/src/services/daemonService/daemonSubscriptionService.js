@@ -54,9 +54,10 @@ function isTopicAvailable(topic) {
  *
  * `onResync` fires when messages were missed - a sequence gap, or a reconnection
  * across which the publisher sent nothing to this node - and the consumer reads
- * what it follows again from RPC.
+ * what it follows again from RPC. `onDisconnect` fires when the connection to the
+ * publisher drops.
  * @param {string} topic Topic name.
- * @param {{onMessage: function, onResync?: function}} handler Consumer callbacks.
+ * @param {{onMessage: function, onResync?: function, onDisconnect?: function}} handler Consumer callbacks.
  * @returns {void}
  */
 function subscribe(topic, handler) {
@@ -75,6 +76,12 @@ function requestResync(topics, reason) {
   topics.forEach((topic) => {
     fluxEventBus.publish('daemon:resync', { topic, reason });
     (handlers.get(topic) ?? []).forEach((handler) => handler.onResync?.(reason));
+  });
+}
+
+function tellDisconnected(topics) {
+  topics.forEach((topic) => {
+    (handlers.get(topic) ?? []).forEach((handler) => handler.onDisconnect?.());
   });
 }
 
@@ -111,6 +118,7 @@ function start() {
       onConnect: ({ reconnected }) => {
         if (reconnected) requestResync(topics, RESYNC_REASONS.reconnected);
       },
+      onDisconnect: () => tellDisconnected(topics),
     });
     subscriber.start();
     subscribers.push(subscriber);

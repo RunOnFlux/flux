@@ -247,8 +247,8 @@ async function listedSignerVerdict(addresses, signer) {
 }
 
 // How long a move waits for the explorer to record the block that moved its
-// node. The explorer polls fluxd every explorerPollIntervalMs (5 s), so one block
-// time without that block is an explorer not keeping up.
+// node. The explorer processes a block as fluxd's height is read, which is once a
+// block, so one block time without that block is an explorer not keeping up.
 const RECORD_WAIT_MS = 30_000;
 
 /**

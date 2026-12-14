@@ -18,7 +18,7 @@ import {
 import { retireApp, waitForLocationTable } from './reconciler-suite.js';
 import { listAppContainers } from './container.js';
 import {
-  derivedTurnMs, giveUpPassMs, harnessBlockCostMs, loadSharedConfig, PON_SPEED_MULTIPLIER, PRODUCTION_LOCATION_EXPIRIES,
+  derivedTurnMs, giveUpPassMs, harnessBlockCostMs, PON_SPEED_MULTIPLIER, PRODUCTION_LOCATION_EXPIRIES,
 } from './coupled-knobs.js';
 import { turnHoldersOf, nextOwnedTurn, untilOwnedTurnEndsMs } from './handback-turns.js';
 import { advanceHarnessClock, harnessNow } from './harness-clock.js';
@@ -43,8 +43,9 @@ export const PASS_PERIOD_BLOCKS = 2;
 // The give-up pass runs every PASS_PERIOD_BLOCKS times PON_SPEED_MULTIPLIER blocks on a
 // chain past the PoN fork, which every harness chain is.
 export const GIVE_UP_PERIOD_BLOCKS = PASS_PERIOD_BLOCKS * PON_SPEED_MULTIPLIER;
-const SHARED_POLL_MS = loadSharedConfig().fluxapps.explorerPollIntervalMs;
-const PACING_FLEET = { removeFluxAppsPeriod: PASS_PERIOD_BLOCKS, explorerPollIntervalMs: SHARED_POLL_MS };
+// How often these fleets read fluxd's height, and so what each block costs them.
+const HEIGHT_READ_MS = 1000;
+const PACING_FLEET = { removeFluxAppsPeriod: PASS_PERIOD_BLOCKS, daemonInfoIntervalMs: HEIGHT_READ_MS };
 export const PASS_MS = giveUpPassMs(PACING_FLEET, harnessBlockCostMs(PACING_FLEET));
 // The pacing these fleets run on. test-env asserts it on every node of every
 // fleet before boot. The departure interval only paces one node's own
@@ -383,7 +384,7 @@ export async function bootResidentialFleet(hookCtx, { nodes = 5, harnessClock = 
         // scan, leaving the 30s poll as a fallback only.
         //
         // So: shorten the poll here so the suite can see the path at all.
-        daemonInfoIntervalMs: 1000,
+        daemonInfoIntervalMs: HEIGHT_READ_MS,
         // A holder restarted inside a case keeps its app: the harness does not
         // compress a restart. Turns read signed holders, departures are signed
         // removals, and a node announces as it starts, so nothing here waits on a
@@ -391,7 +392,7 @@ export async function bootResidentialFleet(hookCtx, { nodes = 5, harnessClock = 
         ...PRODUCTION_LOCATION_EXPIRIES,
         residentialCheckIntervalMs: 3000,
         // The give-up pass runs every removeFluxAppsPeriod * 4 blocks, and a
-        // block costs one explorerPollIntervalMs. A departure has to be VISIBLE
+        // block costs one daemonInfoIntervalMs. A departure has to be VISIBLE
         // to the other holders within one pass, because one pass is what
         // separates two holders acting. Set from PASS_PERIOD_BLOCKS above.
         removeFluxAppsPeriod: PASS_PERIOD_BLOCKS,
@@ -401,7 +402,7 @@ export async function bootResidentialFleet(hookCtx, { nodes = 5, harnessClock = 
         // only later gives an app up - is the property under test.
         residentialSettleMs: 600000,
         // DERIVED, never written as a literal: the turn has to hold two passes
-        // and the pass is a function of explorerPollIntervalMs. coupled-knobs
+        // and the pass is a function of daemonInfoIntervalMs. coupled-knobs
         // carries the derivation and test-env asserts it on every fleet boot.
         handbackTurnMs: RESIDENTIAL_PACING.handbackTurnMs,
         residentialEvacuationIntervalMs: RESIDENTIAL_PACING.residentialEvacuationIntervalMs,

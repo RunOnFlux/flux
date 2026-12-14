@@ -21,6 +21,7 @@ const benchmarkService = require('../../ZelBack/src/services/benchmarkService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
+const { UNTIL_WOKEN } = require('../../ZelBack/src/services/utils/fluxController');
 const proxyquire = require('proxyquire');
 const { networks, configWith } = require('./fixtures/networkConfig');
 
@@ -393,7 +394,7 @@ describe('explorerService tests', () => {
 
       const result = await explorerService.processBlock(blockHeight);
 
-      expect(result).to.deep.equal({ next: explorerService.Step.block(blockHeight), waitMs: 2 * 60 * 1000 });
+      expect(result).to.deep.equal({ next: explorerService.Step.block(blockHeight), waitMs: UNTIL_WOKEN });
     });
 
     it('should update db if all parameters are passed correctly, block height == 695000', async () => {
@@ -944,12 +945,12 @@ describe('explorerService tests', () => {
         daemonServiceMiscRpcsStub.returns({ data: { synced: true, height: blockHeight } });
       });
 
-      it('is asked for again at the next poll, with nothing written, while fluxd\'s chain does not reach it', async () => {
+      it('is asked for again when fluxd\'s height is next read, with nothing written, while fluxd\'s chain does not reach it', async () => {
         daemonServiceBlockchainRpcsStub.resolves({ status: 'error', data: { code: -8, name: 'RPCError', message: 'Block height out of range' } });
 
         const step = await explorerService.processBlock(blockHeight);
 
-        expect(step).to.deep.equal({ next: explorerService.Step.poll(), waitMs: pollIntervalMs });
+        expect(step).to.deep.equal({ next: explorerService.Step.poll(), waitMs: UNTIL_WOKEN });
         sinon.assert.notCalled(dbStubUpdate);
       });
 
@@ -1488,6 +1489,12 @@ describe('explorerService tests', () => {
 
     const { Step } = explorerService;
     const runStep = (step) => explorerService.runStep(step);
+    // fluxd's height read, as fluxd answers it, and its listeners told.
+    async function heightRead(blocks) {
+      const asked = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: { blocks, headers: blocks } });
+      await daemonServiceMiscRpcs.fluxDaemonBlockchainInfo();
+      asked.restore();
+    }
 
     it('refuses a second start while one runs, and starts again once stopped', async () => {
       // fluxd not synced: the first step only waits
@@ -1523,9 +1530,67 @@ describe('explorerService tests', () => {
         await clock.tickAsync(1);
         expect(explorerService.initiateBlockProcessor(false, false)).to.equal(false);
         daemonServiceMiscRpcs.isDaemonSynced.returns({ data: { synced: true } });
-        await clock.tickAsync(config.fluxapps.explorerSyncRetryMs ?? 120000);
+        await heightRead(200000);
+        await clock.tickAsync(1);
 
         sinon.assert.calledWithMatch(logInfoSpy, 'Deep restoring of database...');
+      } finally {
+        await explorerService.stopBlockProcessor();
+        clock.restore();
+      }
+    });
+
+    it('a height read while a failed recovery waits leaves the wait to run out', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        getBlockCountStub.returns({ status: 'error', data: { message: 'message' } });
+        explorerService.setZelAppSpecsMigrationDone(true);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        findInDatabaseStub.returns({ generalScannedHeight: 1000 });
+        const restores = sinon.stub(dbHelper, 'removeDocumentsFromCollection').rejects(new Error('restore failed'));
+
+        explorerService.initiateBlockProcessor(false, false);
+        for (let tick = 0; tick < 50 && !restores.called; tick += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await clock.tickAsync(1);
+        }
+        sinon.assert.calledOnce(restores);
+
+        for (let block = 1; block <= 20; block += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await heightRead(1000 + block);
+          // eslint-disable-next-line no-await-in-loop
+          await clock.tickAsync(30000);
+        }
+        sinon.assert.calledOnce(restores);
+
+        await clock.tickAsync(config.fluxapps.explorerRecoveryRetryMs - 20 * 30000);
+        sinon.assert.calledTwice(restores);
+      } finally {
+        await explorerService.stopBlockProcessor();
+        clock.restore();
+      }
+    });
+
+    it('a height read wakes the explorer waiting at the tip, which looks for nothing between reads', async () => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        getBlockCountStub.returns({ status: 'success', data: 1000 });
+        explorerService.setZelAppSpecsMigrationDone(true);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        sinon.stub(dbHelper, 'removeDocumentsFromCollection').resolves(true);
+        findInDatabaseStub.returns({ generalScannedHeight: 1000 });
+        daemonServiceMiscRpcs.isDaemonSynced.returns({ data: { synced: true, height: 1000 } });
+
+        explorerService.initiateBlockProcessor(false, false);
+        await clock.tickAsync(1000);
+        const looks = daemonServiceMiscRpcs.isDaemonSynced.callCount;
+        await clock.tickAsync(60 * 60 * 1000);
+        expect(daemonServiceMiscRpcs.isDaemonSynced.callCount, 'the explorer looked for a block by itself').to.equal(looks);
+
+        await heightRead(1000);
+        await clock.tickAsync(1);
+        expect(daemonServiceMiscRpcs.isDaemonSynced.callCount).to.equal(looks + 1);
       } finally {
         await explorerService.stopBlockProcessor();
         clock.restore();

@@ -223,6 +223,10 @@ module.exports = {
       reconnectIntervalMs: 500,
       reconnectMaxIntervalMs: 15000,
       connectTimeoutMs: 3000,
+      // Four blocks with none announced: fluxd is asked for its height. Under half of
+      // the time a height is taken as current for (isDaemonSynced), so a slow stretch
+      // of the chain never reads as a fluxd that is not synced.
+      silenceThresholdMs: 120000,
     },
   },
   minimumFluxBenchAllowedVersion: '6.2.0',
@@ -765,15 +769,12 @@ module.exports = {
       domainShareMs: { enterprise: 1920000, standard: 1920000 },
     },
     spawnDelayMultiplier: 1,
+    // How often fluxd's height is read while fluxd announces no block.
     daemonInfoIntervalMs: 30000,
-    // NOT how often the chain is asked. pollForNewBlocks reads a height cached
-    // by daemonServiceMiscRpcs and refreshed on the daemonInfoIntervalMs timer
-    // above, so this is the rate at which the node works THROUGH blocks once it
-    // knows it is behind. Its share of that refresh window - 5000/30000, 16.7% -
-    // is what decides whether a block is still the tip when it is processed,
-    // and everything hung off block processing inherits that.
+    // How long the explorer waits before it goes on after a step that failed.
     explorerPollIntervalMs: 5000,
-    explorerSyncRetryMs: 120000,
+    // How long after a recovery that failed the explorer runs it again.
+    explorerRecoveryRetryMs: 900000,
     explorerDeepRestoreBlocks: 100,
     syncTimeoutMs: 120000,
     hashSyncMaxRetries: 3,

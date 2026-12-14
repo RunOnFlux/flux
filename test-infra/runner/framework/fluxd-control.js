@@ -132,6 +132,17 @@ export async function dropZmqMessages(topic, count = 1) {
 }
 
 /**
+ * Whether fluxd sends nothing on `topic`, which it goes on counting: it looks to a
+ * subscriber as a fluxd that stopped announcing, or that never publishes a topic it
+ * is set to.
+ * @param {string} topic
+ * @param {boolean} [muted]
+ */
+export async function muteZmqTopic(topic, muted = true) {
+  return post('/zmq/mute', { topic, muted });
+}
+
+/**
  * Closes fluxd's publisher and binds it again with its sequences from zero, as a
  * fluxd restart looks to a subscriber.
  */

@@ -15,8 +15,10 @@ let topic = null;
 /**
  * Reads fluxd's height as soon as fluxd announces a block, so every node reads a
  * block when it connects rather than at its own next poll. The read goes to the
- * height listeners, which the explorer's block processor is one of. A fluxd that
- * announces no block leaves the height to its poll.
+ * height listeners, which the explorer's block processor is one of. The height is
+ * read too when the connection to fluxd's publisher drops, which is how a fluxd
+ * that stopped is noticed before its next block is missed. A fluxd that announces
+ * no block leaves the height to its poll.
  * @returns {string|null} The topic followed, or null when fluxd announces no block.
  */
 function start() {
@@ -30,8 +32,9 @@ function start() {
   }
 
   daemonSubscriptionService.subscribe(topic, {
-    onMessage: () => daemonServiceMiscRpcs.refreshDaemonHeight(),
+    onMessage: () => daemonServiceMiscRpcs.refreshDaemonHeight({ announced: true }),
     onResync: () => daemonServiceMiscRpcs.refreshDaemonHeight(),
+    onDisconnect: () => daemonServiceMiscRpcs.refreshDaemonHeight(),
   });
   log.info(`blockNotifications - fluxd's height is read on each ${topic}`);
   return topic;

@@ -5,9 +5,9 @@
 // faster - it inverts, and the suite that was written to prove it goes green
 // while proving the opposite.
 //
-// The give-up pass is a function of explorerPollIntervalMs - a block costs one
-// poll - so a knob written against "the pass" as a literal stops tracking it the
-// moment the poll moves.
+// The give-up pass is a function of daemonInfoIntervalMs - a block is processed
+// when the node next reads fluxd's height - so a knob written against "the pass"
+// as a literal stops tracking it the moment that interval moves.
 //
 // So the numbers below are derived from production's ratios and checked at
 // fleet boot, for every suite, against whatever that suite overrode.
@@ -178,21 +178,13 @@ export const BOOT_DRIFT_MS = 16000;
 // ratio - named anyway, because the pass interval is not readable without it.
 export const PON_SPEED_MULTIPLIER = 4;
 
-// A block costs at least one poll, and in practice more: processing, the
-// database write and the maintenance hung off it all land between polls.
-// Measured on cindy 2026-08-20 at explorerPollIntervalMs 833 - modelled pass
-// 13.3s, observed 15.9s over nine consecutive give-up passes. Applied so the
-// model is not optimistic, because optimism here derives a step that is too
-// SHORT, which is the direction that loses the property.
-export const BLOCK_COST_OVERHEAD = 1.2;
-
 /**
  * How long between two runs of the give-up pass.
  *
  * The pass runs every removeFluxAppsPeriod * PON_SPEED_MULTIPLIER blocks. What a
  * block COSTS is the only part that differs between production and the harness:
  * production waits out a real 30s block, the harness drives its own and pays one
- * explorer poll for each.
+ * read of fluxd's height for each.
  * @param {{removeFluxAppsPeriod: number}} fluxapps Effective app config.
  * @param {number} blockCostMs What one block costs to reach and process.
  * @returns {number} Milliseconds between passes.
@@ -201,9 +193,12 @@ export function giveUpPassMs(fluxapps, blockCostMs) {
   return fluxapps.removeFluxAppsPeriod * PON_SPEED_MULTIPLIER * blockCostMs;
 }
 
-/** What one block costs the harness: a poll, plus what processing adds. */
+/**
+ * What one block costs the harness: the node learns of it at its next read of
+ * fluxd's height and processes it there, inside the interval to the one after.
+ */
 export function harnessBlockCostMs(fluxapps) {
-  return fluxapps.explorerPollIntervalMs * BLOCK_COST_OVERHEAD;
+  return fluxapps.daemonInfoIntervalMs;
 }
 
 /**
@@ -252,7 +247,7 @@ export function announcementLeftAtRenewalMs(locationTtlS) {
 /**
  * The handback turn a suite should use, derived rather than chosen: production's
  * passes per turn at this fleet's pass.
- * @param {{removeFluxAppsPeriod: number, explorerPollIntervalMs: number}} fluxapps
+ * @param {{removeFluxAppsPeriod: number, daemonInfoIntervalMs: number}} fluxapps
  * @returns {number} handbackTurnMs, in milliseconds.
  */
 export function derivedTurnMs(fluxapps) {
@@ -286,7 +281,7 @@ export function assertTurnPacing(fluxapps) {
       'coupled-knobs: handbackTurnMs holds too few give-up passes.\n'
       + `  pass    ${Math.round(pass)}ms  (removeFluxAppsPeriod ${fluxapps.removeFluxAppsPeriod}`
       + ` x ${PON_SPEED_MULTIPLIER} blocks, each costing ${Math.round(blockCost)}ms`
-      + ` at explorerPollIntervalMs ${fluxapps.explorerPollIntervalMs})\n`
+      + ` at daemonInfoIntervalMs ${fluxapps.daemonInfoIntervalMs})\n`
       + `  turn    ${turn}ms  -> ${(turn / pass).toFixed(2)} passes\n`
       + `  needed  ${Math.round(pass * required)}ms  -> production's ${required.toFixed(2)} passes\n`
       + '  A holder acts only on the second pass of its turn. Use derivedTurnMs(fluxapps).',

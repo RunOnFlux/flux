@@ -5,7 +5,7 @@ const { expect } = chai;
 
 const sinon = require('sinon');
 
-const { FluxController } = require('../../ZelBack/src/services/utils/fluxController');
+const { FluxController, UNTIL_WOKEN } = require('../../ZelBack/src/services/utils/fluxController');
 
 describe('fluxController tests', () => {
   beforeEach(async () => { });
@@ -415,41 +415,86 @@ describe('fluxController tests', () => {
       clock.restore();
     });
 
-    it('runs the next iteration at once instead of after its wait', async () => {
+    // A loop whose iterations ask for the given waits in turn, the last of them from
+    // then on; the first iteration lasts until release() when `held`.
+    function loopWaiting(waits, { held = false } = {}) {
       const fc = new FluxController();
-      let runs = 0;
-      fc.startLoop(async () => { runs += 1; return 60_000; });
-      await clock.tickAsync(0);
-      expect(runs).to.equal(1);
+      const loop = { fc, runs: 0, release: () => {} };
+      fc.startLoop(async () => {
+        loop.runs += 1;
+        if (held && loop.runs === 1) await new Promise((resolve) => { loop.release = resolve; });
+        return waits[Math.min(loop.runs, waits.length) - 1];
+      });
+      return loop;
+    }
 
-      fc.wake();
-      await clock.tickAsync(0);
+    it('ends a wait that is for it, once, however often it is called', async () => {
+      const loop = loopWaiting([UNTIL_WOKEN]);
+      await clock.tickAsync(24 * 60 * 60 * 1000);
+      expect(loop.runs, 'a loop waiting to be woken ran by itself').to.equal(1);
 
-      expect(runs).to.equal(2);
-      await clock.tickAsync(59_999);
-      expect(runs).to.equal(2);
-      await clock.tickAsync(1);
-      expect(runs).to.equal(3);
-      await fc.abort();
+      loop.fc.wake();
+      loop.fc.wake();
+      await clock.tickAsync(60_000);
+
+      expect(loop.runs).to.equal(2);
+      await loop.fc.abort();
     });
 
-    it('called while an iteration runs, makes the wait after it nothing', async () => {
-      const fc = new FluxController();
+    it('leaves a timed wait to run out', async () => {
+      const loop = loopWaiting([60_000, UNTIL_WOKEN]);
+      await clock.tickAsync(0);
+
+      loop.fc.wake();
+      await clock.tickAsync(59_999);
+      expect(loop.runs).to.equal(1);
+      await clock.tickAsync(1);
+      expect(loop.runs).to.equal(2);
+
+      // The wake was for a wait that had ended before this one began.
+      await clock.tickAsync(60_000);
+      expect(loop.runs).to.equal(2);
+      await loop.fc.abort();
+    });
+
+    it('called while an iteration runs, ends the wait for it that follows', async () => {
+      const loop = loopWaiting([UNTIL_WOKEN], { held: true });
+      await clock.tickAsync(0);
+
+      loop.fc.wake();
+      loop.release();
+      await clock.tickAsync(0);
+
+      expect(loop.runs).to.equal(2);
+      await loop.fc.abort();
+    });
+
+    it('called while an iteration runs, leaves the timed wait that follows to run out', async () => {
+      const loop = loopWaiting([60_000], { held: true });
+      await clock.tickAsync(0);
+
+      loop.fc.wake();
+      loop.release();
+      await clock.tickAsync(59_999);
+
+      expect(loop.runs).to.equal(1);
+      await loop.fc.abort();
+    });
+
+    it('does not start again a loop stopped while it waited', async () => {
+      const loop = loopWaiting([UNTIL_WOKEN]);
+      await clock.tickAsync(0);
+      await loop.fc.abort();
+
       let runs = 0;
-      let release;
-      fc.startLoop(async () => {
-        runs += 1;
-        if (runs === 1) await new Promise((resolve) => { release = resolve; });
-        return 60_000;
-      });
+      loop.fc.startLoop(async () => { runs += 1; return UNTIL_WOKEN; });
+      await clock.tickAsync(0);
+      loop.fc.wake();
       await clock.tickAsync(0);
 
-      fc.wake();
-      release();
-      await clock.tickAsync(0);
-
+      expect(loop.runs).to.equal(1);
       expect(runs).to.equal(2);
-      await fc.abort();
+      await loop.fc.abort();
     });
 
     it('does nothing to a loop that is not running', async () => {

@@ -409,14 +409,15 @@ describe('daemonServiceMiscRpcs tests', () => {
   });
 
   describe('daemonBlockchainInfoService', () => {
-    const interval = config.fluxapps.daemonInfoIntervalMs ?? 30000;
+    const interval = config.fluxapps.daemonInfoIntervalMs;
+    const silence = config.daemon.subscriptions.silenceThresholdMs;
     const answered = { status: 'success', data: { blocks: 100, headers: 100 } };
     const unanswered = { status: 'error', data: { message: 'Connection refused' } };
     let clock;
     let executeCall;
 
     beforeEach(() => {
-      clock = sinon.useFakeTimers({ toFake: ['setTimeout'] });
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       executeCall = sinon.stub(daemonServiceUtils, 'executeCall');
       sinon.stub(log, 'info');
       sinon.stub(log, 'error');
@@ -478,6 +479,94 @@ describe('daemonServiceMiscRpcs tests', () => {
       } finally {
         stop();
       }
+    });
+
+    it('reads once each interval while no block is announced, however often it is started', async () => {
+      executeCall.resolves(answered);
+      await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+      await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+      executeCall.resetHistory();
+
+      await clock.tickAsync(3 * interval);
+
+      sinon.assert.callCount(executeCall, 3);
+    });
+
+    it('reads for each announced block and at no other time while they keep coming', async () => {
+      executeCall.resolves(answered);
+      await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+      executeCall.resetHistory();
+
+      for (let block = 0; block < 5; block += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await daemonServiceMiscRpcs.refreshDaemonHeight({ announced: true });
+        // eslint-disable-next-line no-await-in-loop
+        await clock.tickAsync(silence - 1);
+      }
+
+      sinon.assert.callCount(executeCall, 5);
+    });
+
+    it('reads once the silence after an announced block is over, then each interval', async () => {
+      executeCall.resolves(answered);
+      await daemonServiceMiscRpcs.refreshDaemonHeight({ announced: true });
+      executeCall.resetHistory();
+
+      await clock.tickAsync(silence - 1);
+      sinon.assert.notCalled(executeCall);
+      await clock.tickAsync(1);
+      sinon.assert.calledOnce(executeCall);
+      await clock.tickAsync(interval);
+      sinon.assert.calledTwice(executeCall);
+    });
+
+    it('reads again after the interval when fluxd did not answer the read for an announced block', async () => {
+      executeCall.resolves(unanswered);
+      await daemonServiceMiscRpcs.refreshDaemonHeight({ announced: true });
+      executeCall.resetHistory();
+
+      await clock.tickAsync(interval);
+
+      sinon.assert.calledOnce(executeCall);
+    });
+
+    it('keeps fluxd synced through any length of time without a block', async () => {
+      executeCall.resolves(answered);
+      daemonServiceMiscRpcs.setCurrentDaemonHeader(100);
+      await daemonServiceMiscRpcs.refreshDaemonHeight({ announced: true });
+
+      const seen = new Set();
+      for (let elapsed = 0; elapsed < 30 * 60 * 1000; elapsed += 1000) {
+        // eslint-disable-next-line no-await-in-loop
+        await clock.tickAsync(1000);
+        seen.add(daemonServiceMiscRpcs.isDaemonSynced().data.synced);
+      }
+
+      expect([...seen]).to.deep.equal([true]);
+    });
+
+    it('runs one read after the one under way for everything asked for during it', async () => {
+      const answers = [];
+      executeCall.callsFake(() => new Promise((resolve) => { answers.push(() => resolve(answered)); }));
+      const settled = [];
+      const asked = [
+        daemonServiceMiscRpcs.refreshDaemonHeight(),
+        daemonServiceMiscRpcs.refreshDaemonHeight({ announced: true }),
+        daemonServiceMiscRpcs.refreshDaemonHeight(),
+      ].map((read) => read.then(() => settled.push(true)));
+      await clock.tickAsync(0);
+      sinon.assert.calledOnce(executeCall);
+
+      answers[0]();
+      await clock.tickAsync(0);
+      sinon.assert.calledTwice(executeCall);
+      expect(settled, 'a read asked for resolved before it ran').to.have.length(0);
+      answers[1]();
+      await Promise.all(asked);
+
+      // A block was announced among them, so the next read is the silence away.
+      await clock.tickAsync(silence - 1);
+      sinon.assert.calledTwice(executeCall);
     });
   });
 

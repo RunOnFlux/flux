@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getSubnetConfig } from './subnet-config.js';
-import { loadSharedConfig } from './coupled-knobs.js';
 import { nodeKey } from './keys.js';
 
 const deterministicList = JSON.parse(readFileSync(
@@ -76,6 +75,10 @@ export async function advanceBlocks(count) {
   }
 }
 
+// The least time between two blocks driveUntil makes, for a node that is told of
+// each block and so is never the one waited for.
+const BLOCK_SPACING_MS = 833;
+
 /**
  * Drive the chain until a condition holds, at a stated RATE, up to a stated
  * deadline.
@@ -94,16 +97,16 @@ export async function advanceBlocks(count) {
  * And these waits are WALL-CLOCK. A node's queue ticket is real time, so a
  * budget counted in blocks means nothing: the deadline is therefore in
  * milliseconds. The chain's actual rate is not this function's to set - a block
- * is not processed until the node's next explorer poll, so
- * `explorerPollIntervalMs` is the floor, and that floor is what fixes how long a
+ * is not processed until the node next reads fluxd's height, so
+ * `daemonInfoIntervalMs` is the floor, and that floor is what fixes how long a
  * give-up pass takes in wall-clock, which is what the queue step has to outlast.
  * Changing one without the other is what quietly deletes the ordering those
  * tests exist to check.
  *
- * THE RATE IS THE NODE'S POLL, not something faster. Driving four blocks per
- * poll produces four times the work for the same pass cadence: a height only
- * counts when it lands as the tip, tips arrive one per poll, and the pass comes
- * every `removeFluxAppsPeriod x N` polls whatever rate this drives at. The extra
+ * THE RATE IS THE NODE'S READ, not something faster. Driving four blocks per
+ * read produces four times the work for the same pass cadence: a height only
+ * counts when it lands as the tip, tips arrive one per read, and the pass comes
+ * every `removeFluxAppsPeriod x N` reads whatever rate this drives at. The extra
  * blocks are pure load. At 200ms one suite drove about a thousand blocks per
  * wait, held a runner slot for the full 1800s wall clock and starved the box:
  * two unrelated suites ran 3-4x slower in the same gate and hit that wall
@@ -152,7 +155,7 @@ export async function driveUntil(node, condition, {
     throw new Error('driveUntil: exactly one of `blocks` or `timeoutMs` is required');
   }
   const nodes = Array.isArray(node) ? node : [node];
-  const interval = blockIntervalMs ?? loadSharedConfig().fluxapps.explorerPollIntervalMs;
+  const interval = blockIntervalMs ?? BLOCK_SPACING_MS;
   const deadline = budgetedInBlocks ? Infinity : Date.now() + timeoutMs;
   let blocks = 0;
   while (budgetedInBlocks ? blocks < blockBudget : Date.now() < deadline) {

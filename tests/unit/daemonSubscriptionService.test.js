@@ -110,6 +110,22 @@ describe('daemonSubscriptionService tests', () => {
     sinon.assert.calledOnceWithExactly(onResync, service.RESYNC_REASONS.reconnected);
   });
 
+  it('tells every consumer on a socket when its connection drops, and no other', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    published.set('zmqpubhashblockheight', 'tcp://127.0.0.1:16124');
+    const dropped = sinon.spy();
+    const other = sinon.spy();
+    service.subscribe('hashblock', { onMessage: () => {}, onDisconnect: dropped });
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.subscribe('hashblockheight', { onMessage: () => {}, onDisconnect: other });
+    service.start();
+
+    created[0].options.onDisconnect();
+
+    sinon.assert.calledOnce(dropped);
+    sinon.assert.notCalled(other);
+  });
+
   it('refuses a topic it has no decoder for, and a consumer with no message handler', () => {
     expect(() => service.subscribe('rawtx', { onMessage: () => {} })).to.throw('Unknown topic rawtx');
     expect(() => service.subscribe('hashblock', {})).to.throw('Topic hashblock needs an onMessage handler');

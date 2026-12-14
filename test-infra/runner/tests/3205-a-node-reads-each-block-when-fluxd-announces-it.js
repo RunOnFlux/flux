@@ -8,9 +8,9 @@
  * A block that comes inside the node list's fetch interval is read when the interval
  * ends, once for every block inside it, for the newest.
  *
- * Every node polls fluxd's height, and its explorer polls that height, once every
- * POLL_MS, so a block read inside READ_MS of being made was read because it was
- * announced. Node 1 is told fluxd publishes both block topics, node 2 hashblock
+ * A node reads fluxd's height unasked only once in POLL_MS, and the explorer looks
+ * for a block only when that height is read, so a block read inside READ_MS of being
+ * made was read because it was announced. Node 1 is told fluxd publishes both block topics, node 2 hashblock
  * only, node 0 neither. The property is each node's alone, so the fleet does not
  * peer.
  *
@@ -65,7 +65,10 @@ describe('a node reads each block when fluxd announces it', function () {
       awaitPolicy: false,
       credentialNodes: [POLLING, HEIGHT_TOPIC, HASH_TOPIC],
       zmqTopics: { [HEIGHT_TOPIC]: ['hashblock', 'hashblockheight'], [HASH_TOPIC]: ['hashblock'] },
-      configOverrides: { fluxapps: { daemonInfoIntervalMs: POLL_MS, explorerPollIntervalMs: POLL_MS } },
+      configOverrides: {
+        daemon: { subscriptions: { silenceThresholdMs: POLL_MS } },
+        fluxapps: { daemonInfoIntervalMs: POLL_MS },
+      },
     });
     // Each node has read fluxd's height once, at boot, before it subscribes.
     await Promise.all([POLLING, HEIGHT_TOPIC, HASH_TOPIC].map((i) => node(i).waitForEvent('daemon:polled', () => true, 300000)));
@@ -96,8 +99,8 @@ describe('a node reads each block when fluxd announces it', function () {
   it('processes the block it read, and reads the node list after it', async function () {
     this.timeout(60000);
     // An explorer catching up after boot processes block after block without a
-    // wait. Once the list is read for the chain's tip it has processed every block
-    // and waits its poll, so only the read of the next block can wake it.
+    // wait. Once the list is read for the chain's tip it has processed every block,
+    // so only the read of the next one can wake it.
     const { currentHeight: tip } = await getState();
     await node(HEIGHT_TOPIC).waitForEvent('networkstate:updated', (d) => d.blockHeight === tip, READ_MS + LIST_FETCH_INTERVAL_MS);
     const mark = node(HEIGHT_TOPIC).getLastEventId();

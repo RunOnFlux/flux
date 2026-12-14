@@ -45,15 +45,24 @@ describe('blockNotifications tests', () => {
     expect(subscriptions).to.have.length(0);
   });
 
-  it('reads fluxd\'s height on each block it announces, and after missing any', () => {
+  it('reads fluxd\'s height on each block it announces, as one that was announced', () => {
     available = new Set(['hashblock']);
     blockNotifications.start();
-    const [{ handler }] = subscriptions;
 
-    handler.onMessage({ hash: 'ab' }, 1);
-    handler.onResync('message_gap');
+    subscriptions[0].handler.onMessage({ hash: 'ab' }, 1);
 
-    sinon.assert.calledTwice(daemonServiceMiscRpcs.refreshDaemonHeight);
+    sinon.assert.calledOnceWithExactly(daemonServiceMiscRpcs.refreshDaemonHeight, { announced: true });
+  });
+
+  ['onResync', 'onDisconnect'].forEach((told) => {
+    it(`reads fluxd's height ${told}, as one no block announced`, () => {
+      available = new Set(['hashblock']);
+      blockNotifications.start();
+
+      subscriptions[0].handler[told]('message_gap');
+
+      sinon.assert.calledOnceWithExactly(daemonServiceMiscRpcs.refreshDaemonHeight);
+    });
   });
 
   it('subscribes once however often it is started', () => {

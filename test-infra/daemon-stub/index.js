@@ -1126,6 +1126,7 @@ const ZMQ_TOPICS = ['hashblock', 'hashblockheight'];
 let publisher = null;
 const nextSequence = new Map();
 const zmqTopicsByNode = new Map();
+const mutedTopics = new Set();
 // Sends are chained so a node reads blocks in the order they were made.
 let sendChain = Promise.resolve();
 
@@ -1144,6 +1145,7 @@ function publish(topic, payload) {
   if (!publisher) return;
   const seq = nextSequence.get(topic) ?? 0;
   nextSequence.set(topic, seq + 1);
+  if (mutedTopics.has(topic)) return;
   const frames = [Buffer.from(topic, 'utf8'), payload, sequenceFrame(seq)];
   sendChain = sendChain
     .then(() => publisher.send(frames))
@@ -1943,6 +1945,16 @@ control.post('/zmq/drop', (req, res) => {
   if (!ZMQ_TOPICS.includes(topic)) return res.status(400).json({ error: `topic must be one of ${ZMQ_TOPICS.join(', ')}` });
   nextSequence.set(topic, (nextSequence.get(topic) ?? 0) + Number(count));
   return res.json({ topic, nextSequence: nextSequence.get(topic) });
+});
+
+// While a topic is muted its messages are counted and not sent: { topic, muted }. A
+// fluxd that stops announcing, or never publishes a topic it is set to.
+control.post('/zmq/mute', (req, res) => {
+  const { topic, muted = true } = req.body || {};
+  if (!ZMQ_TOPICS.includes(topic)) return res.status(400).json({ error: `topic must be one of ${ZMQ_TOPICS.join(', ')}` });
+  if (muted) mutedTopics.add(topic);
+  else mutedTopics.delete(topic);
+  return res.json({ muted: [...mutedTopics] });
 });
 
 // Closes and binds the publisher again, its sequences from zero: a fluxd restart

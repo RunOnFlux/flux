@@ -7,9 +7,9 @@ const fluxEventBus = require('../utils/fluxEventBus');
 let currentDaemonHeight = 0;
 let currentDaemonHeader = config.daemon.initialHeaderFloor;
 let lastSuccessfulRpcCall = null; // Track last successful getBlockchainInfo call
-// Called with the daemon's height after each poll that reads it.
+// Called with the daemon's height each time it is read.
 const heightListeners = new Set();
-// Called when the daemon answers a poll after one it did not answer.
+// Called when the daemon answers a read after one it did not answer.
 const recoveredListeners = new Set();
 // The identity upgrade as fluxd last reported it: {activationHeight, active}, or
 // null where fluxd reports none, as every fluxd before the identity release.
@@ -96,10 +96,10 @@ async function fluxDaemonBlockchainInfo() {
 let daemonReachable = null;
 
 /**
- * Reads fluxd's height and headers now, and tells the height listeners.
- * @returns {Promise<void>}
+ * Reads fluxd's height and headers, and tells the height listeners.
+ * @returns {Promise<boolean>} Whether fluxd answered.
  */
-async function refreshDaemonHeight() {
+async function readDaemonHeight() {
   const succeeded = await fluxDaemonBlockchainInfo();
   if (daemonReachable !== succeeded) {
     const recovered = daemonReachable === false;
@@ -111,26 +111,63 @@ async function refreshDaemonHeight() {
       });
     }
   }
+  return succeeded;
 }
 
-/**
- * Reads fluxd's height now and every daemonInfoIntervalMs. A block fluxd announces
- * is read when it is announced (blockNotifications); this keeps the headers current
- * and covers a fluxd that announces nothing.
- */
-async function daemonBlockchainInfoService() {
-  await refreshDaemonHeight();
-  function scheduleNext() {
-    setTimeout(async () => {
-      await refreshDaemonHeight();
-      scheduleNext();
-    }, config.fluxapps.daemonInfoIntervalMs ?? 30000);
+// The read that comes when nothing asks for one sooner. Every read sets it again.
+let nextHeightRead = null;
+// The run of reads under way, and what has been asked for since its last one began.
+let heightReads = null;
+let heightReadAsked = null;
+
+async function runHeightReads() {
+  let nextReadMs;
+  while (heightReadAsked) {
+    const { announced } = heightReadAsked;
+    heightReadAsked = null;
+    // eslint-disable-next-line no-await-in-loop
+    const succeeded = await readDaemonHeight();
+    nextReadMs = announced && succeeded
+      ? config.daemon.subscriptions.silenceThresholdMs
+      : config.fluxapps.daemonInfoIntervalMs;
   }
-  scheduleNext();
+  heightReads = null;
+  nextHeightRead = setTimeout(refreshDaemonHeight, nextReadMs);
 }
 
 /**
- * Calls `listener` with the daemon's height after each poll that reads it.
+ * Reads fluxd's height now, and again when nothing has asked for a read in a
+ * while: silenceThresholdMs after a read that an announced block asked for, since
+ * the next announcement is due well before it, and daemonInfoIntervalMs after any
+ * other. fluxd announces nothing while it first syncs, and a fluxd without the
+ * topic never does, so only a block that was announced is taken as a sign that
+ * the next one will be.
+ *
+ * Reads do not overlap: one asked for during another runs once after it, however
+ * many ask.
+ * @param {{announced?: boolean}} [options] announced: fluxd announced a block.
+ * @returns {Promise<void>} Resolves once the height has been read.
+ */
+function refreshDaemonHeight({ announced = false } = {}) {
+  heightReadAsked = { announced: announced || heightReadAsked?.announced === true };
+  if (!heightReads) {
+    clearTimeout(nextHeightRead);
+    heightReads = runHeightReads();
+  }
+  return heightReads;
+}
+
+/**
+ * Starts reading fluxd's height, which goes on for the life of the process. A
+ * further call is one more read: there is never a second timer.
+ * @returns {Promise<void>} Resolves once the height has been read.
+ */
+function daemonBlockchainInfoService() {
+  return refreshDaemonHeight();
+}
+
+/**
+ * Calls `listener` with the daemon's height each time it is read.
  * @param {function(number): (void|Promise<void>)} listener
  * @returns {function(): void} Stops the calls.
  */
@@ -140,7 +177,7 @@ function onDaemonHeight(listener) {
 }
 
 /**
- * Calls `listener` when the daemon answers a poll after one it did not answer.
+ * Calls `listener` when the daemon answers a read after one it did not answer.
  * @param {function(): (void|Promise<void>)} listener
  * @returns {function(): void} Stops the calls.
  */
