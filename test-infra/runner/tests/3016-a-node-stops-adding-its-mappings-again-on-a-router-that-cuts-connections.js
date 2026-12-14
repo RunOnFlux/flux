@@ -9,6 +9,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { crashFluxos, releaseFluxos, setNodeApiPort } from '../framework/container.js';
 import { bootAndPeer, seedAndInstall } from '../framework/reconciler-suite.js';
 import { enableUpnpGateway, forgetUpnpMapping, upnpGatewayState } from '../framework/external-http-control.js';
+import { PARTITION_PEERS, cutWatchFor } from '../framework/coupled-knobs.js';
 import { hold, releaseAll } from '../framework/packet-hold.js';
 import { followRouterCuts } from '../framework/router-cuts.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
@@ -74,7 +75,11 @@ describe('a router that cuts connections when a mapping is added again', functio
     env = await createTestEnv({
       hookCtx: this,
       nodes: 6,
-      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, upnp: { renewalTestLeaseS: 30 } },
+      configOverrides: {
+        system: { bootDeadlineMs: BOOT_DEADLINE_MS },
+        peers: PARTITION_PEERS,
+        upnp: { renewalTestLeaseS: 30, cutWatch: cutWatchFor(PARTITION_PEERS) },
+      },
     });
     await bootAndPeer(env);
     await pushImage(appName, 'v1');

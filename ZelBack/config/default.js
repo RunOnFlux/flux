@@ -195,6 +195,8 @@ module.exports = {
     // mapping is added again (routerCuts, utils/cutJudgement): its peers are pinged every
     // pingEveryMs for listenMs either side of its api port's refresh. Measured on eleven
     // healthy routers, an inbound connection was never quiet for longer than 7.2 s.
+    // listenMs is shorter than peers.wsPingIntervalMs x peers.wsMaxMissedPongs: a peer
+    // silent for that long is closed, and a closed one is not judged.
     cutWatch: {
       listenMs: 30 * 1000,
       pingEveryMs: 5 * 1000,

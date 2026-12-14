@@ -2,6 +2,7 @@ const { expect } = require('chai');
 const { EventEmitter } = require('node:events');
 const sinon = require('sinon');
 const WebSocket = require('ws');
+const production = require('../../ZelBack/config/default');
 const upnpMappingRecord = require('../../ZelBack/src/services/upnpMappingRecord');
 const routerCuts = require('../../ZelBack/src/services/routerCuts');
 const { FluxPeerSocket, PEER_SOURCE } = require('../../ZelBack/src/services/utils/FluxPeerSocket');
@@ -103,6 +104,11 @@ describe('routerCuts tests', () => {
       await routerCuts.behind(OTHER);
       expect(routerCuts.cutsConnections()).to.equal(true);
     });
+  });
+
+  it('judges a silent peer before it is closed for its silence, as production is configured', () => {
+    const { peers, upnp } = production;
+    expect(upnp.cutWatch.listenMs + upnp.cutWatch.pingEveryMs).to.be.below(peers.wsPingIntervalMs * peers.wsMaxMissedPongs);
   });
 
   describe('watching a refresh', () => {
