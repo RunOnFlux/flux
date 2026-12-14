@@ -98,10 +98,12 @@ describe('a node that keeps going out of service is held out longer each time', 
     const { mappings } = await upnpGatewayState(nodeIp);
     const from = await failedPasses(node());
     await setUpnpCapacity(nodeIp, mappings.filter((m) => !isTestMapping(m)).length);
-    await outOfServiceAfter(node(), UPNP_DOS, {
+    // from a third episode the recurrence's hold takes the router's message's place at once
+    const wentOut = () => node().getEventBuffer().some((e) => e.event === 'dos:changed' && e.id > mark
+      && e.data.dosState >= DOS_THRESHOLD && e.data.dosMessage === UPNP_DOS);
+    await outOfServiceAfter(node(), wentOut, {
       passes: PASSES_TO_DOS, from, stuckMs: STUCK_MS, label: 'the node out of service for its router',
     });
-    await node().waitForEvent('dos:changed', (d) => d.dosState >= DOS_THRESHOLD && d.dosMessage === UPNP_DOS, 30000, { afterId: mark });
     const { data } = await node().waitForEvent('dosRecurrence:changed', (d) => d.episodeHeights.length === before + 1, 30000, { afterId: mark });
     return data;
   }

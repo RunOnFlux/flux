@@ -25,18 +25,20 @@ export async function testedPasses(client) {
 }
 
 /**
- * Resolves once the port check has the node out of service for `message`, and fails once
- * `passes` have counted since `from` with the node still in service.
+ * Resolves once the port check has the node out of service, and fails once `passes` have counted
+ * since `from` with the node still in service.
  * @param {object} client
- * @param {string} message the DOS message expected
+ * @param {string|function(): boolean} reached the DOS message the node then holds; or whether it
+ *   was out of service, for a message another hold may replace at once
  * @param {{passes: number, from: number, stuckMs: number, label: string}} opts passes: how many
  *   the threshold takes; from: failedPasses before what makes them fail; stuckMs: the longest
  *   the check may go without one counting
  * @returns {Promise<void>}
  */
-export async function outOfServiceAfter(client, message, {
+export async function outOfServiceAfter(client, reached, {
   passes, from, stuckMs, label,
 }) {
+  const isOut = typeof reached === 'function' ? reached : async () => (await client.getDOSState()).data?.dosMessage === reached;
   let counted = from;
   let out = false;
   while (!out && counted - from < passes) {
@@ -45,13 +47,12 @@ export async function outOfServiceAfter(client, message, {
     // eslint-disable-next-line no-await-in-loop, no-loop-func
     await waitFor(async () => {
       counted = await failedPasses(client);
-      out = (await client.getDOSState()).data?.dosMessage === message;
+      out = await isOut();
       return out || counted > last;
     }, { timeout: stuckMs, interval: 500, label: `${label}: a pass counted after ${last - from} of ${passes}` });
   }
   // node health publishes the DOS a moment after the pass that reached the threshold
-  const reached = counted - from;
-  await waitFor(async () => (await client.getDOSState()).data?.dosMessage === message, {
-    timeout: 30000, interval: 500, label: `${label}, after ${reached} failed passes of the ${passes} it takes`,
+  await waitFor(isOut, {
+    timeout: 30000, interval: 500, label: `${label}, after ${counted - from} failed passes of the ${passes} it takes`,
   });
 }
