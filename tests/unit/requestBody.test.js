@@ -2,12 +2,12 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const express = require('express');
 const request = require('supertest');
 const { requestBody, MAX_BODY_BYTES, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
+const { sourceFiles } = require('./sourceFiles');
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
@@ -212,8 +212,11 @@ describe('requestBody', () => {
 // that reads the request stream as well waits for data that has already gone.
 describe('request bodies in the source', () => {
   const root = path.join(__dirname, '../..');
-  const files = execFileSync('git', ['-C', root, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-    .split('\n').filter((f) => f.endsWith('.js'));
+  let files;
+
+  before(() => {
+    files = sourceFiles();
+  });
 
   // requestBody.js is the reader every body goes through.
   it('no handler reads the request stream for its body', () => {
