@@ -230,6 +230,14 @@ async function switchNow(appName, update) {
   if (updates.get(appName)?.hash !== update.hash) return;
   updates.delete(appName);
   if (outcome.kind === 'busy') {
+    if (update.gApp || update.alone) {
+      // It has no slot to wait for: asked again at the next block, as while preparing.
+      retryLater(appName, { ...update, attempts: 0 }, currentHeight());
+      fluxEventBus.publish('update:retry', {
+        name: appName, hash: update.hash, kind: outcome.kind, retryAt: updates.get(appName).retryAt,
+      });
+      return;
+    }
     book(appName, { ...update, state: 'ready', switchAt: switchTime(update, Date.now() + 1) });
     return;
   }
