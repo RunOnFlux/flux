@@ -17,6 +17,9 @@ const { expect } = chai;
 // A file this test's user cannot own, and so is never fluxd's here.
 const ROOTS_FILE = '/etc/passwd';
 
+// Builds a named pipe to refuse.
+require('./realCommands').runsPrograms(__filename, ['mkfifo']);
+
 describe('fluxdFiles tests', () => {
   let dir;
   const uid = process.getuid();

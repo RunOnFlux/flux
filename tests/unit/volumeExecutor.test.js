@@ -198,6 +198,7 @@ describe('volumeExecutor tests', () => {
     };
 
     volumeSession = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
+      '../syncthingService': { getConfigFolders: sinon.stub().rejects(new Error('syncthing is not asked in a unit test')) },
       '../deviceHelper': deviceHelperStub,
       '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
       '../IOUtils': { getFolderSize: sinon.stub(), getFileSize: sinon.stub() },
@@ -1775,6 +1776,7 @@ describe('volumeExecutor tests', () => {
       });
 
       const sessions = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
+        '../syncthingService': { getConfigFolders: sinon.stub().rejects(new Error('syncthing is not asked in a unit test')) },
         '../deviceHelper': deviceHelperStub,
         '../verificationHelper': { verifyPrivilege: sinon.stub().resolves(true) },
         '../IOUtils': { getFolderSize: sinon.stub(), getFileSize: sinon.stub() },

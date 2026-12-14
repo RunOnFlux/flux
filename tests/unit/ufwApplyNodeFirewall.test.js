@@ -43,6 +43,9 @@ const KEEP = {
   inboundComment: ['### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in comment=6f7574', '-A ufw-user-input -p tcp --dport 80 -j ACCEPT'],
 };
 
+// Runs the firewall helper, which is what it tests, and holds its lock from another process.
+require('./realCommands').runsPrograms(__filename, ['python3']);
+
 describe('ufw apply-node-firewall helper', () => {
   let dir;
   let lockPath;

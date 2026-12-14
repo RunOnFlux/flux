@@ -1,4 +1,3 @@
-const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -15,6 +14,7 @@ const { FluxServer } = require('../../ZelBack/src/lib/fluxServer');
 const isLocal = require('../../ZelBack/src/middlewares/isLocal');
 const { resolveClientIp } = require('../../ZelBack/src/services/utils/ingressCapture');
 const { limitConcurrent } = require('../../ZelBack/src/services/utils/routeGuards');
+const { sourceFiles } = require('./sourceFiles');
 
 function requestOverSocket(socketPath, options) {
   return new Promise((resolve, reject) => {
@@ -203,11 +203,8 @@ describe('apiSocket tests', () => {
     const RAW_PEER = /\b(socket|connection)\??\.remoteAddress\b/;
 
     it('is apiSocket and the node service alone', () => {
-      const readers = execFileSync('git', ['-C', ROOT, 'ls-files', 'ZelBack/src'], { encoding: 'utf8' })
-        .split('\n')
-        .filter((file) => file.endsWith('.js'))
-        .filter((file) => RAW_PEER.test(fs.readFileSync(path.join(ROOT, file), 'utf8')))
-        .sort();
+      const readers = sourceFiles()
+        .filter((file) => RAW_PEER.test(fs.readFileSync(path.join(ROOT, file), 'utf8')));
 
       expect(readers).to.deep.equal([
         'ZelBack/src/services/fluxNodeService.js',

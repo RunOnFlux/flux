@@ -2747,11 +2747,15 @@ describe('explorerService tests', () => {
       const waiting = sinon.spy(log, 'info').withArgs(sinon.match('bootstrapping again in 60s'));
 
       explorerService.initiateBlockProcessor(false, false);
-      for (let tick = 0; tick < 20 && !waiting.called; tick += 1) {
+      // The recovery reaches its wait through real database reads, which the fake
+      // clock does not move: the clock moves a millisecond at a time, and the reads
+      // between, until it has.
+      while (!waiting.called) {
         // eslint-disable-next-line no-await-in-loop
         await clock.tickAsync(1);
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
       }
-      expect(waiting.called, 'the recovery reached its wait').to.equal(true);
 
       await explorerService.stopBlockProcessing({}, res);
       const stepsBeforeStop = synced.callCount;

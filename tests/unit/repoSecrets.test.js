@@ -17,6 +17,9 @@ const ROOT = nodePath.join(__dirname, '../..');
 // keys are committed" passes just as well over a sweep that found nothing at
 // all. Every entry below is a fixture or a documentation placeholder. A new one
 // appearing fails this, and has to be looked at and named before it can pass.
+// Searches the tracked tree.
+require('./realCommands').runsPrograms(__filename, ['git']);
+
 describe('private key material in the tree', () => {
   // Assembled rather than written out, so this file does not match its own
   // search and report itself. It did, the first time.

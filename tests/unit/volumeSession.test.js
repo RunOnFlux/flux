@@ -751,6 +751,7 @@ describe('volumeSession tests', () => {
       deviceHelperStub.listMountedFilesystems = sinon.stub().resolves([mountRow(mount)]);
       // The real node:fs/promises, so a symlink on disk is what answers.
       const onDisk = proxyquire('../../ZelBack/src/services/appSystem/volumeSession', {
+        '../syncthingService': { getConfigFolders: sinon.stub().rejects(new Error('syncthing is not asked in a unit test')) },
         '../deviceHelper': deviceHelperStub,
         '../verificationHelper': verificationHelperStub,
         '../IOUtils': IOUtilsStub,

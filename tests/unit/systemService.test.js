@@ -23,6 +23,9 @@ function fakeDpkgCompare({ params: [, version, , minimum] }) {
 }
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 
+// Asks dpkg how it compares versions, which the code under test must agree with.
+require('./realCommands').runsPrograms(__filename, ['dpkg']);
+
 describe('system Services tests', () => {
   describe('apt queue construction', () => {
     // The queue is built COMPLETE and LATE. Complete because one that arrives
