@@ -621,6 +621,19 @@ async function checkResize(appId, sizeGib) {
   return { fits: true, refusal: null };
 }
 
+/**
+ * Whether a size would shrink a component's volume, by the size its image has now.
+ * @param {string} appId
+ * @param {number} sizeGib
+ * @returns {Promise<boolean>} False when there is no volume.
+ */
+async function wouldShrink(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) return false;
+  const { size } = await fs.stat(image);
+  return sizeGib * BYTES_PER_GIB < size;
+}
+
 async function asRoot(command, params, options = {}) {
   const res = await serviceHelper.runCommand(command, { runAsRoot: true, params, logError: false, ...options });
   return res.error;
@@ -629,7 +642,9 @@ async function asRoot(command, params, options = {}) {
 /**
  * Brings a component's volume to the size an update gives it, keeping what it holds. The component
  * is stopped. A volume grows mounted; one that shrinks is unmounted, checked and shrunk, and mounted
- * again whether or not it shrank.
+ * again whether or not it shrank. An unmount leaves the filesystem in use in every container that has
+ * it mounted, so before a volume shrinks its caller takes down each component that mounts it and
+ * holds it against file operations (volumeExecutor.reserveVolume).
  * @param {string} appId
  * @param {number} sizeGib
  * @returns {Promise<('unchanged'|'grown'|'shrunk')>} Rejects when the volume cannot be brought to
@@ -1374,6 +1389,7 @@ module.exports = {
   getVolumeFilePath,
   checkResize,
   resizeVolume,
+  wouldShrink,
   imageFsType,
   imageFsUuid,
   mountedImagePath,
