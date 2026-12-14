@@ -7,7 +7,7 @@ const { EventEmitter } = require('node:events');
 const axios = require('axios');
 const config = require('config');
 const qs = require('qs');
-const { XMLParser } = require('fast-xml-parser');
+const { XMLParser, XMLBuilder } = require('fast-xml-parser');
 
 const { AsyncLock } = require('./utils/asyncLock');
 const { FluxController } = require('./utils/fluxController');
@@ -167,6 +167,19 @@ const parserOptions = {
   allowBooleanAttributes: true,
 };
 const parser = new XMLParser(parserOptions);
+
+// syncthing's config.xml read and written back as it is, but for what is changed
+const configRoundTrip = {
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  preserveOrder: true,
+  parseTagValue: false,
+  parseAttributeValue: false,
+  trimValues: false,
+  commentPropName: '#comment',
+};
+const configParser = new XMLParser(configRoundTrip);
+const configBuilder = new XMLBuilder(configRoundTrip);
 
 const goodSyncthingChars = /^[a-zA-Z0-9-_]+$/;
 
@@ -1770,6 +1783,85 @@ async function sharedAppVolumesMount() {
 }
 
 /**
+ * A syncthing config with one listen address for its peers, on TCP alone,
+ * replacing every listen address it had.
+ * @param {string} xml syncthing's config.xml
+ * @param {string} address e.g. tcp://:16129
+ * @returns {string} The config, otherwise as it was.
+ */
+function withListenAddress(xml, address) {
+  const document = configParser.parse(xml);
+  const configuration = document.find((node) => node.configuration)?.configuration;
+  const options = configuration?.find((node) => node.options)?.options;
+  if (!options) throw new Error('syncthing\'s config has no options');
+  const listenAddress = { listenAddress: [{ '#text': address }] };
+  const blank = (node) => node?.['#text'] !== undefined && !node['#text'].trim();
+  const rewritten = [];
+  let placed = false;
+  options.forEach((node) => {
+    if (!node.listenAddress) {
+      rewritten.push(node);
+      return;
+    }
+    if (!placed) {
+      rewritten.push(listenAddress);
+      placed = true;
+      return;
+    }
+    // the indentation before an address that goes
+    if (blank(rewritten[rewritten.length - 1])) rewritten.pop();
+  });
+  if (!placed) rewritten.unshift(listenAddress);
+  options.splice(0, options.length, ...rewritten);
+  const built = configBuilder.build(document);
+  return xml.endsWith('\n') && !built.endsWith('\n') ? `${built}\n` : built;
+}
+
+/**
+ * Writes syncthing's listen address for its peers into its config before
+ * syncthing starts, so it listens on its port from its first second: its peers
+ * reach it, and its node is judged reachable, on that port alone. A home with no
+ * config yet is given one first. Behind the front proxy configd sets it.
+ * @param {string} home syncthing's home
+ * @returns {Promise<void>}
+ */
+async function writeListenAddress(home) {
+  if (socketPath()) return;
+  const configFile = path.join(home, 'config.xml');
+  const address = `tcp://:${syncthingListenPort()}`;
+  const present = await fs.access(configFile).then(() => true, () => false);
+  if (!present) {
+    const { error } = await serviceHelper.runCommand('syncthing', { runAsRoot: true, params: ['generate', '--home', home] });
+    if (error) {
+      log.error(`Syncthing's config could not be generated, so it starts on the listen address it makes for itself: ${error.message}`);
+      return;
+    }
+  }
+  const { stdout: xml, error: readError } = await serviceHelper.runCommand('cat', { runAsRoot: true, logError: false, params: [configFile] });
+  if (readError) {
+    log.error(`Syncthing's config could not be read, so it starts on the listen address it holds: ${readError.message}`);
+    return;
+  }
+  let written;
+  try {
+    written = withListenAddress(xml, address);
+  } catch (error) {
+    log.error(`Syncthing's config could not be read, so it starts on the listen address it holds: ${error.message}`);
+    return;
+  }
+  if (written === xml) return;
+  const staged = path.join(os.tmpdir(), `syncthing-config-${process.pid}.xml`);
+  await fs.writeFile(staged, written);
+  const { error: writeError } = await serviceHelper.runCommand('cp', { runAsRoot: true, params: [staged, configFile] });
+  await fs.rm(staged, { force: true });
+  if (writeError) {
+    log.error(`Syncthing's listen address could not be written, so it starts on the one it holds: ${writeError.message}`);
+    return;
+  }
+  log.info(`Syncthing starts listening for its peers on ${address}`);
+}
+
+/**
  * Keeps the supervised syncthing up, and resolving owners against the numeric
  * id tables. A syncthing that answers but resolves them against anything else
  * is replaced like one that does not answer.
@@ -1813,6 +1905,8 @@ async function ensureSyncthingRunning(installed) {
 
   if (!checkedAtStart) await ensureNumericIdTables('launch');
   await fs.mkdir(tables.hostEtc, { recursive: true });
+  // eslint-disable-next-line no-use-before-define
+  await writeListenAddress(syncthingHome);
 
   log.info('Spawning Syncthing instance...');
 
@@ -2747,6 +2841,7 @@ async function getPeerSyncDiagnosticsApi(req, res) {
 }
 
 module.exports = {
+  withListenAddress,
   startSyncthingSentinel,
   stopSyncthingSentinel,
   getDeviceId,
