@@ -1920,6 +1920,21 @@ const IP_CHANGE_WINDOW_BLOCKS = 2400;
 const IP_CHANGES_ALLOWED = 1;
 
 /**
+ * Whether a change of IP takes this node back to the one it left at its last counted
+ * change, which is not counted: a connection that fails over and returns is one change,
+ * and a node that keeps switching is counted each time it leaves.
+ * @param {object|null} record This node's own address record before the change.
+ * @param {number[]} counted The changes counted inside the window.
+ * @param {string} socketAddress The address the change takes the node to.
+ * @returns {boolean}
+ */
+function returnsToIpLeft(record, counted, socketAddress) {
+  // A record a release without ipLeft wrote says where its last change was from.
+  const left = record?.ipLeft === undefined && record?.ipChanged ? record.movedFrom : record?.ipLeft;
+  return Boolean(left) && counted.length > 0 && ipsMatch(left, socketAddress);
+}
+
+/**
  * The IP changes of `ipChangeHeights` inside the window at `height`, each the
  * height it was made at. A change recorded as null was made while this node
  * knew no chain height and is taken as made at `height`.
@@ -2135,8 +2150,9 @@ function ownAddressCollection() {
  * `movedFrom` is where it moved from and `movedAt` when (ms), `ipChanged`
  * whether the IP changed or only the port, and `announce` whether the move is
  * told to the network. `ipChangeHeights` holds the block height of each IP
- * change inside IP_CHANGE_WINDOW_BLOCKS, null for one made before this node knew
- * a height, and `ipChangeHold` the hold a change over the limit started:
+ * change counted inside IP_CHANGE_WINDOW_BLOCKS, null for one made before this node knew
+ * a height, `ipLeft` the IP the last of them left, null once the node is back at it, and
+ * `ipChangeHold` the hold a change over the limit started:
  * `{ fromHeight }`, null when none stands. The rest records which of the move's steps that
  * cannot be read back from the node itself are done, each by the `movedAt` of
  * the move it was done for: `appsHandledAt`, `announcedAt`, `geolocatedAt`, and
@@ -2201,7 +2217,10 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
   const height = daemonServiceMiscRpcs.chainHeight();
   const recorded = record?.ipChangeHeights ?? [];
   const ipChangeHeights = height ? ipChangesInWindow(recorded, height) : [...recorded];
-  if (ipChanged) ipChangeHeights.push(height || null);
+  const counted = ipChanged && !returnsToIpLeft(record, ipChangeHeights, currentSocket);
+  if (counted) ipChangeHeights.push(height || null);
+  let ipLeft = record?.ipLeft ?? null;
+  if (ipChanged) ipLeft = counted ? extractIp(previousSocket) : null;
   await ownAddressCollection().updateOne(
     { _id: OWN_ADDRESS_RECORD_ID },
     {
@@ -2213,6 +2232,7 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
         ipChanged,
         announce,
         ipChangeHeights,
+        ipLeft,
         appsHandledAt: null,
         announcedAt: null,
         geolocatedAt: null,

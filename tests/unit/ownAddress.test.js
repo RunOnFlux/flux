@@ -1035,6 +1035,90 @@ describe('fluxNetworkHelper own address tests', () => {
       });
     });
 
+    describe('a change that takes the node back to the IP it left', () => {
+      const HOME = '198.51.100.120:16127';
+      const AWAY = '198.51.100.121:16127';
+      const THIRD = '198.51.100.122:16127';
+
+      // The node's address goes through each in turn.
+      async function goTo(...addresses) {
+        for (const address of addresses) {
+          // eslint-disable-next-line no-await-in-loop
+          await fluxNetworkHelper.handleOwnAddress(address);
+        }
+      }
+
+      beforeEach(async () => {
+        configure('198.51.100.120');
+        await records.insertOne({ _id: 'own', socketAddress: HOME, movedFrom: null });
+      });
+
+      it('is not counted', async () => {
+        await goTo(AWAY, HOME);
+
+        sinon.assert.notCalled(held);
+        expect(await fullRecord()).to.deep.include({ socketAddress: HOME, ipChangeHeights: [HEIGHT], ipLeft: null });
+      });
+
+      it('is not counted at another port', async () => {
+        await goTo(AWAY, '198.51.100.120:16137');
+
+        sinon.assert.notCalled(held);
+        expect((await fullRecord()).ipChangeHeights).to.deep.equal([HEIGHT]);
+      });
+
+      it('is not counted when the port moved meanwhile', async () => {
+        await goTo(AWAY, '198.51.100.121:16137', HOME);
+
+        sinon.assert.notCalled(held);
+        expect((await fullRecord()).ipChangeHeights).to.deep.equal([HEIGHT]);
+      });
+
+      it('leaves the next change away counted: the node is held at the second', async () => {
+        await goTo(AWAY, HOME);
+        sinon.assert.notCalled(held);
+
+        await goTo(AWAY);
+
+        sinon.assert.calledOnceWithExactly(held, IP_CHANGES);
+        expect((await fullRecord()).ipChangeHeights).to.deep.equal([HEIGHT, HEIGHT]);
+      });
+
+      it('is counted when the change away was not the last', async () => {
+        await goTo(AWAY, THIRD);
+
+        sinon.assert.calledOnceWithExactly(held, IP_CHANGES);
+        expect((await fullRecord()).ipLeft).to.equal('198.51.100.121');
+      });
+
+      it('is counted once the change away is out of the window', async () => {
+        await records.updateOne({ _id: 'own' }, {
+          $set: {
+            socketAddress: AWAY, movedFrom: HOME, movedAt: 1, settledAt: 1, ipChanged: true, ipChangeHeights: [HEIGHT - 2400], ipLeft: '198.51.100.120',
+          },
+        });
+        configure('198.51.100.121');
+
+        await goTo(HOME);
+
+        expect((await fullRecord()).ipChangeHeights).to.deep.equal([HEIGHT]);
+      });
+
+      it('is not counted after a change a release without ipLeft recorded', async () => {
+        await records.updateOne({ _id: 'own' }, {
+          $set: {
+            socketAddress: AWAY, movedFrom: HOME, movedAt: 1, settledAt: 1, ipChanged: true, ipChangeHeights: [HEIGHT - 100],
+          },
+        });
+        configure('198.51.100.121');
+
+        await goTo(HOME);
+
+        sinon.assert.notCalled(held);
+        expect((await fullRecord()).ipChangeHeights).to.deep.equal([HEIGHT - 100]);
+      });
+    });
+
     it('leaves a change just out of the window out', async () => {
       configure('198.51.100.92');
       await records.insertOne({ _id: 'own', socketAddress: '198.51.100.92:16127', movedFrom: null, ipChangeHeights: [HEIGHT - 2400] });
