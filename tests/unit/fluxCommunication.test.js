@@ -790,6 +790,7 @@ describe('fluxCommunication tests', () => {
       direction: 'outgoing',
       badMessageTimestamps: [],
       close: () => {},
+      closeCodes: {},
       sendNak: () => {},
     };
     const COLLATERAL_ID = `${'ab'.repeat(32)}:2`;
