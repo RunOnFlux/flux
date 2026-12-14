@@ -4,6 +4,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { zstdCompressSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -145,16 +146,26 @@ describe('app volume file operations - a peer that does not play fair', function
    * is refused before the load; with it gone the tag moves. That difference is
    * what this suite exists to see.
    */
-  const archiveDeclaring = (names) => {
+  const filesDeclaring = (names) => {
     const layer = tarOf({ 'hello.txt': 'from a peer\n' });
     const diffId = `sha256:${createHash('sha256').update(layer).digest('hex')}`;
-    return tarOf({
+    return {
       'manifest.json': JSON.stringify([{ Config: 'config.json', RepoTags: names, Layers: ['layer.tar'] }]),
       'config.json': JSON.stringify({
         architecture: 'amd64', os: 'linux', rootfs: { type: 'layers', diff_ids: [diffId] },
       }),
       'layer.tar': layer,
-    });
+    };
+  };
+
+  // The ways an archive can give docker names. docker applies every one of them.
+  const naming = {
+    'declares openly': (names) => tarOf(filesDeclaring(names)),
+    // docker reads the second manifest as the same file as the first, and takes the last.
+    'declares in a second manifest': (names) => tarOf({
+      ...filesDeclaring(null), './manifest.json': filesDeclaring(names)['manifest.json'],
+    }),
+    'declares in a compressed archive': (names) => zstdCompressSync(tarOf(filesDeclaring(names))),
   };
 
   before(async function () {
@@ -477,30 +488,35 @@ describe('app volume file operations - a peer that does not play fair', function
     );
   });
 
-  it('does not let a peer name this node\'s own images', async function () {
-    this.timeout(420000);
-    // docker load APPLIES the names an archive declares, taking them off
-    // whatever this node had under them - so a peer packing in the name of an
-    // image this node is running renames it, and removing the stolen name
-    // afterwards leaves the real image nameless, which is to say dangling,
-    // which is to say the next prune deletes it.
-    const victim = `${REGISTRY_REPO_HOST}/${appName}:v1`;
-    const idBefore = await inNode(0, `docker image inspect ${victim} --format '{{.Id}}'`);
-    expect(idBefore.exitCode, 'FIXTURE: the app image is not on this node to steal').to.equal(0);
+  Object.entries(naming).forEach(([how, archiveNaming]) => {
+    it(`does not let a peer name this node's own images with names it ${how}`, async function () {
+      this.timeout(420000);
+      // docker load APPLIES the names an archive declares, taking them off
+      // whatever this node had under them - so a peer packing in the name of an
+      // image this node is running renames it, and removing the stolen name
+      // afterwards leaves the real image nameless, which is to say dangling,
+      // which is to say the next prune deletes it.
+      const victim = `${REGISTRY_REPO_HOST}/${appName}:v1`;
+      const idBefore = await inNode(0, `docker image inspect ${victim} --format '{{.Id}}'`);
+      expect(idBefore.exitCode, 'FIXTURE: the app image is not on this node to steal').to.equal(0);
 
-    const archive = archiveDeclaring([victim]);
-    behaviour = (req, res) => {
-      res.setHeader('Content-Type', 'application/x-tar');
-      res.end(archive);
-    };
+      const archive = archiveNaming([victim]);
+      let served = 0;
+      behaviour = (req, res) => {
+        served += 1;
+        res.setHeader('Content-Type', 'application/x-tar');
+        res.end(archive);
+      };
 
-    const { job } = await copyObject();
-    expect(job.status, JSON.stringify(job && job.error)).to.equal('Succeeded');
+      const { job } = await copyObject();
+      expect(job.status, JSON.stringify(job && job.error)).to.equal('Succeeded');
+      expect(served, 'FIXTURE: the peer was never asked').to.be.greaterThan(0);
 
-    const idAfter = await inNode(0, `docker image inspect ${victim} --format '{{.Id}}'`);
-    expect(idAfter.exitCode, 'the app image lost its name to a peer').to.equal(0);
-    expect(idAfter.stdout.trim(), 'the app image name was moved onto what a peer sent')
-      .to.equal(idBefore.stdout.trim());
+      const idAfter = await inNode(0, `docker image inspect ${victim} --format '{{.Id}}'`);
+      expect(idAfter.exitCode, 'the app image lost its name to a peer').to.equal(0);
+      expect(idAfter.stdout.trim(), 'the app image name was moved onto what a peer sent')
+        .to.equal(idBefore.stdout.trim());
+    });
   });
 
   it('gives up on a peer that answers and then goes silent', async function () {
