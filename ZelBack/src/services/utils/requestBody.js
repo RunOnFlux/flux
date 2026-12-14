@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const getRawBody = require('raw-body');
 const messageHelper = require('../messageHelper');
+const { MAX_FORM_FIELDS, formFields } = require('./formFields');
 
 /**
  * A request's body, read once, for every route.
@@ -18,10 +19,11 @@ const messageHelper = require('../messageHelper');
  *     stream (an upload).
  *
  * Any other content type, and a compressed body, is refused with 415, a body that
- * does not parse with 400. A body over the limit is refused with 413 and one that
- * stops arriving for BODY_IDLE_MS with 408, each with the connection closed and
- * nothing more of the body read: a declared length over the limit is refused
- * before any of it is read. A route with no body sees `{}`.
+ * does not parse with 400, and a form of more than MAX_FORM_FIELDS fields with
+ * 413. A body over the limit is refused with 413 and one that stops arriving for
+ * BODY_IDLE_MS with 408, each with the connection closed and nothing more of the
+ * body read: a declared length over the limit is refused before any of it is
+ * read. A route with no body sees `{}`.
  */
 
 /** The largest body a route takes whole: an app specification or a raw transaction, with room. */
@@ -43,19 +45,10 @@ function refuseAndClose(res, status, message, name) {
 }
 
 /**
- * Form fields as an object; a field named twice keeps its last value.
- * @param {string} text
- * @returns {object}
- */
-function formFields(text) {
-  return Object.fromEntries(new URLSearchParams(text));
-}
-
-/**
  * The object a body's text carries.
  * @param {string} text
  * @param {'json'|'form'} kind
- * @returns {object}
+ * @returns {object|null} null for a form of more than MAX_FORM_FIELDS fields
  * @throws {SyntaxError} when the text is not a JSON object or array, for JSON
  */
 function parseText(text, kind) {
@@ -115,6 +108,10 @@ function parseBody(req, res, next) {
     req.body = parseText(raw.toString('utf8'), kind);
   } catch (error) {
     refuse(res, 400, `The request body does not parse: ${error.message}`, 'BadRequest');
+    return;
+  }
+  if (req.body === null) {
+    refuse(res, 413, `A form has at most ${MAX_FORM_FIELDS} fields`, 'PayloadTooLarge');
     return;
   }
   next();

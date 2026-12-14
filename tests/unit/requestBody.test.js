@@ -57,6 +57,18 @@ describe('requestBody', () => {
     expect(res.body.digest).to.equal(sha256(form));
   });
 
+  it('takes a form of 100 fields and refuses one of 101 with 413', async () => {
+    const fields = (n) => Array.from({ length: n }, (_, i) => `f${i}=${i}`).join('&');
+    const send = (form) => request(app).post('/echo').set('Content-Type', 'application/x-www-form-urlencoded').send(form);
+
+    const taken = await send(fields(100));
+    expect(taken.status).to.equal(200);
+    expect(Object.keys(taken.body.body)).to.have.length(100);
+    const refused = await send(fields(101));
+    expect(refused.status).to.equal(413);
+    expect(refused.body.data.message).to.equal('A form has at most 100 fields');
+  });
+
   it('answers a request with no body with {} and the digest of the empty body', async () => {
     const res = await request(app).get('/echo');
     expect(res.body).to.deep.equal({ body: {}, digest: sha256('') });

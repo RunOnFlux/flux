@@ -164,6 +164,13 @@ describe('serviceHelper tests', () => {
       expect(ensureObjectOutput).to.eql({});
     });
 
+    it('a query string of 100 fields is an object, and of 101 an empty one', () => {
+      const fields = (n) => Array.from({ length: n }, (_, i) => `f${i}=${i}`).join('&');
+
+      expect(Object.keys(serviceHelper.ensureObject(fields(100)))).to.have.length(100);
+      expect(serviceHelper.ensureObject(fields(101))).to.eql({});
+    });
+
     it('a string that parses to null should return empty object', () => {
       expect(serviceHelper.ensureObject('null')).to.eql({});
     });

@@ -13,6 +13,7 @@ const asyncLock = require('./utils/asyncLock');
 const log = require('../lib/log');
 
 const fluxController = require('./utils/fluxController');
+const { formFields } = require('./utils/formFields');
 
 /**
  * The Service Helper controller
@@ -252,7 +253,7 @@ function ensureNumber(parameter) {
 /**
  * A parameter as an object: an object as given, a string read as JSON or else as
  * form fields (`a=1&b=2`, as the zelidauth header carries its triple), and
- * anything else as an empty object.
+ * anything else, or a form of more than MAX_FORM_FIELDS fields, as an empty object.
  * @param {*} parameter Parameter of any type.
  * @returns {object}
  */
@@ -267,9 +268,9 @@ function ensureObject(parameter) {
   try {
     param = JSON.parse(parameter);
   } catch (e) {
-    param = Object.fromEntries(new URLSearchParams(parameter));
+    param = formFields(parameter);
   }
-  // typeof null is 'object': a body of `null` parses to it
+  // typeof null is 'object': the text `null` parses to it, and a form over the limit is it
   if (typeof param !== 'object' || param === null) {
     return {};
   }
