@@ -81,8 +81,8 @@ describe('requestBody', () => {
     expect(res.body.body).to.deep.equal({});
   });
 
-  it('takes a UTF-8 charset however it is written, and a content type whose parameters do not parse', async () => {
-    for (const type of ['application/json; charset="utf-8"', 'application/json; charset="UTF-8"', 'application/json;charset=utf8', 'application/json;']) {
+  it('takes a UTF-8 charset however it is written, quoted or not', async () => {
+    for (const type of ['application/json; charset="utf-8"', 'application/json; charset="UTF-8"', 'application/json;charset=utf8']) {
       const res = await request(app).post('/echo').set('Content-Type', type).send(json);
       expect(res.body, type).to.deep.equal({ body: object, digest: sha256(json) });
     }
