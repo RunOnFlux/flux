@@ -1168,7 +1168,8 @@ function noteFetchMiss(peerSocket) {
  * Whether a refused broadcast counts against the peer that sent it. Not where the
  * refusal says nothing of that peer: this node's database not answering
  * (UNREADABLE), version 2 before it is in force, a signer the list does not show
- * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a version 2
+ * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), a move the chain
+ * has contradicted since it was passed on (MOVE_REFUSED), and a version 2
  * signature that does not verify while this node's fluxd is behind the chain. A
  * version 2 certificate names no node key - it is recovered from the signature -
  * so a key the list does not show yet reads as a bad signature; once fluxd is
@@ -1180,7 +1181,7 @@ function noteFetchMiss(peerSocket) {
  */
 function chargeable(verifyResult, version) {
   const { VerifyResult } = fluxCommunicationUtils;
-  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
+  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MOVE_REFUSED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
   if (verifyResult === VerifyResult.BAD_SIGNATURE && version === 2) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
   return true;
 }
@@ -1238,10 +1239,13 @@ async function getNetworkPaths(req, res) {
   return res.json(messageHelper.createDataMessage(paths));
 }
 
-// Moves refused, by hash(data), with their signer's collateral: a copy is dropped
-// unverified and unlogged while the chain has not confirmed that node again since,
-// and no longer than the move could be applied. A confirmation of the node is a
-// change of what proves or refutes the move, and the next copy is judged again.
+// Moves refused as their nodes' own (MOVE_REFUSED), by hash(data), with their signer's
+// collateral. A message refused before its signature is checked is not one: anyone can
+// put a move's data under a name of their own, and holding that would silence the move.
+// A copy of a held one is dropped unverified and unlogged while the chain has not
+// confirmed that node again since, and no longer than the move could be applied. A
+// confirmation of the node is a change of what proves or refutes the move, and the next
+// copy is judged again.
 const refusedMoves = new Map();
 const REFUSED_MOVES_KEPT = 10_000;
 // Listening to the address record while any move is held.
@@ -1447,14 +1451,19 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
       peerSocket.sendNak(messageHash, NAK_REASON.STALE);
     }
   } else if (verifyResult === VerifyResult.NODE_NOT_FOUND) {
-    // A refused move is held before its slot is given back, so no copy is judged between.
-    if (msgObj.data?.type === 'fluxipchanged') await holdRefusedMove(messageHash, msgObj);
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Originator's node is not in the deterministic list — stale list or node went offline.
     // The relay peer is not at fault. Drop the message, don't punish the relay.
     log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator ${signer} not found in node list`);
     fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, signer, relay: peerSocket.key });
+  } else if (verifyResult === VerifyResult.MOVE_REFUSED) {
+    // Held before its slot is given back, so no copy is judged between.
+    await holdRefusedMove(messageHash, msgObj);
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    log.warn(`Refusing a move from ${msgObj.data.oldIP} to ${msgObj.data.newIP}, signed by ${signer}, from ${peerSocket.direction} peer ${peerSocket.key}: the chain contradicts it`);
+    fluxEventBus.publish('gossip:moveRefused', { oldIP: msgObj.data.oldIP, newIP: msgObj.data.newIP, signer, relay: peerSocket.key });
   } else if (verifyResult === VerifyResult.MISDATED) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);

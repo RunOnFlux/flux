@@ -102,14 +102,14 @@ describe('a copy of a move the node has gone back from', function () {
     await observer.waitForEvent('peers:added', (d) => d.ip === stubIp, 120000);
 
     const mark = observer.getLastEventId();
-    const refusedHere = (d) => d.type === 'fluxipchanged';
+    const refusedHere = (d) => d.oldIP === moved.oldIP && d.newIP === moved.newIP;
     const send = async () => env.stubPeerClients.get(STUB).sendRaw([await copyOfMove(moved)]);
     // copies the node dropped as a move it refused, unverified
     const heldCopies = async () => Object.values((await observer.getTestCounters())?.['gossip:refusedMoveCopy'] ?? {})
       .flatMap((byPeer) => Object.values(byPeer)).reduce((sum, n) => sum + n, 0);
 
     await send();
-    const refused = await observer.waitForEvent('network:originatorNotListed', refusedHere, 60000, { afterId: mark });
+    const refused = await observer.waitForEvent('gossip:moveRefused', refusedHere, 60000, { afterId: mark });
     for (let i = 1; i < COPIES; i += 1) {
       // eslint-disable-next-line no-await-in-loop
       await send();
@@ -117,6 +117,6 @@ describe('a copy of a move the node has gone back from', function () {
     await waitFor(async () => (await heldCopies()) === COPIES - 1, {
       timeout: 30000, interval: 1000, label: 'the later copies dropped as a move refused',
     });
-    await assertNoEvent(observer, 'network:originatorNotListed', refusedHere, 15000, { afterId: refused.id });
+    await assertNoEvent(observer, 'gossip:moveRefused', refusedHere, 15000, { afterId: refused.id });
   });
 });

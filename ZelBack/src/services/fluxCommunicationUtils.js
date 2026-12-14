@@ -127,6 +127,9 @@ const VerifyResult = Object.freeze({
   MISDATED: 'misdated',
   // Version 2, before it is in force (utils/versionTwo).
   VERSION_NOT_IN_FORCE: 'versionNotInForce',
+  // A move its node signed, which the chain contradicts (proveMove). Only a broadcast
+  // whose signature holds is ever given it.
+  MOVE_REFUSED: 'moveRefused',
 });
 
 /**
@@ -291,7 +294,7 @@ const RECORD_WAIT_MS = 30_000;
  *
  *   the record, at the node's last confirmation   verdict
  *   holds the change                              OK
- *   does not                                      NODE_NOT_FOUND
+ *   does not                                      MOVE_REFUSED
  *   has not reached it, or cannot be read         UNREADABLE
  * @param {string} oldIP
  * @param {string} newIP
@@ -314,7 +317,7 @@ async function chainMoveVerdict(oldIP, newIP, signer) {
     return { result: VerifyResult.UNREADABLE, reason: `The fluxnode address record cannot be read for the move from ${oldIP} to ${newIP}: ${error.message}` };
   }
   if (!moved) {
-    return { result: VerifyResult.NODE_NOT_FOUND, reason: `The chain has not moved the node listed at ${newIP} from ${oldIP}` };
+    return { result: VerifyResult.MOVE_REFUSED, reason: `The chain has not moved the node listed at ${newIP} from ${oldIP}` };
   }
   return { result: VerifyResult.OK };
 }
@@ -325,7 +328,7 @@ async function chainMoveVerdict(oldIP, newIP, signer) {
  * when the node went back. The move's confirmation is then on its way.
  *
  *   the record, at the node's last confirmation           verdict
- *   at oldIP, confirmed there after the move was made     NODE_NOT_FOUND
+ *   at oldIP, confirmed there after the move was made     MOVE_REFUSED
  *   anything else                                         OK
  *   has not reached it, or cannot be read                 UNREADABLE
  * @param {string} oldIP
@@ -350,7 +353,7 @@ async function moveCurrentVerdict(oldIP, newIP, broadcastedAt, signer) {
   }
   if (confirmation && socketAddressesMatch(confirmation.ip, oldIP) && Number.isFinite(confirmation.time)
     && confirmation.time * 1000 > broadcastedAt + BROADCAST_CLOCK_SKEW_MS) {
-    return { result: VerifyResult.NODE_NOT_FOUND, reason: `The chain confirmed the node at ${oldIP} in block ${confirmation.height}, after its move to ${newIP} was made: the move is out of date` };
+    return { result: VerifyResult.MOVE_REFUSED, reason: `The chain confirmed the node at ${oldIP} in block ${confirmation.height}, after its move to ${newIP} was made: the move is out of date` };
   }
   return { result: VerifyResult.OK };
 }
@@ -559,11 +562,12 @@ function certificateCovers(item, signed) {
  * signature, then anything that reads the database. A broadcast whose signature
  * fails never costs a database read.
  *
- * NODE_NOT_FOUND, UNREADABLE and MISDATED are the refusals that do not count
- * against the peer that relayed the broadcast: the list is cached, and can lag
- * the chain; UNREADABLE is this node's database not answering, which says nothing
- * of the broadcast; and a signed broadcastedAt is the signer's, which a relay
- * that does not check it passes on as sent.
+ * NODE_NOT_FOUND, MOVE_REFUSED, UNREADABLE and MISDATED are the refusals that do
+ * not count against the peer that relayed the broadcast: the list is cached, and
+ * can lag the chain, and the relay may have taken a move before the chain
+ * contradicted it; UNREADABLE is this node's database not answering, which says
+ * nothing of the broadcast; and a signed broadcastedAt is the signer's, which a
+ * relay that does not check it passes on as sent.
  * @param {FluxNetworkMessage[]} broadcasts
  * @param {object} [options]
  * @param {function(object[]): (Array|Promise<Array>)} [options.verifySignatures]

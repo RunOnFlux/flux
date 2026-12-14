@@ -648,7 +648,7 @@ describe('fluxCommunicationUtils tests', () => {
         const madeAt = Date.now() - 600_000;
         lastConfirmation.resolves({ ip: OLD, height: 2100, time: Math.floor((madeAt + 300_000) / 1000) });
 
-        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.NODE_NOT_FOUND);
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.MOVE_REFUSED);
       });
 
       it('accepts a confirmation there inside the clock skew allowed after the move', async () => {
