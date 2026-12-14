@@ -83,7 +83,7 @@
     "update:cloudui": "bash scripts/update-cloudui.sh"
   },
   "dependencies": {
-    "@aws-sdk/client-ecr": "^3.1185.0",
+    "@aws-sdk/client-ecr": "^3.1188.0",
     "@azure/identity": "^4.13.0",
     "@isaacs/ttlcache": "~1.4.1",
     "@runonflux/nat-upnp": "~2.2.0",
@@ -102,7 +102,7 @@
     "formidable": "~3.5.4",
     "google-auth-library": "^10.5.0",
     "inquirer": "~12.8.2",
-    "js-yaml": "~5.5.1",
+    "js-yaml": "~5.6.0",
     "mongodb": "~7.10.0",
     "morgan": "~1.12.1",
     "nano-ethereum-signer": "~0.1.2",
@@ -117,7 +117,7 @@
     "secp256k1": "~5.0.1",
     "socket.io": "~4.8.1",
     "tar": "^7.4.3",
-    "ws": "~8.23.1"
+    "ws": "~8.23.2"
   },
   "devDependencies": {
     "ajv": "~8.20.0",
