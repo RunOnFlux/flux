@@ -92,6 +92,14 @@ export function appEvents(env, i, name, appName, mark) {
 }
 
 /**
+ * The height at which a node last said it would ask for an app's update again, since its mark.
+ * @returns {number|undefined}
+ */
+export function updateWaitsFor(env, i, appName, mark) {
+  return appEvents(env, i, 'update:retry', appName, mark).at(-1)?.retryAt;
+}
+
+/**
  * The hash of the app a node has installed, or null.
  */
 export async function installedHash(i, appName) {

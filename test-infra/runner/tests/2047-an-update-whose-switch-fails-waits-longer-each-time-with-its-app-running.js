@@ -19,9 +19,9 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { failCommands } from '../framework/mongo-control.js';
 import { getAppContainerId, isAppContainerRunning } from '../framework/container.js';
-import { driveFleetUntil } from '../framework/fleet-chain.js';
+import { mineAsAsked } from '../framework/fleet-chain.js';
 import {
-  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated,
+  rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated, updateWaitsFor,
 } from '../framework/update-rollout.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -58,7 +58,9 @@ describe('an update whose switch fails', function () {
     const containers = new Set([started]);
     for (let n = 1; n <= failures; n += 1) {
       // eslint-disable-next-line no-await-in-loop
-      await driveFleetUntil(env, async () => failed().length >= n, { timeoutMs: SWITCHED_MS, label: `switch ${n} fails` });
+      await mineAsAsked(env, () => failed().length >= n, {
+        waitingFor: () => updateWaitsFor(env, HOLDER, appName, mark), label: `switch ${n} fails`,
+      });
       // eslint-disable-next-line no-await-in-loop
       await waitFor(() => isAppContainerRunning(node(), appName), { timeout: BACK_MS, interval: 1000, label: `the app runs again after switch ${n} failed` });
       // eslint-disable-next-line no-await-in-loop

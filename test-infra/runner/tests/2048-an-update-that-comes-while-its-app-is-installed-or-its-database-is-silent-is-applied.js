@@ -23,9 +23,9 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { failCommands } from '../framework/mongo-control.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { stopTicker } from '../framework/daemon-control.js';
-import { driveFleetUntil } from '../framework/fleet-chain.js';
+import { mineAsAsked, mineFleetBlock } from '../framework/fleet-chain.js';
 import {
-  rolloutComponent, markEvents, appEvents, installedHash, untilUpdated,
+  rolloutComponent, markEvents, appEvents, installedHash, untilUpdated, updateWaitsFor,
 } from '../framework/update-rollout.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -101,8 +101,9 @@ describe('an update that comes while its app cannot be read as installed', funct
     await release();
     release = null;
 
-    await driveFleetUntil(env, async () => appEvents(env, HOLDER, 'update:ready', appName, mark).some((d) => d.hash === updated.hash), {
-      timeoutMs: UPDATED_MS, label: 'the update is taken up within a few blocks of the database answering',
+    await mineFleetBlock(env, { label: 'the block at which the update is looked at again' });
+    await mineAsAsked(env, () => appEvents(env, HOLDER, 'update:ready', appName, mark).some((d) => d.hash === updated.hash), {
+      waitingFor: () => updateWaitsFor(env, HOLDER, appName, mark), label: 'the update is taken up once the database answers',
     });
     await untilUpdated(env, {
       appName, holders: [HOLDER], hash: updated.hash, withinMs: UPDATED_MS,
