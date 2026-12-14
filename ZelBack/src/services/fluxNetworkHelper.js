@@ -2,15 +2,12 @@
 const config = require('config');
 const systemdSockets = require('./utils/systemdSockets');
 const { decodeWIF, privKeyToPubKey } = require('./utils/fluxCryptoUtils');
-const nodecmd = require('node-cmd');
 const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 const dgram = require('dgram');
 const { EventEmitter, once } = require('events');
 const net = require('net');
-// eslint-disable-next-line import/no-extraneous-dependencies
-const util = require('util');
 const log = require('../lib/log');
 const { callerAddress, socketPath } = require('./utils/apiSocket');
 const publicPorts = require('./utils/publicPorts');
@@ -4041,16 +4038,15 @@ async function allowNodeToBindPrivilegedPorts() {
     fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'skipped' });
     return;
   }
-  try {
-    const cmdAsync = util.promisify(nodecmd.run);
-    const exec = "sudo setcap 'cap_net_bind_service=+ep' `which node`";
-    await cmdAsync(exec);
-    log.info('Node allowed to bind privileged ports');
-    fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'set' });
-  } catch (error) {
-    log.error(error);
+  const { error } = await serviceHelper.runCommand('setcap', {
+    runAsRoot: true, params: ['cap_net_bind_service=+ep', process.execPath],
+  });
+  if (error) {
     fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'failed' });
+    return;
   }
+  log.info('Node allowed to bind privileged ports');
+  fluxEventBus.publish('privilegedPorts:decided', { fileCapability: 'set' });
 }
 
 /**
@@ -4063,24 +4059,25 @@ async function allowOnlyDockerNetworksToFluxNodeService() {
   if (!await ufw.ufwEnabled()) return;
 
   const { fluxNodeServiceAddress } = config.server;
-  const denyRule = `INPUT -i lo ! -s ${fluxAppDockerNetworks} -d ${fluxNodeServiceAddress}/32 -j DROP`;
-  const checkDenyRule = `LANG="en_US.UTF-8" && sudo iptables -C ${denyRule}`;
-  const denyAllElse = `LANG="en_US.UTF-8" && sudo iptables -I ${denyRule}`;
+  const denyRule = ['INPUT', '-i', 'lo', '!', '-s', fluxAppDockerNetworks, '-d', `${fluxNodeServiceAddress}/32`, '-j', 'DROP'];
 
-  const cmdAsync = util.promisify(nodecmd.run);
-
-  const denied = await cmdAsync(checkDenyRule).catch(async (err) => {
-    if (err.message.includes('Bad rule')) {
-      try {
-        await cmdAsync(denyAllElse);
-        log.info(`Firewall adjusted to deny access to: ${fluxNodeServiceAddress}/32`);
-      } catch (error) {
-        log.error(error);
-      }
-    }
+  const { error: checkError } = await serviceHelper.runCommand('iptables', {
+    runAsRoot: true, logError: false, params: ['-C', ...denyRule],
   });
+  if (!checkError) {
+    log.info(`Firewall already denying access to ${fluxNodeServiceAddress}/32`);
+    return;
+  }
+  // iptables answers "Bad rule" for a rule that is not there; any other error says nothing about it.
+  if (!checkError.message.includes('Bad rule')) {
+    log.error(checkError);
+    return;
+  }
 
-  if (denied) log.info(`Fireall already denying access to ${fluxNodeServiceAddress}/32`);
+  const { error } = await serviceHelper.runCommand('iptables', {
+    runAsRoot: true, params: ['-I', ...denyRule],
+  });
+  if (!error) log.info(`Firewall adjusted to deny access to: ${fluxNodeServiceAddress}/32`);
 }
 
 /**
@@ -4092,24 +4089,16 @@ async function addFluxNodeServiceIpToLoopback() {
     log.info(`fluxNodeService IP: ${config.server.fluxNodeServiceAddress} is the image's`);
     return;
   }
-  const cmdAsync = util.promisify(nodecmd.run);
 
   // could also check exists first with:
   //   ip -f inet addr show lo | grep 169.254.43.43/32
   const ip = config.server.fluxNodeServiceAddress;
-  const addIp = `sudo ip addr add ${ip}/32 dev lo`;
 
-  let ok = false;
-  try {
-    await cmdAsync(addIp);
-    ok = true;
-  } catch (err) {
-    if (err.message.includes('File exists') || err.message.includes('Address already assigned')) {
-      ok = true;
-    } else {
-      log.error(err);
-    }
-  }
+  const { error } = await serviceHelper.runCommand('ip', {
+    runAsRoot: true, logError: false, params: ['addr', 'add', `${ip}/32`, 'dev', 'lo'],
+  });
+  const ok = !error || error.message.includes('File exists') || error.message.includes('Address already assigned');
+  if (!ok) log.error(error);
 
   if (ok) {
     log.info(`fluxNodeService IP: ${ip} added to loopback interface`);

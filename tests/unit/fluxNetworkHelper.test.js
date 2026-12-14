@@ -5056,7 +5056,14 @@ describe('fluxNetworkHelper tests', () => {
 
   describe('addFluxNodeServiceIpToLoopback tests', () => {
     const systemdSockets = require('../../ZelBack/src/services/utils/systemdSockets');
-    const nodecmd = require('node-cmd');
+    const added = 'fluxNodeService IP: 169.254.43.43 added to loopback interface';
+    let infoSpy;
+    let errorStub;
+
+    beforeEach(() => {
+      infoSpy = sinon.spy(log, 'info');
+      errorStub = sinon.stub(log, 'error');
+    });
 
     afterEach(() => {
       sinon.restore();
@@ -5064,7 +5071,7 @@ describe('fluxNetworkHelper tests', () => {
 
     it('leaves the address to an image that passed the node service socket', async () => {
       sinon.stub(systemdSockets, 'fd').withArgs('fluxos-node-service').returns(3);
-      const run = sinon.stub(nodecmd, 'run');
+      const run = sinon.stub(serviceHelper, 'runCommand');
 
       await fluxNetworkHelper.addFluxNodeServiceIpToLoopback();
 
@@ -5073,29 +5080,131 @@ describe('fluxNetworkHelper tests', () => {
 
     it('adds the address when no socket was passed', async () => {
       sinon.stub(systemdSockets, 'fd').returns(undefined);
-      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+      const run = sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: '', stderr: '' });
 
       await fluxNetworkHelper.addFluxNodeServiceIpToLoopback();
 
-      sinon.assert.calledOnceWithMatch(run, 'sudo ip addr add 169.254.43.43/32 dev lo');
+      sinon.assert.calledOnceWithExactly(run, 'ip', {
+        runAsRoot: true, logError: false, params: ['addr', 'add', '169.254.43.43/32', 'dev', 'lo'],
+      });
+      sinon.assert.calledWith(infoSpy, added);
+    });
+
+    it('takes an address that is already there as added', async () => {
+      sinon.stub(systemdSockets, 'fd').returns(undefined);
+      sinon.stub(serviceHelper, 'runCommand').resolves({ error: new Error('RTNETLINK answers: File exists') });
+
+      await fluxNetworkHelper.addFluxNodeServiceIpToLoopback();
+
+      sinon.assert.calledWith(infoSpy, added);
+      sinon.assert.notCalled(errorStub);
+    });
+
+    it('logs any other failure and does not report the address added', async () => {
+      sinon.stub(systemdSockets, 'fd').returns(undefined);
+      const error = new Error('RTNETLINK answers: Operation not permitted');
+      sinon.stub(serviceHelper, 'runCommand').resolves({ error });
+
+      await fluxNetworkHelper.addFluxNodeServiceIpToLoopback();
+
+      sinon.assert.calledWith(errorStub, error);
+      sinon.assert.neverCalledWith(infoSpy, added);
     });
   });
 
-  describe('allowNodeToBindPrivilegedPorts tests', () => {
-    const nodecmd = require('node-cmd');
+  describe('allowOnlyDockerNetworksToFluxNodeService tests', () => {
+    const rule = ['INPUT', '-i', 'lo', '!', '-s', '172.23.0.0/16', '-d', '169.254.43.43/32', '-j', 'DROP'];
+    const badRule = new Error('iptables: Bad rule (does a matching rule exist in that chain?).');
+    const adjusted = 'Firewall adjusted to deny access to: 169.254.43.43/32';
+    let run;
+    let infoSpy;
+    let errorStub;
+
+    beforeEach(() => {
+      sinon.stub(ufw, 'ufwEnabled').resolves(true);
+      run = sinon.stub(serviceHelper, 'runCommand');
+      infoSpy = sinon.spy(log, 'info');
+      errorStub = sinon.stub(log, 'error');
+    });
 
     afterEach(() => {
       sinon.restore();
     });
 
-    it('gives node the capability on a legacy node', async () => {
-      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+    it('leaves the firewall alone when ufw is off', async () => {
+      ufw.ufwEnabled.resolves(false);
+
+      await fluxNetworkHelper.allowOnlyDockerNetworksToFluxNodeService();
+
+      sinon.assert.notCalled(run);
+    });
+
+    it('adds nothing when the rule is there', async () => {
+      run.resolves({ error: null });
+
+      await fluxNetworkHelper.allowOnlyDockerNetworksToFluxNodeService();
+
+      sinon.assert.calledOnceWithExactly(run, 'iptables', { runAsRoot: true, logError: false, params: ['-C', ...rule] });
+    });
+
+    it('adds the rule when it is missing', async () => {
+      run.onFirstCall().resolves({ error: badRule });
+      run.onSecondCall().resolves({ error: null });
+
+      await fluxNetworkHelper.allowOnlyDockerNetworksToFluxNodeService();
+
+      sinon.assert.calledTwice(run);
+      sinon.assert.calledWithExactly(run.secondCall, 'iptables', { runAsRoot: true, params: ['-I', ...rule] });
+      sinon.assert.calledWith(infoSpy, adjusted);
+    });
+
+    it('does not report the rule added when adding it fails', async () => {
+      run.onFirstCall().resolves({ error: badRule });
+      run.onSecondCall().resolves({ error: new Error('iptables: Permission denied') });
+
+      await fluxNetworkHelper.allowOnlyDockerNetworksToFluxNodeService();
+
+      sinon.assert.calledTwice(run);
+      sinon.assert.neverCalledWith(infoSpy, adjusted);
+    });
+
+    it('logs a check that failed for another reason and adds nothing', async () => {
+      const error = new Error('iptables: Permission denied');
+      run.resolves({ error });
+
+      await fluxNetworkHelper.allowOnlyDockerNetworksToFluxNodeService();
+
+      sinon.assert.calledOnce(run);
+      sinon.assert.calledWith(errorStub, error);
+    });
+  });
+
+  describe('allowNodeToBindPrivilegedPorts tests', () => {
+    const allowed = 'Node allowed to bind privileged ports';
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('gives the running node the capability on a legacy node', async () => {
+      const run = sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: '', stderr: '' });
       const infoSpy = sinon.spy(log, 'info');
 
       await fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
 
-      sinon.assert.calledOnceWithMatch(run, "sudo setcap 'cap_net_bind_service=+ep' `which node`");
-      sinon.assert.calledWith(infoSpy, 'Node allowed to bind privileged ports');
+      sinon.assert.calledOnceWithExactly(run, 'setcap', {
+        runAsRoot: true, params: ['cap_net_bind_service=+ep', process.execPath],
+      });
+      sinon.assert.calledWith(infoSpy, allowed);
+    });
+
+    it('does not report the capability given when setcap fails', async () => {
+      sinon.stub(serviceHelper, 'runCommand').resolves({ error: new Error('Operation not permitted') });
+      const infoSpy = sinon.spy(log, 'info');
+
+      await fluxNetworkHelper.allowNodeToBindPrivilegedPorts();
+
+      sinon.assert.neverCalledWith(infoSpy, allowed);
     });
 
     it('sets no file capability on ArcaneOS', async () => {
@@ -5106,13 +5215,13 @@ describe('fluxNetworkHelper tests', () => {
       } finally {
         delete process.env.FLUXOS_PATH;
       }
-      const run = sinon.stub(nodecmd, 'run').callsFake((cmd, cb) => cb(null, '', ''));
+      const run = sinon.stub(serviceHelper, 'runCommand').resolves({ error: null, stdout: '', stderr: '' });
       const infoSpy = sinon.spy(log, 'info');
 
       await arcaneHelper.allowNodeToBindPrivilegedPorts();
 
       sinon.assert.notCalled(run);
-      sinon.assert.neverCalledWith(infoSpy, 'Node allowed to bind privileged ports');
+      sinon.assert.neverCalledWith(infoSpy, allowed);
     });
   });
 });
