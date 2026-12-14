@@ -655,10 +655,10 @@ async function resizeVolume(appId, sizeGib) {
   if (!image) throw new Error(`the volume of ${appId} could not be found`);
   const target = sizeGib * BYTES_PER_GIB;
   const { size } = await fs.stat(image);
-  if (target === size) return 'unchanged';
   const mountPoint = path.join(appsFolder, appId);
 
-  if (target > size) {
+  // An image already at the size can hold a filesystem that is not, from a resize cut short.
+  if (target >= size) {
     let error = await asRoot('fallocate', ['-l', `${sizeGib}G`, image]);
     if (error) throw new Error(`the volume of ${appId} could not be extended: ${error.message}`);
     const loop = await mountedLoopDevice(mountPoint);
@@ -671,6 +671,7 @@ async function resizeVolume(appId, sizeGib) {
       if (!error) error = await asRoot('resize2fs', [image]);
     }
     if (error) throw new Error(`the filesystem of ${appId} could not be grown: ${error.message}`);
+    if (target === size) return 'unchanged';
     log.info(`resizeVolume - ${appId} grown to ${sizeGib} GB`);
     return 'grown';
   }
