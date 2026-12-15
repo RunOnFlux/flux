@@ -1,6 +1,7 @@
 const { execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
+const fsCallback = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -9,6 +10,7 @@ const zlib = require('node:zlib');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
 const sinon = require('sinon');
+const ZipStream = require('zip-stream').default;
 
 const log = require('../../ZelBack/src/lib/log');
 const { zipFolder } = require('../../ZelBack/src/services/utils/folderZip');
@@ -38,6 +40,37 @@ function contentsOf(zip) {
     at += 46 + nameLength + extra + comment;
   }
   return found;
+}
+
+/**
+ * The zip zip-stream writes of a folder, walked in the order zipFolder walks it:
+ * the reference for the bytes a node sends.
+ */
+async function referenceZip(folder) {
+  const zip = new ZipStream();
+  const done = buffer(zip);
+  const add = (source, data) => new Promise((resolve, reject) => {
+    zip.entry(source, data, (error) => (error ? reject(error) : resolve()));
+  });
+  const walk = async (at, prefix) => {
+    for (const entry of await fs.readdir(at, { withFileTypes: true, encoding: 'buffer' })) {
+      const file = Buffer.concat([at, Buffer.from('/'), entry.name]);
+      const name = `${prefix}${entry.name}`;
+      const stats = await fs.lstat(file);
+      const data = { name, mode: stats.mode & 0o7777, date: stats.mtime };
+      if (stats.isDirectory()) {
+        await add(Buffer.alloc(0), { ...data, name: `${name}/`, type: 'directory' });
+        await walk(file, `${name}/`);
+      } else if (stats.isSymbolicLink()) {
+        await add(Buffer.alloc(0), { ...data, type: 'symlink', linkname: await fs.readlink(file) });
+      } else {
+        await add(fsCallback.createReadStream(file), data);
+      }
+    }
+  };
+  await walk(Buffer.from(folder), '');
+  zip.finalize();
+  return done;
 }
 
 describe('folderZip tests', () => {
@@ -107,6 +140,44 @@ describe('folderZip tests', () => {
 
     expect(await zipped()).to.have.all.keys('after', 'before');
     sinon.assert.calledOnceWithMatch(warn, 'between: not a file, a directory or a link');
+  });
+
+  it('is the same bytes zip-stream writes for the same folder', async () => {
+    await put('text.txt', 'line\n'.repeat(50000));
+    await put('random.bin', crypto.randomBytes(300 * 1024));
+    await put('empty', '');
+    await put('sub/deep/ünïcode.txt', 'u');
+    await fs.mkdir(path.join(dir, 'nothing'));
+    await fs.symlink('../text.txt', path.join(dir, 'sub', 'link'));
+    await fs.chmod(path.join(dir, 'random.bin'), 0o4751);
+    const times = {
+      'text.txt': '2021-03-04T05:06:07Z',
+      'random.bin': '1975-01-01T00:00:00Z',
+      empty: '2050-06-01T00:00:00Z',
+      'sub/deep/ünïcode.txt': '2043-12-31T23:59:59Z',
+      'sub/deep': '2000-02-29T12:00:01Z',
+      nothing: '1999-12-31T23:59:58Z',
+      sub: '2010-10-10T10:10:10Z',
+    };
+    for (const [name, time] of Object.entries(times)) {
+      await fs.utimes(path.join(dir, name), new Date(time), new Date(time));
+    }
+    await fs.lutimes(path.join(dir, 'sub', 'link'), new Date('2015-05-05T05:05:05Z'), new Date('2015-05-05T05:05:05Z'));
+
+    const ours = await buffer(zipFolder(dir));
+
+    expect(ours.equals(await referenceZip(dir))).to.equal(true);
+  });
+
+  it('holds no more than a bounded amount, however many entries it has', async () => {
+    // A central directory of about 600 KB, in names as long as a name can be.
+    await Promise.all(Array.from({ length: 2000 }, (_, i) => fs.mkdir(path.join(dir, `${i}`.padEnd(250, 'd')))));
+    const zip = zipFolder(dir);
+    let most = 0;
+    for await (const chunk of zip) {
+      most = Math.max(most, chunk.length + zip.readableLength + (zip.writableLength ?? 0));
+    }
+    expect(most).to.be.below(256 * 1024);
   });
 
   it('leaves out an entry whose name the zip would change, and everything under it', async () => {

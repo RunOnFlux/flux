@@ -1,8 +1,10 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const ZipStream = require('zip-stream').default;
+const { Readable } = require('node:stream');
+const zlib = require('node:zlib');
 
 const log = require('../../lib/log');
+const { ZipWriter, zipEntry } = require('./zipFormat');
 
 // Never through a link, and never waiting for a pipe's writer, whatever took the
 // file's place since it was looked at.
@@ -12,14 +14,14 @@ const READ = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NO
 // An application goes on changing its volume while it is read.
 const CHANGED = ['ENOENT', 'ENOTDIR', 'ELOOP', 'EINVAL'];
 
-// The zip writer reads a backslash as a separator and a leading `word:` as a
-// Windows drive, and rewrites the name.
-const REWRITTEN = /^\w+:|\\/;
+// A zip's only separator is `/` and its names carry no drive, so a name with
+// a backslash or a leading `word:` would unpack under another name.
+const NOT_ZIP_NAME = /^\w+:|\\/;
 
-/** Whether the zip holds a name as it is. One it would rewrite is logged. */
-function heldAsNamed(name, file) {
-  if (!REWRITTEN.test(name)) return true;
-  log.warn(`Folder zip leaves out ${file}: the zip would hold it under another name`);
+/** Whether the zip can hold a name as it is. One it cannot is logged. */
+function zipCanHold(name, file) {
+  if (!NOT_ZIP_NAME.test(name)) return true;
+  log.warn(`Folder zip leaves out ${file}: a zip cannot hold its name`);
   return false;
 }
 
@@ -46,7 +48,7 @@ async function* entriesUnder(folder, entries, prefix, keep) {
   for (const entry of entries) {
     const file = Buffer.concat([folder, Buffer.from('/'), entry.name]);
     const name = `${prefix}${entry.name}`;
-    const kept = keep(name) && heldAsNamed(name, file);
+    const kept = keep(name) && zipCanHold(name, file);
     // eslint-disable-next-line no-await-in-loop
     const stats = kept ? await unlessChanged(fs.lstat(file)) : null;
     if (stats) yield { file, name, stats };
@@ -62,73 +64,92 @@ function list(folder) {
   return fs.readdir(folder, { withFileTypes: true, encoding: 'buffer' });
 }
 
+// The fastest deflate: a zip is sent while it is made.
+const DEFLATE = { level: zlib.constants.Z_BEST_SPEED };
+
+/** A file's data, deflated, with its checksum and sizes counted on the entry. */
+async function* deflated(zip, source, entry) {
+  const deflate = zlib.createDeflateRaw(DEFLATE);
+  source.on('data', (chunk) => {
+    // eslint-disable-next-line no-param-reassign
+    entry.crc = zlib.crc32(chunk, entry.crc);
+    // eslint-disable-next-line no-param-reassign
+    entry.size += chunk.length;
+  });
+  source.once('error', (error) => deflate.destroy(error));
+  source.pipe(deflate);
+  for await (const chunk of deflate) {
+    // eslint-disable-next-line no-param-reassign
+    entry.compressed += chunk.length;
+    yield zip.out(chunk);
+  }
+}
+
+async function* fileEntry(zip, file, name) {
+  const handle = await unlessChanged(fs.open(file, READ));
+  if (!handle) return;
+  let source = null;
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) return;
+    const entry = zipEntry(name, 'file', stats);
+    source = handle.createReadStream();
+    yield zip.begin(entry);
+    yield* deflated(zip, source, entry);
+    yield zip.finish(entry);
+  } finally {
+    if (source) source.destroy();
+    else await handle.close();
+  }
+}
+
+function* storedEntry(zip, name, type, stats, content) {
+  const entry = zipEntry(name, type, stats);
+  entry.crc = zlib.crc32(content);
+  entry.size = content.length;
+  entry.compressed = content.length;
+  yield zip.begin(entry);
+  if (content.length) yield zip.out(content);
+  zip.finish(entry);
+}
+
+async function* linkEntry(zip, file, name, stats) {
+  const target = await unlessChanged(fs.readlink(file));
+  if (target === null) return;
+  const from = path.dirname(file.toString());
+  yield* storedEntry(zip, name, 'symlink', stats, Buffer.from(path.relative(from, path.resolve(from, target))));
+}
+
+async function* zipOf(folder, keep) {
+  const zip = new ZipWriter();
+  const root = Buffer.from(folder);
+  const held = await list(root).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for await (const { file, name, stats } of entriesUnder(root, held, '', keep)) {
+    if (stats.isFile()) yield* fileEntry(zip, file, name);
+    else if (stats.isSymbolicLink()) yield* linkEntry(zip, file, name, stats);
+    else if (stats.isDirectory()) yield* storedEntry(zip, name, 'directory', stats, Buffer.alloc(0));
+    else log.warn(`Folder zip leaves out ${file}: not a file, a directory or a link`);
+  }
+  yield* zip.end();
+}
+
 /**
- * A zip of what a folder holds, as a stream. It holds one file open at a time,
- * and none once it is destroyed. A folder that is not there gives an empty zip. It ends in an error when something in the
+ * A zip of what a folder holds, as a stream. It is made as it is read, so
+ * it holds no more than the stream's buffer and its central directory; it
+ * holds one file open at a time, and none once it is destroyed. A folder that
+ * is not there gives an empty zip. It ends in an error when something in the
  * folder cannot be read. An entry that goes while the folder is read is left
  * out, and so is one that is not a file, a directory or a link, or whose name
- * the zip would change, and everything under it; these are logged.
+ * a zip cannot hold, and everything under it; these are logged.
  * @param {string} folder
  * @param {(name: string) => boolean} [keep] given a name inside the zip.
  * @returns {import('node:stream').Readable}
  */
 function zipFolder(folder, keep = () => true) {
-  const zip = new ZipStream();
-  const closed = new AbortController();
-  zip.once('close', () => closed.abort());
-
-  const add = (content, { stats, ...data }) => new Promise((resolve, reject) => {
-    const stop = () => reject(closed.signal.reason);
-    closed.signal.addEventListener('abort', stop, { once: true });
-    // eslint-disable-next-line no-bitwise
-    zip.entry(content, { ...data, mode: stats.mode & 0o7777, date: stats.mtime }, (error) => {
-      closed.signal.removeEventListener('abort', stop);
-      if (error) reject(error); else resolve();
-    });
-  });
-
-  const addFile = async (file, name) => {
-    const handle = await unlessChanged(fs.open(file, READ));
-    if (!handle) return;
-    let source = null;
-    try {
-      const stats = await handle.stat();
-      if (!stats.isFile()) return;
-      source = handle.createReadStream();
-      source.once('error', (error) => zip.destroy(error));
-      await add(source, { name, stats });
-    } finally {
-      if (source) source.destroy();
-      else await handle.close();
-    }
-  };
-
-  const addLink = async (file, name, stats) => {
-    const target = await unlessChanged(fs.readlink(file));
-    if (target === null) return;
-    const from = path.dirname(file.toString());
-    await add(Buffer.alloc(0), {
-      name, type: 'symlink', linkname: path.relative(from, path.resolve(from, target)), stats,
-    });
-  };
-
-  const fill = async () => {
-    const root = Buffer.from(folder);
-    const held = await list(root).catch((error) => {
-      if (error.code === 'ENOENT') return [];
-      throw error;
-    });
-    for await (const { file, name, stats } of entriesUnder(root, held, '', keep)) {
-      if (stats.isFile()) await addFile(file, name);
-      else if (stats.isSymbolicLink()) await addLink(file, name, stats);
-      else if (stats.isDirectory()) await add(Buffer.alloc(0), { name: `${name}/`, type: 'directory', stats });
-      else log.warn(`Folder zip leaves out ${file}: not a file, a directory or a link`);
-    }
-    await zip.finalize();
-  };
-  fill().catch((error) => zip.destroy(error));
-
-  return zip;
+  return Readable.from(zipOf(folder, keep), { objectMode: false });
 }
 
 module.exports = { zipFolder };
