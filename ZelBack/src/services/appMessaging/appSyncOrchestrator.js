@@ -559,25 +559,13 @@ class AppSyncOrchestrator {
   }
 
   /**
-   * End every request still outstanding, because the round they belong to has.
+   * End every request still outstanding, because the round they belong to has,
+   * sparing the requests finishing work already received.
    *
    * Closing them is what stops their answers being accepted, so the response
    * gate and the deadlines read one fact and cannot disagree about whether a
    * peer is still being waited on. A peer that was mid-answer when the budget
    * ran out is recorded as having run out of time, which is what happened.
-   * @param {string} why For the log.
-   * @returns {number} how many were still outstanding.
-   */
-  #closeRound(why) {
-    const outstanding = STREAMS.reduce((sum, stream) => sum + this.#streams[stream].requests.settleAll('timedOut'), 0);
-    if (outstanding) {
-      log.info(`AppSyncOrchestrator - ${outstanding} state-sync ${outstanding === 1 ? 'request was' : 'requests were'} still outstanding when ${why}`);
-    }
-    return outstanding;
-  }
-
-  /**
-   * #closeRound, sparing the requests finishing work already received.
    * @param {string} why For the log.
    * @returns {void}
    */
