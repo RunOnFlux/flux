@@ -12,6 +12,8 @@ const upnpd = require('../../ZelBack/src/services/upnpd');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
+const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
+const updatePeers = require('../../ZelBack/src/services/appLifecycle/updatePeers');
 const updateRollout = require('../../ZelBack/src/services/appLifecycle/updateRollout');
 
 const { expect } = chai;
@@ -21,8 +23,6 @@ const OTHER = '10.0.0.2:16127';
 // The update's hash and the half each of OWN and OTHER falls in for it, by sha256(hash + address).
 const rankKey = (hash, address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
 const halfFor = (hash) => ([OWN, OTHER].sort((a, b) => rankKey(hash, a).localeCompare(rankKey(hash, b))).indexOf(OWN) % 2);
-// An update hash for which this node ranks first, or second, of the two holders.
-const hashRanking = (rank) => ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8'].find((hash) => halfFor(hash) === rank);
 const SLOT = updateRollout.SLOT_MS_PER_COMPONENT;
 // The update's block was stamped at UPDATE_BLOCK_S; the node is ready 5 s later.
 const UPDATE_BLOCK_S = 1800000000;
@@ -37,6 +37,11 @@ describe('updateRollout', () => {
   let checkSynced;
   let getBlock;
   let clock;
+  // what this node told its peers it is doing, per app
+  let intents;
+  // each other holder's answer, by address; one not here does not answer
+  let peers;
+  let askHolders;
   let now;
   // Moves the wall clock and the timers together.
   const advance = (ms) => {
@@ -75,6 +80,13 @@ describe('updateRollout', () => {
       query.name ? (locations[query.name] ?? []).filter((row) => !query.hash || row.hash === query.hash)
         : Object.keys(installed).map((name) => ({ name }))));
     sinon.stub(appsRuntimeState, 'switchesInProgress').resolves(new Map());
+    intents = {};
+    sinon.stub(appsRuntimeState, 'setUpdateIntent').callsFake(async (appName, doing) => { intents[appName] = doing; });
+    sinon.stub(appsRuntimeState, 'updateIntent').callsFake(async (appName) => ({ doing: intents[appName] ?? null, down: false }));
+    peers = { [OTHER]: { doing: null, down: false } };
+    askHolders = sinon.stub(updatePeers, 'askHolders').callsFake(async (appName) => (locations[appName] ?? [])
+      .filter((row) => row.ip !== OWN)
+      .map((row) => ({ ip: row.ip, ...(peers[row.ip] ?? { unanswered: true }) })));
     applyAppUpdate = sinon.stub(advancedWorkflows, 'applyAppUpdate').resolves({ kind: 'ready', changed: 1, gApp: false });
   });
 
@@ -582,130 +594,152 @@ describe('updateRollout', () => {
     });
   });
 
-  describe('a switch that waits for another holder', () => {
-    const LATE = hashRanking(1);
-    const FIRST = hashRanking(0);
+  describe('a switch asks the app\'s other holders first', () => {
     const switches = () => applyAppUpdate.getCalls().filter((call) => call.args.length === 1).length;
-
-    it('shrinking in place, waits until another holder announces the new version, then switches in its half\'s next slot', async () => {
-      inForce.myapp = { hash: LATE, height: 990 };
+    const ready = async (outcome = {}) => {
       applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
-        kind: 'ready', changed: 1, gApp: false, inPlace: true,
+        kind: 'ready', changed: 1, gApp: false, ...outcome,
       });
       await updateRollout.evaluate('myapp');
-      const { switchAt, gap } = updateRollout.stateOf('myapp');
-
-      advance(switchAt - NOW);
-      await settle();
-      expect(switches()).to.equal(0);
-      expect(updateRollout.stateOf('myapp').state).to.equal('held');
-      updateRollout.onBlock(1001);
-      await settle();
-      expect(switches()).to.equal(0);
-
-      // the announcement comes once its slot is over
-      advance(gap);
-      await settle();
-      locations.myapp = [{ ip: OWN }, { ip: OTHER, hash: LATE }];
-      updateRollout.onBlock(1002);
-      await settle();
-      const booked = updateRollout.stateOf('myapp');
-      expect(booked).to.include({ state: 'ready', switchAt: switchAt + 2 * gap });
-      expect(switches()).to.equal(0);
-
-      installed.myapp.hash = LATE;
+      return updateRollout.stateOf('myapp');
+    };
+    const atSwitch = async (booked) => {
       advance(booked.switchAt - now);
       await settle();
+    };
+
+    it('records that it is switching before it asks, and goes in its slot when no holder is shrinking', async () => {
+      let recordedWhenAsked;
+      askHolders.callsFake(async () => {
+        recordedWhenAsked = intents.myapp;
+        return [{ ip: OTHER, doing: null, down: false }];
+      });
+      await atSwitch(await ready());
+
+      expect(recordedWhenAsked).to.equal('switching');
       expect(switches()).to.equal(1);
     });
 
-    it('does not count a holder announcing the old version, or itself', async () => {
-      inForce.myapp = { hash: LATE, height: 990 };
-      locations.myapp = [{ ip: OWN, hash: LATE }, { ip: OTHER, hash: 'old' }];
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
-        kind: 'ready', changed: 1, gApp: false, inPlace: true,
-      });
-      await updateRollout.evaluate('myapp');
-      advance(updateRollout.stateOf('myapp').switchAt - NOW);
-      await settle();
+    it('goes to its half\'s next slot while another holder is down shrinking, and clears what it recorded', async () => {
+      peers[OTHER] = { doing: 'shrinking', down: true };
+      const booked = await ready();
+      await atSwitch(booked);
 
-      expect(updateRollout.stateOf('myapp').state).to.equal('held');
+      expect(switches()).to.equal(0);
+      expect(intents.myapp).to.equal(null);
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: booked.switchAt + 2 * booked.gap });
     });
 
-    it('shrinking in place as the lowest-ranked holder, goes first without waiting, once both halves\' first slots are over', async () => {
-      inForce.myapp = { hash: FIRST, height: 990 };
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
-        kind: 'ready', changed: 1, gApp: false, inPlace: true,
-      });
-      await updateRollout.evaluate('myapp');
-      const { switchAt, startsAt, gap } = updateRollout.stateOf('myapp');
-      expect(switchAt, 'canary: its slot is past both halves\' first').to.be.at.least(startsAt + 2 * gap);
-
-      installed.myapp.hash = FIRST;
-      advance(switchAt - NOW);
-      await settle();
-
-      expect(switches()).to.equal(1);
-    });
-
-    it('shrinking in place as the lowest-ranked holder of an app with no slots, waits until both halves\' first slots are over', async () => {
-      inForce.myapp = { hash: FIRST, height: 990 };
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
-        kind: 'ready', changed: 1, gApp: true, inPlace: true,
-      });
-      await updateRollout.evaluate('myapp');
-      advance(0);
-      await settle();
-      const held = updateRollout.stateOf('myapp');
-      expect(held.state).to.equal('held');
+    it('asks a holder still deciding a shrink once more, and goes if it has backed off', async () => {
+      askHolders.onFirstCall().resolves([{ ip: OTHER, doing: 'shrinking', down: false }]);
+      askHolders.onSecondCall().resolves([{ ip: OTHER, doing: null, down: false }]);
+      await atSwitch(await ready());
       expect(switches()).to.equal(0);
 
-      advance(held.startsAt + 2 * held.gap - now - 1);
-      updateRollout.onBlock(1001);
+      advance(5000);
       await settle();
+
+      sinon.assert.calledTwice(askHolders);
+      expect(switches()).to.equal(1);
+    });
+
+    it('goes to its next slot when a holder still deciding a shrink is shrinking when asked again', async () => {
+      peers[OTHER] = { doing: 'shrinking', down: false };
+      const booked = await ready();
+      await atSwitch(booked);
+      advance(5000);
+      await settle();
+
       expect(switches()).to.equal(0);
+      expect(updateRollout.stateOf('myapp').switchAt).to.equal(booked.switchAt + 2 * booked.gap);
+    });
 
-      installed.myapp.hash = FIRST;
-      advance(1);
-      updateRollout.onBlock(1002);
-      await settle();
-      advance(0);
-      await settle();
+    it('waits for a holder that does not answer for at most three of its slots', async () => {
+      delete peers[OTHER];
+      let booked = await ready();
+      for (let slot = 0; slot < 2; slot += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await atSwitch(booked);
+        expect(switches(), `slot ${slot}`).to.equal(0);
+        booked = updateRollout.stateOf('myapp');
+      }
+      await atSwitch(booked);
+
       expect(switches()).to.equal(1);
     });
 
-    it('booked after both halves\' first slots, waits for an announcement even when it copies', async () => {
-      inForce.myapp = { hash: LATE, height: 990 };
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: false });
-      applyAppUpdate.withArgs('myapp').resolves({ kind: 'busy' });
-      await updateRollout.evaluate('myapp');
-      const first = updateRollout.stateOf('myapp');
-      expect(first.switchAt, 'canary: its first slot is within both halves\' first').to.be.below(first.startsAt + 2 * first.gap);
+    it('a shrink in place is booked in a shrink turn this node owns', async () => {
+      const booked = await ready({ inPlace: true });
+      const turn = (booked.switchAt - booked.startsAt) / (2 * booked.gap);
 
-      advance(first.switchAt - NOW);
-      await settle();
-      expect(switches(), 'canary: busy in its first slot').to.equal(1);
-      const rebooked = updateRollout.stateOf('myapp');
-      expect(rebooked.switchAt).to.equal(first.switchAt + 2 * first.gap);
-
-      advance(rebooked.switchAt - now);
-      await settle();
-      expect(switches()).to.equal(1);
-      expect(updateRollout.stateOf('myapp').state).to.equal('held');
+      expect(Number.isInteger(turn)).to.equal(true);
+      expect(handbackTurns.turnOwner([OWN, OTHER], `new:${turn}`)).to.equal(OWN);
     });
 
-    it('never waits as the app\'s only holder', async () => {
-      inForce.myapp = { hash: LATE, height: 990 };
+    it('a shrink in place records that it is shrinking before it asks, and goes when another holder runs the app with nothing under way', async () => {
+      let recordedWhenAsked;
+      askHolders.callsFake(async () => {
+        recordedWhenAsked = intents.myapp;
+        return [{ ip: OTHER, doing: null, down: false }];
+      });
+      await atSwitch(await ready({ inPlace: true }));
+
+      expect(recordedWhenAsked).to.equal('shrinking');
+      expect(switches()).to.equal(1);
+    });
+
+    ['switching', 'shrinking'].forEach((doing) => {
+      it(`a shrink in place goes to its next turn while another holder is ${doing}, never waiting on it`, async () => {
+        peers[OTHER] = { doing, down: false };
+        const booked = await ready({ inPlace: true });
+        await atSwitch(booked);
+
+        expect(switches()).to.equal(0);
+        expect(intents.myapp).to.equal(null);
+        const next = updateRollout.stateOf('myapp');
+        expect(next.switchAt).to.be.above(booked.switchAt);
+        expect(handbackTurns.turnOwner([OWN, OTHER], `new:${(next.switchAt - next.startsAt) / (2 * next.gap)}`)).to.equal(OWN);
+      });
+    });
+
+    it('a shrink in place goes to its next turn while another holder is down', async () => {
+      peers[OTHER] = { doing: null, down: true };
+      await atSwitch(await ready({ inPlace: true }));
+
+      expect(switches()).to.equal(0);
+    });
+
+    it('a shrink in place goes to its next turn when no other holder answers', async () => {
+      delete peers[OTHER];
+      await atSwitch(await ready({ inPlace: true }));
+
+      expect(switches()).to.equal(0);
+      expect(intents.myapp).to.equal(null);
+    });
+
+    it('asks nobody as the app\'s only holder', async () => {
       locations.myapp = [{ ip: OWN }];
-      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
-        kind: 'ready', changed: 1, gApp: false, inPlace: true,
-      });
+      await atSwitch(await ready({ inPlace: true }));
 
-      await updateRollout.evaluate('myapp');
-      advance(0);
-      await settle();
+      sinon.assert.notCalled(askHolders);
+      expect(switches()).to.equal(1);
+    });
+
+    it('clears what it recorded when its switch never took the app down', async () => {
+      applyAppUpdate.withArgs('myapp').resolves({ kind: 'busy' });
+      await atSwitch(await ready());
 
       expect(switches()).to.equal(1);
+      expect(intents.myapp).to.equal(null);
+    });
+
+    it('at start, clears what a stopped process recorded before evaluating', async () => {
+      const cleared = sinon.stub(appsRuntimeState, 'clearIntentsNotSwitching').resolves();
+
+      await updateRollout.start();
+
+      sinon.assert.calledOnce(cleared);
+      sinon.assert.callOrder(cleared, applyAppUpdate);
     });
   });
 

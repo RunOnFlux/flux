@@ -9,12 +9,29 @@
 // holder of an app with a primary/standby component (only its primary serves), switches as soon
 // as it is ready. A change that restarts nothing is written at once.
 //
-// Slots keep the two halves apart only while both are in their first slots. A switch after them (a
-// busy one booked again, a copy that took long to be ready), and a switch that shrinks a volume in
-// place for as long as that takes, waits until another holder announces the new version, which a
-// holder does once its containers run again; it then switches in its half's next slot. The
-// lowest-ranked holder by this node's own location list goes without waiting, a shrink in place
-// only once both halves' first slots are over.
+// A switch that shrinks a volume in place is down for as long as that takes, past any slot, so the
+// holders of an app keep it and every other switch apart by asking each other directly
+// (updatePeers, POST /apps/updatestate) before going down:
+//
+// - Before it asks, a holder records what it is about to do: 'switching', or 'shrinking' for one
+//   in place (appsRuntimeState.setUpdateIntent). That record is its answer to a peer that asks;
+//   recorded first, two holders deciding at once cannot both miss each other. It is cleared when
+//   the holder backs off, or once its containers have started again.
+// - A switch, in its half's slot, asks every other holder on its location list. One down shrinking
+//   sends it to its half's next slot; one still deciding a shrink is asked once more after
+//   ASK_AGAIN_MS, and still shrinking then, the same. A holder that does not answer sends it to its
+//   next slot, at most UNANSWERED_SLOTS times running: a holder that has stopped keeps its location
+//   row for hours, and must not hold the update up for that long.
+// - A shrink in place starts only in a shrink turn of its own: turns are one slot cycle each from
+//   the update's block, each owned by one holder (handbackTurns.turnOwner over the holders'
+//   addresses). It goes only if no holder that answers is down, switching or shrinking, and at
+//   least one answered that it runs the app with nothing under way; otherwise it clears its record
+//   and tries in its next turn. It never waits on another holder, so a holder that never becomes
+//   ready (cannot pull, never hears of the update) holds nobody up.
+// - A holder that is the app's only one asks nobody.
+//
+// Model: fluxModels formal/direct-ask. With exactly two holders, one down shrinking and the other's
+// location list missing it at that moment, the other believes itself alone and switches.
 //
 // What this module holds is derived: from the installed row, the specification in force and the
 // location table, again at every event, so a node that restarts or misses one finds it again.
@@ -31,6 +48,8 @@ const generalService = require('../generalService');
 const upnpd = require('../upnpd');
 const dockerService = require('../dockerService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
+const handbackTurns = require('../utils/handbackTurns');
+const updatePeers = require('./updatePeers');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
 
 // An update that is declined, or whose switch leaves the app out of date, is tried again after
@@ -39,6 +58,10 @@ const MAX_RETRY_BLOCKS = 64;
 // A slot's length per component the update changes, and what a switch takes of it per component.
 const SLOT_MS_PER_COMPONENT = 30000;
 const SWITCH_MS_PER_COMPONENT = 20000;
+// A switch asks a holder still deciding a shrink once more after this.
+const ASK_AGAIN_MS = 5000;
+// A holder that does not answer sends a switch to its next slot at most this many times running.
+const UNANSWERED_SLOTS = 3;
 
 /**
  * How long the last pass of a volume's copy may take inside a switch (shrinkCopies): what a slot
@@ -49,9 +72,9 @@ function lastPassBudgetMs() {
   return SLOT_MS_PER_COMPONENT - SWITCH_MS_PER_COMPONENT;
 }
 
-// appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'held'|'asking'|'waiting'|'switching', startsAt,
-//   readyAt, half, gap, alone, inPlace, retryAt, attempts, failedSwitches }; times in ms since the
-//   epoch, gap in ms.
+// appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'waiting'|'switching', startsAt,
+//   readyAt, half, gap, alone, inPlace, retryAt, attempts, failedSwitches, unansweredSlots };
+//   times in ms since the epoch, gap in ms.
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
 const timers = new Map();
@@ -88,37 +111,41 @@ async function placeOf(appName, hash) {
   const key = (address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
   const ranked = [...holders].sort((a, b) => key(a).localeCompare(key(b)));
   const rank = Math.max(0, ranked.indexOf(own));
-  return { half: rank % 2, rank, alone: ranked.length === 1 };
+  return {
+    half: rank % 2, rank, alone: ranked.length === 1, holders: ranked, own,
+  };
 }
 
 /**
- * Whether another holder of the app announces the update's version.
+ * The start of this node's next shrink turn at or after `fromMs`: turns are one slot cycle each
+ * from the update's block, each owned by the holder with the lowest hash of the turn and its
+ * address. The app's only holder needs no turn.
  * @param {string} appName
- * @param {string} hash the update's
- * @returns {Promise<boolean>}
+ * @param {{hash: string, startsAt: number, gap: number}} update
+ * @param {number} fromMs ms since the epoch
+ * @returns {Promise<number>} ms since the epoch
  */
-async function anotherHolderUpdated(appName, hash) {
-  const own = fluxNetworkHelper.getKnownLocalSocketAddress();
-  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
-  const rows = await dbHelper.findInDatabase(database, globalAppsLocations, { name: appName, hash }, { projection: { _id: 0, ip: 1 } });
-  return rows.some((row) => row.ip && row.ip !== own);
+async function nextShrinkTurn(appName, update, fromMs) {
+  const place = await placeOf(appName, update.hash);
+  if (place.alone || !place.own) return fromMs;
+  const cycle = 2 * update.gap;
+  let turn = Math.max(0, Math.ceil((fromMs - update.startsAt) / cycle));
+  // Each turn is any holder's with equal chance: past this many, this node is not on its own list.
+  const last = turn + 64 * place.holders.length;
+  while (turn <= last && handbackTurns.turnOwner(place.holders, `${update.hash}:${turn}`) !== place.own) turn += 1;
+  return update.startsAt + turn * cycle;
 }
 
 /**
- * Whether a booked update may switch now, or has to wait for another holder (see the head of
- * this file).
+ * When an update booked again goes: a shrink in place at its next shrink turn, anything else in
+ * its half's next slot.
  * @param {string} appName
  * @param {object} update
- * @param {number} now ms since the epoch
- * @returns {Promise<boolean>}
+ * @param {number} fromMs ms since the epoch
+ * @returns {Promise<number>} ms since the epoch
  */
-async function mayGo(appName, update, now) {
-  if (update.alone) return true;
-  const firstSlotsOver = now >= update.startsAt + 2 * update.gap;
-  if (!firstSlotsOver && !update.inPlace) return true;
-  const place = await placeOf(appName, update.hash);
-  if (place.alone || (place.rank === 0 && firstSlotsOver)) return true;
-  return anotherHolderUpdated(appName, update.hash);
+async function nextChance(appName, update, fromMs) {
+  return update.inPlace && !update.gApp ? nextShrinkTurn(appName, update, fromMs) : switchTime(update, fromMs);
 }
 
 /**
@@ -186,40 +213,106 @@ function book(appName, update) {
  */
 function inSlot(appName, update) {
   const now = Date.now();
-  if (update.gApp || update.alone || now < update.switchAt + update.gap) {
+  const window = update.inPlace && !update.gApp ? 2 * update.gap : update.gap;
+  if (update.gApp || update.alone || now < update.switchAt + window) {
     // eslint-disable-next-line no-use-before-define
-    goIfMay(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+    goIfClear(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
   } else {
-    book(appName, { ...update, switchAt: switchTime(update, now) });
+    // eslint-disable-next-line no-use-before-define
+    bookAgain(appName, update, now);
   }
 }
 
 /**
- * Switches a booked update now if it may; otherwise holds it until another holder announces the
- * new version, asked again at each block (bookOnceMay).
+ * Books an update at its next chance after `fromMs`.
+ * @param {string} appName
+ * @param {object} update
+ * @param {number} fromMs ms since the epoch
+ * @returns {Promise<void>}
+ */
+async function bookAgain(appName, update, fromMs) {
+  let switchAt;
+  try {
+    switchAt = await nextChance(appName, update, fromMs);
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: its next turn cannot be read, asked again at the next block: ${error.message}`);
+    // eslint-disable-next-line no-use-before-define
+    retryLater(appName, { ...update, attempts: 0 }, currentHeight());
+    return;
+  }
+  if (updates.get(appName)?.hash !== update.hash) return;
+  book(appName, { ...update, state: 'ready', switchAt });
+}
+
+/**
+ * Whether the answers let this update go down now (see the head of this file).
+ * @param {object} update
+ * @param {Array<object>} answers updatePeers.askHolders
+ * @returns {{go: boolean, why: string}}
+ */
+function judgeAnswers(update, answers) {
+  if (update.inPlace && !update.gApp) {
+    if (answers.some((a) => !a.unanswered && (a.down || a.doing))) return { go: false, why: 'another holder is switching or shrinking' };
+    if (!answers.some((a) => !a.unanswered && !a.down && !a.doing)) return { go: false, why: 'no other holder answered that it runs the app' };
+    return { go: true, why: 'clear' };
+  }
+  if (answers.some((a) => a.doing === 'shrinking')) return { go: false, why: 'another holder is shrinking in place' };
+  if (answers.some((a) => a.unanswered) && (update.unansweredSlots ?? 0) + 1 < UNANSWERED_SLOTS) {
+    return { go: false, why: 'another holder did not answer' };
+  }
+  return { go: true, why: 'clear' };
+}
+
+/**
+ * Switches a booked update now if the app's other holders let it (see the head of this file);
+ * otherwise books it at its next chance.
  * @param {string} appName
  * @param {object} update
  */
-async function goIfMay(appName, update) {
-  let may;
-  try {
-    may = await mayGo(appName, update, Date.now());
-  } catch (error) {
-    log.error(`updateRollout - ${appName}: whether its switch may go cannot be read: ${error.message}`);
-    may = false;
-  }
-  if (updates.get(appName)?.hash !== update.hash) return;
-  if (may) {
+async function goIfClear(appName, update) {
+  if (update.alone) {
     // eslint-disable-next-line no-use-before-define
     await switchNow(appName, update);
     return;
   }
-  if (!['held', 'asking'].includes(updates.get(appName)?.state)) {
-    fluxEventBus.publish('update:held', {
-      name: appName, hash: update.hash, inPlace: Boolean(update.inPlace), at: Date.now(),
-    });
+  const doing = update.inPlace && !update.gApp ? 'shrinking' : 'switching';
+  let answers;
+  try {
+    await appsRuntimeState.setUpdateIntent(appName, doing);
+    answers = await updatePeers.askHolders(appName);
+    if (doing === 'switching' && answers.some((a) => a.doing === 'shrinking' && !a.down)) {
+      await new Promise((resolve) => { setTimeout(resolve, ASK_AGAIN_MS).unref?.(); });
+      answers = await updatePeers.askHolders(appName);
+    }
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: its holders could not be asked: ${error.message}`);
+    answers = null;
   }
-  updates.set(appName, { ...update, state: 'held' });
+  if (updates.get(appName)?.hash !== update.hash) {
+    await appsRuntimeState.setUpdateIntent(appName, null).catch(() => {});
+    return;
+  }
+  const verdict = answers ? judgeAnswers(update, answers) : { go: false, why: 'its holders could not be asked' };
+  fluxEventBus.publish('update:asked', {
+    name: appName,
+    hash: update.hash,
+    doing,
+    go: verdict.go,
+    why: verdict.why,
+    answers: (answers ?? []).map(({ ip, doing: theirs, down, unanswered }) => ({
+      ip, doing: theirs ?? null, down: Boolean(down), unanswered: Boolean(unanswered),
+    })),
+    at: Date.now(),
+  });
+  if (verdict.go) {
+    // eslint-disable-next-line no-use-before-define
+    await switchNow(appName, { ...update, unansweredSlots: 0 });
+    return;
+  }
+  await appsRuntimeState.setUpdateIntent(appName, null).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+  const unanswered = answers?.some((a) => a.unanswered) && !answers.some((a) => a.doing === 'shrinking');
+  const next = { ...update, unansweredSlots: unanswered ? (update.unansweredSlots ?? 0) + 1 : 0 };
+  await bookAgain(appName, next, Date.now() + 1);
 }
 
 function retryLater(appName, update, height) {
@@ -281,7 +374,17 @@ async function prepare(appName, update) {
         inPlace: Boolean(outcome.inPlace),
         attempts: 0,
       };
-      ready.switchAt = switchTime(ready, ready.readyAt);
+      try {
+        ready.switchAt = await nextChance(appName, ready, ready.readyAt);
+      } catch (error) {
+        log.error(`updateRollout - ${appName}: its shrink turn is unknown: ${error.message}`);
+        ready.switchAt = null;
+      }
+      if (updates.get(appName)?.hash !== update.hash) return;
+      if (ready.switchAt === null) {
+        retryLater(appName, { ...update, attempts: 0 }, height);
+        return;
+      }
       book(appName, ready);
       fluxEventBus.publish('update:ready', {
         name: appName,
@@ -345,6 +448,12 @@ async function switchNow(appName, update) {
       name: appName, hash: update.hash, kind, height, retryAt: updates.get(appName).retryAt,
     });
   };
+  // A switch that never took the app down leaves nothing for its peers to wait on.
+  try {
+    if (!(await appsRuntimeState.updateIntent(appName)).down) await appsRuntimeState.setUpdateIntent(appName, null);
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: what it told its peers it was doing could not be cleared: ${error.message}`);
+  }
   // What the app is at is read while the update is still held as switching, so an update that
   // comes meanwhile is left to the evaluation below.
   const failed = outcome.kind !== 'busy' && outcome.kind !== 'deferred' && await leftOutOfDate(appName, update.hash);
@@ -355,7 +464,7 @@ async function switchNow(appName, update) {
     log.warn(`updateRollout - ${appName}: its update was not applied (${failedSwitches} in a row)`);
     askAgain({ ...update, failedSwitches, attempts: failedSwitches - 1 }, 'failed');
   } else if (outcome.kind === 'busy' && !update.gApp && !update.alone) {
-    book(appName, { ...update, state: 'ready', switchAt: switchTime(update, Date.now() + 1) });
+    await bookAgain(appName, update, Date.now() + 1);
   } else if (outcome.kind === 'busy' || outcome.kind === 'deferred') {
     // It has no slot to wait for: asked again at the next block, as while preparing.
     askAgain({ ...update, attempts: 0 }, outcome.kind);
@@ -496,6 +605,8 @@ async function settleSwitches() {
       if (await containersStarted(appName)) {
         // eslint-disable-next-line no-await-in-loop
         await appsRuntimeState.setSwitchingFrom(appName, null);
+        // eslint-disable-next-line no-await-in-loop
+        await appsRuntimeState.setUpdateIntent(appName, null);
         settledAny = true;
         fluxEventBus.publish('update:switchAnnounced', { name: appName });
       }
@@ -504,29 +615,6 @@ async function settleSwitches() {
     }
   }
   if (settledAny) await announce();
-}
-
-/**
- * A held update that may now go is booked in its half's next slot, so the halves stay apart;
- * one that still may not stays held.
- * @param {string} appName
- * @param {object} update the held update
- * @returns {Promise<void>}
- */
-async function bookOnceMay(appName, update) {
-  let may;
-  try {
-    may = await mayGo(appName, update, Date.now());
-  } catch (error) {
-    log.error(`updateRollout - ${appName}: whether its switch may go cannot be read: ${error.message}`);
-    may = false;
-  }
-  if (updates.get(appName)?.hash !== update.hash || updates.get(appName)?.state !== 'asking') return;
-  if (!may) {
-    updates.set(appName, { ...update, state: 'held' });
-    return;
-  }
-  book(appName, { ...update, state: 'ready', switchAt: switchTime(update, Date.now()) });
 }
 
 /**
@@ -554,17 +642,28 @@ function onBlock(height) {
   for (const [appName, update] of [...updates]) {
     if (update.state === 'waiting' && height >= update.retryAt) {
       prepare(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
-    } else if (update.state === 'held') {
-      updates.set(appName, { ...update, state: 'asking' });
-      // eslint-disable-next-line no-use-before-define
-      bookOnceMay(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
     }
   }
+}
+
+/**
+ * Starts the rollout once boot has decided the apps: clears what a stopped process told its peers
+ * it was about to do, then evaluates every installed app.
+ * @returns {Promise<void>}
+ */
+async function start() {
+  try {
+    await appsRuntimeState.clearIntentsNotSwitching();
+  } catch (error) {
+    log.error(`updateRollout - the intents a stopped process left could not be cleared: ${error.message}`);
+  }
+  await evaluateAll();
 }
 
 module.exports = {
   evaluate,
   evaluateAll,
+  start,
   onBlock,
   copySettled,
   lastPassBudgetMs,

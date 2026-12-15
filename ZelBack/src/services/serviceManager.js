@@ -697,7 +697,7 @@ async function startFluxFunctions() {
     explorerService.getBlockEmitter().on('blocksProcessed', (height) => volumeResizes.onBlock(height));
     shrinkCopies.configure({ lastPassBudgetMs: updateRollout.lastPassBudgetMs, settled: updateRollout.copySettled });
     explorerService.getBlockEmitter().on('blocksProcessed', () => shrinkCopies.onBlock());
-    globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll())
+    globalState.waitForBootAppsDecided().then(() => updateRollout.start())
       .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
