@@ -326,8 +326,6 @@ const POLICY = {
   'POST /flux/broadcastmessage': 'fluxteam +approval',
   'POST /flux/broadcastmessagetooutgoing': 'fluxteam +approval',
   'POST /flux/broadcastmessagetoincoming': 'fluxteam +approval',
-  'GET /apps/fluxshare/getfolder/:folder?': 'admin',
-  'GET /apps/fluxshare/getfile/:file?': 'admin +signedurl',
   'GET /apps/fileoperationimage/:imageid': 'public',
   'GET /apps/getfolderinfo/:appname?/:component?/:folder?': 'appownerorfluxteam app=appname scope=files',
   'GET /apps/createfolder/:appname?/:component?/:folder?': 'appownerorfluxteam app=appname scope=files +approval',

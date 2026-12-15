@@ -30,7 +30,6 @@ const idService = require('./services/idService');
 const nodeHealthService = require('./services/nodeHealthService');
 const fluxService = require('./services/fluxService');
 const fluxCommunication = require('./services/fluxCommunication');
-const fluxshareService = require('./services/fluxshareService');
 const paymentRelayService = require('./services/paymentRelayService');
 const fluxCommunicationMessagesSender = require('./services/fluxCommunicationMessagesSender');
 const appQueryService = require('./services/appQuery/appQueryService');
@@ -91,7 +90,6 @@ const ANYONE = Object.freeze({ privilege: PUBLIC, teamApproval: false });
 const REPORTS_PRIVILEGE = Object.freeze({ privilege: PUBLIC, reportsPrivilege: true, teamApproval: false });
 const SIGNED_IN = Object.freeze({ privilege: Privilege.USER, teamApproval: false });
 const OPERATOR = Object.freeze({ privilege: Privilege.NODE_OPERATOR, teamApproval: false });
-const OPERATOR_DOWNLOAD = Object.freeze({ privilege: Privilege.NODE_OPERATOR, teamApproval: false, signedUrl: true });
 const OPERATOR_OR_TEAM = Object.freeze({ privilege: Privilege.NODE_OPERATOR_OR_FLUX_TEAM, teamApproval: false });
 const TEAM = Object.freeze({ privilege: Privilege.FLUX_TEAM, teamApproval: false });
 const TEAM_CHANGE = Object.freeze({ privilege: Privilege.FLUX_TEAM, teamApproval: true });
@@ -592,12 +590,6 @@ module.exports = [
   { method: 'post', path: '/flux/broadcastmessage', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageFromUserPost' },
   { method: 'post', path: '/flux/broadcastmessagetooutgoing', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToOutgoingFromUserPost' },
   { method: 'post', path: '/flux/broadcastmessagetoincoming', auth: TEAM_CHANGE, module: fluxCommunicationMessagesSender, fn: 'broadcastMessageToIncomingFromUserPost' },
-  // What is left of FluxShare: an operator collects the files a previous
-  // release let them put on the node. Read only, and the node's operator only -
-  // the token that served a file to whoever held the link is gone with the rest.
-  // The node operator's own files on their hardware: never the flux team.
-  { method: 'get', path: '/apps/fluxshare/getfolder/:folder?', auth: OPERATOR, module: fluxshareService, fn: 'fluxShareGetFolder' },
-  { method: 'get', path: '/apps/fluxshare/getfile/:file?', auth: OPERATOR_DOWNLOAD, module: fluxshareService, fn: 'fluxShareDownloadFile' },
   // Handing the file operation image to a node that cannot reach the registry.
   // Open to other Flux nodes rather than to an owner: it carries no app data,
   // and a node needing it has nobody to authenticate as.
