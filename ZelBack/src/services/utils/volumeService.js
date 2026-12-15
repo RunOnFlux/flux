@@ -914,6 +914,7 @@ async function resizeVolume(appId, sizeGib) {
     if (error) throw new Error(`the volume of ${appId} could not be unmounted to shrink it: ${error.message}`);
   }
   try {
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_IN_PLACE, appId);
     // A filesystem something still holds (a container mounting it) is not shrunk under it.
     const holders = await loopDevicesOf(image).catch((failure) => [failure.message]);
     if (holders.length) throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
