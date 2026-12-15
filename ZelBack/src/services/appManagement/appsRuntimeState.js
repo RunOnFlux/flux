@@ -820,6 +820,43 @@ async function setSwitchingFrom(appName, hash) {
 }
 
 /**
+ * Records what this node is about to do to an app for its update, which its peers are told when
+ * they ask (updatePeers): 'switching' or 'shrinking' (in place), set before it asks them and
+ * cleared when it backs off or its containers have started again. Rejects when the record cannot
+ * be written: the node must not ask, nor go down, without it.
+ * @param {string} appName
+ * @param {('switching'|'shrinking'|null)} doing
+ */
+async function setUpdateIntent(appName, doing) {
+  await setFields(switchKey(appName), { doing });
+}
+
+/**
+ * What this node is doing to an app for its update: `doing` as setUpdateIntent recorded it, and
+ * `down` while its switch is in progress (setSwitchingFrom). Rejects when the record cannot be read.
+ * @param {string} appName
+ * @returns {Promise<{doing: (string|null), down: boolean}>}
+ */
+async function updateIntent(appName) {
+  const row = await getState(switchKey(appName));
+  return { doing: row?.doing ?? null, down: typeof row?.switchingFrom === 'string' };
+}
+
+/**
+ * Clears every intent whose switch has not begun: one a process left when it stopped while asking.
+ * Run once at start, before this node asks or answers.
+ * @returns {Promise<void>}
+ */
+async function clearIntentsNotSwitching() {
+  await dbHelper.updateInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier: { $regex: '^switch:' }, doing: { $type: 'string' }, switchingFrom: { $not: { $type: 'string' } } },
+    { $set: { doing: null, updatedAt: Date.now() } },
+  );
+}
+
+/**
  * The apps whose update is switching, with the version each announces meanwhile. Rejects when the
  * records cannot be read.
  * @returns {Promise<Map<string, string>>} app name -> version held before the switch
@@ -1111,6 +1148,9 @@ module.exports = {
   getShrinkIntent,
   setSwitchingFrom,
   switchesInProgress,
+  setUpdateIntent,
+  updateIntent,
+  clearIntentsNotSwitching,
   setVolumeImageRemovedByFluxOs,
   setVolumeOwed,
   setResizeOwed,
