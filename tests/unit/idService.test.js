@@ -1104,16 +1104,14 @@ describe('idService tests', () => {
     const sessions = () => dbHelper.databaseConnection().db(config.database.local.database)
       .collection(config.database.local.collections.loggedUsers);
     const stored = { $in: ['z1', 'z2'] };
-    // The handler reads its body from the request stream and answers when it ends.
     const logoutAs = async (zelid, loginPhrase) => {
-      const req = new PassThrough();
-      req.headers = { zelidauth: JSON.stringify({ zelid, loginPhrase: 'p0', signature: 'sig' }) };
+      const req = {
+        headers: { zelidauth: JSON.stringify({ zelid, loginPhrase: 'p0', signature: 'sig' }) },
+        body: { loginPhrase },
+      };
       const res = generateResponse();
-      const answered = new Promise((resolve) => { res.json = sinon.fake(() => { setImmediate(resolve); }); });
-      req.end(JSON.stringify({ loginPhrase }));
+      res.json = sinon.fake();
       await idService.logoutSpecificSession(req, res);
-      await answered;
-      await new Promise((resolve) => { setTimeout(resolve, 20); });
       return res;
     };
 
