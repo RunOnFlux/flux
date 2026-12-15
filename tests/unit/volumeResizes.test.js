@@ -121,6 +121,8 @@ describe('volumeResizes', () => {
       const token = operationRegistry.acquire('myapp', 'backup', 'test');
       await block(1001);
       expect(failures()).to.have.lengthOf(1);
+      expect(published.withArgs('volume:resizeDeferred').args.map(([, data]) => data), 'the deferral and the block it waits for')
+        .to.deep.equal([{ identifier: ID, hdd: 5, height: 1001, retryAt: 1002, reason: published.withArgs('volume:resizeDeferred').firstCall.args[1].reason }]);
       operationRegistry.release('myapp', token);
 
       await block(1002);
