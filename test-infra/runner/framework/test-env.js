@@ -1205,6 +1205,10 @@ export async function createTestEnv({
   // container marker, as on an Arcane host. Their chunks are swap devices of the
   // host's kernel, so a suite naming any runs alone, with E2E_HOST_KERNEL=1.
   swapPoolNodes = [],
+  // Nodes whose app disk (/mnt/appdata: app volume images, the node's docker) is an
+  // XFS filesystem of this many GiB rather than the box's own disk, so a suite can
+  // fill it: { [index]: gib }.
+  appDiskGib = {},
 } = {}) {
   if (harnessClock !== false && harnessClock !== true) throw new Error(`createTestEnv: harnessClock is true or false, not ${harnessClock}`);
   for (const [index, group] of Object.entries(ipGroups)) {
@@ -1231,6 +1235,10 @@ export async function createTestEnv({
   }
   for (const index of swapPoolNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: swapPoolNodes names node ${index}, outside a fleet of ${nodes}`);
+  }
+  for (const [index, gib] of Object.entries(appDiskGib)) {
+    if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) >= nodes) throw new Error(`createTestEnv: appDiskGib names node ${index}, outside a fleet of ${nodes}`);
+    if (!Number.isInteger(gib) || gib < 8) throw new Error(`createTestEnv: appDiskGib gives node ${index} ${gib} GiB; a node's docker needs at least 8`);
   }
   if (swapPoolNodes.length && process.env.E2E_HOST_KERNEL !== '1') {
     throw new Error('createTestEnv: swapPoolNodes adds swap devices to the host kernel; run alone with E2E_HOST_KERNEL=1');
@@ -1533,7 +1541,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts, appDiskGib);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1571,7 +1579,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}, appDiskGib = {}) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -2043,6 +2051,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     if (pausedSyncthingNodes.includes(i)) nodeEnv.FLUX_SYNCTHING_PAUSED = '1';
     if (freezableDockerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_DOCKER_ROOT = 'true';
     if (swapPoolNodes.includes(i)) nodeEnv.FLUX_E2E_SWAP_POOL = 'true';
+    if (appDiskGib[i]) nodeEnv.FLUX_E2E_APP_DISK_GIB = String(appDiskGib[i]);
     if (freezableContainerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_CONTAINER_ROOT = 'true';
     if (proxiedNodes.includes(i)) nodeEnv.FLUX_E2E_FRONT_PROXY = '1';
     if (fluxdLogins[i]) {
