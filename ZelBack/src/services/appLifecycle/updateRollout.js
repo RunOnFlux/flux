@@ -30,8 +30,8 @@
 //   ready (cannot pull, never hears of the update) holds nobody up.
 // - A holder that is the app's only one asks nobody.
 //
-// Model: fluxModels formal/direct-ask. With exactly two holders, one down shrinking and the other's
-// location list missing it at that moment, the other believes itself alone and switches.
+// With exactly two holders, one down shrinking and the other's location list missing it at that
+// moment, the other believes itself alone and switches.
 //
 // What this module holds is derived: from the installed row, the specification in force and the
 // location table, again at every event, so a node that restarts or misses one finds it again.
