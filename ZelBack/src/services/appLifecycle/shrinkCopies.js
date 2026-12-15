@@ -11,7 +11,8 @@
 // owed.
 //
 // A copy that is ready is passed again at each block, so its last pass stays short however long
-// the switch waits. What is held here is in memory: after a restart the update prepares again
+// the switch waits. Nothing copies while an operation holds the app: the switch makes its own
+// last pass, after any pass already running has ended. What is held here is in memory: after a restart the update prepares again
 // and the copy is made anew, its leftovers removed first.
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -82,7 +83,21 @@ async function drop(appId, job, state, reason) {
 async function pass(appId) {
   const job = jobs.get(appId);
   if (!job || job.passing || !job.copy || (job.state !== 'copying' && job.state !== 'ready')) return;
-  jobs.set(appId, { ...job, passing: true });
+  // While an operation holds the app (its update's switch among them) nothing copies: the switch
+  // makes the last pass itself. Passes go on at the next block once it is released.
+  if (globalState.heldApps.includes(job.appName)) return;
+  let finished;
+  const inFlight = new Promise((resolve) => { finished = resolve; });
+  jobs.set(appId, { ...job, passing: true, inFlight });
+  try {
+    // eslint-disable-next-line no-use-before-define
+    await passOnce(appId, job);
+  } finally {
+    finished();
+  }
+}
+
+async function passOnce(appId, job) {
   const start = Date.now();
   let result;
   try {
@@ -100,12 +115,12 @@ async function pass(appId) {
   const current = jobs.get(appId);
   const lastMs = Date.now() - start;
   if (!PASS_OK.has(result.exitCode)) {
-    await drop(appId, { ...current, passing: false }, 'inPlace', `a copy pass failed (exit ${result.exitCode}): ${result.output.slice(-300)}`);
+    await drop(appId, { ...current, passing: false, inFlight: null }, 'inPlace', `a copy pass failed (exit ${result.exitCode}): ${result.output.slice(-300)}`);
     onSettled(job.appName);
     return;
   }
   const next = {
-    ...current, passing: false, lastMs, previousStart: current.lastStart, lastStart: start,
+    ...current, passing: false, inFlight: null, lastMs, previousStart: current.lastStart, lastStart: start,
   };
   if (current.state === 'copying') {
     if (lastMs <= budgetMs()) {
@@ -231,6 +246,8 @@ function methodFor(appId) {
  * @returns {Promise<boolean>}
  */
 async function swap(appId) {
+  // A pass already running when the switch took the app ends before the last pass begins.
+  await jobs.get(appId)?.inFlight;
   const job = jobs.get(appId);
   if (!job || job.state !== 'ready' || !job.copy) return false;
   jobs.set(appId, { ...job, passing: true });
@@ -254,12 +271,13 @@ async function swap(appId) {
 }
 
 /**
- * A block processed at the tip: a ready copy is passed again, so its last pass stays short.
+ * A block processed at the tip: a ready copy is passed again, so its last pass stays short, and a
+ * copy whose passes stopped while its app was held goes on.
  * @returns {void}
  */
 function onBlock() {
   for (const [appId, job] of jobs) {
-    if (job.state === 'ready' && !job.passing) pass(appId).catch((error) => log.error(`shrinkCopies - ${appId}: ${error.message}`));
+    if ((job.state === 'ready' || job.state === 'copying') && !job.passing) pass(appId).catch((error) => log.error(`shrinkCopies - ${appId}: ${error.message}`));
   }
 }
 
