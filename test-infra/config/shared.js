@@ -300,5 +300,6 @@ module.exports = {
     // the one ahead takes to commit: production's six, at this fleet's cycle.
     // Suites wait on election decisions, never on this.
     masterSlaveStaggerMs: 18000,
+    installation: { delay: 5 },
   },
 };

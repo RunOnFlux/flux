@@ -2253,4 +2253,16 @@ describe('appSpawner tests', () => {
       expect(filtered).to.have.lengthOf(2); // Bug: nothing filtered
     });
   });
+
+  describe('the wait between its passes', () => {
+    // eslint-disable-next-line global-require
+    const path = require('path');
+    for (const [where, file] of [['production', '../../ZelBack/config/default.js'], ['the unit suite', 'globalconfig/default.js']]) {
+      it(`is in the ${where} configuration`, () => {
+        // eslint-disable-next-line global-require, import/no-dynamic-require
+        const { fluxapps } = require(path.join(__dirname, file));
+        expect(fluxapps.installation.delay).to.be.a('number').above(0);
+      });
+    }
+  });
 });

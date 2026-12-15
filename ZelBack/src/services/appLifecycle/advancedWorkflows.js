@@ -3732,11 +3732,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
  *
  * At most one app goes per pass, and the PASS is the spacing: this returns as
  * soon as one app has gone, and explorerService runs it again every
- * removeFluxAppsPeriod * speedMultiplier blocks. config.fluxapps.removal.delay
- * is not read here, or anywhere else - it paced a serviceHelper.delay() inside
- * a loop that removed several apps in one pass, and that sleep held the whole
- * pass open: everything behind it waited, and every decision after it was made
- * against an installed-app list read minutes earlier. One pass runs at a
+ * removeFluxAppsPeriod * speedMultiplier blocks. One pass runs at a
  * time: a pass started while another is running returns at once, and the
  * scanner asks again on a later block.
  * @param {object} pass
