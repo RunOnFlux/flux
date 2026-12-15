@@ -21,7 +21,9 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { mineFleetBlock } from '../framework/fleet-chain.js';
 import { execInContainer, isAppContainerRunning } from '../framework/container.js';
-import { appDiskFree, fillAppDisk, folderVolumeRoot } from '../framework/volume-fixture.js';
+import {
+  appDiskFree, fillAppDisk, folderVolumeImage, folderVolumeRoot,
+} from '../framework/volume-fixture.js';
 import {
   ROLLOUT_BLOCK_MS, SLOT_MS_PER_COMPONENT, rolloutComponent, installForRollout, markEvents, appEvents, untilUpdated,
 } from '../framework/update-rollout.js';
@@ -72,12 +74,15 @@ describe('a shrink with no room for a copy', function () {
 
   before(async function () {
     this.timeout(900000);
-    env = await createTestEnv({ hookCtx: this, nodes: 4, appDiskGib: { 1: 40, 2: 40 } });
+    env = await createTestEnv({ hookCtx: this, nodes: 4, appDiskGib: { 1: 4096, 2: 4096 } });
     await bootAndPeer(env);
     app = await installForRollout(env, {
       appName, holders: HOLDERS, compose: [rolloutComponent(appName, 'v1', { hdd: 4 })],
     });
     for (const i of HOLDERS) {
+      // eslint-disable-next-line no-await-in-loop
+      const onDisk = await execInContainer(node(i), `test -f ${folderVolumeImage(folderId)}`);
+      expect(onDisk.exitCode, 'fixture: the volume\'s image is on the app disk').to.equal(0);
       // eslint-disable-next-line no-await-in-loop
       await fillAppDisk(node(i), 10);
       // eslint-disable-next-line no-await-in-loop
