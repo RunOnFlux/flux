@@ -55,6 +55,7 @@ const primaryRole = require('./primaryRole');
 const leavingCopy = require('./leavingCopy');
 const { ElectedPrimary } = require('./electedPrimary');
 const handbackTurns = require('../utils/handbackTurns');
+const evacuationStaging = require('../evacuationStaging');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
@@ -3494,7 +3495,7 @@ async function unrunnableImageNow(appName, unrunnable) {
  *   identifier is running on this node right now.
  * @param {object} [deps.liveness] Peer folder liveness, for judging a silent peer.
  * @param {object} [deps.turn] What the evacuation turn is judged on: see
- *   residentialNodeDosService.mayEvacuateApp.
+ *   evacuationStaging.mayEvacuateApp.
  * @param {Array<{collateral: string, key: string, expireAt: Date}>} deps.turn.holders
  *   The app's holders by their signed announcements.
  * @param {{collateral: string, key: string}} deps.turn.own This node's collateral
@@ -3509,9 +3510,6 @@ async function unrunnableImageNow(appName, unrunnable) {
  * @returns {Promise<{giveUp: boolean, reason: string, detail: string}>}
  */
 async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, deps = {}) {
-  // lazy load to avoid circular dependency
-  // eslint-disable-next-line global-require
-  const residentialNodeDosService = require('../residentialNodeDosService');
   const minInstances = installedApp.instances || config.fluxapps.minimumInstances;
 
   // A surplus this node declined to act on, carried out of the block so the
@@ -3598,8 +3596,8 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
     }
   }
 
-  if (residentialNodeDosService.isEvacuating()) {
-    const verdict = residentialNodeDosService.mayEvacuateApp(deps.turn.holders, deps.turn.own, minInstances, deps.turn.pass);
+  if (evacuationStaging.isEvacuating()) {
+    const verdict = evacuationStaging.mayEvacuateApp(deps.turn.holders, deps.turn.own, minInstances, deps.turn.pass);
     if (verdict.ok) {
       return {
         giveUp: true,
@@ -3624,7 +3622,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
       deps.turn.own,
       minInstances,
       deps.turn.pass,
-      residentialNodeDosService.TURN_MS,
+      evacuationStaging.TURN_MS,
     );
     if (verdict.ok) {
       return {
@@ -3646,7 +3644,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
       deps.turn.own,
       minInstances,
       deps.turn.pass,
-      residentialNodeDosService.TURN_MS,
+      evacuationStaging.TURN_MS,
     );
     if (verdict.ok) {
       return {
@@ -3667,7 +3665,7 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
       deps.turn.own,
       minInstances,
       deps.turn.pass,
-      residentialNodeDosService.TURN_MS,
+      evacuationStaging.TURN_MS,
     );
     if (verdict.ok) {
       return {
@@ -3750,8 +3748,6 @@ async function checkAndRemoveApplicationInstance({
     const registryManager = require('../appDatabase/registryManager');
     // eslint-disable-next-line global-require
     const evacuationSafety = require('./appEvacuationSafety');
-    // eslint-disable-next-line global-require
-    const residentialNodeDosService = require('../residentialNodeDosService');
 
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
     if (!localSocketAddr) {
@@ -3792,7 +3788,7 @@ async function checkAndRemoveApplicationInstance({
       if (!heldNames.has(name)) giveUpRefusals.delete(name);
     }
     unrunnableSpecifications.keepOnly(heldNames);
-    const evacuating = residentialNodeDosService.isEvacuating();
+    const evacuating = evacuationStaging.isEvacuating();
     // The GLOBAL spec, the same authority the safety gate reads: an owner's
     // geolocation change this node has not yet reinstalled from must not move
     // the app on the strength of the spec it is about to replace. Only the
@@ -3897,7 +3893,7 @@ async function checkAndRemoveApplicationInstance({
       }
     }
     const pass = { timeMs: time * 1000, previousTimeMs: previousTime * 1000 };
-    const currentTurn = residentialNodeDosService.turnOf(pass.timeMs);
+    const currentTurn = evacuationStaging.turnOf(pass.timeMs);
     // Read once, and only by a pass that has an app to hand back.
     let own = null;
 
@@ -3935,15 +3931,15 @@ async function checkAndRemoveApplicationInstance({
           appName: installedApp.name,
           dueHeight: Math.floor(height / period) * period,
           turn: currentTurn,
-          previousTurn: residentialNodeDosService.turnOf(pass.previousTimeMs),
-          owner: holders.find((holder) => residentialNodeDosService.ownsTurn(holders, holder, currentTurn))?.collateral ?? null,
+          previousTurn: evacuationStaging.turnOf(pass.previousTimeMs),
+          owner: holders.find((holder) => evacuationStaging.ownsTurn(holders, holder, currentTurn))?.collateral ?? null,
           holders: holders.map((holder) => holder.collateral),
         });
       }
       // eslint-disable-next-line no-restricted-syntax
       for (const [identifier, stoodDownTurn] of standingDown) {
         if (standDownOwner(identifier) === installedApp.name
-          && residentialNodeDosService.ownedTurnSince(holders, own, stoodDownTurn, currentTurn)) {
+          && evacuationStaging.ownedTurnSince(holders, own, stoodDownTurn, currentTurn)) {
           standingDown.delete(identifier);
           log.warn(`${identifier} stood down and owned a turn since without being able to leave; standing for election again`);
           fluxEventBus.publish('giveUp:standDownReleased', { identifier, reason: 'OWNED_TURN_PASSED' });
@@ -4177,7 +4173,7 @@ async function checkAndRemoveApplicationInstance({
           attempted = null;
         }
         if (decision.reason === GiveUpReason.EVACUATION) {
-          residentialNodeDosService.noteEvacuated(installedApp.name);
+          evacuationStaging.noteEvacuated(installedApp.name);
         }
         // One per pass. Removing a second here would take two instances off the
         // network before the spawner has replaced either.

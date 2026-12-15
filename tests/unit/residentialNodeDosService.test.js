@@ -44,16 +44,15 @@ describe('residentialNodeDosService tests', () => {
   }
 
   function loadService() {
-    return proxyquire('../../ZelBack/src/services/residentialNodeDosService', {
-      '../lib/log': {
-        info: sinon.stub(), warn: sinon.stub(), error: sinon.stub(),
-      },
+    const log = {
+      info: sinon.stub(), warn: sinon.stub(), error: sinon.stub(),
+    };
+    const evacuationStaging = proxyquire('../../ZelBack/src/services/evacuationStaging', {
+      '../lib/log': log,
       './dbHelper': dbHelperStub,
       './fluxNetworkHelper': fluxNetworkHelperStub,
       './nodeDosState': fluxNetworkHelperStub,
-      './geolocationService': geolocationServiceStub,
-      './benchmarkService': benchmarkServiceStub,
-      // A private emitter per load. The service registers its readiness
+      // A private emitter per load. The staging registers its readiness
       // listeners at module top level - deliberately, so the listener exists
       // before SPAWNER_READY can fire, which appSpawner's registration inside
       // initialize() cannot guarantee - and never removes them. That is right
@@ -64,6 +63,14 @@ describe('residentialNodeDosService tests', () => {
       // that same emitter and mocha runs both files in one process, so those
       // dead instances take readiness from another file's test.
       './utils/appSyncEvents': { appSyncEvents: new EventEmitter(), EVENTS: SYNC_EVENTS },
+    });
+    return proxyquire('../../ZelBack/src/services/residentialNodeDosService', {
+      '../lib/log': log,
+      './fluxNetworkHelper': fluxNetworkHelperStub,
+      './nodeDosState': fluxNetworkHelperStub,
+      './geolocationService': geolocationServiceStub,
+      './benchmarkService': benchmarkServiceStub,
+      './evacuationStaging': evacuationStaging,
     });
   }
 
@@ -1029,8 +1036,8 @@ describe('residentialNodeDosService tests', () => {
       let next = first + 1;
       while (!service.ownsTurn(holders, own, next)) next += 1;
 
-      expect(service.ownedTurnSince(holders, own, first, next)).to.equal(false);
-      expect(service.ownedTurnSince(holders, own, first, next + 1)).to.equal(true);
+      expect(handbackTurns.ownedTurnSince(holders, own, first, next)).to.equal(false);
+      expect(handbackTurns.ownedTurnSince(holders, own, first, next + 1)).to.equal(true);
     });
   });
 

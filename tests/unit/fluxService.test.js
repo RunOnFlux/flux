@@ -2285,8 +2285,8 @@ describe('fluxService tests', () => {
       // field is the only thing that says otherwise, and HOLD is the stage where
       // the operator can still put the node right and lose nothing.
       // eslint-disable-next-line global-require
-      const residentialNodeDosService = require('../../ZelBack/src/services/residentialNodeDosService');
-      sinon.stub(residentialNodeDosService, 'getDosStaging').returns('HOLD');
+      const evacuationStaging = require('../../ZelBack/src/services/evacuationStaging');
+      sinon.stub(evacuationStaging, 'getDosStaging').returns('HOLD');
       daemonServiceControlRpcsStub.returns({ status: 'success', data: 'info data' });
       daemonServiceFluxnodeRpcsStub.returns({ status: 'success', data: 'status data' });
       benchmarkServiceGetInfoStub.returns({ status: 'success', data: 'info2 data' });
