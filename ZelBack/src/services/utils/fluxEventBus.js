@@ -148,6 +148,13 @@ const Checkpoint = Object.freeze({
   // A volume's image is under its own name and recorded, and not yet mounted.
   // Keyed by the app's name.
   VOLUME_BEFORE_MOUNT: 'volume:beforeMount',
+  // A shrink's copy and the volume are unmounted and the copy's UUID recorded as
+  // the shrink's intent; the copy is not yet renamed over the image. Keyed by the
+  // component's docker app id.
+  SHRINK_BEFORE_RENAME: 'shrink:beforeRename',
+  // A shrink's copy is renamed over the image; the image is not yet recorded.
+  // Keyed by the component's docker app id.
+  SHRINK_BEFORE_RECORD: 'shrink:beforeRecord',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',

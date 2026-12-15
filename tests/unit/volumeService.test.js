@@ -1153,6 +1153,24 @@ describe('volumeService tests', () => {
       });
     });
 
+    describe('removeShrinkLeftovers', () => {
+      it('unmounts every copy mount, removes the empty mount points and every copy beside an image, never an image', async () => {
+        deviceHelperStub.listMountedFilesystems.resolves([
+          { source: '/dev/loop9', target: '/test/flux/volumeshrink/fluxweb_app.shrink', fstype: 'ext4' },
+          { source: '/dev/sdb1', target: '/dat', fstype: 'ext4' },
+        ]);
+        fsStub.promises.readdir.withArgs('/test/flux/volumeshrink').resolves(['fluxweb_app.shrink', 'fluxdb_app.shrink']);
+        fsStub.promises.readdir.withArgs('/dat').resolves(['fluxweb_appFLUXFSVOL', 'fluxweb_appFLUXFSVOL.shrink', 'other']);
+
+        expect(await volumeService.removeShrinkLeftovers()).to.equal(1);
+
+        expect(callsFor('umount').map((call) => call.args[1].params)).to.deep.equal([['/test/flux/volumeshrink/fluxweb_app.shrink']]);
+        expect(callsFor('rmdir').map((call) => call.args[1].params)).to.deep.equal([[
+          '/test/flux/volumeshrink/fluxweb_app.shrink', '/test/flux/volumeshrink/fluxdb_app.shrink']]);
+        expect(callsFor('rm').map((call) => call.args[1].params)).to.deep.equal([['-f', '/dat/fluxweb_appFLUXFSVOL.shrink']]);
+      });
+    });
+
     describe('removeShrinkCopy', () => {
       it('unmounts the copy, removes it beside the recorded image and every place an image can be, and its mount point; never the image', async () => {
         mounted.add(COPY_MOUNT);
