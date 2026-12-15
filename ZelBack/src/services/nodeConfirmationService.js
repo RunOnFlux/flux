@@ -24,9 +24,15 @@ const confirmationStatusGate = new AsyncGate();
 const confirmationListeners = [];
 const daemonStaleListeners = [];
 const messageCapabilityListeners = [];
+const expiredListeners = [];
 
 // The status getfluxnodestatus gives while fluxd loads its chain.
 const LOADING_CHAIN = 'LOADING_CHAIN';
+// The status getfluxnodestatus gives when this node's collateral is on none of
+// fluxd's lists: the node is off the network until its operator starts it again.
+const EXPIRED = 'expired';
+
+let daemonStatus = null;
 
 /**
  * Tells the confirmation listeners the node is confirmed or not.
@@ -79,6 +85,14 @@ function onDaemonStale(callback) {
   daemonStaleListeners.push(callback);
 }
 
+/**
+ * Calls back each time fluxd starts reporting this node expired.
+ * @param {Function} callback
+ */
+function onNodeExpired(callback) {
+  expiredListeners.push(callback);
+}
+
 function onMessageCapabilityChange(callback) {
   messageCapabilityListeners.push(callback);
 }
@@ -114,6 +128,14 @@ async function poll() {
       // A fluxd still loading its chain names its collateral, not yet whether the
       // chain confirms the node: the confirmation stays as it was.
       if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
+      const prevDaemonStatus = daemonStatus;
+      daemonStatus = response.data?.status ?? null;
+      if (daemonStatus === EXPIRED && prevDaemonStatus !== EXPIRED) {
+        log.info('nodeConfirmationService - fluxd reports this node expired');
+        for (const cb of expiredListeners) {
+          try { cb(); } catch (e) { log.error(e); }
+        }
+      }
       ownCollateral.set(ownCollateral.fromStatus(response.data));
       daemonNodeKey.take(response.data);
     }
@@ -256,6 +278,7 @@ module.exports = {
   onConfirmationChange,
   whenNotConfirmed,
   onDaemonStale,
+  onNodeExpired,
   onMessageCapabilityChange,
   start,
 };
