@@ -8172,16 +8172,69 @@ describe('advancedWorkflows tests', () => {
         const identifiers = (stub) => stub.getCalls().map((call) => call.args[1]);
         let reserve;
         let release;
+        let copies;
 
         beforeEach(() => {
           release = sinon.stub();
           // eslint-disable-next-line global-require
           reserve = sinon.stub(require('../../ZelBack/src/services/appSystem/volumeExecutor'), 'reserveVolume').returns(release);
+          // eslint-disable-next-line global-require
+          copies = require('../../ZelBack/src/services/appLifecycle/shrinkCopies');
+          sinon.stub(copies, 'prepare').resolves('ready');
+          sinon.stub(copies, 'methodFor').returns('inPlace');
+          sinon.stub(copies, 'swap').resolves(true);
+          // eslint-disable-next-line global-require
+          sinon.stub(require('../../ZelBack/src/services/syncthingService'), 'getConfigFolders').resolves([]);
           volumeService.wouldShrink.withArgs(DB, shrunk.hdd).resolves(true);
           update(v8([db, reader], 'oldhash'), v8([shrunk, reader], 'newhash'));
         });
 
-        it('is in use by no component while it shrinks: each that mounts it comes down first and is installed after', async () => {
+        it('is copied while the app runs: preparing asks for its copy and waits while it is made', async () => {
+          copies.prepare.resolves('copying');
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.deep.equal({ kind: 'copying' });
+          sinon.assert.calledOnceWithExactly(copies.prepare, 'myapp', 'newhash', [{ appId: DB, hdd: shrunk.hdd }]);
+          sinon.assert.notCalled(softUninstallComponent);
+        });
+
+        it('is ready to switch once its copy is, or once it has to be shrunk in place', async () => {
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready', inPlace: false });
+
+          copies.prepare.resolves('inPlace');
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready', inPlace: true });
+        });
+
+        it('asks for no copy for a volume that only grows', async () => {
+          update(v8([db, reader], 'oldhash'), v8([{ ...db, hdd: db.hdd + 1 }, reader], 'newhash'));
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready', inPlace: false });
+          sinon.assert.notCalled(copies.prepare);
+        });
+
+        it('has its copy put in place with every component that mounts it down, held against file operations, before any is installed', async () => {
+          copies.methodFor.returns('copy');
+
+          await updateInstalledApps();
+
+          expect(identifiers(softUninstallComponent)).to.deep.equal(['fluxweb_myapp', DB]);
+          sinon.assert.calledOnceWithExactly(copies.swap, DB);
+          sinon.assert.notCalled(volumeService.resizeVolume);
+          sinon.assert.callOrder(reserve, softUninstallComponent, replaceRow, copies.swap, release, installApplicationSoft);
+        });
+
+        it('keeps its size, owed, and the update still goes live, when it can be neither copied nor shrunk in place', async () => {
+          copies.methodFor.returns('keep');
+
+          await updateInstalledApps();
+
+          sinon.assert.notCalled(copies.swap);
+          sinon.assert.notCalled(volumeService.resizeVolume);
+          sinon.assert.calledWithExactly(appsRuntimeState.setResizeOwed, DB, shrunk.hdd);
+          sinon.assert.called(installApplicationSoft);
+          expect(updated()[0].replaced).to.deep.equal(['db', 'web']);
+        });
+
+        it('is in use by no component while it shrinks in place: each that mounts it comes down first and is installed after', async () => {
           await updateInstalledApps();
 
           expect(identifiers(softUninstallComponent)).to.deep.equal(['fluxweb_myapp', DB]);
@@ -8360,7 +8413,7 @@ describe('advancedWorkflows tests', () => {
       it('covers the swap of the components the new row names before any of them is installed', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.calledOnce(reconcileSwapPool);
         sinon.assert.calledOnce(registerAppLocally);
@@ -8370,7 +8423,7 @@ describe('advancedWorkflows tests', () => {
       it('resizes the swap pool for an update that only drops a component', async () => {
         update(v8([web, db], 'oldhash'), v8([web], 'newhash'));
 
-        await advancedWorkflows.reinstallOldApplications();
+        await updateInstalledApps();
 
         sinon.assert.notCalled(registerAppLocally);
         sinon.assert.calledOnce(reconcileSwapPool);

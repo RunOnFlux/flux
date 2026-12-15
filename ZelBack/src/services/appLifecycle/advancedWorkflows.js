@@ -24,6 +24,7 @@ const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/add
 const { InstallOutcome } = require('../utils/installOutcome');
 const appRebuild = require('./appRebuild');
 const volumeResizes = require('./volumeResizes');
+const shrinkCopies = require('./shrinkCopies');
 const imageReaper = require('./imageReaper');
 const appSwapPoolService = require('./appSwapPoolService');
 const generalService = require('../generalService');
@@ -4467,9 +4468,15 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     const legacyId = dockerService.getAppIdentifier(appSpecifications.name);
     const resizes = appSpecifications.hdd !== installedApp.hdd ? [{ appId: legacyId, hdd: appSpecifications.hdd }] : [];
     if (!await mayReplace(appSpecifications, { images: [{ specs: appSpecifications, isComponent: false }], resizes }, op)) return { kind: 'declined' };
-    if (prepareOnly) return { kind: 'ready', changed: 1, gApp: false };
-
     const shrinks = resizes.length && await volumeService.wouldShrink(legacyId, appSpecifications.hdd);
+    if (prepareOnly) {
+      const copies = shrinks ? await shrinkCopies.prepare(appSpecifications.name, appSpecifications.hash, resizes) : 'ready';
+      if (copies === 'copying') return { kind: 'copying' };
+      return {
+        kind: 'ready', changed: 1, gApp: false, inPlace: copies === 'inPlace',
+      };
+    }
+
     const releaseVolumes = reserveVolumes(appSpecifications.name, shrinks ? [legacyId] : []);
     if (!releaseVolumes) return { kind: 'busy' };
 
@@ -4479,7 +4486,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
       log.warn(`Beginning Soft Redeployment of ${appSpecifications.name}...`);
       await appUninstaller.softUninstallApplication(appSpecifications.name, legacyId, appSpecifications, null, stopAppMonitoring);
-      if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd);
+      if (shrinks) await volumeResizes.shrink(legacyId, appSpecifications.hdd);
+      else if (resizes.length) await volumeResizes.settle(legacyId, appSpecifications.hdd);
     } finally {
       releaseVolumes();
     }
@@ -4548,11 +4556,16 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       .map((component) => ({ specs: component, isComponent: true }));
     const resizes = resized.map((component) => ({ appId: identifierOf(component), hdd: component.hdd }));
     if (!await mayReplace(appSpecifications, { images: changedImages, resizes }, op)) return { kind: 'declined' };
+    const shrinkIds = new Set(shrinking.values());
     if (prepareOnly) {
+      const shrinks = resizes.filter(({ appId }) => shrinkIds.has(appId));
+      const copies = shrinks.length ? await shrinkCopies.prepare(appSpecifications.name, appSpecifications.hash, shrinks) : 'ready';
+      if (copies === 'copying') return { kind: 'copying' };
       return {
         kind: 'ready',
         changed: Math.max(1, changedImages.length + dropped.length),
         gApp: appSpecifications.compose.some((component) => mountParser.getComponentSyncMode(component.containerData) === 'g'),
+        inPlace: copies === 'inPlace',
       };
     }
 
@@ -4635,7 +4648,9 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
       // eslint-disable-next-line no-restricted-syntax
       for (const { appId, hdd } of resizes) {
         // eslint-disable-next-line no-await-in-loop
-        await volumeResizes.settle(appId, hdd);
+        if (shrinkIds.has(appId)) await volumeResizes.shrink(appId, hdd);
+        // eslint-disable-next-line no-await-in-loop
+        else await volumeResizes.settle(appId, hdd);
       }
       releaseVolumes();
       await volumeResizes.settleWhileDown(appSpecifications, changedImages.map(({ specs }) => specs.name));

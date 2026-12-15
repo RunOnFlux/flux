@@ -717,6 +717,40 @@ async function removeShrinkCopy(appId) {
 }
 
 /**
+ * Removes every copy a shrink left: run at start, before any shrink can be under way, since a
+ * shrink's job is held in memory. Unmounts everything under volumeshrink/ and deletes every
+ * `<appId>FLUXFSVOL.shrink` beside the places an image can be.
+ * @returns {Promise<number>} the copies removed
+ */
+async function removeShrinkLeftovers() {
+  let removed = 0;
+  const shrinkRoot = volumeShrinkPath.replace(/\/+$/, '');
+  const mounts = await deviceHelper.listMountedFilesystems().catch(() => []);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const mount of mounts.filter((row) => String(row.target).startsWith(`${shrinkRoot}/`))) {
+    // eslint-disable-next-line no-await-in-loop
+    const error = await asRoot('umount', [mount.target], { hostMountNamespace: true });
+    if (error) log.error(`removeShrinkLeftovers - ${mount.target} could not be unmounted: ${error.message}`);
+  }
+  const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
+  (await eligibleHostMounts().catch(() => [])).forEach((mount) => dirs.add(mount.target));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const dir of dirs) {
+    // eslint-disable-next-line no-await-in-loop
+    const entries = await fs.readdir(dir).catch(() => []);
+    const copies = entries.filter((entry) => entry.endsWith(`FLUXFSVOL${SHRINK_IMAGE_SUFFIX}`)).map((entry) => path.join(dir, entry));
+    if (copies.length) {
+      // eslint-disable-next-line no-await-in-loop
+      const error = await asRoot('rm', ['-f', ...copies]);
+      if (error) log.error(`removeShrinkLeftovers - ${copies.join(', ')} could not be removed: ${error.message}`);
+      else removed += copies.length;
+    }
+  }
+  if (removed) log.info(`removeShrinkLeftovers - removed ${removed} copies a shrink left`);
+  return removed;
+}
+
+/**
  * Makes the smaller image a volume is copied into, beside its image, and mounts it at
  * shrinkMountPoint. A copy left by an earlier attempt is removed first.
  * @param {string} appId
@@ -1112,7 +1146,8 @@ function stagedContentsPath(volumeFile) {
 
 /**
  * Deletes what an unfinished build of a component's volume left, on every disk
- * a volume can be built on. Nothing under the image's own name is touched.
+ * a volume can be built on, and any copy a shrink left. Nothing under the
+ * image's own name is touched.
  * @param {string} appId Docker app id.
  * @returns {Promise<void>}
  */
@@ -1127,6 +1162,9 @@ async function removeUnfinishedVolume(appId) {
   const paths = volumeFiles.flatMap((volumeFile) => [unfinishedImagePath(volumeFile), stagedContentsPath(volumeFile)]);
   const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', ...paths], logError: false });
   if (removed.error) log.warn(`removeUnfinishedVolume - ${appId}'s unfinished volume could not be removed: ${removed.error.message}`);
+  await removeShrinkCopy(appId).catch((error) => {
+    log.warn(`removeUnfinishedVolume - ${appId}'s shrink copy could not be removed: ${error.message}`);
+  });
 }
 
 /**
@@ -1594,6 +1632,7 @@ module.exports = {
   makeShrinkCopy,
   swapInShrinkCopy,
   removeShrinkCopy,
+  removeShrinkLeftovers,
   resolveShrinkIntent,
   shrinkMountPoint,
   imageFsType,

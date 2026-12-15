@@ -9,6 +9,9 @@ const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsR
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const volumeExecutor = require('../../ZelBack/src/services/appSystem/volumeExecutor');
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
+const syncthingService = require('../../ZelBack/src/services/syncthingService');
+const syncthingFolderWrites = require('../../ZelBack/src/services/appMonitoring/syncthingFolderWrites');
+const shrinkCopies = require('../../ZelBack/src/services/appLifecycle/shrinkCopies');
 const volumeResizes = require('../../ZelBack/src/services/appLifecycle/volumeResizes');
 
 const { expect } = chai;
@@ -161,10 +164,104 @@ describe('volumeResizes', () => {
     });
   });
 
-  describe('a volume that did not shrink', () => {
+  describe('a volume an update shrinks', () => {
+    let method;
+    let folders;
+
     beforeEach(() => {
+      owed[ID] = 3;
+      method = 'copy';
+      folders = [{ id: APP_ID, paused: false }];
+      sinon.stub(shrinkCopies, 'methodFor').callsFake(() => method);
+      sinon.stub(shrinkCopies, 'swap').resolves(true);
+      sinon.stub(syncthingService, 'getConfigFolders').callsFake(async () => folders);
+      sinon.stub(syncthingFolderWrites, 'patchFolder').resolves({ status: 'success' });
+    });
+
+    it('is its copy put in place, its folder paused across the last pass and the swap', async () => {
+      await volumeResizes.shrink(APP_ID, 3);
+
+      sinon.assert.calledTwice(syncthingFolderWrites.patchFolder);
+      expect(syncthingFolderWrites.patchFolder.firstCall.args).to.deep.equal([APP_ID, { paused: true }]);
+      expect(syncthingFolderWrites.patchFolder.secondCall.args).to.deep.equal([APP_ID, { paused: false }]);
+      sinon.assert.callOrder(syncthingFolderWrites.patchFolder.withArgs(APP_ID, { paused: true }), shrinkCopies.swap, syncthingFolderWrites.patchFolder.withArgs(APP_ID, { paused: false }));
+      sinon.assert.notCalled(volumeService.resizeVolume);
+      expect(owed[ID]).to.equal(null);
+      expect(resized()).to.deep.include({ identifier: ID, hdd: 3 });
+    });
+
+    it('is resumed even when the swap fails, and stays owed', async () => {
+      shrinkCopies.swap.resolves(false);
+
+      await volumeResizes.shrink(APP_ID, 3);
+
+      expect(syncthingFolderWrites.patchFolder.lastCall.args).to.deep.equal([APP_ID, { paused: false }]);
+      expect(owed[ID]).to.equal(3);
+    });
+
+    it('leaves a folder that was already paused as it was', async () => {
+      folders = [{ id: APP_ID, paused: true }];
+
+      await volumeResizes.shrink(APP_ID, 3);
+
+      sinon.assert.notCalled(syncthingFolderWrites.patchFolder);
+      sinon.assert.calledOnce(shrinkCopies.swap);
+    });
+
+    it('needs no pause for a volume syncthing does not hold', async () => {
+      folders = [];
+
+      await volumeResizes.shrink(APP_ID, 3);
+
+      sinon.assert.notCalled(syncthingFolderWrites.patchFolder);
+      sinon.assert.calledOnce(shrinkCopies.swap);
+    });
+
+    it('is not swapped while syncthing cannot be asked or refuses the pause, and stays owed', async () => {
+      syncthingService.getConfigFolders.rejects(new Error('connection refused'));
+      await volumeResizes.shrink(APP_ID, 3);
+
+      syncthingService.getConfigFolders.callsFake(async () => folders);
+      syncthingFolderWrites.patchFolder.resolves({ status: 'error', data: { message: 'busy' } });
+      await volumeResizes.shrink(APP_ID, 3);
+
+      sinon.assert.notCalled(shrinkCopies.swap);
+      expect(owed[ID]).to.equal(3);
+    });
+
+    it('is shrunk in place when the update could not copy it', async () => {
+      method = 'inPlace';
+
+      await volumeResizes.shrink(APP_ID, 3);
+
+      sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, APP_ID, 3);
+      sinon.assert.notCalled(shrinkCopies.swap);
+      expect(owed[ID]).to.equal(null);
+    });
+
+    it('keeps its size, owed, when it can be neither', async () => {
+      method = 'keep';
+
+      await volumeResizes.shrink(APP_ID, 3);
+
+      sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.notCalled(shrinkCopies.swap);
+      expect(owed[ID]).to.equal(3);
+    });
+  });
+
+  describe('a volume owed a shrink', () => {
+    let method;
+
+    beforeEach(() => {
+      // the size the installed specification gives it
       owed[ID] = 5;
       shrinks = true;
+      method = 'copy';
+      sinon.stub(shrinkCopies, 'methodFor').callsFake(() => method);
+      sinon.stub(shrinkCopies, 'swap').resolves(true);
+      sinon.stub(syncthingService, 'getConfigFolders').resolves([]);
+      sinon.stub(syncthingFolderWrites, 'patchFolder').resolves({ status: 'success' });
     });
 
     it('is left as it is while its app runs', async () => {
@@ -174,23 +271,34 @@ describe('volumeResizes', () => {
       }
 
       sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.notCalled(shrinkCopies.swap);
       expect(owed[ID]).to.equal(5);
     });
 
-    it('is shrunk while every container that mounts it is down, held against file operations', async () => {
+    it('has its ready copy put in place while every container that mounts it is down, held against file operations', async () => {
       await volumeResizes.settleWhileDown(installed.myapp);
 
-      sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, APP_ID, 5);
-      sinon.assert.callOrder(volumeExecutor.reserveVolume, volumeService.resizeVolume, release);
+      sinon.assert.calledOnceWithExactly(shrinkCopies.swap, APP_ID);
+      sinon.assert.callOrder(volumeExecutor.reserveVolume, shrinkCopies.swap, release);
       expect(owed[ID]).to.equal(null);
+    });
+
+    it('is never shrunk in place while its containers are down for something else', async () => {
+      method = 'inPlace';
+
+      await volumeResizes.settleWhileDown(installed.myapp);
+
+      sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.notCalled(shrinkCopies.swap);
+      expect(owed[ID]).to.equal(5);
     });
 
     it('is left while a component that mounts it is up', async () => {
       await volumeResizes.settleWhileDown(installed.myapp, ['data']);
-      sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.notCalled(shrinkCopies.swap);
 
       await volumeResizes.settleWhileDown(installed.myapp, ['data', 'reader']);
-      sinon.assert.calledOnce(volumeService.resizeVolume);
+      sinon.assert.calledOnce(shrinkCopies.swap);
     });
 
     it('is left while a file operation uses it', async () => {
@@ -198,16 +306,7 @@ describe('volumeResizes', () => {
 
       await volumeResizes.settleWhileDown(installed.myapp);
 
-      sinon.assert.notCalled(volumeService.resizeVolume);
-      expect(owed[ID]).to.equal(5);
-    });
-
-    it('is left when what it holds no longer fits', async () => {
-      volumeService.checkResize.resolves({ fits: false, refusal: 'holds too much' });
-
-      await volumeResizes.settleWhileDown(installed.myapp);
-
-      sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.notCalled(shrinkCopies.swap);
       expect(owed[ID]).to.equal(5);
     });
 
@@ -216,7 +315,7 @@ describe('volumeResizes', () => {
 
       await volumeResizes.settleWhileDown(installed.myapp);
 
-      sinon.assert.notCalled(volumeService.resizeVolume);
+      sinon.assert.notCalled(shrinkCopies.swap);
     });
 
     it('is the app\'s own for an app of the old format', async () => {
@@ -224,7 +323,7 @@ describe('volumeResizes', () => {
 
       await volumeResizes.settleWhileDown({ version: 3, name: 'oldapp', hdd: 3, containerData: '/data' });
 
-      sinon.assert.calledOnceWithExactly(volumeService.resizeVolume, 'fluxoldapp', 3);
+      sinon.assert.calledOnceWithExactly(shrinkCopies.swap, 'fluxoldapp');
     });
   });
 });
