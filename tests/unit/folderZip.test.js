@@ -180,15 +180,29 @@ describe('folderZip tests', () => {
     expect(most).to.be.below(192 * 1024);
   });
 
-  it('stores every name as it is, colons and backslashes included', async () => {
-    const names = ['ab:', 'c:x', 'x', '12:30.txt', 'd:/inner', 'a\\b', 'e\\..\\..\\f', 'sub/g:'];
+  it('stores a name the file manager handles as it is, colons included', async () => {
+    const names = ['ab:', 'c:x', 'x', '12:30.txt', 'd:/inner', 'sub/g:'];
     await Promise.all(names.map((name) => put(name)));
 
     const found = await zipped();
 
     expect(found).to.have.all.keys(...names, 'd:/', 'sub/');
     expect(found['c:x'].text).to.equal('c:x');
-    expect(found['e\\..\\..\\f'].text).to.equal('e\\..\\..\\f');
+  });
+
+  it('leaves out a name the file manager does not handle, at any depth, and everything under it', async () => {
+    sinon.stub(log, 'warn');
+    await put('kept');
+    await put('a\\b');
+    await put('e\\..\\..\\f');
+    await put('line\nbreak');
+    await put('back\\slash/inner');
+    await put('sub/h\\i');
+    await put('sub/fine');
+
+    const found = await zipped();
+
+    expect(found).to.have.all.keys('kept', 'sub/', 'sub/fine');
   });
 
   it('holds a file whose name is not UTF-8', async function () {

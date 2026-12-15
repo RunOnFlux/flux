@@ -4,6 +4,7 @@ const { Readable } = require('node:stream');
 const zlib = require('node:zlib');
 
 const log = require('../../lib/log');
+const { isValidPathComponent } = require('./pathSecurity');
 const { ZipWriter, zipEntry } = require('./zipFormat');
 
 // Never through a link, and never waiting for a pipe's writer, whatever took the
@@ -13,6 +14,16 @@ const READ = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NO
 
 // An application goes on changing its volume while it is read.
 const CHANGED = ['ENOENT', 'ENOTDIR', 'ELOOP', 'EINVAL'];
+
+/**
+ * Whether a name is one the file manager handles, the rule every other file
+ * endpoint applies. One it does not is logged.
+ */
+function handled(component, file) {
+  if (isValidPathComponent(component)) return true;
+  log.warn(`Folder zip leaves out ${file}: not a name the file manager handles`);
+  return false;
+}
 
 /** What a read of one entry gives, or null when the entry is no longer there. */
 async function unlessChanged(read) {
@@ -37,8 +48,9 @@ async function* entriesUnder(folder, entries, prefix, keep) {
   for (const entry of entries) {
     const file = Buffer.concat([folder, Buffer.from('/'), entry.name]);
     const name = `${prefix}${entry.name}`;
+    const kept = keep(name) && handled(entry.name.toString(), file);
     // eslint-disable-next-line no-await-in-loop
-    const stats = keep(name) ? await unlessChanged(fs.lstat(file)) : null;
+    const stats = kept ? await unlessChanged(fs.lstat(file)) : null;
     if (stats) yield { file, name, stats };
     if (stats?.isDirectory()) {
       // eslint-disable-next-line no-await-in-loop
@@ -130,8 +142,9 @@ async function* zipOf(folder, keep) {
  * holds one file open at a time, and none once it is destroyed. A folder that
  * is not there gives an empty zip. It ends in an error when something in the
  * folder cannot be read. An entry that goes while the folder is read is left
- * out, and so is one that is not a file, a directory or a link, which is
- * logged. Every name is stored as it is.
+ * out, and so is one that is not a file, a directory or a link, or whose name
+ * the file manager does not handle, with everything under it; these are
+ * logged. Every name kept is stored as it is.
  * @param {string} folder
  * @param {(name: string) => boolean} [keep] given a name inside the zip.
  * @returns {import('node:stream').Readable}
