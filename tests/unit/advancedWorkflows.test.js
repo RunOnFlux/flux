@@ -8226,6 +8226,28 @@ describe('advancedWorkflows tests', () => {
           expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready', inPlace: true });
         });
 
+        it('takes up a shrink an earlier switch could not make, owed the size this update gives it', async () => {
+          update(v8([shrunk, reader], 'oldhash'), v8([shrunk, { ...reader, repotag: 'nginx:2.0' }], 'newhash'));
+          appsRuntimeState.getResizeOwed.withArgs(DB).resolves(shrunk.hdd);
+          copies.methodFor.returns('copy');
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready' });
+          sinon.assert.calledOnceWithExactly(copies.prepare, 'myapp', 'newhash', [{ appId: DB, hdd: shrunk.hdd }]);
+
+          await updateInstalledApps();
+          expect(identifiers(softUninstallComponent)).to.include.members(['fluxweb_myapp', DB]);
+          sinon.assert.calledWithExactly(copies.swap, DB);
+          expect(copies.swap.firstCall.calledBefore(installApplicationSoft.firstCall)).to.equal(true);
+        });
+
+        it('resizes nothing for a volume owed another size than this update gives it', async () => {
+          update(v8([shrunk, reader], 'oldhash'), v8([shrunk, { ...reader, repotag: 'nginx:2.0' }], 'newhash'));
+          appsRuntimeState.getResizeOwed.withArgs(DB).resolves(shrunk.hdd + 3);
+
+          expect(await advancedWorkflows.applyAppUpdate('myapp', { prepareOnly: true })).to.include({ kind: 'ready' });
+          sinon.assert.notCalled(copies.prepare);
+        });
+
         it('asks for no copy for a volume that only grows', async () => {
           update(v8([db, reader], 'oldhash'), v8([{ ...db, hdd: db.hdd + 1 }, reader], 'newhash'));
 
