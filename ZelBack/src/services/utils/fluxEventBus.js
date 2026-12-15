@@ -155,6 +155,9 @@ const Checkpoint = Object.freeze({
   // A volume shrunk in place is unmounted and not yet checked or resized.
   // Keyed by the component's docker app id.
   SHRINK_IN_PLACE: 'shrink:inPlace',
+  // An owner file operation's container has started; the operation holds its
+  // slot and the volume until it ends. Keyed by the component's docker app id.
+  FILEOP_RUNNING: 'fileop:running',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',

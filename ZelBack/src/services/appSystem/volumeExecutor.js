@@ -1865,6 +1865,7 @@ async function run(session, argv, options = {}) {
     }
 
     if (onProgress) onProgress(status);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.FILEOP_RUNNING, session.identifier);
 
     // Everything the volume held before this operation wrote anything. Progress
     // is the difference from here, so the app's existing data is not counted as
