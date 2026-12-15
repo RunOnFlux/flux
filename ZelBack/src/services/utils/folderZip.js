@@ -1,7 +1,6 @@
-const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { ZipArchive } = require('archiver');
+const ZipStream = require('zip-stream').default;
 
 const log = require('../../lib/log');
 
@@ -74,15 +73,19 @@ function list(folder) {
  * @returns {import('node:stream').Readable}
  */
 function zipFolder(folder, keep = () => true) {
-  const zip = new ZipArchive();
+  const zip = new ZipStream();
   const closed = new AbortController();
   zip.once('close', () => closed.abort());
 
-  const add = async (content, data) => {
-    const added = once(zip, 'entry', { signal: closed.signal });
-    zip.append(content, data);
-    await added;
-  };
+  const add = (content, { stats, ...data }) => new Promise((resolve, reject) => {
+    const stop = () => reject(closed.signal.reason);
+    closed.signal.addEventListener('abort', stop, { once: true });
+    // eslint-disable-next-line no-bitwise
+    zip.entry(content, { ...data, mode: stats.mode & 0o7777, date: stats.mtime }, (error) => {
+      closed.signal.removeEventListener('abort', stop);
+      if (error) reject(error); else resolve();
+    });
+  });
 
   const addFile = async (file, name) => {
     const handle = await unlessChanged(fs.open(file, READ));
