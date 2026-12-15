@@ -51,7 +51,7 @@
 // file replace. A merge is not atomic (it is a sequence of renames), which is the
 // trade for overlaying rather than replacing an occupied directory.
 const config = require('config');
-const archiver = require('archiver');
+const { zipFolder } = require('../utils/folderZip');
 const { PassThrough } = require('stream');
 const path = require('path');
 const { formidable } = require('formidable');
@@ -340,7 +340,13 @@ async function downloadAppsFolder(req, res) {
         throw new Error('Application volume not found');
       }
       const folderName = path.basename(folderpath);
-      const zip = archiver('zip');
+      // The volume root carries entries that are not the owner's data - staging
+      // dirs, syncthing markers, filesystem recovery - which the browse endpoint
+      // hides. A root download excludes them too, so it matches what a root
+      // listing shows. Reserved at the root only: the same name inside a
+      // subfolder is the owner's, so the filter is applied only there.
+      const atRoot = path.resolve(folderpath) === path.resolve(mounts[0].mount);
+      const zip = zipFolder(folderpath, atRoot ? (name) => !isReservedName(name.split('/')[0]) : undefined);
       // The download name is set through content-disposition, which encodes it,
       // so a name the application chose reaches the header as ASCII. Interpolated
       // into the header directly it throws on any byte the header grammar
@@ -350,7 +356,7 @@ async function downloadAppsFolder(req, res) {
       // not known ahead of time, and an app writing to its own volume during the
       // download cannot make the body contradict an announced length.
       zip.on('error', (error) => {
-        // An archiver error - the folder is a file, a member vanishes mid-read -
+        // An archive error - the folder is a file, a member cannot be read -
         // arrives on the stream after this function has returned; unhandled it
         // reaches the process. Headers are already sent, so a reset is what
         // tells the client the archive is not whole.
@@ -362,18 +368,6 @@ async function downloadAppsFolder(req, res) {
       // archiver reading the volume.
       res.on('close', () => zip.destroy());
       zip.pipe(res);
-      // The volume root carries entries that are not the owner's data - staging
-      // dirs, syncthing markers, filesystem recovery - which the browse endpoint
-      // hides. A root download excludes them too, so it matches what a root
-      // listing shows. Reserved at the root only: the same name inside a
-      // subfolder is the owner's, so the filter is applied only there.
-      const atRoot = path.resolve(folderpath) === path.resolve(mounts[0].mount);
-      if (atRoot) {
-        zip.directory(folderpath, false, (entry) => (isReservedName(String(entry.name).split('/')[0]) ? false : entry));
-      } else {
-        zip.directory(folderpath, false);
-      }
-      zip.finalize();
     } else {
       const errMessage = messageHelper.errUnauthorizedMessage();
       res.json(errMessage);
