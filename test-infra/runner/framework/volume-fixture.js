@@ -307,7 +307,8 @@ export async function appDiskFree(container) {
  * @returns {Promise<number>} the bytes left free
  */
 export async function fillAppDisk(container, leaveGib) {
-  const source = (await run(container, `findmnt -n -o SOURCE ${APP_DISK}`, 'read what the app disk is')).trim();
+  // The last mount listed is the one the path shows: the disk is mounted over the node's volume.
+  const source = (await run(container, `findmnt -n -o SOURCE ${APP_DISK} | tail -n1`, 'read what the app disk is')).trim();
   if (!/^\/dev\/mapper\/flux-.*-appdisk$/.test(source)) throw new Error(`the app disk of this node is ${source}, not a disk of its own: give it appDiskGib`);
   await run(container, `rm -f ${APP_DISK_FILLER}`, 'remove an earlier filler');
   const fill = (await appDiskFree(container)) - leaveGib * GIB;
