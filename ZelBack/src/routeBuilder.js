@@ -166,12 +166,14 @@ function bodyFor(route) {
 }
 
 /**
- * Whether a route's authorisation reads its body.
+ * Whether a route's authorisation reads its body. An upload's body is its handler's
+ * to stream, so the upload route names its app in the URL and is authorised before
+ * its body is looked at.
  * @param {object} route a route table entry
  * @returns {boolean}
  */
 function authorisesFromBody(route) {
-  return bodyLimitOf(route) > 0
+  return bodyLimitOf(route) > 0 && route.upload !== true
     && (privilegesOf(route.auth).includes(Privilege.FLUX_NODE) || route.auth.app !== undefined);
 }
 

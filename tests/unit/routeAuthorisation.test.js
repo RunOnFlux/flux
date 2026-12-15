@@ -392,11 +392,12 @@ describe('route authorisation', () => {
   });
 
   // A POST naming its app reads the app from its body, so it first refuses a caller
-  // who is not signed in; this caller is signed in, and holds nothing more.
+  // who is not signed in; this caller is signed in, and holds nothing more. The
+  // upload route names its app in the URL and is authorised before its body.
   describe('refuses a caller holding none of a route\'s privileges, before its handler runs', () => {
     routeTable.filter((route) => route.auth.privilege !== PUBLIC).forEach((route) => {
       const declared = [route.auth.privilege].flat();
-      const signedInFirst = route.method === 'post' && route.auth.app !== undefined;
+      const signedInFirst = route.method === 'post' && route.auth.app !== undefined && route.upload !== true;
       it(keyOf(route), async () => {
         const verify = sinon.stub(verificationHelper, 'verifyPrivilege')
           .callsFake(async (privilege) => signedInFirst && privilege === Privilege.USER);
