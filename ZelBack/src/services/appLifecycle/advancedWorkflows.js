@@ -4460,7 +4460,9 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // built from, and a redeploy that does not complete is the reconciler's,
     // which rebuilds what the row describes.
     const legacyId = dockerService.getAppIdentifier(appSpecifications.name);
-    const resizes = appSpecifications.hdd !== installedApp.hdd ? [{ appId: legacyId, hdd: appSpecifications.hdd }] : [];
+    // Resized when the update changes its size, and when it is still owed the size the update gives it.
+    const resizes = appSpecifications.hdd !== installedApp.hdd || await appsRuntimeState.getResizeOwed(legacyId) === appSpecifications.hdd
+      ? [{ appId: legacyId, hdd: appSpecifications.hdd }] : [];
     if (!await mayReplace(appSpecifications, { images: [{ specs: appSpecifications, isComponent: false }], resizes }, op)) return { kind: 'declined' };
     const shrinks = resizes.length && await volumeService.wouldShrink(legacyId, appSpecifications.hdd);
     if (prepareOnly) {
@@ -4523,8 +4525,17 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     // mount it, and one that shrinks has to be in use by none.
     const newVolume = new Set(added.map((component) => component.name));
     const identifierOf = (component) => dockerService.getAppIdentifier(`${component.name}_${appSpecifications.name}`);
-    const resized = appSpecifications.compose
-      .filter((component) => installedComponentNamed(component.name) && component.hdd !== installedComponentNamed(component.name).hdd);
+    // A volume is resized when the update changes its size, and when it is still owed the size
+    // the update gives it (a resize an earlier switch could not make).
+    const resized = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const component of appSpecifications.compose) {
+      const installedComponent = installedComponentNamed(component.name);
+      // eslint-disable-next-line no-await-in-loop
+      if (installedComponent && (component.hdd !== installedComponent.hdd || await appsRuntimeState.getResizeOwed(identifierOf(component)) === component.hdd)) {
+        resized.push(component);
+      }
+    }
     const shrinking = new Map();
     // eslint-disable-next-line no-restricted-syntax
     for (const component of resized) {
@@ -4544,7 +4555,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           || shrinking.has(appSpecifications.compose[componentIndex]?.name)));
     };
     const unchanged = (installedComponent, appComponent) => JSON.stringify(installedComponent) === JSON.stringify(appComponent)
-      && !mountsChanged(appComponent);
+      && !mountsChanged(appComponent) && !shrinking.has(appComponent.name);
 
     const changedImages = appSpecifications.compose
       .filter((component) => !installedComponentNamed(component.name) || !unchanged(installedComponentNamed(component.name), component))
