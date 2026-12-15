@@ -145,9 +145,7 @@ function redeploy(hard) {
         ? advancedWorkflows.hardRedeployComponent(app.name, component, null)
         : advancedWorkflows.softRedeployComponent(app.name, component, null);
     }
-    const specifications = await registryManager.getApplicationSpecifications(app.name);
-    if (!specifications) return false;
-    return hard ? advancedWorkflows.hardRedeploy(specifications, null) : advancedWorkflows.softRedeploy(specifications, null);
+    return hard ? advancedWorkflows.hardRedeploy(app.name, null) : advancedWorkflows.softRedeploy(app.name, null);
   };
 }
 
