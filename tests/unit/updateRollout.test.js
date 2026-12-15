@@ -9,6 +9,9 @@ const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper'
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const upnpd = require('../../ZelBack/src/services/upnpd');
+const dockerService = require('../../ZelBack/src/services/dockerService');
+const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
+const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const updateRollout = require('../../ZelBack/src/services/appLifecycle/updateRollout');
 
 const { expect } = chai;
@@ -18,6 +21,8 @@ const OTHER = '10.0.0.2:16127';
 // The update's hash and the half each of OWN and OTHER falls in for it, by sha256(hash + address).
 const rankKey = (hash, address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
 const halfFor = (hash) => ([OWN, OTHER].sort((a, b) => rankKey(hash, a).localeCompare(rankKey(hash, b))).indexOf(OWN) % 2);
+// An update hash for which this node ranks first, or second, of the two holders.
+const hashRanking = (rank) => ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8'].find((hash) => halfFor(hash) === rank);
 const SLOT = updateRollout.SLOT_MS_PER_COMPONENT;
 // The update's block was stamped at UPDATE_BLOCK_S; the node is ready 5 s later.
 const UPDATE_BLOCK_S = 1800000000;
@@ -67,7 +72,9 @@ describe('updateRollout', () => {
     sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async (db, collection, query) => (
       db.name.includes('local') ? installed[query.name] ?? null : inForce[query.name] ?? null));
     sinon.stub(dbHelper, 'findInDatabase').callsFake(async (db, collection, query) => (
-      query.name ? locations[query.name] ?? [] : Object.keys(installed).map((name) => ({ name }))));
+      query.name ? (locations[query.name] ?? []).filter((row) => !query.hash || row.hash === query.hash)
+        : Object.keys(installed).map((name) => ({ name }))));
+    sinon.stub(appsRuntimeState, 'switchesInProgress').resolves(new Map());
     applyAppUpdate = sinon.stub(advancedWorkflows, 'applyAppUpdate').resolves({ kind: 'ready', changed: 1, gApp: false });
   });
 
@@ -572,6 +579,215 @@ describe('updateRollout', () => {
       await updateRollout.evaluate('myapp');
 
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: 1001 });
+    });
+  });
+
+  describe('a switch that waits for another holder', () => {
+    const LATE = hashRanking(1);
+    const FIRST = hashRanking(0);
+    const switches = () => applyAppUpdate.getCalls().filter((call) => call.args.length === 1).length;
+
+    it('shrinking in place, waits until another holder announces the new version, then switches in its half\'s next slot', async () => {
+      inForce.myapp = { hash: LATE, height: 990 };
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
+        kind: 'ready', changed: 1, gApp: false, inPlace: true,
+      });
+      await updateRollout.evaluate('myapp');
+      const { switchAt, gap } = updateRollout.stateOf('myapp');
+
+      advance(switchAt - NOW);
+      await settle();
+      expect(switches()).to.equal(0);
+      expect(updateRollout.stateOf('myapp').state).to.equal('held');
+      updateRollout.onBlock(1001);
+      await settle();
+      expect(switches()).to.equal(0);
+
+      // the announcement comes once its slot is over
+      advance(gap);
+      await settle();
+      locations.myapp = [{ ip: OWN }, { ip: OTHER, hash: LATE }];
+      updateRollout.onBlock(1002);
+      await settle();
+      const booked = updateRollout.stateOf('myapp');
+      expect(booked).to.include({ state: 'ready', switchAt: switchAt + 2 * gap });
+      expect(switches()).to.equal(0);
+
+      installed.myapp.hash = LATE;
+      advance(booked.switchAt - now);
+      await settle();
+      expect(switches()).to.equal(1);
+    });
+
+    it('does not count a holder announcing the old version, or itself', async () => {
+      inForce.myapp = { hash: LATE, height: 990 };
+      locations.myapp = [{ ip: OWN, hash: LATE }, { ip: OTHER, hash: 'old' }];
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
+        kind: 'ready', changed: 1, gApp: false, inPlace: true,
+      });
+      await updateRollout.evaluate('myapp');
+      advance(updateRollout.stateOf('myapp').switchAt - NOW);
+      await settle();
+
+      expect(updateRollout.stateOf('myapp').state).to.equal('held');
+    });
+
+    it('shrinking in place as the lowest-ranked holder, goes first without waiting, once both halves\' first slots are over', async () => {
+      inForce.myapp = { hash: FIRST, height: 990 };
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
+        kind: 'ready', changed: 1, gApp: false, inPlace: true,
+      });
+      await updateRollout.evaluate('myapp');
+      const { switchAt, startsAt, gap } = updateRollout.stateOf('myapp');
+      expect(switchAt, 'canary: its slot is past both halves\' first').to.be.at.least(startsAt + 2 * gap);
+
+      installed.myapp.hash = FIRST;
+      advance(switchAt - NOW);
+      await settle();
+
+      expect(switches()).to.equal(1);
+    });
+
+    it('shrinking in place as the lowest-ranked holder of an app with no slots, waits until both halves\' first slots are over', async () => {
+      inForce.myapp = { hash: FIRST, height: 990 };
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
+        kind: 'ready', changed: 1, gApp: true, inPlace: true,
+      });
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+      const held = updateRollout.stateOf('myapp');
+      expect(held.state).to.equal('held');
+      expect(switches()).to.equal(0);
+
+      advance(held.startsAt + 2 * held.gap - now - 1);
+      updateRollout.onBlock(1001);
+      await settle();
+      expect(switches()).to.equal(0);
+
+      installed.myapp.hash = FIRST;
+      advance(1);
+      updateRollout.onBlock(1002);
+      await settle();
+      advance(0);
+      await settle();
+      expect(switches()).to.equal(1);
+    });
+
+    it('booked after both halves\' first slots, waits for an announcement even when it copies', async () => {
+      inForce.myapp = { hash: LATE, height: 990 };
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: false });
+      applyAppUpdate.withArgs('myapp').resolves({ kind: 'busy' });
+      await updateRollout.evaluate('myapp');
+      const first = updateRollout.stateOf('myapp');
+      expect(first.switchAt, 'canary: its first slot is within both halves\' first').to.be.below(first.startsAt + 2 * first.gap);
+
+      advance(first.switchAt - NOW);
+      await settle();
+      expect(switches(), 'canary: busy in its first slot').to.equal(1);
+      const rebooked = updateRollout.stateOf('myapp');
+      expect(rebooked.switchAt).to.equal(first.switchAt + 2 * first.gap);
+
+      advance(rebooked.switchAt - now);
+      await settle();
+      expect(switches()).to.equal(1);
+      expect(updateRollout.stateOf('myapp').state).to.equal('held');
+    });
+
+    it('never waits as the app\'s only holder', async () => {
+      inForce.myapp = { hash: LATE, height: 990 };
+      locations.myapp = [{ ip: OWN }];
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
+        kind: 'ready', changed: 1, gApp: false, inPlace: true,
+      });
+
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+
+      expect(switches()).to.equal(1);
+    });
+  });
+
+  describe('the version announced while a switch is over', () => {
+    let announce;
+
+    beforeEach(() => {
+      announce = sinon.stub();
+      updateRollout.setAnnounce(announce);
+      installed.myapp = {
+        name: 'myapp', hash: 'new', version: 8, compose: [{ name: 'web' }, { name: 'db' }],
+      };
+      appsRuntimeState.switchesInProgress.resolves(new Map([['myapp', 'old']]));
+      sinon.stub(appsRuntimeState, 'setSwitchingFrom').resolves();
+      sinon.stub(appQueryService, 'decryptEnterpriseApps').callsFake(async (rows) => ({ readable: rows, unreadable: [] }));
+      sinon.stub(dockerService, 'dockerListContainers').resolves([
+        { Names: ['/fluxweb_myapp'], State: 'running' },
+        { Names: ['/fluxdb_myapp'], State: 'exited' },
+      ]);
+    });
+
+    it('moves to the new version once every container has started, whether it still runs or not, and is announced', async () => {
+      await updateRollout.settleSwitches();
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setSwitchingFrom, 'myapp', null);
+      sinon.assert.calledOnce(announce);
+    });
+
+    it('stays at the old version while a container has never started', async () => {
+      dockerService.dockerListContainers.resolves([
+        { Names: ['/fluxweb_myapp'], State: 'running' },
+        { Names: ['/fluxdb_myapp'], State: 'created' },
+      ]);
+
+      await updateRollout.settleSwitches();
+      dockerService.dockerListContainers.resolves([{ Names: ['/fluxweb_myapp'], State: 'running' }]);
+      await updateRollout.settleSwitches();
+
+      sinon.assert.notCalled(appsRuntimeState.setSwitchingFrom);
+      sinon.assert.notCalled(announce);
+    });
+
+    it('stays at the old version while the switch runs', async () => {
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
+      let finish;
+      applyAppUpdate.withArgs('myapp').returns(new Promise((resolve) => { finish = resolve; }));
+      installed.myapp.hash = 'old';
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+      expect(updateRollout.stateOf('myapp').state, 'canary').to.equal('switching');
+
+      await updateRollout.settleSwitches();
+      sinon.assert.notCalled(appsRuntimeState.setSwitchingFrom);
+
+      installed.myapp.hash = 'new';
+      finish({ kind: 'applied' });
+      await settle();
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setSwitchingFrom, 'myapp', null);
+    });
+
+    it('is asked again at each block, once a crashed switch\'s containers have been started by the reconciler', async () => {
+      dockerService.dockerListContainers.resolves([]);
+      updateRollout.onBlock(1001);
+      await settle();
+      sinon.assert.notCalled(appsRuntimeState.setSwitchingFrom);
+
+      dockerService.dockerListContainers.resolves([
+        { Names: ['/fluxweb_myapp'], State: 'running' },
+        { Names: ['/fluxdb_myapp'], State: 'running' },
+      ]);
+      updateRollout.onBlock(1002);
+      await settle();
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setSwitchingFrom, 'myapp', null);
+    });
+
+    it('ends for an app no longer installed', async () => {
+      delete installed.myapp;
+
+      await updateRollout.settleSwitches();
+
+      sinon.assert.calledOnceWithExactly(appsRuntimeState.setSwitchingFrom, 'myapp', null);
     });
   });
 });
