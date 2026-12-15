@@ -93,6 +93,7 @@ const watchdogService = require('./watchdogService');
 const cloudUIUpdateService = require('./cloudUIUpdateService');
 const appTamperingBlocklistService = require('./appTamperingBlocklistService');
 const residentialNodeDosService = require('./residentialNodeDosService');
+const listedAddressService = require('./listedAddressService');
 const peerSetStabilityService = require('./peerSetStabilityService');
 const dosRecurrenceService = require('./dosRecurrenceService');
 const outboundPathService = require('./outboundPathService');
@@ -766,6 +767,13 @@ async function startFluxFunctions() {
       installedAppsFn: appQueryService.installedApps,
     }).catch((err) => {
       log.error(`residentialNodeDos start error: ${err.message}`);
+    });
+    // Held out of service the same way, while another Flux node answers at the
+    // address the node list holds for this one.
+    listedAddressService.start({
+      installedAppsFn: appQueryService.installedApps,
+    }).catch((err) => {
+      log.error(`listedAddress start error: ${err.message}`);
     });
     uplinkService.start();
     log.info('Flux checks operational');

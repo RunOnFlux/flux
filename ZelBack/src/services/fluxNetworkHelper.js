@@ -39,6 +39,7 @@ const { NON_PUBLIC_IPV4 } = require('./utils/nonPublicNetworks');
 const ufw = require('./utils/ufw');
 const ufwHelper = require('./utils/ufwHelper');
 const { UDP_PROBE_MAGIC, UDP_PROBE_BYTES } = require('./utils/fluxUdpTestServer');
+const identityRelay = require('./utils/identityRelay');
 const {
   normalizeSocketAddress, extractIp, extractPort, socketAddressesMatch, parseSocketAddress, ipsMatch,
 } = require('./utils/socketAddressUtils');
@@ -115,6 +116,7 @@ const PlacementHoldOwner = Object.freeze({
   DATABASE_SUSPECT: 'databaseSuspect',
   HOST_STALL: 'hostStall',
   DOS_RECURRENCE: 'dosRecurrence',
+  LISTED_ADDRESS: 'listedAddress',
 });
 
 // Stops the node taking on NEW apps without declaring it unfit for the ones it
@@ -748,7 +750,30 @@ function addressToProbe(req, namedAddress, mayName) {
   return mayName === true ? (namedAddress || remoteIp) : remoteIp;
 }
 
+/**
+ * The address the node list holds for the node that signed a port test, when the
+ * test asks to be run there: it carries `identity`, the challenge whoever answers
+ * at that address is asked to sign, and names in `ip` and `port` an address the
+ * list holds for its signer.
+ *
+ * The list is where every other node reaches the caller, so a test there is the
+ * one that says whether the network reaches it; the address its request came from
+ * says only whether that address does. A caller that does not ask is tested where
+ * its request came from.
+ * @param {object} body The signed request.
+ * @returns {Promise<string|null>} The listed socket address, or null.
+ */
+async function listedAddressToProbe(body) {
+  if (typeof body?.identity !== 'string' || !body.signature) return null;
+  const named = normalizeSocketAddress(`${body.ip}:${body.port}`);
+  if (!named || !net.isIPv4(extractIp(named) || '')) return null;
+  return await verifySignedFluxnodeMessage(body, { socketAddress: named }) ? named : null;
+}
+
 async function checkAppAvailability(req, res) {
+  // Who answered at the caller's listed address, when the caller asked; carried
+  // in the answer whether its ports passed or not.
+  let identity;
   try {
     // The other way in. This endpoint's caller is a Fluxnode proving itself by
     // signature; this is for a PERSON driving it by hand instead, and the only
@@ -783,9 +808,17 @@ async function checkAppAvailability(req, res) {
     // not help: portMin is 1 and portMax is 65535, and bannedPorts names this
     // node's own services rather than a database's.
     //
-    // Flux team may still name one, which is the whole of what the privilege
-    // above is for: see it.
-    const ip = addressToProbe(req, processedBody.ip, authorized);
+    // The one address a caller may name is the one the node list holds for the
+    // node that signed the request (listedAddressToProbe), which is a Flux
+    // node's address and the one every other node reaches it at.
+    //
+    // The Flux team may name any: a person driving this by hand is asking about
+    // some other machine than the one they sit at.
+    const listed = await listedAddressToProbe(processedBody);
+    const ip = listed
+      ? extractIp(listed)
+      : addressToProbe(req, processedBody.ip, authorized);
+    if (listed) identity = await identityRelay.identityAt(listed, processedBody.identity);
 
     if (!ip) {
       throw new Error('Unable to determine which address to test');
@@ -877,6 +910,9 @@ async function checkAppAvailability(req, res) {
     if (echo && tcp) successResponse.data.answered = answered;
     // Present at all says this peer probed UDP, as `answered` does for TCP.
     if (udp) successResponse.data.udpAnswered = udpAnswered;
+    // Present at all says this peer tested the caller's listed address; null
+    // when nothing there signed the caller's challenge.
+    if (identity !== undefined) successResponse.data.identity = identity;
     res.json(successResponse);
   } catch (error) {
     const errorResponse = messageHelper.createErrorMessage(
@@ -884,6 +920,7 @@ async function checkAppAvailability(req, res) {
       error.name,
       error.code,
     );
+    if (identity !== undefined) errorResponse.data.identity = identity;
     res.json(errorResponse);
   }
 }

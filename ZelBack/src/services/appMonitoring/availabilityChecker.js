@@ -18,7 +18,10 @@ const policyStore = require('../policyStore');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
-const { extractIp, extractPort } = require('../utils/socketAddressUtils');
+const { extractIp, extractPort, normalizeSocketAddress } = require('../utils/socketAddressUtils');
+const ownCollateral = require('../utils/ownCollateral');
+const peerIdentityService = require('../peerIdentityService');
+const listedAddressService = require('../listedAddressService');
 const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 
 /**
@@ -258,6 +261,64 @@ function routerRefusedSinceLastPass(dosState) {
   // eslint-disable-next-line no-param-reassign
   dosState.routerRefusalsSeen = refusals;
   return refused;
+}
+
+/**
+ * The socket address the node list holds for this node, or null while this node
+ * does not know its collateral or the list does not hold it.
+ * @returns {Promise<string|null>}
+ */
+async function ownListedAddress() {
+  const collateral = ownCollateral.get();
+  if (!collateral) return null;
+  const node = await networkStateService.getFluxnodeByCollateral(collateral);
+  return node?.ip ? normalizeSocketAddress(node.ip) : null;
+}
+
+/**
+ * Whether `answer` is this node's own identity, signed over `challenge` for the
+ * address the node list holds for it: by its own key in version 1, as its own
+ * collateral in version 2.
+ *
+ * Judged from the answer and the list alone. A key proven at the address before
+ * may be the key of a node that was listed there then; it says nothing about
+ * whether this node answers there now.
+ * @param {object} signer This node's signer (nodeSigner).
+ * @param {string} listed The listed address the peer tested.
+ * @param {string} challenge The challenge this pass sent.
+ * @param {object} answer The identity the peer handed back.
+ * @returns {Promise<boolean>}
+ */
+async function isOwnIdentity(signer, listed, challenge, answer) {
+  if (answer.purpose !== peerIdentityService.IDENTITY_PURPOSE || answer.challenge !== challenge) return false;
+  if (normalizeSocketAddress(answer.socketAddress) !== listed) return false;
+  const ownSigner = signer.version === 2 ? answer.from === signer.from : answer.pubKey === signer.pubKey;
+  return ownSigner && await fluxNetworkHelper.verifySignedFluxnodeMessage(answer, { socketAddress: listed }) === true;
+}
+
+/**
+ * What a peer found answering at this node's listed address, judged here: the
+ * challenge is this node's, so only this node can tell its own answer from
+ * another's. Recorded with listedAddressService.
+ * @param {object} signer This node's signer (nodeSigner).
+ * @param {string} peer The peer's socket address.
+ * @param {string} listed The listed address the peer tested.
+ * @param {string} challenge The challenge this pass sent.
+ * @param {object} [answer] The peer's `data`.
+ * @returns {Promise<boolean>} True when another Flux node answered there.
+ */
+async function judgeListedAddress(signer, peer, listed, challenge, answer) {
+  const identity = answer?.identity;
+  if (!identity || typeof identity !== 'object') return false;
+  if (await isOwnIdentity(signer, listed, challenge, identity)) {
+    await listedAddressService.noteReachedItself(listed);
+    return false;
+  }
+  const result = await peerIdentityService.judgeAnswer(listed, challenge, identity);
+  if (result.verdict !== peerIdentityService.IdentityVerdict.MISROUTED) return false;
+  log.warn(`checkMyAppsAvailability - ${peer} reached ${result.answeredAs} at this node's listed address ${listed}`);
+  await listedAddressService.noteAnsweredByAnother(peer, listed, result.answeredAs);
+  return true;
 }
 
 /**
@@ -548,9 +609,16 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
     const remoteIp = extractIp(remoteSocketAddress);
     const remotePort = extractPort(remoteSocketAddress);
 
+    // Tested where the node list holds this node, which is where every other
+    // node reaches it, and asked who answers there. A node the list does not yet
+    // hold is tested where its request comes from.
+    const listed = await ownListedAddress();
+    const identityChallenge = listed ? crypto.randomBytes(16).toString('hex') : null;
+
     const data = {
-      ip: localIp,
-      port: String(localPort),
+      ip: listed ? extractIp(listed) : localIp,
+      port: String(listed ? extractPort(listed) : localPort),
+      ...(listed ? { identity: identityChallenge } : {}),
       appname: 'appPortsTest',
       ports: [dosState.testingPort],
       // Read the port back rather than merely reach it, over this pass's protocols.
@@ -599,6 +667,14 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
     if (!['success', 'error'].includes(responseStatus)) {
       log.warn(`checkMyAppsAvailability - Unexpected response status: ${responseStatus}`);
       await waitForNextPass(timeouts.error);
+      setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
+      return;
+    }
+
+    // Another node answering at the listed address answered the ports too:
+    // what they said is about that node, and this pass counts nothing.
+    if (listed && await judgeListedAddress(signer, remoteSocketAddress, listed, identityChallenge, resMyAppAvailability.data.data)) {
+      await waitForNextPass(timeouts.default);
       setImmediate(() => checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorking, failedNodesTestPortsCache, isArcane));
       return;
     }

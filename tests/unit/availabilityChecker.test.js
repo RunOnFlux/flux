@@ -21,6 +21,9 @@ const registryManager = require('../../ZelBack/src/services/appDatabase/registry
 const policyStore = require('../../ZelBack/src/services/policyStore');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const portClaims = require('../../ZelBack/src/services/appNetwork/portClaims');
+const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
+const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
+const listedAddressService = require('../../ZelBack/src/services/listedAddressService');
 
 const { senderTo, signedRequestTo, version1Signer } = require('./nodeSignerTestDouble');
 
@@ -786,6 +789,168 @@ describe('availabilityChecker tests', () => {
         expect(mockDosState.dosMessage).to.equal(UPNP_DOS);
         expect(mockDosState.dosStateValue).to.equal(100);
         sinon.assert.calledWith(delayStub, 300_000);
+      });
+    });
+
+    // The node is tested where the node list holds it, which is where every
+    // other node reaches it, and judges who answered there itself.
+    describe('at the listed address', () => {
+      const LOCAL = '192.168.1.100:16127';
+      const LISTED = '192.168.1.150:16137';
+      const OTHER = '192.168.1.151:16137';
+      const PEER = '192.168.1.200:16127';
+      let portTestStub;
+      let listedNode;
+
+      // What answered at the listed address, signed over the challenge the pass sent.
+      const own = (body) => ({
+        purpose: 'fluxnodeIdentity', socketAddress: LISTED, pubKey: 'pubkey', challenge: body.identity, signature: 's',
+      });
+      const another = (body) => ({
+        purpose: 'fluxnodeIdentity', socketAddress: OTHER, pubKey: 'otherkey', challenge: body.identity, signature: 's',
+      });
+      const answering = (tcp, identity) => async (url, raw) => {
+        const body = JSON.parse(raw);
+        const [port] = body.ports;
+        const data = { message: 'Ports reachable', answered: { [port]: tcp === 'ours' ? `X-Flux-Port-Test: ${udpToken}` : tcp } };
+        if (identity !== undefined) data.identity = typeof identity === 'function' ? identity(body) : identity;
+        return { data: { status: 'success', data } };
+      };
+
+      beforeEach(() => {
+        sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced').returns({ data: { synced: true } });
+        sinon.stub(generalService, 'isNodeStatusConfirmed').resolves(true);
+        sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves(LOCAL);
+        mockInstalledAppsFn.resolves({ status: 'success', data: [] });
+        sinon.stub(upnpService, 'isUPNP').returns(false);
+        sinon.stub(fluxNetworkHelper, 'isPortBanned').returns(false);
+        sinon.stub(networkStateService, 'getRandomExternalObserver').resolves(PEER);
+        sinon.stub(fluxNetworkHelper, 'isFirewallActive').resolves(false);
+        sinon.stub(fluxHttpTestServer.FluxHttpTestServer.prototype, 'listen').callsFake(function listen() {
+          this.emit('listening');
+          return this;
+        });
+        sinon.stub(fluxHttpTestServer.FluxHttpTestServer.prototype, 'close').callsFake(closeUnbound);
+        sinon.stub(ownCollateral, 'get').returns(`${'a'.repeat(64)}:0`);
+        listedNode = { ip: LISTED };
+        sinon.stub(networkStateService, 'getFluxnodeByCollateral').callsFake(async () => listedNode);
+        sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(true);
+        sinon.stub(peerIdentityService, 'judgeAnswer').resolves({ verdict: peerIdentityService.IdentityVerdict.UNVERIFIABLE });
+        sinon.stub(listedAddressService, 'noteAnsweredByAnother').resolves();
+        sinon.stub(listedAddressService, 'noteReachedItself').resolves();
+        portTestStub = sinon.stub(axios, 'post').callsFake(answering('ours', own));
+      });
+
+      const pass = () => signingAvailabilityChecker.checkMyAppsAvailability(
+        mockInstalledAppsFn,
+        mockDosState,
+        mockPortsNotWorking,
+        mockFailedNodesCache,
+        isArcane,
+      );
+
+      it('asks to be tested at the listed address, with a challenge for whoever answers there', async () => {
+        await pass();
+
+        const body = JSON.parse(portTestStub.firstCall.args[1]);
+        expect(`${body.ip}:${body.port}`).to.equal(LISTED);
+        expect(body.identity).to.match(/^[0-9a-f]{32}$/);
+      });
+
+      it('records this node answering there, and judges the ports as ever', async () => {
+        portTestStub.callsFake(answering('somebody else entirely', own));
+
+        await pass();
+
+        sinon.assert.calledOnceWithExactly(listedAddressService.noteReachedItself, LISTED);
+        sinon.assert.notCalled(listedAddressService.noteAnsweredByAnother);
+        expect(mockPortsNotWorking.get(mockDosState.testingPort)).to.equal('tcpOther');
+      });
+
+      it('checks its own answer against the list at the listed address', async () => {
+        await pass();
+
+        const [answer, options] = fluxNetworkHelper.verifySignedFluxnodeMessage.firstCall.args;
+        expect(answer.pubKey).to.equal('pubkey');
+        expect(options).to.deep.equal({ socketAddress: LISTED });
+      });
+
+      it('does not take an answer whose signature does not verify as its own', async () => {
+        fluxNetworkHelper.verifySignedFluxnodeMessage.resolves(false);
+
+        await pass();
+
+        sinon.assert.notCalled(listedAddressService.noteReachedItself);
+      });
+
+      it('does not take its own key answering for another address as its own', async () => {
+        portTestStub.callsFake(answering('ours', (body) => ({ ...own(body), socketAddress: OTHER })));
+
+        await pass();
+
+        sinon.assert.notCalled(listedAddressService.noteReachedItself);
+      });
+
+      it('does not take another key proven at the address before as its own', async () => {
+        peerIdentityService.judgeAnswer.resolves({ verdict: peerIdentityService.IdentityVerdict.VERIFIED });
+        portTestStub.callsFake(answering('ours', (body) => ({ ...another(body), socketAddress: LISTED })));
+
+        await pass();
+
+        sinon.assert.notCalled(listedAddressService.noteReachedItself);
+        sinon.assert.notCalled(listedAddressService.noteAnsweredByAnother);
+      });
+
+      it('judges another answer against the listed address and its own challenge', async () => {
+        portTestStub.callsFake(answering('ours', another));
+
+        await pass();
+
+        const body = JSON.parse(portTestStub.firstCall.args[1]);
+        sinon.assert.calledOnceWithExactly(peerIdentityService.judgeAnswer, LISTED, body.identity, another(body));
+      });
+
+      it('records another node answering there, and counts nothing of the ports it answered', async () => {
+        peerIdentityService.judgeAnswer.resolves({ verdict: peerIdentityService.IdentityVerdict.MISROUTED, answeredAs: OTHER });
+        portTestStub.callsFake(answering('somebody else entirely', another));
+
+        await pass();
+
+        sinon.assert.calledOnceWithExactly(listedAddressService.noteAnsweredByAnother, PEER, LISTED, OTHER);
+        expect(mockPortsNotWorking.size, 'the other node\'s port was counted against this one').to.equal(0);
+        expect(mockDosState.portFailureScore ?? 0).to.equal(0);
+        sinon.assert.calledWith(delayStub.lastCall, 3_600_000);
+      });
+
+      it('records nothing from a peer that did not ask who answers', async () => {
+        portTestStub.callsFake(answering('ours', undefined));
+
+        await pass();
+
+        sinon.assert.notCalled(peerIdentityService.judgeAnswer);
+        sinon.assert.notCalled(listedAddressService.noteAnsweredByAnother);
+        sinon.assert.notCalled(listedAddressService.noteReachedItself);
+        expect(mockPortsNotWorking.size).to.equal(0);
+      });
+
+      it('records nothing when nothing there signed the challenge', async () => {
+        portTestStub.callsFake(answering('ours', null));
+
+        await pass();
+
+        sinon.assert.notCalled(listedAddressService.noteAnsweredByAnother);
+        sinon.assert.notCalled(listedAddressService.noteReachedItself);
+      });
+
+      it('asks to be tested where it calls from while the list does not hold it', async () => {
+        listedNode = null;
+
+        await pass();
+
+        const body = JSON.parse(portTestStub.firstCall.args[1]);
+        expect(`${body.ip}:${body.port}`).to.equal(LOCAL);
+        expect(body).to.not.have.property('identity');
+        sinon.assert.notCalled(peerIdentityService.judgeAnswer);
       });
     });
 

@@ -42,6 +42,9 @@ const StickyDosOwner = Object.freeze({
   DOS_RECURRENCE: 'dosRecurrence',
   // Boot did not meet what it needs within its deadline (utils/bootDeadline).
   BOOT: 'boot',
+  // Another Flux node answers at the address the chain lists for this one, and
+  // the node holds no app (listedAddressService).
+  LISTED_ADDRESS: 'listedAddress',
 });
 
 // owner -> reason, rather than one slot. A single slot cannot express two
