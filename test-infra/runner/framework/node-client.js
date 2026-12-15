@@ -272,6 +272,9 @@ export function nodeClient(nodeNum) {
         // an update's rollout on this node: prepared and booked into its half's slot, switching,
         // asked again later, or settled with nothing to switch
         'update:ready',
+        // a volume an update shrinks copied while its app runs, an update waiting on
+        // that copy or on another holder's new version, and a switch announced as over
+        'volume:shrinkCopy', 'update:copying', 'update:held', 'update:switchAnnounced',
         'update:switching',
         'update:retry',
         'update:settled',
