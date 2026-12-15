@@ -18,6 +18,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
 const { isAppRunningEntry } = require('../utils/broadcastShape');
 const appPlacements = require('../appManagement/appPlacements');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { ANNOUNCE_INTERVAL_MS } = require('../utils/appConstants');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
@@ -255,6 +256,16 @@ async function checkAndNotifyPeersOfRunningApps() {
     // An installed app whose entry is not well formed (broadcastShape) is left out
     // and logged: every node refuses a message naming one, which would cost this
     // node every other app it holds.
+    // An app whose update is switching is announced at the version it held before, until its
+    // containers have started on the new one: another holder waits for that announcement before
+    // it goes down itself. Not read, nothing is announced this cycle.
+    let switching;
+    try {
+      switching = await appsRuntimeState.switchesInProgress();
+    } catch (error) {
+      log.error(`checkAndNotifyPeersOfRunningApps - the updates switching here could not be read, nothing announced: ${error.message}`);
+      return;
+    }
     const refused = [];
     const apps = [];
     const db = dbHelper.databaseConnection();
@@ -279,7 +290,7 @@ async function checkAndNotifyPeersOfRunningApps() {
         }
         const entry = {
           name: application.name,
-          hash: application.hash,
+          hash: switching.get(application.name) ?? application.hash,
           runningSince: new Date(runningOnMyNodeSince).toISOString(),
         };
         if (isAppRunningEntry(entry)) apps.push(entry);

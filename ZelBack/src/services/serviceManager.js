@@ -664,6 +664,7 @@ async function startFluxFunctions() {
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
     installedSpecRecord.setOnSpecWritten(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    updateRollout.setAnnounce(() => peerNotification.checkAndNotifyPeersOfRunningApps());
     // An update starts from the event that changes what an installed app should run.
     registryManager.setRegistryHooks({
       specApplied: (appName) => updateRollout.evaluate(appName),

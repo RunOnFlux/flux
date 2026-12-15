@@ -4481,6 +4481,7 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     if (!releaseVolumes) return { kind: 'busy' };
 
     try {
+      await appsRuntimeState.setSwitchingFrom(appSpecifications.name, installedApp.hash);
       await volumeResizes.owe(resizes);
       await installedSpecRecord.writeInstalledSpec(appSpecifications.name, withoutEnterpriseSecrets([appSpecifications])[0]);
 
@@ -4573,6 +4574,8 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     if (!releaseVolumes) return { kind: 'busy' };
 
     try {
+      // Announced at the version it held until its containers have started on the new one.
+      await appsRuntimeState.setSwitchingFrom(appSpecifications.name, installedApp.hash);
       // The installed components come down in reverse order: one the update drops
       // goes with its data, any other changed one keeps its volume. An unchanged one
       // stays up.
