@@ -18,7 +18,7 @@ const networkStateService = require('../networkStateService');
 const {
   extractIp, extractPort, socketAddressesMatch, ipsMatch,
 } = require('../utils/socketAddressUtils');
-const { collateralOutpoint, nodesNameThisNode } = require('../utils/nodePinning');
+const { collateralOutpoint } = require('../utils/nodePinning');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { addressMoveEvents, EVENTS: ADDRESS_MOVE_EVENTS } = require('../utils/addressMoveEvents');
 const { InstallOutcome } = require('../utils/installOutcome');
@@ -452,9 +452,12 @@ async function findAndRestoreNonEnterpriseSpecs(installedApp) {
 const ENTERPRISE_CHECK_RETRY_MS = 5 * 60 * 1000;
 
 /**
- * Check and remove enterprise apps (v8+) running on non-arcaneOS nodes.
- * This function runs once at startup to clean up incompatible apps, and again
- * after ENTERPRISE_CHECK_RETRY_MS while a database read stops it.
+ * Removes, on a node not running ArcaneOS, an app whose installed row is an
+ * enterprise (v8+) one: its components cannot be read here, so it can neither run
+ * nor be handed back. An app installed at a readable specification whose
+ * registered one is enterprise runs as it is until the give-up pass hands it back.
+ * Runs once at startup, and again after ENTERPRISE_CHECK_RETRY_MS while a database
+ * read stops it.
  * @returns {Promise<void>} Completion status
  */
 async function checkAndRemoveEnterpriseAppsOnNonArcane() {
@@ -501,7 +504,9 @@ async function checkAndRemoveEnterpriseAppsOnNonArcane() {
         // Check if app is version 8+ and enterprise
         const isEnterprise = Boolean(globalSpecs.version >= 8 && globalSpecs.enterprise);
 
-        if (isEnterprise) {
+        if (isEnterprise && !(installedApp.version >= 8 && installedApp.enterprise)) {
+          log.info(`Enterprise app ${installedApp.name} (v${globalSpecs.version}) runs here at the specification it was installed at until it is handed back`);
+        } else if (isEnterprise) {
           log.warn(`Found enterprise app ${installedApp.name} (v${globalSpecs.version}) on non-arcaneOS node`);
 
           // Find and restore non-enterprise specs if needed
@@ -1054,21 +1059,16 @@ async function softUninstallSimpleApp(appSpecifications, appName, appId, res) {
  * on. Either one reached after the teardown leaves the app with no containers and
  * no local row, and nothing reconciles an app with no row.
  *
- * The two answers differ. A spec naming other nodes is not a wait - the app does
- * not belong here, so it is uninstalled and the network told, which withdraws this
- * node's location record and frees the app to be placed where it is named. Policy
- * is a wait: the app is left exactly as it is and the caller asks again on its own
- * schedule.
- *
- * The pin is read first because it needs no policy. `nodes` is on-chain and signed,
- * and removing an app outright is the one destructive act that does not depend on
- * the bundle.
+ * Neither tears anything down: the app is left exactly as it is and the caller
+ * asks again on its own schedule. An app whose spec names other nodes runs here
+ * at the specification it has until the give-up pass hands it back
+ * (nodeKindShortfall), one holder at a time and only once another holds its data,
+ * so the network keeps a copy while the named nodes take it.
  * @param {object} appSpecs Full app specifications, decrypted.
  * @param {object} [res] An open response stream, when the caller holds one.
- * @param {object} op The redeploy this teardown is part of.
  * @returns {Promise<boolean>} True when the teardown may proceed.
  */
-async function mayTearDownToRebuild(appSpecs, res, op) {
+async function mayTearDownToRebuild(appSpecs, res) {
   const report = (message) => {
     log.warn(message);
     if (res) {
@@ -1083,47 +1083,14 @@ async function mayTearDownToRebuild(appSpecs, res, op) {
     return false;
   }
 
-  const pinned = Array.isArray(appSpecs.nodes) ? appSpecs.nodes : [];
-  if (pinned.length) {
-    const collateral = await generalService.obtainNodeCollateralInformation().catch(() => null);
-    const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress().catch(() => null);
-    const outpoint = collateralOutpoint(collateral);
-    // A POSITIVE MATCH STANDS ON WHICHEVER IDENTIFIER MADE IT; A NEGATIVE ONE NEEDS BOTH.
-    // An entry names a node by socket address OR by collateral outpoint, so an unresolved
-    // identifier does not narrow the answer - it removes this node's ability to recognise
-    // one whole form of it. Read as "not named", an outpoint pin on a node whose daemon is
-    // unreachable deletes an app the spec names, and an address pin does the same while
-    // benchmark is down. Unknown is not "not named", so the redeploy waits for an identity.
-    const named = nodesNameThisNode(pinned, localSocketAddr, outpoint);
-    if (!named && (!localSocketAddr || !outpoint)) {
-      report(`Cannot establish whether ${appSpecs.name} names this node, redeploy deferred`);
-      return false;
-    }
-    if (!named) {
-      log.warn(`REMOVAL REASON: Pinned elsewhere - ${appSpecs.name} names nodes that do not include this one (mayTearDownToRebuild)`);
-      // eslint-disable-next-line global-require
-      const appUninstaller = require('./appUninstaller');
-      // UNCONDITIONAL, AND IT TAKES THE APP'S DATA ON THIS NODE WITH IT.
-      //
-      // Every node a re-pin drops does this, and none of them waits for the named
-      // nodes to have a copy first. It cannot: the spawner counts locations without
-      // asking whether the pin names them (appSpawner runningAppList), so an app at
-      // its instance count on the wrong nodes is short nowhere and no named node
-      // installs it until a copy leaves. Something has to go first, so a departure
-      // that waits for strength waits for ever.
-      //
-      // So re-pinning an app whose data is synced is a destructive operation for the
-      // owner to back up before: between the last old copy leaving and a named node
-      // finishing its sync there may be no copy of the volume anywhere. Ordering the
-      // departures needs a placement that can count eligible copies rather than rows,
-      // which is v9's.
-      //
-      // Broadcast, where a redeploy's own teardown does not: the app is not coming
-      // back on this node, so the network has to stop holding a location for it.
-      // endResponse false - the endpoint that opened this response closes it.
-      await appUninstaller.removeAppLocally(appSpecs.name, res, true, false, true, { parent: op });
-      return false;
-    }
+  const pin = await hwRequirements.pinState(appSpecs);
+  if (pin === hwRequirements.PinState.UNKNOWN) {
+    report(`Cannot establish whether ${appSpecs.name} names this node, redeploy deferred`);
+    return false;
+  }
+  if (pin === hwRequirements.PinState.ELSEWHERE) {
+    report(`${appSpecs.name} names nodes that do not include this one; it runs here as it is until it is handed back`);
+    return false;
   }
 
   if (!globalState.policyReady) {
@@ -1367,7 +1334,7 @@ async function softRedeployApp(appSpecs, res, op, { onlyIfImagesChanged = false 
   // left is the reconciler's to converge from that row.
   let tornDown = false;
   try {
-    if (!await mayTearDownToRebuild(appSpecs, res, op)) return SoftRedeployOutcome.NOT_STARTED;
+    if (!await mayTearDownToRebuild(appSpecs, res)) return SoftRedeployOutcome.NOT_STARTED;
 
     log.info('Starting softRedeploy');
     await fluxosTrial.settled();
@@ -1450,7 +1417,7 @@ async function hardRedeploy(appName, res, { parent = null, wait = true } = {}) {
 
 async function hardRedeployApp(appSpecs, res, op) {
   try {
-    if (!await mayTearDownToRebuild(appSpecs, res, op)) return;
+    if (!await mayTearDownToRebuild(appSpecs, res)) return;
     log.warn(`REMOVAL REASON: Hard redeploy initiated - ${appSpecs.name} being removed as part of hard redeploy process (hardRedeploy)`);
     const outcome = await appRebuild.rebuildApp(appSpecs, res, { parent: op });
     if (outcome !== InstallOutcome.INSTALLED) {
@@ -1502,7 +1469,7 @@ async function softRedeployOneComponent(appSpecifications, componentName, res, o
 
     // Asked of the whole app, and answered by handing back the whole app: a spec
     // pinned to other nodes does not belong here one component at a time.
-    if (!await mayTearDownToRebuild(appSpecifications, res, op)) {
+    if (!await mayTearDownToRebuild(appSpecifications, res)) {
       return;
     }
 
@@ -1657,7 +1624,7 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
 
     // Asked of the whole app, and answered by handing back the whole app: a spec
     // pinned to other nodes does not belong here one component at a time.
-    if (!await mayTearDownToRebuild(appSpecifications, res, op)) {
+    if (!await mayTearDownToRebuild(appSpecifications, res)) {
       return;
     }
 
@@ -3518,7 +3485,7 @@ async function unrunnableImageNow(appName, unrunnable) {
  * specification asks for more cpu, ram or disk than this node can give it, and
  * this app's turn has come; until then it runs here at the specification it has.
  * UNSUITED: the app's registered specification asks for a kind of node this one
- * is not - a static IP or a data centre - and this app's turn has come; until
+ * is not (hwRequirements.nodeKindShortfall) and this app's turn has come; until
  * then it runs here at the specification it has.
  *
  * Only the reason is decided here. Whether it is SAFE to act on it is
@@ -3837,9 +3804,18 @@ async function checkAndRemoveApplicationInstance({
     // UNRUNNABLE: the image an UNSUITED verdict rests on when it rests on this
     // node's finding that it cannot run an image, with what asking the registry
     // about that image again takes.
+    // An enterprise specification is decrypted only on ArcaneOS. Elsewhere it is read as
+    // registered: what kind of node it asks for, its geolocation and its instance count
+    // are outside the encrypted part.
+    const decryptable = (spec) => isArcane || !(spec.version >= 8 && spec.enterprise);
+    const registeredSpecification = (appName) => registryManager.getApplicationGlobalSpecifications(appName, { sealedAsRegistered: true });
     const readUnfit = async (appName, spec) => {
       const installed = appsInstalled.find((app) => app.name === appName);
       if (!installed || installed.hash === spec.hash) return { outgrown: null, unsuited: null, unrunnable: null };
+      if (!decryptable(spec)) {
+        const unsuited = await hwRequirements.nodeKindShortfall(spec).catch(() => null);
+        return { outgrown: null, unsuited, unrunnable: null };
+      }
       let registered;
       try {
         registered = await checkAndDecryptAppSpecs(spec);
@@ -3870,7 +3846,7 @@ async function checkAndRemoveApplicationInstance({
     };
     const readPlacement = async (appName) => {
       try {
-        const spec = await registryManager.getApplicationGlobalSpecifications(appName);
+        const spec = await registeredSpecification(appName);
         if (!spec) return {
           misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true,
         };
@@ -4045,7 +4021,8 @@ async function checkAndRemoveApplicationInstance({
         }
         const askSafety = (handedBack) => evacuationSafety.canSafelyRemoveApp(installedApp.name, {
           appLocation: registryManager.appLocation,
-          getApplicationGlobalSpecifications: registryManager.getApplicationGlobalSpecifications,
+          getApplicationGlobalSpecifications: registeredSpecification,
+          installedSpecification: async () => installedApp,
           findSyncedPeer: syncthingFolderStateMachine.findSyncedPeer,
           folderHoldsNothing: syncthingFolderStateMachine.folderHoldsNothing,
           isElectedPrimary: (name) => isElectedPrimaryHere(name, localSocketAddr),
@@ -4316,14 +4293,6 @@ function reserveVolumes(appName, appIds) {
 }
 
 async function reinstallOldApplication(installedApp, appSpecifications, rewrittenWithoutRedeploy, op, { prepareOnly = false } = {}) {
-  // The new spec decides whether this node keeps the app at all, and it is
-  // asked before any of the three redeploy branches below takes anything
-  // down. An owner re-pointing a `nodes` list reaches the fleet as a spec
-  // change, so this is where a node the list no longer names hands it back.
-  if (!await mayTearDownToRebuild(appSpecifications, null, op)) {
-    return { kind: 'deferred' };
-  }
-
   // A DIFFERENT OWNER ON A NAME WHOSE INSTALLED TERM HAD ENDED is a new
   // registration of a released name, not the old app updated. The expiry
   // sweep removes the install when it runs; a node that was catching up
@@ -4355,29 +4324,20 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
     return { kind: 'applied' };
   }
 
-  // Check if this is an enterprise app on non-arcane node FIRST
-  // CRITICAL: Must check BEFORE updating local database or attempting redeployment
-  // If we update the local DB with enterprise specs, we lose the container/port info needed for cleanup
-  if (appSpecifications.version >= 8
-      && appSpecifications.enterprise
-      && !isArcane) {
-    log.warn(`Application ${appSpecifications.name} is enterprise version >= 8 but system is not running arcaneOS.`);
-    log.warn(`REMOVAL REASON: Enterprise app v${appSpecifications.version} requires arcaneOS - ${appSpecifications.name}`);
-
-    // Find and restore non-enterprise specs if needed for proper cleanup
-    const specsForRemoval = await findAndRestoreNonEnterpriseSpecs(installedApp);
-
-    if (!specsForRemoval) {
-      return { kind: 'declined' };
-    }
-
-    // Remove the entire app with force and BROADCAST to peers
-    // This is a permanent removal (not a redeploy), so we need to broadcast
-    // eslint-disable-next-line global-require
-    const appUninstaller = require('./appUninstaller');
-    await appUninstaller.removeAppLocally(installedApp.name, null, true, true, true, { parent: op });
-    log.info(`Successfully removed enterprise app ${installedApp.name} and notified peers`);
-    return { kind: 'applied' };
+  // An update asking for a kind of node this one is not - one naming other nodes, an
+  // enterprise one where the node does not run ArcaneOS, a static IP or a data centre -
+  // is declined, and the app runs here at the specification it has until the give-up
+  // pass hands it back, one holder at a time and only once another holds its data.
+  const unsuited = await hwRequirements.nodeKindShortfall(appSpecifications).catch(() => null);
+  if (unsuited !== null) {
+    log.warn(`Application ${installedApp.name} was not updated: ${unsuited}. It keeps running as it is until it is handed back.`);
+    fluxEventBus.publish('app:updateDeclined', {
+      name: installedApp.name, hash: appSpecifications.hash, reason: unsuited, unrunnable: false,
+    });
+    return { kind: 'declined' };
+  }
+  if (!await mayTearDownToRebuild(appSpecifications, null)) {
+    return { kind: 'deferred' };
   }
 
   // check if the app spec was changed

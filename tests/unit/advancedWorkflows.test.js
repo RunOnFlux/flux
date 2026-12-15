@@ -449,7 +449,14 @@ describe('advancedWorkflows tests', () => {
     // Removals of different apps run at once: each app has its own manager.
     it('sends every removal before any of them ends', async () => {
       sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-      sinon.stub(dbHelper, 'findInDatabase').resolves([{ name: 'enta', compose: [{ name: 'web' }] }, { name: 'entb', compose: [{ name: 'web' }] }]);
+      sinon.stub(dbHelper, 'findInDatabase').resolves([
+        {
+          name: 'enta', version: 8, enterprise: 'blob', compose: [{ name: 'web' }],
+        },
+        {
+          name: 'entb', version: 8, enterprise: 'blob', compose: [{ name: 'web' }],
+        },
+      ]);
       sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async (_db, _collection, query) => ({ name: query.name, version: 8, enterprise: 'blob' }));
       const ends = Promise.withResolvers();
       const remove = sinon.stub(appUninstaller, 'removeAppLocally').callsFake(() => ends.promise);
@@ -460,6 +467,22 @@ describe('advancedWorkflows tests', () => {
       expect(remove.getCalls().map((call) => call.args[0])).to.deep.equal(['enta', 'entb']);
       ends.resolve('removed');
       await check;
+    });
+
+    it('keeps an app installed at a readable specification whose registered one is enterprise', async () => {
+      sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
+      sinon.stub(dbHelper, 'findInDatabase').resolves([
+        { name: 'plain', version: 8, compose: [{ name: 'web' }] },
+        {
+          name: 'sealed', version: 8, enterprise: 'blob', compose: [{ name: 'web' }],
+        },
+      ]);
+      sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async (_db, _collection, query) => ({ name: query.name, version: 8, enterprise: 'blob' }));
+      const remove = sinon.stub(appUninstaller, 'removeAppLocally').resolves('removed');
+
+      await advancedWorkflows.checkAndRemoveEnterpriseAppsOnNonArcane();
+
+      expect(remove.getCalls().map((call) => call.args[0])).to.deep.equal(['sealed']);
     });
 
     it('runs again once the registry it could not read answers, and not after', async () => {
@@ -8815,9 +8838,10 @@ describe('advancedWorkflows tests', () => {
     // this pass is where a node the list no longer names finds out. Tearing the
     // app down first and reading the pin afterwards leaves it with no containers
     // and no local row, and never tells the peers still holding a location for it.
-    it('hands back an app the new spec pins to other nodes, instead of redeploying it', async () => {
+    it('keeps an app the new spec pins to other nodes, for the give-up pass to hand back', async () => {
       const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
       const removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+      const published = sinon.spy(fluxEventBus, 'publish');
       // eslint-disable-next-line global-require
       const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('192.168.1.5:16127');
@@ -8829,10 +8853,28 @@ describe('advancedWorkflows tests', () => {
       await updateInstalledApps();
 
       expect(softUninstallComponent.called, 'the app was torn down to be rebuilt where it may not be').to.be.false;
-      sinon.assert.calledOnce(removeAppLocally);
-      const [name, , , , sendMessage] = removeAppLocally.firstCall.args;
-      expect(name).to.equal(installedApp.name);
-      expect(sendMessage, 'the peers holding a location for it have to be told').to.be.true;
+      sinon.assert.notCalled(removeAppLocally);
+      const declined = published.getCalls().filter((call) => call.args[0] === 'app:updateDeclined').map((call) => call.args[1]);
+      expect(declined).to.deep.equal([{
+        name: installedApp.name, hash: newSpec.hash, reason: 'its specification names other nodes', unrunnable: false,
+      }]);
+    });
+
+    it('keeps an app whose new spec is enterprise on a node not running ArcaneOS, for the give-up pass to hand back', async () => {
+      const softUninstallComponent = sinon.stub(appUninstaller, 'softUninstallComponent').resolves();
+      const removeAppLocally = sinon.stub(appUninstaller, 'removeAppLocally').resolves();
+      const published = sinon.spy(fluxEventBus, 'publish');
+      dbHelper.findOneInDatabase.resolves({
+        ...newSpec, version: 8, enterprise: 'sealed', compose: [],
+      });
+
+      const outcome = await advancedWorkflows.applyAppUpdate(installedApp.name, { prepareOnly: true });
+
+      expect(outcome).to.deep.equal({ kind: 'declined' });
+      expect(softUninstallComponent.called).to.be.false;
+      sinon.assert.notCalled(removeAppLocally);
+      const declined = published.getCalls().filter((call) => call.args[0] === 'app:updateDeclined').map((call) => call.args[1].reason);
+      expect(declined).to.deep.equal(['it is an enterprise app and this node does not run ArcaneOS']);
     });
 
     // The canary for the test above: the same fixture with the pin naming THIS node
@@ -10305,6 +10347,28 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
       sinon.assert.notCalled(appUninstaller.removeAppLocally);
     });
 
+    it('judges an enterprise specification it cannot decrypt as registered', async () => {
+      registryManager.getApplicationGlobalSpecifications.withArgs('appone', { sealedAsRegistered: true }).resolves({
+        name: 'appone', version: 8, instances: 3, hash: 'registeredhash', enterprise: 'sealed', compose: [],
+      });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledWithMatch(unsuited, { hash: 'registeredhash', enterprise: 'sealed' });
+      sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+    });
+
+    it('has the safety gate judge the data this node installed, against the registered instance count', async () => {
+      await advancedWorkflows.checkAndRemoveApplicationInstance(ownTurn());
+
+      sinon.assert.calledOnce(evacuationSafety.canSafelyRemoveApp);
+      const deps = evacuationSafety.canSafelyRemoveApp.firstCall.args[1];
+      expect(await deps.installedSpecification('appone')).to.include({ name: 'appone', hash: 'installedhash' });
+      registryManager.getApplicationGlobalSpecifications.resetHistory();
+      await deps.getApplicationGlobalSpecifications('appone');
+      sinon.assert.calledOnceWithExactly(registryManager.getApplicationGlobalSpecifications, 'appone', { sealedAsRegistered: true });
+    });
+
     it('does not move an app whose registered specification this kind of node runs', async () => {
       unsuited.resolves(null);
 
@@ -10778,16 +10842,12 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
     expect(res.write.firstCall.args[0]).to.include('redeploy deferred');
   });
 
-  it('hands back an app whose spec names other nodes, and tells the network', async () => {
+  it('takes nothing down for an app whose spec names other nodes, which the give-up pass hands back', async () => {
     const proceed = await advancedWorkflows.mayTearDownToRebuild(pinnedSpec(['10.0.0.9:16127']), res);
 
-    expect(proceed, 'the redeploy must not continue past the hand-back').to.be.false;
-    sinon.assert.calledOnce(appUninstaller.removeAppLocally);
-    const [name, , force, endResponse, sendMessage] = appUninstaller.removeAppLocally.firstCall.args;
-    expect(name).to.equal('pinnedapp');
-    expect(force, 'the hand-back is not optional').to.be.true;
-    expect(endResponse, 'the endpoint that opened the response closes it').to.be.false;
-    expect(sendMessage, 'the network has to stop holding a location for it').to.be.true;
+    expect(proceed, 'the redeploy must not continue').to.be.false;
+    sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    expect(res.write.firstCall.args[0]).to.match(/names nodes that do not include this one/);
   });
 
   it('proceeds when the spec names this node by address', async () => {
@@ -10842,13 +10902,14 @@ describe('a redeploy asks what it may rebuild before it takes anything down', ()
     sinon.assert.notCalled(appUninstaller.removeAppLocally);
   });
 
-  it('hands back a pin without the policy, which a removal does not need', async () => {
+  it('says a pin names other nodes before it waits for the policy', async () => {
     globalState.policyReady = false;
 
     const proceed = await advancedWorkflows.mayTearDownToRebuild(pinnedSpec(['10.0.0.9:16127']), res);
 
     expect(proceed).to.be.false;
-    sinon.assert.calledOnce(appUninstaller.removeAppLocally);
+    sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    expect(res.write.firstCall.args[0]).to.match(/names nodes that do not include this one/);
   });
 
   describe('the callers stop at it', () => {

@@ -41,6 +41,32 @@ describe('registryManager tests', () => {
     sinon.restore();
   });
 
+  describe('getApplicationGlobalSpecifications', () => {
+    const collection = config.database.appsglobal.collections.appsInformation;
+    const sealed = {
+      name: 'sealedapp', version: 8, instances: 3, hash: 'sealedhash', height: 100, enterprise: 'sealedblob', compose: [], nodes: ['198.51.100.7:16127'],
+    };
+
+    beforeEach(async () => {
+      await database.collection(collection).deleteMany({ name: sealed.name });
+      await database.collection(collection).insertOne({ ...sealed });
+    });
+
+    afterEach(async () => {
+      await database.collection(collection).deleteMany({ name: sealed.name });
+    });
+
+    it('returns an enterprise specification this node cannot decrypt as registered when asked to', async () => {
+      const spec = await registryManager.getApplicationGlobalSpecifications(sealed.name, { sealedAsRegistered: true });
+
+      expect(spec).to.deep.include(sealed);
+    });
+
+    it('refuses it otherwise', async () => {
+      await expect(registryManager.getApplicationGlobalSpecifications(sealed.name)).to.be.rejectedWith(/Arcane OS/);
+    });
+  });
+
   describe('getPreviousAppSpecifications tests', () => {
     // The messages the stubbed log returns, under the name rule with no payment facts.
     beforeEach(() => {
