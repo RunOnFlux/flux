@@ -1,7 +1,8 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const { APP_INSTRUCTION_LINE, buildLine } = require('@runonflux/flux-spec');
+const { APP_INSTRUCTION_LINE, DELEGATION_LINE, buildLine } = require('@runonflux/flux-spec');
+const { newNonce } = require('@runonflux/flux-spec-crypto');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const verificationHelperUtils = require('../../ZelBack/src/services/verificationHelperUtils');
 const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
@@ -93,7 +94,7 @@ describe('app instruction store', () => {
     expect(await record({ change: 'remove', date: 1400 })).to.equal('recorded');
     expect(await record({ change: 'restart', date: 800 })).to.equal('held');
     const held = await appInstructionStore.instructionRecord('MyApp');
-    expect(held.app).to.have.all.keys('runState', 'restart', 'redeploy', 'bounce', 'reinstall', 'remove');
+    expect(appInstructionStore.current(held.app)).to.have.all.keys('runState', 'restart', 'redeploy', 'bounce', 'reinstall', 'remove');
     expect(held.app.runState.date).to.equal(1000);
     expect(held.app.restart.date).to.equal(900);
     expect(held.app.redeploy.date).to.equal(1100);
@@ -126,6 +127,69 @@ describe('app instruction store', () => {
     ]);
   });
 
+  describe('a delegate\'s instructions', () => {
+    const ID = newNonce();
+    const OTHER_ID = newNonce();
+    const delegationLine = (id) => buildLine(DELEGATION_LINE, {
+      network: 'mainnet', fluxid: OWNER, to: DELEGATE, app: 'myapp', scope: 'control', id, issued: 100, expires: 100000,
+    });
+    const byDelegate = (fields, id = ID) => ({ signer: DELEGATE, delegation: delegationLine(id), ...fields });
+    const runStates = async () => (await appInstructionStore.instructionRecord('MyApp')).app.held.runState.map((each) => each.date);
+
+    it('are held beside the owner\'s newest, and the newest of them all is current', async () => {
+      await record({ change: 'stopped', date: 1000 });
+      expect(await record(byDelegate({ change: 'running', date: 2000 }))).to.equal('recorded');
+      expect(await runStates()).to.have.members([1000, 2000]);
+      expect((await appInstructionStore.instructionRecord('MyApp')).app.runState.date).to.equal(2000);
+    });
+
+    it('older than the owner\'s newest are not held', async () => {
+      await record({ change: 'stopped', date: 3000 });
+      expect(await record(byDelegate({ change: 'running', date: 2000 }))).to.equal('held');
+      expect(await runStates()).to.deep.equal([3000]);
+    });
+
+    it('are let go once the owner gives a newer one', async () => {
+      await record({ change: 'stopped', date: 1000 });
+      await record(byDelegate({ change: 'running', date: 2000 }));
+      await record({ change: 'stopped', date: 3000 });
+      expect(await runStates()).to.deep.equal([3000]);
+    });
+
+    it('dated from a revocation\'s cut are dropped, and the owner\'s is current again', async () => {
+      await record({ change: 'stopped', date: 1000 });
+      await record(byDelegate({ change: 'running', date: 2000 }));
+      expect(await appInstructionStore.dropDelegation(OWNER, ID, 2000)).to.deep.equal(['MyApp']);
+      const held = await appInstructionStore.instructionRecord('MyApp');
+      expect(held.app.runState.date).to.equal(1000);
+      expect(held.app.held.runState.map((each) => each.date)).to.deep.equal([1000]);
+    });
+
+    it('dated before the cut, or under another delegation, stay', async () => {
+      await record({ change: 'stopped', date: 1000 });
+      await record(byDelegate({ change: 'running', date: 2000 }));
+      await record(byDelegate({ change: 'restart', date: 2500 }, OTHER_ID));
+      expect(await appInstructionStore.dropDelegation(OWNER, ID, 2001)).to.deep.equal([]);
+      expect(await appInstructionStore.dropDelegation(OWNER, newNonce(), 0)).to.deep.equal([]);
+      const held = await appInstructionStore.instructionRecord('MyApp');
+      expect(held.app.runState.date).to.equal(2000);
+      expect(held.app.restart.date).to.equal(2500);
+    });
+
+    it('that were the only ones of their kind leave the kind empty when dropped', async () => {
+      await record(byDelegate({ change: 'redeploy', date: 2000 }));
+      await appInstructionStore.dropDelegation(OWNER, ID, 0);
+      expect(appInstructionStore.current((await appInstructionStore.instructionRecord('MyApp')).app)).to.deep.equal({});
+    });
+
+    it('are given to a peer catching up with the owner\'s they follow', async () => {
+      await record({ change: 'stopped', date: 1000 });
+      await record(byDelegate({ change: 'running', date: 2000 }));
+      const signed = appInstructionStore.signedInstructions(await appInstructionStore.instructionRecord('MyApp'));
+      expect(signed.map((each) => each.sig)).to.have.members([instruction({ change: 'stopped', date: 1000 })[1].sig, instruction(byDelegate({ change: 'running', date: 2000 }))[1].sig]);
+    });
+  });
+
   it('replaces a record held for another registration of the app', async () => {
     await record({ change: 'stopped', date: 9000, registration: OTHER_REGISTRATION });
     expect(await record({ change: 'running', date: 1000 })).to.equal('recorded');
@@ -149,9 +213,9 @@ describe('app instruction store', () => {
     await appInstructionStore.appChanged('MyApp', { registration: REGISTRATION, owner: NEW_OWNER });
     const held = await appInstructionStore.instructionRecord('MyApp');
     expect(held.owner).to.equal(NEW_OWNER);
-    expect(held.app).to.have.all.keys('runState');
+    expect(appInstructionStore.current(held.app)).to.have.all.keys('runState');
     expect(held.app.runState.date).to.equal(1000);
-    expect(held.components.web).to.have.all.keys('bounce');
+    expect(appInstructionStore.current(held.components.web)).to.have.all.keys('bounce');
     const [verified, signed] = instruction({ change: 'running', date: 2000, signer: NEW_OWNER });
     expect(await appInstructionStore.recordInstruction(verified, signed, { name: 'MyApp', owner: NEW_OWNER })).to.equal('recorded');
   });
@@ -160,7 +224,7 @@ describe('app instruction store', () => {
     await record({ change: 'stopped', date: 1000, signer: TEAM });
     verificationHelperUtils.fluxSupportTeamZelids.returns([]);
     await appInstructionStore.appChanged('MyApp', { registration: REGISTRATION, owner: NEW_OWNER });
-    expect((await appInstructionStore.instructionRecord('MyApp')).app).to.deep.equal({});
+    expect(appInstructionStore.current((await appInstructionStore.instructionRecord('MyApp')).app)).to.deep.equal({});
   });
 
   it('an update by the same owner changes nothing, and a registration of the name again ends the record', async () => {
@@ -190,6 +254,6 @@ describe('app instruction store', () => {
     expect(await appInstructionStore.instructionRecord('Gone')).to.equal(null);
     const moved = await appInstructionStore.instructionRecord('Moved');
     expect(moved.owner).to.equal(NEW_OWNER);
-    expect(moved.app).to.deep.equal({});
+    expect(appInstructionStore.current(moved.app)).to.deep.equal({});
   });
 });

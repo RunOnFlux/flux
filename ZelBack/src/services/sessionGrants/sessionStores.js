@@ -11,7 +11,8 @@ const dbHelper = require('../dbHelper');
  * - Revocations, in the appsglobal database where the app-state sync streams
  *   are served from: one row per Flux ID's latest grant cutoff (`grant <fluxid>`),
  *   a grant issued before it refused; one row per revoked delegation
- *   (`delegation <owner> <id>`). A row keeps the signed line and signature it was
+ *   (`delegation <owner> <id>`), with the earliest date a revocation of it was
+ *   signed (`issued`), so every node holds the same one. A row keeps the signed line and signature it was
  *   verified from, so a peer syncing from this node verifies each one itself, and
  *   `receivedAt`, the order a sync answer reads them in.
  *
@@ -137,27 +138,50 @@ async function isDelegationRevoked(owner, id) {
 }
 
 /**
- * Record a delegation revocation, held until the delegation would have expired.
+ * When a delegation was revoked: the date of the earliest revocation of it this node
+ * holds, ms, or null.
+ *
+ * @param {string} owner
+ * @param {string} id
+ * @returns {Promise<number|null>}
+ */
+async function delegationRevokedAt(owner, id) {
+  const row = await revocations().findOne({ _id: `delegation ${owner} ${id}` }, { projection: { issued: 1 } });
+  return row ? row.issued : null;
+}
+
+/**
+ * Record a delegation revocation, keeping the earlier of it and any held, until the
+ * delegation would have expired.
  *
  * @param {string} owner
  * @param {string} id
  * @param {number} expires - ms
+ * @param {number} issued - when the revocation was signed, ms
  * @param {{line: string, sig: string}} signed - the verified revocation
- * @returns {Promise<boolean>} false when already recorded
+ * @returns {Promise<boolean>} true when this revocation is now the one held
  */
-async function recordDelegationRevocation(owner, id, expires, { line, sig }) {
+async function recordDelegationRevocation(owner, id, expires, issued, { line, sig }) {
   try {
-    await revocations().insertOne({
-      _id: `delegation ${owner} ${id}`, line, sig, receivedAt: new Date(), expireAt: new Date(expires),
-    });
-    return true;
+    const result = await revocations().updateOne(
+      { _id: `delegation ${owner} ${id}`, issued: { $gt: issued } },
+      {
+        $set: {
+          line, sig, issued, receivedAt: new Date(), expireAt: new Date(expires),
+        },
+      },
+      { upsert: true },
+    );
+    return result.modifiedCount + result.upsertedCount > 0;
   } catch (error) {
+    // The row exists with a revocation dated at or before this one: the upsert's insert collides.
     if (isDuplicate(error)) return false;
     throw error;
   }
 }
 
 module.exports = {
+  delegationRevokedAt,
   grantRevocation,
   isDelegationRevoked,
   recordApproval,

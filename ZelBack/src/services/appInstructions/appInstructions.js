@@ -86,12 +86,16 @@ function signedInstruction(given) {
 
 /**
  * Verify an instruction and record it.
+ *
+ * One posted to this node is dated within the session window of its clock; one a peer
+ * gossips or serves from its log is judged by its own dates, as every node judges it.
  * @param {object} given - `{line, sig[, delegation, delegation-sig]}`
+ * @param {{posted?: boolean}} [options] - whether it was posted to this node
  * @returns {Promise<{outcome: 'recorded'|'held'}|{outcome: 'refused'|'unready', message: string}>}
  *   `recorded` when it is new to this node and is to be relayed, `held` when this node
  *   already holds it or a newer one; `unready` when this node cannot decide it yet
  */
-async function recordInstruction(given) {
+async function recordInstruction(given, { posted = false } = {}) {
   const issuedFrom = await instructionsFrom();
   if (issuedFrom === null) return { outcome: 'unready', message: 'This network does not accept app instructions yet' };
   const signed = signedInstruction(given);
@@ -108,6 +112,8 @@ async function recordInstruction(given) {
     app,
     teamIds: sessionAuth.teamFluxIds(),
     isDelegationRevoked: sessionStores.isDelegationRevoked,
+    delegationRevokedAt: sessionStores.delegationRevokedAt,
+    catchingUp: !posted,
     issuedFrom,
   });
   if (!verified.ok) return { outcome: 'refused', message: verified.message };
@@ -141,7 +147,7 @@ function instructionMessage(signed) {
  */
 async function postInstruction(req, res) {
   try {
-    const result = await recordInstruction(req.body);
+    const result = await recordInstruction(req.body, { posted: true });
     if (result.outcome === 'refused' || result.outcome === 'unready') {
       const status = result.outcome === 'refused' ? 400 : 503;
       if (status === 503) res.setHeader('Retry-After', '30');
@@ -180,8 +186,9 @@ async function getInstructions(req, res) {
       nodeTime: Date.now(),
       name: app.name,
       registration: app.registration,
-      app: record?.app ?? {},
-      components: record?.components ?? {},
+      app: appInstructionStore.current(record?.app),
+      components: Object.fromEntries(Object.entries(record?.components ?? {})
+        .map(([component, part]) => [component, appInstructionStore.current(part)])),
       instances: locations.map(({
         ip, instructionsApplied, instructionsOverridden, ownerStopped,
       }) => ({

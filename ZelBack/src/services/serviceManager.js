@@ -101,8 +101,11 @@ const appTamperingDetectionService = require('./appTamperingDetectionService');
 const appsRuntimeState = require('./appManagement/appsRuntimeState');
 const appPlacements = require('./appManagement/appPlacements');
 const appliedInstructions = require('./appInstructions/appliedInstructions');
+const { SESSION_LIMITS } = require('@runonflux/flux-spec');
 const appInstructions = require('./appInstructions/appInstructions');
 const instructionApplier = require('./appInstructions/instructionApplier');
+const appInstructionStore = require('./appInstructions/appInstructionStore');
+const sessionRevocations = require('./sessionGrants/sessionRevocations');
 const upnpMappingRecord = require('./upnpMappingRecord');
 const imageUpdateService = require('./imageUpdateService');
 const { version: fluxVersion } = require('../../../package.json');
@@ -706,6 +709,12 @@ async function startFluxFunctions() {
     // every installed app is brought to what it holds
     appInstaller.setInstructedStop((appName, id) => instructionApplier.holdIfInstructedStopped(appName, id));
     appInstructions.setOnRecorded((appName) => instructionApplier.applyInstructionsSoon(appName));
+    // a delegation revocation cancels the delegate's instructions dated the grace after
+    // it or later; each app whose record lost one is brought to what it holds now
+    sessionRevocations.setOnDelegationRevoked(async (owner, id, issued) => {
+      const changed = await appInstructionStore.dropDelegation(owner, id, issued + SESSION_LIMITS.revocationGrace);
+      changed.forEach((appName) => instructionApplier.applyInstructionsSoon(appName));
+    });
     instructionApplier.setOnApplied(() => peerNotification.checkAndNotifyPeersOfRunningApps());
     instructionApplier.applyInstalledApps().catch((error) => log.error(`instructionApplier - boot pass failed: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
