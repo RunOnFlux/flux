@@ -529,7 +529,9 @@ class FluxEventBus extends EventEmitter {
       sseWrite(res, ': keepalive\n\n');
     }, 15000);
 
-    req.on('close', () => {
+    // The request has already closed once its body is read; the response closes
+    // when the client leaves.
+    res.on('close', () => {
       this.removeListener('event', onEvent);
       clearInterval(keepalive);
     });
