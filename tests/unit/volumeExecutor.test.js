@@ -2806,4 +2806,89 @@ describe('volumeExecutor tests', () => {
     });
   });
 
+  describe('copyVolume', () => {
+    const SOURCE = `${APPS_FOLDER}fluxcomp_myapp`;
+    const DESTINATION = `${APPS_FOLDER}.shrink/fluxcomp_myapp`;
+
+    it('mounts the source read-only and the destination writable, nothing else, isolated as a file operation', async () => {
+      await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+
+      const [options] = dockerServiceStub.createContainer.firstCall.args;
+      expect(options.HostConfig.Binds).to.deep.equal([`${SOURCE}:/s:ro`, `${DESTINATION}:/d`]);
+      expect(options.HostConfig).to.include({ ReadonlyRootfs: true, NetworkMode: 'none', AutoRemove: true });
+      expect(options.HostConfig.CapDrop).to.deep.equal(['ALL']);
+      expect(options.HostConfig.CapAdd).to.deep.equal(['CHOWN', 'FOWNER', 'DAC_OVERRIDE']);
+      expect(options.HostConfig.SecurityOpt).to.deep.equal(['no-new-privileges']);
+      expect(options.Labels).to.include({ 'runonflux.role': 'fileop', 'runonflux.app': 'comp_myapp' });
+      expect(options.Image).to.equal(IMAGE_ID);
+    });
+
+    it('runs one rsync pass that keeps owners, links, ACLs, xattrs and holes and deletes what went', async () => {
+      await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+
+      const [{ Cmd }] = dockerServiceStub.createContainer.firstCall.args;
+      expect(Cmd).to.deep.equal(['rsync', '-aHAX', '--numeric-ids', '--delete', '--inplace', '--sparse', '-x', '/s/', '/d/']);
+    });
+
+    it('with checkSince, also compares the contents of every file modified since then, rounded out to whole minutes', async () => {
+      const clock = sinon.useFakeTimers({ now: 10 * 60000, toFake: ['Date'] });
+      try {
+        await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION, { checkSince: 10 * 60000 - 90000 });
+      } finally {
+        clock.restore();
+      }
+
+      const [{ Cmd }] = dockerServiceStub.createContainer.firstCall.args;
+      expect(Cmd[0]).to.equal('sh');
+      expect(Cmd[2]).to.include('rsync -aHAX --numeric-ids --delete --inplace --sparse -x /s/ /d/ || exit $?');
+      expect(Cmd[2]).to.include('find . -xdev -type f -mmin "-$1" -print0 | rsync -aHAX --numeric-ids --delete --inplace --sparse -x --checksum --from0 --files-from=- /s/ /d/');
+      expect(Cmd[2]).to.include('set -o pipefail');
+      // 90 s ago: within the last 3 minutes, a superset of what changed.
+      expect(Cmd.slice(3)).to.deep.equal(['copy', '3']);
+    });
+
+    it('answers rsync\'s exit status and output', async () => {
+      containerStub.wait = sinon.stub().resolves({ StatusCode: 24 });
+      containerOutput = 'file has vanished: "/s/tmp.log"';
+
+      const result = await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+
+      expect(result).to.deep.equal({ exitCode: 24, output: 'file has vanished: "/s/tmp.log"' });
+    });
+
+    it('is not reaped as an orphan while it runs', async () => {
+      let finish;
+      containerStub.wait = sinon.stub().returns(new Promise((resolve) => { finish = resolve; }));
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'container-1', Labels: { 'runonflux.role': 'fileop' } }]);
+
+      const copying = volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+      await settleTick();
+      await settleTick();
+      expect(await volumeExecutor.reapOrphanedContainers()).to.equal(0);
+
+      finish({ StatusCode: 0 });
+      await copying;
+      expect(await volumeExecutor.reapOrphanedContainers()).to.equal(1);
+    });
+
+    it('stops the container once the caller cancels', async () => {
+      let canceled = false;
+      containerStub.wait = stoppableFor(10000);
+
+      const copying = volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION, { isCanceled: () => canceled });
+      await settleTick();
+      canceled = true;
+      const result = await copying;
+
+      expect(containerStub.stop.called).to.equal(true);
+      expect(result.exitCode).to.equal(143);
+    });
+
+    it('removes a container that never started', async () => {
+      containerStub.start.rejects(new Error('no such image'));
+
+      await expect(volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION)).to.be.rejectedWith('no such image');
+      expect(containerStub.remove.calledWith({ force: true })).to.equal(true);
+    });
+  });
 });
