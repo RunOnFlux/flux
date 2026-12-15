@@ -170,14 +170,14 @@ describe('folderZip tests', () => {
   });
 
   it('holds no more than a bounded amount, however many entries it has', async () => {
-    // A central directory of about 600 KB, in names as long as a name can be.
-    await Promise.all(Array.from({ length: 2000 }, (_, i) => fs.mkdir(path.join(dir, `${i}`.padEnd(250, 'd')))));
+    // A central directory of about 300 KB, in names as long as a name can be.
+    await Promise.all(Array.from({ length: 1000 }, (_, i) => fs.mkdir(path.join(dir, `${i}`.padEnd(250, 'd')))));
     const zip = zipFolder(dir);
     let most = 0;
     for await (const chunk of zip) {
       most = Math.max(most, chunk.length + zip.readableLength + (zip.writableLength ?? 0));
     }
-    expect(most).to.be.below(256 * 1024);
+    expect(most).to.be.below(192 * 1024);
   });
 
   it('leaves out an entry whose name the zip would change, and everything under it', async () => {
