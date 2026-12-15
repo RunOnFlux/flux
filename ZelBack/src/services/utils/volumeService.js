@@ -10,6 +10,7 @@ const { requirePlainMountSources } = require('./plainPaths');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const log = require('../../lib/log');
+const fluxEventBus = require('./fluxEventBus');
 const {
   appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, APP_VOLUME_MOUNT_OPTIONS,
 } = require('./appConstants');
@@ -718,8 +719,8 @@ async function removeShrinkCopy(appId) {
 
 /**
  * Removes every copy a shrink left: run at start, before any shrink can be under way, since a
- * shrink's job is held in memory. Unmounts everything under volumeshrink/ and deletes every
- * `<appId>FLUXFSVOL.shrink` beside the places an image can be.
+ * shrink's job is held in memory. Unmounts everything under volumeshrink/, removes its empty
+ * mount points, and deletes every `<appId>FLUXFSVOL.shrink` beside the places an image can be.
  * @returns {Promise<number>} the copies removed
  */
 async function removeShrinkLeftovers() {
@@ -732,6 +733,9 @@ async function removeShrinkLeftovers() {
     const error = await asRoot('umount', [mount.target], { hostMountNamespace: true });
     if (error) log.error(`removeShrinkLeftovers - ${mount.target} could not be unmounted: ${error.message}`);
   }
+  // The mount points, now empty; rmdir removes nothing else.
+  const mountPoints = await fs.readdir(volumeShrinkPath).catch(() => []);
+  if (mountPoints.length) await asRoot('rmdir', mountPoints.map((entry) => path.join(volumeShrinkPath, entry)));
   const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
   (await eligibleHostMounts().catch(() => [])).forEach((mount) => dirs.add(mount.target));
   // eslint-disable-next-line no-restricted-syntax
@@ -826,12 +830,14 @@ async function swapInShrinkCopy(appId, image, copy) {
     await remountVolume();
     throw failure;
   }
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_BEFORE_RENAME, appId);
   error = await asRoot('mv', ['-f', copy.image, image]);
   if (error) {
     await appsRuntimeState.setShrinkIntent(appId, null).catch(() => {});
     await remountVolume();
     throw new Error(`the copy of ${appId}'s volume could not be put in its place: ${error.message}`);
   }
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_BEFORE_RECORD, appId);
   await appsRuntimeState.setVolumeImage(appId, image, copy.fsUuid);
   await asRoot('rmdir', [copy.mountPoint]);
   await remountVolume();
