@@ -1,5 +1,5 @@
 const sinon = require('sinon');
-const { PassThrough } = require('stream');
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const daemonServiceBlockchainRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceBlockchainRpcs');
@@ -254,9 +254,7 @@ describe('daemonServiceTransactionRpcs tests', () => {
         5999,
         1234677,
       ];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceTransactionRpcs.createRawTransactionPost(mockStream, res);
@@ -286,9 +284,7 @@ describe('daemonServiceTransactionRpcs tests', () => {
         5999,
         524342220,
       ];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceTransactionRpcs.createRawTransactionPost(mockStream, res);
@@ -318,9 +314,7 @@ describe('daemonServiceTransactionRpcs tests', () => {
         0,
         1234677,
       ];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceTransactionRpcs.createRawTransactionPost(mockStream, res);
@@ -352,9 +346,7 @@ describe('daemonServiceTransactionRpcs tests', () => {
           message: 'Unknown error',
         },
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceTransactionRpcs.createRawTransactionPost(mockStream, res);
@@ -382,9 +374,7 @@ describe('daemonServiceTransactionRpcs tests', () => {
       const params = {
         hexstring: '0x412368904412378BAF',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceTransactionRpcs.decodeRawTransactionPost(mockStream, res);
@@ -400,9 +390,7 @@ describe('daemonServiceTransactionRpcs tests', () => {
       daemonServiceUtilsStub.resolves('NoParamsGiven');
       const params = {
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceTransactionRpcs.decodeRawTransactionPost(mockStream, res);

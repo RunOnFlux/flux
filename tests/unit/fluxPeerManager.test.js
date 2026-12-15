@@ -3349,10 +3349,20 @@ describe('FluxPeerManager tests', () => {
     });
 
     it('should wrap around when buffer is full', () => {
+      // A socket of plain functions: nothing reads what these were sent, and a
+      // thousand sockets of stubs are slow to make.
+      const plainWs = (ip) => Object.assign(new EventEmitter(), {
+        readyState: WebSocket.OPEN,
+        ping: () => {},
+        send: () => {},
+        close: () => {},
+        terminate: () => {},
+        _socket: { remoteAddress: ip, _peername: { address: ip } },
+      });
       // Fill buffer beyond capacity
       for (let i = 0; i < 1005; i += 1) {
         const ip = `10.0.${Math.floor(i / 256)}.${i % 256}`;
-        const ws = createMockWs(ip);
+        const ws = plainWs(ip);
         manager.add(ws, ip, '16127', { source: PEER_SOURCE.RANDOM });
       }
 

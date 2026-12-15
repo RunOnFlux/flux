@@ -200,7 +200,7 @@ function analyticsMiddleware(req, res, next) {
         timestamp: new Date().toISOString(),
       };
 
-      // For POST endpoints, extract appname from body (parsed by express.json())
+      // For POST endpoints, extract appname from the body the server parsed (requestBody)
       if (req.body) {
         const name = req.body.appname
           || (req.body.appSpecification && typeof req.body.appSpecification === 'object' && req.body.appSpecification.name)

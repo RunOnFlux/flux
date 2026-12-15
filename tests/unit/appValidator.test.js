@@ -1,4 +1,4 @@
-const { EventEmitter } = require('events');
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
@@ -1188,11 +1188,8 @@ describe('appValidator spec verification route tests', () => {
   };
 
   const post = (handler, body) => new Promise((resolve) => {
-    const req = new EventEmitter();
     const res = { json: (response) => resolve(response) };
-    handler(req, res);
-    req.emit('data', JSON.stringify(body));
-    req.emit('end');
+    handler(requestWithBody(body), res);
   });
 
   beforeEach(() => {

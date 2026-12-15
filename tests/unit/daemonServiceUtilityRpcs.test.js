@@ -1,5 +1,5 @@
 const sinon = require('sinon');
-const { PassThrough } = require('stream');
+const { requestWithBody } = require('./requestTestHelper');
 const { expect } = require('chai');
 const daemonServiceUtils = require('../../ZelBack/src/services/daemonService/daemonServiceUtils');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -149,9 +149,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
       const params = {
       };
       const expectedCallParams = [];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.createMultiSigPost(mockStream, res);
@@ -170,9 +168,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
           key2: 'key2',
         },
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.createMultiSigPost(mockStream, res);
@@ -187,9 +183,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
       const params = {
         n: '12345',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.createMultiSigPost(mockStream, res);
@@ -207,9 +201,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
           key2: 'key2',
         },
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.createMultiSigPost(mockStream, res);
@@ -702,9 +694,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
       const params = {
       };
       const expectedCallParams = [];
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.verifyMessagePost(mockStream, res);
@@ -721,9 +711,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
         signature: '76589445679ACFED',
         message: 'my test message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.verifyMessagePost(mockStream, res);
@@ -739,9 +727,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
         fluxaddress: '112376589445679ACFED',
         signature: '76589445679ACFED',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.verifyMessagePost(mockStream, res);
@@ -757,9 +743,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
         fluxaddress: '112376589445679ACFED',
         message: 'my test message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.verifyMessagePost(mockStream, res);
@@ -775,9 +759,7 @@ describe('daemonServiceUtilityRpcs tests', () => {
         signature: '76589445679ACFED',
         message: 'my test message',
       };
-      const mockStream = new PassThrough();
-      mockStream.push(JSON.stringify(params));
-      mockStream.end();
+      const mockStream = requestWithBody(JSON.stringify(params));
       const res = generateResponse();
 
       await daemonServiceUtilityRpcs.verifyMessagePost(mockStream, res);

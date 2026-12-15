@@ -1,13 +1,11 @@
 const crypto = require('node:crypto');
-const qs = require('qs');
 const log = require('../lib/log');
+const { browserMessage } = require('../lib/browserSocketMessage');
 const { callerAddress } = require('./utils/apiSocket');
-const serviceHelper = require('./serviceHelper');
 const messageHelper = require('./messageHelper');
 const { resolveClientIp } = require('./utils/ingressCapture');
 const cacheManager = require('./utils/cacheManager').default;
 const { lruRateLimit } = require('./utils/rateLimit');
-const bodyLimit = require('./utils/bodyLimit');
 
 /**
  * The meeting point between a browser and a wallet that cannot reach it.
@@ -29,12 +27,7 @@ const bodyLimit = require('./utils/bodyLimit');
  * delivery, and capped per caller so one source cannot take the cache.
  */
 
-/**
- * The most a body may be when this end has to read it itself.
- *
- * Only the content types no mounted parser claims reach that path; a JSON body
- * is bounded by express.json before it gets here.
- */
+/** The most a wallet callback's body may be, in bytes: a callback is a few fields. */
 const MAX_BODY_SIZE = 10000;
 const TXID_MAX_LENGTH = 500;
 const WS_POLL_INTERVAL = 500;
@@ -149,34 +142,20 @@ function answerCallback(req, res, payload) {
 
 /**
  * Takes the wallet's callback and leaves its transaction id for the listener.
- *
- * The wallet chooses its own content type, and only one parser is mounted. A
- * JSON body therefore arrives already parsed with its stream spent - waiting
- * on `end` for one waits forever, holding the connection open and answering
- * nothing - while every other type arrives unread. Which of the two happened
- * is read off the stream rather than the headers: what decides is whether
- * anything is left to read.
+ * The wallet chooses its own content type; the server has parsed it into
+ * `req.body` whichever it chose. A callback is a few fields, so one over
+ * MAX_BODY_SIZE bytes is refused.
  *
  * @param {object} req Request.
  * @param {object} res Response.
  * @returns {void}
  */
 function receivePaymentCallback(req, res) {
-  if (req.readableEnded) {
-    answerCallback(req, res, req.body || {});
+  if (req.bodyBytes > MAX_BODY_SIZE) {
+    res.status(413).json(messageHelper.createErrorMessage('Request body too large'));
     return;
   }
-
-  let body = '';
-
-  req.on('data', (data) => {
-    body += data;
-    bodyLimit.refuseIfTooLarge(req, res, body, MAX_BODY_SIZE);
-  });
-
-  req.on('end', () => {
-    answerCallback(req, res, serviceHelper.ensureObject(body));
-  });
+  answerCallback(req, res, req.body);
 }
 
 /**
@@ -212,7 +191,7 @@ function wsRespondPayment(ws, paymentid) {
   // second check here: the send sites are all reached through that one.
   function send(message, code) {
     try {
-      ws.send(qs.stringify(message));
+      ws.send(browserMessage(ws, message));
       ws.close(code);
     } catch (error) {
       log.error(error);

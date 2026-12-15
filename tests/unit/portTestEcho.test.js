@@ -1,5 +1,4 @@
 const http = require('node:http');
-const { EventEmitter } = require('node:events');
 const { expect } = require('chai');
 const config = require('config');
 const sinon = require('sinon');
@@ -229,17 +228,13 @@ describe('checkAppAvailability probes the address that asked', () => {
   });
 
   const ask = (body, remoteAddress) => {
-    const req = new EventEmitter();
-    req.socket = { remoteAddress };
-    req.headers = {};
+    const req = { body, socket: { remoteAddress }, headers: {} };
 
     let answer;
     const answered = new Promise((resolve) => { answer = resolve; });
     const res = { json: (payload) => answer(payload) };
 
     fluxNetworkHelper.checkAppAvailability(req, res);
-    req.emit('data', JSON.stringify(body));
-    req.emit('end');
 
     return answered;
   };
@@ -500,7 +495,7 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
 
   const ask = async (body, remoteAddress) => {
     const req = { body, socket: { remoteAddress }, headers: {} };
-    const res = { status: sinon.stub().returnsThis(), end: sinon.stub() };
+    const res = { headersSent: false, status: sinon.stub().returnsThis(), end: sinon.spy(() => { res.headersSent = true; }) };
     await fluxNetworkHelper.keepUPNPPortsOpen(req, res);
     return res;
   };
@@ -553,8 +548,17 @@ describe('keepUPNPPortsOpen pokes the address that asked', () => {
 
     const res = await ask(signedBody(), HERE);
 
-    sinon.assert.calledWith(res.status, 401);
+    sinon.assert.calledOnceWithExactly(res.status, 401);
     sinon.assert.notCalled(serviceHelper.axiosGet);
+  });
+
+  it('answers 500 when it fails before it has answered', async () => {
+    verificationHelper.verifyPrivilege.rejects(new Error('no database'));
+
+    const res = await ask(signedBody(), HERE);
+
+    sinon.assert.calledOnceWithExactly(res.status, 500);
+    sinon.assert.calledOnce(res.end);
   });
 
   // maxAppsPerNode x MAX_TESTABLE_PORTS + the four node service ports: a bound
