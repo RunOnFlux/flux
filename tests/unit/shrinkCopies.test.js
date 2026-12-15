@@ -5,6 +5,7 @@ const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const volumeService = require('../../ZelBack/src/services/utils/volumeService');
 const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const volumeExecutor = require('../../ZelBack/src/services/appSystem/volumeExecutor');
+const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const shrinkCopies = require('../../ZelBack/src/services/appLifecycle/shrinkCopies');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 
@@ -188,6 +189,50 @@ describe('shrinkCopies', () => {
     await drain();
 
     sinon.assert.calledTwice(volumeExecutor.copyVolume);
+  });
+
+  it('copies nothing while an operation holds its app, and goes on at the next block once it is released', async () => {
+    passMs = [5000, 4000];
+    await shrinkCopies.prepare('myapp', 'h1', shrinks);
+    await drain();
+    sinon.assert.calledOnce(volumeExecutor.copyVolume);
+
+    const token = operationRegistry.acquire('myapp', 'update', 'test');
+    shrinkCopies.onBlock();
+    await drain();
+    sinon.assert.calledOnce(volumeExecutor.copyVolume);
+
+    operationRegistry.release('myapp', token);
+    shrinkCopies.onBlock();
+    await drain();
+    sinon.assert.calledTwice(volumeExecutor.copyVolume);
+  });
+
+  it('makes its last pass only after a pass already running has ended', async () => {
+    passMs = [5000];
+    await shrinkCopies.prepare('myapp', 'h1', shrinks);
+    await drain();
+    let finish;
+    const order = [];
+    volumeExecutor.copyVolume.callsFake(async (appId, source, destination, options) => {
+      if (options?.checkSince !== undefined) {
+        order.push('last pass');
+        return { exitCode: 0, output: '' };
+      }
+      order.push('pass started');
+      await new Promise((resolve) => { finish = resolve; });
+      order.push('pass ended');
+      return { exitCode: 0, output: '' };
+    });
+    shrinkCopies.onBlock();
+    await drain();
+
+    const swapping = shrinkCopies.swap(APP_ID);
+    await drain();
+    expect(order).to.deep.equal(['pass started']);
+    finish();
+    expect(await swapping).to.equal(true);
+    expect(order).to.deep.equal(['pass started', 'pass ended', 'last pass']);
   });
 
   describe('swap', () => {
