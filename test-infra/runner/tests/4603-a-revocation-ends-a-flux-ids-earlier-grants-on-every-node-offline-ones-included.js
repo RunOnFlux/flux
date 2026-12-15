@@ -2,7 +2,10 @@
  * A revocation posted to one node ends every grant its Flux ID issued before its cutoff,
  * on every node: the others hear it by gossip, and a node that was down hears it from
  * its peers' session log before it accepts a grant again. Grants issued after the cutoff
- * stand, and a revocation its Flux ID's wallet did not sign changes nothing.
+ * stand, and a revocation its Flux ID's wallet did not sign changes nothing. A
+ * revocation that can no longer end anything is refused - a cutoff older than the
+ * longest a grant lasts, a delegation that has expired - and one address posts only a
+ * few a minute to a node.
  *
  * Node C is down while the revocation is gossiped, and comes back cut off from every
  * peer, so for as long as the cut lasts it cannot hold the log and answers grants as not
@@ -25,6 +28,10 @@ import {
 } from '../framework/session-grants.js';
 
 const ROUTE = '/apps/getpublickey';
+const HOUR_MS = 60 * 60 * 1000;
+// More posts than two windows of the route's limit admit, so one is refused however
+// far into its window the address already is.
+const BURST = 11;
 const AUTHORISED = 'Input parameters missing.';
 const REVOKED = 'the grant was issued before its Flux ID revoked its grants';
 
@@ -125,6 +132,40 @@ describe('a revocation ends earlier grants on every node', function () {
     expect(res.status).to.equal(400);
     expect(messageOf(res)).to.equal('not signed by its Flux ID');
     expect(messageOf(await ask(after_, A)), 'a grant issued before the forged cutoff').to.equal(AUTHORISED);
+  });
+
+  it('refuses a cutoff older than the longest a grant lasts', async function () {
+    this.timeout(30000);
+    const ended = after_.revocation({ before: Date.now() - 25 * HOUR_MS });
+    const res = await postRevocation(env.clients[A], ended);
+    expect(res.status).to.equal(400);
+    expect(messageOf(res)).to.equal('Every grant issued before this cutoff has expired');
+  });
+
+  it('refuses the revocation of a delegation that has expired', async function () {
+    this.timeout(30000);
+    const { revocation: ended } = after_.delegation({
+      to: otherOwnerKeys()[0].zelid, app: 'revokedapp', scopes: ['control'], lifetimeMs: HOUR_MS, issued: Date.now() - 2 * HOUR_MS,
+    });
+    const res = await postRevocation(env.clients[A], ended);
+    expect(res.status).to.equal(400);
+    expect(messageOf(res)).to.equal('The delegation has already expired');
+  });
+
+  it('answers 429 once one address has posted as many revocations as a node takes in a minute', async function () {
+    this.timeout(60000);
+    const answers = [];
+    for (let i = 0; i < BURST; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      answers.push(await postRevocation(env.clients[B], revocation));
+    }
+    const refusedAt = answers.findIndex((res) => res.status === 429);
+    expect(refusedAt, 'every post in the burst was taken').to.be.greaterThan(-1);
+    expect(answers.slice(0, refusedAt).map((res) => messageOf(res)), 'the posts before the limit')
+      .to.satisfy((messages) => messages.every((m) => m === 'Revocation already held'));
+    const refused = answers[refusedAt];
+    expect(messageOf(refused)).to.equal('This address has posted as many revocations as a node takes in a minute');
+    expect(Number(refused.headers['retry-after'])).to.be.within(1, 60);
   });
 
   it('answers grants as not ready on a node back from down until it holds the log', async function () {

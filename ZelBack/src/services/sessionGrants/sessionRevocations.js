@@ -2,7 +2,7 @@ const config = require('config');
 const log = require('../../lib/log');
 const messageHelper = require('../messageHelper');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
-const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE } = require('@runonflux/flux-spec');
+const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE, SESSION_LIMITS } = require('@runonflux/flux-spec');
 const { verifyDelegationRevocation, verifyGrantRevocation } = require('@runonflux/flux-spec-backend');
 const sessionStores = require('./sessionStores');
 const sessionLog = require('./sessionLog');
@@ -25,6 +25,11 @@ const GOSSIP_TYPE = 'fluxsessionrevoke';
 
 /**
  * Verify a revocation and record it.
+ *
+ * One that can no longer end anything is refused: a cutoff older than the longest
+ * a grant lasts, since every grant issued before it has expired, and a delegation
+ * that has expired. A row ends when its revocation stops mattering, so a refused
+ * one is never recorded again after its row is gone, nor relayed again.
  * @param {{line: string, sig: string}} signed
  * @param {{via?: 'route'|'gossip'|'sync'}} [options] - how it reached this node
  * @returns {Promise<{outcome: 'recorded'|'held'}|{outcome: 'refused', message: string}>}
@@ -39,6 +44,9 @@ async function recordRevocation(signed, { via = 'route' } = {}) {
   if (line.startsWith(`${GRANT_REVOKE_LINE} `)) {
     const result = await verifyGrantRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
+    if (result.before <= options.now - SESSION_LIMITS.grantLifetime) {
+      return { outcome: 'refused', message: 'Every grant issued before this cutoff has expired' };
+    }
     const recorded = await sessionStores.recordGrantRevocation(result.fluxid, result.before, { line, sig });
     if (recorded) {
       sessionSockets.closeRevokedGrants(result.fluxid, result.before);
@@ -49,6 +57,7 @@ async function recordRevocation(signed, { via = 'route' } = {}) {
   if (line.startsWith(`${DELEGATION_REVOKE_LINE} `)) {
     const result = await verifyDelegationRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
+    if (result.expires <= options.now) return { outcome: 'refused', message: 'The delegation has already expired' };
     const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, { line, sig });
     if (recorded) {
       sessionSockets.closeRevokedDelegation(result.owner, result.id);

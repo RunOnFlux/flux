@@ -1,7 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE, parseLine } = require('@runonflux/flux-spec');
+const { DELEGATION_REVOKE_LINE, GRANT_REVOKE_LINE, SESSION_LIMITS, parseLine } = require('@runonflux/flux-spec');
 const { buildDelegationRevocation, buildGrant, buildGrantRevocation, newNonce, p2pkhAddressOf, rawSessionSigner, signLine } = require('@runonflux/flux-spec-crypto');
 const sessionRevocations = require('../../ZelBack/src/services/sessionGrants/sessionRevocations');
 const sessionStores = require('../../ZelBack/src/services/sessionGrants/sessionStores');
@@ -30,13 +30,13 @@ describe('session revocations', () => {
     sinon.restore();
   });
 
-  const grantRevocation = (wallet = owner, signer = wallet) => {
-    const line = buildGrantRevocation({ network: config.network, fluxid: wallet.address });
+  const grantRevocation = (wallet = owner, signer = wallet, now = Date.now()) => {
+    const line = buildGrantRevocation({ network: config.network, fluxid: wallet.address, now });
     return { line, sig: signLine(line, signer) };
   };
-  const delegationRevocation = () => {
+  const delegationRevocation = (expires = Date.now() + 86_400_000) => {
     const line = buildDelegationRevocation({
-      network: config.network, fluxid: owner.address, id: newNonce(), expires: Date.now() + 86_400_000,
+      network: config.network, fluxid: owner.address, id: newNonce(), expires,
     });
     return { line, sig: signLine(line, owner) };
   };
@@ -57,6 +57,21 @@ describe('session revocations', () => {
       const { fields } = parseLine(signed.line, DELEGATION_REVOKE_LINE);
       expect(await sessionRevocations.recordRevocation(signed)).to.deep.equal({ outcome: 'recorded' });
       sinon.assert.calledOnceWithExactly(sessionStores.recordDelegationRevocation, owner.address, fields.id, fields.expires, signed);
+    });
+
+    it('refuses a grant cutoff older than the longest a grant lasts, and records nothing', async () => {
+      const ended = grantRevocation(owner, owner, Date.now() - SESSION_LIMITS.grantLifetime - 1000);
+      expect(await sessionRevocations.recordRevocation(ended)).to.deep.equal({ outcome: 'refused', message: 'Every grant issued before this cutoff has expired' });
+      sinon.assert.notCalled(sessionStores.recordGrantRevocation);
+
+      const lasting = grantRevocation(owner, owner, Date.now() - SESSION_LIMITS.grantLifetime + 60_000);
+      expect(await sessionRevocations.recordRevocation(lasting)).to.deep.equal({ outcome: 'recorded' });
+    });
+
+    it('refuses a delegation revocation whose delegation has expired, and records nothing', async () => {
+      const ended = delegationRevocation(Date.now() - 1000);
+      expect(await sessionRevocations.recordRevocation(ended)).to.deep.equal({ outcome: 'refused', message: 'The delegation has already expired' });
+      sinon.assert.notCalled(sessionStores.recordDelegationRevocation);
     });
 
     it('answers held for a revocation this node already holds', async () => {
