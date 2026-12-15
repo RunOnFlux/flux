@@ -128,6 +128,38 @@ describe('updateRollout', () => {
       sinon.assert.calledOnceWithExactly(applyAppUpdate, 'myapp', { prepareOnly: true });
     });
 
+    it('waits, asking nothing at any block, while a volume it shrinks is copied, and books its slot once the copy settles', async () => {
+      applyAppUpdate.resolves({ kind: 'copying' });
+
+      await updateRollout.evaluate('myapp');
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'copying', hash: 'new' });
+      for (let at = 1001; at < 1100; at += 1) updateRollout.onBlock(at);
+      await settle();
+      sinon.assert.calledOnce(applyAppUpdate);
+
+      applyAppUpdate.resolves({ kind: 'ready', changed: 1, gApp: false, inPlace: false });
+      updateRollout.copySettled('myapp');
+      await settle();
+
+      sinon.assert.calledTwice(applyAppUpdate);
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', inPlace: false });
+    });
+
+    it('prepares nothing when a copy settles for an app whose update is not waiting on one', async () => {
+      await updateRollout.evaluate('myapp');
+      applyAppUpdate.resetHistory();
+
+      updateRollout.copySettled('myapp');
+      updateRollout.copySettled('other');
+      await settle();
+
+      sinon.assert.notCalled(applyAppUpdate);
+    });
+
+    it('gives the last pass of a copy what a slot leaves beside the switch', () => {
+      expect(updateRollout.lastPassBudgetMs()).to.equal(10000);
+    });
+
     it('settles a change that restarts nothing when it is prepared', async () => {
       applyAppUpdate.resolves({ kind: 'applied' });
 
