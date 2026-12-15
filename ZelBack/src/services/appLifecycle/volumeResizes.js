@@ -206,8 +206,15 @@ async function tryAgain(identifier, hdd) {
       await settled(identifier, hdd);
     }, { owner: 'volumeResizes' });
   } catch (error) {
-    // Refused while another operation holds the app: asked again at the next block.
-    if (error instanceof operationRegistry.OperationRefusedError || error instanceof operationRegistry.OperationPreemptedError) return;
+    // Refused while another operation holds the app: asked again at the next block, and said so.
+    if (error instanceof operationRegistry.OperationRefusedError || error instanceof operationRegistry.OperationPreemptedError) {
+      const height = daemonServiceMiscRpcs.isDaemonSynced()?.data?.height ?? 0;
+      tries.set(identifier, { attempts: tries.get(identifier)?.attempts ?? 0, retryAt: height + 1 });
+      fluxEventBus.publish('volume:resizeDeferred', {
+        identifier, hdd, height, retryAt: height + 1, reason: error.message,
+      });
+      return;
+    }
     retryLater(identifier, hdd, error);
   }
 }
