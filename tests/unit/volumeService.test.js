@@ -59,7 +59,13 @@ describe('volumeService tests', () => {
     deviceHelperStub = { listMountedFilesystems: sinon.stub().resolves([]), listAllMounts: sinon.stub().resolves([]) };
     // Nothing recorded unless a test says so: that is a node that has never
     // created a volume through this code, which is every legacy install.
-    appsRuntimeStateStub = { getVolumeImage: sinon.stub().resolves(null), setVolumeImage: sinon.stub().resolves(), isVolumeOwed: sinon.stub().resolves(false) };
+    appsRuntimeStateStub = {
+      getVolumeImage: sinon.stub().resolves(null),
+      setVolumeImage: sinon.stub().resolves(),
+      isVolumeOwed: sinon.stub().resolves(false),
+      getShrinkIntent: sinon.stub().resolves(null),
+      setShrinkIntent: sinon.stub().resolves(),
+    };
     tamperStub = { recordEvent: sinon.stub().resolves() };
     logStub = {
       info: sinon.stub(), warn: sinon.stub(), error: sinon.stub(), debug: sinon.stub(),
@@ -76,6 +82,7 @@ describe('volumeService tests', () => {
         appsFolder: APPS_FOLDER,
         appVolumesPath: APP_VOLUMES,
         legacyAppVolumesPath: LEGACY_APP_VOLUMES,
+        volumeShrinkPath: '/test/flux/volumeshrink',
         APP_VOLUME_MOUNT_OPTIONS: require('../../ZelBack/src/services/utils/appConstants').APP_VOLUME_MOUNT_OPTIONS,
       },
       '../../lib/log': logStub,
@@ -892,11 +899,25 @@ describe('volumeService tests', () => {
 
         expect(commands()).to.deep.equal([
           ['umount', MOUNT],
+          ['losetup', '-j', IMAGE],
           ['e2fsck', '-f', '-p', IMAGE],
           ['resize2fs', IMAGE, '3G'],
           ['truncate', '-s', '3G', IMAGE],
           ['mount', '-o', 'loop,nosuid,nodev', IMAGE, MOUNT],
         ]);
+      });
+
+      it('does not shrink a filesystem something still holds once it is unmounted, and mounts it again', async () => {
+        serviceHelperStub.runCommand.callsFake(async (command) => ({
+          error: null, stdout: command === 'losetup' ? `/dev/loop7: []: (${IMAGE})\n` : '', stderr: '',
+        }));
+
+        await expect(volumeService.resizeVolume('fluxweb_app', 3)).to.be.rejectedWith(/still in use after it was unmounted/);
+
+        const ran = commands().map(([command]) => command);
+        expect(ran).to.not.include('e2fsck');
+        expect(ran).to.not.include('resize2fs');
+        expect(ran[ran.length - 1]).to.equal('mount');
       });
 
       it('goes on when the check corrected the filesystem', async () => {
@@ -927,6 +948,220 @@ describe('volumeService tests', () => {
           error: command === 'resize2fs' ? new Error('no space') : null, stdout: '', stderr: '',
         }));
         await expect(volumeService.resizeVolume('fluxweb_app', 5)).to.be.rejectedWith(/could not be grown/);
+      });
+    });
+  });
+
+  describe('shrinking a volume by copying it into a smaller one', () => {
+    const GIB = 1024 ** 3;
+    const IMAGE = '/dat/fluxweb_appFLUXFSVOL';
+    const COPY = `${IMAGE}.shrink`;
+    const MOUNT = `${APPS_FOLDER}fluxweb_app`;
+    const COPY_MOUNT = '/test/flux/volumeshrink/fluxweb_app.shrink';
+    const commands = () => serviceHelperStub.runCommand.getCalls().map((call) => [call.args[0], ...(call.args[1].params || [])]);
+    let mounted;
+
+    beforeEach(() => {
+      appsRuntimeStateStub.getVolumeImage.resolves({ path: IMAGE, fsUuid: 'old-uuid' });
+      fsStub.promises.access.resolves();
+      fsStub.promises.stat.withArgs(IMAGE).resolves({ size: 20 * GIB, isDirectory: () => false });
+      fsStub.promises.statfs = sinon.stub();
+      // the disk holding the image: 100 GB free
+      fsStub.promises.statfs.withArgs('/dat').resolves({ bavail: 100 * 1024, bsize: 1024 * 1024 });
+      // the volume: 20 GB of 1 KiB blocks, 4 GB of them used
+      fsStub.promises.statfs.withArgs(MOUNT).resolves({ blocks: 20 * 1024 * 1024, bfree: 16 * 1024 * 1024, bsize: 1024 });
+      // The mount table follows the mounts and unmounts the code makes.
+      mounted = new Set([MOUNT]);
+      fsStub.promises.readFile.withArgs('/proc/self/mountinfo').callsFake(async () => mountinfoWith(...mounted));
+      serviceHelperStub.runCommand.callsFake(async (command, { params = [] } = {}) => {
+        if (command === 'umount') mounted.delete(params[0]);
+        if (command === 'mount') mounted.add(params[params.length - 1]);
+        return { error: null, stdout: '', stderr: '' };
+      });
+    });
+
+    describe('shrinkPlan', () => {
+      it('copies a volume whose data fits the new size with headroom, onto a disk with room for the data again', async () => {
+        expect(await volumeService.shrinkPlan('fluxweb_app', 10)).to.deep.equal({
+          image: IMAGE, fits: true, room: true, refusal: null,
+        });
+      });
+
+      it('does not shrink one whose data does not fit the new size with headroom', async () => {
+        const plan = await volumeService.shrinkPlan('fluxweb_app', 4);
+
+        expect(plan).to.include({ fits: false, room: false });
+        expect(plan.refusal).to.equal('the volume of fluxweb_app holds 4.0 GB, more than fits in 4 GB');
+      });
+
+      it('has no room for a copy on a disk without the data and the system reserve free', async () => {
+        fsStub.promises.statfs.withArgs('/dat').resolves({ bavail: 23 * 1024, bsize: 1024 * 1024 });
+
+        const plan = await volumeService.shrinkPlan('fluxweb_app', 10);
+
+        expect(plan).to.include({ fits: true, room: false });
+        expect(plan.refusal).to.match(/has 23\.0 GB free, too little for a copy of the 4\.0 GB it holds/);
+      });
+
+      it('cannot measure a volume that is not mounted', async () => {
+        mounted.clear();
+
+        const plan = await volumeService.shrinkPlan('fluxweb_app', 10);
+
+        expect(plan).to.include({ fits: false, room: false });
+        expect(plan.refusal).to.match(/is not mounted/);
+      });
+    });
+
+    describe('makeShrinkCopy', () => {
+      it('removes an earlier copy, makes the smaller image beside the volume\'s and mounts it outside the apps folder', async () => {
+        mounted.add(COPY_MOUNT);
+
+        const copy = await volumeService.makeShrinkCopy('fluxweb_app', IMAGE, 10);
+
+        expect(copy.image).to.equal(COPY);
+        expect(copy.mountPoint).to.equal(COPY_MOUNT);
+        expect(copy.fsUuid).to.match(/^[0-9a-f-]{36}$/);
+        const ran = commands();
+        const firstMake = ran.findIndex(([command]) => command === 'fallocate');
+        expect(ran.slice(0, firstMake).map(([command]) => command)).to.include.members(['umount', 'rm']);
+        expect(ran.slice(firstMake)).to.deep.include.ordered.members([
+          ['fallocate', '-l', '10G', COPY],
+          ['mke2fs', '-t', 'ext4', '-q', '-F', '-U', copy.fsUuid, COPY],
+          ['mkdir', '-p', COPY_MOUNT],
+          ['mount', '-o', 'loop,nosuid,nodev', COPY, COPY_MOUNT],
+        ]);
+        const mount = serviceHelperStub.runCommand.getCalls().find((call) => call.args[0] === 'mount');
+        expect(mount.args[1]).to.include({ runAsRoot: true, hostMountNamespace: true });
+      });
+
+      it('leaves nothing when the image cannot be made', async () => {
+        serviceHelperStub.runCommand.callsFake(async (command) => ({ error: command === 'mke2fs' ? new Error('no space') : null, stdout: '', stderr: '' }));
+
+        await expect(volumeService.makeShrinkCopy('fluxweb_app', IMAGE, 10)).to.be.rejectedWith(/could not be made: no space/);
+
+        const removals = callsFor('rm').map((call) => call.args[1].params);
+        expect(removals.length).to.equal(2);
+        expect(removals[1]).to.include(COPY);
+      });
+    });
+
+    describe('swapInShrinkCopy', () => {
+      const copy = { image: COPY, mountPoint: COPY_MOUNT, fsUuid: 'new-uuid' };
+
+      beforeEach(() => { mounted.add(COPY_MOUNT); });
+
+      it('unmounts both, records the intent, renames the copy over the image, records it and mounts it', async () => {
+        await volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy);
+
+        expect(commands()).to.deep.equal([
+          ['sync'],
+          ['umount', COPY_MOUNT],
+          ['umount', MOUNT],
+          ['losetup', '-j', IMAGE],
+          ['mv', '-f', COPY, IMAGE],
+          ['rmdir', COPY_MOUNT],
+          ['mount', '-o', 'loop,nosuid,nodev', IMAGE, MOUNT],
+        ]);
+        expect(appsRuntimeStateStub.setShrinkIntent.calledOnceWith('fluxweb_app', 'new-uuid')).to.equal(true);
+        expect(appsRuntimeStateStub.setShrinkIntent.calledBefore(serviceHelperStub.runCommand.withArgs('mv'))).to.equal(true);
+        expect(appsRuntimeStateStub.setVolumeImage.calledOnceWith('fluxweb_app', IMAGE, 'new-uuid')).to.equal(true);
+        expect(serviceHelperStub.runCommand.withArgs('mv').calledBefore(appsRuntimeStateStub.setVolumeImage)).to.equal(true);
+      });
+
+      it('puts nothing in place over a filesystem something still holds, and mounts the volume again', async () => {
+        serviceHelperStub.runCommand.withArgs('losetup').resolves({ error: null, stdout: `/dev/loop7: []: (${IMAGE})\n`, stderr: '' });
+
+        await expect(volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy)).to.be.rejectedWith(/still in use after it was unmounted/);
+
+        expect(appsRuntimeStateStub.setShrinkIntent.called).to.equal(false);
+        expect(callsFor('mv')).to.have.length(0);
+        expect(mounted.has(MOUNT)).to.equal(true);
+      });
+
+      it('renames nothing when the intent cannot be recorded, and mounts the volume again', async () => {
+        appsRuntimeStateStub.setShrinkIntent.rejects(new Error('database down'));
+
+        await expect(volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy)).to.be.rejectedWith('database down');
+
+        expect(callsFor('mv')).to.have.length(0);
+        expect(mounted.has(MOUNT)).to.equal(true);
+      });
+
+      it('clears the intent and mounts the volume again when the rename fails', async () => {
+        serviceHelperStub.runCommand.withArgs('mv').resolves({ error: new Error('EXDEV'), stdout: '', stderr: '' });
+
+        await expect(volumeService.swapInShrinkCopy('fluxweb_app', IMAGE, copy)).to.be.rejectedWith(/could not be put in its place: EXDEV/);
+
+        expect(appsRuntimeStateStub.setShrinkIntent.secondCall.args).to.deep.equal(['fluxweb_app', null]);
+        expect(appsRuntimeStateStub.setVolumeImage.called).to.equal(false);
+        expect(mounted.has(MOUNT)).to.equal(true);
+      });
+    });
+
+    describe('resolveShrinkIntent', () => {
+      const blkid = (uuid) => serviceHelperStub.runCommand.withArgs('blkid').resolves({ error: null, stdout: `${uuid}\n`, stderr: '' });
+
+      it('records the copy when the image carries its UUID: the rename ran', async () => {
+        appsRuntimeStateStub.getShrinkIntent.resolves('new-uuid');
+        blkid('new-uuid');
+
+        await volumeService.resolveShrinkIntent('fluxweb_app');
+
+        expect(appsRuntimeStateStub.setVolumeImage.calledOnceWith('fluxweb_app', IMAGE, 'new-uuid')).to.equal(true);
+      });
+
+      it('clears the intent when the image still carries the recorded UUID: the rename did not run', async () => {
+        appsRuntimeStateStub.getShrinkIntent.resolves('new-uuid');
+        blkid('old-uuid');
+
+        await volumeService.resolveShrinkIntent('fluxweb_app');
+
+        expect(appsRuntimeStateStub.setShrinkIntent.calledOnceWith('fluxweb_app', null)).to.equal(true);
+        expect(appsRuntimeStateStub.setVolumeImage.called).to.equal(false);
+      });
+
+      it('decides nothing when the image carries neither, leaving the mount\'s own check to refuse it', async () => {
+        appsRuntimeStateStub.getShrinkIntent.resolves('new-uuid');
+        blkid('someone-elses');
+
+        await volumeService.resolveShrinkIntent('fluxweb_app');
+
+        expect(appsRuntimeStateStub.setShrinkIntent.called).to.equal(false);
+        expect(appsRuntimeStateStub.setVolumeImage.called).to.equal(false);
+      });
+
+      it('asks nothing when no shrink was under way', async () => {
+        await volumeService.resolveShrinkIntent('fluxweb_app');
+
+        expect(callsFor('blkid')).to.have.length(0);
+      });
+
+      it('runs before a volume is mounted', async () => {
+        dockerServiceStub.getAppIdentifier.returns('fluxweb_app');
+        appsRuntimeStateStub.getShrinkIntent.resolves('new-uuid');
+        blkid('new-uuid');
+        mounted.clear();
+
+        await volumeService.ensureAppVolumeMounted('web_app');
+
+        expect(appsRuntimeStateStub.setVolumeImage.firstCall.args).to.deep.equal(['fluxweb_app', IMAGE, 'new-uuid']);
+        expect(appsRuntimeStateStub.setVolumeImage.calledBefore(serviceHelperStub.runCommand.withArgs('mount'))).to.equal(true);
+      });
+    });
+
+    describe('removeShrinkCopy', () => {
+      it('unmounts the copy, removes it beside the recorded image and every place an image can be, and its mount point; never the image', async () => {
+        mounted.add(COPY_MOUNT);
+        deviceHelperStub.listMountedFilesystems.resolves([{ source: '/dev/sdb1', target: '/mnt/disk2', fstype: 'ext4' }]);
+
+        await volumeService.removeShrinkCopy('fluxweb_app');
+
+        expect(callsFor('umount').map((call) => call.args[1].params)).to.deep.equal([[COPY_MOUNT]]);
+        const removed = callsFor('rm')[0].args[1].params.filter((param) => param !== '-f');
+        expect(removed).to.have.members([APP_VOLUMES, LEGACY_APP_VOLUMES, '/dat', '/mnt/disk2'].map((dir) => `${dir}/fluxweb_appFLUXFSVOL.shrink`));
+        expect(removed).to.not.include(IMAGE);
+        expect(callsFor('rmdir').map((call) => call.args[1].params)).to.deep.equal([[COPY_MOUNT]]);
       });
     });
   });
