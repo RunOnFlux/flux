@@ -413,3 +413,86 @@ describe('Coming back needs the peer set up, not merely quiet', function () {
     expect(res.data.dosState, 'the node is still out of service').to.not.equal(100);
   });
 });
+
+// The DOS stops the node confirming, so a node whose network does not settle
+// falls off fluxd's list. Off it the node holds no peers and can never show a
+// peered window, so fluxd reporting it expired is what ends the DOS.
+describe('An expired node is released, and its start is a new node', function () {
+  let env;
+  let node;
+  let nodeIp;
+  dumpLogsOnFailure(() => env);
+
+  before(async function () {
+    this.timeout(600000);
+    env = await createTestEnv({
+      hookCtx: this,
+      nodes: 5,
+      tickerAutostart: false,
+      configOverrides: {
+        peers: PEERS_OVERRIDE,
+        // A window no step here outlasts, so only the expiry can release.
+        fluxapps: { peerSetDipDosThreshold: DIP_THRESHOLD, peerSetDipWindowMinutes: 120 },
+      },
+    });
+    await bootAndPeerFleet(env);
+    [node] = env.clients;
+    nodeIp = subnet.nodeIp(1);
+
+    const anchor = node.getLastEventId();
+    await collapsePeerSet(env);
+    await restorePeerSet(env);
+    await collapsePeerSet(env);
+    await waitForPeerSetDos(node, () => true, 180000, { afterId: anchor });
+  });
+
+  afterTeardown(async function () {
+    await clearAllNodeStatus().catch(() => {});
+    await env?.healPartition(ISOLATED, REST).catch(() => {});
+    await env?.teardown();
+  });
+
+  it('releases the DOS when fluxd reports the node expired', async function () {
+    this.timeout(180000);
+    const held = await node.getDOSState();
+    expect(held.data.dosMessage ?? '', 'the node was not out of service before it expired').to.contain('Peer set unstable');
+
+    const anchor = node.getLastEventId();
+    await setNodeStatus(nodeIp, 'expired');
+    const released = await waitForPeerSetDosReleased(node, 120000, { afterId: anchor });
+    expect(released.data.reason).to.contain('expired');
+
+    const res = await node.getDOSState();
+    expect(res.data.dosMessage ?? '', 'the slot was not given back').to.not.contain('Peer set unstable');
+    expect(res.data.dosState, 'the node is still out of service').to.not.equal(100);
+  });
+
+  it('does not count the collapses from before the expiry once the operator starts it', async function () {
+    this.timeout(300000);
+    const released = await node.getDOSState();
+    expect(released.data.dosMessage ?? '', 'the node was never released, so a collapse could not raise a new DOS').to.not.contain('Peer set unstable');
+
+    const backAnchor = node.getLastEventId();
+    await clearAllNodeStatus();
+    await node.waitForEvent('confirmation:changed', (d) => d.confirmed === true, 60000, { afterId: backAnchor });
+    await restorePeerSet(env);
+
+    // One collapse short of the threshold: with the old tally kept it is the third.
+    const anchor = node.getLastEventId();
+    await collapsePeerSet(env);
+    await node.waitForEvent('peers:belowThreshold', (d) => d.deliberate === false, 120000, { afterId: anchor });
+    await assertNoEvent(node, 'peerSetStability:dos', () => true, 15000, { afterId: anchor });
+    await restorePeerSet(env);
+  });
+
+  // The discriminator for the test above: the started node is still watched.
+  it('takes the started node out again when its peer set keeps collapsing', async function () {
+    this.timeout(300000);
+    const anchor = node.getLastEventId();
+    await collapsePeerSet(env);
+    await waitForPeerSetDos(node, () => true, 180000, { afterId: anchor });
+
+    const res = await node.getDOSState();
+    expect(res.data.dosMessage ?? '').to.contain('Peer set unstable');
+  });
+});
