@@ -1061,9 +1061,13 @@ async function getAppInstallingLocation(req, res) {
 /**
  * Get global app specifications for a specific app
  * @param {string} appName - Application name
+ * @param {object} [options]
+ * @param {boolean} [options.sealedAsRegistered] An enterprise specification this
+ *   node cannot decrypt (it does not run ArcaneOS) is returned as registered, its
+ *   components sealed, rather than refused.
  * @returns {Promise<object|null>} App specifications
  */
-async function getApplicationGlobalSpecifications(appName) {
+async function getApplicationGlobalSpecifications(appName, { sealedAsRegistered = false } = {}) {
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.appsglobal.database);
 
@@ -1075,6 +1079,9 @@ async function getApplicationGlobalSpecifications(appName) {
   };
   const dbAppSpec = await dbHelper.findOneInDatabase(database, globalAppsInformation, query, projection);
 
+  if (sealedAsRegistered && dbAppSpec?.version >= 8 && dbAppSpec.enterprise && !process.env.FLUXOS_PATH) {
+    return dbAppSpec;
+  }
   // Decrypt and format specifications if needed
   let appSpec = await checkAndDecryptAppSpecs(dbAppSpec);
   if (appSpec && appSpec.version >= 8 && appSpec.enterprise) {
