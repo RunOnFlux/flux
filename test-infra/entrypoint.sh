@@ -46,6 +46,27 @@ for i in $(seq 0 255); do
   [ -e "/dev/loop$i" ] || mknod -m660 "/dev/loop$i" b 7 "$i" 2>/dev/null || true
 done
 
+# A node whose app disk is a filesystem of its own, of FLUX_E2E_APP_DISK_GIB GiB:
+# a sparse XFS image on the node's volume, mounted over it at /mnt/appdata, so
+# app volume images, the node's docker and anything a suite writes there share a
+# disk of that size, as they share a node's /dat. Through a device-mapper device,
+# as a node's disk is: FluxOS places no image on a filesystem mounted from a loop
+# device. The device and its loop go with the last mount of them, when the node's
+# container does; a restarted node mounts the same image again.
+if [ -n "$FLUX_E2E_APP_DISK_GIB" ]; then
+  img=/mnt/appdata/.app-disk.img
+  name="flux-$(hostname)-appdisk"
+  [ -f "$img" ] || { truncate -s "${FLUX_E2E_APP_DISK_GIB}G" "$img" && mkfs.xfs -q "$img"; }
+  if ! findmnt -n -o SOURCE /mnt/appdata | grep -q "^/dev/mapper/$name"; then
+    loop="$(losetup -f --show "$img")"
+    dmsetup create --noudevsync "$name" --table "0 $(blockdev --getsz "$loop") linear $loop 0"
+    dmsetup mknodes "$name"
+    mount "/dev/mapper/$name" /mnt/appdata
+    dmsetup remove --deferred "$name"
+    losetup -d "$loop"
+  fi
+fi
+
 # A node that keeps the app swap pool, as an Arcane host does: /dat an XFS mount
 # and no container marker. Its swap chunks are the host kernel's swap devices, so
 # a suite with such a node runs alone (E2E_HOST_KERNEL=1). The image is sparse and
