@@ -14,17 +14,6 @@ const READ = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NO
 // An application goes on changing its volume while it is read.
 const CHANGED = ['ENOENT', 'ENOTDIR', 'ELOOP', 'EINVAL'];
 
-// A zip's only separator is `/` and its names carry no drive, so a name with
-// a backslash or a leading `word:` would unpack under another name.
-const NOT_ZIP_NAME = /^\w+:|\\/;
-
-/** Whether the zip can hold a name as it is. One it cannot is logged. */
-function zipCanHold(name, file) {
-  if (!NOT_ZIP_NAME.test(name)) return true;
-  log.warn(`Folder zip leaves out ${file}: a zip cannot hold its name`);
-  return false;
-}
-
 /** What a read of one entry gives, or null when the entry is no longer there. */
 async function unlessChanged(read) {
   try {
@@ -48,9 +37,8 @@ async function* entriesUnder(folder, entries, prefix, keep) {
   for (const entry of entries) {
     const file = Buffer.concat([folder, Buffer.from('/'), entry.name]);
     const name = `${prefix}${entry.name}`;
-    const kept = keep(name) && zipCanHold(name, file);
     // eslint-disable-next-line no-await-in-loop
-    const stats = kept ? await unlessChanged(fs.lstat(file)) : null;
+    const stats = keep(name) ? await unlessChanged(fs.lstat(file)) : null;
     if (stats) yield { file, name, stats };
     if (stats?.isDirectory()) {
       // eslint-disable-next-line no-await-in-loop
@@ -142,8 +130,8 @@ async function* zipOf(folder, keep) {
  * holds one file open at a time, and none once it is destroyed. A folder that
  * is not there gives an empty zip. It ends in an error when something in the
  * folder cannot be read. An entry that goes while the folder is read is left
- * out, and so is one that is not a file, a directory or a link, or whose name
- * a zip cannot hold, and everything under it; these are logged.
+ * out, and so is one that is not a file, a directory or a link, which is
+ * logged. Every name is stored as it is.
  * @param {string} folder
  * @param {(name: string) => boolean} [keep] given a name inside the zip.
  * @returns {import('node:stream').Readable}

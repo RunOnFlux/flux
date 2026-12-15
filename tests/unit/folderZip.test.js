@@ -180,20 +180,15 @@ describe('folderZip tests', () => {
     expect(most).to.be.below(192 * 1024);
   });
 
-  it('leaves out an entry whose name the zip would change, and everything under it', async () => {
-    sinon.stub(log, 'warn');
-    await put('ab:');
-    await put('c:x', 'not x');
-    await put('x');
-    await put('d:/inner');
-    await put('a\\b');
-    await put('e\\..\\..\\f');
-    await put('sub/g:');
+  it('stores every name as it is, colons and backslashes included', async () => {
+    const names = ['ab:', 'c:x', 'x', '12:30.txt', 'd:/inner', 'a\\b', 'e\\..\\..\\f', 'sub/g:'];
+    await Promise.all(names.map((name) => put(name)));
 
     const found = await zipped();
 
-    expect(found).to.have.all.keys('x', 'sub/', 'sub/g:');
-    expect(found.x.text).to.equal('x');
+    expect(found).to.have.all.keys(...names, 'd:/', 'sub/');
+    expect(found['c:x'].text).to.equal('c:x');
+    expect(found['e\\..\\..\\f'].text).to.equal('e\\..\\..\\f');
   });
 
   it('holds a file whose name is not UTF-8', async function () {
