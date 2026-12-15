@@ -240,12 +240,9 @@ describe('instructionApplier', () => {
   });
 
   describe('applyOneOffs, a redeploy or reinstall', () => {
-    const SPECS = { name: 'MyApp', hash: 'h' };
-
     beforeEach(() => {
       sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
       sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
-      sinon.stub(registryManager, 'getApplicationSpecifications').resolves(SPECS);
       ['softRedeploy', 'hardRedeploy', 'softRedeployComponent', 'hardRedeployComponent']
         .forEach((fn) => sinon.stub(advancedWorkflows, fn).resolves(true));
     });
@@ -256,7 +253,7 @@ describe('instructionApplier', () => {
       record.app.redeploy = slot('redeploy', 2000);
       record.components.web = { reinstall: slot('reinstall', 3000, { component: 'web' }) };
       expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 2, retryAt: null });
-      sinon.assert.calledOnceWithExactly(advancedWorkflows.softRedeploy, SPECS, null);
+      sinon.assert.calledOnceWithExactly(advancedWorkflows.softRedeploy, 'MyApp', null);
       sinon.assert.calledOnceWithExactly(advancedWorkflows.hardRedeployComponent, 'MyApp', 'web', null);
       sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, null, 'redeploy', 2000);
       sinon.assert.calledWithExactly(appliedInstructions.markApplied, 'MyApp', REGISTRATION, 'web', 'reinstall', 3000);
@@ -267,7 +264,7 @@ describe('instructionApplier', () => {
       sinon.stub(registryManager, 'appLocation').resolves([]);
       record.app.reinstall = slot('reinstall', 2000);
       await instructionApplier.applyOneOffs('MyApp');
-      sinon.assert.calledOnceWithExactly(advancedWorkflows.hardRedeploy, SPECS, null);
+      sinon.assert.calledOnceWithExactly(advancedWorkflows.hardRedeploy, 'MyApp', null);
       sinon.assert.notCalled(advancedWorkflows.softRedeploy);
     });
 
@@ -404,7 +401,6 @@ describe('instructionApplier', () => {
     });
 
     it('runs again when a one-off asked to be looked at later', async () => {
-      sinon.stub(registryManager, 'getApplicationSpecifications').resolves({ name: 'MyApp' });
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.1:16127');
       sinon.stub(registryManager, 'appLocation').resolves([]);
       const softRedeploy = sinon.stub(advancedWorkflows, 'softRedeploy').resolves(false);
