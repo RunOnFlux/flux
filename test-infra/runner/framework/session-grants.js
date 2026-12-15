@@ -27,6 +27,7 @@ import {
 import { controlFetch } from './control-fetch.js';
 import { driveUntil, setHeight, stopTicker } from './daemon-control.js';
 import { waitFor } from './wait.js';
+import { harnessNow } from './harness-clock.js';
 import chainStart from './chain-start.cjs';
 
 const require = createRequire(import.meta.url);
@@ -233,7 +234,7 @@ const bodyBytes = (body) => (typeof body === 'string' ? new TextEncoder().encode
  * @returns {object} the session
  */
 export function sessionFor(ownerKey, {
-  network = HARNESS_NETWORK, lifetimeMs = HOUR_MS, issued = Date.now(), signedBy = ownerKey,
+  network = HARNESS_NETWORK, lifetimeMs = HOUR_MS, issued = harnessNow(), signedBy = ownerKey,
 } = {}) {
   const wallet = walletFromWif(ownerKey.wif);
   if (wallet.address !== ownerKey.zelid) {
@@ -285,7 +286,7 @@ export function sessionFor(ownerKey, {
           },
           {
             signer: { ...signer, sign: forgedBy.sign },
-            created: Math.floor((Date.now() + clockOffsetMs) / 1000),
+            created: Math.floor((harnessNow() + clockOffsetMs) / 1000),
             nonce: newNonce(),
             credential: { grant, sig },
           },
@@ -298,7 +299,7 @@ export function sessionFor(ownerKey, {
         signer,
         grant,
         sig,
-        now: () => Date.now() + clockOffsetMs,
+        now: () => harnessNow() + clockOffsetMs,
         fetch: async (signedUrl, signedInit) => {
           sent = { url: signedUrl, init: { ...signedInit, headers: new Headers(signedInit.headers) } };
           return controlFetch(signedUrl, signedInit);
@@ -359,7 +360,7 @@ export function sessionFor(ownerKey, {
      * @param {{before?: number, signedBy?: {wif: string}}} [options] - signed by the owner's wallet by default
      * @returns {{line: string, sig: string}}
      */
-    revocation({ before = Date.now(), signedBy: revoker = ownerKey } = {}) {
+    revocation({ before = harnessNow(), signedBy: revoker = ownerKey } = {}) {
       const line = buildGrantRevocation({ network, fluxid: ownerKey.zelid, now: before });
       return { line, sig: signLine(line, walletFromWif(revoker.wif)) };
     },
@@ -372,17 +373,20 @@ export function sessionFor(ownerKey, {
      * @returns {{credential: {delegation: string, 'delegation-sig': string}, revocation: {line: string, sig: string}}}
      */
     delegation({
-      to, app, scopes, lifetimeMs = HOUR_MS, issued = Date.now(),
+      to, app, scopes, lifetimeMs = HOUR_MS, issued = harnessNow(),
     }) {
       const built = buildDelegation({
         network, fluxid: ownerKey.zelid, to, app, scopes, lifetimeMs, now: issued,
       });
-      const revocationLine = buildDelegationRevocation({
-        network, fluxid: ownerKey.zelid, id: built.id, expires: built.expires,
-      });
       return {
         credential: { delegation: built.line, 'delegation-sig': signLine(built.line, wallet) },
-        revocation: { line: revocationLine, sig: signLine(revocationLine, wallet) },
+        // Dated when it is read, as a website signs a revocation when the owner asks.
+        get revocation() {
+          const line = buildDelegationRevocation({
+            network, fluxid: ownerKey.zelid, id: built.id, expires: built.expires, now: harnessNow(),
+          });
+          return { line, sig: signLine(line, wallet) };
+        },
       };
     },
 
