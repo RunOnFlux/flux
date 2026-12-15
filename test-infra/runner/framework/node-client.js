@@ -274,7 +274,7 @@ export function nodeClient(nodeNum) {
         'update:ready',
         // a volume an update shrinks copied while its app runs, an update waiting on
         // that copy or on another holder's new version, and a switch announced as over
-        'volume:shrinkCopy', 'update:copying', 'update:held', 'update:switchAnnounced', 'volume:resizeDeferred',
+        'volume:shrinkCopy', 'update:copying', 'update:asked', 'update:switchAnnounced', 'volume:resizeDeferred',
         'update:switching',
         'update:retry',
         'update:settled',
