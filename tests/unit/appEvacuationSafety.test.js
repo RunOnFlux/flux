@@ -57,6 +57,8 @@ describe('appEvacuationSafety tests', () => {
       isComponentRunningLocally: sinon.stub().resolves(true),
       shuttingDownDevices: sinon.stub().resolves(new Set()),
     };
+    // What this node installed is what is registered, unless a test says otherwise.
+    deps.installedSpecification = sinon.stub().callsFake((appName) => deps.getApplicationGlobalSpecifications(appName));
   });
 
   afterEach(() => {
@@ -165,6 +167,50 @@ describe('appEvacuationSafety tests', () => {
       await appEvacuationSafety.canSafelyRemoveApp('plainapp', deps);
 
       sinon.assert.notCalled(deps.findSyncedPeer);
+    });
+  });
+
+  describe('the data it judges is the data this node holds', () => {
+    it('reads the synced components from what is installed, not what is registered', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statelessSpec({ name: 'moved', instances: 2 }));
+      deps.installedSpecification = sinon.stub().resolves(statefulSpec({ name: 'moved', instances: 2 }));
+      deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
+      deps.findSyncedPeer.resolves(null);
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('moved', deps);
+
+      expect(result).to.include({ safe: false, code: 'NO_SYNCED_PEER' });
+      sinon.assert.calledOnceWithExactly(deps.findSyncedPeer, 'fluxserver_moved', { exclude: new Set() });
+    });
+
+    it('takes the instance count from what is registered', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statelessSpec({ name: 'grown', instances: 3 }));
+      deps.installedSpecification = sinon.stub().resolves(statelessSpec({ name: 'grown', instances: 2 }));
+      deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('grown', deps);
+
+      expect(result).to.include({ safe: false, code: 'BELOW_INSTANCE_COUNT' });
+    });
+
+    it('refuses an app it has no installed specification for', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statelessSpec({ name: 'gone', instances: 1 }));
+      deps.installedSpecification = sinon.stub().resolves(null);
+      deps.appLocation.resolves(locations(LOCAL));
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('gone', deps);
+
+      expect(result).to.include({ safe: false, code: 'NOT_INSTALLED' });
+    });
+
+    it('refuses a caller that cannot say what is installed', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statelessSpec({ instances: 1 }));
+      deps.appLocation.resolves(locations(LOCAL));
+      delete deps.installedSpecification;
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('plainapp', deps);
+
+      expect(result).to.include({ safe: false, code: 'CHECK_FAILED' });
     });
   });
 
@@ -333,12 +379,11 @@ describe('appEvacuationSafety tests', () => {
       deps.folderHoldsNothing.resolves(true);
       deps.appLocation.resolves(locations(LOCAL));
 
-      const result = await appEvacuationSafety.canSafelyRemoveApp('quiet', {
-        ...deps,
-        getApplicationGlobalSpecifications: sinon.stub().resolves({
-          name: 'quiet', version: 8, instances: 1, compose: [{ name: 'web', containerData: 'r:/data' }],
-        }),
+      deps.getApplicationGlobalSpecifications.resolves({
+        name: 'quiet', version: 8, instances: 1, compose: [{ name: 'web', containerData: 'r:/data' }],
       });
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('quiet', deps);
 
       expect(result).to.include({ safe: false, code: 'ONLY_HOST' });
     });
