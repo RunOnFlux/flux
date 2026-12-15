@@ -801,6 +801,36 @@ async function setShrinkIntent(identifier, fsUuid) {
   await setFields(identifier, { shrinkIntent: fsUuid });
 }
 
+// The record that an app's update is switching, kept apart from every component's under a key no
+// component identifier takes.
+const switchKey = (appName) => `switch:${appName}`;
+
+/**
+ * Records the version an app announces while its update switches: set before the update's row is
+ * written, cleared once its containers have started on the new version. Until then the node
+ * announces the version it held before.
+ *
+ * Rejects when the record cannot be written: the switch must not start without it.
+ *
+ * @param {string} appName
+ * @param {string|null} hash the version held before the switch; null once it is over
+ */
+async function setSwitchingFrom(appName, hash) {
+  await setFields(switchKey(appName), { switchingFrom: hash });
+}
+
+/**
+ * The apps whose update is switching, with the version each announces meanwhile. Rejects when the
+ * records cannot be read.
+ * @returns {Promise<Map<string, string>>} app name -> version held before the switch
+ */
+async function switchesInProgress() {
+  const rows = await dbHelper.findInDatabase(collection(), appsRuntimeState, { switchingFrom: { $type: 'string' } }, { projection: { _id: 0, identifier: 1, switchingFrom: 1 } });
+  return new Map(rows
+    .filter((row) => String(row.identifier).startsWith('switch:'))
+    .map((row) => [row.identifier.slice('switch:'.length), row.switchingFrom]));
+}
+
 /**
  * The UUID a shrink was renaming over the component's image (setShrinkIntent), or null.
  * Rejects when the record cannot be read.
@@ -990,6 +1020,7 @@ async function prepareCollection() {
           volumeImagePath: image.volumeImagePath,
           volumeFsUuid: image.volumeFsUuid || null,
           volumeImageRemovedByFluxOs: image.volumeImageRemovedByFluxOs === true,
+          shrinkIntent: image.shrinkIntent || null,
         } : {}),
         identifier,
         // a lock anywhere is a lock: never auto-start a deliberately stopped app
@@ -1078,6 +1109,8 @@ module.exports = {
   setVolumeImage,
   setShrinkIntent,
   getShrinkIntent,
+  setSwitchingFrom,
+  switchesInProgress,
   setVolumeImageRemovedByFluxOs,
   setVolumeOwed,
   setResizeOwed,

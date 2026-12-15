@@ -8141,6 +8141,28 @@ describe('advancedWorkflows tests', () => {
         sinon.assert.calledWithMatch(publish, 'app:updateDeclined', { name: 'myapp', hash: 'newhash', unrunnable: false });
       });
 
+      it('announces the version it held until its containers have started: marked before anything comes down', async () => {
+        update(v8([web, db], 'oldhash'), v8([{ ...web, repotag: 'nginx:2.0' }], 'newhash'));
+        const marked = sinon.stub(appsRuntimeState, 'setSwitchingFrom').resolves();
+
+        await updateInstalledApps();
+
+        sinon.assert.calledOnceWithExactly(marked, 'myapp', 'oldhash');
+        sinon.assert.callOrder(marked, hardUninstallComponent, replaceRow);
+        sinon.assert.callOrder(marked, softUninstallComponent);
+      });
+
+      it('takes nothing down when the version it held cannot be marked', async () => {
+        update(v8([web, db], 'oldhash'), v8([{ ...web, repotag: 'nginx:2.0' }], 'newhash'));
+        sinon.stub(appsRuntimeState, 'setSwitchingFrom').rejects(new Error('connection reset'));
+
+        await updateInstalledApps();
+
+        sinon.assert.notCalled(hardUninstallComponent);
+        sinon.assert.notCalled(softUninstallComponent);
+        sinon.assert.notCalled(replaceRow);
+      });
+
       it('owes a new volume to a component it adds, before the row names it', async () => {
         update(v8([web], 'oldhash'), v8([web, db], 'newhash'));
 

@@ -9,6 +9,13 @@
 // holder of an app with a primary/standby component (only its primary serves), switches as soon
 // as it is ready. A change that restarts nothing is written at once.
 //
+// Slots keep the two halves apart only while both are in their first slots. A switch after them (a
+// busy one booked again, a copy that took long to be ready), and a switch that shrinks a volume in
+// place for as long as that takes, waits until another holder announces the new version, which a
+// holder does once its containers run again; it then switches in its half's next slot. The
+// lowest-ranked holder by this node's own location list goes without waiting, a shrink in place
+// only once both halves' first slots are over.
+//
 // What this module holds is derived: from the installed row, the specification in force and the
 // location table, again at every event, so a node that restarts or misses one finds it again.
 const crypto = require('crypto');
@@ -22,6 +29,8 @@ const daemonServiceBlockchainRpcs = require('../daemonService/daemonServiceBlock
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const generalService = require('../generalService');
 const upnpd = require('../upnpd');
+const dockerService = require('../dockerService');
+const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
 
 // An update that is declined, or whose switch leaves the app out of date, is tried again after
@@ -40,7 +49,7 @@ function lastPassBudgetMs() {
   return SLOT_MS_PER_COMPONENT - SWITCH_MS_PER_COMPONENT;
 }
 
-// appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'waiting'|'switching', startsAt,
+// appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'held'|'asking'|'waiting'|'switching', startsAt,
 //   readyAt, half, gap, alone, inPlace, retryAt, attempts, failedSwitches }; times in ms since the
 //   epoch, gap in ms.
 const updates = new Map();
@@ -78,7 +87,38 @@ async function placeOf(appName, hash) {
   if (own) holders.add(own);
   const key = (address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
   const ranked = [...holders].sort((a, b) => key(a).localeCompare(key(b)));
-  return { half: Math.max(0, ranked.indexOf(own)) % 2, alone: ranked.length === 1 };
+  const rank = Math.max(0, ranked.indexOf(own));
+  return { half: rank % 2, rank, alone: ranked.length === 1 };
+}
+
+/**
+ * Whether another holder of the app announces the update's version.
+ * @param {string} appName
+ * @param {string} hash the update's
+ * @returns {Promise<boolean>}
+ */
+async function anotherHolderUpdated(appName, hash) {
+  const own = fluxNetworkHelper.getKnownLocalSocketAddress();
+  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  const rows = await dbHelper.findInDatabase(database, globalAppsLocations, { name: appName, hash }, { projection: { _id: 0, ip: 1 } });
+  return rows.some((row) => row.ip && row.ip !== own);
+}
+
+/**
+ * Whether a booked update may switch now, or has to wait for another holder (see the head of
+ * this file).
+ * @param {string} appName
+ * @param {object} update
+ * @param {number} now ms since the epoch
+ * @returns {Promise<boolean>}
+ */
+async function mayGo(appName, update, now) {
+  if (update.alone) return true;
+  const firstSlotsOver = now >= update.startsAt + 2 * update.gap;
+  if (!firstSlotsOver && !update.inPlace) return true;
+  const place = await placeOf(appName, update.hash);
+  if (place.alone || (place.rank === 0 && firstSlotsOver)) return true;
+  return anotherHolderUpdated(appName, update.hash);
 }
 
 /**
@@ -148,10 +188,38 @@ function inSlot(appName, update) {
   const now = Date.now();
   if (update.gApp || update.alone || now < update.switchAt + update.gap) {
     // eslint-disable-next-line no-use-before-define
-    switchNow(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+    goIfMay(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
   } else {
     book(appName, { ...update, switchAt: switchTime(update, now) });
   }
+}
+
+/**
+ * Switches a booked update now if it may; otherwise holds it until another holder announces the
+ * new version, asked again at each block (bookOnceMay).
+ * @param {string} appName
+ * @param {object} update
+ */
+async function goIfMay(appName, update) {
+  let may;
+  try {
+    may = await mayGo(appName, update, Date.now());
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: whether its switch may go cannot be read: ${error.message}`);
+    may = false;
+  }
+  if (updates.get(appName)?.hash !== update.hash) return;
+  if (may) {
+    // eslint-disable-next-line no-use-before-define
+    await switchNow(appName, update);
+    return;
+  }
+  if (!['held', 'asking'].includes(updates.get(appName)?.state)) {
+    fluxEventBus.publish('update:held', {
+      name: appName, hash: update.hash, inPlace: Boolean(update.inPlace), at: Date.now(),
+    });
+  }
+  updates.set(appName, { ...update, state: 'held' });
 }
 
 function retryLater(appName, update, height) {
@@ -293,6 +361,7 @@ async function switchNow(appName, update) {
   } else {
     updates.delete(appName);
   }
+  await settleSwitches();
   // An update that came while this one switched.
   // eslint-disable-next-line no-use-before-define
   await evaluate(appName);
@@ -374,6 +443,91 @@ async function evaluateAll() {
   }
 }
 
+let announce = () => {};
+
+/**
+ * What announces this node's apps once a switch is over. Set once at start.
+ * @param {function(): (void|Promise<void>)} callback
+ */
+function setAnnounce(callback) {
+  announce = callback;
+}
+
+/**
+ * Whether every container of an installed app has been started at least once since it was
+ * created: a switch is over for the announcement once they have, whether they still run or not.
+ * An app no longer installed has nothing to wait for.
+ * @param {string} appName
+ * @returns {Promise<boolean>}
+ */
+async function containersStarted(appName) {
+  const database = dbHelper.databaseConnection().db(config.database.appslocal.database);
+  const row = await dbHelper.findOneInDatabase(database, localAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!row) return true;
+  // eslint-disable-next-line global-require
+  const appQueryService = require('../appQuery/appQueryService');
+  const { readable: [app] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
+  if (!app) throw new Error('its installed specification cannot be decrypted');
+  const names = app.version <= 3 ? [dockerService.getAppDockerNameIdentifier(app.name)]
+    : app.compose.map((component) => dockerService.getAppDockerNameIdentifier(`${component.name}_${app.name}`));
+  const containers = await dockerService.dockerListContainers(true);
+  return names.every((name) => containers.some((container) => (container.Names || []).includes(name) && container.State !== 'created'));
+}
+
+/**
+ * Ends the announcement of the version held before a switch for every app whose switch is over
+ * and whose containers have started; that node then announces the new version.
+ * @returns {Promise<void>}
+ */
+async function settleSwitches() {
+  let switching;
+  try {
+    switching = await appsRuntimeState.switchesInProgress();
+  } catch (error) {
+    log.error(`updateRollout - the updates switching could not be read, again at the next block: ${error.message}`);
+    return;
+  }
+  let settledAny = false;
+  for (const [appName] of switching) {
+    if (updates.get(appName)?.state === 'switching' || globalState.heldApps.includes(appName)) continue;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      if (await containersStarted(appName)) {
+        // eslint-disable-next-line no-await-in-loop
+        await appsRuntimeState.setSwitchingFrom(appName, null);
+        settledAny = true;
+        fluxEventBus.publish('update:switchAnnounced', { name: appName });
+      }
+    } catch (error) {
+      log.error(`updateRollout - ${appName}: whether its switch is over cannot be read, again at the next block: ${error.message}`);
+    }
+  }
+  if (settledAny) await announce();
+}
+
+/**
+ * A held update that may now go is booked in its half's next slot, so the halves stay apart;
+ * one that still may not stays held.
+ * @param {string} appName
+ * @param {object} update the held update
+ * @returns {Promise<void>}
+ */
+async function bookOnceMay(appName, update) {
+  let may;
+  try {
+    may = await mayGo(appName, update, Date.now());
+  } catch (error) {
+    log.error(`updateRollout - ${appName}: whether its switch may go cannot be read: ${error.message}`);
+    may = false;
+  }
+  if (updates.get(appName)?.hash !== update.hash || updates.get(appName)?.state !== 'asking') return;
+  if (!may) {
+    updates.set(appName, { ...update, state: 'held' });
+    return;
+  }
+  book(appName, { ...update, state: 'ready', switchAt: switchTime(update, Date.now()) });
+}
+
 /**
  * A copy of a volume an app's update shrinks became ready, or gave way to a shrink in place: the
  * update is prepared again.
@@ -391,6 +545,7 @@ function copySettled(appName) {
  * @param {number} height
  */
 function onBlock(height) {
+  settleSwitches().catch((error) => log.error(`updateRollout - ${error.message}`));
   const again = [...unevaluated];
   unevaluated.clear();
   again.forEach((appName) => (appName === EVERY_APP ? evaluateAll() : evaluate(appName)));
@@ -398,6 +553,10 @@ function onBlock(height) {
   for (const [appName, update] of [...updates]) {
     if (update.state === 'waiting' && height >= update.retryAt) {
       prepare(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+    } else if (update.state === 'held') {
+      updates.set(appName, { ...update, state: 'asking' });
+      // eslint-disable-next-line no-use-before-define
+      bookOnceMay(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
     }
   }
 }
@@ -408,6 +567,8 @@ module.exports = {
   onBlock,
   copySettled,
   lastPassBudgetMs,
+  setAnnounce,
+  settleSwitches,
   switchTime,
   SLOT_MS_PER_COMPONENT,
   // For tests.
