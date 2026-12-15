@@ -15,8 +15,8 @@
  *   a file operation asked for while the update has the components down is refused as busy,
  *     and is taken once the volume has its new size.
  *
- * A file operation runs in a container of its own that mounts the volume. Its container is
- * paused, so it is still running when the update comes.
+ * A file operation runs in a container of its own that mounts the volume. It is held at its
+ * checkpoint once its container has started, so it is still running when the update comes.
  *
  * The volume is checked by e2fsck, and by the checksum of a file of FILE_MB on it, read
  * through the mount of each component's container.
@@ -66,7 +66,6 @@ describe('an update shrinks a volume only while nothing uses it', function () {
   }
   const imageGib = async () => Number(await inNode(`stat -c %s ${folderVolumeImage(dataId)}`, 'the size of data\'s volume')) / GIB;
   const containers = async () => Object.fromEntries(await Promise.all(COMPONENTS.map(async (name) => [name, await getAppContainerId(node(), appName, name)])));
-  const fileOperation = () => inNode('docker ps -q --no-trunc --filter label=runonflux.role=fileop', 'the file operations running');
   const onFile = (operation, destination) => client().request('POST', `/apps/${operation}`, {
     body: {
       appname: appName, component: 'data', source: 'appdata/file.bin', destination: `appdata/${destination}`,
@@ -149,15 +148,12 @@ describe('an update shrinks a volume only while nothing uses it', function () {
 
   it('waits for the file operation running on it, asking once a block', async function () {
     this.timeout(900000);
-    // Compressing random bytes runs long enough to be paused.
+    // The operation is held once its container has started, for as long as the case needs.
+    await client().holdCheckpoint('fileop:running', dataId);
+    const heldFrom = client().getLastEventId();
     const started = await onFile('compressobject', 'packed.tar.gz');
     expect(started.status, JSON.stringify(started.data)).to.equal(202);
-    let operation = '';
-    await waitFor(async () => {
-      operation = await fileOperation();
-      return Boolean(operation);
-    }, { timeout: 60000, interval: 50, label: 'the file operation runs' });
-    await inNode(`docker pause ${operation}`, 'pausing the file operation');
+    await client().waitForEvent('checkpoint:held', (d) => d.name === 'fileop:running' && d.key === dataId, 60000, { afterId: heldFrom });
     const before = await containers();
     const installed = app.hash;
 
@@ -167,7 +163,8 @@ describe('an update shrinks a volume only while nothing uses it', function () {
       waitingFor: () => updateWaitsFor(env, HOLDER, appName, mark), label: 'the update found the volume in use three times',
     });
 
-    expect(await fileOperation(), 'fixture: the file operation ended by itself').to.equal(operation);
+    const running = await client().request('GET', `/apps/operations/${started.data.data.jobId}`, { headers: { zelidauth: auth.zelidauth } });
+    expect(running.data?.data?.status, 'fixture: the file operation still runs').to.equal('Running');
     const switches = appEvents(env, HOLDER, 'update:switching', appName, mark);
     const heights = switches.map(({ height }) => height);
     expect(new Set(heights).size, `switches tried at heights ${heights.join()}`).to.equal(heights.length);
@@ -175,7 +172,7 @@ describe('an update shrinks a volume only while nothing uses it', function () {
     expect(await installedHash(HOLDER, appName), 'the installed version').to.equal(installed);
     expect(await imageGib()).to.equal(4);
 
-    await inNode(`docker unpause ${operation}`, 'resuming the file operation');
+    await client().releaseCheckpoint('fileop:running', dataId);
     const job = await waitForOperation(client(), started.data.data.jobId, auth.zelidauth);
     expect(job.status, JSON.stringify(job.error)).to.equal('Succeeded');
     await applied(updated);
