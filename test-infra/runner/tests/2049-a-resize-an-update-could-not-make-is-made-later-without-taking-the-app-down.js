@@ -2,10 +2,11 @@
 /*
  * An update goes live whether or not it can resize a volume, and the size it could not make
  * is made later: a volume that is to grow while its app runs, tried after 1, 2, 4 ...
- * blocks, and one that is to shrink the next time its app is down for something else. What
- * is owed outlives a restart of FluxOS.
+ * blocks, and one that is to shrink by the app's next update, never in place at a redeploy.
+ * What is owed outlives a restart of FluxOS.
  *
- * One holder. resize2fs on the node fails while a flag file is there. A grow then stops half
+ * One holder, with an app disk of its own (appDiskGib) so it can be left without room for a
+ * shrink's copy. resize2fs on the node fails while a flag file is there. A grow then stops half
  * made: the image has its new size and the filesystem in it does not. Sizes are therefore
  * read from the mounted filesystem, and a marker on the volume tells that it is the same one
  * throughout.
@@ -24,8 +25,9 @@ import {
   crashFluxos, execInContainer, getAppContainerId, isAppContainerRunning, releaseFluxos,
 } from '../framework/container.js';
 import {
-  contentOf, folderVolumeImage, folderVolumeRoot, seedFolderFile,
+  contentOf, emptyAppDisk, fillAppDisk, folderVolumeImage, folderVolumeRoot, seedFolderFile,
 } from '../framework/volume-fixture.js';
+import { dbClient } from '../framework/db-client.js';
 import { mineAsAsked, mineFleetBlock } from '../framework/fleet-chain.js';
 import {
   rolloutComponent, installForRollout, markEvents, untilUpdated,
@@ -35,7 +37,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const HOLDER = 1;
 const GIB = 1024 ** 3;
-const UPDATED_MS = 240000;
+const UPDATED_MS = 600000;
 const FAULT = '/tmp/resize2fs-fails';
 const MARKER = 'marker';
 
@@ -83,7 +85,7 @@ describe('a resize an update could not make', function () {
 
   before(async function () {
     this.timeout(600000);
-    env = await createTestEnv({ hookCtx: this, nodes: 3 });
+    env = await createTestEnv({ hookCtx: this, nodes: 3, appDiskGib: { [HOLDER]: 40 } });
     await bootAndPeer(env);
     app = await installForRollout(env, {
       appName, holders: [HOLDER], compose: [rolloutComponent(appName, 'v1', { hdd: 2 })], tags: ['v1', 'v2'],
@@ -144,31 +146,34 @@ describe('a resize an update could not make', function () {
     expect(await contentOf(node(), `${root}/${MARKER}`)).to.equal(markerText);
   });
 
-  it('to shrink a volume waits for the app to be down for something else', async function () {
+  it('to shrink a volume, waits for the app\'s next update and is never shrunk in place at a redeploy', async function () {
     this.timeout(900000);
     await waitFor(running, { timeout: 120000, interval: 1000, label: 'the app runs after the restart' });
+    await fillAppDisk(node(), 10);
     await resizesFail();
     const mark = await update((web) => { web.hdd = 2; });
-    expect(await imageGib(), 'fixture: the shrink failed').to.equal(4);
+    expect(events('volume:resizeFailed', mark), 'fixture: the shrink in place failed').to.have.length.above(0);
+    expect(await imageGib(), 'fixture: the volume kept its size').to.equal(4);
+    expect((await dbClient(HOLDER + 1).volumeRecord(identifier)).resizeOwed).to.equal(2);
     expect(await contentOf(node(), `${root}/${MARKER}`)).to.equal(markerText);
     await resizesWork();
-    const updated = await container();
-
-    const tried = events('volume:resizeFailed', mark).length;
-    for (let mined = 0; mined < 10; mined += 1) {
-      // eslint-disable-next-line no-await-in-loop
-      await mineFleetBlock(env);
-    }
-    expect(await container(), 'the app was taken down for the shrink').to.equal(updated);
-    expect(await imageGib()).to.equal(4);
-    expect(events('volume:resizeFailed', mark), 'tries while the app runs').to.have.length(tried);
+    await emptyAppDisk(node());
 
     const { zelidauth } = await authenticate(client().url, appOwnerKey());
+    const redeployed = client().getLastEventId();
     await client().redeployApp(appName, zelidauth);
-    await client().waitForEvent('volume:resized', (d) => d.identifier === identifier, 120000, { afterId: mark });
+    await client().waitForEvent('app:softRedeployed', (d) => d.name === appName, 120000, { afterId: redeployed });
     await waitFor(running, { timeout: 120000, interval: 1000, label: 'the app runs after the redeploy' });
+    expect(await imageGib(), 'a redeploy shrank the volume').to.equal(4);
+    expect((await dbClient(HOLDER + 1).volumeRecord(identifier)).resizeOwed).to.equal(2);
+
+    const next = await update((web) => { web.repotag = web.repotag.replace(/:v2$/, ':v1'); });
+    const byCopy = client().getEventBuffer()
+      .some((e) => e.id > next && e.event === 'volume:resized' && e.data?.identifier === folderId && e.data?.method === 'copy');
+    expect(byCopy, 'the next update shrank it by a copy').to.equal(true);
     expect(await imageGib()).to.equal(2);
     expect(await filesystemGib()).to.equal(2);
+    expect((await dbClient(HOLDER + 1).volumeRecord(identifier)).resizeOwed).to.equal(null);
     expect(await contentOf(node(), `${root}/${MARKER}`)).to.equal(markerText);
   });
 });
