@@ -1559,7 +1559,6 @@ async function softRedeployOneComponent(appSpecifications, componentName, res, o
         if (res.flush) res.flush();
       }
 
-      await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
 
       // Register component
       log.warn(`Continuing Soft Redeployment of component ${fullComponentName}...`);
@@ -1702,7 +1701,6 @@ async function hardRedeployOneComponent(appSpecifications, componentName, res, o
         if (res.flush) res.flush();
       }
 
-      await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
 
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REDEPLOY_AFTER_TEARDOWN, appName);
       // Register component
@@ -4603,8 +4601,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           await appUninstaller.softUninstallComponent(appSpecifications.name, appId, installedComponent, null, stopAppMonitoring);
           log.warn(`Application component ${appComponent.name}_${appSpecifications.name} softly removed. Awaiting installation...`);
         }
-        // eslint-disable-next-line no-await-in-loop
-        await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
       }
       log.warn(`Compositions of application ${appSpecifications.name} uninstalled. Continuing with installation...`);
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.UPDATE_AFTER_TEARDOWN, appSpecifications.name);
@@ -4667,7 +4663,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
 
         if (!installedComponent) {
           log.warn(`Installing component ${appComponent.name}_${appSpecifications.name}: the update adds it.`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // With a volume of its own, as an install makes one.
           const outcome = await appInstaller.registerAppLocally(appSpecifications, appComponent, undefined, false, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
@@ -4679,7 +4674,6 @@ async function reinstallOldApplication(installedApp, appSpecifications, rewritte
           log.warn(`Component ${appComponent.name}_${appSpecifications.name} specs were not changed, skipping.`);
         } else {
           log.warn(`Continuing Soft Redeployment of component ${appComponent.name}_${appSpecifications.name}...`);
-          await serviceHelper.delay(config.fluxapps.redeploy.composedDelay * 1000);
           // install the app
           const outcome = await softInstallComponent(appSpecifications, appComponent, undefined, { parent: op, imagePulled: true }); // component
           if (outcome !== InstallOutcome.INSTALLED) {
