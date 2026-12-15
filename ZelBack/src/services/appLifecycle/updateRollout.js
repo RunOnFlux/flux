@@ -293,6 +293,7 @@ async function prepare(appName, update) {
         alone: ready.alone,
         gap: ready.gap,
         gApp: ready.gApp,
+        inPlace: ready.inPlace,
         switchAt: ready.switchAt,
       });
       return;
