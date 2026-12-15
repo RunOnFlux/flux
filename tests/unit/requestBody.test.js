@@ -10,17 +10,18 @@ const { bodySteps, noBody, BODY_IDLE_MS } = require('../../ZelBack/src/services/
 const { sourceFiles } = require('./sourceFiles');
 
 const MAX_BODY_BYTES = 1024 * 1024;
-// The body steps of a route that takes every kind of body, as routeBuilder registers them.
-const requestBody = bodySteps({ limit: MAX_BODY_BYTES, form: true, upload: true });
+// The body steps of a route that takes JSON or form fields, and of the upload
+// route, as routeBuilder registers them.
+const requestBody = bodySteps({ limit: MAX_BODY_BYTES, form: true });
+const uploadBody = bodySteps({ limit: MAX_BODY_BYTES, upload: true });
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 function appEchoing() {
   const app = express();
   app.set('env', 'test');
-  app.use(requestBody);
-  app.all('/echo', (req, res) => res.json({ body: req.body, digest: req.bodyDigest ? req.bodyDigest.toString('hex') : null }));
-  app.post('/stream', (req, res) => {
+  app.all('/echo', requestBody, (req, res) => res.json({ body: req.body, digest: req.bodyDigest ? req.bodyDigest.toString('hex') : null }));
+  app.post('/stream', uploadBody, (req, res) => {
     let received = '';
     req.on('data', (chunk) => { received += chunk; });
     req.on('end', () => res.json({ received, body: req.body }));
@@ -247,9 +248,16 @@ describe('requestBody', () => {
 
   // A route that answers without reading its stream, so the answer shows only what
   // the middleware did with the declared length.
+  it('refuses anything but a multipart body on the upload route with 415, at once', async () => {
+    const res = (type, body) => request(app).post('/stream').set('Content-Type', type).send(body);
+    expect((await res('application/json', json)).status).to.equal(415);
+    expect((await res('application/x-www-form-urlencoded', 'a=1')).status).to.equal(415);
+    expect((await request(app).post('/stream')).status).to.equal(415);
+  });
+
   it('leaves a multipart body declared over the limit to its route', async () => {
     const answering = express();
-    answering.use(requestBody);
+    answering.use(uploadBody);
     answering.post('/upload', (req, res) => res.json({ reached: true }));
     const res = await declaring(http.createServer(answering), '/upload', MAX_BODY_BYTES + 1, 'multipart/form-data; boundary=x');
     expect(res.status, 'a multipart body was refused for a length its route streams').to.equal(200);

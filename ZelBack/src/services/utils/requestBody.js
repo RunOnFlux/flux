@@ -145,7 +145,7 @@ function parseWithin(req, res, next, form) {
  * multipart body is an upload route's to stream and is not read.
  *
  * Refused, with the connection closed and no more of the body read: a multipart
- * body on any other route, a compressed body, a declared length over the limit
+ * body on any other route, any other body on an upload route, a compressed body, a declared length over the limit
  * (before any of it is read), a body that passes the limit, and one that stops
  * arriving for BODY_IDLE_MS.
  * @param {import('express').Request} req
@@ -158,6 +158,10 @@ function readWithin(req, res, next, { limit, upload }) {
   if (kindOf(req) === 'stream') {
     if (upload) next();
     else refuseAndClose(res, 415, 'This route takes no multipart body', 'UnsupportedMediaType');
+    return;
+  }
+  if (upload) {
+    refuseAndClose(res, 415, 'This route takes a multipart upload', 'UnsupportedMediaType');
     return;
   }
   const encoding = (req.headers['content-encoding'] || 'identity').toLowerCase();
