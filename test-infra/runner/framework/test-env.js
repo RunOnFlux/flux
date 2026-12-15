@@ -1205,9 +1205,11 @@ export async function createTestEnv({
   // container marker, as on an Arcane host. Their chunks are swap devices of the
   // host's kernel, so a suite naming any runs alone, with E2E_HOST_KERNEL=1.
   swapPoolNodes = [],
-  // Nodes whose app disk (/mnt/appdata: app volume images, the node's docker) is an
-  // XFS filesystem of this many GiB rather than the box's own disk, so a suite can
-  // fill it: { [index]: gib }.
+  // Nodes whose app disk (/mnt/appdata: app volume images, the node's docker) is a
+  // sparse XFS filesystem of this many GiB rather than the box's own disk, so a
+  // suite can fill it: { [index]: gib }. FluxOS places an image on the disk with
+  // the most free space, and a node's binds of the box's disk are disks too, so
+  // a size past the box's free space (4096) makes it the one images go to.
   appDiskGib = {},
 } = {}) {
   if (harnessClock !== false && harnessClock !== true) throw new Error(`createTestEnv: harnessClock is true or false, not ${harnessClock}`);

@@ -85,7 +85,7 @@ describe('a resize an update could not make', function () {
 
   before(async function () {
     this.timeout(600000);
-    env = await createTestEnv({ hookCtx: this, nodes: 3, appDiskGib: { [HOLDER]: 40 } });
+    env = await createTestEnv({ hookCtx: this, nodes: 3, appDiskGib: { [HOLDER]: 4096 } });
     await bootAndPeer(env);
     app = await installForRollout(env, {
       appName, holders: [HOLDER], compose: [rolloutComponent(appName, 'v1', { hdd: 2 })], tags: ['v1', 'v2'],
