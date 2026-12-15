@@ -156,8 +156,9 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
     allowFromNow(this, waitMs + 2 * REFILL_MS + waitMs);
     let first = null;
     await driveUntil(OLD.map(client), async () => {
-      first = OLD.find((i) => eventsOf(i, 'giveUp:considered', appName, mark[i], gaveUp).length) ?? null;
-      return first !== null && !(await installedInstanceIndices(env, appName)).includes(first);
+      const holders = await installedInstanceIndices(env, appName);
+      first = OLD.find((i) => eventsOf(i, 'giveUp:considered', appName, mark[i], gaveUp).length && !holders.includes(i)) ?? null;
+      return first !== null;
     }, { timeoutMs: waitMs, label: 'an old holder hands the app back' });
     const last = OLD.find((i) => i !== first);
     const afterFirst = env.clients.map((c) => c.getLastEventId());
@@ -201,8 +202,9 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
     allowFromNow(this, waitMs + (6 * PASS_MS) + 120000);
     let first = null;
     await driveUntil(OLD.map(client), async () => {
-      first = OLD.find((i) => eventsOf(i, 'giveUp:considered', appName, mark[i], gaveUp).length) ?? null;
-      return first !== null && !(await installedInstanceIndices(env, appName)).includes(first);
+      const holders = await installedInstanceIndices(env, appName);
+      first = OLD.find((i) => eventsOf(i, 'giveUp:considered', appName, mark[i], gaveUp).length && !holders.includes(i)) ?? null;
+      return first !== null;
     }, { timeoutMs: waitMs, label: 'an old holder hands the app back' });
     const last = OLD.find((i) => i !== first);
     const afterFirst = client(last).getLastEventId();
