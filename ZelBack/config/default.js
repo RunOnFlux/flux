@@ -532,6 +532,9 @@ module.exports = {
     // How often this node checks that its calls to other nodes reach them
     // (outboundPathService).
     outboundPathCheckIntervalMs: 10 * 60 * 1000,
+    installation: {
+      delay: 120, // in seconds
+    },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week
     newMinBlocksAllowance: 100, // app can be registered for a minimum of this blocks ~ 3 hours - to allow users to cancel application subscription
