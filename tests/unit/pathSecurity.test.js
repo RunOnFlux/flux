@@ -153,6 +153,27 @@ describe('pathSecurity', () => {
       expect(isValidPathComponent('file\u0000name')).to.be.false;
     });
 
+    it('refuses every control character, and takes the characters either side of them', () => {
+      for (const control of ['\t', '\r', '\u001f', '\u007f', '\u0080', '\u0085', '\u009f']) {
+        expect(isValidPathComponent(`a${control}b`), JSON.stringify(control)).to.be.false;
+      }
+      for (const ordinary of [' ', '~', '\u00a0', '\u00e9', '\ufffd']) {
+        expect(isValidPathComponent(`a${ordinary}b`), JSON.stringify(ordinary)).to.be.true;
+      }
+    });
+
+    it('takes a colon, which is an ordinary character in a Linux name', () => {
+      expect(isValidPathComponent('12:30.txt')).to.be.true;
+      expect(isValidPathComponent('ab:')).to.be.true;
+      expect(isValidPathComponent('c:x')).to.be.true;
+    });
+
+    it('refuses a backslash wherever it stands, a traversal spelled with one included', () => {
+      expect(isValidPathComponent('\\')).to.be.false;
+      expect(isValidPathComponent('x\\..\\..\\evil')).to.be.false;
+      expect(isValidPathComponent('trailing\\')).to.be.false;
+    });
+
     it('should return true for punctuation and non-ASCII names', () => {
       // Uploadable but previously unmanageable: the upload path applied no
       // character rule, so these names could be created and then never
