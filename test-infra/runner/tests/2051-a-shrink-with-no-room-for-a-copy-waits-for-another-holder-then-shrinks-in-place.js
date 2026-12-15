@@ -137,8 +137,13 @@ describe('a shrink with no room for a copy', function () {
       const downMark = markEvents(env, HOLDERS);
       const waiting = HOLDERS.filter((i) => i !== down && !gone.includes(i));
       const refused = (i) => appEvents(env, i, 'update:asked', appName, downMark).filter((d) => !d.go);
+      let alsoDown = [];
       // eslint-disable-next-line no-await-in-loop
-      await mineUntil(() => waiting.every((i) => refused(i).length > 0), `every holder still to go asks while holder ${down} is down`);
+      await mineUntil(() => {
+        alsoDown = waiting.filter((i) => held(i, mark));
+        return alsoDown.length > 0 || waiting.every((i) => refused(i).length > 0);
+      }, `every holder still to go asks while holder ${down} is down`);
+      expect(alsoDown, `holders that went down shrinking while holder ${down} was`).to.deep.equal([]);
       for (const i of waiting) {
         expect(answerOf(refused(i)[0].answers, down), `holder ${down} answered holder ${i} that it is down shrinking`)
           .to.include({ doing: 'shrinking', down: true, unanswered: false });
