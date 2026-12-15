@@ -27,11 +27,22 @@ const { localAppsInformation, globalAppsInformation, globalAppsLocations } = req
 // An update that is declined, or whose switch leaves the app out of date, is tried again after
 // 1, 2, 4 ... blocks, at most this many.
 const MAX_RETRY_BLOCKS = 64;
-// A slot's length per component the update changes. A switch takes about 20 s per component.
+// A slot's length per component the update changes, and what a switch takes of it per component.
 const SLOT_MS_PER_COMPONENT = 30000;
+const SWITCH_MS_PER_COMPONENT = 20000;
 
-// appName -> { hash, height, state: 'preparing'|'ready'|'waiting'|'switching', startsAt, readyAt,
-//   half, gap, alone, retryAt, attempts, failedSwitches }; times in ms since the epoch, gap in ms.
+/**
+ * How long the last pass of a volume's copy may take inside a switch (shrinkCopies): what a slot
+ * leaves beside the switch itself.
+ * @returns {number} ms
+ */
+function lastPassBudgetMs() {
+  return SLOT_MS_PER_COMPONENT - SWITCH_MS_PER_COMPONENT;
+}
+
+// appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'waiting'|'switching', startsAt,
+//   readyAt, half, gap, alone, inPlace, retryAt, attempts, failedSwitches }; times in ms since the
+//   epoch, gap in ms.
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
 const timers = new Map();
@@ -172,6 +183,12 @@ async function prepare(appName, update) {
     fluxEventBus.publish('update:settled', { name: appName, hash: update.hash, kind: outcome.kind });
     return;
   }
+  // A volume it shrinks is being copied: prepared again once the copy is ready or gives way.
+  if (outcome.kind === 'copying') {
+    updates.set(appName, { ...update, state: 'copying' });
+    fluxEventBus.publish('update:copying', { name: appName, hash: update.hash });
+    return;
+  }
   if (outcome.kind === 'ready') {
     let place;
     let startsAt;
@@ -193,6 +210,7 @@ async function prepare(appName, update) {
         alone: place.alone,
         gap: SLOT_MS_PER_COMPONENT * Math.max(1, outcome.changed),
         gApp: outcome.gApp,
+        inPlace: Boolean(outcome.inPlace),
         attempts: 0,
       };
       ready.switchAt = switchTime(ready, ready.readyAt);
@@ -357,6 +375,17 @@ async function evaluateAll() {
 }
 
 /**
+ * A copy of a volume an app's update shrinks became ready, or gave way to a shrink in place: the
+ * update is prepared again.
+ * @param {string} appName
+ */
+function copySettled(appName) {
+  const held = updates.get(appName);
+  if (held?.state !== 'copying') return;
+  prepare(appName, held).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
+}
+
+/**
  * A block processed at the tip: asks again for each update whose retry is due, and evaluates
  * again each app that could not be.
  * @param {number} height
@@ -377,6 +406,8 @@ module.exports = {
   evaluate,
   evaluateAll,
   onBlock,
+  copySettled,
+  lastPassBudgetMs,
   switchTime,
   SLOT_MS_PER_COMPONENT,
   // For tests.

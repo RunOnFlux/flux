@@ -4,8 +4,9 @@
 // update, so a restart at any point finds it.
 //
 // A volume that is to grow is tried again while the app runs, after 1, 2, 4 ... blocks, at most
-// MAX_RETRY_BLOCKS. One that is to shrink has to be in use by nothing, so it waits until the app's
-// containers that mount it are down for something else (settleWhileDown).
+// MAX_RETRY_BLOCKS. One that is to shrink is shrunk by the method its update prepared
+// (shrinkCopies): its copy put in place, or in place; one owed a shrink otherwise is shrunk when its
+// containers are down for something else and a copy of it is ready.
 const config = require('config');
 const log = require('../../lib/log');
 const dbHelper = require('../dbHelper');
@@ -17,6 +18,9 @@ const operationRegistry = require('../utils/operationRegistry');
 const volumeService = require('../utils/volumeService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const volumeExecutor = require('../appSystem/volumeExecutor');
+const syncthingService = require('../syncthingService');
+const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
+const shrinkCopies = require('./shrinkCopies');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const { localAppsInformation } = require('../utils/appConstants');
 
@@ -75,9 +79,58 @@ async function settle(appId, hdd) {
 }
 
 /**
- * Shrinks the volumes that are owed it and that only containers now down mount. Called with an app's
- * containers taken down for a reason of their own, before they are made again. A volume that a file
- * operation is using, or that still does not shrink, is left owed.
+ * Pauses a volume's syncthing folder, when it has one that is not paused already. Answers what
+ * resumes it, or null when syncthing cannot be asked or refuses, so nothing may write to the
+ * volume unseen.
+ * @param {string} appId
+ * @returns {Promise<(function(): Promise<void>)|null>}
+ */
+async function pauseFolder(appId) {
+  const folders = await syncthingService.getConfigFolders().catch((error) => {
+    log.error(`volumeResizes - syncthing could not be asked about ${appId}: ${error.message}`);
+    return null;
+  });
+  if (folders === null) return null;
+  const folder = folders.find((candidate) => candidate.id === appId);
+  if (!folder || folder.paused) return async () => {};
+  const response = await syncthingFolderWrites.patchFolder(appId, { paused: true }).catch((error) => ({ status: 'error', data: { message: error.message } }));
+  if (response?.status !== 'success') {
+    log.error(`volumeResizes - the syncthing folder of ${appId} could not be paused: ${response?.data?.message}`);
+    return null;
+  }
+  return async () => {
+    const resumed = await syncthingFolderWrites.patchFolder(appId, { paused: false }).catch((error) => ({ status: 'error', data: { message: error.message } }));
+    if (resumed?.status !== 'success') log.error(`volumeResizes - the syncthing folder of ${appId} could not be resumed: ${resumed?.data?.message}`);
+  };
+}
+
+/**
+ * Shrinks a volume an update shrinks, with every container that mounts it down, by the method the
+ * update prepared: its copy put in place, its syncthing folder paused across the last pass and the
+ * swap; or in place. Otherwise it keeps its size, owed.
+ * @param {string} appId
+ * @param {number} hdd
+ * @returns {Promise<void>}
+ */
+async function shrink(appId, hdd) {
+  const method = shrinkCopies.methodFor(appId);
+  if (method === 'inPlace') {
+    await settle(appId, hdd);
+    return;
+  }
+  if (method !== 'copy') return;
+  const resume = await pauseFolder(appId);
+  if (!resume) return;
+  try {
+    if (await shrinkCopies.swap(appId)) await settled(dockerService.getBaseAppName(appId), hdd);
+  } finally {
+    await resume();
+  }
+}
+
+/**
+ * Puts in place the ready copies of volumes owed a shrink that only containers now down mount.
+ * Called with an app's containers taken down for a reason of their own, before they are made again.
  * @param {object} appSpecs the app's specification
  * @param {string[]} [down] the names of the components that are down, every one by default
  * @returns {Promise<void>}
@@ -94,16 +147,15 @@ async function settleWhileDown(appSpecs, down = null) {
   };
   for (const [index, component] of components.entries()) {
     const appId = dockerService.getAppIdentifier(appSpecs.version >= 4 ? `${component.name}_${appSpecs.name}` : appSpecs.name);
-    if (isDown(component) && components.every((other) => isDown(other) || !mounts(other, index))) {
+    if (isDown(component) && components.every((other) => isDown(other) || !mounts(other, index)) && shrinkCopies.methodFor(appId) === 'copy') {
       try {
         // eslint-disable-next-line no-await-in-loop
         const hdd = await appsRuntimeState.getResizeOwed(appId);
-        // eslint-disable-next-line no-await-in-loop
-        if (hdd && await volumeService.wouldShrink(appId, hdd) && (await volumeService.checkResize(appId, hdd)).fits) {
+        if (hdd) {
           const release = volumeExecutor.reserveVolume(appId);
           try {
             // eslint-disable-next-line no-await-in-loop
-            if (release) await settle(appId, hdd);
+            if (release) await shrink(appId, hdd);
           } finally {
             release?.();
           }
@@ -183,6 +235,7 @@ async function onBlock(height) {
 module.exports = {
   owe,
   settle,
+  shrink,
   settleWhileDown,
   onBlock,
   clearForTests: () => {

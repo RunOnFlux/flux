@@ -21,6 +21,8 @@ const appInstaller = require('./appLifecycle/appInstaller');
 const installedSpecRecord = require('./appLifecycle/installedSpecRecord');
 const updateRollout = require('./appLifecycle/updateRollout');
 const volumeResizes = require('./appLifecycle/volumeResizes');
+const shrinkCopies = require('./appLifecycle/shrinkCopies');
+const volumeService = require('./utils/volumeService');
 const registryManager = require('./appDatabase/registryManager');
 const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
@@ -692,6 +694,8 @@ async function startFluxFunctions() {
     appInstaller.setOnInstalled((appName) => updateRollout.evaluate(appName));
     explorerService.getBlockEmitter().on('blocksProcessed', (height) => updateRollout.onBlock(height));
     explorerService.getBlockEmitter().on('blocksProcessed', (height) => volumeResizes.onBlock(height));
+    shrinkCopies.configure({ lastPassBudgetMs: updateRollout.lastPassBudgetMs, settled: updateRollout.copySettled });
+    explorerService.getBlockEmitter().on('blocksProcessed', () => shrinkCopies.onBlock());
     globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll())
       .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
@@ -795,6 +799,11 @@ async function startFluxFunctions() {
     log.info('Reclaiming interrupted file operations...');
     await fileOperationRecovery.recoverInterruptedFileOperations().catch((error) => {
       log.error(`File operation recovery error: ${error.message}`);
+    });
+    // A shrink's copy is made by a job held in memory, so any found now was left by one that
+    // stopped.
+    await volumeService.removeShrinkLeftovers().catch((error) => {
+      log.error(`Shrink copy recovery error: ${error.message}`);
     });
 
     // At boot, before anything installs: an app network is created per app and

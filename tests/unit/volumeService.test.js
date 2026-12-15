@@ -123,10 +123,13 @@ describe('volumeService tests', () => {
 
       await volumeService.removeUnfinishedVolume('fluxdb_app');
 
-      const removed = callsFor('rm').flatMap((c) => c.args[1].params).filter((param) => param !== '-rf');
+      const build = callsFor('rm').find((c) => c.args[1].params[0] === '-rf').args[1].params.slice(1);
       const expected = [APP_VOLUMES, LEGACY_APP_VOLUMES, '/dat'].flatMap((dir) => [
         `${dir}/fluxdb_appFLUXFSVOL.partial`, `${dir}/fluxdb_appFLUXFSVOL.contents`]);
-      expect(removed).to.have.members(expected);
+      expect(build).to.have.members(expected);
+      // and a shrink's copy, never the image
+      const copies = callsFor('rm').find((c) => c.args[1].params[0] === '-f').args[1].params.slice(1);
+      expect(copies).to.have.members([APP_VOLUMES, LEGACY_APP_VOLUMES, '/dat'].map((dir) => `${dir}/fluxdb_appFLUXFSVOL.shrink`));
     });
 
     it('still clears the appvolumes locations when the mount table cannot be read', async () => {
