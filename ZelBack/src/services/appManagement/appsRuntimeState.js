@@ -783,8 +783,33 @@ async function remove(rawIdentifier) {
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null,
+    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null,
   });
+}
+
+/**
+ * Records the filesystem UUID of the smaller image a shrink is about to rename over the
+ * component's image, before the rename. Until the new image is recorded, the UUID the image
+ * file carries says which of the two it is (volumeService.resolveShrinkIntent).
+ *
+ * Rejects when the record cannot be written: the rename must not happen without it.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string|null} fsUuid
+ */
+async function setShrinkIntent(identifier, fsUuid) {
+  await setFields(identifier, { shrinkIntent: fsUuid });
+}
+
+/**
+ * The UUID a shrink was renaming over the component's image (setShrinkIntent), or null.
+ * Rejects when the record cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<string|null>}
+ */
+async function getShrinkIntent(rawIdentifier) {
+  return (await getState(rawIdentifier))?.shrinkIntent ?? null;
 }
 
 /**
@@ -1051,6 +1076,8 @@ module.exports = {
   recordStopRequested,
   stopRequestedSince,
   setVolumeImage,
+  setShrinkIntent,
+  getShrinkIntent,
   setVolumeImageRemovedByFluxOs,
   setVolumeOwed,
   setResizeOwed,
