@@ -13,6 +13,17 @@ const READ = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NO
 // An application goes on changing its volume while it is read.
 const CHANGED = ['ENOENT', 'ENOTDIR', 'ELOOP', 'EINVAL'];
 
+// The zip writer reads a backslash as a separator and a leading `word:` as a
+// Windows drive, and rewrites the name.
+const REWRITTEN = /^\w+:|\\/;
+
+/** Whether the zip holds a name as it is. One it would rewrite is logged. */
+function heldAsNamed(name, file) {
+  if (!REWRITTEN.test(name)) return true;
+  log.warn(`Folder zip leaves out ${file}: the zip would hold it under another name`);
+  return false;
+}
+
 /** What a read of one entry gives, or null when the entry is no longer there. */
 async function unlessChanged(read) {
   try {
@@ -36,8 +47,9 @@ async function* entriesUnder(folder, entries, prefix, keep) {
   for (const entry of entries) {
     const file = Buffer.concat([folder, Buffer.from('/'), entry.name]);
     const name = `${prefix}${entry.name}`;
+    const kept = keep(name) && heldAsNamed(name, file);
     // eslint-disable-next-line no-await-in-loop
-    const stats = keep(name) ? await unlessChanged(fs.lstat(file)) : null;
+    const stats = kept ? await unlessChanged(fs.lstat(file)) : null;
     if (stats) yield { file, name, stats };
     if (stats?.isDirectory()) {
       // eslint-disable-next-line no-await-in-loop
@@ -55,7 +67,8 @@ function list(folder) {
  * A zip of what a folder holds, as a stream. It holds one file open at a time,
  * and none once it is destroyed. A folder that is not there gives an empty zip. It ends in an error when something in the
  * folder cannot be read. An entry that goes while the folder is read is left
- * out, and so is one that is not a file, a directory or a link, which is logged.
+ * out, and so is one that is not a file, a directory or a link, or whose name
+ * the zip would change, and everything under it; these are logged.
  * @param {string} folder
  * @param {(name: string) => boolean} [keep] given a name inside the zip.
  * @returns {import('node:stream').Readable}

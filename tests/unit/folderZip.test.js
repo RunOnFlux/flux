@@ -109,6 +109,22 @@ describe('folderZip tests', () => {
     sinon.assert.calledOnceWithMatch(warn, 'between: not a file, a directory or a link');
   });
 
+  it('leaves out an entry whose name the zip would change, and everything under it', async () => {
+    sinon.stub(log, 'warn');
+    await put('ab:');
+    await put('c:x', 'not x');
+    await put('x');
+    await put('d:/inner');
+    await put('a\\b');
+    await put('e\\..\\..\\f');
+    await put('sub/g:');
+
+    const found = await zipped();
+
+    expect(found).to.have.all.keys('x', 'sub/', 'sub/g:');
+    expect(found.x.text).to.equal('x');
+  });
+
   it('holds a file whose name is not UTF-8', async function () {
     const name = Buffer.concat([Buffer.from(`${dir}/a`), Buffer.from([0xff]), Buffer.from('b')]);
     try {
