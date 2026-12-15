@@ -34,9 +34,9 @@ describe('session revocations', () => {
     const line = buildGrantRevocation({ network: config.network, fluxid: wallet.address, now });
     return { line, sig: signLine(line, signer) };
   };
-  const delegationRevocation = (expires = Date.now() + 86_400_000) => {
+  const delegationRevocation = (expires = Date.now() + 86_400_000, issued = Date.now()) => {
     const line = buildDelegationRevocation({
-      network: config.network, fluxid: owner.address, id: newNonce(), expires,
+      network: config.network, fluxid: owner.address, id: newNonce(), expires, now: issued,
     });
     return { line, sig: signLine(line, owner) };
   };
@@ -56,7 +56,7 @@ describe('session revocations', () => {
       const signed = delegationRevocation();
       const { fields } = parseLine(signed.line, DELEGATION_REVOKE_LINE);
       expect(await sessionRevocations.recordRevocation(signed)).to.deep.equal({ outcome: 'recorded' });
-      sinon.assert.calledOnceWithExactly(sessionStores.recordDelegationRevocation, owner.address, fields.id, fields.expires, signed);
+      sinon.assert.calledOnceWithExactly(sessionStores.recordDelegationRevocation, owner.address, fields.id, fields.expires, fields.issued, signed);
     });
 
     it('refuses a grant cutoff older than the longest a grant lasts, and records nothing', async () => {
@@ -72,6 +72,29 @@ describe('session revocations', () => {
       const ended = delegationRevocation(Date.now() - 1000);
       expect(await sessionRevocations.recordRevocation(ended)).to.deep.equal({ outcome: 'refused', message: 'The delegation has already expired' });
       sinon.assert.notCalled(sessionStores.recordDelegationRevocation);
+    });
+
+    it('refuses a delegation revocation posted to it dated past the session window, and takes one from a peer', async () => {
+      const old = delegationRevocation(Date.now() + 86_400_000, Date.now() - SESSION_LIMITS.window - 60_000);
+      expect((await sessionRevocations.recordRevocation(old)).outcome).to.equal('refused');
+      expect(await sessionRevocations.recordRevocation(old, { via: 'gossip' })).to.deep.equal({ outcome: 'recorded' });
+      expect(await sessionRevocations.recordRevocation(old, { via: 'sync' })).to.deep.equal({ outcome: 'recorded' });
+    });
+
+    it('tells what it is set to of a delegation revocation it records, with the owner, id and date', async () => {
+      const revoked = sinon.stub().resolves();
+      sessionRevocations.setOnDelegationRevoked(revoked);
+      try {
+        const signed = delegationRevocation();
+        const { fields } = parseLine(signed.line, DELEGATION_REVOKE_LINE);
+        await sessionRevocations.recordRevocation(signed);
+        sinon.assert.calledOnceWithExactly(revoked, owner.address, fields.id, fields.issued);
+        sessionStores.recordDelegationRevocation.resolves(false);
+        await sessionRevocations.recordRevocation(signed);
+        sinon.assert.calledOnce(revoked);
+      } finally {
+        sessionRevocations.setOnDelegationRevoked(null);
+      }
     });
 
     it('answers held for a revocation this node already holds', async () => {

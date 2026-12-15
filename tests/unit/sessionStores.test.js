@@ -68,8 +68,8 @@ describe('session grant stores', () => {
 
   it('records a delegation revocation once and answers it until it expires', async () => {
     expect(await sessionStores.isDelegationRevoked('O', 'D')).to.equal(false);
-    expect(await sessionStores.recordDelegationRevocation('O', 'D', 5000, signed('revoke D'))).to.equal(true);
-    expect(await sessionStores.recordDelegationRevocation('O', 'D', 5000, signed('revoke D'))).to.equal(false);
+    expect(await sessionStores.recordDelegationRevocation('O', 'D', 5000, 1000, signed('revoke D'))).to.equal(true);
+    expect(await sessionStores.recordDelegationRevocation('O', 'D', 5000, 1000, signed('revoke D'))).to.equal(false);
     expect(await sessionStores.isDelegationRevoked('O', 'D')).to.equal(true);
     expect(await sessionStores.isDelegationRevoked('O', 'E')).to.equal(false);
     const row = await revocations().findOne({ _id: 'delegation O D' });
@@ -77,9 +77,18 @@ describe('session grant stores', () => {
     expect(row.line).to.equal('revoke D');
   });
 
+  it('keeps the earliest revocation of a delegation, whatever order they arrive in, and answers its date', async () => {
+    expect(await sessionStores.delegationRevokedAt('O', 'D')).to.equal(null);
+    expect(await sessionStores.recordDelegationRevocation('O', 'D', 9000, 3000, signed('at 3000'))).to.equal(true);
+    expect(await sessionStores.recordDelegationRevocation('O', 'D', 9000, 2000, signed('at 2000'))).to.equal(true);
+    expect(await sessionStores.recordDelegationRevocation('O', 'D', 9000, 2500, signed('at 2500'))).to.equal(false);
+    expect(await sessionStores.delegationRevokedAt('O', 'D')).to.equal(2000);
+    expect((await revocations().findOne({ _id: 'delegation O D' })).line).to.equal('at 2000');
+  });
+
   it('keeps a Flux ID\'s grant cutoff and a delegation of the same name apart', async () => {
     await sessionStores.recordGrantRevocation('O', 2000, signed('grant O'));
-    await sessionStores.recordDelegationRevocation('O', 'D', 5000, signed('delegation O D'));
+    await sessionStores.recordDelegationRevocation('O', 'D', 5000, 1000, signed('delegation O D'));
     expect(await sessionStores.revocationCutoff('O')).to.equal(2000);
     expect(await sessionStores.isDelegationRevoked('O', 'D')).to.equal(true);
   });

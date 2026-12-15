@@ -4,6 +4,7 @@ const config = require('config');
 const {
   buildAppInstruction, buildDelegation, p2pkhAddressOf, signLine,
 } = require('@runonflux/flux-spec-crypto');
+const { SESSION_LIMITS } = require('@runonflux/flux-spec');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const sessionAuth = require('../../ZelBack/src/services/sessionGrants/sessionAuth');
@@ -33,11 +34,11 @@ describe('app instructions', () => {
     });
     return { line, sig: signLine(line, signer) };
   };
-  const delegated = () => {
+  const delegated = (date = Date.now() - 1000) => {
     const { line } = buildDelegation({
-      network: config.network, fluxid: owner.address, to: delegate.address, app: 'myapp', scopes: ['control'], lifetimeMs: 86_400_000,
+      network: config.network, fluxid: owner.address, to: delegate.address, app: 'myapp', scopes: ['control'], lifetimeMs: 86_400_000, now: Date.now() - 3_600_000,
     });
-    return { ...instruction({ signer: delegate }), delegation: line, 'delegation-sig': signLine(line, owner) };
+    return { ...instruction({ signer: delegate, date }), delegation: line, 'delegation-sig': signLine(line, owner) };
   };
 
   beforeEach(() => {
@@ -46,6 +47,7 @@ describe('app instructions', () => {
     sinon.stub(sessionLog, 'logStart').resolves(0);
     sinon.stub(globalState, 'isSyncStreamComplete').returns(true);
     sinon.stub(sessionStores, 'isDelegationRevoked').resolves(false);
+    sinon.stub(sessionStores, 'delegationRevokedAt').resolves(null);
     sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
     sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async (_db, _collection, query) => (
       Object.values(registry).find(({ name }) => query.name.test(name)) ?? null));
@@ -135,10 +137,24 @@ describe('app instructions', () => {
       sinon.assert.notCalled(appInstructionStore.recordInstruction);
     });
 
-    it('refuses a revoked delegate\'s instruction', async () => {
-      sessionStores.isDelegationRevoked.resolves(true);
-      expect((await appInstructions.recordInstruction(delegated())).outcome).to.equal('refused');
+    it('refuses a delegate\'s instruction dated the revocation grace after its delegation was revoked', async () => {
+      const date = Date.now() - 1000;
+      sessionStores.delegationRevokedAt.resolves(date - SESSION_LIMITS.revocationGrace);
+      expect((await appInstructions.recordInstruction(delegated(date))).outcome).to.equal('refused');
       sinon.assert.notCalled(appInstructionStore.recordInstruction);
+    });
+
+    it('records a delegate\'s instruction dated within the revocation grace after its delegation was revoked', async () => {
+      const date = Date.now() - 1000;
+      sessionStores.delegationRevokedAt.resolves(date - SESSION_LIMITS.revocationGrace + 1);
+      expect(await appInstructions.recordInstruction(delegated(date))).to.deep.equal({ outcome: 'recorded' });
+    });
+
+    it('refuses a delegate\'s instruction posted to it dated past the session window, and takes it from a peer', async () => {
+      const old = delegated(Date.now() - SESSION_LIMITS.window - 60_000);
+      expect((await appInstructions.recordInstruction(old, { posted: true })).outcome).to.equal('refused');
+      sinon.assert.notCalled(appInstructionStore.recordInstruction);
+      expect(await appInstructions.recordInstruction(old)).to.deep.equal({ outcome: 'recorded' });
     });
 
     it('refuses a body that is not a line and signature, or carries a delegation without its signature', async () => {

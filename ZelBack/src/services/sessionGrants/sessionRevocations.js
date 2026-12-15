@@ -23,6 +23,19 @@ const globalState = require('../utils/globalState');
 
 const GOSSIP_TYPE = 'fluxsessionrevoke';
 
+// Called with a delegation's owner, id and the date it was revoked, ms, each time a
+// revocation of it becomes the one this node holds.
+let onDelegationRevoked = null;
+
+/**
+ * Set what is called when a delegation revocation is recorded.
+ * @param {function(string, string, number): (void|Promise<void>)} callback
+ * @returns {void}
+ */
+function setOnDelegationRevoked(callback) {
+  onDelegationRevoked = callback;
+}
+
 /**
  * Verify a revocation and record it.
  *
@@ -31,7 +44,9 @@ const GOSSIP_TYPE = 'fluxsessionrevoke';
  * that has expired. A row ends when its revocation stops mattering, so a refused
  * one is never recorded again after its row is gone, nor relayed again.
  * @param {{line: string, sig: string}} signed
- * @param {{via?: 'route'|'gossip'|'sync'}} [options] - how it reached this node
+ * @param {{via?: 'route'|'gossip'|'sync'}} [options] - how it reached this node: one
+ *   posted to it is dated within the session window of its clock; one a peer gossips
+ *   or serves from its log is judged by its own dates
  * @returns {Promise<{outcome: 'recorded'|'held'}|{outcome: 'refused', message: string}>}
  *   `recorded` when it is new to this node and is relayed, `held` when this node
  *   already holds it or a later cutoff
@@ -40,7 +55,7 @@ async function recordRevocation(signed, { via = 'route' } = {}) {
   const { line, sig } = signed ?? {};
   if (typeof line !== 'string' || typeof sig !== 'string') return { outcome: 'refused', message: 'A revocation is a line and its signature' };
   if (await sessionLog.logStart() === null) return { outcome: 'refused', message: 'The session log has not started on this network' };
-  const options = { network: config.network, now: Date.now() };
+  const options = { network: config.network, now: Date.now(), catchingUp: via !== 'route' };
   if (line.startsWith(`${GRANT_REVOKE_LINE} `)) {
     const result = await verifyGrantRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
@@ -58,9 +73,10 @@ async function recordRevocation(signed, { via = 'route' } = {}) {
     const result = await verifyDelegationRevocation(line, sig, options);
     if (!result.ok) return { outcome: 'refused', message: result.message };
     if (result.expires <= options.now) return { outcome: 'refused', message: 'The delegation has already expired' };
-    const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, { line, sig });
+    const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, result.issued, { line, sig });
     if (recorded) {
       sessionSockets.closeRevokedDelegation(result.owner, result.id);
+      if (onDelegationRevoked) await onDelegationRevoked(result.owner, result.id, result.issued);
       fluxEventBus.publish('session:revocationRecorded', { line, via });
     }
     return { outcome: recorded ? 'recorded' : 'held' };
@@ -128,6 +144,7 @@ async function getGrantRevocation(req, res) {
 }
 
 module.exports = {
+  setOnDelegationRevoked,
   GOSSIP_TYPE,
   getGrantRevocation,
   postRevocation,
