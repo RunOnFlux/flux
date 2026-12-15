@@ -1,15 +1,15 @@
 // weight: heavy
 /*
- * A holder that has no room to copy a volume its update shrinks shrinks it in place, down for
- * as long as that takes, and goes only once another holder announces the new version; the
- * lowest-ranked holder goes first, once both halves' first slots are over. So while one holder
- * is down shrinking in place, the other is not down.
+ * A holder that has no room to copy a volume its update shrinks shrinks it in place, down for as
+ * long as that takes. It goes in a shrink turn of its own, once the app's other holders answer
+ * that none is switching, shrinking or down and one runs the app; a holder that finds another
+ * down shrinking tries again in its next turn. So while one holder is down shrinking in place,
+ * the other is not down.
  *
  * Two holders, each with an app disk of its own (appDiskGib) filled until less is free than the
  * volume's data plus the system reserve: neither can copy, both shrink in place. Each holder's
- * in-place shrink is held at its checkpoint, so the first is kept down for as long as the case
- * needs: two whole cycles of both halves' slots pass while it is, and the second must not switch
- * in any of them.
+ * in-place shrink is held at its checkpoint, so the first is kept down until the second has asked
+ * in a turn of its own and been told the first is down shrinking.
  */
 import {
   describe, it, before, after, afterEach,
@@ -25,7 +25,7 @@ import {
   appDiskFree, fillAppDisk, folderVolumeImage, folderVolumeRoot,
 } from '../framework/volume-fixture.js';
 import {
-  ROLLOUT_BLOCK_MS, SLOT_MS_PER_COMPONENT, rolloutComponent, installForRollout, markEvents, appEvents, untilUpdated,
+  ROLLOUT_BLOCK_MS, rolloutComponent, installForRollout, markEvents, appEvents, untilUpdated,
 } from '../framework/update-rollout.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -120,23 +120,24 @@ describe('a shrink with no room for a copy', function () {
     await mineUntil(() => HOLDERS.some((i) => held(i, mark)), 'a holder is down shrinking in place');
     const first = HOLDERS.find((i) => held(i, mark));
     const second = HOLDERS.find((i) => i !== first);
-    const ready = appEvents(env, first, 'update:ready', appName, mark)[0];
-    const firstAt = appEvents(env, first, 'update:switching', appName, mark)[0].at;
-    expect(firstAt, 'the first goes once both halves\' first slots are over').to.be.at.least(ready.startsAt + 2 * ready.gap);
+    // One holder's answer, by its address (a location row carries the node's own port).
+    const answerOf = (answers, i) => answers.find((a) => a.ip === env.clients[i].ip || a.ip.startsWith(`${env.clients[i].ip}:`));
+    const [wentAsked] = appEvents(env, first, 'update:asked', appName, mark).filter((d) => d.go);
+    expect(wentAsked, 'the first asked before it went').to.include({ doing: 'shrinking' });
+    expect(answerOf(wentAsked.answers, second), 'the second answered that it runs the app with nothing under way')
+      .to.include({ doing: null, down: false, unanswered: false });
 
-    // Two whole cycles of both halves' slots, with the first held down.
-    const until = Date.now() + 4 * SLOT_MS_PER_COMPONENT + 2 * ROLLOUT_BLOCK_MS;
-    await mineUntil(() => Date.now() >= until, 'two cycles pass with the first down', 4 * SLOT_MS_PER_COMPONENT + 60000);
+    // The first stays down until the second has asked in a turn of its own.
+    const refused = () => appEvents(env, second, 'update:asked', appName, mark).filter((d) => !d.go);
+    await mineUntil(() => refused().length > 0, 'the second asks while the first is down');
+    expect(answerOf(refused()[0].answers, first), 'the first answered that it is down shrinking')
+      .to.include({ doing: 'shrinking', down: true, unanswered: false });
     expect(await running(first), 'canary: the first is still down').to.equal(false);
     expect(appEvents(env, second, 'update:switching', appName, mark), 'the second switched while the first was down').to.have.length(0);
-    expect(appEvents(env, second, 'update:held', appName, mark), 'the second waits for another holder').to.have.length.above(0);
     expect(await running(second)).to.equal(true);
 
     await env.clients[first].releaseCheckpoint('shrink:inPlace', folderId);
-    await mineUntil(() => held(second, mark), 'the second goes once the first announces the new version');
-    const announced = env.clients[first].getEventBuffer()
-      .find((e) => e.id > mark[first] && e.event === 'update:switchAnnounced' && e.data?.name === appName);
-    expect(announced, 'the first announced the new version before the second went').to.not.equal(undefined);
+    await mineUntil(() => held(second, mark), 'the second goes once the first is back');
     expect(await running(first), 'the first is back while the second is down').to.equal(true);
     await env.clients[second].releaseCheckpoint('shrink:inPlace', folderId);
 
