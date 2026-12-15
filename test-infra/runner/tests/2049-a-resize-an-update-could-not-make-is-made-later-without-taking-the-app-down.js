@@ -69,7 +69,11 @@ describe('a resize an update could not make', function () {
   const events = (name, afterId) => client().getEventBuffer()
     .filter((e) => e.id > afterId && e.event === name && e.data.identifier === identifier).map((e) => e.data);
 
-  const resizeWaitsFor = (afterId) => events('volume:resizeFailed', afterId).at(-1)?.retryAt;
+  // The block the node will try the resize at next: after a failure, or after being refused
+  // while another operation held the app.
+  const resizeWaitsFor = (afterId) => client().getEventBuffer()
+    .filter((e) => e.id > afterId && ['volume:resizeFailed', 'volume:resizeDeferred'].includes(e.event) && e.data.identifier === identifier)
+    .at(-1)?.data.retryAt;
 
   async function update(mutate) {
     const updated = await buildSeedableUpdate(app, (spec) => mutate(spec.compose[0]));
