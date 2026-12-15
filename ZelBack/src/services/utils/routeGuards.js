@@ -7,6 +7,7 @@ const messageHelper = require('../messageHelper');
 const dbHelper = require('../dbHelper');
 const networkStateService = require('../networkStateService');
 const globalState = require('./globalState');
+const TTLCache = require('@isaacs/ttlcache');
 const { AsyncLock } = require('./asyncLock');
 const { resolveClientIp } = require('./ingressCapture');
 const { callerAddress } = require('./apiSocket');
@@ -432,6 +433,36 @@ function limitConcurrent(maxConcurrent, busyMessage, { limited = everyRequest, p
   };
 }
 
+// The callers a rate limit remembers at once. Past it, the caller whose window
+// ends soonest is forgotten first.
+const RATE_LIMIT_CALLERS = 10000;
+
+/**
+ * Admit at most `limit` of a route's requests from one caller address in each
+ * window of `windowMs`, the address read as resolveClientIp reads it, and answer
+ * any more 429 with a Retry-After for what is left of that caller's window. A
+ * caller's window starts at its first request.
+ * @param {number} limit
+ * @param {number} windowMs
+ * @param {string} message what a caller turned away is told
+ * @returns {Function} express middleware
+ */
+function limitRate(limit, windowMs, message) {
+  const counts = new TTLCache({ max: RATE_LIMIT_CALLERS, ttl: windowMs });
+
+  // Named for what the route table shows, as limitConcurrent is.
+  return function limitRate(req, res, next) {
+    const { ip: caller } = resolveClientIp(callerAddress(req), req.headers);
+    const count = counts.get(caller) ?? 0;
+    if (count >= limit) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(counts.getRemainingTTL(caller) / 1000))));
+      return res.status(429).json(messageHelper.createErrorMessage(message, 'TooManyRequests', 429));
+    }
+    counts.set(caller, count + 1, { noUpdateTTL: count > 0 });
+    return next();
+  };
+}
+
 /**
  * Hand a route handler's promise to express.
  *
@@ -547,6 +578,7 @@ module.exports = {
   cache,
   isDaemonUnavailable,
   limitConcurrent,
+  limitRate,
   rejectQueryParameters,
   requireBootSettled,
   requireDatabase,

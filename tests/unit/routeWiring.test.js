@@ -417,6 +417,14 @@ describe('route wiring', () => {
     });
   });
 
+  describe('a revocation anyone may post', () => {
+    it('POST /session/revoke is limited per caller', () => {
+      const route = table.find((entry) => entry.path === '/session/revoke' && entry.method === 'post');
+      expect(route, '/session/revoke is not registered as a POST').to.not.equal(undefined);
+      expect(route.chain.map((fn) => fn && fn.name)).to.include('limitRate');
+    });
+  });
+
   // Anyone may ask for the permanent message log, and it is the largest answer a
   // node gives. Asserted through each route's own chain, with a handler that holds
   // every request it takes open, so the limit is the one the route is wired to.

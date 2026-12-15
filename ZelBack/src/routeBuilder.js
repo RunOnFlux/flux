@@ -2,6 +2,7 @@ const {
   asyncRoute,
   cache,
   limitConcurrent,
+  limitRate,
   rejectQueryParameters,
   requireInstallErrorsReady,
   requireInstallingLocationsReady,
@@ -115,6 +116,9 @@ const LIMITS = Object.freeze({
   // Each message log being served keeps a processor core compressing it for its whole transfer. One
   // caller is served one log at a time, so one caller cannot hold every place.
   permanentMessageLog: limitConcurrent(4, 'This node is already serving as many message logs as it allows', { perCaller: 1 }),
+  // A revocation any key can sign is stored and sent to every node, so one caller
+  // posts a few a minute.
+  sessionRevocation: limitRate(5, 60 * 1000, 'This address has posted as many revocations as a node takes in a minute'),
 });
 
 /**

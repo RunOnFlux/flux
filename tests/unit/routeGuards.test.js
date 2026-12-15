@@ -22,6 +22,7 @@ const {
   cache,
   isDaemonUnavailable,
   limitConcurrent,
+  limitRate,
   rejectQueryParameters,
   requireBootSettled,
   requireDatabase,
@@ -1023,6 +1024,59 @@ describe('routeGuards', () => {
     it('stands ahead of every route the API serves', () => {
       const { FluxServer } = require('../../ZelBack/src/lib/fluxServer');
       expect(FluxServer.defaultMiddlewares).to.include(requireDatabaseFirst);
+    });
+  });
+
+  describe('limitRate', () => {
+    let clock;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    /** Calls the limit as express would, from `ip`; resolves to the status, or 'next' when it passed. */
+    function call(limit, ip) {
+      const res = {
+        headers: {},
+        statusCode: null,
+        setHeader(name, value) { this.headers[name] = value; },
+        status(code) { this.statusCode = code; return this; },
+        json(body) { this.body = body; return this; },
+      };
+      let passed = false;
+      limit({ ip, socket: { remoteAddress: ip }, headers: {} }, res, () => { passed = true; });
+      return passed ? 'next' : res;
+    }
+
+    it('admits as many requests from one address as the limit allows in a window, and answers the next 429', () => {
+      const limit = limitRate(3, 60000, 'Too many');
+      expect([1, 2, 3].map(() => call(limit, '203.0.113.1'))).to.deep.equal(['next', 'next', 'next']);
+      const refused = call(limit, '203.0.113.1');
+      expect(refused.statusCode).to.equal(429);
+      expect(refused.body.data.message).to.equal('Too many');
+      expect(refused.headers['Retry-After']).to.equal('60');
+    });
+
+    it('counts each address alone', () => {
+      const limit = limitRate(1, 60000, 'Too many');
+      expect(call(limit, '203.0.113.1')).to.equal('next');
+      expect(call(limit, '203.0.113.2')).to.equal('next');
+      expect(call(limit, '203.0.113.1').statusCode).to.equal(429);
+    });
+
+    it('admits an address again once the window that started with its first request has passed', () => {
+      const limit = limitRate(1, 60000, 'Too many');
+      expect(call(limit, '203.0.113.1')).to.equal('next');
+      clock.tick(30000);
+      const refused = call(limit, '203.0.113.1');
+      expect(refused.statusCode, 'a refused request restarted the window').to.equal(429);
+      expect(refused.headers['Retry-After']).to.equal('30');
+      clock.tick(30001);
+      expect(call(limit, '203.0.113.1')).to.equal('next');
     });
   });
 

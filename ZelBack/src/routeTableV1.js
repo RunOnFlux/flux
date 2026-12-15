@@ -553,7 +553,7 @@ module.exports = [
   { method: 'post', path: '/id/verifylogin', form: true, auth: ANYONE, module: idService, fn: 'verifyLogin' },
   { method: 'post', path: '/id/providesign', form: true, bodyLimit: SPEC_BODY_LIMIT, auth: ANYONE, module: idService, fn: 'provideSign' },
   { method: 'post', path: '/id/checkprivilege', form: true, auth: REPORTS_PRIVILEGE, module: idService, fn: 'checkLoggedUser' },
-  { method: 'post', path: '/session/revoke', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
+  { method: 'post', path: '/session/revoke', limit: 'sessionRevocation', auth: ANYONE, module: sessionRevocations, fn: 'postRevocation' },
   { method: 'post', path: '/apps/instruction', guards: ['requireRegistryReady'], auth: ANYONE, module: appInstructions, fn: 'postInstruction' },
   { method: 'get', path: '/apps/instructions/:appname', guards: ['requireRegistryReady', 'requireInstructionsReady'], auth: ANYONE, module: appInstructions, fn: 'getInstructions' },
   { method: 'get', path: '/session/revocation/:fluxid', auth: ANYONE, module: sessionRevocations, fn: 'getGrantRevocation' },
