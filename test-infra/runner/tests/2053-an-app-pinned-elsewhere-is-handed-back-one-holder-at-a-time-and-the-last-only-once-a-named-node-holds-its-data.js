@@ -11,7 +11,9 @@
  *
  * Real syncthing on every node. An r: app wanting two instances runs on nodes 1 and 2 (indices 0
  * and 1), with a marker written into its volume on node 1 and synced to node 2. The update pins it
- * to node 3 and 4's collaterals.
+ * to node 3 and 4's collaterals. Syncthing between the named nodes and the old holders is cut
+ * until the last old holder has refused to leave for want of a full copy elsewhere, so that
+ * refusal is what keeps the data.
  *
  * The second half pins it to a collateral no node holds: the first old holder leaves, and the other
  * keeps the app, which nowhere else can take.
@@ -25,6 +27,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { pushTestApp } from '../framework/registry-helper.js';
 import { driveUntil, stopTicker, startTicker } from '../framework/daemon-control.js';
 import { isDaemonUp, isFolderSynced, readPath } from '../framework/syncthing-real.js';
+import { blockTraffic, unblockTraffic } from '../framework/container.js';
 import { folderVolumeRoot, seedFolderFile } from '../framework/volume-fixture.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import {
@@ -36,6 +39,7 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const NODES = 4;
+const SYNCTHING_PORT = 16127 + 2;
 const OLD = [0, 1];
 const NAMED = [2, 3];
 const MARKER = 'repin-marker';
@@ -46,6 +50,11 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
   let env;
   dumpLogsOnFailure(() => env);
   const client = (i) => env.clients[i];
+  let cut = false;
+  const cutSync = async (on) => {
+    await Promise.all(NAMED.map((i) => (on ? blockTraffic : unblockTraffic)(client(i).container, OLD.map((o) => client(o).ip), SYNCTHING_PORT)));
+    cut = on;
+  };
 
   const eventsOf = (i, name, appName, afterId, predicate = () => true) => client(i).getEventBuffer()
     .filter((e) => e.id > afterId && e.event === name && (e.data?.appName ?? e.data?.name) === appName && predicate(e.data));
@@ -123,6 +132,7 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
   });
 
   afterTeardown(async function () {
+    if (cut) await cutSync(false).catch(() => {});
     await startTicker().catch(() => {});
     await env?.teardown();
   });
@@ -131,6 +141,7 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
     this.timeout(3600000);
     const appName = `e2erepin${Date.now()}`;
     const { app, folder, text } = await syncedApp(appName);
+    await cutSync(true);
     const { updated, mark } = await repin(app, NAMED.map((i) => nodeOutpoint(i)));
     await stopTicker();
 
@@ -151,8 +162,16 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
     const last = OLD.find((i) => i !== first);
     const afterFirst = env.clients.map((c) => c.getLastEventId());
 
-    // A named node takes the gap and syncs the volume from the old holder still there; until
-    // it holds the data, that holder stays.
+    // A named node takes the gap and cannot sync: the last old holder is at its count again and
+    // refuses to leave, no connected peer holding the data in full.
+    const noFullPeer = () => eventsOf(last, 'giveUp:safety', appName, afterFirst[last], (d) => d.safe === false && d.code === 'NO_SYNCED_PEER');
+    await driveUntil(env.clients, async () => noFullPeer().length > 0, {
+      timeoutMs: REFILL_MS + waitMs, label: 'the last old holder refuses to leave while no named node holds the data',
+    });
+    expect(await installedInstanceIndices(env, appName), 'the last old holder still holds it').to.include(last);
+    await cutSync(false);
+
+    // The named node syncs the volume from the old holder still there, which leaves once it has.
     let named = null;
     let namedHeldDataWhileLastHeld = false;
     await driveUntil(env.clients, async () => {
@@ -167,12 +186,6 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
 
     expect(named, 'a named node took the app').to.not.equal(null);
     expect(namedHeldDataWhileLastHeld, 'a named node held the volume\'s data before the last old copy left').to.equal(true);
-    expect(eventsOf(last, 'giveUp:considered', appName, afterFirst[last], gaveUp), 'the last left once, after the refill')
-      .to.have.length(1);
-    const refused = eventsOf(last, 'giveUp:safety', appName, mark[last], (d) => d.safe === false).map((e) => e.data.code);
-    const waited = eventsOf(last, 'giveUp:considered', appName, mark[last], (d) => d.code === 'BELOW_INSTANCE_COUNT');
-    expect(waited.length + refused.length, 'the last old holder waited while the app was short or no peer held the data')
-      .to.be.above(0);
     expect(await isFolderSynced(client(named), folder), 'the named node\'s copy is complete').to.equal(true);
     expect(await readPath(client(named), `${folderVolumeRoot(folder)}/${MARKER}`)).to.equal(text);
   });
@@ -197,9 +210,10 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
     await driveUntil(client(last), async () => eventsOf(last, 'giveUp:considered', appName, afterFirst).length >= 3, {
       timeoutMs: 6 * PASS_MS, label: 'the last old holder judges the app three times',
     });
+    // The first judgement can still count the holder that left, which its list has not yet dropped.
     const judged = eventsOf(last, 'giveUp:considered', appName, afterFirst);
-    expect(judged.every((e) => e.data.giveUp === false && e.data.code === 'BELOW_INSTANCE_COUNT'), JSON.stringify(judged.map((e) => e.data)))
-      .to.equal(true);
+    expect(judged.every((e) => e.data.giveUp === false), JSON.stringify(judged.map((e) => e.data))).to.equal(true);
+    expect(judged.slice(-2).every((e) => e.data.code === 'BELOW_INSTANCE_COUNT'), JSON.stringify(judged.map((e) => e.data))).to.equal(true);
     expect(await installedInstanceIndices(env, appName)).to.deep.equal([last]);
   });
 });

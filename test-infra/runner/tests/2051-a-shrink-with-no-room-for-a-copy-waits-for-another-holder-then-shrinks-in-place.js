@@ -6,10 +6,11 @@
  * down shrinking tries again in its next turn. So while one holder is down shrinking in place,
  * the other is not down.
  *
- * Two holders, each with an app disk of its own (appDiskGib) filled until less is free than the
- * volume's data plus the system reserve: neither can copy, both shrink in place. Each holder's
- * in-place shrink is held at its checkpoint, so the first is kept down until the second has asked
- * in a turn of its own and been told the first is down shrinking.
+ * Three holders, each with an app disk of its own (appDiskGib) filled until less is free than the
+ * volume's data plus the system reserve: none can copy, all shrink in place. Each holder's in-place
+ * shrink is held at its checkpoint, so a holder down shrinking is kept down until every holder still
+ * to go has asked in a turn of its own and been told so. With three, a holder that went down beside
+ * another would still leave one serving: the case records every moment two are down at once.
  */
 import {
   describe, it, before, after, afterEach,
@@ -30,7 +31,7 @@ import {
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
-const HOLDERS = [1, 2];
+const HOLDERS = [1, 2, 3];
 const GIB = 1024 ** 3;
 // The system reserve a copy must leave on the disk, harness config as production's.
 const RESERVE_GIB = 20;
@@ -50,6 +51,7 @@ describe('a shrink with no room for a copy', function () {
     .some((e) => e.id > mark[i] && e.event === 'checkpoint:held' && e.data?.name === 'shrink:inPlace');
   let app;
   const downTogether = [];
+  const twoDown = [];
 
   async function filesystemGib(i) {
     const result = await execInContainer(node(i), `stat -f -c '%b %S' ${root} | awk '{print $1 * $2}'`);
@@ -63,6 +65,7 @@ describe('a shrink with no room for a copy', function () {
     await waitFor(async () => {
       const up = await Promise.all(HOLDERS.map(running));
       if (!up.some(Boolean)) downTogether.push(Date.now());
+      if (up.filter((u) => !u).length >= 2) twoDown.push(Date.now());
       if (await condition()) return true;
       if (Date.now() - minedAt >= ROLLOUT_BLOCK_MS) {
         await mineFleetBlock(env, { label });
@@ -74,7 +77,7 @@ describe('a shrink with no room for a copy', function () {
 
   before(async function () {
     this.timeout(900000);
-    env = await createTestEnv({ hookCtx: this, nodes: 4, appDiskGib: { 1: 4096, 2: 4096 } });
+    env = await createTestEnv({ hookCtx: this, nodes: 4, appDiskGib: { 1: 4096, 2: 4096, 3: 4096 } });
     await bootAndPeer(env);
     app = await installForRollout(env, {
       appName, holders: HOLDERS, compose: [rolloutComponent(appName, 'v1', { hdd: 4 })],
@@ -102,8 +105,8 @@ describe('a shrink with no room for a copy', function () {
     await env?.teardown();
   });
 
-  it('keeps the second holder up while the first is down shrinking in place, then shrinks the second', async function () {
-    this.timeout(UPDATED_MS + 300000);
+  it('keeps every other holder up while one is down shrinking in place, then shrinks each in turn', async function () {
+    this.timeout(3 * UPDATED_MS);
     for (const i of HOLDERS) {
       // eslint-disable-next-line no-await-in-loop
       await env.clients[i].holdCheckpoint('shrink:inPlace', folderId);
@@ -112,34 +115,43 @@ describe('a shrink with no room for a copy', function () {
     const mark = markEvents(env, HOLDERS);
     await deliverApp(env, updated, HOLDERS);
 
-    await mineUntil(() => HOLDERS.every((i) => appEvents(env, i, 'update:ready', appName, mark).length), 'both holders are ready');
+    await mineUntil(() => HOLDERS.every((i) => appEvents(env, i, 'update:ready', appName, mark).length), 'every holder is ready');
     for (const i of HOLDERS) {
       expect(appEvents(env, i, 'update:ready', appName, mark)[0], `canary: holder ${i} cannot copy`).to.include({ inPlace: true });
     }
 
-    await mineUntil(() => HOLDERS.some((i) => held(i, mark)), 'a holder is down shrinking in place');
-    const first = HOLDERS.find((i) => held(i, mark));
-    const second = HOLDERS.find((i) => i !== first);
     // One holder's answer, by its address (a location row carries the node's own port).
     const answerOf = (answers, i) => answers.find((a) => a.ip === env.clients[i].ip || a.ip.startsWith(`${env.clients[i].ip}:`));
-    const [wentAsked] = appEvents(env, first, 'update:asked', appName, mark).filter((d) => d.go);
-    expect(wentAsked, 'the first asked before it went').to.include({ doing: 'shrinking' });
-    expect(answerOf(wentAsked.answers, second), 'the second answered that it runs the app with nothing under way')
-      .to.include({ doing: null, down: false, unanswered: false });
+    const gone = [];
+    while (gone.length < HOLDERS.length) {
+      // eslint-disable-next-line no-await-in-loop
+      await mineUntil(() => HOLDERS.some((i) => !gone.includes(i) && held(i, mark)), 'a holder goes down shrinking in place');
+      const down = HOLDERS.find((i) => !gone.includes(i) && held(i, mark));
+      const [went] = appEvents(env, down, 'update:asked', appName, mark).filter((d) => d.go);
+      expect(went, `holder ${down} asked before it went`).to.include({ doing: 'shrinking' });
+      expect(HOLDERS.filter((i) => i !== down).some((i) => {
+        const answer = answerOf(went.answers, i);
+        return answer && !answer.unanswered && !answer.down && !answer.doing;
+      }), `another holder answered holder ${down} that it runs the app with nothing under way`).to.equal(true);
 
-    // The first stays down until the second has asked in a turn of its own.
-    const refused = () => appEvents(env, second, 'update:asked', appName, mark).filter((d) => !d.go);
-    await mineUntil(() => refused().length > 0, 'the second asks while the first is down');
-    expect(answerOf(refused()[0].answers, first), 'the first answered that it is down shrinking')
-      .to.include({ doing: 'shrinking', down: true, unanswered: false });
-    expect(await running(first), 'canary: the first is still down').to.equal(false);
-    expect(appEvents(env, second, 'update:switching', appName, mark), 'the second switched while the first was down').to.have.length(0);
-    expect(await running(second)).to.equal(true);
-
-    await env.clients[first].releaseCheckpoint('shrink:inPlace', folderId);
-    await mineUntil(() => held(second, mark), 'the second goes once the first is back');
-    expect(await running(first), 'the first is back while the second is down').to.equal(true);
-    await env.clients[second].releaseCheckpoint('shrink:inPlace', folderId);
+      const downMark = markEvents(env, HOLDERS);
+      const waiting = HOLDERS.filter((i) => i !== down && !gone.includes(i));
+      const refused = (i) => appEvents(env, i, 'update:asked', appName, downMark).filter((d) => !d.go);
+      // eslint-disable-next-line no-await-in-loop
+      await mineUntil(() => waiting.every((i) => refused(i).length > 0), `every holder still to go asks while holder ${down} is down`);
+      for (const i of waiting) {
+        expect(answerOf(refused(i)[0].answers, down), `holder ${down} answered holder ${i} that it is down shrinking`)
+          .to.include({ doing: 'shrinking', down: true, unanswered: false });
+        expect(appEvents(env, i, 'update:switching', appName, downMark), `holder ${i} switched while holder ${down} was down`).to.have.length(0);
+      }
+      // eslint-disable-next-line no-await-in-loop
+      expect(await running(down), `canary: holder ${down} is still down`).to.equal(false);
+      // eslint-disable-next-line no-await-in-loop
+      await env.clients[down].releaseCheckpoint('shrink:inPlace', folderId);
+      // eslint-disable-next-line no-await-in-loop
+      await mineUntil(() => running(down), `holder ${down} is back`);
+      gone.push(down);
+    }
 
     downTogether.push(...await untilUpdated(env, {
       appName, holders: HOLDERS, hash: updated.hash, withinMs: UPDATED_MS,
@@ -150,6 +162,7 @@ describe('a shrink with no room for a copy', function () {
       // eslint-disable-next-line no-await-in-loop
       expect(await filesystemGib(i)).to.equal(2);
     }
+    expect(twoDown, 'moments at which two holders were down').to.deep.equal([]);
     expect(downTogether, 'moments at which no holder ran the app').to.deep.equal([]);
   });
 });
