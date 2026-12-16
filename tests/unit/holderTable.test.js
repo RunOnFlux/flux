@@ -79,6 +79,14 @@ describe('holderTable tests', () => {
       expect(table.entriesOf('otherapp').map((e) => e.state)).to.deep.equal(['up']);
     });
 
+    it('keeps the frame each entry came in, to pass on', () => {
+      const table = new HolderTable();
+      table.take(APP, H1, DOWN, 100, 1000, { signature: 'a' });
+      table.take(APP, H2, UP, 100, 1000);
+      table.take(APP, H1, UP, 50, 1000, { signature: 'old' });
+      expect(table.framesOf(APP)).to.deep.equal([{ signature: 'a' }]);
+    });
+
     it('forgets an app, and the holders not kept', () => {
       const table = new HolderTable();
       table.take(APP, H1, DOWN, 100, 1000);
