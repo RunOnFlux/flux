@@ -3739,6 +3739,7 @@ async function checkAndRemoveApplicationInstance({
       throw new Error('Failed to get installed Apps');
     }
     const appsInstalled = installedAppsRes.data;
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GIVEUP_AFTER_READ);
     // lazy load to avoid circular dependency
     // eslint-disable-next-line global-require
     const appUninstaller = require('./appUninstaller');
@@ -4147,8 +4148,8 @@ async function checkAndRemoveApplicationInstance({
         // anything down, and one started within a pass of its decision leaves a
         // whole pass for that to reach every holder first. Later, it is left to a
         // later turn.
+        await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GIVEUP_BEFORE_REMOVAL, installedApp.name);
         if (HANDED_BACK.has(decision.reason)) {
-          await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GIVEUP_BEFORE_REMOVAL, installedApp.name);
           const dueHeight = Math.floor(height / period) * period;
           const count = await daemonServiceUtils.executeCall('getBlockCount', [], { useCache: false });
           const tip = count.status === 'success' ? count.data : null;
