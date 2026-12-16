@@ -72,6 +72,10 @@ function waitForConfirmationStatus() {
   return confirmationKnown.wait();
 }
 
+/** @returns {boolean} Whether this node knows if the chain confirms it. */
+function isConfirmationStatusKnown() {
+  return confirmationKnown.ready;
+}
 
 /**
  * Calls back each time fluxd starts reporting this node expired.
@@ -302,6 +306,7 @@ module.exports = {
   canSendMessages,
   waitForConfirmed,
   waitForConfirmationStatus,
+  isConfirmationStatusKnown,
   onNodeExpired,
   confirmed,
   confirmationKnown,

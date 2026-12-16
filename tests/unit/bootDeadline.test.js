@@ -114,30 +114,72 @@ describe('bootDeadline', () => {
     sinon.assert.calledOnceWithExactly(nodeDosState.clearStickyDos, 'boot');
   });
 
-  describe('whenPassed', () => {
-    const settled = async (promise) => {
-      let done = false;
-      promise.then(() => { done = true; });
+  describe('verdict', () => {
+    // The verdict, once given, and what had happened by then.
+    const given = async (promise) => {
+      let value = null;
+      promise.then((v) => { value = { ...v, heldFirst: nodeDosState.setStickyDos.called }; });
       await clock.tickAsync(0);
-      return done;
+      return value;
     };
+    const appCondition = (name) => ({ ...condition(name), holds: false });
 
-    it('resolves when the deadline falls, whether or not every condition is met', async () => {
+    it('is given once every condition is met, before the deadline, and the deadline is cancelled', async () => {
       const fluxd = condition('fluxd ready');
-      bootDeadline.start([fluxd]);
+      const database = appCondition('the app database ready');
+      bootDeadline.start([fluxd, database]);
       ownCollateral.set(COLLATERAL);
       fluxd.meet();
-      const passed = bootDeadline.whenPassed();
+      expect(await given(bootDeadline.verdict()), 'given while the app database is not ready').to.equal(null);
 
-      await clock.tickAsync(DEADLINE_MS - 1001);
-      expect(await settled(passed), 'resolved before the deadline').to.equal(false);
-      await clock.tickAsync(1);
-      expect(await settled(passed)).to.equal(true);
+      database.meet();
+
+      expect(await given(bootDeadline.verdict())).to.deep.equal({
+        held: false, unmet: [], appsUndecided: false, heldFirst: false,
+      });
+      expect(clock.countTimers(), 'the deadline is cancelled').to.equal(0);
     });
 
-    it('resolves at once after the deadline', async () => {
-      clock.tick(DEADLINE_MS);
-      expect(await settled(bootDeadline.whenPassed())).to.equal(true);
+    it('is given at the deadline after the node is held, where a condition it needs to be in service is not met', async () => {
+      const address = condition('this node\'s address');
+      const database = appCondition('the app database ready');
+      bootDeadline.start([address, database]);
+      ownCollateral.set(COLLATERAL);
+      const verdict = bootDeadline.verdict();
+
+      await clock.tickAsync(DEADLINE_MS - 1001);
+      expect(await given(verdict), 'given before the deadline').to.equal(null);
+      await clock.tickAsync(1);
+
+      expect(await given(verdict)).to.deep.equal({
+        held: true, unmet: ['this node\'s address', 'the app database ready'], appsUndecided: false, heldFirst: true,
+      });
+    });
+
+    it('leaves the apps undecided at the deadline, holding nothing, where only a condition for the apps is not met', async () => {
+      const confirmation = appCondition('whether the chain confirms this node');
+      bootDeadline.start([confirmation]);
+      ownCollateral.set(COLLATERAL);
+
+      await clock.tickAsync(DEADLINE_MS);
+
+      expect(await given(bootDeadline.verdict())).to.deep.equal({
+        held: false, unmet: ['whether the chain confirms this node'], appsUndecided: true, heldFirst: false,
+      });
+      sinon.assert.notCalled(nodeDosState.setStickyDos);
+    });
+
+    it('holds nothing, and lifts nothing, for a condition for the apps met after the deadline', async () => {
+      const database = appCondition('the app database ready');
+      bootDeadline.start([database]);
+      ownCollateral.set(COLLATERAL);
+      await clock.tickAsync(DEADLINE_MS);
+
+      database.meet();
+      await clock.tickAsync(0);
+
+      sinon.assert.notCalled(nodeDosState.setStickyDos);
+      sinon.assert.notCalled(nodeDosState.clearStickyDos);
     });
   });
 

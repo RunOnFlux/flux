@@ -24,7 +24,6 @@ const nodeStatusMonitor = require('../appMonitoring/nodeStatusMonitor');
 const appPlacements = require('../appManagement/appPlacements');
 const { TIMED_OUT } = require('../utils/withinDeadline');
 const portManager = require('../appNetwork/portManager');
-const upnpService = require('../upnpService');
 const upnpd = require('../upnpd');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -501,12 +500,6 @@ async function manageAppsOnBoot(bootContext) {
     const done = await work;
     return isOutOfService() ? OUT_OF_SERVICE : done;
   };
-  // As unlessTakenOut, and DEADLINE_PASSED when boot's deadline falls first: for a wait
-  // on what does not hold the node out of service at the deadline.
-  const byDeadline = (work) => unlessTakenOut(Promise.race([
-    work,
-    bootDeadline.whenPassed().then(() => DEADLINE_PASSED),
-  ]));
   const leaveToItsRemoval = () => {
     log.error(`appStartupManager - Node is out of service (${nodeDosState.getStickyDosMessage()}); its removal unloads the apps, and boot starts none`);
     return 'outOfService';
@@ -557,41 +550,48 @@ async function manageAppsOnBoot(bootContext) {
       return decide(leaveToItsRemoval());
     }
 
-    // The confirmation is read once the startup steps before it are done, and a step
-    // that keeps failing is run again for as long as it fails (serviceManager).
-    const status = await byDeadline(nodeConfirmationService.waitForConfirmationStatus());
-    if (status === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
-    if (status === DEADLINE_PASSED) {
-      log.error('appStartupManager - Whether the chain confirms this node was not known by boot\'s deadline, removing all apps');
-      return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
-    }
-    if (!nodeConfirmationService.isConfirmed()) {
-      log.info('appStartupManager - Node not confirmed, removing all apps');
-      return await removeAll('notConfirmed', 'Node not confirmed');
-    }
-
-    if (nodeDosState.isNodeDos()) {
-      log.error('appStartupManager - Node is in DOS state, removing all apps');
-      return await removeAll('nodeDos', 'Node DOS');
+    // Boot's verdict is given once every condition is met or at boot's deadline, the
+    // node held before it is given where a condition it needs to be in service is not
+    // met (utils/bootDeadline). Whether the chain confirms the node is read as soon as
+    // it is known, the verdict standing in for it at the deadline.
+    const confirmationOrVerdict = await unlessTakenOut(Promise.race([
+      nodeConfirmationService.waitForConfirmationStatus(),
+      bootDeadline.verdict(),
+    ]));
+    if (confirmationOrVerdict === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+    if (nodeConfirmationService.isConfirmationStatusKnown()) {
+      if (!nodeConfirmationService.isConfirmed()) {
+        log.info('appStartupManager - Node not confirmed, removing all apps');
+        return await removeAll('notConfirmed', 'Node not confirmed');
+      }
+      if (nodeDosState.isNodeDos()) {
+        log.error('appStartupManager - Node is in DOS state, removing all apps');
+        return await removeAll('nodeDos', 'Node DOS');
+      }
     }
 
     // The app database, this node's address (its location records name it) and, on
-    // a UPnP node, its router having taken its own ports: all within the one
-    // deadline. Where flux-upnpd maps the node's ports, mapping them is
-    // flux-upnpd's and boot waits on nothing of it.
+    // a UPnP node, its router having taken its own ports are among boot's conditions;
+    // where flux-upnpd maps the node's ports, mapping them is flux-upnpd's and boot
+    // waits on nothing of it.
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
-    const upnpNode = !upnpd.connection() && upnpService.isUPNP();
-    const ready = await byDeadline(Promise.all([
-      globalState.waitForDbReady(),
-      fluxNetworkHelper.waitForLocalSocketAddress(),
-      upnpNode ? upnpService.whenUPNPReady() : null,
-    ]));
-    if (ready === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
-    if (ready === DEADLINE_PASSED) {
-      log.error('appStartupManager - The app database, address or router ports were not ready by boot\'s deadline, removing all apps');
+    const verdict = await unlessTakenOut(bootDeadline.verdict());
+    if (verdict === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+    if (verdict.appsUndecided) {
+      log.error(`appStartupManager - Not ready by boot's deadline: ${verdict.unmet.join(', ')}; removing all apps`);
       return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
     }
-    const [, localSocketAddr] = ready;
+    // The address the apps are decided at is the one this node holds now: known once,
+    // it may have been lost since, which holds nothing.
+    let deadlineTimer;
+    const deadlinePassed = new Promise((resolve) => { deadlineTimer = setTimeout(() => resolve(DEADLINE_PASSED), bootDeadline.msLeft()); });
+    const localSocketAddr = await unlessTakenOut(Promise.race([fluxNetworkHelper.waitForLocalSocketAddress(), deadlinePassed]))
+      .finally(() => clearTimeout(deadlineTimer));
+    if (localSocketAddr === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+    if (localSocketAddr === DEADLINE_PASSED) {
+      log.error('appStartupManager - This node\'s address was not known by boot\'s deadline; removing all apps');
+      return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
+    }
 
     log.info('appStartupManager - Daemon, DB, address and node confirmed, reconciling apps');
     await openInstalledAppPorts();
