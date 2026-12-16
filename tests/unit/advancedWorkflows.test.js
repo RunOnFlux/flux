@@ -9443,6 +9443,19 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
       sinon.assert.calledWith(appUninstaller.removeAppLocally, appName);
     });
+
+    it('decides nothing about an app whose specification it cannot decrypt', async () => {
+      cache.delete(hash);
+      sinon.stub(appQueryService, 'listRunningApps').resolves({
+        status: 'success', data: [{ Names: [`/flux${identifier}`] }],
+      });
+      registryManager.appLocation.resolves(locations('5.6.7.8:16127', '9.9.9.9:16127', LOCAL));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.notCalled(evacuationSafety.canSafelyRemoveApp);
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
+    });
   });
 
   describe('a copy that can write leaves in one attempt', () => {
