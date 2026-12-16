@@ -186,6 +186,14 @@ describe('neighbourMesh tests', () => {
     });
   });
 
+  describe('forget', () => {
+    it('forgets an app\'s holders and links', async () => {
+      await neighbourMesh.holderEntriesAnswer({ body: { appName: APP, frames: [frameOf(5, 100)] }, nodeCaller: { collateral: colOf(3), address: ipOf(3) } }, res);
+      neighbourMesh.forget(APP);
+      expect(neighbourMesh.entriesOf(APP)).to.deep.equal([]);
+    });
+  });
+
   describe('neighbourAnswer and link', () => {
     it('answers a holder that says it is this node\'s neighbour with the entries held for the app', async () => {
       await neighbourMesh.holderEntriesAnswer({ body: { appName: APP, frames: [frameOf(5, 100)] }, nodeCaller: { collateral: colOf(3), address: ipOf(3) } }, res);
