@@ -1360,6 +1360,13 @@ const COPY_FLAGS = ['-aHAX', '--numeric-ids', '--delete', '--inplace', '--sparse
 const COPY_SOURCE = '/s';
 const COPY_DESTINATION = '/d';
 
+// FSETID keeps a setgid bit on a folder whose group is not the copier's: without it the kernel
+// clears the bit as rsync sets it.
+function copyHostConfig(sourceMount, destinationMount) {
+  const hostConfig = isolatedHostConfig([`${sourceMount}:${COPY_SOURCE}:ro`, `${destinationMount}:${COPY_DESTINATION}`]);
+  return { ...hostConfig, CapAdd: [...hostConfig.CapAdd, 'FSETID'] };
+}
+
 /**
  * Copies one mounted volume into another with rsync, in a container isolated as every
  * file operation is: the source read-only, the destination writable, nothing else
@@ -1393,7 +1400,7 @@ async function copyVolume(identifier, sourceMount, destinationMount, { checkSinc
     Labels: { ...EXECUTOR_LABELS, 'runonflux.app': identifier },
     AttachStdout: true,
     AttachStderr: true,
-    HostConfig: isolatedHostConfig([`${sourceMount}:${COPY_SOURCE}:ro`, `${destinationMount}:${COPY_DESTINATION}`]),
+    HostConfig: copyHostConfig(sourceMount, destinationMount),
   });
   liveContainerIds.add(container.id);
   let ticker = null;

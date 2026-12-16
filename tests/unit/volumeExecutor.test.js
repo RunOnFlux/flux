@@ -2810,14 +2810,14 @@ describe('volumeExecutor tests', () => {
     const SOURCE = `${APPS_FOLDER}fluxcomp_myapp`;
     const DESTINATION = `${APPS_FOLDER}.shrink/fluxcomp_myapp`;
 
-    it('mounts the source read-only and the destination writable, nothing else, isolated as a file operation', async () => {
+    it('mounts the source read-only and the destination writable, nothing else, isolated as a file operation that may keep a setgid bit', async () => {
       await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
 
       const [options] = dockerServiceStub.createContainer.firstCall.args;
       expect(options.HostConfig.Binds).to.deep.equal([`${SOURCE}:/s:ro`, `${DESTINATION}:/d`]);
       expect(options.HostConfig).to.include({ ReadonlyRootfs: true, NetworkMode: 'none', AutoRemove: true });
       expect(options.HostConfig.CapDrop).to.deep.equal(['ALL']);
-      expect(options.HostConfig.CapAdd).to.deep.equal(['CHOWN', 'FOWNER', 'DAC_OVERRIDE']);
+      expect(options.HostConfig.CapAdd).to.deep.equal(['CHOWN', 'FOWNER', 'DAC_OVERRIDE', 'FSETID']);
       expect(options.HostConfig.SecurityOpt).to.deep.equal(['no-new-privileges']);
       expect(options.Labels).to.include({ 'runonflux.role': 'fileop', 'runonflux.app': 'comp_myapp' });
       expect(options.Image).to.equal(IMAGE_ID);
