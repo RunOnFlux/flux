@@ -80,29 +80,32 @@ function whenRecorded(height, timeoutMs) {
 
 /**
  * The address each fluxnode start and confirmation in a block confirms its node
- * at, by collateral.
+ * at, and when the node signed it (s), by collateral.
  * @param {{tx?: object[]}} block A verbose block.
- * @returns {Map<string, string>}
+ * @returns {Map<string, {ip: string, signedAt?: number}>}
  */
 function confirmationsIn(block) {
   const confirmed = new Map();
   (block.tx ?? []).forEach((tx) => {
-    if (tx.version >= 5 && tx.txhash && tx.ip) confirmed.set(collateralOf(tx.txhash, tx.outidx), normalizeSocketAddress(tx.ip));
+    if (tx.version >= 5 && tx.txhash && tx.ip) {
+      confirmed.set(collateralOf(tx.txhash, tx.outidx), { ip: normalizeSocketAddress(tx.ip), signedAt: tx.sigtime });
+    }
   });
   return confirmed;
 }
 
 /**
- * A node's record once a block at `height`, made at `time`, confirms it at `ip`.
- * @param {{ip: string, height: number, time?: number, firstHeight: number, changes: object[]}|undefined} before
+ * A node's record once a block at `height` confirms it at `ip`, in a confirmation
+ * the node signed at `signedAt`.
+ * @param {{ip: string, height: number, signedAt?: number, firstHeight: number, changes: object[]}|undefined} before
  *   Its record before the block, undefined when it has none.
  * @param {string} ip
  * @param {number} height
- * @param {number} [time] The block's time (s).
- * @returns {{ip: string, height: number, time?: number, firstHeight: number, changes: object[]}}
+ * @param {number} [signedAt] When the node signed the confirmation (s).
+ * @returns {{ip: string, height: number, signedAt?: number, firstHeight: number, changes: object[]}}
  */
-function confirmedAt(before, ip, height, time) {
-  const at = Number.isFinite(time) ? { time } : {};
+function confirmedAt(before, ip, height, signedAt) {
+  const at = Number.isFinite(signedAt) ? { signedAt } : {};
   if (!before) return {
     ip, height, ...at, firstHeight: height, changes: [],
   };
@@ -142,8 +145,8 @@ async function writeBlock(block, records) {
   if (confirmed.size) {
     const held = new Map((await records.find({ _id: { $in: [...confirmed.keys()] } }).toArray())
       .map(({ _id, ...record }) => [_id, record]));
-    await records.bulkWrite([...confirmed].map(([_id, ip]) => ({
-      replaceOne: { filter: { _id }, replacement: confirmedAt(held.get(_id), ip, block.height, block.time), upsert: true },
+    await records.bulkWrite([...confirmed].map(([_id, { ip, signedAt }]) => ({
+      replaceOne: { filter: { _id }, replacement: confirmedAt(held.get(_id), ip, block.height, signedAt), upsert: true },
     })), { ordered: true });
   }
   await records.deleteMany({ height: { $lt: keptFrom(block.height) } });
@@ -181,15 +184,15 @@ function onConfirmed(listener) {
 }
 
 /**
- * Where and when the chain last confirmed the node with `collateral`: its address,
- * the block's height and the block's time (s), absent for a confirmation recorded
- * without one.
+ * Where the chain last confirmed the node with `collateral`: its address, the
+ * block's height, and when the node signed the confirmation (s), absent where the
+ * confirmation carried no signing time.
  * @param {string} collateral From collateralOf.
- * @returns {Promise<{ip: string, height: number, time?: number}|null>} Rejects when
+ * @returns {Promise<{ip: string, height: number, signedAt?: number}|null>} Rejects when
  *   the record cannot be read.
  */
 async function lastConfirmation(collateral) {
-  return collection().findOne({ _id: collateral }, { projection: { _id: 0, ip: 1, height: 1, time: 1 } });
+  return collection().findOne({ _id: collateral }, { projection: { _id: 0, ip: 1, height: 1, signedAt: 1 } });
 }
 
 /**
@@ -306,14 +309,14 @@ function resumeAt(scannedHeight) {
 }
 
 /**
- * Whether the record holds anything: built by a rebuild, or recorded block by
- * block, oldest first, by an explorer that passed the blocks it covers. Every
- * listed node confirms within the blocks it covers, so a record that holds
- * nothing has not been built.
+ * Whether the record is built: by a rebuild, or block by block, oldest first, by
+ * an explorer that passed the blocks it covers, keeping when each confirmation was
+ * signed. Every listed node confirms within the blocks it covers, so a record with
+ * no signing time is to be built.
  * @returns {Promise<boolean>}
  */
 async function isBuilt() {
-  return (await collection().countDocuments({}, { limit: 1 })) > 0;
+  return (await collection().countDocuments({ signedAt: { $exists: true } }, { limit: 1 })) > 0;
 }
 
 /**
@@ -335,7 +338,7 @@ async function rebuild(height, fetchBlock, database) {
     // eslint-disable-next-line no-await-in-loop
     const block = await fetchBlock(blockHeight);
     if (block.confirmations <= RECORD_BLOCKS) {
-      confirmationsIn(block).forEach((ip, collateral) => built.set(collateral, confirmedAt(built.get(collateral), ip, block.height, block.time)));
+      confirmationsIn(block).forEach(({ ip, signedAt }, collateral) => built.set(collateral, confirmedAt(built.get(collateral), ip, block.height, signedAt)));
       built.forEach((record, collateral) => {
         if (record.height < keptFrom(block.height)) built.delete(collateral);
       });

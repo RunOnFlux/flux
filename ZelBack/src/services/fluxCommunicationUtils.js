@@ -324,11 +324,12 @@ async function chainMoveVerdict(oldIP, newIP, signer) {
 
 /**
  * Whether a move from `oldIP`, signed by the node listed at `oldIP`, is current: the
- * chain has not confirmed the node at `oldIP` since the move was made, which it does
- * when the node went back. The move's confirmation is then on its way.
+ * node has not signed a confirmation at `oldIP` that the chain holds since the move was
+ * made, which it does when it went back. A confirmation it signed before the move is
+ * no evidence, however late it was mined. The move's confirmation is then on its way.
  *
  *   the record, at the node's last confirmation           verdict
- *   at oldIP, confirmed there after the move was made     MOVE_REFUSED
+ *   at oldIP, signed there after the move was made        MOVE_REFUSED
  *   anything else                                         OK
  *   has not reached it, or cannot be read                 UNREADABLE
  * @param {string} oldIP
@@ -351,9 +352,9 @@ async function moveCurrentVerdict(oldIP, newIP, broadcastedAt, signer) {
   } catch (error) {
     return { result: VerifyResult.UNREADABLE, reason: `The fluxnode address record cannot be read for the move from ${oldIP} to ${newIP}: ${error.message}` };
   }
-  if (confirmation && socketAddressesMatch(confirmation.ip, oldIP) && Number.isFinite(confirmation.time)
-    && confirmation.time * 1000 > broadcastedAt + BROADCAST_CLOCK_SKEW_MS) {
-    return { result: VerifyResult.MOVE_REFUSED, reason: `The chain confirmed the node at ${oldIP} in block ${confirmation.height}, after its move to ${newIP} was made: the move is out of date` };
+  if (confirmation && socketAddressesMatch(confirmation.ip, oldIP)
+    && confirmation.signedAt * 1000 > broadcastedAt + BROADCAST_CLOCK_SKEW_MS) {
+    return { result: VerifyResult.MOVE_REFUSED, reason: `The chain holds a confirmation of the node at ${oldIP}, in block ${confirmation.height}, signed after its move to ${newIP} was made: the move is out of date` };
   }
   return { result: VerifyResult.OK };
 }

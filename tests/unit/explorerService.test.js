@@ -1717,13 +1717,26 @@ describe('explorerService tests', () => {
         sinon.assert.calledOnceWithMatch(rebuildStub, 199500, sinon.match.func);
       });
 
-      it('is left to the catch-up when the explorer is further behind than the blocks it holds', async () => {
+      it('is dropped, and left to the catch-up, when the explorer is further behind than the blocks it holds', async () => {
         atHeight(199000);
         isBuiltStub.resolves(false);
+        const dropStub = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
 
         await runStep(Step.init(false, false));
 
         sinon.assert.notCalled(rebuildStub);
+        sinon.assert.calledOnce(dropStub);
+      });
+
+      it('is not dropped when the explorer is near the tip, where it is built', async () => {
+        atHeight(199500);
+        isBuiltStub.resolves(false);
+        const dropStub = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
+
+        await runStep(Step.init(false, false));
+
+        sinon.assert.notCalled(dropStub);
+        sinon.assert.calledOnce(rebuildStub);
       });
 
       it('is not built again once it holds the blocks', async () => {

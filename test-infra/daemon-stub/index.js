@@ -968,6 +968,11 @@ const signedSecond = () => Math.floor(Date.now() / 1000);
 let confirmationsSent = 0;
 // real ip -> blocks a node's pooled confirmation stays unmined (/confirmation-hold)
 const confirmationHolds = new Map();
+// Confirmations the network's mempools hold apart from the node's own fluxd, as one
+// relayed to miners before the node's fluxd replaced it: real ip -> { address,
+// signedAt, blocks }, mined once `blocks` more blocks have passed, in place of the
+// node's own for that block (/confirmation-in-network).
+const networkConfirmations = new Map();
 // fluxd's mempool rules for a confirmation, applied when FLUXD_CONFIRMATION_RULES is set:
 // FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1 and the same-address reconfirm floor,
 // and of two confirmations of one node the one signed in a later second stays: a
@@ -1022,7 +1027,10 @@ function scheduledFrom(node, height) {
   return height + ((((offset - height) % CONFIRMATION_INTERVAL_BLOCKS) + CONFIRMATION_INTERVAL_BLOCKS) % CONFIRMATION_INTERVAL_BLOCKS);
 }
 
-function confirmationTx(node, height, ip) {
+// `sigtime` is when the node signed it: the second it was pooled for one the node
+// sent, which a hold keeps however late it is mined, and the block's time for one
+// the fleet's schedule makes.
+function confirmationTx(node, height, ip, sigtime = blockTimeOf(height)) {
   return {
     txid: `stubconfirm${height}${node.txhash}`,
     version: 5,
@@ -1031,6 +1039,7 @@ function confirmationTx(node, height, ip) {
     txhash: node.txhash,
     outidx: node.outidx,
     ip,
+    sigtime,
     update_type: 1,
     vin: [],
     vout: [],
@@ -1067,6 +1076,21 @@ function mineConfirmations() {
     pendingConfirmations.delete(realIp);
     confirmationHolds.set(realIp, blocks - 1);
   });
+  // The node's own pooled confirmation waits a block behind one the network mines.
+  const heldSeconds = new Map();
+  networkConfirmations.forEach((confirmation, realIp) => {
+    if (confirmation.blocks > 0) {
+      confirmation.blocks -= 1;
+      return;
+    }
+    networkConfirmations.delete(realIp);
+    if (pendingConfirmations.has(realIp)) {
+      held.set(realIp, pendingConfirmations.get(realIp));
+      heldSeconds.set(realIp, pooledConfirmationSeconds.get(realIp));
+    }
+    pendingConfirmations.set(realIp, confirmation.address);
+    pooledConfirmationSeconds.set(realIp, confirmation.signedAt);
+  });
   // eslint-disable-next-line no-restricted-syntax
   for (const [realIp, address] of pendingConfirmations) {
     const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === realIp);
@@ -1095,14 +1119,17 @@ function mineConfirmations() {
   }
   const confirming = deterministicNodeList.filter((node) => pendingConfirmations.has(realIpOf(node))
     || currentHeight >= (confirmationDue.get(realIpOf(node)) ?? scheduledFrom(node, currentHeight)));
+  const signedAt = new Map(confirming.filter((node) => pendingConfirmations.has(realIpOf(node)))
+    .map((node) => [realIpOf(node), pooledConfirmationSeconds.get(realIpOf(node))]));
   pendingConfirmations.clear();
   confirmationsFromAliases.clear();
   confirming.forEach((node) => pooledConfirmationTxids.delete(realIpOf(node)));
   held.forEach((address, realIp) => pendingConfirmations.set(realIp, address));
+  heldSeconds.forEach((seconds, realIp) => pooledConfirmationSeconds.set(realIp, seconds));
   fluxnodeTxsByHeight.set(currentHeight, confirming.map((node) => {
     lastConfirmedHeights.set(realIpOf(node), currentHeight);
     confirmationDue.set(realIpOf(node), currentHeight + intervalOf(node));
-    return confirmationTx(node, currentHeight, reportedAddressOf(node));
+    return confirmationTx(node, currentHeight, reportedAddressOf(node), signedAt.get(realIpOf(node)));
   }));
   fluxnodeTxsByHeight.delete(currentHeight - FLUXNODE_TXS_KEPT);
 }
@@ -1423,6 +1450,20 @@ control.post('/confirmation-hold/:ip', (req, res) => {
   if (!Number.isInteger(blocks) || blocks < 0) return res.status(400).json({ error: 'blocks must be a whole number' });
   confirmationHolds.set(key, blocks);
   return res.json({ node: key, blocks });
+});
+
+// A confirmation of a node at its listed address, signed now, that the network's mempools
+// hold apart from the node's own fluxd and mine after { blocks }. Posted again for a node
+// that has one, it sets only the blocks left.
+control.post('/confirmation-in-network/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const node = deterministicNodeList.find((n) => realIpOf(n) === key);
+  if (!node) return res.status(404).json({ error: `no node in the list at ${key}` });
+  const blocks = Number((req.body || {}).blocks);
+  if (!Number.isInteger(blocks) || blocks < 0) return res.status(400).json({ error: 'blocks must be a whole number' });
+  const confirmation = networkConfirmations.get(key) ?? { address: listedAddressFor(key) ?? node.ip, signedAt: signedSecond() };
+  networkConfirmations.set(key, { ...confirmation, blocks });
+  return res.json({ node: key, ...networkConfirmations.get(key) });
 });
 
 // A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
@@ -1983,6 +2024,7 @@ control.post('/reset', (req, res) => {
   reportedAddresses.clear();
   formerReportedAddresses.clear();
   pendingConfirmations.clear();
+  networkConfirmations.clear();
   pooledConfirmationTxids.clear();
   confirmationHolds.clear();
   confirmationsFromAliases.clear();
