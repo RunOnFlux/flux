@@ -106,10 +106,93 @@ async function askForConfirmation(held, height, lastConfirmed, store) {
 }
 
 /**
+ * The fields of the node's own address record a pass of settling reads and writes.
+ * @param {object} record
+ * @returns {{confirmation: object|null, minedElsewhere: number, askAfterHeight: number|null}}
+ */
+function listingFields(record) {
+  return {
+    confirmation: record.confirmation ?? null,
+    minedElsewhere: record.minedElsewhere ?? 0,
+    askAfterHeight: record.askAfterHeight ?? null,
+  };
+}
+
+/**
+ * One pass of settling the chain's listing of this node, decided from the node's own
+ * address record and what fluxd says, and nothing else. A confirmation of this node's
+ * own is followed until it is mined or can no longer be; one mined at an address the
+ * node does not hold puts off the next ask, twice as long each time it happens again,
+ * until the chain lists the node where it is.
+ * @param {string} held The address the node holds.
+ * @param {{confirmation?: object|null, minedElsewhere?: number, askAfterHeight?: number|null}} record
+ *   The node's own address record.
+ * @param {object} chain What fluxd says.
+ * @param {string|null} chain.listed Where the chain lists the node.
+ * @param {number} chain.lastConfirmed The height of the node's last confirmation.
+ * @param {number|null} chain.height The chain's height.
+ * @param {boolean|null} [chain.pooled] Whether fluxd's mempool holds the confirmation
+ *   followed, while it may still be mined; null when fluxd did not answer.
+ * @param {boolean|null} [chain.decidesAddresses] Whether fluxd decides the node's
+ *   address, while the chain lists it elsewhere; null when fluxd did not answer.
+ * @returns {{record: {confirmation: object|null, minedElsewhere: number, askAfterHeight: number|null},
+ *   settled: boolean, ask: boolean}} The record after the pass, whether the chain lists
+ *   the node at `held`, and whether to ask for a confirmation of it.
+ */
+function settleStep(held, record, chain) {
+  const {
+    listed, lastConfirmed, height, pooled, decidesAddresses,
+  } = chain;
+  const next = listingFields(record);
+  const waiting = { record: next, settled: false, ask: false };
+  const isListed = Boolean(listed) && socketAddressesMatch(listed, held);
+  const { confirmation } = next;
+
+  if (confirmation) {
+    if (lastConfirmed <= confirmation.recordHeightBefore) {
+      if (pooled !== false) return waiting;
+      if (height && height - confirmation.askedAtHeight >= CONFIRMATION_LIFE_BLOCKS) {
+        log.info(`own listing - the confirmation of ${confirmation.address} was not mined in ${CONFIRMATION_LIFE_BLOCKS} blocks and no longer can be`);
+        next.confirmation = null;
+      } else if (isListed) {
+        // Mined, one for this address changes nothing; one for another moves the listing.
+        if (!socketAddressesMatch(confirmation.address, held)) return waiting;
+        next.confirmation = null;
+      }
+    } else {
+      next.confirmation = null;
+      if (listed && !socketAddressesMatch(listed, confirmation.address)) {
+        next.minedElsewhere += 1;
+        const wait = Math.min(MINED_ELSEWHERE_MAX_BLOCKS, ADDRESS_CHANGE_MIN_BLOCKS * 2 ** (next.minedElsewhere - 1));
+        log.warn(`own listing - a confirmation of ${confirmation.address} was mined at ${listed}; asked again in ${wait} blocks`);
+        next.askAfterHeight = lastConfirmed + wait;
+      }
+    }
+  }
+
+  if (isListed) {
+    next.minedElsewhere = 0;
+    next.askAfterHeight = null;
+    return { record: next, settled: true, ask: false };
+  }
+  if (decidesAddresses !== false) return waiting;
+
+  // One not mined yet is asked for again, which takes its place wherever it is still
+  // pooled, at the pace fluxd takes a change of address.
+  const askFrom = Math.max(
+    lastConfirmed + ADDRESS_CHANGE_MIN_BLOCKS,
+    next.askAfterHeight ?? 0,
+    next.confirmation ? next.confirmation.askedAtHeight + ADDRESS_CHANGE_MIN_BLOCKS : 0,
+  );
+  return { record: next, settled: false, ask: Boolean(height) && height >= askFrom };
+}
+
+/**
  * Brings the chain's listing of this node to `held` as far as it can on this pass, and
  * says whether it is there: the chain lists the node at `held` and no confirmation of this
  * node's own is on its way. Asks for a confirmation only on a node whose fluxd decides no
  * address, only when the chain lists the node elsewhere, and only once fluxd would take it.
+ * Reads the record once, decides the pass by settleStep, and writes it once.
  * @param {string} held The address the node holds.
  * @param {{read: function(): Promise<object|null>, write: function(object): Promise<void>}} store
  *   The node's own address record: `confirmation`, `minedElsewhere` and `askAfterHeight`
@@ -118,55 +201,24 @@ async function askForConfirmation(held, height, lastConfirmed, store) {
  */
 async function settleOwnListing(held, store) {
   const record = (await store.read()) ?? {};
-  const { confirmation } = record;
   const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
   if (status?.status !== 'success') return false;
   const listed = status.data?.ip ?? null;
   const lastConfirmed = Number(status.data?.last_confirmed_height ?? 0);
-
-  const isListed = Boolean(listed) && socketAddressesMatch(listed, held);
   const height = daemonServiceMiscRpcs.chainHeight();
 
-  if (confirmation) {
-    if (lastConfirmed <= confirmation.recordHeightBefore) {
-      const pooled = confirmation.txid ? await inMempool(confirmation.txid) : false;
-      if (pooled !== false) return false;
-      if (height && height - confirmation.askedAtHeight >= CONFIRMATION_LIFE_BLOCKS) {
-        log.info(`own listing - the confirmation of ${confirmation.address} was not mined in ${CONFIRMATION_LIFE_BLOCKS} blocks and no longer can be`);
-        await store.write({ confirmation: null });
-      } else if (isListed) {
-        // Mined, one for this address changes nothing; one for another moves the listing.
-        if (!socketAddressesMatch(confirmation.address, held)) return false;
-        await store.write({ confirmation: null });
-      }
-    } else {
-      await store.write({ confirmation: null });
-      if (listed && !socketAddressesMatch(listed, confirmation.address)) {
-        const minedElsewhere = (record.minedElsewhere ?? 0) + 1;
-        const wait = Math.min(MINED_ELSEWHERE_MAX_BLOCKS, ADDRESS_CHANGE_MIN_BLOCKS * 2 ** (minedElsewhere - 1));
-        log.warn(`own listing - a confirmation of ${confirmation.address} was mined at ${listed}; asked again in ${wait} blocks`);
-        await store.write({ minedElsewhere, askAfterHeight: lastConfirmed + wait });
-      }
-    }
-  }
+  const { confirmation } = record;
+  const mayBePooled = Boolean(confirmation?.txid) && lastConfirmed <= confirmation.recordHeightBefore;
+  const pooled = mayBePooled ? await inMempool(confirmation.txid) : false;
+  const listedHere = Boolean(listed) && socketAddressesMatch(listed, held);
+  const decidesAddresses = listedHere || (mayBePooled && pooled !== false) ? null : await fluxdConfirmsOwnAddress();
 
-  if (isListed) {
-    if (record.minedElsewhere) await store.write({ minedElsewhere: 0, askAfterHeight: null });
-    return true;
-  }
-  if (await fluxdConfirmsOwnAddress() !== false) return false;
-
-  // One not mined yet is asked for again, which takes its place wherever it is still
-  // pooled, at the pace fluxd takes a change of address.
-  const { confirmation: tracked, askAfterHeight } = (await store.read()) ?? {};
-  const askFrom = Math.max(
-    lastConfirmed + ADDRESS_CHANGE_MIN_BLOCKS,
-    askAfterHeight ?? 0,
-    tracked ? tracked.askedAtHeight + ADDRESS_CHANGE_MIN_BLOCKS : 0,
-  );
-  if (!height || height < askFrom) return false;
-  await askForConfirmation(held, height, lastConfirmed, store);
-  return false;
+  const step = settleStep(held, record, {
+    listed, lastConfirmed, height, pooled, decidesAddresses,
+  });
+  if (JSON.stringify(step.record) !== JSON.stringify(listingFields(record))) await store.write(step.record);
+  if (step.ask) await askForConfirmation(held, height, lastConfirmed, store);
+  return step.settled;
 }
 
 module.exports = {
@@ -176,4 +228,5 @@ module.exports = {
   fluxdConfirmsOwnAddress,
   fluxdDecidesAddresses,
   settleOwnListing,
+  settleStep,
 };
