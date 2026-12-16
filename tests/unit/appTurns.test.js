@@ -75,6 +75,26 @@ describe('appTurns tests', () => {
     });
   });
 
+  describe('takesTurns', () => {
+    beforeEach(() => {
+      sinon.stub(neighbourMesh, 'holdersOf').resolves([{ collateral: OWN, ip: '10.0.0.1:16127' }, { collateral: colOf(1), ip: '10.0.0.2:16127' }]);
+    });
+
+    it('takes turns for an app with another holder and no primary/standby component', async () => {
+      expect(await appTurns.takesTurns(APP)).to.equal(true);
+    });
+
+    it('takes none for an app with a primary/standby component', async () => {
+      spec = specOf({ compose: [component('a'), component('b', 'g:/data')] });
+      expect(await appTurns.takesTurns(APP)).to.equal(false);
+    });
+
+    it('takes none on the app\'s only holder', async () => {
+      neighbourMesh.holdersOf.resolves([{ collateral: OWN, ip: '10.0.0.1:16127' }]);
+      expect(await appTurns.takesTurns(APP)).to.equal(false);
+    });
+  });
+
   describe('decide', () => {
     const turnMs = 120000;
     const groupOfOwn = () => groupSchedule.groupOf(APP, OWN, 10);

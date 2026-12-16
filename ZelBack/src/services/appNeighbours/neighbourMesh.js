@@ -302,6 +302,7 @@ module.exports = {
   publish,
   link,
   ownHolder,
+  holdersOf,
   entriesOf,
   forget,
   holderEntriesAnswer,

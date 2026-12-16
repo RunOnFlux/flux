@@ -18,6 +18,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const appInstructionStore = require('./appInstructionStore');
 const appliedInstructions = require('./appliedInstructions');
 const appInstructions = require('./appInstructions');
+const appTurns = require('../appNeighbours/appTurns');
 
 /**
  * Carries out on this node the app instructions it holds (appInstructionStore):
@@ -198,9 +199,29 @@ async function turnOf(app, date) {
 }
 
 /**
+ * Whether this node's turn at an instruction has come, once app neighbours are in force: the
+ * group schedule every operation that takes an app down shares (appNeighbours/appTurns). It goes
+ * once a neighbour has taken its "down", and says it is up once the instruction is carried out
+ * (`goes`).
+ * @param {{name: string}} app
+ * @param {string} kind
+ * @param {number} date - the instruction's date, ms
+ * @returns {Promise<{go: true, goes: boolean}|{go: false, until: number}>} `goes` whether it told
+ *   the app's holders it is down.
+ */
+async function turnByNeighbours(app, kind, date) {
+  if (!await appTurns.takesTurns(app.name)) return { go: true, goes: false };
+  const operation = `${kind}:${date}`;
+  const decision = await appTurns.decide(app.name, 'short', operation);
+  const until = decision.askAt ?? Date.now() + TURN_RECHECK_MS;
+  if (!decision.go || !await appTurns.goingDown(app.name, 'short', operation)) return { go: false, until };
+  return { go: true, goes: true };
+}
+
+/**
  * Carry out once each one-off instruction this node holds for an app and has not
  * carried out, and record it; a redeploy or reinstall waits for this node's turn
- * (turnOf).
+ * (turnByNeighbours once app neighbours are in force, turnOf before).
  * @param {string} name - the app, in any case
  * @returns {Promise<{applied: number, retryAt: number|null}>} how many were carried
  *   out, and when to look again at one that is waiting for its turn or that another
@@ -235,7 +256,11 @@ async function applyOneOffs(name) {
       else if (component !== null && !components.includes(component)) done = 'for a component the app does not have';
       if (done === 'carried out') {
         // eslint-disable-next-line no-await-in-loop
-        const turn = inTurn ? await turnOf(app, entry.date) : { go: true };
+        let turn = { go: true };
+        if (inTurn) {
+          // eslint-disable-next-line no-await-in-loop
+          turn = appTurns.inForce() ? await turnByNeighbours(app, kind, entry.date) : await turnOf(app, entry.date);
+        }
         if (!turn.go) {
           const waitKey = `${app.name}|${component}|${kind}|${entry.date}`;
           if (!waitingSaid.has(waitKey)) {
@@ -248,7 +273,12 @@ async function applyOneOffs(name) {
           continue;
         }
         // eslint-disable-next-line no-await-in-loop
-        if (await carryOut(app, component) === false) {
+        const carried = await carryOut(app, component);
+        if (turn.goes) {
+          // eslint-disable-next-line no-await-in-loop
+          await appTurns.backUp(app.name).catch((error) => log.error(`instructionApplier - ${app.name}: its holders were not told it is up: ${error.message}`));
+        }
+        if (carried === false) {
           later(Date.now() + REFUSED_RETRY_MS);
           continue;
         }
@@ -401,6 +431,7 @@ module.exports = {
   setOnApplied,
   applyOneOffs,
   turnOf,
+  turnByNeighbours,
   applyRunState,
   componentOf,
   instructedRunState,
