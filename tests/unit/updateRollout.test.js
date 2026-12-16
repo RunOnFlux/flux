@@ -934,6 +934,14 @@ describe('updateRollout', () => {
       expect(switches()).to.equal(1);
     });
 
+    it('tells its neighbours it is theirs when an install puts an app on this node, and evaluates its update', async () => {
+      const link = sinon.stub(neighbourMesh, 'link').resolves(6);
+      await updateRollout.installed('myapp');
+
+      expect(link.args).to.deep.equal([['myapp']]);
+      expect(updateRollout.stateOf('myapp')).to.not.equal(null);
+    });
+
     it('at start, tells its neighbours for every installed app that it is theirs', async () => {
       installed = { myapp: { hash: 'new' }, other: { hash: 'x' } };
       inForce = { myapp: { hash: 'new', height: 990 }, other: { hash: 'x', height: 990 } };

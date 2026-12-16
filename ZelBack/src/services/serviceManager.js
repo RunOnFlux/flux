@@ -697,7 +697,7 @@ async function startFluxFunctions() {
     });
     // An install makes the specification its caller read, and an update that came before the app
     // was recorded here found nothing to update.
-    appInstaller.setOnInstalled((appName) => updateRollout.evaluate(appName));
+    appInstaller.setOnInstalled((appName) => updateRollout.installed(appName));
     explorerService.getBlockEmitter().on('blocksProcessed', (height) => updateRollout.onBlock(height));
     explorerService.getBlockEmitter().on('blocksProcessed', (height) => volumeResizes.onBlock(height));
     shrinkCopies.configure({ lastPassBudgetMs: updateRollout.lastPassBudgetMs, settled: updateRollout.copySettled });

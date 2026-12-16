@@ -673,6 +673,19 @@ async function linkAll() {
     .catch((error) => log.error(`updateRollout - ${name}: its neighbours were not told: ${error.message}`))));
 }
 
+/**
+ * An install has put an app on this node: its update is evaluated, and, once app neighbours are in
+ * force, its neighbours are told this node is theirs.
+ * @param {string} appName
+ * @returns {Promise<void>}
+ */
+async function installed(appName) {
+  if (appTurns.inForce()) {
+    neighbourMesh.link(appName).catch((error) => log.error(`updateRollout - ${appName}: its neighbours were not told: ${error.message}`));
+  }
+  await evaluate(appName);
+}
+
 let announce = () => {};
 
 /**
@@ -783,6 +796,7 @@ async function start() {
 
 module.exports = {
   evaluate,
+  installed,
   evaluateAll,
   start,
   onBlock,
