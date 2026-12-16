@@ -15,6 +15,13 @@ const ControllerState = Object.freeze({
   STOPPING: 'stopping',
 });
 
+/**
+ * A runner's wait that ends only when wake() is called. A wait given in
+ * milliseconds is the runner's own pacing, a retry's most of all, and wake()
+ * leaves it alone.
+ */
+const UNTIL_WOKEN = Symbol('until woken');
+
 class FluxController {
   /**
    * Used for functions to stop work
@@ -30,6 +37,16 @@ class FluxController {
    * Main flux function loop timer
    */
   #loopTimeout = null;
+
+  /**
+   * Runs the next iteration of a loop that waits to be woken; null otherwise
+   */
+  #onWake = null;
+
+  /**
+   * Whether a wake arrived since the last iteration began
+   */
+  #wakeRequested = false;
 
   /**
    * Incremental Id used for each sleep request
@@ -156,19 +173,44 @@ class FluxController {
    * stopped for the life of the process instead, with nothing reading `running`
    * to notice and nothing that would start it again.
    *
-   * @param {async function():number} runner function to be run
+   * @param {async function():(number|symbol)} runner function to be run
    * @param {number} generation the run this iteration belongs to
    * @returns {Promise<void>}
    */
   async loop(runner, generation = this.#generation) {
-    const ms = await runner();
+    this.#loopTimeout = null;
+    this.#wakeRequested = false;
+    const wait = await runner();
 
     this.#loopCount += 1;
 
     if (generation !== this.#generation) return;
     if (this.#state !== ControllerState.RUNNING) return;
 
+    if (wait !== UNTIL_WOKEN) {
+      this.#scheduleLoop(runner, generation, wait);
+    } else if (this.#wakeRequested) {
+      this.#scheduleLoop(runner, generation, 0);
+    } else {
+      this.#onWake = () => this.#scheduleLoop(runner, generation, 0);
+    }
+  }
+
+  #scheduleLoop(runner, generation, ms) {
     this.#loopTimeout = setTimeout(() => this.loop(runner, generation), ms);
+  }
+
+  /**
+   * Ends an UNTIL_WOKEN wait. A wake that arrives while an iteration runs ends
+   * the wait that iteration goes on to ask for, so it is never missed.
+   * @returns {void}
+   */
+  wake() {
+    if (this.#state !== ControllerState.RUNNING) return;
+    this.#wakeRequested = true;
+    const runNext = this.#onWake;
+    this.#onWake = null;
+    runNext?.();
   }
 
   /**
@@ -186,12 +228,14 @@ class FluxController {
   stopLoop() {
     clearTimeout(this.#loopTimeout);
     this.#loopTimeout = null;
+    this.#onWake = null;
     this.#loopCount = 0;
   }
 
   /**
-   * @param {function():number} runner The function to run in a loop.
-   * The runner must return the amount of ms to wait inbetween iterations.
+   * @param {function():(number|symbol)} runner The function to run in a loop.
+   * The runner must return the amount of ms to wait inbetween iterations, or
+   * UNTIL_WOKEN to wait for wake().
    * @returns {Boolean} If the runner was started
    */
   startLoop(runner) {
@@ -294,4 +338,4 @@ class FluxController {
   }
 }
 
-module.exports = { FluxController, ControllerState };
+module.exports = { FluxController, ControllerState, UNTIL_WOKEN };

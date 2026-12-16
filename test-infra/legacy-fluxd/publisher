@@ -1,0 +1,14 @@
+#!/bin/bash
+# fluxd's ZMQ publisher on a harness node that runs fluxd as a legacy node does:
+# bound where its flux.conf's zmqpub settings name, as fluxd binds it when it
+# starts, and carrying the daemon stub's publisher. With no zmqpub setting fluxd
+# publishes nothing, and nothing listens.
+address=$(grep -m1 -E '^zmqpub[a-z]+=tcp://' "$FLUXD_CONFIG_PATH" | cut -d= -f2-)
+if [ -z "$address" ]; then
+  exec sleep infinity
+fi
+hostport="${address#tcp://}"
+host="${hostport%:*}"
+port="${hostport##*:}"
+[ "$host" = "*" ] && host=0.0.0.0
+exec socat "TCP-LISTEN:${port},bind=${host},fork,reuseaddr" "TCP:${FLUX_DAEMON_HOST}:16123"

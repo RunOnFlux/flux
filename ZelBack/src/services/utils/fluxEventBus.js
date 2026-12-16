@@ -77,6 +77,9 @@ const Checkpoint = Object.freeze({
   // The explorer is about to process a block, and has not fetched it yet. Keyed
   // by the block's height.
   EXPLORER_BEFORE_BLOCK: 'explorer:beforeBlock',
+  // FluxOS is about to have fluxd publish the ZMQ topics it follows, and then
+  // follow what fluxd publishes.
+  FLUXD_BEFORE_PUBLISHES: 'fluxd:beforePublishes',
   // A rebuild of the app registry has built its new copy from the message log and
   // holds the registry lock; the copy has not yet replaced the registry.
   REGISTRY_BEFORE_SWAP: 'registry:beforeSwap',
@@ -88,6 +91,9 @@ const Checkpoint = Object.freeze({
   ADDRESS_RECORD_BEFORE_SWAP: 'addressRecord:beforeSwap',
   // A give-up pass holds the pass lock and has not yet read anything.
   GIVEUP_BEFORE_PASS: 'giveUp:beforePass',
+  // A block that arrived inside the node list's fetch interval has waited it out,
+  // and whether a fetch since has read it is not yet decided.
+  NETWORKSTATE_BEFORE_DEFERRED_READ: 'networkState:beforeDeferredRead',
   // The spawn loop is between passes: the last pass, and any install it started,
   // has finished, and the next has read nothing.
   SPAWNER_BEFORE_PASS: 'spawner:beforePass',

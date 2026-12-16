@@ -23,7 +23,9 @@ import {
   getSubnetConfig, setIpGroups, SLOT_WIDTH, REGISTRY_ALIAS, REGISTRY_FAULTS_ALIAS, STORAGE_HOST,
 } from './subnet-config.js';
 import { closeDb, dbClient } from './db-client.js';
-import { FLUXD_PUBLISHED_PORT, newFluxdLogin, setFluxdLogin } from './fluxd-control.js';
+import {
+  FLUXD_PUBLISHED_PORT, newFluxdLogin, setFluxdLogin, setZmqTopics,
+} from './fluxd-control.js';
 import { controlFetch } from './control-fetch.js';
 import {
   clearInfraDeath, infraDeathError, reportInfraDeath, sleepUnlessInfraDead,
@@ -1147,6 +1149,15 @@ export async function createTestEnv({
   // no flux.conf, and fluxd reached with the cookie and port in fluxd's run files
   // (framework/fluxd-control.js).
   credentialNodes = [],
+  // The topics fluxd tells a node it publishes, by index of a credentialNodes node:
+  // { 1: ['hashblockheight'] }. The daemon stub publishes hashblock and
+  // hashblockheight on every block; every other node is told of none and polls.
+  zmqTopics = {},
+  // Legacy nodes that run fluxd as a legacy node does, by index: a fluxd with
+  // neither getindexinfo nor getzmqnotifications, so FluxOS reads both from its
+  // flux.conf; zelcash.service, its publisher, bound where flux.conf's zmqpub
+  // settings name and restarted when FluxOS rewrites them; and flux-cli.
+  legacyFluxdNodes = [],
   // Nodes created with FluxOS not started, by node index: the container boots and
   // FluxOS starts at env.releaseNode(index).
   fluxosHeldNodes = [],
@@ -1227,6 +1238,12 @@ export async function createTestEnv({
   for (const index of credentialNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: credentialNodes names node ${index}, outside a fleet of ${nodes}`);
     if (legacyNodes.includes(index) || pm2Nodes[index] !== undefined) throw new Error(`createTestEnv: credentialNodes names node ${index}, which is not an Arcane node`);
+  }
+  for (const index of Object.keys(zmqTopics).map(Number)) {
+    if (!credentialNodes.includes(index)) throw new Error(`createTestEnv: zmqTopics names node ${index}, which reads its flux.conf fixture: only a credentialNodes node asks fluxd for its topics`);
+  }
+  for (const index of legacyFluxdNodes) {
+    if (!legacyNodes.includes(index)) throw new Error(`createTestEnv: legacyFluxdNodes names node ${index}, which is not a legacy node`);
   }
   // Legacy nodes whose apps folder is reached through a symlink, as an operator's
   // is after moving the flux directory to another disk, by node index.
@@ -1503,7 +1520,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1541,7 +1558,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = []) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = []) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1616,6 +1633,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       NODE_COUNT: String(nodes),
       INITIAL_HEIGHT: String(initialHeight),
       CONFIRMATION_INTERVAL_BLOCKS: String(confirmationIntervalBlocks),
+      ZMQ_ENDPOINT: `tcp://${DAEMON_IP}:16123`,
     }))
     .withBindMounts([{
       source: fixturesDir,
@@ -1680,6 +1698,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     await setFluxdLogin(subnet.nodeIp(Number(i) + 1), login);
   }
   env.credentialNodes = [...credentialNodes];
+  for (const [i, topics] of Object.entries(zmqTopics)) {
+    await setZmqTopics(subnet.nodeIp(Number(i) + 1), topics);
+  }
 
   for (const [ip, status] of Object.entries(nodeStatusOverrides)) {
     await fetch(`http://${DAEMON_IP}:18232/node-status/${ip}`, {
@@ -1687,6 +1708,12 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
     });
+  }
+
+  // A legacy node's fluxd answers neither getindexinfo nor getzmqnotifications:
+  // FluxOS reads both from its flux.conf.
+  for (const i of legacyFluxdNodes) {
+    await controlFetch(`http://${DAEMON_IP}:18232/released-fluxd/${subnet.nodeIp(i + 1)}`, { method: 'POST' });
   }
 
   for (const failure of rpcFailures) {
@@ -1957,6 +1984,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       FLUX_ADMIN_ZELID: nodeManifest.zelid,
       FLUX_API_PORT: '16127',
       FLUX_SYNCTHING_HOST: SYNCTHING_IP,
+      FLUX_DAEMON_HOST: DAEMON_IP,
       FLUX_SYNCTHING_PORT: '8384',
       NODE_EXTRA_CA_CERTS: '/usr/local/share/ca-certificates/test-registry.crt',
       FLUX_E2E_DOCKER_STORE: dockerStore,
@@ -1987,6 +2015,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       }
     }
     if (!isLegacy) nodeEnv.FLUXOS_PATH = '/flux';
+    if (legacyFluxdNodes.includes(i)) nodeEnv.FLUX_LEGACY_FLUXD = '1';
     if (fluxosHeldNodes.includes(i)) nodeEnv.FLUX_FLUXOS_HELD = '1';
     if (upnpdNodes.includes(i)) {
       const { txhash, outidx } = deterministicList[i];
@@ -2194,8 +2223,10 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       const container = await n.builder.start();
       started.push(container);
       if (fluxosHeldNodes.includes(n.index)) {
-        const booted = await execInContainer(container, 'systemctl is-system-running --wait');
-        if (booted.stdout.trim() === 'starting') throw new Error(`createTestEnv: held node ${n.index} never finished booting`);
+        // systemd answers nothing until its bus is up, so it is asked until it says how
+        // the boot ended.
+        const booted = await execInContainer(container, 'timeout 90 sh -c \'until systemctl is-system-running --wait 2>/dev/null | grep -qxE "running|degraded"; do sleep 0.2; done\'');
+        if (booted.exitCode !== 0) throw new Error(`createTestEnv: held node ${n.index} never finished booting`);
       }
       return { ...n, container };
     });

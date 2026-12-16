@@ -10,11 +10,11 @@ carry the SAME factor, or the property between them is deleted or inverted.
 
 ## Pairs checked at fleet boot
 
-The two halves of a pair need not live in the same layer: `explorerPollIntervalMs` is in `shared.js` and `handbackTurnMs` is in a suite's overrides. `test-infra/runner/framework/coupled-knobs.js` derives these and `test-env.js` asserts them on the EFFECTIVE config of every node of every fleet before boot. Over production's ratio passes - an uncompressed knob is slow, not wrong. Under throws.
+The two halves of a pair need not live in the same layer: `removeFluxAppsPeriod` is in `shared.js` and `handbackTurnMs` is in a suite's overrides. `test-infra/runner/framework/coupled-knobs.js` derives these and `test-env.js` asserts them on the EFFECTIVE config of every node of every fleet before boot. Over production's ratio passes - an uncompressed knob is slow, not wrong. Under throws.
 
 | property | harness pair | production ratio | how the harness gets it |
 |---|---|---:|---|
-| a handback turn holds its owner's second give-up pass | `handbackTurnMs` : `removeFluxAppsPeriod` x 4 x `explorerPollIntervalMs` | 2.73 | `derivedTurnMs(fluxapps)` - never a literal |
+| a handback turn holds its owner's second give-up pass | `handbackTurnMs` : `removeFluxAppsPeriod` x 4 x `daemonInfoIntervalMs` | 2.73 | `derivedTurnMs(fluxapps)` - never a literal |
 | a departure is visible before the next holder decides | give-up pass : `DEPARTURE_ANNOUNCE_MS` | - | `assertTurnPacing(fluxapps)` |
 | a holder's own announcement outlasts the turn it acts in | `handbackTurnMs` : `locationTtlS` less the announce interval | 0.92 | `assertTurnPacing(fluxapps)` |
 | a standby looks at the candidate ahead as often as production before its turn | `masterSlaveStaggerMs` : `masterSlaveIntervalMs` | 6 | `assertStaggerSpansElectionPasses(fluxapps)` |
@@ -29,11 +29,9 @@ place has to span is the passes the one ahead takes to commit, a count of
 cycles. No suite sizes a window by the stagger: a wait on the election counts its
 decisions (`waitForElectionDecisions`).
 
-A block costs more than its poll; `BLOCK_COST_OVERHEAD` carries the difference
-and is calibrated against a measurement, not chosen (model 15994ms against 15900ms
-observed over nine consecutive passes on cindy, 2026-08-20). Modelling a block as
-exactly one poll derives a step that is too SHORT, which is the direction that
-loses the property, so the factor is pinned by a unit test.
+A block costs one read of fluxd's height: the node learns of it there and
+processes it before the next. The model is pinned by a unit test against a
+measurement (16000ms against 15900ms observed over nine consecutive passes).
 
 ## Layer 2 - `shared.js`, applied to every suite
 
@@ -42,6 +40,7 @@ loses the property, so the factor is pinned by a unit test.
 | `confirmation.daemonExpiredMs` | 19200000 | 600000 | 32.0x |
 | `confirmation.daemonStaleMs` | 7500000 | 300000 | 25.0x |
 | `confirmation.pollIntervalMs` | 30000 | 5000 | 6.0x |
+| `daemon.subscriptions.silenceThresholdMs` | 120000 | 20000 | 6.0x |
 | `dosRecurrence.heldQuarantineBlocks` | 720 | 30 | 24.0x |
 | `dosRecurrence.longHoldBlocks` | 2880 | 120 | 24.0x |
 | `dosRecurrence.quarantineBlocks` | 120 | 5 | 24.0x |
@@ -64,7 +63,6 @@ loses the property, so the factor is pinned by a unit test.
 | `fluxapps.discoveryRetryMs` | 60000 | 5000 | 12.0x |
 | `fluxapps.explorerDeepRestoreBlocks` | 100 | 0 | n/a |
 | `fluxapps.explorerPollIntervalMs` | 5000 | 833 | 6.0x |
-| `fluxapps.explorerSyncRetryMs` | 120000 | 5000 | 24.0x |
 | `fluxapps.forceRemovalIntervalMs` | 7200000 | 120000 | 60.0x |
 | `fluxapps.globalCmdDelayMs` | 500 | 100 | 5.0x |
 | `fluxapps.hashSyncEphemeralPeers` | 5 | 3 | 1.7x |

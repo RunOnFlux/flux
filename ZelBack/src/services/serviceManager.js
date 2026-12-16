@@ -7,6 +7,7 @@ const cacheManager = require('./utils/cacheManager').default;
 const log = require('../lib/log');
 const dbHelper = require('./dbHelper');
 const { untilSucceeds } = require('./utils/untilSucceeds');
+const fluxEventBus = require('./utils/fluxEventBus');
 const explorerService = require('./explorerService');
 const fluxCommunication = require('./fluxCommunication');
 const networkStateService = require('./networkStateService');
@@ -57,8 +58,10 @@ const policyStore = require('./policyStore');
 const containerRuntimeService = require('./containerRuntimeService');
 const fluxCommunicationMessagesSender = require('./fluxCommunicationMessagesSender');
 const appQueryService = require('./appQuery/appQueryService');
+const daemonHeightSource = require('./daemonService/daemonHeightSource');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
+const daemonSubscriptionService = require('./daemonService/daemonSubscriptionService');
 const runtimeKey = require('./daemonService/runtimeKey');
 const paymentPositions = require('./migrations/paymentPositions');
 const placements = require('./migrations/placements');
@@ -308,6 +311,25 @@ async function prepareDatabaseSchema() {
  * it calls; the integration harness covers the sequence.
  */
 /**
+ * Has fluxd publish the ZMQ topics FluxOS follows (on a legacy node it may rewrite
+ * flux.conf and restart fluxd), then follows what fluxd publishes now.
+ * @returns {Promise<void>}
+ */
+async function ensureFluxdPublishes() {
+  const { daemon: { zmqport } } = config;
+  log.info(`Ensuring zmq is enabled for fluxd on port: ${zmqport}`);
+  try {
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.FLUXD_BEFORE_PUBLISHES);
+    if (!await systemService.enableFluxdZmq(`tcp://127.0.0.1:${zmqport}`)) return;
+    await daemonServiceUtils.waitForFluxd();
+    daemonHeightSource.followAnnouncements();
+    daemonSubscriptionService.start();
+  } catch (err) {
+    log.error(err);
+  }
+}
+
+/**
  * While the node maps through UPnP and has a router address, each read when the step is due:
  * its firewall rules for UPnP are written again every hour, against an operator removing them on
  * a legacy node, and from a minute after the start other nodes are asked every 8 minutes to call
@@ -505,7 +527,8 @@ async function startFluxFunctions() {
     // (above) is not awaited: it waits for fluxd itself, within boot's deadline.
     await daemonServiceUtils.waitForFluxd();
     // awaited so isDaemonSynced cache is populated before hash sync reads it
-    await daemonServiceMiscRpcs.daemonBlockchainInfoService();
+    await daemonHeightSource.start();
+    daemonSubscriptionService.start();
     // Before daemonReady, so manageAppsOnBoot's wait for fluxd ends on the hold.
     const addressIndexed = fluxNetworkHelper.checkInsightExplorerAllowed(daemonServiceMiscRpcs.isInsightExplorer());
     globalState.daemonReady = true;
@@ -819,15 +842,7 @@ async function startFluxFunctions() {
     startDbDependentServices();
     log.info('Starting setting Node Geolocation');
     geolocationService.setNodeGeolocation();
-    setTimeout(() => {
-      const { daemon: { zmqport } } = config;
-      log.info(`Ensuring zmq is enabled for fluxd on port: ${zmqport}`);
-      try {
-        systemService.enableFluxdZmq(`tcp://127.0.0.1:${zmqport}`);
-      } catch (err) {
-        log.error(err);
-      }
-    }, bootDelay(20 * 60 * 1000));
+    setTimeout(ensureFluxdPublishes, bootDelay(20 * 60 * 1000));
     explorerService.initiateBlockProcessor(true, true);
     log.info('Flux Block Processing Service started');
     setTimeout(() => {
@@ -925,4 +940,5 @@ module.exports = {
   prepareDatabaseSchema,
   // testing exports
   dosState,
+  ensureFluxdPublishes,
 };

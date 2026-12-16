@@ -69,6 +69,35 @@ jobs:
             -f "inputs[ref_type]=${GITHUB_REF_TYPE}" \
             -f "inputs[claimed_hash]=${NEW_HASH}"
 
+  # Installs the way a node installs (scripts off, then secp256k1 rebuilt) on the oldest
+  # distributions the network runs, on both CPU architectures, and loads every native module.
+  native-modules:
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ['debian:12', 'ubuntu:22.04']
+    env:
+      NODE_VERSION: 24.14.1
+    steps:
+      - name: Install Node.js and build tools
+        run: |
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq curl xz-utils ca-certificates git build-essential python3
+          ARCH=$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${ARCH}.tar.xz" | tar -xJ -C /opt
+          echo "/opt/node-v${NODE_VERSION}-linux-${ARCH}/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - name: Install as a node does
+        run: npm install --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npm rebuild secp256k1
+      - name: Load the native modules
+        run: node scripts/check-native-modules.js
+
   build:
     runs-on: ${{ matrix.os }}
     # id-token lets the Codecov upload prove which repository and run it comes from.

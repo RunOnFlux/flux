@@ -2,7 +2,9 @@ module.exports = {
   testEventStream: true,
   logConsole: true,
   fluxTeamFluxID: '19J4Ef396goaQhrqgNLTFvtCXYqjFAx2Js',
-  daemon: { host: '25.192.0.3' },
+  // The silence a node takes as announcements having stopped is four of the
+  // ticker's blocks, as production's is four of the chain's.
+  daemon: { host: '25.192.0.3', subscriptions: { silenceThresholdMs: 20000 } },
   benchmark: { host: '25.192.0.3' },
   // upnpService builds its client at module load, and with no gateway URL the client
   // discovers one by SSDP - every node multicasting to 239.255.255.250:1900 for the life of
@@ -270,29 +272,8 @@ module.exports = {
       domainShareMs: { enterprise: 600000, standard: 600000 },
     },
     spawnDelayMultiplier: 0.002,
+    // 1:1 with the ticker's block, as production's is with a 30 s block.
     daemonInfoIntervalMs: 5000,
-    // The poll is NOT how often the chain is asked - pollForNewBlocks reads a
-    // height cached by daemonServiceMiscRpcs and refreshed on its own
-    // daemonInfoIntervalMs timer. It is the rate at which the node works
-    // through blocks once it knows it is behind, and its share of the
-    // tip-refresh window is what decides whether a block is still the tip when
-    // it is processed - which is what gates every maintenance pass hung off
-    // block processing.
-    //
-    // Both clocks are already 1:1 with block time at either scale - 30s/30s in
-    // production, 5s/5s here - so one block arrives per window either way. What
-    // has to hold is the poll's share of that window:
-    //
-    //   production   5000 / 30000  =  16.7%
-    //   here          833 /  5000  =  16.7%
-    //
-    // 250ms was three times MORE forgiving than production, which is the wrong
-    // direction: a node too slow to clear a window's block, so blocks bunch and
-    // maintenance is skipped, is a production failure the harness would never
-    // show. Suite 55 hit that failure twice and it was read as a harness
-    // artefact; making the harness faster until it stops happening is the same
-    // move one layer down. Measured at 4.8s a block at the old hardcoded 5000,
-    // which was poll-dominated - a block sat unnoticed for a whole window.
     // How many blocks between runs of the give-up pass, which is what suites
     // waiting on a surplus trim, an expiry or a reinstall actually wait for.
     // Production's 11 costs 44 blocks a firing once speedMultiplier is applied,
@@ -304,7 +285,6 @@ module.exports = {
     // longer holds.
     removeFluxAppsPeriod: 4,
     explorerPollIntervalMs: 833,
-    explorerSyncRetryMs: 5000,
     explorerDeepRestoreBlocks: 0,
     imageUpdateCheckIntervalMs: 5000,
     imageUpdateInitialDelayMinMs: 1000,

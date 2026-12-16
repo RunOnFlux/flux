@@ -223,6 +223,104 @@ describe('networkStateManager tests', () => {
     it('does not refresh on a block arriving inside the floor', async () => {
       expect(await refreshesAfter(24_900)).to.equal(0);
     });
+
+    describe('a block inside the floor', () => {
+      let clock;
+      let blockEmitter;
+      let nsm;
+      let now;
+
+      beforeEach(async () => {
+        blockEmitter = new EventEmitter();
+        fetcher.resolves(defaultNetworkState);
+        now = 1_000_000_000n;
+        sinon.stub(process.hrtime, 'bigint').callsFake(() => now);
+        nsm = new NetworkStateManager(fetcher, { stateEvent: 'blocksProcessed', stateEmitter: blockEmitter });
+        await nsm.start();
+        fetcher.resetHistory();
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        now += 20_000n * 1_000_000n;
+      });
+
+      afterEach(async () => {
+        clock.restore();
+        await nsm.stop();
+      });
+
+      it('is read when the floor ends', async () => {
+        blockEmitter.emit('blocksProcessed', 1946562);
+        await clock.tickAsync(4_999);
+        expect(fetcher.callCount).to.equal(0);
+
+        now += 5_000n * 1_000_000n;
+        await clock.tickAsync(1);
+        expect(fetcher.callCount).to.equal(1);
+      });
+
+      it('and a second inside the same floor are read once, for the second', async () => {
+        const reads = [];
+        const deferred = [];
+        nsm.on('updated', (height) => reads.push(height));
+        nsm.on('deferred', (height) => deferred.push(height));
+        blockEmitter.emit('blocksProcessed', 1946562);
+        blockEmitter.emit('blocksProcessed', 1946563);
+        now += 5_000n * 1_000_000n;
+        await clock.tickAsync(5_000);
+
+        expect(deferred).to.deep.equal([1946562, 1946563]);
+        expect(fetcher.callCount).to.equal(1);
+        expect(reads).to.deep.equal([1946563]);
+      });
+
+      it('is not read again when a newer block was read as the floor ended', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
+        blockEmitter.emit('blocksProcessed', 1946562);
+        now += 5_001n * 1_000_000n;
+        blockEmitter.emit('blocksProcessed', 1946563);
+        await new Promise((r) => { setImmediate(r); });
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(1);
+        expect(reads).to.deep.equal([1946563]);
+      });
+
+      it('takes the place of a block arriving after the newer read began, and reads it', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
+        blockEmitter.emit('blocksProcessed', 1946562);
+        now += 5_001n * 1_000_000n;
+        blockEmitter.emit('blocksProcessed', 1946563);
+        await new Promise((r) => { setImmediate(r); });
+        blockEmitter.emit('blocksProcessed', 1946564);
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(2);
+        expect(reads).to.deep.equal([1946563, 1946564]);
+      });
+
+      it('is read when lower than a block read before it, as a reorg sends one', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
+        now += 5_001n * 1_000_000n;
+        blockEmitter.emit('blocksProcessed', 1946563);
+        await new Promise((r) => { setImmediate(r); });
+        blockEmitter.emit('blocksProcessed', 1946562);
+        await clock.tickAsync(25_000);
+
+        expect(fetcher.callCount).to.equal(2);
+        expect(reads).to.deep.equal([1946563, 1946562]);
+      });
+
+      it('is not read once the manager has stopped', async () => {
+        blockEmitter.emit('blocksProcessed', 1946562);
+        await nsm.stop();
+        now += 5_000n * 1_000_000n;
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(0);
+      });
+    });
   });
 
   it('should return filter map when searching state by pubkey', async () => {
@@ -1067,6 +1165,8 @@ describe('networkStateManager tests', () => {
     };
 
     const nsm = new NetworkStateManager(fetcher, options);
+    const reads = [];
+    nsm.on('updated', (height) => reads.push(height));
     const startPromise = nsm.start();
     await clock.tickAsync(fetchtime);
     await startPromise;
@@ -1097,6 +1197,8 @@ describe('networkStateManager tests', () => {
     await nsm.waitIndexesReady;
     expect(nsm.fetchQueued).to.be.false;
     expect(nsm.indexesReady).to.be.true;
+    // the queued fetch is for the newest block that arrived while the first ran
+    expect(reads).to.deep.equal([null, blockCount - 2, blockCount]);
 
     // do one more block, to make sure it will still process blocks
     // Advance to next fetch phase before emitting the block

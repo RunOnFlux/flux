@@ -387,6 +387,11 @@ fi
 if [ -n "$FLUX_SYNCTHING_HOST" ]; then
   ln -sf /etc/systemd/system/syncthing-forward.service /etc/systemd/system/multi-user.target.wants/syncthing-forward.service
 fi
+# A node that runs fluxd as a legacy node does: zelcash.service and flux-cli.
+if [ "$FLUX_LEGACY_FLUXD" = "1" ]; then
+  ln -sf /flux/test-infra/legacy-fluxd/flux-cli /usr/local/bin/flux-cli
+  ln -sf /etc/systemd/system/zelcash.service /etc/systemd/system/multi-user.target.wants/zelcash.service
+fi
 if [ "$FLUX_SYNCTHING_MODE" = "binary" ]; then
   ln -sf /etc/systemd/system/flux-syncthing-metrics.service /etc/systemd/system/multi-user.target.wants/flux-syncthing-metrics.service
 fi
