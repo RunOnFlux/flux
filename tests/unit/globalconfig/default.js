@@ -174,6 +174,7 @@ module.exports = {
   minimumFluxBenchAllowedVersion: '6.2.0',
   minimumFluxOSAllowedVersion: '8.0.0',
   sessionGrantsFrom: '8.26.0',
+  appNeighboursFrom: '8.27.0',
   sessionRevocationsFromHeight: 2000000,
   minimumNodeJsAllowedVersion: '24.14.1',
   minimumSyncthingAllowedVersion: '1.27.6',
@@ -336,6 +337,15 @@ module.exports = {
       delay: 120, // in seconds
     },
     instructionTurnDeadlineMs: 10 * 60 * 1000,
+    appTurns: {
+      sharePercent: 10,
+      budget: 1,
+      stopAt: 2,
+      slotMsPerComponent: 30 * 1000,
+      switchMsPerComponent: 20 * 1000,
+      quietMs: 60 * 1000,
+      inPlaceShrinkMs: 60 * 60 * 1000,
+    },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week
     newMinBlocksAllowance: 100, // app can be registered for a minimum of this blocks ~ 3 hours - to allow users to cancel application subscription

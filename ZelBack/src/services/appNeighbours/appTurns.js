@@ -1,0 +1,131 @@
+// When this holder of an app may go down for an operation that takes the app down (an update's
+// switch, a redeploy, a reinstall, an in-place shrink), and what it tells the app's other holders
+// as it goes and as it comes back.
+//
+// The app's groups and turns come from its specification in force (groupSchedule), the decision
+// from this node's table of the app's holders (downRules, neighbourMesh), the numbers from
+// `config.fluxapps.appTurns`. A holder goes down only once a neighbour has taken its "down"
+// entry: a holder no neighbour hears goes nowhere.
+//
+// In force once the network's minimum FluxOS version is at least `appNeighboursFrom`, the first
+// release whose nodes answer as app neighbours.
+
+const config = require('config');
+const dbHelper = require('../dbHelper');
+const serviceHelper = require('../serviceHelper');
+const appQueryService = require('../appQuery/appQueryService');
+const mountParser = require('../utils/mountParser');
+const { globalAppsInformation } = require('../utils/appConstants');
+const groupSchedule = require('./groupSchedule');
+const downRules = require('./downRules');
+const neighbourMesh = require('./neighbourMesh');
+
+/**
+ * Whether an app's holders take turns by app neighbours.
+ * @returns {boolean}
+ */
+function inForce() {
+  return serviceHelper.semverAtLeast(config.minimumFluxOSAllowedVersion, config.appNeighboursFrom);
+}
+
+/**
+ * An app's schedule, from its specification in force.
+ * @param {string} appName
+ * @returns {Promise<{groups: number, timing: object}|null>} Null when the app has no
+ *   specification in force this node can read.
+ */
+async function scheduleOf(appName) {
+  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  const row = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!row) return null;
+  const { readable: [spec] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
+  if (!spec) return null;
+  const turns = config.fluxapps.appTurns;
+  const components = spec.version <= 3 ? 1 : Math.max(1, (spec.compose ?? []).length);
+  const synced = mountParser.syncedComponentIdentifiers(spec).length > 0;
+  return {
+    groups: groupSchedule.groupCount(spec.instances ?? 1, { sharePercent: turns.sharePercent, synced }),
+    timing: {
+      turnMs: groupSchedule.turnMs(components, turns),
+      lateMs: components * turns.switchMsPerComponent,
+      quietMs: turns.quietMs,
+      shrinkWindowMs: turns.inPlaceShrinkMs,
+    },
+  };
+}
+
+/**
+ * Whether this holder may go down now for an operation, and if not, when to ask again.
+ * @param {string} appName
+ * @param {('short'|'shrink')} op
+ * @param {string} operation An update's hash or an instruction's key.
+ * @param {number} [now]
+ * @returns {Promise<{go: boolean, why: string, askAt: (number|null)}>} `askAt` the start of this
+ *   holder's group's next turn (its late-start point for a shrink), null when it cannot be told.
+ */
+async function decide(appName, op, operation, now = Date.now()) {
+  const [own, schedule] = await Promise.all([neighbourMesh.ownHolder(), scheduleOf(appName)]);
+  if (!own || !schedule) return { go: false, why: 'this node or the app\'s schedule is unknown', askAt: null };
+  const { groups, timing } = schedule;
+  const group = groupSchedule.groupOf(appName, own.collateral, groups);
+  const entries = neighbourMesh.entriesOf(appName).map((entry) => ({ ...entry, group: groupSchedule.groupOf(appName, entry.holder, groups) }));
+  const decision = downRules.mayGoDown({
+    appName,
+    own: own.collateral,
+    group,
+    groups,
+    op,
+    operation,
+    entries,
+    now,
+    timing,
+    budget: config.fluxapps.appTurns.budget,
+    stopAt: config.fluxapps.appTurns.stopAt,
+  });
+  const latest = groupSchedule.latestTurnOf(now, group, groups, timing.turnMs);
+  const next = latest + groups * timing.turnMs;
+  if (op !== 'shrink') return { ...decision, askAt: next };
+  return { ...decision, askAt: now < latest + timing.lateMs ? latest + timing.lateMs : next + timing.lateMs };
+}
+
+/**
+ * Tells the app's holders this holder goes down, and whether any neighbour took it. One that no
+ * neighbour took is withdrawn: the holder stays up.
+ * @param {string} appName
+ * @param {('short'|'shrink')} op
+ * @param {string} operation
+ * @returns {Promise<boolean>} Whether it may go down.
+ */
+async function goingDown(appName, op, operation) {
+  if (await neighbourMesh.publish(appName, { state: 'down', op, operation }) > 0) return true;
+  await neighbourMesh.publish(appName, { state: 'up', op: null, operation: null });
+  return false;
+}
+
+/**
+ * Tells the app's holders this holder will shrink a volume in place in its group's next turn.
+ * @param {string} appName
+ * @param {string} operation
+ * @returns {Promise<number>} How many neighbours took it.
+ */
+async function announceShrink(appName, operation) {
+  return neighbourMesh.publish(appName, { state: 'announced', op: 'shrink', operation });
+}
+
+/**
+ * Tells the app's holders this holder is up.
+ * @param {string} appName
+ * @returns {Promise<number>} How many neighbours took it.
+ */
+async function backUp(appName) {
+  return neighbourMesh.publish(appName, { state: 'up', op: null, operation: null });
+}
+
+module.exports = {
+  inForce,
+  scheduleOf,
+  decide,
+  goingDown,
+  announceShrink,
+  backUp,
+};
