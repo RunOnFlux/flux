@@ -103,9 +103,13 @@ const Checkpoint = Object.freeze({
   // A spawner attempt has chosen its app and made its claim, and has not yet
   // taken the spawner's lock for its install. Keyed by the app name.
   SPAWNER_BEFORE_INSTALL: 'spawner:beforeInstall',
-  // A give-up pass has decided to hand an app back and has not yet checked the
-  // chain height or started the removal. Keyed by the app name.
+  // A give-up pass has decided to remove an app and its safety gate has let it,
+  // and the removal has not started: for a hand-back, the chain height is not yet
+  // checked either. Keyed by the app name.
   GIVEUP_BEFORE_REMOVAL: 'giveUp:beforeRemoval',
+  // A give-up pass has read the apps this node holds, decrypted, and has decided
+  // about none of them.
+  GIVEUP_AFTER_READ: 'giveUp:afterRead',
   // A copy is stopped to be handed back and its folder is not yet scanned. Keyed by
   // the folder id.
   LEAVING_COPY_BEFORE_SCAN: 'leavingCopy:beforeScan',
