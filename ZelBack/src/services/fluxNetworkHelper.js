@@ -1234,13 +1234,12 @@ async function getDecidedAddress() {
     notePublicAddress('Public address: fluxd did not answer getnetworkinfo');
     return null;
   }
-  const decided = response.data?.decided_address;
-  fluxdDecidesAddress = Boolean(decided);
-  if (!decided) {
+  fluxdDecidesAddress = ownListing.fluxdDecidesAddresses(response.data);
+  if (!fluxdDecidesAddress) {
     notePublicAddress('Public address: fluxd does not decide addresses');
     return null;
   }
-  const reported = decided.address || '';
+  const reported = response.data.decided_address?.address || '';
   if (!reported) {
     notePublicAddress('Public address: fluxd has not decided an address yet');
     return null;
