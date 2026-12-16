@@ -31,6 +31,8 @@ const RESYNC_REASONS = {
 
 const handlers = new Map();
 const subscribers = [];
+// The addresses and topics the open sockets were opened for.
+let openedFor = null;
 
 /**
  * The address FluxOS connects to for a topic.
@@ -90,14 +92,13 @@ function tellDisconnected(topics) {
 }
 
 /**
- * Opens one socket per address for the topics consumers asked for. An address the
- * socket refuses leaves its topics unsubscribed: a node starts whatever its flux.conf
- * names.
+ * Opens one socket per address for the topics consumers asked for, where fluxd
+ * publishes them now. Called again, it opens them again only where that changed. An
+ * address the socket refuses leaves its topics unsubscribed: a node starts whatever
+ * its flux.conf names.
  * @returns {string[]} The topics subscribed.
  */
 function start() {
-  if (subscribers.length) return subscribers.flatMap((subscriber) => subscriber.subscribedTopics());
-
   const settings = config.daemon.subscriptions;
   const byEndpoint = new Map();
   [...handlers.keys()].forEach((topic) => {
@@ -106,6 +107,12 @@ function start() {
     if (!byEndpoint.has(endpoint)) byEndpoint.set(endpoint, []);
     byEndpoint.get(endpoint).push(topic);
   });
+
+  const wanted = JSON.stringify([...byEndpoint]);
+  if (wanted === openedFor) return subscribers.flatMap((subscriber) => subscriber.subscribedTopics());
+  // eslint-disable-next-line no-use-before-define
+  stop();
+  openedFor = wanted;
 
   byEndpoint.forEach((topics, endpoint) => {
     const subscriber = createFluxdSubscriber({
@@ -147,6 +154,7 @@ function start() {
  * @returns {void}
  */
 function stop() {
+  openedFor = null;
   subscribers.splice(0).forEach((subscriber) => subscriber.stop());
 }
 

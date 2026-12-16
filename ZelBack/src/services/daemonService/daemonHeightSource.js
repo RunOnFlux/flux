@@ -85,6 +85,11 @@ function readHeight(cause) {
   return reads;
 }
 
+/**
+ * Follows the block topic fluxd publishes, once there is one: the first that
+ * appears, at boot or later. Reads nothing.
+ * @returns {void}
+ */
 function followAnnouncements() {
   if (topic) return;
 
@@ -126,5 +131,6 @@ function currentMode() {
 module.exports = {
   Mode,
   currentMode,
+  followAnnouncements,
   start,
 };

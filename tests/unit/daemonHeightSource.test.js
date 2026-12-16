@@ -59,6 +59,20 @@ describe('daemonHeightSource tests', () => {
       });
     });
 
+    it('is followed, with no read, once fluxd begins to publish it after the start', async () => {
+      available = new Set();
+      await source.start();
+      expect(subscriptions).to.have.length(0);
+      read.resetHistory();
+
+      available = new Set(['hashblockheight']);
+      source.followAnnouncements();
+      expect(subscriptions.map(({ topic }) => topic)).to.deep.equal(['hashblockheight']);
+      sinon.assert.notCalled(read);
+      await announce();
+      expect(source.currentMode()).to.equal('announced');
+    });
+
     it('is subscribed once however often it is started', async () => {
       await source.start();
       await source.start();

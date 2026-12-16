@@ -163,6 +163,38 @@ describe('daemonSubscriptionService tests', () => {
     expect(() => service.subscribe('hashblock', {})).to.throw('Topic hashblock needs an onMessage handler');
   });
 
+  it('opens a socket for a topic fluxd begins to publish after the first start', () => {
+    service.subscribe('hashblock', { onMessage: () => {} });
+    expect(service.start()).to.deep.equal([]);
+
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+
+    expect(service.start()).to.deep.equal(['hashblock']);
+    expect(created.map(({ options }) => options.endpoint)).to.deep.equal(['tcp://127.0.0.1:16123']);
+  });
+
+  it('keeps its sockets when started again where fluxd still publishes the same', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.start();
+
+    expect(service.start()).to.deep.equal(['hashblock']);
+    expect(created).to.have.length(1);
+    sinon.assert.notCalled(created[0].stop);
+  });
+
+  it('moves to the address fluxd publishes on now, closing the old socket', () => {
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
+    service.subscribe('hashblock', { onMessage: () => {} });
+    service.start();
+
+    published.set('zmqpubhashblock', 'tcp://127.0.0.1:16124');
+    service.start();
+
+    sinon.assert.calledOnce(created[0].stop);
+    expect(created.map(({ options }) => options.endpoint)).to.deep.equal(['tcp://127.0.0.1:16123', 'tcp://127.0.0.1:16124']);
+  });
+
   it('closes every socket on stop, and opens them again on the next start', () => {
     published.set('zmqpubhashblock', 'tcp://127.0.0.1:16123');
     service.subscribe('hashblock', { onMessage: () => {} });
