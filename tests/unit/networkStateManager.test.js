@@ -272,6 +272,33 @@ describe('networkStateManager tests', () => {
         expect(reads).to.deep.equal([1946563]);
       });
 
+      it('is not read again when a newer block was read as the floor ended', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
+        blockEmitter.emit('blocksProcessed', 1946562);
+        now += 5_001n * 1_000_000n;
+        blockEmitter.emit('blocksProcessed', 1946563);
+        await new Promise((r) => { setImmediate(r); });
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(1);
+        expect(reads).to.deep.equal([1946563]);
+      });
+
+      it('takes the place of a block arriving after the newer read began, and reads it', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
+        blockEmitter.emit('blocksProcessed', 1946562);
+        now += 5_001n * 1_000_000n;
+        blockEmitter.emit('blocksProcessed', 1946563);
+        await new Promise((r) => { setImmediate(r); });
+        blockEmitter.emit('blocksProcessed', 1946564);
+        await clock.tickAsync(5_000);
+
+        expect(fetcher.callCount).to.equal(2);
+        expect(reads).to.deep.equal([1946563, 1946564]);
+      });
+
       it('is not read once the manager has stopped', async () => {
         blockEmitter.emit('blocksProcessed', 1946562);
         await nsm.stop();

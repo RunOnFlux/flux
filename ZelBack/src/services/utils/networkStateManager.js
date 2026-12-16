@@ -4,6 +4,7 @@ const { FluxController } = require('./fluxController');
 const { normalizeSocketAddress, ipsMatch, extractPort } = require('./socketAddressUtils');
 
 const log = require('../../lib/log');
+const fluxEventBus = require('./fluxEventBus');
 
 /**
  * The Fluxnode as returned by fluxd
@@ -140,6 +141,17 @@ class NetworkStateManager extends EventEmitter {
    * The newest block that arrived while a fetch ran, read once it has finished
    */
   #queuedBlock = null;
+
+  /**
+   * Blocks in the order they arrived: the count so far, the place of the deferred
+   * block, and the place of the newest block a started fetch covers. A fetch reads
+   * the list as it is when it starts, so it covers every block that arrived before.
+   */
+  #blocksArrived = 0;
+
+  #deferredArrival = 0;
+
+  #coveredArrival = 0;
 
   /**
    * Until we get onto NodeJS > 17.0.0 - we need this. I.e. we have no
@@ -679,10 +691,12 @@ class NetworkStateManager extends EventEmitter {
     // its place: one read covers both, made for the newest.
     const handler = async (blockHeight) => {
       let height = blockHeight;
+      this.#blocksArrived += 1;
 
       if (!this.canFetch) {
         const waiting = this.#deferredBlock !== null;
         this.#deferredBlock = blockHeight;
+        this.#deferredArrival = this.#blocksArrived;
         this.emit('deferred', blockHeight);
         if (waiting) return;
         log.info(
@@ -692,9 +706,11 @@ class NetworkStateManager extends EventEmitter {
         const woke = await this.#controller
           .sleep(NetworkStateManager.#minFetchIntervalMs - this.lastFetchElapsedMs)
           .then(() => true, () => false);
+        if (woke) await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.NETWORKSTATE_BEFORE_DEFERRED_READ);
         height = this.#deferredBlock;
         this.#deferredBlock = null;
-        if (!woke) return;
+        // A fetch started since the block arrived has read it already.
+        if (!woke || this.#deferredArrival <= this.#coveredArrival) return;
       }
 
       if (this.#fetchQueued) {
@@ -715,6 +731,7 @@ class NetworkStateManager extends EventEmitter {
         this.#queuedBlock = null;
       }
 
+      this.#coveredArrival = this.#blocksArrived;
       await this.fetchNetworkState(height);
     };
 

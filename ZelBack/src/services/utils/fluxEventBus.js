@@ -91,6 +91,9 @@ const Checkpoint = Object.freeze({
   ADDRESS_RECORD_BEFORE_SWAP: 'addressRecord:beforeSwap',
   // A give-up pass holds the pass lock and has not yet read anything.
   GIVEUP_BEFORE_PASS: 'giveUp:beforePass',
+  // A block that arrived inside the node list's fetch interval has waited it out,
+  // and whether a fetch since has read it is not yet decided.
+  NETWORKSTATE_BEFORE_DEFERRED_READ: 'networkState:beforeDeferredRead',
   // The spawn loop is between passes: the last pass, and any install it started,
   // has finished, and the next has read nothing.
   SPAWNER_BEFORE_PASS: 'spawner:beforePass',
