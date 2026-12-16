@@ -1,18 +1,19 @@
 // weight: heavy
 /*
  * A holder that cannot pull an update, learns of it late, or pulls it slowly holds up no other
- * holder, and switches in its own half's slot once it can.
+ * holder, and switches in its own group's slot once it can.
  *
- * Four holders of each app, one component, so a slot is 30 s and the slots alternate A, B, A, B
- * from the update block's chain timestamp. A block is mined every 5 s while a rollout is waited for.
+ * Four holders of each app, one component: four groups of one, so a slot is 30 s and the slots
+ * take the groups in turn from the update block's chain timestamp. A block is mined every 5 s
+ * while a rollout is waited for.
  *
  * - Cannot pull: its connections to the registry are refused. The other holders switch; it keeps
  *   running the version it has and asks again after 1, 2, 4 ... blocks. Once the registry is
- *   reachable it switches at a slot of its own half.
+ *   reachable it switches at a slot of its own group.
  * - Learns late: the update reaches it only after the other holders run it. It switches at its
- *   half's first slot after it has pulled.
+ *   group's first slot after it has pulled.
  * - Pulls slowly: its link from the registry is slowed so the pull outlasts the other holders'
- *   switches. It switches at its half's first slot after the pull, not at once.
+ *   switches. It switches at its group's first slot after the pull, not at once.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -33,15 +34,15 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const HOLDERS = [1, 2, 3, 4];
 const ALL = [0, ...HOLDERS];
-// 30 MB pulled at 2 Mbit/s: about two minutes, past the other holders' switches.
-const SLOW_PAD_BYTES = 30 * 1024 * 1024;
+// 60 MB pulled at 2 Mbit/s: about four minutes, past the other holders' switches.
+const SLOW_PAD_BYTES = 60 * 1024 * 1024;
 const SLOW_RATE_KBIT = 2000;
-// Half A's next slot after the pull, half B's after it, and the switch.
-const ROLLOUT_MS = 180000;
+// Each group's slot after the pull, a slot apart, and the switch.
+const ROLLOUT_MS = 240000;
 // A retry up to 32 blocks out at a block every 5 s, then its slot.
 const AFTER_RETRY_MS = 420000;
 // The slow pull, then its slot.
-const SLOW_MS = 480000;
+const SLOW_MS = 600000;
 
 describe('a holder that cannot pull, learns late or pulls slowly holds up no other', function () {
   let env;
@@ -69,15 +70,15 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     expect(r.exitCode, `iptables ${action}: ${r.output}`).to.equal(0);
   };
 
-  // The slot rule: switched inside a slot of its own half, the first starting at or after it was ready.
+  // The slot rule: switched inside a slot of its own group, the first starting at or after it was ready.
   const expectOwnSlot = (ready, switched, who) => {
     const {
-      startsAt, gap, half, readyAt, switchAt,
+      startsAt, gap, group, groups, readyAt, switchAt,
     } = ready;
     const { slot } = slotOf(ready, switched);
-    expect(slot % 2, `${who} switched in a slot of half ${half}`).to.equal(half);
+    expect(slot % groups, `${who} switched in a slot of group ${group}`).to.equal(group);
     expect(switchAt, `${who} booked a slot before it was ready`).to.be.at.least(readyAt);
-    expect(switchAt - readyAt, `${who} waited past its half's first slot`).to.be.below(2 * gap);
+    expect(switchAt - readyAt, `${who} waited past its group's first slot`).to.be.below(groups * gap);
     expect(startsAt + slot * gap, `${who} switched in the slot it booked`).to.equal(switchAt);
   };
   const expectNeverAllDown = (downTogether) => expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
@@ -116,7 +117,7 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     expectOwnSlot(ready, switched, 'the holder that could pull again');
   });
 
-  it('switches a holder that learns of the update late in its half\'s first slot after it', async function () {
+  it('switches a holder that learns of the update late in its group\'s first slot after it', async function () {
     this.timeout(900000);
     const appName = `e2elate${stamp}`;
     const LATE = 3;
@@ -141,7 +142,7 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
     expectOwnSlot(ready, switched, 'the late holder');
   });
 
-  it('switches a holder that pulls slowly in its half\'s first slot after the pull, holding up no other', async function () {
+  it('switches a holder that pulls slowly in its group\'s first slot after the pull, holding up no other', async function () {
     this.timeout(1200000);
     const appName = `e2eslow${stamp}`;
     const SLOW = 4;
@@ -164,7 +165,7 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
       expectNeverAllDown(downTogether);
       const ready = appEvents(env, SLOW, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
       const switched = appEvents(env, SLOW, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
-      expect(ready.readyAt, 'canary: the slow holder was ready only after its first slot').to.be.above(ready.startsAt + (ready.half + 1) * ready.gap);
+      expect(ready.readyAt, 'canary: the slow holder was ready only after its first slot').to.be.above(ready.startsAt + (ready.group + 1) * ready.gap);
       expectOwnSlot(ready, switched, 'the slow holder');
     } finally {
       await clearTrafficShaping(client(SLOW).container);

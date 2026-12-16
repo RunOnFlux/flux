@@ -3,14 +3,14 @@
  * An update survives a holder restarting before its slot, and gives way to a newer update that
  * arrives before the holders still due to switch have switched.
  *
- * Four holders, one component, so a slot is 30 s and the halves' slots alternate from the update
- * block's chain timestamp.
+ * Four holders, one component: four groups of one, so a slot is 30 s and the groups' slots come
+ * in turn from the update block's chain timestamp.
  *
- * - Restart: once every holder has booked its slot, a holder of the half whose slot comes second
- *   is restarted before it switches. What it owes is derived again at boot: it prepares the update
- *   and switches in a slot of its half.
- * - A newer update: once the first half has begun switching to the first update, a second is
- *   stored. The second half switches once, to the second update; the first half switches again,
+ * - Restart: once every holder has booked its slot, the holder whose slot comes last is restarted
+ *   before it switches. What it owes is derived again at boot: it prepares the update and switches
+ *   in a slot of its group.
+ * - A newer update: once the first group has begun switching to the first update, a second is
+ *   stored. Every later group switches once, to the second update; the first group switches again,
  *   to the second. Never every instance is down at once.
  */
 import { describe, it, before } from 'mocha';
@@ -31,10 +31,10 @@ const ALL = [0, ...HOLDERS];
 // Locations that outlive a holder's restart, so it comes back to the app it holds.
 const LOCATION_TTL_S = 600;
 const PREPARED_MS = 120000;
-// A restart, then its half's next slot and the switch.
-const AFTER_RESTART_MS = 300000;
-// The newer update's two halves, a slot apart, and the switches.
-const ROLLOUT_MS = 240000;
+// A restart, then its group's next slot and the switch.
+const AFTER_RESTART_MS = 360000;
+// The newer update's groups, a slot apart, and the switches.
+const ROLLOUT_MS = 300000;
 
 describe('an update survives a holder restarting and gives way to a newer one', function () {
   let env;
@@ -51,20 +51,19 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     await env?.teardown();
   });
 
-  // Delivers the update and waits until every holder has booked its slot. The first half is the
-  // half whose earliest slot comes first.
+  // Delivers the update and waits until every holder has booked its slot. The holders come in
+  // the order their slots do: four groups of one.
   async function untilPrepared(appName, updated, mark) {
     await deliverApp(env, updated, HOLDERS);
     const readyOf = (i) => appEvents(env, i, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
     await waitFor(() => HOLDERS.every(readyOf), { timeout: PREPARED_MS, interval: 500, label: 'every holder prepares the update' });
-    const halves = [0, 1].map((half) => HOLDERS.filter((i) => readyOf(i).half === half));
-    expect(halves.map((half) => half.length), 'the holders in each half').to.deep.equal([2, 2]);
-    const earliest = (half) => Math.min(...half.map((i) => readyOf(i).switchAt));
-    const [firstHalf, secondHalf] = earliest(halves[0]) < earliest(halves[1]) ? halves : [halves[1], halves[0]];
-    return { firstHalf, secondHalf, readyOf };
+    expect(HOLDERS.map((i) => readyOf(i).groups), 'the groups each holder counts').to.deep.equal(HOLDERS.map(() => HOLDERS.length));
+    expect(new Set(HOLDERS.map((i) => readyOf(i).group)).size, 'a group of its own for each holder').to.equal(HOLDERS.length);
+    const inOrder = [...HOLDERS].sort((a, b) => readyOf(a).switchAt - readyOf(b).switchAt);
+    return { first: inOrder[0], later: inOrder.slice(1), readyOf };
   }
 
-  it('switches a holder restarted before its slot, in a slot of its own half', async function () {
+  it('switches a holder restarted before its slot, in a slot of its own group', async function () {
     this.timeout(1200000);
     const appName = `e2erestart${stamp}`;
     const app = await installForRollout(env, {
@@ -72,8 +71,8 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     });
     const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
     const mark = markEvents(env, ALL);
-    const { secondHalf } = await untilPrepared(appName, updated, mark);
-    const [restarted] = secondHalf;
+    const { later } = await untilPrepared(appName, updated, mark);
+    const restarted = later[later.length - 1];
 
     expect(appEvents(env, restarted, 'update:switching', appName, mark), 'canary: the holder switched before its restart').to.deep.equal([]);
     await env.restartNode(restarted);
@@ -87,12 +86,12 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     expect(ready, 'the restarted holder prepared the update again after it started').to.not.equal(undefined);
     expect(switched, 'the restarted holder switched after it started').to.not.equal(undefined);
     const { slot } = slotOf(ready, switched);
-    expect(slot % 2, 'it switched in a slot of its own half').to.equal(ready.half);
-    expect(ready.switchAt - ready.readyAt, 'it waited past its half\'s first slot').to.be.below(2 * ready.gap);
+    expect(slot % ready.groups, 'it switched in a slot of its own group').to.equal(ready.group);
+    expect(ready.switchAt - ready.readyAt, 'it waited past its group\'s first slot').to.be.below(ready.groups * ready.gap);
     expect(ready.startsAt + slot * ready.gap, 'it switched in the slot it booked').to.equal(ready.switchAt);
   });
 
-  it('switches the second half once, to a newer update stored before its slot, and never has every instance down', async function () {
+  it('switches every later group once, to a newer update stored before its slot, and never has every instance down', async function () {
     this.timeout(1200000);
     const appName = `e2enewer${stamp}`;
     const app = await installForRollout(env, {
@@ -100,10 +99,10 @@ describe('an update survives a holder restarting and gives way to a newer one', 
     });
     const first = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
     const mark = markEvents(env, ALL);
-    const { firstHalf, secondHalf } = await untilPrepared(appName, first, mark);
+    const { first: firstHolder, later } = await untilPrepared(appName, first, mark);
     const switchingTo = (i, hash) => appEvents(env, i, 'update:switching', appName, mark).some((d) => d.hash === hash);
-    await waitFor(() => firstHalf.every((i) => switchingTo(i, first.hash)), {
-      timeout: PREPARED_MS, interval: 250, label: 'the first half begins switching to the first update',
+    await waitFor(() => switchingTo(firstHolder, first.hash), {
+      timeout: PREPARED_MS, interval: 250, label: 'the first group begins switching to the first update',
     });
 
     const second = await buildSeedableUpdate(first, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v3'); });
@@ -114,7 +113,7 @@ describe('an update survives a holder restarting and gives way to a newer one', 
 
     expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
     const switchedTo = (i) => appEvents(env, i, 'update:switching', appName, mark).map((d) => d.hash);
-    secondHalf.forEach((i) => expect(switchedTo(i), `second-half holder ${i} switched to the first update`).to.deep.equal([second.hash]));
-    firstHalf.forEach((i) => expect(switchedTo(i), `first-half holder ${i}`).to.deep.equal([first.hash, second.hash]));
+    later.forEach((i) => expect(switchedTo(i), `later holder ${i} switched to the first update`).to.deep.equal([second.hash]));
+    expect(switchedTo(firstHolder), `first holder ${firstHolder}`).to.deep.equal([first.hash, second.hash]);
   });
 });
