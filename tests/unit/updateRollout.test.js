@@ -717,6 +717,14 @@ describe('updateRollout', () => {
       expect(intents.myapp).to.equal(null);
     });
 
+    it('asks nobody for a primary/standby app, and switches though another holder does not answer', async () => {
+      delete peers[OTHER];
+      await atSwitch(await ready({ gApp: true }));
+
+      sinon.assert.notCalled(askHolders);
+      expect(switches()).to.equal(1);
+    });
+
     it('asks nobody as the app\'s only holder', async () => {
       locations.myapp = [{ ip: OWN }];
       await atSwitch(await ready({ inPlace: true }));
