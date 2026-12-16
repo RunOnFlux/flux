@@ -555,6 +555,17 @@ function certificateCovers(item, signed) {
 }
 
 /**
+ * How many of `verdicts` came to each result, for the results that occur.
+ * @param {Array<{result: string}>} verdicts As verifyBroadcasts answers.
+ * @returns {Object<string, number>} By VerifyResult.
+ */
+function countResults(verdicts) {
+  const counts = {};
+  verdicts.forEach(({ result }) => { counts[result] = (counts[result] ?? 0) + 1; });
+  return counts;
+}
+
+/**
  * Verify Flux broadcasts: that each speaks for a listed node, and that the node
  * signed it.
  *
@@ -729,6 +740,7 @@ async function verifyOriginalFluxBroadcast(data, currentTimeStamp) {
 }
 
 module.exports = {
+  countResults,
   moveSignerCollateral,
   BROADCAST_CLOCK_SKEW_MS,
   collateralAt,
