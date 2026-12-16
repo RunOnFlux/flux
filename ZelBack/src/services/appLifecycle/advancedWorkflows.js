@@ -252,19 +252,15 @@ function getInstalledAppsForDocker() {
 }
 
 // Get installed apps from database
-async function getInstalledAppsFromDb(options = {}) {
+async function getInstalledAppsFromDb() {
   try {
-    const { decryptApps = false } = options;
     const dbopen = dbHelper.databaseConnection();
     const appsDatabase = dbopen.db(config.database.appslocal.database);
     const appsQuery = {};
     const appsProjection = {
       projection: { _id: 0 },
     };
-    let apps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
-    if (decryptApps) {
-      ({ inPlace: apps } = await decryptEnterpriseApps(apps, { formatSpecs: false }));
-    }
+    const apps = await dbHelper.findInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
     return messageHelper.createDataMessage(apps);
   } catch (error) {
     log.error(error);
@@ -3731,15 +3727,23 @@ async function checkAndRemoveApplicationInstance({
       return;
     }
 
-    // Decrypted, because the surplus rule finds an app's writer in its compose,
-    // and an enterprise app's stored compose is empty: its components exist only
-    // in the encrypted blob.
-    const installedAppsRes = await getInstalledAppsFromDb({ decryptApps: true });
+    const installedAppsRes = await getInstalledAppsFromDb();
     if (installedAppsRes.status !== 'success') {
       throw new Error('Failed to get installed Apps');
     }
-    const appsInstalled = installedAppsRes.data;
+    // Decrypted, because every rule below reads an app's components, and an
+    // enterprise app's stored compose is empty: its components exist only in the
+    // encrypted blob. An app that does not decrypt is decided nothing about this
+    // pass: read without its components it looks stateless and without a writer.
+    const { readable: appsInstalled, unreadable } = await decryptEnterpriseApps(installedAppsRes.data, { formatSpecs: false });
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GIVEUP_AFTER_READ);
+    unreadable.forEach((app) => fluxEventBus.publish('giveUp:considered', {
+      appName: app.name,
+      giveUp: false,
+      reason: GiveUpReason.NONE,
+      code: 'UNREADABLE',
+      detail: 'its specification could not be decrypted; it is decided on a later pass',
+    }));
     // lazy load to avoid circular dependency
     // eslint-disable-next-line global-require
     const appUninstaller = require('./appUninstaller');
@@ -3783,7 +3787,7 @@ async function checkAndRemoveApplicationInstance({
 
     // An app can leave by routes this pass never sees - an operator removal, a
     // redeploy - and a counter for one this node no longer holds is a leak.
-    const heldNames = new Set(appsInstalled.map((app) => app.name));
+    const heldNames = new Set(installedAppsRes.data.map((app) => app.name));
     // eslint-disable-next-line no-restricted-syntax
     for (const name of giveUpRefusals.keys()) {
       if (!heldNames.has(name)) giveUpRefusals.delete(name);
