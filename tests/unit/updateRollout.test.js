@@ -20,9 +20,11 @@ const { expect } = chai;
 
 const OWN = '10.0.0.1:16127';
 const OTHER = '10.0.0.2:16127';
-// The update's hash and the half each of OWN and OTHER falls in for it, by sha256(hash + address).
+const THIRD = '10.0.0.3:16127';
+// The group OWN falls in for an update among two holders, OWN and OTHER, by sha256(hash + address):
+// two holders are two groups of one.
 const rankKey = (hash, address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
-const halfFor = (hash) => ([OWN, OTHER].sort((a, b) => rankKey(hash, a).localeCompare(rankKey(hash, b))).indexOf(OWN) % 2);
+const groupFor = (hash) => ([OWN, OTHER].sort((a, b) => rankKey(hash, a).localeCompare(rankKey(hash, b))).indexOf(OWN) % 2);
 const SLOT = updateRollout.SLOT_MS_PER_COMPONENT;
 // The update's block was stamped at UPDATE_BLOCK_S; the node is ready 5 s later.
 const UPDATE_BLOCK_S = 1800000000;
@@ -95,21 +97,32 @@ describe('updateRollout', () => {
     sinon.restore();
   });
 
+  describe('how many groups an update deals an app\'s holders into', () => {
+    // n holders: groups of at most max(1, floor((n - 1) / 2)), a minority of them
+    [[1, 1], [2, 2], [3, 3], [4, 4], [5, 3], [6, 3], [7, 3], [9, 3], [10, 3], [20, 3]].forEach(([holders, groups]) => {
+      it(`deals ${holders} holders into ${groups}`, () => {
+        expect(updateRollout.groupsOf(holders)).to.equal(groups);
+        expect(Math.ceil(holders / groups), 'the largest group').to.be.at.most(Math.max(1, Math.floor((holders - 1) / 2)));
+      });
+    });
+  });
+
   describe('the slot an update switches in', () => {
-    const update = (half, gap, { gApp = false, alone = false } = {}) => ({
-      startsAt: 100000, half, gap, gApp, alone,
+    const update = (group, gap, { groups = 2, gApp = false, alone = false } = {}) => ({
+      startsAt: 100000, group, groups, gap, gApp, alone,
     });
 
-    it('starts at the update\'s block time for half A and one gap later for half B, when the node is ready by then', () => {
-      expect(updateRollout.switchTime(update(0, 3000), 100000)).to.equal(100000);
-      expect(updateRollout.switchTime(update(1, 3000), 100000)).to.equal(103000);
+    it('starts at the update\'s block time for the first group and a gap later for each next one, when the node is ready by then', () => {
+      expect(updateRollout.switchTime(update(0, 3000, { groups: 3 }), 100000)).to.equal(100000);
+      expect(updateRollout.switchTime(update(1, 3000, { groups: 3 }), 100000)).to.equal(103000);
+      expect(updateRollout.switchTime(update(2, 3000, { groups: 3 }), 100000)).to.equal(106000);
     });
 
-    it('is the half\'s first slot after the node is ready, the slots alternating A, B', () => {
-      // A: 100000, 106000, 112000 ... B: 103000, 109000, 115000 ...
-      expect(updateRollout.switchTime(update(0, 3000), 100001)).to.equal(106000);
-      expect(updateRollout.switchTime(update(1, 3000), 104000)).to.equal(109000);
-      expect(updateRollout.switchTime(update(1, 3000), 109000)).to.equal(109000);
+    it('is the group\'s first slot after the node is ready, the slots taking the groups in turn', () => {
+      // groups of three: 0 at 100000, 109000 ... 1 at 103000, 112000 ... 2 at 106000, 115000 ...
+      expect(updateRollout.switchTime(update(0, 3000, { groups: 3 }), 100001)).to.equal(109000);
+      expect(updateRollout.switchTime(update(1, 3000, { groups: 3 }), 104000)).to.equal(112000);
+      expect(updateRollout.switchTime(update(2, 3000, { groups: 3 }), 115000)).to.equal(115000);
     });
 
     it('is the time the node is ready for an app with a primary/standby component', () => {
@@ -187,18 +200,18 @@ describe('updateRollout', () => {
       expect(updateRollout.stateOf('myapp')).to.equal(null);
     });
 
-    it('books the switch in its half\'s slot from the update block\'s time, a slot per component the update changes', async () => {
+    it('books the switch in its group\'s slot from the update block\'s time, a slot per component the update changes', async () => {
       applyAppUpdate.resolves({ kind: 'ready', changed: 2, gApp: false });
 
       await updateRollout.evaluate('myapp');
 
       const state = updateRollout.stateOf('myapp');
-      const half = halfFor('new');
+      const group = groupFor('new');
       expect(state).to.include({
-        state: 'ready', half, alone: false, gap: 2 * SLOT, startsAt: UPDATE_BLOCK_S * 1000, readyAt: NOW,
+        state: 'ready', group, groups: 2, alone: false, gap: 2 * SLOT, startsAt: UPDATE_BLOCK_S * 1000, readyAt: NOW,
       });
-      // half A's first slot began 5 s before it was ready, so A books its next, a cycle of A and B on
-      expect(state.switchAt).to.equal(UPDATE_BLOCK_S * 1000 + (half === 0 ? 4 : 2) * SLOT);
+      // the first group's first slot began 5 s before it was ready, so it books its next, a cycle of both groups on
+      expect(state.switchAt).to.equal(UPDATE_BLOCK_S * 1000 + (group === 0 ? 4 : 2) * SLOT);
     });
 
     it('switches at once on the app\'s only holder', async () => {
@@ -217,15 +230,34 @@ describe('updateRollout', () => {
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'waiting', retryAt: 1001 });
     });
 
-    it('puts the two holders in different halves', async () => {
+    it('puts the two holders in different groups', async () => {
       await updateRollout.evaluate('myapp');
-      const own = updateRollout.stateOf('myapp').half;
+      const own = updateRollout.stateOf('myapp').group;
       updateRollout.clearForTests();
       fluxNetworkHelper.getKnownLocalSocketAddress.returns(OTHER);
 
       await updateRollout.evaluate('myapp');
 
-      expect(updateRollout.stateOf('myapp').half).to.equal(1 - own);
+      expect(updateRollout.stateOf('myapp').group).to.equal(1 - own);
+    });
+
+    it('puts each of three holders in a group of its own, so one is down at a time', async () => {
+      locations.myapp = [{ ip: OWN }, { ip: OTHER }, { ip: THIRD }];
+      const placed = [];
+      // eslint-disable-next-line no-restricted-syntax
+      for (const address of [OWN, OTHER, THIRD]) {
+        updateRollout.clearForTests();
+        fluxNetworkHelper.getKnownLocalSocketAddress.returns(address);
+        // eslint-disable-next-line no-await-in-loop
+        await updateRollout.evaluate('myapp');
+        placed.push(updateRollout.stateOf('myapp'));
+      }
+
+      expect(placed.map(({ groups }) => groups)).to.deep.equal([3, 3, 3]);
+      expect(placed.map(({ group }) => group).sort()).to.deep.equal([0, 1, 2]);
+      placed.forEach(({ switchAt, startsAt, gap, group }) => {
+        expect((switchAt - startsAt) % (3 * gap)).to.equal(group * gap);
+      });
     });
 
     it('ranks itself among the holders when the location table does not list it yet', async () => {
@@ -233,7 +265,7 @@ describe('updateRollout', () => {
 
       await updateRollout.evaluate('myapp');
 
-      expect(updateRollout.stateOf('myapp').half).to.equal(halfFor('new'));
+      expect(updateRollout.stateOf('myapp').group).to.equal(groupFor('new'));
     });
 
     it('switches a primary/standby app at once', async () => {
@@ -241,7 +273,7 @@ describe('updateRollout', () => {
 
       await updateRollout.evaluate('myapp');
 
-      expect(updateRollout.stateOf('myapp')).to.include({ switchAt: NOW, half: 0 });
+      expect(updateRollout.stateOf('myapp')).to.include({ switchAt: NOW, group: 0 });
     });
 
     it('prepares once for two evaluations of the same update', async () => {
@@ -344,7 +376,7 @@ describe('updateRollout', () => {
       sinon.assert.notCalled(applyAppUpdate);
     });
 
-    it('books its half\'s next slot, switching nothing, when its time comes past its slot', async () => {
+    it('books its group\'s next slot, switching nothing, when its time comes past its slot', async () => {
       await updateRollout.evaluate('myapp');
       const { switchAt, gap } = updateRollout.stateOf('myapp');
       applyAppUpdate.resetHistory();
@@ -620,7 +652,7 @@ describe('updateRollout', () => {
       expect(switches()).to.equal(1);
     });
 
-    it('goes to its half\'s next slot while another holder is down shrinking, and clears what it recorded', async () => {
+    it('goes to its group\'s next slot while another holder is down shrinking, and clears what it recorded', async () => {
       peers[OTHER] = { doing: 'shrinking', down: true };
       const booked = await ready();
       await atSwitch(booked);

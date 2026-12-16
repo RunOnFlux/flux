@@ -1,11 +1,13 @@
 // Applies an app's update on this node: from the event that changes the specification in force,
-// in two halves of the app's holders, so that never every instance is down at once.
+// a group of the app's holders at a time, each group at most a minority of them, so that an app
+// whose instances keep a quorum among themselves (a Raft cluster across its holders) keeps it.
 //
-// Each holder ranks itself among the app's holders by sha256(update hash + address); even ranks
-// are half A, odd ranks half B. Slots alternate A, B, A, B from the chain timestamp of the update's
-// block, which every node reads the same, each slot SLOT_MS_PER_COMPONENT per component the update
-// changes: one switch fits in it. A node pulls the new images as soon as it knows of the update and
-// switches in its half's first slot after that. A node that is the app's only holder, and every
+// Each holder ranks itself among the app's holders by sha256(update hash + address) and is dealt
+// into a group by its rank, rank modulo the number of groups: with n holders, groups of at most
+// max(1, floor((n - 1) / 2)) (groupsOf). Slots take the groups in turn from the chain timestamp of
+// the update's block, which every node reads the same, each slot SLOT_MS_PER_COMPONENT per
+// component the update changes: one switch fits in it. A node pulls the new images as soon as it
+// knows of the update and switches in its group's first slot after that. A node that is the app's only holder, and every
 // holder of an app with a primary/standby component (only its primary serves), switches as soon
 // as it is ready. A change that restarts nothing is written at once.
 //
@@ -17,8 +19,8 @@
 //   in place (appsRuntimeState.setUpdateIntent). That record is its answer to a peer that asks;
 //   recorded first, two holders deciding at once cannot both miss each other. It is cleared when
 //   the holder backs off, or once its containers have started again.
-// - A switch, in its half's slot, asks every other holder on its location list. One down shrinking
-//   sends it to its half's next slot; one still deciding a shrink is asked once more after
+// - A switch, in its group's slot, asks every other holder on its location list. One down shrinking
+//   sends it to its group's next slot; one still deciding a shrink is asked once more after
 //   ASK_AGAIN_MS, and still shrinking then, the same. A holder that does not answer sends it to its
 //   next slot, at most UNANSWERED_SLOTS times running: a holder that has stopped keeps its location
 //   row for hours, and must not hold the update up for that long.
@@ -74,7 +76,7 @@ function lastPassBudgetMs() {
 }
 
 // appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'waiting'|'switching', startsAt,
-//   readyAt, half, gap, alone, inPlace, retryAt, attempts, failedSwitches, unansweredSlots };
+//   readyAt, group, groups, gap, alone, inPlace, retryAt, attempts, failedSwitches, unansweredSlots };
 //   times in ms since the epoch, gap in ms.
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
@@ -97,11 +99,22 @@ function advancedWorkflows() {
 }
 
 /**
- * This node's place for an update: its half, by its rank among the app's holders, this node
+ * How many groups an app's holders are dealt into for an update, so that a group, which goes down
+ * in a slot of its own, is at most a minority of them: max(1, floor((holders - 1) / 2)) holders.
+ * @param {number} holders
+ * @returns {number}
+ */
+function groupsOf(holders) {
+  const most = Math.max(1, Math.floor((holders - 1) / 2));
+  return Math.max(1, Math.ceil(holders / most));
+}
+
+/**
+ * This node's place for an update: its group, by its rank among the app's holders, this node
  * included, by sha256(update hash + address), and whether it is the only holder.
  * @param {string} appName
  * @param {string} hash the update's hash
- * @returns {Promise<{half: number, alone: boolean}>}
+ * @returns {Promise<{group: number, groups: number, alone: boolean}>}
  */
 async function placeOf(appName, hash) {
   const own = fluxNetworkHelper.getKnownLocalSocketAddress();
@@ -112,8 +125,9 @@ async function placeOf(appName, hash) {
   const key = (address) => crypto.createHash('sha256').update(`${hash}${address}`).digest('hex');
   const ranked = [...holders].sort((a, b) => key(a).localeCompare(key(b)));
   const rank = Math.max(0, ranked.indexOf(own));
+  const groups = groupsOf(ranked.length);
   return {
-    half: rank % 2, rank, alone: ranked.length === 1, holders: ranked, own,
+    group: rank % groups, groups, rank, alone: ranked.length === 1, holders: ranked, own,
   };
 }
 
@@ -129,7 +143,7 @@ async function placeOf(appName, hash) {
 async function nextShrinkTurn(appName, update, fromMs) {
   const place = await placeOf(appName, update.hash);
   if (place.alone || !place.own) return fromMs;
-  const cycle = 2 * update.gap;
+  const cycle = update.groups * update.gap;
   let turn = Math.max(0, Math.ceil((fromMs - update.startsAt) / cycle));
   // Each turn is any holder's with equal chance: past this many, this node is not on its own list.
   const last = turn + 64 * place.holders.length;
@@ -139,7 +153,7 @@ async function nextShrinkTurn(appName, update, fromMs) {
 
 /**
  * When an update booked again goes: a shrink in place at its next shrink turn, anything else in
- * its half's next slot.
+ * its group's next slot.
  * @param {string} appName
  * @param {object} update
  * @param {number} fromMs ms since the epoch
@@ -161,18 +175,18 @@ async function blockTimeMs(height) {
 }
 
 /**
- * When an update may switch: its half's first slot starting at or after `readyAt`, or `readyAt`
+ * When an update may switch: its group's first slot starting at or after `readyAt`, or `readyAt`
  * itself for a node that staggers against nobody.
- * @param {{startsAt: number, half: number, gap: number, gApp: boolean, alone: boolean}} update
+ * @param {{startsAt: number, group: number, groups: number, gap: number, gApp: boolean, alone: boolean}} update
  * @param {number} readyAt ms since the epoch
  * @returns {number} ms since the epoch
  */
 function switchTime({
-  startsAt, half, gap, gApp, alone,
+  startsAt, group, groups, gap, gApp, alone,
 }, readyAt) {
   if (gApp || alone) return readyAt;
-  const cycle = 2 * gap;
-  const first = startsAt + half * gap;
+  const cycle = groups * gap;
+  const first = startsAt + group * gap;
   if (readyAt <= first) return first;
   const cycles = Math.ceil((readyAt - first) / cycle);
   return first + cycles * cycle;
@@ -207,14 +221,14 @@ function book(appName, update) {
 
 /**
  * A booked update's time has come: it switches only inside its own slot; a timer that fires
- * past the slot, which is the other half's, books its half's next. Every change to an app's
+ * past the slot, which is another group's, books its group's next. Every change to an app's
  * update cancels its timer, so the update booked is the one in hand.
  * @param {string} appName
  * @param {object} update
  */
 function inSlot(appName, update) {
   const now = Date.now();
-  const window = update.inPlace && !update.gApp ? 2 * update.gap : update.gap;
+  const window = update.inPlace && !update.gApp ? update.groups * update.gap : update.gap;
   if (update.gApp || update.alone || now < update.switchAt + window) {
     // eslint-disable-next-line no-use-before-define
     goIfClear(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
@@ -355,7 +369,7 @@ async function prepare(appName, update) {
     let place;
     let startsAt;
     try {
-      place = outcome.gApp ? { half: 0, alone: false } : await placeOf(appName, update.hash);
+      place = outcome.gApp ? { group: 0, groups: 1, alone: false } : await placeOf(appName, update.hash);
       startsAt = await blockTimeMs(update.height);
     } catch (error) {
       log.error(`updateRollout - ${appName}: its update's slot is unknown: ${error.message}`);
@@ -368,7 +382,8 @@ async function prepare(appName, update) {
         state: 'ready',
         startsAt,
         readyAt: Date.now(),
-        half: place.half,
+        group: place.group,
+        groups: place.groups,
         alone: place.alone,
         gap: SLOT_MS_PER_COMPONENT * Math.max(1, outcome.changed),
         gApp: outcome.gApp,
@@ -393,7 +408,8 @@ async function prepare(appName, update) {
         height: update.height,
         startsAt,
         readyAt: ready.readyAt,
-        half: ready.half,
+        group: ready.group,
+        groups: ready.groups,
         alone: ready.alone,
         gap: ready.gap,
         gApp: ready.gApp,
@@ -671,6 +687,7 @@ module.exports = {
   setAnnounce,
   settleSwitches,
   switchTime,
+  groupsOf,
   SLOT_MS_PER_COMPONENT,
   // For tests.
   clearForTests: () => {
