@@ -59,11 +59,13 @@ describe('neighbourMesh tests', () => {
     });
     sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves(ipOf(OWN));
     sinon.stub(nodeSigner, 'nodeSigner').resolves({ version: 1 });
-    sinon.stub(nodeSigner, 'signedRequestTo').resolves({});
+    sinon.stub(nodeSigner, 'signedRequestTo').callsFake(async (signer, ip, fields) => fields);
     sinon.stub(peerIdentityService, 'answerSealer').returns(async (fields) => fields);
     sinon.stub(peerIdentityService, 'askSigned').callsFake(async (ip, path, purpose, body) => {
-      await body('00'.repeat(16));
-      asked.push({ ip, path, purpose });
+      const fields = await body('00'.repeat(16));
+      asked.push({
+        ip, path, purpose, frames: fields.frames,
+      });
       if (silent.has(ip)) return { verdict: peerIdentityService.IdentityVerdict.UNREACHABLE };
       const answer = path === neighbourMesh.NEIGHBOUR_PATH ? { appName: APP, frames: answerFrames } : { appName: APP, newer: 1 };
       return { verdict: peerIdentityService.IdentityVerdict.VERIFIED, answer };
@@ -137,6 +139,17 @@ describe('neighbourMesh tests', () => {
       await settle();
       expect(answer.data.newer).to.equal(0);
       expect(asked).to.deep.equal([]);
+    });
+
+    it('passes on only the entries that were newer', async () => {
+      await neighbourMesh.holderEntriesAnswer(req([frameOf(5, 100)]), res);
+      await settle();
+      asked = [];
+      const answer = await neighbourMesh.holderEntriesAnswer(req([frameOf(5, 100), frameOf(6, 100)], 4), res);
+      await settle();
+      expect(answer.data.newer).to.equal(1);
+      expect(asked.length).to.be.above(0);
+      expect(asked.every((call) => call.frames.length === 1 && call.frames[0].fake.holder === colOf(6))).to.equal(true);
     });
 
     it('takes nothing for an app this node does not hold', async () => {
