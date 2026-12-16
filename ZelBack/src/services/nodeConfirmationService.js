@@ -65,6 +65,11 @@ function waitForConfirmationStatus() {
   return confirmationStatusGate.wait();
 }
 
+/** @returns {boolean} Whether this node knows if the chain confirms it. */
+function isConfirmationStatusKnown() {
+  return confirmationStatusGate.ready;
+}
+
 function onConfirmationChange(callback) {
   confirmationListeners.push(callback);
 }
@@ -265,6 +270,7 @@ module.exports = {
   canSendMessages,
   waitForConfirmed,
   waitForConfirmationStatus,
+  isConfirmationStatusKnown,
   onConfirmationChange,
   onDaemonStale,
   onNodeExpired,

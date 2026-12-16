@@ -29,6 +29,9 @@ describe('appStartupManager tests', () => {
   let confirmationStub;
   let appNetworkLinkerStub;
   let bootKeptAppsStub;
+  // Boot's verdict as bootDeadline gives it: once the app database, this node's address
+  // and the confirmation are known, or when a test passes the deadline with one.
+  let passDeadline;
   // The owners holding the node out of service, and who listens for a new one.
   let stickyHolds;
   let holdListeners;
@@ -64,9 +67,23 @@ describe('appStartupManager tests', () => {
     };
 
     // Boot's apps step ends at the deadline; read where the step starts.
+    const deadlinePassed = new Promise((resolve) => { passDeadline = resolve; });
+    let verdictGiven = null;
     bootDeadlineStub = {
       at: sinon.stub().callsFake(() => Date.now() + config.system.bootDeadlineMs),
-      whenPassed: sinon.stub().returns(new Promise(() => {})),
+      msLeft: sinon.stub().returns(config.system.bootDeadlineMs),
+      verdict: sinon.stub().callsFake(() => {
+        verdictGiven ??= Promise.race([
+          Promise.all([
+            globalStateStub.waitForDbReady(),
+            fluxNetworkHelperStub.waitForLocalSocketAddress(),
+            confirmationStub.waitForConfirmationStatus(),
+            !upnpdStub.connection() && upnpServiceStub.isUPNP() ? upnpServiceStub.whenUPNPReady() : null,
+          ]).then(() => ({ held: false, unmet: [], appsUndecided: false })),
+          deadlinePassed,
+        ]);
+        return verdictGiven;
+      }),
     };
     nodeDosStateStub = {
       isNodeDos: sinon.stub().returns(false),
@@ -120,6 +137,7 @@ describe('appStartupManager tests', () => {
     // be sinon over the real object rather than an object asserting both.
     confirmationStub = {
       isConfirmed: sinon.stub().returns(true),
+      isConfirmationStatusKnown: sinon.stub().returns(true),
       waitForConfirmed: sinon.stub().resolves(),
       waitForConfirmationStatus: sinon.stub().resolves(),
     };
@@ -714,11 +732,10 @@ describe('appStartupManager tests', () => {
 
         const booting = appStartupManager.manageAppsOnBoot(KEEP);
         await new Promise((resolve) => { setImmediate(resolve); });
-        expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'not before the router took its ports').to.equal(false);
+        expect(globalStateStub.bootContainerStateSettled, 'decided before the router took its ports').to.not.equal(true);
         mapped();
-        await booting;
 
-        expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'reconciled').to.equal(true);
+        expect(await booting).to.equal('reconciled');
         sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
       });
 
@@ -733,7 +750,6 @@ describe('appStartupManager tests', () => {
         expect(await booting).to.equal('outOfService');
         sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
         expect(globalStateStub.bootContainerStateSettled).to.equal(true);
-        expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'no reconcile').to.equal(false);
       });
 
       it('waits on nothing of flux-upnpd where it maps the node\'s ports, and never holds the node out for it', async () => {
@@ -742,11 +758,10 @@ describe('appStartupManager tests', () => {
           upnpdStub.connection.returns('/run/flux-upnpd/api.sock');
           upnpServiceStub.whenUPNPReady.returns(new Promise(() => {}));
 
-          await appStartupManager.manageAppsOnBoot(KEEP);
+          expect(await appStartupManager.manageAppsOnBoot(KEEP)).to.equal('reconciled');
 
           sinon.assert.notCalled(upnpServiceStub.whenUPNPReady);
           sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
-          expect(logStub.info.calledWithMatch(/Starting boot reconciliation/), 'reconciled').to.equal(true);
         } finally {
           clock.restore();
         }
@@ -1063,7 +1078,7 @@ describe('appStartupManager tests', () => {
         daemonReady();
         await boot;
 
-        sinon.assert.calledOnce(confirmationStub.waitForConfirmationStatus);
+        sinon.assert.called(confirmationStub.waitForConfirmationStatus);
         sinon.assert.neverCalledWithMatch(logStub.error, /out of service/);
       });
 
@@ -1119,14 +1134,12 @@ describe('appStartupManager tests', () => {
 
     it('removes every app when its app database is not ready by boot\'s deadline, holding nothing', async () => {
       globalStateStub.waitForDbReady.returns(new Promise(() => {}));
-      let passDeadline;
-      bootDeadlineStub.whenPassed.returns(new Promise((resolve) => { passDeadline = resolve; }));
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
       await new Promise((resolve) => { setImmediate(resolve); });
       expect(globalStateStub.bootContainerStateSettled, 'settled before the deadline').to.not.equal(true);
-      passDeadline();
+      passDeadline({ held: false, unmet: ['the app database ready'], appsUndecided: true });
 
       expect(await boot).to.equal('appsUndecided');
       await removalsRun();
@@ -1137,52 +1150,75 @@ describe('appStartupManager tests', () => {
 
     it('removes every app when whether the node is confirmed is not known by boot\'s deadline, holding nothing', async () => {
       confirmationStub.waitForConfirmationStatus.returns(new Promise(() => {}));
+      confirmationStub.isConfirmationStatusKnown.returns(false);
       confirmationStub.isConfirmed.returns(null);
-      let passDeadline;
-      bootDeadlineStub.whenPassed.returns(new Promise((resolve) => { passDeadline = resolve; }));
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
       await new Promise((resolve) => { setImmediate(resolve); });
       expect(globalStateStub.bootContainerStateSettled, 'settled before the deadline').to.not.equal(true);
-      passDeadline();
+      passDeadline({ held: false, unmet: ['whether the chain confirms this node'], appsUndecided: true });
 
       expect(await boot).to.equal('appsUndecided');
       await removalsRun();
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
-      sinon.assert.notCalled(globalStateStub.waitForDbReady);
       expect(nodeDosStateStub.getStickyDosMessage(), 'the node is held out of service').to.equal(null);
       expect(globalStateStub.bootContainerStateSettled).to.equal(true);
     });
 
     it('leaves its apps to the hold\'s removal when the node is held as the deadline passes, whether it is confirmed not known', async () => {
       confirmationStub.waitForConfirmationStatus.returns(new Promise(() => {}));
-      let passDeadline;
-      bootDeadlineStub.whenPassed.returns(new Promise((resolve) => { passDeadline = resolve; }));
+      confirmationStub.isConfirmationStatusKnown.returns(false);
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
       await new Promise((resolve) => { setImmediate(resolve); });
       nodeDosStateStub.setStickyDos('boot', 'boot did not meet this node\'s address within 300s of FluxOS\'s start');
-      passDeadline();
+      passDeadline({ held: true, unmet: ['this node\'s address', 'whether the chain confirms this node'], appsUndecided: false });
 
       expect(await boot).to.equal('outOfService');
       sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
     });
 
-    it('removes every app when the node is not confirmed at boot', async () => {
+    it('decides its apps at the address it holds once known again, an address lost after boot began holding nothing', async () => {
+      let addressBack;
+      fluxNetworkHelperStub.waitForLocalSocketAddress.onSecondCall().returns(new Promise((resolve) => { addressBack = resolve; }));
+      const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(globalStateStub.bootContainerStateSettled, 'decided without an address').to.not.equal(true);
+
+      addressBack('25.1.0.9:16127');
+
+      expect(await boot).to.equal('reconciled');
+      sinon.assert.notCalled(nodeDosStateStub.setStickyDos);
+    });
+
+    it('removes every app when the address it lost is not known again by boot\'s deadline, holding nothing', async () => {
+      bootDeadlineStub.msLeft.returns(0);
+      fluxNetworkHelperStub.waitForLocalSocketAddress.onSecondCall().returns(new Promise(() => {}));
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
+
+      expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('appsUndecided');
+      await removalsRun();
+
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
+      expect(nodeDosStateStub.getStickyDosMessage(), 'the node is held out of service').to.equal(null);
+    });
+
+    it('removes every app when the node is not confirmed at boot, without waiting for the app database', async () => {
       confirmationStub.isConfirmed.returns(false);
+      globalStateStub.waitForDbReady.returns(new Promise(() => {}));
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('notConfirmed');
       await removalsRun();
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
-      sinon.assert.notCalled(globalStateStub.waitForDbReady);
     });
 
-    it('removes every app of a node in DOS that no owner holds', async () => {
+    it('removes every app of a node in DOS that no owner holds, without waiting for the app database', async () => {
       nodeDosStateStub.isNodeDos.returns(true);
+      globalStateStub.waitForDbReady.returns(new Promise(() => {}));
       appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
       expect(await appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true })).to.equal('nodeDos');
@@ -1190,7 +1226,6 @@ describe('appStartupManager tests', () => {
 
       sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
       sinon.assert.calledWithMatch(logStub.warn, /REMOVAL REASON: Node DOS - removing app1/);
-      sinon.assert.notCalled(globalStateStub.waitForDbReady);
     });
 
     it('settles at once, and moves past an app whose removal does not return within the deadline, the app held while it runs', async () => {
