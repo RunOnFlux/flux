@@ -1189,6 +1189,21 @@ describe('appUninstaller tests', () => {
       sinon.assert.callOrder(deleteRow, swapPoolStub.reconcile);
     });
 
+    it('tells what is set to hear of a removed app, once its row is deleted', async () => {
+      const deleteRow = sinon.stub().resolves();
+      const uninstaller = buildUninstaller(composedSpec, {}, { findOneAndDeleteInDatabase: deleteRow });
+      const removed = sinon.stub();
+      uninstaller.setOnAppRemoved(removed);
+      try {
+        await uninstaller.removeAppLocally('testapp', res, true);
+      } finally {
+        uninstaller.setOnAppRemoved(null);
+      }
+
+      sinon.assert.calledOnceWithExactly(removed, 'testapp');
+      sinon.assert.callOrder(deleteRow, removed);
+    });
+
     describe('a cleanup step that fails after the containers are gone', () => {
       // The app is part removed: it is held as departing - never started, never
       // announced - and its removal runs again until it finishes, which tells the network.

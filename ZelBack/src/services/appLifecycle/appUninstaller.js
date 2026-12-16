@@ -64,6 +64,15 @@ function setOnComponentRemoved(callback) {
   onComponentRemoved = callback;
 }
 
+let onAppRemoved = null;
+/**
+ * Sets what is told the name of each app a removal has taken off this node, once its row is gone.
+ * @param {function(string): void} callback
+ */
+function setOnAppRemoved(callback) {
+  onAppRemoved = callback;
+}
+
 // Apps whose removal stopped part way, each being run again until it finishes, with
 // whether the run that finishes it is still to tell the network.
 const unfinishedRemovals = new Map();
@@ -1443,6 +1452,7 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
       }
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REMOVAL_BEFORE_ROW_DELETE, appName);
       await dbHelper.findOneAndDeleteInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
+      if (onAppRemoved) onAppRemoved(appName);
       await appSwapPoolService.reconcile();
       // The app's volume is gone, and the record of when this node took it with it.
       // A record left behind is never read, as the app is not installed, and boot
@@ -1584,4 +1594,5 @@ module.exports = {
   removeAppLocallyApi,
   removeHere,
   setOnComponentRemoved,
+  setOnAppRemoved,
 };
