@@ -130,17 +130,19 @@ export function hasUpdated(env, i, appName, hash) {
  * Waits until every node named has finished updating the app to `hash`, mining a block every
  * ROLLOUT_BLOCK_MS, and records every moment, sampled every 500 ms, at which no holder ran the app.
  * @param {object} env
- * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[]}} options
- *   `nodes` are the holders that must install it, every holder by default.
+ * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[], onSample?: function(boolean[]): void}} options
+ *   `nodes` are the holders that must install it, every holder by default; `onSample` is
+ *   given each sample, whether each holder ran the app.
  * @returns {Promise<number[]>} the times (ms) at which every holder was down
  */
 export async function untilUpdated(env, {
-  appName, holders, hash, withinMs, nodes = holders,
+  appName, holders, hash, withinMs, nodes = holders, onSample = () => {},
 }) {
   const downTogether = [];
   let minedAt = Date.now();
   await waitFor(async () => {
     const running = await Promise.all(holders.map((i) => isAppContainerRunning(env.clients[i].container, appName)));
+    onSample(running);
     if (!running.some(Boolean)) downTogether.push(Date.now());
     if (nodes.every((i) => hasUpdated(env, i, appName, hash))) return true;
     if (Date.now() - minedAt >= ROLLOUT_BLOCK_MS) {

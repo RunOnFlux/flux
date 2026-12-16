@@ -14,6 +14,7 @@
 
 const config = require('config');
 const log = require('../../lib/log');
+const fluxEventBus = require('../utils/fluxEventBus');
 const dbHelper = require('../dbHelper');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const fluxCommunicationUtils = require('../fluxCommunicationUtils');
@@ -293,6 +294,9 @@ function forget(appName) {
   table.forget(appName);
   links.delete(appName);
 }
+
+// What this node's table holds, per app: each holder's state and operation.
+fluxEventBus.snapshot('appNeighbours', () => Object.fromEntries([...table.apps.keys()].map((appName) => [appName, table.entriesOf(appName)])));
 
 module.exports = {
   ENTRIES_PATH,
