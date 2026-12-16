@@ -116,6 +116,8 @@ const POLICY = {
   'GET /apps/heldcomponents': 'public',
   'POST /apps/heldcomponents': 'public',
   'POST /apps/updatestate': 'public',
+  'POST /apps/holderentries': 'fluxnode node=addressed',
+  'POST /apps/neighbour': 'fluxnode node=addressed',
   'GET /apps/promotedfolders': 'public',
   'POST /apps/promotedfolderholdings': 'fluxteam|fluxnode node=addressed',
   'POST /apps/promotedfolders': 'public node=addressed',

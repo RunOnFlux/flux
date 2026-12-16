@@ -34,6 +34,7 @@ const paymentRelayService = require('./services/paymentRelayService');
 const fluxCommunicationMessagesSender = require('./services/fluxCommunicationMessagesSender');
 const appQueryService = require('./services/appQuery/appQueryService');
 const updatePeers = require('./services/appLifecycle/updatePeers');
+const neighbourMesh = require('./services/appNeighbours/neighbourMesh');
 const resourceQueryService = require('./services/appQuery/resourceQueryService');
 const deploymentInfoService = require('./services/appQuery/deploymentInfoService');
 const fileQueryService = require('./services/appQuery/fileQueryService');
@@ -305,6 +306,10 @@ module.exports = [
   // Asked by another holder of an app before it goes down for the app's update: what this node is
   // doing for that update, from one database read, signed over the challenge the body carries.
   { method: 'post', path: '/apps/updatestate', guards: ['requireOwnIdentity'], auth: ANYONE, module: updatePeers, fn: 'updateStateAnswer' },
+  // Another holder of an app this node holds sends the entries it passes on (neighbourMesh).
+  { method: 'post', path: '/apps/holderentries', guards: ['requireNetworkState', 'requireOwnIdentity'], auth: fluxNode([]), module: neighbourMesh, fn: 'holderEntriesAnswer' },
+  // Another holder of an app this node holds says this node is its neighbour, and catches up.
+  { method: 'post', path: '/apps/neighbour', guards: ['requireNetworkState', 'requireOwnIdentity'], auth: fluxNode([]), module: neighbourMesh, fn: 'neighbourAnswer' },
   // promotedfolders needs no cache: it is served from the set the syncthing monitor
   // already refreshes each pass, so the request touches nothing. Guarded on the
   // same terms as its neighbour - it takes no parameters either, and the two are

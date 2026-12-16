@@ -25,7 +25,7 @@ function isEntry(entry) {
 
 class HolderTable {
   constructor() {
-    // appName -> holder -> { signedAt, state, op, operation, since }
+    // appName -> holder -> { signedAt, state, op, operation, since, frame }
     this.apps = new Map();
   }
 
@@ -36,9 +36,10 @@ class HolderTable {
    * @param {{state: string, op: (string|null), operation: (string|null)}} entry
    * @param {number} signedAt The entry's signed time, ms.
    * @param {number} now This node's clock, ms.
+   * @param {object} [frame] The signed frame it came in, kept to pass on.
    * @returns {boolean} Whether it was newer, and taken.
    */
-  take(appName, holder, entry, signedAt, now) {
+  take(appName, holder, entry, signedAt, now, frame = null) {
     if (!isEntry(entry)) return false;
     let holders = this.apps.get(appName);
     if (!holders) {
@@ -54,6 +55,7 @@ class HolderTable {
       op: entry.op,
       operation: entry.operation,
       since: same ? held.since : now,
+      frame,
     });
     return true;
   }
@@ -64,7 +66,20 @@ class HolderTable {
    * @returns {Array<{holder: string, state: string, op: (string|null), operation: (string|null), since: number, signedAt: number}>}
    */
   entriesOf(appName) {
-    return [...(this.apps.get(appName) ?? new Map())].map(([holder, held]) => ({ holder, ...held }));
+    return [...(this.apps.get(appName) ?? new Map())].map(([holder, {
+      signedAt, state, op, operation, since,
+    }]) => ({
+      holder, signedAt, state, op, operation, since,
+    }));
+  }
+
+  /**
+   * The signed frames held about an app's holders.
+   * @param {string} appName
+   * @returns {object[]}
+   */
+  framesOf(appName) {
+    return [...(this.apps.get(appName) ?? new Map()).values()].map((held) => held.frame).filter(Boolean);
   }
 
   /**
