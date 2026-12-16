@@ -3844,10 +3844,11 @@ async function checkAndRemoveApplicationInstance({
         const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
         // What a copy leaving the app counts, read from its registered
         // specification; an app whose specification this node cannot read
-        // moves nothing.
-        const rule = await placementRule.placementRuleOf(spec);
+        // moves nothing. A node that does not run ArcaneOS never decrypts: an
+        // app registered as enterprise is handed back (readUnfit).
+        const rule = decryptable(spec) ? await placementRule.placementRuleOf(spec) : null;
         return {
-          spec: rule.readable,
+          spec: rule?.readable ?? spec,
           rule,
           misplaced: onTable ? geo : null,
           ...await readUnfit(appName, spec),
