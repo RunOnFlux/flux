@@ -266,7 +266,8 @@ describe('registryManager tests', () => {
         await apply(transfer.appSpecifications, [registration, transfer], 1010);
         const held = await appInstructionStore.instructionRecord(name);
         expect(held.owner).to.equal('bob');
-        expect(held.app).to.have.all.keys('restart');
+        expect(held.app).to.have.all.keys('restart', 'held');
+        expect(held.app.held).to.have.all.keys('restart');
       });
 
       it('a registration of the name again ends them', async () => {
