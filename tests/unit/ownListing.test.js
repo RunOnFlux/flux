@@ -279,6 +279,20 @@ describe('ownListing tests', () => {
     expect(record).to.include({ minedElsewhere: 0, askAfterHeight: null });
   });
 
+  it('reads a fluxd as deciding addresses by decided_address alone, decided yet or not', () => {
+    expect(ownListing.fluxdDecidesAddresses({ connections: 8 })).to.equal(false);
+    expect(ownListing.fluxdDecidesAddresses({ decided_address: { address: '203.0.113.1', votes: 5 } })).to.equal(true);
+    expect(ownListing.fluxdDecidesAddresses({ decided_address: { address: '', votes: 0 } })).to.equal(true);
+  });
+
+  it('asks for nothing on a node whose fluxd has not decided its address yet: fluxd confirms once it has', async () => {
+    networkInfo.resolves({ status: 'success', data: { decided_address: { address: '', votes: 0 } } });
+    listedAt(B, 900);
+
+    expect(await ownListing.settleOwnListing(A, store)).to.equal(false);
+    sinon.assert.notCalled(create);
+  });
+
   it('asks for nothing on a node whose fluxd decides its address: fluxd confirms', async () => {
     networkInfo.resolves({ status: 'success', data: { decided_address: { address: '203.0.113.1' } } });
     listedAt(B, 900);

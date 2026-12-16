@@ -32,14 +32,25 @@ const MINED_ELSEWHERE_MAX_BLOCKS = 80;
 const CONFIRMATION_LIFE_BLOCKS = 240;
 
 /**
- * Whether the node's fluxd confirms its address itself: one that decides the node's
- * address does, and answers getnetworkinfo with decided_address.
+ * Whether a getnetworkinfo answer is from a fluxd that decides the node's address:
+ * one that does answers with decided_address, whose address is empty until it has
+ * decided; one that does not leaves it out.
+ * @param {object} networkInfo getnetworkinfo's result.
+ * @returns {boolean}
+ */
+function fluxdDecidesAddresses(networkInfo) {
+  return networkInfo?.decided_address !== undefined;
+}
+
+/**
+ * Whether the node's fluxd confirms its address itself, which one that decides the
+ * node's address does.
  * @returns {Promise<boolean|null>} null when fluxd does not answer.
  */
 async function fluxdConfirmsOwnAddress() {
   const response = await daemonServiceNetworkRpcs.getNetworkInfo();
   if (response?.status !== 'success') return null;
-  return response.data?.decided_address !== undefined;
+  return fluxdDecidesAddresses(response.data);
 }
 
 /**
@@ -163,5 +174,6 @@ module.exports = {
   CONFIRMATION_LIFE_BLOCKS,
   MINED_ELSEWHERE_MAX_BLOCKS,
   fluxdConfirmsOwnAddress,
+  fluxdDecidesAddresses,
   settleOwnListing,
 };
