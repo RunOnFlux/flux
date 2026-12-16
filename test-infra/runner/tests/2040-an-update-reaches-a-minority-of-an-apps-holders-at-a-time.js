@@ -11,6 +11,10 @@
  * from the update block's chain timestamp. A block is mined every 5 s meanwhile, and how many
  * holders run the app is sampled every 250 ms.
  *
+ * A switch that overruns its slot keeps the next group up: the first holder to go down for a
+ * second update is held down, at its teardown, until the next group's slot has passed, and no
+ * other holder goes down meanwhile; once it is back the others go.
+ *
  * The announcement is read on a node that does not hold the app: it lists each holder at the new
  * version within 5 s of that holder's update, where the timed announcement comes every 30 s.
  */
@@ -25,7 +29,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId, isAppContainerRunning } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { stopTicker } from '../framework/daemon-control.js';
-import { driveFleetUntil } from '../framework/fleet-chain.js';
+import { driveFleetUntil, mineFleetBlock } from '../framework/fleet-chain.js';
 import { dbClient } from '../framework/db-client.js';
 import { socketAddr } from '../framework/state-events.js';
 import { untilUpdated, slotOf, SLOT_MS_PER_COMPONENT } from '../framework/update-rollout.js';
@@ -93,6 +97,7 @@ describe('an update reaches a minority of an app\'s holders at a time', function
   });
 
   let updated;
+  let latest;
   let ready;
   let switching;
   let downTogether;
@@ -171,10 +176,55 @@ describe('an update reaches a minority of an app\'s holders at a time', function
     await driveFleetUntil(env, async () => (await Promise.all(HOLDERS.map(installedHash))).every((hash) => hash === described.hash), {
       blocks: 2, label: 'every holder writes the change',
     });
+    latest = described;
 
     const settled = HOLDERS.map((i) => events(i, 'update:settled', before).find((e) => e.data.hash === described.hash)?.data.kind);
     expect(settled, 'each holder settled the change without a switch').to.deep.equal(HOLDERS.map(() => 'applied'));
     expect(HOLDERS.flatMap((i) => events(i, 'update:switching', before)), 'a holder switched for a change that restarts nothing').to.deep.equal([]);
     expect(await Promise.all(HOLDERS.map((i) => getAppContainerId(client(i).container, appName, 'web'))), 'a container was replaced').to.deep.equal(containers);
+  });
+
+  it('keeps the next group up while a switch that overran its slot is still down', async function () {
+    this.timeout(1200000);
+    await pushTestApp(appName, 'v3', 'v3');
+    const next = await buildSeedableUpdate(latest, (spec) => { spec.compose[0] = component('v3'); });
+    const before = marks();
+    // A checkpoint:held event names the checkpoint and carries the app as its key.
+    const heldAt = (i) => client(i).getEventBuffer().some((e) => e.id > before[i] && e.event === 'checkpoint:held'
+      && e.data?.name === 'update:afterTeardown' && e.data?.key === appName);
+    const down = async () => (await Promise.all(HOLDERS.map((i) => isAppContainerRunning(client(i).container, appName, 'web')))).filter((up) => !up).length;
+    let mostDownSeen = 0;
+    let minedAt = Date.now();
+    // Mines a block every 5 s until the condition holds, noting the most holders down at once.
+    const mineUntil = (condition, label, timeout) => waitFor(async () => {
+      mostDownSeen = Math.max(mostDownSeen, await down());
+      if (await condition()) return true;
+      if (Date.now() - minedAt >= 5000) {
+        await mineFleetBlock(env, { label });
+        minedAt = Date.now();
+      }
+      return false;
+    }, { timeout, interval: 250, label });
+
+    await Promise.all(HOLDERS.map((i) => client(i).holdCheckpoint('update:afterTeardown', appName)));
+    try {
+      await deliverApp(env, next, HOLDERS);
+      await mineUntil(() => HOLDERS.some(heldAt), 'a holder goes down for the update', ROLLOUT_MS);
+      const first = HOLDERS.find(heldAt);
+      const { switchAt, gap } = events(first, 'update:ready', before).find((e) => e.data.hash === next.hash).data;
+      const refused = () => HOLDERS.filter((i) => i !== first)
+        .flatMap((i) => events(i, 'update:asked', before).map((e) => e.data))
+        .filter((d) => d.hash === next.hash && !d.go);
+      // Held down past its own slot and the next group's.
+      await mineUntil(async () => mostDownSeen > MOST_DOWN || (Date.now() > switchAt + 2 * gap + 5000 && refused().length > 0), 'the next group\'s slot passes with the first holder still down', ROLLOUT_MS);
+
+      expect(mostDownSeen, 'the most holders down at once while one overran its slot').to.be.at.most(MOST_DOWN);
+      expect(refused().length, 'canary: another holder asked in its slot and was held').to.be.at.least(1);
+    } finally {
+      await Promise.all(HOLDERS.map((i) => client(i).releaseCheckpoint('update:afterTeardown', appName).catch(() => {})));
+    }
+    await mineUntil(async () => (await Promise.all(HOLDERS.map(installedHash))).every((hash) => hash === next.hash)
+      && await down() === 0, 'every holder runs the update', 2 * ROLLOUT_MS);
+    expect(mostDownSeen, 'the most holders down at once through the update').to.be.at.most(MOST_DOWN);
   });
 });
