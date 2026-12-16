@@ -28,7 +28,8 @@
 //   least one answered that it runs the app with nothing under way; otherwise it clears its record
 //   and tries in its next turn. It never waits on another holder, so a holder that never becomes
 //   ready (cannot pull, never hears of the update) holds nobody up.
-// - A holder that is the app's only one asks nobody.
+// - A holder that is the app's only one asks nobody, and nor does a holder of an app with a
+//   primary/standby component: it switches as soon as it is ready, and no answer would stop it.
 //
 // With exactly two holders, one down shrinking and the other's location list missing it at that
 // moment, the other believes itself alone and switches.
@@ -251,7 +252,7 @@ async function bookAgain(appName, update, fromMs) {
  * @returns {{go: boolean, why: string}}
  */
 function judgeAnswers(update, answers) {
-  if (update.inPlace && !update.gApp) {
+  if (update.inPlace) {
     if (answers.some((a) => !a.unanswered && (a.down || a.doing))) return { go: false, why: 'another holder is switching or shrinking' };
     if (!answers.some((a) => !a.unanswered && !a.down && !a.doing)) return { go: false, why: 'no other holder answered that it runs the app' };
     return { go: true, why: 'clear' };
@@ -270,12 +271,12 @@ function judgeAnswers(update, answers) {
  * @param {object} update
  */
 async function goIfClear(appName, update) {
-  if (update.alone) {
+  if (update.alone || update.gApp) {
     // eslint-disable-next-line no-use-before-define
     await switchNow(appName, update);
     return;
   }
-  const doing = update.inPlace && !update.gApp ? 'shrinking' : 'switching';
+  const doing = update.inPlace ? 'shrinking' : 'switching';
   let answers;
   try {
     await appsRuntimeState.setUpdateIntent(appName, doing);
