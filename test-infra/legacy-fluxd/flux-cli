@@ -1,0 +1,32 @@
+#!/bin/bash
+# fluxd's command-line client on a harness node that runs fluxd as a legacy node
+# does, for the calls FluxOS makes: `[-conf=<file>] <method> [params...]`. A
+# -conf file is parsed first, as fluxd parses its own, and refused unless every
+# setting is `key=value`; the call goes to the daemon stub with the rpc login and
+# port the node's flux.conf names.
+set -uo pipefail
+
+conf="$FLUXD_CONFIG_PATH"
+if [[ "${1:-}" == -conf=* ]]; then
+  conf="${1#-conf=}"
+  shift
+fi
+[ -f "$conf" ] || { echo "error: could not read configuration file $conf" >&2; exit 1; }
+if grep -vE '^[[:space:]]*($|#)' "$conf" | grep -qvE '^[A-Za-z0-9_.-]+='; then
+  echo "error: configuration file $conf is not valid" >&2
+  exit 1
+fi
+
+setting() { grep -m1 -E "^$1=" "$conf" | cut -d= -f2-; }
+method="${1:?method}"
+shift
+params=$(node -e 'console.log(JSON.stringify(process.argv.slice(1).map((p) => (/^-?[0-9]+$/.test(p) ? Number(p) : p))))' -- "$@")
+answer=$(curl -sS --max-time 10 -u "$(setting rpcuser):$(setting rpcpassword)" \
+  -H 'Content-Type: application/json' \
+  -d "{\"jsonrpc\":\"1.0\",\"id\":\"flux-cli\",\"method\":\"$method\",\"params\":$params}" \
+  "http://${FLUX_DAEMON_HOST}:$(setting rpcport)/") || { echo "error: couldn't connect to server" >&2; exit 1; }
+node -e '
+  const { result, error } = JSON.parse(process.argv[1]);
+  if (error) { console.error(`error code: ${error.code}\nerror message:\n${error.message}`); process.exit(1); }
+  console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
+' -- "$answer"
