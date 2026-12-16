@@ -276,7 +276,7 @@ export function nodeClient(nodeNum) {
         // that copy or on another holder's new version, and a switch announced as over
         'volume:shrinkCopy', 'update:copying', 'update:asked', 'update:switchAnnounced', 'volume:resizeDeferred',
         // an update's holder deciding whether it goes down in its group's turn
-        'update:turn',
+        'update:turn', 'apps:instructionTurn',
         'update:switching',
         'update:switched',
         'update:retry',
