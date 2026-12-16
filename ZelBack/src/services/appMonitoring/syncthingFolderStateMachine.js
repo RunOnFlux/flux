@@ -2119,8 +2119,9 @@ function requestStart(appId, reason) {
 
 /**
  * Ensure an r: component whose folder is syncing is desired running: requested
- * when it is not running, adopted when it already is and this process holds no
- * opinion.
+ * when it is not running, its container gone included (the reconciler makes it
+ * again), adopted when it already runs and this process holds no opinion. A
+ * docker that cannot say is asked again on the next pass.
  * @param {string} appId - App ID
  * @param {string} containerDataFlags - Container flags
  * @returns {Promise<void>}
@@ -2128,9 +2129,10 @@ function requestStart(appId, reason) {
 async function ensureContainerRunning(appId, containerDataFlags) {
   try {
     if (!containerDataFlags.includes('r')) return;
-    const containerInspect = await dockerService.dockerContainerInspect(appId);
+    const actual = await appReconciler.dockerActual(appId);
+    if (!actual.reachable || actual.indeterminate) return;
 
-    if (!containerInspect.State.Running) {
+    if (!actual.running) {
       log.info(`ensureContainerRunning - ${appId} is not running, requesting start`);
       requestStart(appId, 'syncthing r: ensure-running');
     } else if (!appReconciler.hasControllerOpinion(appId)) {
