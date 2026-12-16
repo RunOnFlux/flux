@@ -636,6 +636,34 @@ describe('syncthingMonitor tests', () => {
       demote.restore();
     });
 
+    it('leaves a folder whose volume FluxOS is shrinking for a later pass, neither demoted nor held', async () => {
+      mockInstalledAppsFn.resolves({
+        status: 'success',
+        data: [{ name: 'testapp', version: 3, containerData: 'g:/appdata' }],
+      });
+      syncthingEventsConsumerMock.mountVerifyPendingIds.returns(['testapp']);
+      syncthingFolderStateMachineMock.verifyFolderMountSafety.resolves({ isSafe: false, isMounted: false, reason: 'empty_unmounted_directory' });
+      syncthingFolderStateMachineMock.verifySendReceiveFolderSafety.resolves({ isSafe: false, isMounted: false, reason: 'empty_unmounted_directory' });
+      volumeServiceMock.ensureAppVolumeMounted.resolves({ mounted: false, reason: 'volume_reshaping' });
+      syncthingServiceMock.getConfigFolders.resolves([{ id: 'testapp', path: '/apps/testapp', type: 'sendreceive' }]);
+      syncthingServiceMock.adjustConfigFolders.resolves({ status: 'success', data: {} });
+      syncthingMonitorHelpersMock.requiresSyncing.returns(true);
+      const demote = sinon.spy(primaryRole, 'demoteForSafety');
+
+      monitorControl = syncthingMonitor.syncthingApps(
+        mockState,
+        mockInstalledAppsFn,
+        mockGetGlobalStateFn,
+      );
+      await clock.tickAsync(100);
+
+      sinon.assert.calledWith(volumeServiceMock.ensureAppVolumeMounted, 'testapp');
+      sinon.assert.notCalled(demote);
+      sinon.assert.neverCalledWith(appReconcilerMock.setControllerDesired, 'testapp', 'stopped');
+      sinon.assert.neverCalledWith(syncthingEventsConsumerMock.resolveMountVerify, 'testapp');
+      demote.restore();
+    });
+
     it('demotes a sendreceive folder over an unrepairable mount and holds it out of the pass', async function () {
       // syncthing raised FolderErrors for the folder (storage went bad) and the
       // repair fails (no backing image) - a folder left sendreceive over the bad
