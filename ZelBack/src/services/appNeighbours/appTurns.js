@@ -29,16 +29,39 @@ function inForce() {
 }
 
 /**
+ * An app's specification in force, decrypted.
+ * @param {string} appName
+ * @returns {Promise<object|null>} Null when there is none this node can read.
+ */
+async function specInForce(appName) {
+  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+  const row = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appName }, { projection: { _id: 0 } });
+  if (!row) return null;
+  const { readable: [spec] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
+  return spec ?? null;
+}
+
+/**
+ * Whether this node's operations on an app take turns: not for an app with a primary/standby
+ * component (only its primary serves, and its switch is the outage whatever the order), nor on the
+ * app's only holder.
+ * @param {string} appName
+ * @returns {Promise<boolean>}
+ */
+async function takesTurns(appName) {
+  const [spec, holders, own] = await Promise.all([specInForce(appName), neighbourMesh.holdersOf(appName), neighbourMesh.ownHolder()]);
+  if (!spec || mountParser.gComponentIdentifiers(spec).length > 0) return false;
+  return holders.some((holder) => holder.collateral !== own?.collateral);
+}
+
+/**
  * An app's schedule, from its specification in force.
  * @param {string} appName
  * @returns {Promise<{groups: number, timing: object}|null>} Null when the app has no
  *   specification in force this node can read.
  */
 async function scheduleOf(appName) {
-  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
-  const row = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appName }, { projection: { _id: 0 } });
-  if (!row) return null;
-  const { readable: [spec] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
+  const spec = await specInForce(appName);
   if (!spec) return null;
   const turns = config.fluxapps.appTurns;
   const components = spec.version <= 3 ? 1 : Math.max(1, (spec.compose ?? []).length);
@@ -123,6 +146,7 @@ async function backUp(appName) {
 
 module.exports = {
   inForce,
+  takesTurns,
   scheduleOf,
   decide,
   goingDown,

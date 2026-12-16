@@ -15,6 +15,7 @@ const registryManager = require('../../ZelBack/src/services/appDatabase/registry
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const { OperationRefusedError } = require('../../ZelBack/src/services/utils/operationRegistry');
 const instructionApplier = require('../../ZelBack/src/services/appInstructions/instructionApplier');
+const appTurns = require('../../ZelBack/src/services/appNeighbours/appTurns');
 
 const REGISTRATION = 'a'.repeat(64);
 const OWNER = '0x2cfd8a12c3c2f71cf05ebdee6a8e57f99f4e6393';
@@ -290,6 +291,61 @@ describe('instructionApplier', () => {
       expect(result.applied).to.equal(0);
       expect(result.retryAt).to.be.within(before + 29000, Date.now() + 31000);
       sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+  });
+
+  describe('applyOneOffs, a redeploy or reinstall once app neighbours are in force', () => {
+    let decide;
+    let goingDown;
+    let backUp;
+    let takesTurns;
+
+    beforeEach(() => {
+      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
+      ['softRedeploy', 'hardRedeploy', 'softRedeployComponent', 'hardRedeployComponent']
+        .forEach((fn) => sinon.stub(advancedWorkflows, fn).resolves(true));
+      sinon.stub(appTurns, 'inForce').returns(true);
+      takesTurns = sinon.stub(appTurns, 'takesTurns').resolves(true);
+      decide = sinon.stub(appTurns, 'decide').resolves({ go: true, why: 'clear', askAt: 900000 });
+      goingDown = sinon.stub(appTurns, 'goingDown').resolves(true);
+      backUp = sinon.stub(appTurns, 'backUp').resolves(1);
+      sinon.stub(registryManager, 'appLocation').rejects(new Error('report turns are not read'));
+    });
+
+    it('redeploys in its group\'s turn once a neighbour took its down entry, and says it is up after', async () => {
+      record.app.redeploy = slot('redeploy', 2000);
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 1, retryAt: null });
+      expect(decide.args[0]).to.deep.equal(['MyApp', 'short', 'redeploy:2000']);
+      expect(goingDown.args[0]).to.deep.equal(['MyApp', 'short', 'redeploy:2000']);
+      sinon.assert.calledOnce(advancedWorkflows.softRedeploy);
+      sinon.assert.calledOnce(backUp);
+      sinon.assert.callOrder(goingDown, advancedWorkflows.softRedeploy, backUp);
+    });
+
+    it('waits for its group\'s next turn, recording nothing, while its table does not let it go', async () => {
+      decide.resolves({ go: false, why: 'the budget is spent', askAt: 900000 });
+      record.app.redeploy = slot('redeploy', 2000);
+      expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: 900000 });
+      sinon.assert.notCalled(advancedWorkflows.softRedeploy);
+      sinon.assert.notCalled(goingDown);
+      sinon.assert.notCalled(appliedInstructions.markApplied);
+    });
+
+    it('waits when no neighbour took its down entry', async () => {
+      goingDown.resolves(false);
+      record.app.redeploy = slot('redeploy', 2000);
+      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(0);
+      sinon.assert.notCalled(advancedWorkflows.softRedeploy);
+      sinon.assert.notCalled(backUp);
+    });
+
+    it('takes no turn for an app that takes none, and tells nobody', async () => {
+      takesTurns.resolves(false);
+      record.app.reinstall = slot('reinstall', 2000);
+      expect((await instructionApplier.applyOneOffs('MyApp')).applied).to.equal(1);
+      sinon.assert.notCalled(decide);
+      sinon.assert.notCalled(backUp);
     });
   });
 
