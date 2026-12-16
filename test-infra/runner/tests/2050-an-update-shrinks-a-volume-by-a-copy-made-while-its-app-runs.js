@@ -4,7 +4,7 @@
  * switch puts the copy in the volume's place after a last pass made with nothing writing: the
  * new volume holds everything the old one did, the app's last write included, and a stop
  * between recording the swap's intent and recording the new image leaves the node on whichever
- * image the file is. A file rewritten after the copy was made, at its old size and with its old
+ * image the file is. A setgid folder owned by another group keeps its mode. A file rewritten after the copy was made, at its old size and with its old
  * modification time put back, is copied by the last pass.
  *
  * One holder, whose app appends a counter to a log every 50 ms, so the volume changes under
@@ -107,6 +107,7 @@ for (const legacy of [false, true]) {
       await stopTicker();
       await seedFolderFile(node(), folderId, MARKER, markerText);
       await inNode(`head -c 200M /dev/urandom > ${root}/appdata/big && ln ${root}/appdata/big ${root}/appdata/big-link && chown -R ${APP_UID}:${APP_UID} ${root}/appdata/big`, 'seeding a big file with a hard link');
+      await inNode(`mkdir ${root}/appdata/shared && chown 1000:1000 ${root}/appdata/shared && chmod 2775 ${root}/appdata/shared`, 'seeding a setgid folder owned by another group');
       await inNode(`head -c 1M /dev/urandom > ${root}/appdata/${SAME} && chown ${APP_UID}:${APP_UID} ${root}/appdata/${SAME} && touch -d '2026-01-01 00:00' ${root}/appdata/${SAME}`, 'seeding a file with an old modification time');
       expect(await filesystemGib(), 'fixture: the volume is made at 8 GB').to.equal(8);
       await waitFor(async () => (await logLines()) > 20, { timeout: 60000, interval: 1000, label: 'the app writes its log' });
@@ -158,6 +159,7 @@ for (const legacy of [false, true]) {
       expect(await record()).to.include({ path: image, fsUuid: copyUuid, shrinkIntent: null, resizeOwed: null });
       expect(await contentOf(node(), `${root}/${MARKER}`)).to.equal(markerText);
       expect(await inNode(`stat -c '%h %u' ${root}/appdata/big`, 'the big file')).to.equal(`2 ${APP_UID}`);
+      expect(await inNode(`stat -c '%a %g' ${root}/appdata/shared`, 'the setgid folder')).to.equal('2775 1000');
       const lines = await logLines();
       await waitFor(async () => (await logLines()) > lines, { timeout: 30000, interval: 500, label: 'the app writes on its new volume' });
       expect(await inNode(`awk 'NR != $1 { print NR ": " $1; exit 1 }' ${root}/appdata/log`, 'the log runs 1, 2, 3 ... with nothing lost')).to.equal('');
