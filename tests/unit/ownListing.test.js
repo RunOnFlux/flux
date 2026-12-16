@@ -310,6 +310,54 @@ describe('ownListing tests', () => {
     sinon.assert.notCalled(create);
   });
 
+  it('starts the count of confirmations mined elsewhere again in the pass that one is mined and the chain lists the node where it is', async () => {
+    const C = '203.0.113.1:16137';
+    Object.assign(record, {
+      confirmation: {
+        address: C, txid: 'tx1', askedAtHeight: 980, recordHeightBefore: 900,
+      },
+      minedElsewhere: 0,
+    });
+    listedAt(A, 995);
+
+    expect(await ownListing.settleOwnListing(A, store)).to.equal(true);
+    expect(record).to.include({ confirmation: null, minedElsewhere: 0, askAfterHeight: null });
+  });
+
+  it('writes nothing in a pass that changes nothing', async () => {
+    listedAt(A, 990);
+    const write = sinon.spy(store, 'write');
+
+    await ownListing.settleOwnListing(A, store);
+
+    sinon.assert.notCalled(write);
+  });
+
+  describe('a pass decided from the record and what fluxd says', () => {
+    const fluxd = (fields) => ({
+      listed: B, lastConfirmed: 900, height: 1000, pooled: false, decidesAddresses: false, ...fields,
+    });
+
+    it('waits, changing nothing, while the confirmation followed may still be mined', () => {
+      const confirmation = {
+        address: A, txid: 'tx1', askedAtHeight: 990, recordHeightBefore: 900,
+      };
+      expect(ownListing.settleStep(A, { confirmation }, fluxd({ pooled: true }))).to.deep.equal({
+        record: { confirmation, minedElsewhere: 0, askAfterHeight: null }, settled: false, ask: false,
+      });
+    });
+
+    it('asks once fluxd would take a change of address, where fluxd decides none', () => {
+      expect(ownListing.settleStep(A, {}, fluxd({ lastConfirmed: 996 })).ask, 'inside the blocks fluxd waits').to.equal(false);
+      expect(ownListing.settleStep(A, {}, fluxd({ lastConfirmed: 995 })).ask).to.equal(true);
+    });
+
+    it('asks nothing where fluxd decides the address, or does not say', () => {
+      expect(ownListing.settleStep(A, {}, fluxd({ decidesAddresses: true })).ask).to.equal(false);
+      expect(ownListing.settleStep(A, {}, fluxd({ decidesAddresses: null })).ask).to.equal(false);
+    });
+  });
+
   it('asks for nothing while the chain height is not known', async () => {
     height.returns(0);
     listedAt(B, 900);
