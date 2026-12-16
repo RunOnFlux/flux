@@ -4,7 +4,8 @@
  * switch puts the copy in the volume's place after a last pass made with nothing writing: the
  * new volume holds everything the old one did, the app's last write included, and a stop
  * between recording the swap's intent and recording the new image leaves the node on whichever
- * image the file is.
+ * image the file is. A file rewritten after the copy was made, at its old size and with its old
+ * modification time put back, is copied by the last pass.
  *
  * One holder, whose app appends a counter to a log every 50 ms, so the volume changes under
  * every pass. The swap is held where the copy and the volume are both unmounted and the copy is
@@ -39,6 +40,7 @@ const GIB = 1024 ** 3;
 const UPDATED_MS = 300000;
 const MARKER = 'marker';
 const OLD_RO = '/tmp/e2e-shrink-old';
+const SAME = 'same';
 const COPY_RO = '/tmp/e2e-shrink-copy';
 // Appends 1, 2, 3 ... to /data/log every 50 ms, continuing from the last line after a restart.
 const WRITER = ['/bin/busybox', 'sh', '-c',
@@ -105,6 +107,7 @@ for (const legacy of [false, true]) {
       await stopTicker();
       await seedFolderFile(node(), folderId, MARKER, markerText);
       await inNode(`head -c 200M /dev/urandom > ${root}/appdata/big && ln ${root}/appdata/big ${root}/appdata/big-link && chown -R ${APP_UID}:${APP_UID} ${root}/appdata/big`, 'seeding a big file with a hard link');
+      await inNode(`head -c 1M /dev/urandom > ${root}/appdata/${SAME} && chown ${APP_UID}:${APP_UID} ${root}/appdata/${SAME} && touch -d '2026-01-01 00:00' ${root}/appdata/${SAME}`, 'seeding a file with an old modification time');
       expect(await filesystemGib(), 'fixture: the volume is made at 8 GB').to.equal(8);
       await waitFor(async () => (await logLines()) > 20, { timeout: 60000, interval: 1000, label: 'the app writes its log' });
     });
@@ -202,6 +205,36 @@ for (const legacy of [false, true]) {
       expect(await filesystemGib()).to.equal(5);
       expect(await contentOf(node(), `${root}/${MARKER}`)).to.equal(markerText);
       expect(await leftovers(), 'the copy a stopped shrink left').to.equal('');
+    });
+
+    it('copies a file rewritten after the copy was made at its old size and modification time', async function () {
+      this.timeout(900000);
+      const file = `${root}/appdata/${SAME}`;
+      const stamp = () => inNode(`stat -c '%s %Y' ${file}`, 'the file\'s size and modification time');
+      const was = await stamp();
+      await client().holdCheckpoint('update:afterTeardown', appName);
+      await client().holdCheckpoint('shrink:beforeRename', folderId);
+      const { updated, mark } = await updateTo(3);
+      app = updated;
+
+      await untilHeld('update:afterTeardown', mark);
+      expect(await client().getEventBuffer().some((e) => e.id > mark && e.event === 'volume:shrinkCopy' && e.data?.appId === folderId && e.data?.state === 'ready'), 'fixture: the copy was made before the switch').to.equal(true);
+      const rewritten = await inNode(`touch -r ${file} /tmp/e2e-same-ref && head -c 1M /dev/urandom > /tmp/e2e-same && cat /tmp/e2e-same > ${file} && touch -r /tmp/e2e-same-ref ${file} && md5sum < ${file}`, 'rewriting the file');
+      expect(await stamp(), 'fixture: the rewrite keeps the size and modification time').to.equal(was);
+      await client().releaseCheckpoint('update:afterTeardown', appName);
+
+      await untilHeld('shrink:beforeRename', mark);
+      await inNode(`mkdir -p ${COPY_RO} && mount -o ro,noload,loop ${copyImage} ${COPY_RO}`, 'mounting the copy read-only');
+      expect(await inNode(`md5sum < ${COPY_RO}/appdata/${SAME}`, 'the copy of the file'), 'the copy holds the rewrite').to.equal(rewritten);
+      await inNode(`umount ${COPY_RO}`, 'unmounting the copy');
+      await client().releaseCheckpoint('shrink:beforeRename', folderId);
+
+      await client().waitForEvent('volume:resized', (d) => d.identifier === folderId && d.method === 'copy', UPDATED_MS, { afterId: mark });
+      await untilUpdated(env, {
+        appName, holders: [HOLDER], hash: updated.hash, withinMs: UPDATED_MS,
+      });
+      expect(await filesystemGib()).to.equal(3);
+      expect(await inNode(`md5sum < ${file}`, 'the file on the new volume')).to.equal(rewritten);
     });
   });
 }
