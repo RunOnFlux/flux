@@ -1316,10 +1316,13 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
       }
     }
 
-    // An explorer further behind passes the record's blocks in order as it catches up.
+    // An explorer further behind passes the record's blocks in order as it catches up,
+    // from no record.
     if (await fluxnodeAddressRecord.isBuilt()) {
       fluxnodeAddressRecord.resumeAt(scannedBlockHeight);
-    } else if (daemonHeight - scannedBlockHeight < fluxnodeAddressRecord.RECORD_BLOCKS) {
+    } else if (daemonHeight - scannedBlockHeight >= fluxnodeAddressRecord.RECORD_BLOCKS) {
+      await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
+    } else {
       log.info(`Building the fluxnode address record from the blocks up to ${scannedBlockHeight}`);
       try {
         await fluxnodeAddressRecord.rebuild(scannedBlockHeight, (height) => askDaemon(() => getVerboseBlock(height)), dbHelper.onMaintenanceClient(database));

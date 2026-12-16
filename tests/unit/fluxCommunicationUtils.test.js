@@ -638,27 +638,34 @@ describe('fluxCommunicationUtils tests', () => {
 
       it('accepts a move made after the chain last confirmed the node there: its confirmation is on its way', async () => {
         const madeAt = Date.now() - 60_000;
-        lastConfirmation.resolves({ ip: OLD, height: 2100, time: Math.floor((madeAt - 600_000) / 1000) });
+        lastConfirmation.resolves({ ip: OLD, height: 2100, signedAt: Math.floor((madeAt - 600_000) / 1000) });
 
         expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.OK);
         sinon.assert.calledWith(fluxnodeAddressRecord.lastConfirmation, `${'ee'.repeat(32)}:1`);
       });
 
-      it('refuses a move the chain confirmed the node there after: the node went back', async () => {
+      it('refuses a move the node signed a confirmation there after: the node went back', async () => {
         const madeAt = Date.now() - 600_000;
-        lastConfirmation.resolves({ ip: OLD, height: 2100, time: Math.floor((madeAt + 300_000) / 1000) });
+        lastConfirmation.resolves({ ip: OLD, height: 2100, signedAt: Math.floor((madeAt + 300_000) / 1000) });
 
         expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.MOVE_REFUSED);
       });
 
-      it('accepts a confirmation there inside the clock skew allowed after the move', async () => {
+      it('accepts a confirmation there signed inside the clock skew allowed after the move', async () => {
         const madeAt = Date.now() - 600_000;
-        lastConfirmation.resolves({ ip: OLD, height: 2100, time: Math.floor((madeAt + 60_000) / 1000) });
+        lastConfirmation.resolves({ ip: OLD, height: 2100, signedAt: Math.floor((madeAt + 60_000) / 1000) });
 
         expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.OK);
       });
 
-      it('accepts a move whose node the record holds with no confirmation time', async () => {
+      it('accepts a move whose node signed its confirmation there before the move, however late it was mined', async () => {
+        const madeAt = Date.now() - 600_000;
+        lastConfirmation.resolves({ ip: OLD, height: 2140, signedAt: Math.floor((madeAt - 5_000) / 1000) });
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.OK);
+      });
+
+      it('accepts a move whose node the record holds with no signing time', async () => {
         lastConfirmation.resolves({ ip: OLD, height: 2100 });
 
         expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(Date.now() - 600_000))).to.equal(VerifyResult.OK);

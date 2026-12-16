@@ -5,9 +5,9 @@
  * dropped unverified while the chain has not confirmed the node again.
  *
  * The subject's front proxy moves its API port 16127 to 16197, the chain lists it at
- * 16197, then back once more than BROADCAST_CLOCK_SKEW_MS (120 s) has passed since the
- * move, so the chain's confirmation at 16127 is dated after the move beyond the skew a
- * peer allows. An observer started only then has never seen the move, so its duplicate
+ * 16197, then back once the fleet's clock is moved past BROADCAST_CLOCK_SKEW_MS (120 s)
+ * after the move, so the node's confirmation at 16127 is signed after the move beyond
+ * the skew a peer allows. An observer started only then has never seen the move, so its duplicate
  * filter holds nothing of it, and lists the subject at 16127. A stub peer then sends it
  * the move three times, each a copy signed afresh with the subject's key, as relays carry
  * a copy inside its relay window: the first, and once it is refused the other two. A move
@@ -25,6 +25,7 @@ import { nodeKey } from '../framework/keys.js';
 import { signBtcMessage } from '../auth.js';
 import { waitFor, assertNoEvent } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
+import { advanceHarnessClock, harnessNow } from '../framework/harness-clock.js';
 import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 
 const SUBJECT = 1;
@@ -35,7 +36,7 @@ const LATE_OBSERVER = 4;
 const HOME_PORT = 16127;
 const AWAY_PORT = 16197;
 // fluxCommunicationUtils' BROADCAST_CLOCK_SKEW_MS, and a margin past it.
-const SKEW_PAST_MS = 120000 + 15000;
+const SKEW_PAST_S = 120 + 15;
 const COPIES = 3;
 
 describe('a copy of a move the node has gone back from', function () {
@@ -50,7 +51,7 @@ describe('a copy of a move the node has gone back from', function () {
   // The subject's move, signed afresh with its key: the same move, a new envelope.
   async function copyOfMove(data) {
     const { privkey, pubkey } = nodeKey(SUBJECT + 1);
-    const timestamp = Date.now();
+    const timestamp = harnessNow();
     const signature = await signBtcMessage(`1${JSON.stringify(data)}${timestamp}`, privkey);
     return JSON.stringify({
       version: 1, timestamp, pubKey: pubkey, signature, data,
@@ -63,6 +64,7 @@ describe('a copy of a move the node has gone back from', function () {
       hookCtx: this,
       nodes: 5,
       deferredNodes: 1,
+      harnessClock: true,
       stubPeers: [STUB],
       proxiedNodes: [SUBJECT],
       confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
@@ -78,7 +80,7 @@ describe('a copy of a move the node has gone back from', function () {
   });
 
   it('goes back once the move is past the clock skew a peer allows, and the chain confirms it back', async function () {
-    this.timeout(SKEW_PAST_MS + 600000);
+    this.timeout(600000);
     await moveProxiedApiPort(env, SUBJECT, AWAY_PORT);
     await waitFor(() => listedAt(WITNESS, AWAY_PORT), { timeout: 180000, interval: 2000, label: 'the chain lists the subject at the port it moved to' });
     await waitFor(async () => {
@@ -87,9 +89,7 @@ describe('a copy of a move the node has gone back from', function () {
       return Boolean(moved);
     }, { timeout: 60000, interval: 2000, label: 'the witness holds the move' });
 
-    await waitFor(() => Date.now() > moved.broadcastedAt + SKEW_PAST_MS, {
-      timeout: SKEW_PAST_MS + 10000, interval: 5000, label: 'the move past the clock skew a peer allows',
-    });
+    await advanceHarnessClock(SKEW_PAST_S, { nodes: [0, SUBJECT, WITNESS].map(node) });
     await moveProxiedApiPort(env, SUBJECT, HOME_PORT);
     await waitFor(() => listedAt(WITNESS, HOME_PORT), { timeout: 180000, interval: 2000, label: 'the chain lists the subject back at its first port' });
   });

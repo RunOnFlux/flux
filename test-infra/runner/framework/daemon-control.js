@@ -638,6 +638,18 @@ export async function holdConfirmation(node, blocks) {
 }
 
 /**
+ * A confirmation of the node at its listed address, signed now, that the network's
+ * mempools hold apart from the node's own fluxd and mine after `blocks`: one relayed
+ * before the node's fluxd replaced it. Called again for the node, it sets only the
+ * blocks left.
+ * @param {string} node Where the node really is.
+ * @param {number} blocks
+ */
+export async function confirmationInNetwork(node, blocks) {
+  return post(`/confirmation-in-network/${String(node).split(':')[0]}`, { blocks });
+}
+
+/**
  * A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
  * @param {string} node Where the node really is.
  */

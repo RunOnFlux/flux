@@ -22,8 +22,8 @@ describe('fluxnodeAddressRecord', () => {
   // each test's blocks sit above every block recorded before it
   let base = 7_000_000;
 
-  const confirmation = (collateral, ip) => ({
-    version: 5, type: 'Confirming a fluxnode', txhash: collateral.txhash, outidx: collateral.outidx, ip,
+  const confirmation = (collateral, ip, sigtime = 1796000000) => ({
+    version: 5, type: 'Confirming a fluxnode', txhash: collateral.txhash, outidx: collateral.outidx, ip, sigtime,
   });
   const block = (height, txs, confirmations = 1) => fluxnodeAddressRecord.recordBlock({ height, confirmations, tx: txs });
   const recordOf = (collateral) => records.findOne({ _id: idOf(collateral) });
@@ -77,15 +77,15 @@ describe('fluxnodeAddressRecord', () => {
     expect(await fluxnodeAddressRecord.movedBetween(idOf(B), '203.0.113.1:16127', '203.0.113.2:16127')).to.equal(false);
   });
 
-  it('keeps the time of the block that last confirmed a node, and answers where and when that was', async () => {
+  it('keeps when the node signed its last confirmation, not when the block was made, and answers where and when that was', async () => {
     await fluxnodeAddressRecord.recordBlock({
-      height: base, confirmations: 1, time: 1796000000, tx: [confirmation(A, '203.0.113.1:16127')],
+      height: base, confirmations: 1, time: 1796000000, tx: [confirmation(A, '203.0.113.1:16127', 1795999990)],
     });
     await fluxnodeAddressRecord.recordBlock({
-      height: base + 5, confirmations: 1, time: 1796000150, tx: [confirmation(A, '203.0.113.2:16127')],
+      height: base + 5, confirmations: 1, time: 1796000600, tx: [confirmation(A, '203.0.113.2:16127', 1796000100)],
     });
 
-    expect(await fluxnodeAddressRecord.lastConfirmation(idOf(A))).to.deep.equal({ ip: '203.0.113.2:16127', height: base + 5, time: 1796000150 });
+    expect(await fluxnodeAddressRecord.lastConfirmation(idOf(A))).to.deep.equal({ ip: '203.0.113.2:16127', height: base + 5, signedAt: 1796000100 });
     expect(await fluxnodeAddressRecord.lastConfirmation(idOf(B))).to.equal(null);
   });
 
@@ -184,6 +184,14 @@ describe('fluxnodeAddressRecord', () => {
     // the indexes is the one test that checks them.
     beforeEach(() => {
       sinon.stub(dbHelper, 'ensureIndexes').resolves();
+    });
+
+    it('reads as not built while it holds no signing time', async () => {
+      await records.insertOne({
+        _id: idOf(A), ip: '203.0.113.1:16127', height: base, firstHeight: base, changes: [],
+      });
+
+      expect(await fluxnodeAddressRecord.isBuilt()).to.equal(false);
     });
 
     it('proves a move by a node that last confirmed before the explorer first kept the record', async () => {
