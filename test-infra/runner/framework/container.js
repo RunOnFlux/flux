@@ -138,6 +138,25 @@ export async function unblockPeerAccess(container, peerIps, apiPort) {
 }
 
 /**
+ * Refuse the new connections a node opens to named peers' API port, leaving every connection
+ * already open, and every connection the peers open to it, as it is: a node whose own sends fail
+ * while it still answers.
+ * @param {object} container The node's container.
+ * @param {string[]} peerIps Bare addresses it can no longer open a connection to.
+ * @param {number} apiPort The peers' API port.
+ * @param {{heal?: boolean}} [options] heal: remove the rules again; a rule already gone is no fault.
+ * @returns {Promise<void>}
+ */
+export async function refuseNewConnectionsTo(container, peerIps, apiPort, { heal = false } = {}) {
+  for (const peerIp of peerIps) {
+    const rule = `OUTPUT -p tcp --syn -d ${peerIp} --dport ${apiPort} -j REJECT --reject-with tcp-reset`;
+    // eslint-disable-next-line no-await-in-loop
+    const r = await execInContainer(container, `iptables ${heal ? '-D' : '-I'} ${rule}`);
+    if (!heal && r.exitCode !== 0) throw new Error(`refuseNewConnectionsTo: could not refuse -> ${peerIp}:${apiPort}: ${r.output}`);
+  }
+}
+
+/**
  * Cut one node of a fleet off from every other, both ways, or heal the cut: neither side
  * can open a connection to the other.
  * @param {object} env
