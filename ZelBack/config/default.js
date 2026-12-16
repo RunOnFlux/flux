@@ -253,6 +253,10 @@ module.exports = {
   // revocation messages, once minimumFluxOSAllowedVersion is at least this, so every
   // node a revocation must reach relays it (sessionGrants/sessionAuth.js).
   sessionGrantsFrom: '8.27.0',
+  // The first release whose nodes pass app holders' entries over app neighbours. An app's
+  // holders take turns from them once minimumFluxOSAllowedVersion is at least this, so every
+  // neighbour a holder sends to answers (appNeighbours/appTurns.js).
+  appNeighboursFrom: '8.27.0',
   sessionRevocationsFromHeight: net.sessionRevocationsFromHeight,
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
@@ -553,6 +557,24 @@ module.exports = {
     // How long past its turn a node waits for the nodes before it to report a redeploy
     // or reinstall instruction done before it carries the instruction out anyway.
     instructionTurnDeadlineMs: 10 * 60 * 1000,
+    // How an app's holders take turns going down (appNeighbours/appTurns.js). The same on every
+    // node of a network: every holder computes the same groups and turns from them.
+    appTurns: {
+      // A group is this share of the app's instances, at least one holder; one holder when a
+      // component syncs its data.
+      sharePercent: 10,
+      // How many holders of other groups may be down when a holder goes.
+      budget: 1,
+      // How many holders stuck down on an operation stop it.
+      stopAt: 2,
+      // A turn: a slot per component of the app, then the quiet part.
+      slotMsPerComponent: 30 * 1000,
+      // How long a switch is down per component: a turn's late-start point.
+      switchMsPerComponent: 20 * 1000,
+      quietMs: 60 * 1000,
+      // How long a holder shrinking a volume in place counts as down.
+      inPlaceShrinkMs: 60 * 60 * 1000,
+    },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week
     newMinBlocksAllowance: 100, // app can be registered for a minimum of this blocks ~ 3 hours - to allow users to cancel application subscription

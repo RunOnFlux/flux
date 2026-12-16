@@ -301,6 +301,7 @@ module.exports = {
   MAX_FRAMES,
   publish,
   link,
+  ownHolder,
   entriesOf,
   forget,
   holderEntriesAnswer,
