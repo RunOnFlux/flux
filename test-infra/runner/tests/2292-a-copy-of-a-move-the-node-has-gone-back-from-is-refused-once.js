@@ -119,4 +119,20 @@ describe('a copy of a move the node has gone back from', function () {
     });
     await assertNoEvent(observer, 'gossip:moveRefused', refusedHere, 15000, { afterId: refused.id });
   });
+
+  it('is asked of no peer that announces it while it stands refused', async function () {
+    this.timeout(120000);
+    const observer = node(LATE_OBSERVER);
+    const stub = env.stubPeerClients.get(STUB);
+    const refusedHashes = Object.keys((await observer.getTestCounters())?.['gossip:refusedMoveCopy'] ?? {});
+    expect(refusedHashes, 'the move refused').to.have.length(1);
+    const [refusedHash] = refusedHashes;
+    // A hash the node does not hold, which it asks the stub for.
+    const unknownHash = 'f'.repeat(40);
+    const askedFor = async (hash) => (await stub.hashRequests()).some((r) => r.hash === hash);
+
+    await stub.sendRaw([JSON.stringify({ messageHashPresent: refusedHash }), JSON.stringify({ messageHashPresent: unknownHash })]);
+    await waitFor(() => askedFor(unknownHash), { timeout: 30000, interval: 500, label: 'the node asking for the unknown hash' });
+    expect(await askedFor(refusedHash), 'the refused move was asked for').to.equal(false);
+  });
 });

@@ -849,6 +849,27 @@ describe('fluxCommunication tests', () => {
       expect(verify.callCount).to.equal(2);
     });
 
+    it('is asked of no peer that announces it while it stands refused, and is asked once it no longer does', async () => {
+      // eslint-disable-next-line global-require
+      const announcementFetch = require('../../ZelBack/src/services/utils/announcementFetch');
+      const requested = sinon.stub(peerManager, 'sendHashRequest');
+      const at = Date.now();
+      const messageHash = objectHash(copy(at).data);
+      announcementFetch.reset();
+
+      announcementFetch.announced(messageHash, '127.0.0.9:16127');
+      announcementFetch.announced(messageHash, '127.0.0.11:16127');
+      expect(requested.callCount, 'asked before the move was refused').to.equal(1);
+      await peerManager.messageDispatcher(copy(at), peerSocket);
+      announcementFetch.announced(messageHash, '127.0.0.10:16127');
+      expect(requested.callCount, 'asked while refused').to.equal(1);
+
+      confirmed([COLLATERAL_ID]);
+      announcementFetch.announced(messageHash, '127.0.0.10:16127');
+      expect(requested.callCount).to.equal(2);
+      announcementFetch.settled(messageHash);
+    });
+
     it('is judged again once it is too old to be applied', async () => {
       const at = Date.now() - messageStore.IP_CHANGED_VALIDITY_MS + 50;
       await peerManager.messageDispatcher(copy(at), peerSocket);

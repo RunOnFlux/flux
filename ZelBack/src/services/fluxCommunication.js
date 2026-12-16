@@ -1474,7 +1474,7 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     // Held before its slot is given back, so no copy is judged between.
     await holdRefusedMove(messageHash, msgObj);
     releaseSlot();
-    if (claimedSlot) announcementFetch.rejected(messageHash);
+    if (claimedSlot) announcementFetch.settled(messageHash);
     log.warn(`Refusing a move from ${msgObj.data.oldIP} to ${msgObj.data.newIP}, signed by ${signer}, from ${peerSocket.direction} peer ${peerSocket.key}: the chain contradicts it`);
     fluxEventBus.publish('gossip:moveRefused', { oldIP: msgObj.data.oldIP, newIP: msgObj.data.newIP, signer, relay: peerSocket.key });
   } else if (verifyResult === VerifyResult.MISDATED) {
@@ -1688,7 +1688,7 @@ peerManager.linkMessageDispatcher = dispatchLinkMessage;
 announcementFetch.wire({
   request: (peerKey, messageHash) => peerManager.sendHashRequest(peerKey, messageHash),
   latencyOf: (peerKey) => peerManager.get(peerKey)?.latency ?? null,
-  seen: (messageHash) => announcementSeen.has(messageHash),
+  seen: (messageHash) => announcementSeen.has(messageHash) || moveStandsRefused(messageHash),
   onMiss: (peerKey) => {
     const peer = peerManager.get(peerKey);
     if (peer) noteFetchMiss(peer);
