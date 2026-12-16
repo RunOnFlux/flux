@@ -299,6 +299,19 @@ describe('networkStateManager tests', () => {
         expect(reads).to.deep.equal([1946563, 1946564]);
       });
 
+      it('is read when lower than a block read before it, as a reorg sends one', async () => {
+        const reads = [];
+        nsm.on('updated', (height) => reads.push(height));
+        now += 5_001n * 1_000_000n;
+        blockEmitter.emit('blocksProcessed', 1946563);
+        await new Promise((r) => { setImmediate(r); });
+        blockEmitter.emit('blocksProcessed', 1946562);
+        await clock.tickAsync(25_000);
+
+        expect(fetcher.callCount).to.equal(2);
+        expect(reads).to.deep.equal([1946563, 1946562]);
+      });
+
       it('is not read once the manager has stopped', async () => {
         blockEmitter.emit('blocksProcessed', 1946562);
         await nsm.stop();
