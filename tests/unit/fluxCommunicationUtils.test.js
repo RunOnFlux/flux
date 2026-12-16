@@ -520,6 +520,22 @@ describe('fluxCommunicationUtils tests', () => {
     });
   });
 
+  describe('countResults', () => {
+    it('counts each result by its own name, a refused move and a version not in force among them', () => {
+      const { VerifyResult } = fluxCommunicationUtils;
+      const verdicts = [VerifyResult.OK, VerifyResult.MOVE_REFUSED, VerifyResult.NODE_NOT_FOUND, VerifyResult.OK,
+        VerifyResult.VERSION_NOT_IN_FORCE, VerifyResult.MISDATED].map((result) => ({ result }));
+
+      expect(fluxCommunicationUtils.countResults(verdicts)).to.deep.equal({
+        [VerifyResult.OK]: 2,
+        [VerifyResult.MOVE_REFUSED]: 1,
+        [VerifyResult.NODE_NOT_FOUND]: 1,
+        [VerifyResult.VERSION_NOT_IN_FORCE]: 1,
+        [VerifyResult.MISDATED]: 1,
+      });
+    });
+  });
+
   describe('verifyTimestampInFluxBroadcast tests', () => {
     afterEach(() => {
       sinon.restore();

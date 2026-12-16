@@ -238,15 +238,11 @@ async function batchVerifyBroadcasts(broadcasts, label) {
   const unreadable = verdicts.filter(({ result }) => result === VerifyResult.UNREADABLE).length;
   if (unreadable > 0) throw new Error(`${label} - ${unreadable} broadcasts could not be verified, the database did not answer`);
   const verified = broadcasts.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
-  const signatureFailures = verdicts.filter(({ result }) => result === VerifyResult.BAD_SIGNATURE).length;
-  const misdated = verdicts.filter(({ result }) => result === VerifyResult.MISDATED).length;
-  const nodeCheckFailures = broadcasts.length - verified.length - signatureFailures - misdated;
-
-  if (nodeCheckFailures > 0) {
-    log.warn(`${label} - ${nodeCheckFailures} broadcasts failed node lookup`);
-  }
-
-  log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts (${nodeCheckFailures} node lookup failures, ${misdated} misdated, ${signatureFailures} signature failures)`);
+  const refused = Object.entries(fluxCommunicationUtils.countResults(verdicts))
+    .filter(([result]) => result !== VerifyResult.OK)
+    .map(([result, count]) => `${count} ${result}`);
+  if (refused.length) log.warn(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts, refused: ${refused.join(', ')}`);
+  else log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts`);
   const taken = verified.filter((broadcast) => wellFormed(broadcast.data));
   if (taken.length < verified.length) log.warn(`${label} - ${verified.length - taken.length} verified broadcasts are not well formed`);
   return taken;
