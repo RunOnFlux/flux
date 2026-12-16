@@ -2830,7 +2830,7 @@ describe('volumeExecutor tests', () => {
       expect(Cmd).to.deep.equal(['rsync', '-aHAX', '--numeric-ids', '--delete', '--inplace', '--sparse', '-x', '/s/', '/d/']);
     });
 
-    it('with checkSince, also compares the contents of every file modified since then, rounded out to whole minutes', async () => {
+    it('with checkSince, also compares the contents of every file whose inode changed since then, rounded out to whole minutes', async () => {
       const clock = sinon.useFakeTimers({ now: 10 * 60000, toFake: ['Date'] });
       try {
         await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION, { checkSince: 10 * 60000 - 90000 });
@@ -2841,7 +2841,7 @@ describe('volumeExecutor tests', () => {
       const [{ Cmd }] = dockerServiceStub.createContainer.firstCall.args;
       expect(Cmd[0]).to.equal('sh');
       expect(Cmd[2]).to.include('rsync -aHAX --numeric-ids --delete --inplace --sparse -x /s/ /d/ || exit $?');
-      expect(Cmd[2]).to.include('find . -xdev -type f -mmin "-$1" -print0 | rsync -aHAX --numeric-ids --delete --inplace --sparse -x --checksum --from0 --files-from=- /s/ /d/');
+      expect(Cmd[2]).to.include('find . -xdev -type f -cmin "-$1" -print0 | rsync -aHAX --numeric-ids --delete --inplace --sparse -x --checksum --from0 --files-from=- /s/ /d/');
       expect(Cmd[2]).to.include('set -o pipefail');
       // 90 s ago: within the last 3 minutes, a superset of what changed.
       expect(Cmd.slice(3)).to.deep.equal(['copy', '3']);

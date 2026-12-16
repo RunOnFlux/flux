@@ -1363,8 +1363,9 @@ const COPY_DESTINATION = '/d';
 /**
  * Copies one mounted volume into another with rsync, in a container isolated as every
  * file operation is: the source read-only, the destination writable, nothing else
- * mounted. With checkSince, the contents of every file modified since then are also
- * compared, so a rewrite whose size and modification time both match is still copied.
+ * mounted. With checkSince, the contents of every file whose inode changed since then are
+ * also compared, so a rewrite whose size and modification time both match is still copied: the
+ * change time is the one an application cannot set back.
  * @param {string} identifier the component the copy is for
  * @param {string} sourceMount host path of the mounted source volume
  * @param {string} destinationMount host path of the mounted destination volume
@@ -1382,7 +1383,7 @@ async function copyVolume(identifier, sourceMount, destinationMount, { checkSinc
       'set -o pipefail',
       `rsync ${flags} ${COPY_SOURCE}/ ${COPY_DESTINATION}/ || exit $?`,
       `cd ${COPY_SOURCE}`,
-      `find . -xdev -type f -mmin "-$1" -print0 | rsync ${flags} --checksum --from0 --files-from=- ${COPY_SOURCE}/ ${COPY_DESTINATION}/`,
+      `find . -xdev -type f -cmin "-$1" -print0 | rsync ${flags} --checksum --from0 --files-from=- ${COPY_SOURCE}/ ${COPY_DESTINATION}/`,
     ].join('\n'), 'copy', String(Math.ceil((Date.now() - checkSince) / 60000) + 1)];
 
   const container = await dockerService.createContainer({

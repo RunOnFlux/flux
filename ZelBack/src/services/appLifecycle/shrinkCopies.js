@@ -239,7 +239,7 @@ function methodFor(appId) {
 
 /**
  * At the switch, with every container that mounts the volume down and its folder paused: a last
- * pass, comparing the contents of everything modified since the pass before last began, and the
+ * pass, comparing the contents of everything changed since the pass before last began, and the
  * copy put in the volume's place. Answers whether the volume is now the copy; otherwise it is as
  * it was, mounted, and its size stays owed.
  * @param {string} appId
