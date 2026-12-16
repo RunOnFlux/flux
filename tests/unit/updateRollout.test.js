@@ -107,6 +107,14 @@ describe('updateRollout', () => {
     });
   });
 
+  describe('the most of an app\'s holders an update takes down at once', () => {
+    [[1, 1], [2, 1], [3, 1], [4, 1], [5, 2], [6, 2], [7, 3], [100, 49]].forEach(([holders, most]) => {
+      it(`is ${most} of ${holders}`, () => {
+        expect(updateRollout.mostDown(holders)).to.equal(most);
+      });
+    });
+  });
+
   describe('the slot an update switches in', () => {
     const update = (group, gap, { groups = 2, gApp = false, alone = false } = {}) => ({
       startsAt: 100000, group, groups, gap, gApp, alone,
@@ -688,6 +696,44 @@ describe('updateRollout', () => {
 
     it('waits for a holder that does not answer for at most three of its slots', async () => {
       delete peers[OTHER];
+      let booked = await ready();
+      for (let slot = 0; slot < 2; slot += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await atSwitch(booked);
+        expect(switches(), `slot ${slot}`).to.equal(0);
+        booked = updateRollout.stateOf('myapp');
+      }
+      await atSwitch(booked);
+
+      expect(switches()).to.equal(1);
+    });
+
+    it('waits in its group\'s next slot while another of three holders is still switching', async () => {
+      locations.myapp = [{ ip: OWN }, { ip: OTHER }, { ip: THIRD }];
+      peers[OTHER] = { doing: 'switching', down: true };
+      peers[THIRD] = { doing: null, down: false };
+      const booked = await ready();
+      await atSwitch(booked);
+
+      expect(switches()).to.equal(0);
+      expect(intents.myapp).to.equal(null);
+      expect(updateRollout.stateOf('myapp').switchAt).to.equal(booked.switchAt + booked.groups * booked.gap);
+    });
+
+    it('goes beside one other switching holder of five, two of five being a minority', async () => {
+      const others = ['10.0.0.3:16127', '10.0.0.4:16127', '10.0.0.5:16127'];
+      locations.myapp = [{ ip: OWN }, { ip: OTHER }, ...others.map((ip) => ({ ip }))];
+      peers[OTHER] = { doing: 'switching', down: true };
+      others.forEach((ip) => { peers[ip] = { doing: null, down: false }; });
+      await atSwitch(await ready());
+
+      expect(switches()).to.equal(1);
+    });
+
+    it('waits for holders that stay switching for at most three of its slots', async () => {
+      locations.myapp = [{ ip: OWN }, { ip: OTHER }, { ip: THIRD }];
+      peers[OTHER] = { doing: 'switching', down: true };
+      peers[THIRD] = { doing: null, down: false };
       let booked = await ready();
       for (let slot = 0; slot < 2; slot += 1) {
         // eslint-disable-next-line no-await-in-loop
