@@ -65,6 +65,8 @@ describe('volumeService tests', () => {
       isVolumeOwed: sinon.stub().resolves(false),
       getShrinkIntent: sinon.stub().resolves(null),
       setShrinkIntent: sinon.stub().resolves(),
+      getShrinkingInPlace: sinon.stub().resolves(false),
+      setShrinkingInPlace: sinon.stub().resolves(),
     };
     tamperStub = { recordEvent: sinon.stub().resolves() };
     logStub = {
@@ -943,6 +945,56 @@ describe('volumeService tests', () => {
         expect(ran[ran.length - 1]).to.equal('mount');
       });
 
+      it('records the shrink before it unmounts the volume, and clears the record once the filesystem is whole', async () => {
+        await volumeService.resizeVolume('fluxweb_app', 3);
+
+        const [umount] = callsFor('umount');
+        const [truncate] = callsFor('truncate');
+        expect(appsRuntimeStateStub.setShrinkingInPlace.firstCall.args).to.deep.equal(['fluxweb_app', true]);
+        expect(appsRuntimeStateStub.setShrinkingInPlace.firstCall.calledBefore(umount)).to.equal(true);
+        expect(appsRuntimeStateStub.setShrinkingInPlace.secondCall.args).to.deep.equal(['fluxweb_app', false]);
+        expect(appsRuntimeStateStub.setShrinkingInPlace.secondCall.calledAfter(truncate)).to.equal(true);
+      });
+
+      it('does not unmount a volume whose shrink cannot be recorded', async () => {
+        appsRuntimeStateStub.setShrinkingInPlace.rejects(new Error('database down'));
+
+        await expect(volumeService.resizeVolume('fluxweb_app', 3)).to.be.rejectedWith(/database down/);
+
+        expect(callsFor('umount')).to.have.lengthOf(0);
+      });
+
+      it('lets nothing else mount the volume while it is unmounted to shrink', async () => {
+        dockerServiceStub.getAppIdentifier.returns('fluxweb_app');
+        let meanwhile;
+        serviceHelperStub.runCommand.callsFake(async (command) => {
+          if (command === 'umount') fsStub.promises.readFile.withArgs('/proc/self/mountinfo').resolves('');
+          if (command === 'resize2fs') meanwhile = await volumeService.ensureAppVolumeMounted('web_app');
+          return { error: null, stdout: '', stderr: '' };
+        });
+
+        await volumeService.resizeVolume('fluxweb_app', 3);
+
+        expect(meanwhile).to.deep.equal({ mounted: false, reason: 'volume_reshaping' });
+        expect(callsFor('mount')).to.have.lengthOf(1);
+      });
+
+      it('keeps the record and leaves the volume unmounted when a resize that failed leaves a filesystem that does not check clean', async () => {
+        let checks = 0;
+        serviceHelperStub.runCommand.callsFake(async (command) => {
+          if (command === 'e2fsck') checks += 1;
+          let error = null;
+          if (command === 'resize2fs') error = new Error('Input/output error');
+          if (command === 'e2fsck' && checks === 2) error = Object.assign(new Error('UNEXPECTED INCONSISTENCY'), { code: 4 });
+          return { error, stdout: '', stderr: '' };
+        });
+
+        await expect(volumeService.resizeVolume('fluxweb_app', 3)).to.be.rejectedWith(/does not shrink to 3 GB/);
+
+        expect(callsFor('mount')).to.have.lengthOf(0);
+        sinon.assert.neverCalledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxweb_app', false);
+      });
+
       it('brings the filesystem to the size its image has, which a resize cut short leaves behind', async () => {
         expect(await volumeService.resizeVolume('fluxweb_app', 5)).to.equal('unchanged');
 
@@ -1461,6 +1513,55 @@ describe('volumeService tests', () => {
       expect(mount[0].args[1].params).to.deep.equal(['-o', 'loop,nosuid,nodev', '/dat/fluxapp1FLUXFSVOL', `${APPS_FOLDER}fluxapp1`]);
       // the flag must be set BEFORE the mount shadows the bare dir
       expect(chattr[0].calledBefore(mount[0])).to.be.true;
+    });
+
+    describe('a volume whose shrink in place a restart cut short', () => {
+      const IMAGE = '/dat/fluxapp1FLUXFSVOL';
+
+      beforeEach(() => {
+        appsRuntimeStateStub.getShrinkingInPlace.resolves(true);
+        fsStub.promises.access.rejects(enoent());
+        fsStub.promises.access.withArgs(IMAGE).resolves();
+        fsStub.promises.readdir.resolves([]);
+      });
+
+      it('is checked before it is mounted, and no longer recorded as shrinking', async () => {
+        dispatchRunCommand({
+          mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+          pgrep: async () => ({ error: Object.assign(new Error('no process'), { code: 1 }), stdout: '', stderr: '' }),
+        });
+
+        const result = await volumeService.ensureAppVolumeMounted('app1');
+
+        expect(result).to.deep.include({ mounted: true });
+        const [check] = callsFor('e2fsck');
+        expect(check.args[1].params).to.deep.equal(['-f', '-p', IMAGE]);
+        expect(check.calledBefore(callsFor('mount')[0])).to.equal(true);
+        sinon.assert.calledWith(appsRuntimeStateStub.setShrinkingInPlace, 'fluxapp1', false);
+      });
+
+      it('is not mounted while a resize2fs or e2fsck still works on it', async () => {
+        dispatchRunCommand({
+          mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+          pgrep: async () => ({ error: null, stdout: '4242\n', stderr: '' }),
+        });
+
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_reshaping' });
+        expect(callsFor('e2fsck')).to.have.lengthOf(0);
+        expect(callsFor('mount')).to.have.lengthOf(0);
+      });
+
+      it('is not mounted when its filesystem does not check clean', async () => {
+        dispatchRunCommand({
+          mountpoint: async () => ({ error: new Error('not mounted'), stdout: '', stderr: '' }),
+          pgrep: async () => ({ error: Object.assign(new Error('no process'), { code: 1 }), stdout: '', stderr: '' }),
+          e2fsck: async () => ({ error: Object.assign(new Error('UNEXPECTED INCONSISTENCY'), { code: 4 }), stdout: '', stderr: '' }),
+        });
+
+        expect(await volumeService.ensureAppVolumeMounted('app1')).to.deep.equal({ mounted: false, reason: 'volume_check_failed' });
+        expect(callsFor('mount')).to.have.lengthOf(0);
+        sinon.assert.notCalled(appsRuntimeStateStub.setShrinkingInPlace);
+      });
     });
 
     // The reason exists so a failing disk is not reported as a missing image,

@@ -801,6 +801,31 @@ async function setShrinkIntent(identifier, fsUuid) {
   await setFields(identifier, { shrinkIntent: fsUuid });
 }
 
+/**
+ * Records that a component's volume is being shrunk in place: set before it is unmounted, cleared
+ * once its filesystem is whole at the new size. A record a FluxOS restart left behind says the
+ * filesystem may be half shrunk (volumeService.ensureAppVolumeMounted checks it before mounting).
+ *
+ * Rejects when the record cannot be written: the volume must not be unmounted without it.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {boolean} shrinking
+ */
+async function setShrinkingInPlace(identifier, shrinking) {
+  await setFields(identifier, { shrinkingInPlace: shrinking });
+}
+
+/**
+ * Whether a shrink in place of the component's volume was started and not finished
+ * (setShrinkingInPlace). Rejects when the record cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<boolean>}
+ */
+async function getShrinkingInPlace(rawIdentifier) {
+  return (await getState(rawIdentifier))?.shrinkingInPlace === true;
+}
+
 // The record that an app's update is switching, kept apart from every component's under a key no
 // component identifier takes.
 const switchKey = (appName) => `switch:${appName}`;
@@ -1067,6 +1092,8 @@ async function prepareCollection() {
         operatorStopForce: twins.some((t) => t.operatorStopForce === true),
         // a removal anywhere is FluxOS's: the absence it explains is not tampering
         removedByFluxOs: twins.some((t) => t.removedByFluxOs === true),
+        // an unfinished shrink anywhere leaves the filesystem to be checked before it is mounted
+        shrinkingInPlace: twins.some((t) => t.shrinkingInPlace === true),
         // an unfinished restore anywhere holds the component: starting it on a
         // half-replaced folder is the harm, and the owner can start it
         ...(restore ? {
@@ -1146,6 +1173,8 @@ module.exports = {
   setVolumeImage,
   setShrinkIntent,
   getShrinkIntent,
+  setShrinkingInPlace,
+  getShrinkingInPlace,
   setSwitchingFrom,
   switchesInProgress,
   setUpdateIntent,
