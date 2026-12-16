@@ -468,7 +468,6 @@ const DEADLINE_PASSED = Symbol('deadlinePassed');
  * owner holds out of service, at any point of this, is left to the removal the
  * hold starts (nodeStatusMonitor.initialize): boot removes nothing for it and
  * starts nothing.
- * Boot's deadline is met once boot decides, before the decision is carried out.
  * The apps it removes are removed in the background, each held as departing
  * until its removal ends. Boot settles however it ends.
  * @param {object} bootContext AppSyncOrchestrator.readBootContext
