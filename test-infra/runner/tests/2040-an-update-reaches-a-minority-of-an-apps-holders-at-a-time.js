@@ -1,14 +1,15 @@
 // weight: heavy
 /*
- * An update reaches every holder of an app from the event that stores it, in two halves, so
- * never every instance is down at once; a change that restarts nothing reaches every holder at
- * once; and each holder announces the version it runs as soon as it has it.
+ * An update reaches every holder of an app from the event that stores it, a minority of them at a
+ * time, so an app whose instances keep a quorum among themselves keeps it; a change that restarts
+ * nothing reaches every holder at once; and each holder announces the version it runs as soon as
+ * it has it.
  *
- * Four holders, one component. Each holder ranks itself by sha256(update hash + address): even
- * ranks are half A, odd ranks half B. With one component changed a slot is 30 s, and slots
- * alternate A, B from the update block's chain timestamp. A block is mined every 5 s meanwhile,
- * and whether any holder runs the app is sampled every 500 ms. While one half switches, the other
- * runs.
+ * Three holders, one component: a quorum of three survives one down, not two. Each holder ranks
+ * itself by sha256(update hash + address) and takes a group by its rank; three holders are three
+ * groups of one. With one component changed a slot is 30 s, and the slots take the groups in turn
+ * from the update block's chain timestamp. A block is mined every 5 s meanwhile, and how many
+ * holders run the app is sampled every 250 ms.
  *
  * The announcement is read on a node that does not hold the app: it lists each holder at the new
  * version within 5 s of that holder's update, where the timed announcement comes every 30 s.
@@ -32,17 +33,19 @@ import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const OBSERVER = 0;
-const HOLDERS = [1, 2, 3, 4];
-// Half A's next slot after the pull, half B's after it, and the switch.
-const ROLLOUT_MS = 180000;
+const HOLDERS = [1, 2, 3];
+// A minority of three.
+const MOST_DOWN = 1;
+// Each group's slot after the pull, a slot apart, and the switch.
+const ROLLOUT_MS = 240000;
 const ANNOUNCED_WITHIN_MS = 5000;
 
-describe('an update reaches every holder in two halves, never all at once', function () {
+describe('an update reaches a minority of an app\'s holders at a time', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
   const stamp = Date.now();
-  const appName = `e2ehalves${stamp}`;
+  const appName = `e2eminority${stamp}`;
   const client = (i) => env.clients[i];
   const installedHash = async (i) => (await dbClient(i + 1).localApp(appName))?.hash ?? null;
   const events = (i, name, mark) => client(i).getEventBuffer()
@@ -68,7 +71,7 @@ describe('an update reaches every holder in two halves, never all at once', func
 
   before(async function () {
     this.timeout(900000);
-    env = await createTestEnv({ hookCtx: this, nodes: 5 });
+    env = await createTestEnv({ hookCtx: this, nodes: 4 });
     await bootAndPeer(env);
     await pushTestApp(appName, 'v1', 'v1');
     await pushTestApp(appName, 'v2', 'v2');
@@ -93,6 +96,7 @@ describe('an update reaches every holder in two halves, never all at once', func
   let ready;
   let switching;
   let downTogether;
+  let mostDown = 0;
   let mark;
   // per holder: when its installed row first held the update, and when the observer first listed
   // it at the update
@@ -106,10 +110,12 @@ describe('an update reaches every holder in two halves, never all at once', func
     const observer = dbClient(OBSERVER + 1);
     let watching = true;
     const watched = waitFor(async () => {
-      await Promise.all(HOLDERS.map(async (i) => {
+      const up = await Promise.all(HOLDERS.map(async (i) => {
         if (!seen[i].installed && await installedHash(i) === updated.hash) seen[i].installed = Date.now();
         if (!seen[i].heard && (await observer.appLocationAt(appName, socketAddr(i + 1)))?.hash === updated.hash) seen[i].heard = Date.now();
+        return isAppContainerRunning(client(i).container, appName, 'web');
       }));
+      mostDown = Math.max(mostDown, up.filter((u) => !u).length);
       return !watching || HOLDERS.every((i) => seen[i].heard);
     }, { timeout: 600000, interval: 250, label: 'the observer hears every holder at the update' });
     await deliverApp(env, updated, HOLDERS);
@@ -126,31 +132,28 @@ describe('an update reaches every holder in two halves, never all at once', func
     expect(Object.values(ready).every(Boolean), `every holder prepared the update: ${JSON.stringify(ready)}`).to.equal(true);
   });
 
-  it('puts the holders in two halves, each switching in its own half\'s first slot after it is ready', function () {
-    const halves = HOLDERS.map((i) => ready[i].half);
-    expect(halves.filter((h) => h === 0), 'half A').to.have.length(2);
-    expect(halves.filter((h) => h === 1), 'half B').to.have.length(2);
+  it('never has more than a minority of the holders down at once', function () {
+    expect(mostDown, 'the most holders down at once').to.be.at.most(MOST_DOWN);
+    expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
+  });
+
+  it('puts each holder in a group of its own, switching in its group\'s first slot after it is ready', function () {
+    expect(HOLDERS.map((i) => ready[i].groups), 'the groups each holder counts').to.deep.equal(HOLDERS.map(() => HOLDERS.length));
+    expect(new Set(HOLDERS.map((i) => ready[i].group)).size, 'a group of its own for each holder').to.equal(HOLDERS.length);
     expect(new Set(HOLDERS.map((i) => ready[i].startsAt)).size, 'every holder times its slots from the same block time').to.equal(1);
     HOLDERS.forEach((i) => {
       const {
-        gap, half, switchAt, readyAt, startsAt, alone,
+        gap, group, groups, switchAt, readyAt, startsAt, alone,
       } = ready[i];
       expect(gap, 'one component changed').to.equal(SLOT_MS_PER_COMPONENT);
       expect(alone, `holder ${i} counted itself the only holder`).to.equal(false);
-      expect((switchAt - startsAt) % (2 * gap), `holder ${i}'s slot belongs to half ${half}`).to.equal(half * gap);
-      expect(switchAt, `holder ${i} switches in its half's first slot after it is ready`).to.be.at.least(readyAt);
-      expect(switchAt - readyAt, `holder ${i} waited past its half's first slot`).to.be.below(2 * gap);
+      expect((switchAt - startsAt) % (groups * gap), `holder ${i}'s slot belongs to group ${group}`).to.equal(group * gap);
+      expect(switchAt, `holder ${i} switches in its group's first slot after it is ready`).to.be.at.least(readyAt);
+      expect(switchAt - readyAt, `holder ${i} waited past its group's first slot`).to.be.below(groups * gap);
       const { slot, intoSlotMs } = slotOf(ready[i], switching[i]);
       expect(startsAt + slot * gap, `holder ${i} switched in the slot it booked`).to.equal(switchAt);
       expect(intoSlotMs, `holder ${i} switched inside its slot`).to.be.below(gap);
     });
-  });
-
-  it('never has every instance down at once', function () {
-    expect(downTogether.map((at) => new Date(at).toISOString()), 'times at which no holder ran the app').to.deep.equal([]);
-    const times = (half) => HOLDERS.filter((i) => ready[i].half === half).map((i) => switching[i].at);
-    expect(Math.max(...times(0)) < Math.min(...times(1)) || Math.max(...times(1)) < Math.min(...times(0)),
-      `the halves switched apart: A ${times(0)}, B ${times(1)}`).to.equal(true);
   });
 
   it('announces the version each holder runs as soon as it runs it', function () {
