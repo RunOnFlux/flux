@@ -214,7 +214,11 @@ async function turnByNeighbours(app, kind, date) {
   const operation = `${kind}:${date}`;
   const decision = await appTurns.decide(app.name, 'short', operation);
   const until = decision.askAt ?? Date.now() + TURN_RECHECK_MS;
-  if (!decision.go || !await appTurns.goingDown(app.name, 'short', operation)) return { go: false, until };
+  const heard = decision.go && await appTurns.goingDown(app.name, 'short', operation);
+  fluxEventBus.publish('apps:instructionTurn', {
+    app: app.name, kind, date, go: heard, why: decision.go && !heard ? 'no neighbour took its down entry' : decision.why, at: Date.now(),
+  });
+  if (!heard) return { go: false, until };
   return { go: true, goes: true };
 }
 
