@@ -24,6 +24,11 @@
 //   ASK_AGAIN_MS, and still shrinking then, the same. A holder that does not answer sends it to its
 //   next slot, at most UNANSWERED_SLOTS times running: a holder that has stopped keeps its location
 //   row for hours, and must not hold the update up for that long.
+// - The slots set the order; what the holders answer keeps the limit. A switch goes only while the
+//   holders that answer that they are switching or shrinking, this one counted, are at most a
+//   minority (mostDown), so one that overran its slot keeps the next group in its group's next
+//   slot. Held so for BUSY_SLOTS slots running, it goes: a holder that answers that it is switching
+//   for ever, stuck or lying, must not hold the update up for good.
 // - A shrink in place starts only in a shrink turn of its own: turns are one slot cycle each from
 //   the update's block, each owned by one holder (handbackTurns.turnOwner over the holders'
 //   addresses). It goes only if no holder that answers is down, switching or shrinking, and at
@@ -65,6 +70,9 @@ const SWITCH_MS_PER_COMPONENT = 20000;
 const ASK_AGAIN_MS = 5000;
 // A holder that does not answer sends a switch to its next slot at most this many times running.
 const UNANSWERED_SLOTS = 3;
+// Holders that answer that they are down, or going down, send a switch to its next slot at most
+// this many times running.
+const BUSY_SLOTS = 3;
 
 /**
  * How long the last pass of a volume's copy may take inside a switch (shrinkCopies): what a slot
@@ -76,7 +84,8 @@ function lastPassBudgetMs() {
 }
 
 // appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'waiting'|'switching', startsAt,
-//   readyAt, group, groups, gap, alone, inPlace, retryAt, attempts, failedSwitches, unansweredSlots };
+//   readyAt, group, groups, gap, alone, inPlace, retryAt, attempts, failedSwitches, unansweredSlots,
+//   busySlots };
 //   times in ms since the epoch, gap in ms.
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
@@ -99,14 +108,23 @@ function advancedWorkflows() {
 }
 
 /**
+ * The most of an app's holders an update takes down at once: a minority of them, so that a quorum
+ * kept among its instances (a Raft cluster across its holders) survives.
+ * @param {number} holders
+ * @returns {number} max(1, floor((holders - 1) / 2))
+ */
+function mostDown(holders) {
+  return Math.max(1, Math.floor((holders - 1) / 2));
+}
+
+/**
  * How many groups an app's holders are dealt into for an update, so that a group, which goes down
- * in a slot of its own, is at most a minority of them: max(1, floor((holders - 1) / 2)) holders.
+ * in a slot of its own, is at most mostDown of them.
  * @param {number} holders
  * @returns {number}
  */
 function groupsOf(holders) {
-  const most = Math.max(1, Math.floor((holders - 1) / 2));
-  return Math.max(1, Math.ceil(holders / most));
+  return Math.max(1, Math.ceil(holders / mostDown(holders)));
 }
 
 /**
@@ -260,10 +278,10 @@ async function bookAgain(appName, update, fromMs) {
 }
 
 /**
- * Whether the answers let this update go down now (see the head of this file).
+ * Whether the answers let this update go down now (see the head of this file), and what held it.
  * @param {object} update
  * @param {Array<object>} answers updatePeers.askHolders
- * @returns {{go: boolean, why: string}}
+ * @returns {{go: boolean, why: string, held?: ('busy'|'unanswered')}}
  */
 function judgeAnswers(update, answers) {
   if (update.inPlace) {
@@ -272,8 +290,12 @@ function judgeAnswers(update, answers) {
     return { go: true, why: 'clear' };
   }
   if (answers.some((a) => a.doing === 'shrinking')) return { go: false, why: 'another holder is shrinking in place' };
+  const busy = answers.filter((a) => !a.unanswered && (a.down || a.doing)).length;
+  if (busy + 1 > mostDown(answers.length + 1) && (update.busySlots ?? 0) + 1 < BUSY_SLOTS) {
+    return { go: false, why: 'as many other holders as may be down at once are switching', held: 'busy' };
+  }
   if (answers.some((a) => a.unanswered) && (update.unansweredSlots ?? 0) + 1 < UNANSWERED_SLOTS) {
-    return { go: false, why: 'another holder did not answer' };
+    return { go: false, why: 'another holder did not answer', held: 'unanswered' };
   }
   return { go: true, why: 'clear' };
 }
@@ -321,12 +343,15 @@ async function goIfClear(appName, update) {
   });
   if (verdict.go) {
     // eslint-disable-next-line no-use-before-define
-    await switchNow(appName, { ...update, unansweredSlots: 0 });
+    await switchNow(appName, { ...update, unansweredSlots: 0, busySlots: 0 });
     return;
   }
   await appsRuntimeState.setUpdateIntent(appName, null).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
-  const unanswered = answers?.some((a) => a.unanswered) && !answers.some((a) => a.doing === 'shrinking');
-  const next = { ...update, unansweredSlots: unanswered ? (update.unansweredSlots ?? 0) + 1 : 0 };
+  const next = {
+    ...update,
+    unansweredSlots: verdict.held === 'unanswered' ? (update.unansweredSlots ?? 0) + 1 : 0,
+    busySlots: verdict.held === 'busy' ? (update.busySlots ?? 0) + 1 : 0,
+  };
   await bookAgain(appName, next, Date.now() + 1);
 }
 
@@ -688,6 +713,7 @@ module.exports = {
   settleSwitches,
   switchTime,
   groupsOf,
+  mostDown,
   SLOT_MS_PER_COMPONENT,
   // For tests.
   clearForTests: () => {
