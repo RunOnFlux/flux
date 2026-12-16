@@ -1217,7 +1217,18 @@ export async function createTestEnv({
   // the most free space, and a node's binds of the box's disk are disks too, so
   // a size past the box's free space (4096) makes it the one images go to.
   appDiskGib = {},
+  // The network the fleet is: `version`, the FluxOS version each node of this tree's
+  // image reports (/flux/package.json, stamped before FluxOS starts; a node on another
+  // image, nodeImageTags, reports its own), and `floor`, the network's
+  // minimumFluxOSAllowedVersion. A release-gated rule is tested as the network that has
+  // reached its release runs it: every node at that version, the floor raised to it.
+  release = null,
 } = {}) {
+  if (release !== null && (typeof release !== 'object' || !SEMVER.test(release.version ?? '') || !SEMVER.test(release.floor ?? ''))) {
+    throw new Error(`createTestEnv: release is { version, floor }, each x.y.z, not ${JSON.stringify(release)}`);
+  }
+  // eslint-disable-next-line no-param-reassign
+  if (release) configOverrides = mergeConfigs({ minimumFluxOSAllowedVersion: release.floor }, configOverrides);
   if (harnessClock !== false && harnessClock !== true) throw new Error(`createTestEnv: harnessClock is true or false, not ${harnessClock}`);
   for (const [index, group] of Object.entries(ipGroups)) {
     if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) >= nodes) {
@@ -1549,7 +1560,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts, appDiskGib);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts, appDiskGib, release);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1564,6 +1575,8 @@ export async function createTestEnv({
     releaseBootLock();
   }
 }
+
+const SEMVER = /^\d+\.\d+\.\d+$/;
 
 function mergeConfigs(base, override) {
   if (!override) return base;
@@ -1587,7 +1600,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}, appDiskGib = {}) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}, appDiskGib = {}, release = null) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -2204,6 +2217,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     // instead, where node-config picks it up as local.js and the same override
     // arrives through a file like every other one.
     nodeEnv.FLUX_TEST_CONFIG = JSON.stringify(nodeConfig);
+    if (release && nodeImageTags[i] === undefined) nodeEnv.FLUX_TEST_VERSION = release.version;
 
     // Wait on an HTTP poll of the node's own /flux/version, not Docker's health
     // state machine: under a contended 10-node fleet boot, Wait.forHealthCheck()
