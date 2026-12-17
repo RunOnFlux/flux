@@ -126,6 +126,11 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `syncthing.stallRemoveMinNudges` | 3 | 2 | 1.5x |
 | `syncthing.stallRemoveMinWindowMs` | 1200000 | 30000 | 40.0x |
 | `upnp.cleanupCycleMs` | 600000 | 60000 | 10.0x |
+| `upnp.cutWatch.leastOutbound` | 4 | 1 | 4.0x |
+| `upnp.cutWatch.listenMs` | 30000 | 2667 | 11.2x |
+| `upnp.cutWatch.pingEveryMs` | 5000 | 444 | 11.3x |
+| `upnp.cutWatch.recentMs` | 10000 | 889 | 11.2x |
+| `upnp.cutWatch.settleMs` | 3000 | 267 | 11.2x |
 | `upnp.removalRetryFirstMs` | 30000 | 2000 | 15.0x |
 | `upnp.removalRetryMaxMs` | 60000 | 8000 | 7.5x |
 | `system.bootDeadlineMs` | 300000 | 60000 | 5.0x |

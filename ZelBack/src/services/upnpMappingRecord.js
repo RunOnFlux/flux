@@ -16,8 +16,12 @@ const log = require('../lib/log');
 // holds on its router: written once a listing of the router's table has removed
 // what this node mapped before the record existed. Without it, the start's cleanup
 // lists the table as well.
+//
+// And one, CUTTING_ROUTER_ID, names the router found to cut a port's connections when
+// its mapping is added again (routerCuts).
 
 const COMPLETE_ID = 'complete';
+const CUTTING_ROUTER_ID = 'cuttingRouter';
 
 // Writes made before the database was connected, by key: the document to write,
 // or null for a record ended.
@@ -153,7 +157,7 @@ async function all() {
   const records = collection();
   if (!records) return [...unwritten.values()].filter(Boolean);
   await writeUnwritten(records);
-  return records.find({ _id: { $ne: COMPLETE_ID } }, { projection: { _id: 0 } }).toArray();
+  return records.find({ _id: { $nin: [COMPLETE_ID, CUTTING_ROUTER_ID] } }, { projection: { _id: 0 } }).toArray();
 }
 
 /**
@@ -176,6 +180,29 @@ async function markComplete() {
   await records.updateOne({ _id: COMPLETE_ID }, { $set: { at: new Date() } }, { upsert: true });
 }
 
+/**
+ * The identity of the router recorded as cutting connections.
+ * @returns {Promise<string|null|undefined>} null when none is; undefined while the
+ *   database is not connected
+ */
+async function cuttingRouter() {
+  const records = collection();
+  if (!records) return undefined;
+  return (await records.findOne({ _id: CUTTING_ROUTER_ID }))?.router ?? null;
+}
+
+/**
+ * Records the router that cuts connections.
+ * @param {string|null} router its identity; null for none
+ * @returns {Promise<void>}
+ */
+async function setCuttingRouter(router) {
+  const records = collection();
+  if (!records) return;
+  if (router) await records.updateOne({ _id: CUTTING_ROUTER_ID }, { $set: { router } }, { upsert: true });
+  else await records.deleteOne({ _id: CUTTING_ROUTER_ID });
+}
+
 module.exports = {
   unwritten,
   lastAdds,
@@ -186,4 +213,6 @@ module.exports = {
   all,
   complete,
   markComplete,
+  cuttingRouter,
+  setCuttingRouter,
 };

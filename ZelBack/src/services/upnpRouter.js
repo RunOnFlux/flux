@@ -4,6 +4,7 @@ const config = require('config');
 const natUpnp = require('@runonflux/nat-upnp');
 const log = require('../lib/log');
 const upnpMappingRecord = require('./upnpMappingRecord');
+const routerCuts = require('./routerCuts');
 
 // A removal's answers that end a mapping's record besides success: no such
 // entry, and the router refusing to remove a mapping that is not this node's.
@@ -49,8 +50,18 @@ const portOf = (value) => (typeof value === 'object' && value !== null ? value.p
  */
 class RecordingClient extends natUpnp.Client {
   async createMapping(options) {
-    await upnpMappingRecord.mapping(+portOf(options.public), options.protocol || 'TCP', options.description || '', options.ttl || 0);
-    return super.createMapping(options);
+    const port = +portOf(options.public);
+    const protocol = options.protocol || 'TCP';
+    const held = upnpMappingRecord.lastAdd(port, protocol) !== null;
+    await upnpMappingRecord.mapping(port, protocol, options.description || '', options.ttl || 0);
+    const sentMs = routerCuts.monotonicMs();
+    const answer = await super.createMapping(options);
+    if (held) {
+      routerCuts.readded({
+        port, protocol, sentMs, answeredMs: routerCuts.monotonicMs(),
+      });
+    }
+    return answer;
   }
 
   async removeMapping(options) {
@@ -204,8 +215,8 @@ function isLongLivedDescription(description) {
 /**
  * The lease a mapping with `description` is made with: a test mapping's on a
  * router not known to refuse one; a long-lived mapping's only on a router known
- * to renew a lease when the mapping is added again, as each refresh does; none
- * for every other mapping (some routers force a short one instead).
+ * to renew a lease when the mapping is added again, as each refresh does, and not
+ * known to cut the port's connections then; none for every other mapping (some routers force a short one instead).
  * @param {string} description
  * @returns {number} seconds; 0 for no lease
  */
@@ -214,15 +225,41 @@ function leaseFor(description) {
     return routerLeases.kept !== false ? config.upnp.testMappingLeaseS : 0;
   }
   if (isLongLivedDescription(description)) {
-    return routerLeases.renews === true ? config.upnp.longLivedLeaseS : 0;
+    return routerLeases.renews === true && !routerCuts.cutsConnections() ? config.upnp.longLivedLeaseS : 0;
   }
   return 0;
 }
 
 /**
+ * Whether the router holds a long-lived mapping of this node as it is to stay: here,
+ * under its description, and with no lease about to end. Some routers hold a permanent
+ * mapping for a long lease of their own (IGDv2's one week), so a lease is about to end
+ * once no more than config.upnp.longLivedLeaseS of it is left. Throws when the router
+ * does not answer; a fault is no.
+ * @param {number} port
+ * @param {string} protocol 'TCP' or 'UDP'
+ * @param {string} description
+ * @returns {Promise<boolean>}
+ */
+async function heldToStay(port, protocol, description) {
+  let held;
+  try {
+    held = await client.getMapping({ public: port, protocol });
+  } catch (error) {
+    if (error instanceof natUpnp.UpnpError) return false;
+    throw error;
+  }
+  return mapsHere(held, port)
+    && sameDescription(held.description, description)
+    && (held.ttl === 0 || held.ttl > config.upnp.longLivedLeaseS);
+}
+
+/**
  * Maps one protocol of a port to this node, port for port, with the lease
- * leaseFor gives it. A leased mapping the router refuses for a reason that may
- * be the lease is asked for once more without one, and when that is taken the
+ * leaseFor gives it. On a router known to cut a port's connections when its mapping is
+ * added again, a long-lived one it holds to stay (heldToStay) is left alone. A leased
+ * mapping the router refuses for a reason that may be the lease is asked for once more
+ * without one, and when that is taken the
  * router is known to refuse leases. A refusal is no failure when the router
  * already maps the port here: some routers refuse to add an entry they hold,
  * and a full table refuses everything, the refresh of a working mapping
@@ -253,6 +290,8 @@ async function mapProtocol(port, protocol, description, { counted = true } = {})
   });
   const lease = leaseFor(description);
   try {
+    if (routerCuts.cutsConnections() && isLongLivedDescription(description)
+      && await heldToStay(port, protocol, description)) return MAPPED;
     await create(lease);
     return MAPPED;
   } catch (refusal) {

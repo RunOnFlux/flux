@@ -257,11 +257,44 @@ export async function resetStorageRequests() {
  */
 export async function enableUpnpGateway(ip, {
   externalIp = null, capacity = null, mappings = [], refuseDeletes = 0, fritzDescriptions = false,
+  cutsOnReadd = false, udn = undefined,
 } = {}) {
   const res = await post('/upnp-gateway', {
-    ip, externalIp, capacity, mappings, refuseDeletes, fritzDescriptions,
+    ip, externalIp, capacity, mappings, refuseDeletes, fritzDescriptions, cutsOnReadd, udn,
   });
   if (!res.ok) throw new Error(`enableUpnpGateway: ${JSON.stringify(res)}`);
+}
+
+/**
+ * The ports whose open connections a node's gateway is cutting, each waiting for
+ * upnpCutDone before its add is answered.
+ * @param {string} ip
+ * @returns {Promise<number[]>}
+ */
+export async function upnpCutsPending(ip) {
+  const res = await fetch(`${CONTROL}/upnp-gateway/${ip}/cuts`);
+  if (!res.ok) throw new Error(`upnpCutsPending: ${res.status}`);
+  return (await res.json()).ports;
+}
+
+/**
+ * Say a port's connections are cut, so its add is answered.
+ * @param {string} ip
+ * @param {number} port
+ */
+export async function upnpCutDone(ip, port) {
+  const res = await post(`/upnp-gateway/${ip}/cuts/${port}/done`, {});
+  if (!res.ok) throw new Error(`upnpCutDone: ${JSON.stringify(res)}`);
+}
+
+/**
+ * Have a node's router lose every mapping of a port by itself.
+ * @param {string} ip
+ * @param {number} port
+ */
+export async function forgetUpnpMapping(ip, port) {
+  const res = await post(`/upnp-gateway/${ip}/forget`, { port });
+  if (!res.ok || !res.forgotten) throw new Error(`forgetUpnpMapping: ${JSON.stringify(res)}`);
 }
 
 /**

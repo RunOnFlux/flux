@@ -763,6 +763,11 @@ app.get('/repos/:owner/:repo', (req, res) => {
 // shorter than its minimum for the minimum, hold a permanent mapping for a lease of its own
 // (IGDv2's one week), refuse an add of a held entry, refuse a full table's add with a fault
 // other than 728, and answer a lookup of any port with an empty entry (as eero does).
+//
+// A gateway with `cutsOnReadd` cuts a TCP port's open inbound connections whenever a mapping
+// it holds for the port is added again, as the Sagemcom Fast5670 and Orange's Livebox do.
+// Connections are cut on the node (the runner's router-cuts.js), so the add is answered only
+// once the runner says they are.
 const UPNP_SERVICE = 'urn:schemas-upnp-org:service:WANIPConnection:1';
 
 // Drops the entries of a gateway whose lease has ended.
@@ -798,7 +803,8 @@ app.get('/upnp/device.xml', (req, res) => {
     '<?xml version="1.0"?>'
     + '<root xmlns="urn:schemas-upnp-org:device-1-0">'
     + '<device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>'
-    + `<friendlyName>flux-e2e-stub-gateway</friendlyName>${services}</device>`
+    + '<friendlyName>flux-e2e-stub-gateway</friendlyName><manufacturer>flux-e2e</manufacturer>'
+    + `<UDN>${state.upnpGateways[clientAddress(req)]?.udn ?? ''}</UDN>${services}</device>`
     + '</root>',
   );
 });
@@ -896,6 +902,11 @@ app.post('/upnp/control', express.text({ type: '*/*' }), (req, res) => {
         leaseDuration: kept,
         ...(kept > 0 ? { expiresAt: Date.now() + kept * 1000 } : {}),
       });
+      if (held) request.readd = true;
+      if (held && gateway.cutsOnReadd && request.protocol === 'TCP') {
+        gateway.cutsPending.push({ port: request.port, answer: () => soapReply(res, action, {}) });
+        return;
+      }
       // a router that takes the mapping and answers after the node has stopped waiting
       const slow = gateway.slowAdds && (!gateway.slowAdds.description || gateway.slowAdds.description === description);
       if (slow) {
@@ -1300,6 +1311,7 @@ control.post('/storage-requests/reset', (req, res) => {
 control.post('/upnp-gateway', (req, res) => {
   const {
     ip, externalIp = null, capacity = null, mappings = [], refuseDeletes = 0, fritzDescriptions = false,
+    cutsOnReadd = false, udn = `uuid:flux-e2e-${req.body?.ip}`,
   } = req.body || {};
   if (!ip) {
     res.status(400).json({ error: 'ip is required' });
@@ -1307,9 +1319,40 @@ control.post('/upnp-gateway', (req, res) => {
   }
   delete state.upnpGatewaysOff[ip];
   state.upnpGateways[ip] = {
-    externalIp, capacity, mappings, refuseDeletes, fritzDescriptions, requests: [],
+    externalIp, capacity, mappings, refuseDeletes, fritzDescriptions, cutsOnReadd, udn, requests: [], cutsPending: [],
   };
   res.json({ ok: true });
+});
+
+// The ports whose connections a gateway is cutting: each held mapping added again and not
+// answered yet.
+control.get('/upnp-gateway/:ip/cuts', (req, res) => {
+  res.json({ ports: (state.upnpGateways[req.params.ip]?.cutsPending ?? []).map(({ port }) => port) });
+});
+
+// A port's connections are cut: its add is answered.
+control.post('/upnp-gateway/:ip/cuts/:port/done', (req, res) => {
+  const gateway = state.upnpGateways[req.params.ip];
+  const index = gateway ? gateway.cutsPending.findIndex(({ port }) => port === Number(req.params.port)) : -1;
+  if (index === -1) {
+    res.status(404).json({ error: 'no cut pending for that port' });
+    return;
+  }
+  const [cut] = gateway.cutsPending.splice(index, 1);
+  cut.answer();
+  res.json({ ok: true });
+});
+
+// A router that loses a mapping by itself.
+control.post('/upnp-gateway/:ip/forget', (req, res) => {
+  const gateway = state.upnpGateways[req.params.ip];
+  if (!gateway) {
+    res.status(404).json({ error: 'no gateway for that ip' });
+    return;
+  }
+  const before = gateway.mappings.length;
+  gateway.mappings = gateway.mappings.filter((m) => m.externalPort !== Number(req.body?.port));
+  res.json({ ok: true, forgotten: before - gateway.mappings.length });
 });
 
 // A node's router turns UPnP off: it serves no device description, and its table and
@@ -1454,7 +1497,7 @@ control.post('/upnp-gateway/:ip/slow-adds', (req, res) => {
 control.get('/upnp-gateway/:ip', (req, res) => {
   const gateway = state.upnpGateways[req.params.ip] ?? null;
   if (gateway) expireLeases(gateway);
-  res.json(gateway);
+  res.json(gateway && { ...gateway, cutsPending: undefined });
 });
 
 control.get('/state', (req, res) => {

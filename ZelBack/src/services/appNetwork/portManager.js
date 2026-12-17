@@ -10,6 +10,7 @@ const log = require('../../lib/log');
 const upnpService = require('../upnpService');
 const portReconciler = require('../portReconciler');
 const upnpd = require('../upnpd');
+const { peerManager } = require('../utils/peerState');
 const localRemovalQueue = require('../appLifecycle/localRemovalQueue');
 const serviceHelper = require('../serviceHelper');
 const publicPorts = require('../utils/publicPorts');
@@ -539,6 +540,7 @@ async function refreshPortsInSlot() {
     await globalState.waitForBootContainerStateSettled();
     let waitMs = upnpService.msUntilRefreshSlot(listeningApiPort(), cycleMs);
     while (!globalState.shutdownInProgress) {
+      if (upnpService.isUPNP() && !upnpd.connection()) upnpService.listenAroundRefresh(listeningApiPort(), waitMs, peerManager);
       // eslint-disable-next-line no-await-in-loop
       await serviceHelper.delay(waitMs);
       // eslint-disable-next-line no-await-in-loop
@@ -559,6 +561,7 @@ async function refreshPortsInSlot() {
  */
 async function mapDeclaredPorts(declared) {
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_AFTER_PORTS_DECLARED, 'boot');
+  await upnpService.identifyRouter();
   // eslint-disable-next-line no-restricted-syntax
   for (const { port, description } of declared) {
     // eslint-disable-next-line no-await-in-loop

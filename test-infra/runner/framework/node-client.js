@@ -191,6 +191,7 @@ export function nodeClient(nodeNum) {
       });
 
       for (const name of [
+      'upnp:refreshJudged',
         'block:processed',
         // the app swap pool covering a need, a chunk it made switched on, and a chunk
         // it no longer needs gone or kept

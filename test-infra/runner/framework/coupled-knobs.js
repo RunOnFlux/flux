@@ -159,6 +159,21 @@ export const PARTITION_PEERS = Object.freeze({
 });
 
 /**
+ * config.upnp.cutWatch for a fleet whose peers have these knobs. A cut peer is judged while it
+ * is silent and not yet closed for it, so the listening is compressed with peerDeathMs: longer
+ * than that and every peer a router cut is gone before the refresh is judged.
+ * @param {object} peers - the config block carrying wsPingIntervalMs and wsMaxMissedPongs
+ * @returns {object}
+ */
+export function cutWatchFor(peers) {
+  const factor = (PRODUCTION.wsPingIntervalMs * PRODUCTION.wsMaxMissedPongs) / (peers.wsPingIntervalMs * peers.wsMaxMissedPongs);
+  const scaled = (ms) => Math.round(ms / factor);
+  return {
+    listenMs: scaled(30000), pingEveryMs: scaled(5000), settleMs: scaled(3000), recentMs: scaled(10000), leastHeard: 3, leastOutbound: 1,
+  };
+}
+
+/**
  * How many sweeps fit in one window. Production's ratio, which a compressed
  * fleet has to keep.
  * @returns {number}

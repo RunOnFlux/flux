@@ -23,6 +23,7 @@ const {
   mayStillBeThisNodes,
 } = upnpRouter;
 const portReconciler = require('./portReconciler');
+const routerCuts = require('./routerCuts');
 const upnpd = require('./upnpd');
 const configManager = require('./utils/configManager');
 const upnpMappingRecord = require('./upnpMappingRecord');
@@ -985,6 +986,46 @@ async function describeGateway(client) {
 }
 
 /**
+ * The turn that reads the router's device description.
+ * @param {object} client the router's client
+ * @returns {Promise<object|null>}
+ */
+async function describeRouter(client) {
+  const info = await client.getGateway();
+  return info.getDevice();
+}
+
+/**
+ * Tells routerCuts which router this node is behind. A router that does not answer
+ * leaves what is known as it is. Never rejects.
+ * @returns {Promise<void>}
+ */
+async function identifyRouter() {
+  try {
+    await routerCuts.behind(await portReconciler.onRouter(describeRouter));
+  } catch (error) {
+    log.warn(`UPnP - the router was not identified: ${error.message}`);
+  }
+}
+
+/**
+ * Before the refresh due in `waitMs`: tells routerCuts which router this node is behind,
+ * and has it listen to the node's peers around the refresh while it does not know
+ * whether that router cuts their connections (routerCuts.watchRefresh). Never rejects.
+ * @param {number} apiport the api port this FluxOS listens on
+ * @param {number} waitMs
+ * @param {object} peers the node's peers
+ * @returns {Promise<void>}
+ */
+async function listenAroundRefresh(apiport, waitMs, peers) {
+  // the router takes a moment to say who it is
+  const { listenMs, pingEveryMs } = config.upnp.cutWatch;
+  await serviceHelper.delay(Math.max(0, waitMs - listenMs - 2 * pingEveryMs));
+  await identifyRouter();
+  await routerCuts.watchRefresh(+apiport, peers);
+}
+
+/**
  * To show a message with gateway address. Only accessible by admins and Flux team members.
  * @param {object} req Request.
  * @param {Promise<object>} res Response.
@@ -1018,6 +1059,8 @@ module.exports = {
   declareUpnpIfUnset,
   followUpnpd,
   startMapping,
+  identifyRouter,
+  listenAroundRefresh,
   verifyUPNPsupport,
   learnLeaseRenewal,
   setupUPNP,

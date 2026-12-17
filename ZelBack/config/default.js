@@ -191,6 +191,19 @@ module.exports = {
     // 10 s after it would have ended - before the renewed lease ends only while
     // half of this is longer than those 10 s.
     renewalTestLeaseS: 60,
+    // How a node learns whether its router cuts a port's connections when the port's
+    // mapping is added again (routerCuts, utils/cutJudgement): its peers are pinged every
+    // pingEveryMs for listenMs either side of its api port's refresh. listenMs is shorter than
+    // peers.wsPingIntervalMs x peers.wsMaxMissedPongs: a peer silent for that long is
+    // closed, and a closed one is not judged.
+    cutWatch: {
+      listenMs: 30 * 1000,
+      pingEveryMs: 5 * 1000,
+      settleMs: 3 * 1000,
+      recentMs: 10 * 1000,
+      leastHeard: 3,
+      leastOutbound: 4,
+    },
     // How long one turn on the router may run (portReconciler.onRouter): a turn
     // is a few requests, each answered in milliseconds by nearly every router.
     turnLimitMs: 60 * 1000,

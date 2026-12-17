@@ -16,6 +16,7 @@ import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.
 import {
   waitFor, waitForAppInstalled, waitForAppRemoved, waitForBootSettled,
 } from '../framework/wait.js';
+import { failedPasses, outOfServiceAfter, testedPasses } from '../framework/port-check.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
@@ -63,11 +64,14 @@ const APPS_PORT_CHECK = {
 };
 // each counted pass adds 4 (availabilityChecker.countPortFailure)
 const PASSES_TO_DOS = DOS_THRESHOLD / 4;
-// the counted passes' waits, and as long again for the passes themselves
-const DOS_WITHIN_MS = 2 * PASSES_TO_DOS * ERROR_WAIT_MS;
+// How long the check may go between two counted passes before it is stuck: the wait after a pass
+// that passed is longer, so a check nothing woke is caught.
+const STUCK_MS = 60 * 1000;
+// Time enough for a case whose passes are counted, however slow the box makes them.
+const PASSES_MAX_MS = PASSES_TO_DOS * STUCK_MS;
 // the harness's longest removal retry (8 s) and one pass
 const RELEASED_WITHIN_MS = 90 * 1000;
-if (DOS_WITHIN_MS >= PASSED_WAIT_MS || RELEASED_WITHIN_MS >= DOS_WAIT_MS) {
+if (STUCK_MS >= PASSED_WAIT_MS || RELEASED_WITHIN_MS >= DOS_WAIT_MS) {
   throw new Error('3003: each budget must end before the wait only a wake can cut short');
 }
 const UPNP_DOS = 'Not possible to run applications on the node, router returning exceptions when creating UPNP ports mappings';
@@ -165,7 +169,7 @@ describe('a node whose router refuses it is out of service until it stops', func
   });
 
   it('is out of service, with no new test mapping, once its router has refused an app\'s removal for as many passes as the threshold takes', async function () {
-    this.timeout(DOS_WITHIN_MS + 400000);
+    this.timeout(PASSES_MAX_MS + 400000);
     appName = `e2eupnprefuse${Date.now()}`;
     const app = await buildApp(appName);
     [appPort] = app.spec.compose[0].ports;
@@ -174,6 +178,7 @@ describe('a node whose router refuses it is out of service until it stops', func
     await waitForAppInstalled(node, appName, 240000, { afterId: mark });
     expect((await gateway()).mappings.filter((m) => m.externalPort === appPort).map((m) => m.protocol).sort(), 'the app\'s port mapped').to.deep.equal(['TCP', 'UDP']);
 
+    const from = await failedPasses(node);
     await setUpnpRefuseDeletes(nodeIp, Infinity);
     const refusedFrom = Date.now();
     const auth = await authenticate(node.url, fluxTeamKey());
@@ -181,8 +186,8 @@ describe('a node whose router refuses it is out of service until it stops', func
     await res.text();
     await waitForAppRemoved(node, appName, 120000);
 
-    await waitFor(async () => (await dosOf(node)).dosMessage === UPNP_DOS, {
-      timeout: DOS_WITHIN_MS, interval: 2000, label: 'the node out of service for its router',
+    await outOfServiceAfter(node, UPNP_DOS, {
+      passes: PASSES_TO_DOS, from, stuckMs: STUCK_MS, label: 'the node out of service for its router',
     });
 
     const { requests, mappings } = await gateway();
@@ -207,10 +212,11 @@ describe('a node whose router refuses it is out of service until it stops', func
   });
 
   it('is out of service once a full router refuses an app\'s mapping, sooner than its wait after a passing test', async function () {
-    this.timeout(DOS_WITHIN_MS + 400000);
+    this.timeout(PASSES_MAX_MS + 400000);
     // the pass that released the node passed its test: the check is in its wait after one
     await waitFor(() => inService(node), { timeout: 30000, interval: 2000, label: 'the node in service' });
     const { mappings } = await gateway();
+    const from = await failedPasses(node);
     await setUpnpCapacity(nodeIp, mappings.length);
     const fullFrom = Date.now();
     const name = `e2eupnpfull${Date.now()}`;
@@ -223,8 +229,8 @@ describe('a node whose router refuses it is out of service until it stops', func
       timeout: 240000, interval: 2000, label: 'the router refused the app\'s mapping',
     });
 
-    await waitFor(async () => (await dosOf(node)).dosMessage === UPNP_DOS, {
-      timeout: DOS_WITHIN_MS, interval: 2000, label: 'the node out of service for its full router',
+    await outOfServiceAfter(node, UPNP_DOS, {
+      passes: PASSES_TO_DOS, from, stuckMs: STUCK_MS, label: 'the node out of service for its full router',
     });
 
     const refused = refusedSince((await gateway()).requests);
@@ -245,7 +251,7 @@ describe('a node whose router refuses it is out of service until it stops', func
   });
 
   it('stays in service when its router carries out an app\'s removal but answers it with a fault', async function () {
-    this.timeout(DOS_WITHIN_MS + 400000);
+    this.timeout(PASSES_MAX_MS + 400000);
     const name = `e2eupnpfault${Date.now()}`;
     const app = await buildApp(name);
     const [port] = app.spec.compose[0].ports;
@@ -254,6 +260,7 @@ describe('a node whose router refuses it is out of service until it stops', func
     await waitForAppInstalled(node, name, 240000, { afterId: mark });
     expect((await gateway()).mappings.some((m) => m.externalPort === port), 'the app\'s port mapped').to.equal(true);
 
+    const failedBefore = await failedPasses(node);
     await setUpnpDeleteFault(nodeIp, 501);
     const faultFrom = Date.now();
     const auth = await authenticate(node.url, fluxTeamKey());
@@ -261,14 +268,14 @@ describe('a node whose router refuses it is out of service until it stops', func
     await res.text();
     await waitForAppRemoved(node, name, 120000);
 
-    // a pending removal would count every pass and reach the DOS inside this window
-    const watchedUntil = Date.now() + DOS_WITHIN_MS;
-    while (Date.now() < watchedUntil) {
-      // eslint-disable-next-line no-await-in-loop
-      expect(await inService(node), 'never out of service').to.equal(true);
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((resolve) => { setTimeout(resolve, ERROR_WAIT_MS); });
-    }
+    // While a removal is pending every pass fails and tests no port, so a port tested after it
+    // says the removal is settled; one that never was would reach the DOS instead.
+    const testedBefore = await testedPasses(node);
+    await waitFor(async () => !(await inService(node)) || await testedPasses(node) > testedBefore, {
+      timeout: PASSES_MAX_MS, interval: 500, label: 'a port tested once the removal is settled',
+    });
+    expect(await inService(node), 'in service').to.equal(true);
+    expect(await failedPasses(node) - failedBefore, 'passes failed while the removal was pending').to.be.below(PASSES_TO_DOS);
     await setUpnpDeleteFault(nodeIp, null);
 
     const { requests, mappings } = await gateway();
@@ -281,7 +288,7 @@ describe('a node whose router refuses it is out of service until it stops', func
   });
 
   it('counts a mapping as its own while the router answers its lookup with a fault, until the router removes it', async function () {
-    this.timeout(DOS_WITHIN_MS + RELEASED_WITHIN_MS + 400000);
+    this.timeout(PASSES_MAX_MS + RELEASED_WITHIN_MS + 400000);
     const lookup = env.clients[LOOKUP_NODE];
     const lookupIp = subnet.nodeIp(LOOKUP_NODE + 1);
     const name = `e2eupnplookup${Date.now()}`;
@@ -292,6 +299,7 @@ describe('a node whose router refuses it is out of service until it stops', func
     await waitForAppInstalled(lookup, name, 240000, { afterId: mark });
     expect((await upnpGatewayState(lookupIp)).mappings.some((m) => m.externalPort === port), 'the app\'s port mapped').to.equal(true);
 
+    const from = await failedPasses(lookup);
     await setUpnpLookupFault(lookupIp, 501);
     await setUpnpRefuseDeletes(lookupIp, Infinity);
     const faultFrom = Date.now();
@@ -300,8 +308,8 @@ describe('a node whose router refuses it is out of service until it stops', func
     await res.text();
     await waitForAppRemoved(lookup, name, 120000);
 
-    await waitFor(async () => (await dosOf(lookup)).dosMessage === UPNP_DOS, {
-      timeout: DOS_WITHIN_MS, interval: 2000, label: 'the node out of service while the router keeps the mapping',
+    await outOfServiceAfter(lookup, UPNP_DOS, {
+      passes: PASSES_TO_DOS, from, stuckMs: STUCK_MS, label: 'the node out of service while the router keeps the mapping',
     });
     let state = await upnpGatewayState(lookupIp);
     const ofPort = () => state.requests.filter((r) => r.port === port && Date.parse(r.at) >= faultFrom);
