@@ -33,6 +33,7 @@ describe('grant-authenticated socket.io connections', () => {
     sinon.stub(serviceHelper, 'semverAtLeast').returns(true);
     sinon.stub(sessionStores, 'recordNonce').resolves(true);
     sinon.stub(sessionStores, 'revocationCutoff').resolves(null);
+    sinon.stub(sessionStores, 'isDelegationRevoked').resolves(false);
     sinon.stub(sessionLog, 'logStart').resolves(0);
     globalState.setSyncStreamComplete('sessionrevocations', true);
   });
@@ -129,6 +130,36 @@ describe('grant-authenticated socket.io connections', () => {
     closeRevokedGrants(owner.address, Date.now() + 1);
     sinon.assert.calledOnce(earlier.disconnect);
     sinon.assert.notCalled(other.disconnect);
+  });
+
+  // A revocation recorded while the handshake writes its nonce: after the grant was checked, before
+  // the connection was listed. As revocations are recorded: the store first, then the close.
+  const revokedDuringHandshake = (record, close) => sessionStores.recordNonce.callsFake(async () => {
+    record();
+    close();
+    return true;
+  });
+
+  it('refuses a handshake whose grant is revoked while it is being accepted', async () => {
+    const socket = socketWith(await handshake());
+    revokedDuringHandshake(
+      () => sessionStores.revocationCutoff.resolves(Date.now() + 1),
+      () => closeRevokedGrants(owner.address, Date.now() + 1),
+    );
+    expect((await connect(socket))?.message).to.equal('The session grant has been revoked');
+    expect(socket.data.sessionCaller).to.equal(undefined);
+  });
+
+  it('refuses a handshake whose delegation is revoked while it is being accepted', async () => {
+    const built = buildDelegation({
+      network: config.network, fluxid: owner.address, to: delegate.address, app: 'someapp', scopes: ['view'], lifetimeMs: MINUTE * 60,
+    });
+    const socket = socketWith(await handshake({ by: delegate, delegation: { delegation: built.line, 'delegation-sig': signLine(built.line, owner) } }));
+    revokedDuringHandshake(
+      () => sessionStores.isDelegationRevoked.withArgs(owner.address, built.id).resolves(true),
+      () => closeRevokedDelegation(owner.address, built.id),
+    );
+    expect((await connect(socket))?.message).to.equal('The session grant has been revoked');
   });
 
   it('closes the connections using a delegation when it is revoked', async () => {
