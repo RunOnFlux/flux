@@ -21,16 +21,18 @@
 //   the holder backs off, or once its containers have started again.
 // - A switch, in its group's slot, asks every other holder on its location list. One down shrinking
 //   sends it to its group's next slot; one still deciding a shrink is asked once more after
-//   ASK_AGAIN_MS, and still shrinking then, the same. A holder that does not answer sends it to its
-//   next slot: a holder that has stopped keeps its location row for hours, so this holds the
-//   switch for at most HELD_SLOTS of its slots.
+//   ASK_AGAIN_MS, and still shrinking then, the same. A shrink that fails leaves its holder down and
+//   answering that it is shrinking until its containers start, so this holds the switch for at most
+//   HELD_SLOTS of its slots. A holder that does not answer sends it to its next slot: a holder
+//   that has stopped keeps its location row for hours, so this holds the switch for at most
+//   HELD_SLOTS of its slots.
 // - The slots set the order; what the holders answer keeps the limit. A switch goes only while the
 //   holders that answer that they are switching or shrinking, this one counted, are at most a
 //   minority (mostDown), so one that overran its slot keeps the next group in its group's next
 //   slot. A holder that answers that it is switching for ever, stuck or lying, must not hold the
 //   update up for good, so this too holds the switch for at most HELD_SLOTS of its slots.
-// - HELD_SLOTS bounds the switch, not each reason: the slots held by holders switching and by
-//   holders not answering count together, and the count starts again only once the switch goes.
+// - HELD_SLOTS bounds the switch, not each reason: the slots held by holders shrinking, switching
+//   and not answering count together, and the count starts again only once the switch goes.
 // - A shrink in place starts only in a shrink turn of its own: turns are one slot cycle each from
 //   the update's block, each owned by one holder (handbackTurns.turnOwner over the holders'
 //   addresses). It goes only if no holder that answers is down, switching or shrinking, and at
@@ -71,8 +73,8 @@ const SLOT_MS_PER_COMPONENT = 30000;
 const SWITCH_MS_PER_COMPONENT = 20000;
 // A switch asks a holder still deciding a shrink once more after this.
 const ASK_AGAIN_MS = 5000;
-// The slots (a shrink in place: its turns) holders that are switching or do not answer hold a
-// switch for, at most, counted together.
+// The slots (a shrink in place: its turns) holders that are shrinking, switching or do not answer
+// hold a switch for, at most, counted together.
 const HELD_SLOTS = 3;
 
 /**
@@ -293,7 +295,7 @@ function judgeAnswers(update, answers) {
     }
     return { go: true, why: 'clear' };
   }
-  if (answers.some((a) => a.doing === 'shrinking')) return { go: false, why: 'another holder is shrinking in place' };
+  if (answers.some((a) => a.doing === 'shrinking')) return { go: false, why: 'another holder is shrinking in place', yields: true };
   const busy = answers.filter((a) => !a.unanswered && (a.down || a.doing)).length;
   if (busy + 1 > mostDown(answers.length + 1)) {
     return { go: false, why: 'as many other holders as may be down at once are switching', yields: true };
