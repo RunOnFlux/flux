@@ -25,6 +25,9 @@ const Privilege = Object.freeze({
   // The FluxID that registered the application.
   APP_OWNER: 'appowner',
   APP_OWNER_OR_FLUX_TEAM: 'appownerorfluxteam',
+  // The FluxID an app installed on THIS node was installed for, or its delegate: never the flux
+  // team. What runs inside an app's containers.
+  INSTALLED_APP_OWNER: 'installedappowner',
   // A Flux node, by a request it signed (nodeRequests/nodeRequest).
   FLUX_NODE: 'fluxnode',
 });
@@ -37,7 +40,7 @@ const Privilege = Object.freeze({
  * An array rather than a Set, because Object.freeze does not freeze a Set: its
  * contents are not own properties, so a frozen Set still accepts an add().
  */
-const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FLUX_TEAM]);
+const APP_SCOPED = Object.freeze([Privilege.APP_OWNER, Privilege.APP_OWNER_OR_FLUX_TEAM, Privilege.INSTALLED_APP_OWNER]);
 
 // A route anyone may call, declared as such: a route declares who may call it, and
 // one that declares nothing is refused (routeBuilder). Not a Privilege: nothing is

@@ -337,12 +337,37 @@ async function ownsInstalledApp(zelid, appName) {
  * @returns {Promise<boolean>} authorized
  */
 async function verifyAppOwnerOrFluxTeamSession(zelidauth, appName) {
+  // eslint-disable-next-line no-use-before-define
+  return verifyInstalledAppSession(zelidauth, appName, { team: true });
+}
+
+/**
+ * Verifies the session of the owner, or an owner's delegate, of an app as it is installed on this
+ * node: the flux team is not admitted. For what runs inside an app's containers.
+ * @param {string|object} zelidauth - the value of the zelidauth header, or a verified session caller
+ * @param {string} appName
+ * @returns {Promise<boolean>} authorized
+ */
+async function verifyInstalledAppOwnerSession(zelidauth, appName) {
+  // eslint-disable-next-line no-use-before-define
+  return verifyInstalledAppSession(zelidauth, appName, { team: false });
+}
+
+/**
+ * Verifies the session of the owner, or an owner's delegate, of an app as installed on this node,
+ * and with `team` the flux team's.
+ * @param {string|object} zelidauth
+ * @param {string} appName
+ * @param {{team: boolean}} options
+ * @returns {Promise<boolean>} authorized
+ */
+async function verifyInstalledAppSession(zelidauth, appName, { team }) {
   if (!zelidauth || !appName) return false;
   // Use dynamic require to avoid circular dependency
   // eslint-disable-next-line global-require
   const registryManager = require('./appDatabase/registryManager');
   if (isSessionCaller(zelidauth)) {
-    if (isFluxTeamZelid(zelidauth.fluxid)) return true;
+    if (team && isFluxTeamZelid(zelidauth.fluxid)) return true;
     const owner = await registryManager.getApplicationOwner(appName);
     // An owner, or a delegate of the owner, acts on what is installed here only
     // when it was installed for that owner.
@@ -351,7 +376,7 @@ async function verifyAppOwnerOrFluxTeamSession(zelidauth, appName) {
   const auth = serviceHelper.ensureObject(zelidauth);
   if (!auth.zelid || !auth.signature || !auth.loginPhrase) return false;
   const ownerFluxID = await registryManager.getApplicationOwner(appName);
-  const isTeam = auth.zelid === config.fluxTeamFluxID || isFluxSupportTeamZelid(auth.zelid);
+  const isTeam = team && (auth.zelid === config.fluxTeamFluxID || isFluxSupportTeamZelid(auth.zelid));
   if (auth.zelid !== ownerFluxID && !isTeam) return false;
   // What is on THIS node belongs to whoever it was installed for. The registry
   // answers for the name now; a name released and registered again by someone
@@ -397,6 +422,7 @@ module.exports = {
   verifyNodeOperatorOrFluxTeamSession,
   verifyNodeOperatorSession,
   verifyAppOwnerOrFluxTeamSession,
+  verifyInstalledAppOwnerSession,
   verifyAppOwnerSession,
   verifyFluxTeamSession,
   verifyUserSession,

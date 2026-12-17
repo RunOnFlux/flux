@@ -524,7 +524,9 @@ module.exports = [
   { method: 'get', path: '/apps/appstats/:appname?', auth: app('view', false), module: appInspector, fn: 'appStats' },
   { method: 'get', path: '/apps/appmonitor/:appname?/:range?', auth: app('view', false), module: appInspector, fn: 'appMonitorAPI' },
   { method: 'get', path: '/apps/appchanges/:appname?', auth: app('view', false), module: appInspector, fn: 'appChanges' },
-  { method: 'post', path: '/apps/appexec', auth: app('console', true), module: appInspector, fn: 'appExec' },
+  // What runs inside an app's containers is the owner's, or a delegate's with console: never the
+  // flux team's.
+  { method: 'post', path: '/apps/appexec', auth: Object.freeze({ privilege: Privilege.INSTALLED_APP_OWNER, app: 'appname', scope: 'console', teamApproval: false }), module: appInspector, fn: 'appExec' },
   { method: 'get', path: '/apps/appremove/:appname?/:force?/:global?', guards: ['alwaysRespond', 'requireBootSettled'], auth: app('control', true), module: appUninstaller, fn: 'removeAppLocallyApi' },
   // Placing an app is the spawner's decision, not the node operator's. An app not
   // yet paid for is tried through testappinstall, which tears it down again and
