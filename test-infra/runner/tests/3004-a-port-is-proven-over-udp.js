@@ -392,9 +392,11 @@ describe('a port closed over UDP, under the policy that counts it and turns the 
       networkShapes: { [BLOCKED]: 'udp-blocked', [INSTALLS]: 'udp-blocked' },
       policy: { documents: { udpportdos: true, udpinstallrefusaloff: true } },
       configOverrides: { fluxapps: { minOutgoing: 2, minIncoming: 1, ...PORT_TEST } },
-      // the first port failure is walked, the next counts, and one count is the threshold
+      // two port failures are walked, the third counts, and one count is the threshold;
+      // the pass after the first failure finds the list at its low edge, as production's
+      // first failures do, and a pass there clears every port it proved
       nodeConfigOverrides: {
-        [BLOCKED]: { fluxapps: { appsPortCheck: { ...APPS_PORT_CHECK, thresholds: { dos: 4, portsHighEdge: 1, portsLowEdge: 0 } } } },
+        [BLOCKED]: { fluxapps: { appsPortCheck: { ...APPS_PORT_CHECK, thresholds: { dos: 4, portsHighEdge: 2, portsLowEdge: 1 } } } },
       },
     });
     await bootAndPeer(env, { minOutbound: 1, minInbound: 1 });
