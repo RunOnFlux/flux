@@ -32,13 +32,10 @@ const IOUtils = require('../IOUtils');
 const mountParser = require('../utils/mountParser');
 const volumeConstructor = require('../utils/volumeConstructor');
 const fluxEventBus = require('../utils/fluxEventBus');
+const containerLabels = require('../utils/containerLabels');
 const imageReaper = require('./imageReaper');
 const { appsFolderPath } = require('../utils/appConstants');
 
-const ROLE_LABEL = 'runonflux.role';
-const ROLE = 'testrun';
-// the run a container or network belongs to
-const RUN_LABEL = 'runonflux.testrun';
 const NAME_PREFIX = 'testrun-';
 // what every test-run container runs at
 const TEST_CPU = 0.2;
@@ -59,11 +56,11 @@ let running = false;
 
 function isTestRunContainer(container) {
   const name = (container.Names && container.Names[0]) || '';
-  return container.Labels?.[ROLE_LABEL] === ROLE && name.startsWith(`/${NAME_PREFIX}`);
+  return containerLabels.roleOf(container) === containerLabels.ROLE.TESTRUN && name.startsWith(`/${NAME_PREFIX}`);
 }
 
 function isTestRunNetwork(network) {
-  return network.Labels?.[ROLE_LABEL] === ROLE && (network.Name || '').startsWith(NAME_PREFIX);
+  return containerLabels.roleOf(network) === containerLabels.ROLE.TESTRUN && (network.Name || '').startsWith(NAME_PREFIX);
 }
 
 /**
@@ -92,10 +89,10 @@ async function ensureRoot() {
  * @returns {Promise<void>}
  */
 async function removeRuns(runId) {
-  const ofRun = (labels) => runId === null || labels?.[RUN_LABEL] === runId;
+  const ofRun = (object) => runId === null || containerLabels.testRunOf(object) === runId;
 
   const containers = (await dockerService.dockerListContainers(true))
-    .filter((container) => isTestRunContainer(container) && ofRun(container.Labels));
+    .filter((container) => isTestRunContainer(container) && ofRun(container));
   // eslint-disable-next-line no-restricted-syntax
   for (const container of containers) {
     // eslint-disable-next-line no-await-in-loop
@@ -103,7 +100,7 @@ async function removeRuns(runId) {
   }
 
   const networks = (await dockerService.dockerListNetworks())
-    .filter((network) => isTestRunNetwork(network) && ofRun(network.Labels));
+    .filter((network) => isTestRunNetwork(network) && ofRun(network));
   // eslint-disable-next-line no-restricted-syntax
   for (const network of networks) {
     // eslint-disable-next-line no-await-in-loop
@@ -189,7 +186,7 @@ async function createContainer(component, appSpecs, runId, networkName, mounts) 
     Cmd: cmd,
     Env: env,
     Tty: false,
-    Labels: { [ROLE_LABEL]: ROLE, [RUN_LABEL]: runId },
+    Labels: containerLabels.testRunLabels(runId),
     HostConfig: {
       CgroupParent: CGROUP_PARENT,
       NanoCPUs: Math.round(TEST_CPU * 1e9),
@@ -289,7 +286,7 @@ async function run(appSpecs, res, { pull }) {
       await pull(component);
     }
 
-    await dockerService.dockerCreateNetwork({ Name: networkName, Labels: { [ROLE_LABEL]: ROLE, [RUN_LABEL]: runId } });
+    await dockerService.dockerCreateNetwork({ Name: networkName, Labels: containerLabels.testRunLabels(runId) });
     const containers = [];
     // eslint-disable-next-line no-restricted-syntax
     for (const component of components) {

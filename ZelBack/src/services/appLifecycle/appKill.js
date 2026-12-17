@@ -27,6 +27,7 @@ const log = require('../../lib/log');
 const serviceHelper = require('../serviceHelper');
 const appSlice = require('./appSlice');
 const { getAppIdentifier } = require('../dockerService');
+const containerLabels = require('../utils/containerLabels');
 const { isArcane } = require('../utils/appConstants');
 
 const SIGKILL_MASK = 1n << 8n;
@@ -111,8 +112,7 @@ async function readContainers() {
       parsed = null;
     }
     const name = parsed?.Name;
-    const app = parsed?.Config?.Labels?.['runonflux.app'];
-    if (typeof name === 'string') containers.push({ id, name: name.replace(/^\//, ''), app: typeof app === 'string' && app ? app : null });
+    if (typeof name === 'string') containers.push({ id, name: name.replace(/^\//, ''), app: containerLabels.appOf(parsed) });
   }
   return containers;
 }
