@@ -267,6 +267,22 @@ async function announcePolicySeq(seq) {
 }
 
 /**
+ * Send a broadcast this node created to the peers that claim a capability, signed once.
+ * A peer without the capability has no handler for the type.
+ * @param {object} dataToBroadcast
+ * @param {string} capability
+ * @returns {Promise<object|null>} The signed broadcast, parsed; null when this node cannot sign.
+ */
+async function announceToCapablePeers(dataToBroadcast, capability) {
+  const serialised = await serialiseAndSignFluxBroadcast(dataToBroadcast);
+  if (!serialised) return null;
+  // eslint-disable-next-line no-use-before-define
+  const message = keepOwnBroadcast(serialised);
+  peerManager.getCapablePeers(capability).forEach((peer) => peer.send(serialised));
+  return message;
+}
+
+/**
  * Keep a message this node created, for a peer that received it to ask for it
  * again: a copy that arrives while another is verified is dropped, and its sender
  * is asked if that copy fails.
@@ -671,6 +687,8 @@ async function respondWithAppInstructions(peer, sinceTimestamp = 0) {
 
 module.exports = {
   relay,
+  announceToCapablePeers,
+  syncAnswerBatches,
   announcePolicySeq,
   requestPolicyFromPeer,
   respondWithPolicy,
