@@ -9,6 +9,7 @@ const verificationHelperUtils = require('./verificationHelperUtils');
 const nodeHealthService = require('./nodeHealthService');
 const signatureVerifier = require('./signatureVerifier');
 const { Privilege, authOf } = require('./utils/privileges');
+const { isSessionCaller, callerFluxId } = require('./sessionGrants/sessionCaller');
 
 /**
  * What /id/checkprivilege answers.
@@ -402,6 +403,29 @@ async function loggedUsers(req, res) {
 }
 
 /**
+ * The login rows of a Flux ID: an Ethereum address matched without case, as sameIdentity reads
+ * it, any other exactly.
+ * @param {string} fluxid
+ * @returns {object} a query on loggedUsers' zelid
+ */
+function loginsOf(fluxid) {
+  if (!fluxid.startsWith('0x')) return { zelid: fluxid };
+  return { zelid: { $regex: `^${fluxid.replace(/[^0-9a-zA-Zx]/g, '')}$`, $options: 'i' } };
+}
+
+/**
+ * The Flux ID whose logins a session route acts on: the caller's, by login or session grant.
+ * @param {object} req
+ * @returns {string}
+ * @throws when the request names no Flux ID
+ */
+function sessionsOwner(req) {
+  const fluxid = callerFluxId(authOf(req));
+  if (!fluxid) throw new Error('The request names no Flux ID');
+  return fluxid;
+}
+
+/**
  * To return a JSON response with a list of logged sessions. Only accessible by the Flux ID owner.
  * @param {object} req Request.
  * @param {object} res Response.
@@ -409,12 +433,9 @@ async function loggedUsers(req, res) {
 async function loggedSessions(req, res) {
   try {
     const db = dbHelper.databaseConnection();
-
-    const auth = serviceHelper.ensureObject(authOf(req));
-    const queryFluxID = auth.zelid;
     const database = db.db(config.database.local.database);
     const collection = config.database.local.collections.loggedUsers;
-    const query = { zelid: queryFluxID };
+    const query = loginsOf(sessionsOwner(req));
     const projection = {
       projection: {
         _id: 0, zelid: 1, loginPhrase: 1, createdAt: 1, expireAt: 1,
@@ -437,6 +458,10 @@ async function loggedSessions(req, res) {
  */
 async function logoutCurrentSession(req, res) {
   try {
+    if (isSessionCaller(authOf(req))) {
+      res.json(messageHelper.createErrorMessage('A session grant is not a login: it ends at its expiry or by a revocation'));
+      return;
+    }
     const auth = serviceHelper.ensureObject(authOf(req));
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.local.database);
@@ -464,11 +489,14 @@ async function logoutSpecificSession(req, res) {
   try {
     const processedBody = req.body;
     const obtainedLoginPhrase = processedBody.loginPhrase;
-    const auth = serviceHelper.ensureObject(authOf(req));
+    if (typeof obtainedLoginPhrase !== 'string') {
+      res.json(messageHelper.createErrorMessage('A loginPhrase is required'));
+      return;
+    }
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.local.database);
     const collection = config.database.local.collections.loggedUsers;
-    const query = { loginPhrase: obtainedLoginPhrase, zelid: auth.zelid };
+    const query = { loginPhrase: obtainedLoginPhrase, ...loginsOf(sessionsOwner(req)) };
     const projection = {};
     const ended = await dbHelper.findOneAndDeleteInDatabase(database, collection, query, projection);
     if (!ended) {
@@ -492,11 +520,10 @@ async function logoutSpecificSession(req, res) {
  */
 async function logoutAllSessions(req, res) {
   try {
-    const auth = serviceHelper.ensureObject(authOf(req));
     const db = dbHelper.databaseConnection();
     const database = db.db(config.database.local.database);
     const collection = config.database.local.collections.loggedUsers;
-    const query = { zelid: auth.zelid };
+    const query = loginsOf(sessionsOwner(req));
     await dbHelper.removeDocumentsFromCollection(database, collection, query);
     // console.log(result)
     const message = messageHelper.createSuccessMessage('Successfully logged out all sessions');

@@ -3,6 +3,7 @@ const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
 
 const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
+const { SessionCaller } = require('../../ZelBack/src/services/sessionGrants/sessionCaller');
 const chaiAsPromised = require('chai-as-promised').default;
 const os = require('os');
 const bitcoinMessage = require('../../ZelBack/src/services/utils/bitcoinMessage');
@@ -985,36 +986,6 @@ describe('idService tests', () => {
     });
   });
 
-  describe('loggedSessions tests', () => {
-    let verifyPrivilegeStub;
-
-    beforeEach(() => {
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
-    });
-
-    afterEach(() => {
-      sinon.restore();
-    });
-
-    it('should return the found item from DB', async () => {
-      verifyPrivilegeStub.returns(true);
-      const dbStub = sinon.stub(dbHelper, 'findInDatabase').resolves('item found');
-      await dbHelper.initiateDB();
-      dbHelper.databaseConnection();
-      const res = generateResponse();
-      const req = {
-        headers: {
-          zelidauth: 'zelidauth',
-        },
-      };
-
-      await idService.loggedSessions(req, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, { status: 'success', data: 'item found' });
-      sinon.assert.calledOnce(dbStub);
-    });
-  });
-
   describe('logoutCurrentSession tests', () => {
     let verifyPrivilegeStub;
 
@@ -1100,40 +1071,87 @@ describe('idService tests', () => {
     });
   });
 
-  describe('logoutAllSessions tests', () => {
-    let verifyPrivilegeStub;
-
-    beforeEach(() => {
-      verifyPrivilegeStub = sinon.stub(verificationHelper, 'verifyPrivilege');
+  describe('the session routes, for a login and for a session grant', () => {
+    const ETH = '0xAbCdEf0123456789aBcDeF0123456789AbCdEf01';
+    const sessions = () => dbHelper.databaseConnection().db(config.database.local.database)
+      .collection(config.database.local.collections.loggedUsers);
+    const ids = { $in: ['z1', 'z2', ETH, ETH.toLowerCase()] };
+    const byLogin = (zelid, loginPhrase = 'p1', body = {}) => ({
+      headers: { zelidauth: JSON.stringify({ zelid, loginPhrase, signature: 'sig' }) }, body,
     });
-
-    afterEach(() => {
-      sinon.restore();
+    const byGrant = (fluxid, body = {}) => ({
+      headers: {}, sessionCaller: new SessionCaller({ fluxid, team: false }), body,
     });
-
-    it('should return the found item from DB', async () => {
-      verifyPrivilegeStub.returns(true);
-      const dbStub = sinon.stub(dbHelper, 'removeDocumentsFromCollection').resolves('doc removed');
-      await dbHelper.initiateDB();
-      dbHelper.databaseConnection();
+    const call = async (handler, req) => {
       const res = generateResponse();
-      const req = {
-        headers: {
-          zelidauth: 'zelidauth',
-        },
-      };
+      res.json = sinon.fake();
+      await idService[handler](req, res);
+      return res.json.firstCall.args[0];
+    };
+    const left = async (query) => (await sessions().find(query).toArray()).map((row) => row.loginPhrase).sort();
 
-      await idService.logoutAllSessions(req, res);
+    beforeEach(async () => {
+      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      await dbHelper.initiateDB();
+      await sessions().deleteMany({ zelid: ids });
+      await sessions().insertMany([
+        { zelid: 'z1', loginPhrase: 'p1' }, { zelid: 'z1', loginPhrase: 'p2' },
+        { zelid: 'z2', loginPhrase: 'p3' },
+        { zelid: ETH.toLowerCase(), loginPhrase: 'e1' },
+      ]);
+    });
 
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'success',
-        data: {
-          code: undefined,
-          name: undefined,
-          message: 'Successfully logged out all sessions',
-        },
-      });
-      sinon.assert.calledOnce(dbStub);
+    afterEach(async () => {
+      sinon.restore();
+      await sessions().deleteMany({ zelid: ids });
+    });
+
+    it('lists the logins of a grant caller\'s Flux ID, and no other\'s', async () => {
+      const answer = await call('loggedSessions', byGrant('z1'));
+      expect(answer.status).to.equal('success');
+      expect(answer.data.map((row) => row.loginPhrase).sort()).to.deep.equal(['p1', 'p2']);
+    });
+
+    it('lists the logins of an Ethereum Flux ID whatever the case it signed in with', async () => {
+      const answer = await call('loggedSessions', byGrant(ETH));
+      expect(answer.data.map((row) => row.loginPhrase)).to.deep.equal(['e1']);
+    });
+
+    it('ends every login of a grant caller\'s Flux ID, and no other\'s', async () => {
+      const answer = await call('logoutAllSessions', byGrant('z1'));
+      expect(answer.status).to.equal('success');
+      expect(await left({ zelid: 'z1' })).to.deep.equal([]);
+      expect(await left({ zelid: 'z2' })).to.deep.equal(['p3']);
+    });
+
+    it('ends every login of a login caller\'s Flux ID, and no other\'s', async () => {
+      await call('logoutAllSessions', byLogin('z1'));
+      expect(await left({ zelid: 'z1' })).to.deep.equal([]);
+      expect(await left({ zelid: 'z2' })).to.deep.equal(['p3']);
+    });
+
+    it('ends a named login of a grant caller\'s Flux ID, and not another\'s', async () => {
+      expect((await call('logoutSpecificSession', byGrant('z1', { loginPhrase: 'p2' }))).status).to.equal('success');
+      expect(await left({ zelid: 'z1' })).to.deep.equal(['p1']);
+      expect((await call('logoutSpecificSession', byGrant('z1', { loginPhrase: 'p3' }))).status).to.equal('warning');
+      expect(await left({ zelid: 'z2' })).to.deep.equal(['p3']);
+    });
+
+    it('refuses a named logout whose loginPhrase is not a string', async () => {
+      const answer = await call('logoutSpecificSession', byGrant('z1', { loginPhrase: { $ne: null } }));
+      expect(answer.status).to.equal('error');
+      expect(await left({ zelid: 'z1' })).to.deep.equal(['p1', 'p2']);
+    });
+
+    it('tells a grant caller logging out its current session that a grant is not a login, and ends nothing', async () => {
+      const answer = await call('logoutCurrentSession', byGrant('z1'));
+      expect(answer).to.deep.equal(messageHelper.createErrorMessage('A session grant is not a login: it ends at its expiry or by a revocation'));
+      expect(await left({ zelid: 'z1' })).to.deep.equal(['p1', 'p2']);
+    });
+
+    it('ends a login caller\'s current session', async () => {
+      await call('logoutCurrentSession', byLogin('z1', 'p1'));
+      expect(await left({ zelid: 'z1' })).to.deep.equal(['p2']);
     });
   });
 
