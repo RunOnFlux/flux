@@ -33,8 +33,9 @@
 //   the update's block, each owned by one holder (handbackTurns.turnOwner over the holders'
 //   addresses). It goes only if no holder that answers is down, switching or shrinking, and at
 //   least one answered that it runs the app with nothing under way; otherwise it clears its record
-//   and tries in its next turn. It never waits on another holder, so a holder that never becomes
-//   ready (cannot pull, never hears of the update) holds nobody up.
+//   and tries in its next turn. Holders that do not answer hold it for at most UNANSWERED_SLOTS of
+//   its turns running, as they do a switch. It never waits on another holder, so a holder that
+//   never becomes ready (cannot pull, never hears of the update) holds nobody up.
 // - A holder that is the app's only one asks nobody, and nor does a holder of an app with a
 //   primary/standby component: it switches as soon as it is ready, and no answer would stop it.
 //
@@ -68,7 +69,8 @@ const SLOT_MS_PER_COMPONENT = 30000;
 const SWITCH_MS_PER_COMPONENT = 20000;
 // A switch asks a holder still deciding a shrink once more after this.
 const ASK_AGAIN_MS = 5000;
-// A holder that does not answer sends a switch to its next slot at most this many times running.
+// Holders that do not answer send a switch to its next slot, or a shrink in place to its next
+// turn, at most this many times running.
 const UNANSWERED_SLOTS = 3;
 // Holders that answer that they are down, or going down, send a switch to its next slot at most
 // this many times running.
@@ -286,7 +288,9 @@ async function bookAgain(appName, update, fromMs) {
 function judgeAnswers(update, answers) {
   if (update.inPlace) {
     if (answers.some((a) => !a.unanswered && (a.down || a.doing))) return { go: false, why: 'another holder is switching or shrinking' };
-    if (!answers.some((a) => !a.unanswered && !a.down && !a.doing)) return { go: false, why: 'no other holder answered that it runs the app' };
+    if (!answers.some((a) => !a.unanswered) && (update.unansweredSlots ?? 0) + 1 < UNANSWERED_SLOTS) {
+      return { go: false, why: 'no other holder answered that it runs the app', held: 'unanswered' };
+    }
     return { go: true, why: 'clear' };
   }
   if (answers.some((a) => a.doing === 'shrinking')) return { go: false, why: 'another holder is shrinking in place' };
