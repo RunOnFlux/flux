@@ -69,14 +69,14 @@ describe('bootDeadline', () => {
     sinon.assert.notCalled(nodeDosState.setStickyDos);
   });
 
-  // The node's app database is ready, then not, when its peers go: boot was done.
+  // The node's address is known, then not: boot was done.
   it('is cancelled once every condition is met: a condition lost after that holds nothing', async () => {
-    const database = condition('the app database ready');
-    bootDeadline.start([database]);
+    const address = condition('this node\'s address');
+    bootDeadline.start([address]);
     ownCollateral.set(COLLATERAL);
-    database.meet();
+    address.meet();
     await clock.tickAsync(0);
-    database.lose();
+    address.lose();
 
     await clock.tickAsync(DEADLINE_MS);
 
@@ -86,9 +86,9 @@ describe('bootDeadline', () => {
 
   it('holds the node out of service at the deadline, naming every condition not met', async () => {
     const fluxd = condition('fluxd ready');
-    const database = condition('the app database ready');
-    bootDeadline.start([fluxd, database]);
-    database.meet();
+    const address = condition('this node\'s address');
+    bootDeadline.start([fluxd, address]);
+    address.meet();
 
     await clock.tickAsync(DEADLINE_MS - 1001);
     sinon.assert.notCalled(nodeDosState.setStickyDos);
@@ -112,6 +112,75 @@ describe('bootDeadline', () => {
     ownCollateral.set(COLLATERAL);
     await clock.tickAsync(0);
     sinon.assert.calledOnceWithExactly(nodeDosState.clearStickyDos, 'boot');
+  });
+
+  describe('verdict', () => {
+    // The verdict, once given, and what had happened by then.
+    const given = async (promise) => {
+      let value = null;
+      promise.then((v) => { value = { ...v, heldFirst: nodeDosState.setStickyDos.called }; });
+      await clock.tickAsync(0);
+      return value;
+    };
+    const appCondition = (name) => ({ ...condition(name), holds: false });
+
+    it('is given once every condition is met, before the deadline, and the deadline is cancelled', async () => {
+      const fluxd = condition('fluxd ready');
+      const database = appCondition('the app database ready');
+      bootDeadline.start([fluxd, database]);
+      ownCollateral.set(COLLATERAL);
+      fluxd.meet();
+      expect(await given(bootDeadline.verdict()), 'given while the app database is not ready').to.equal(null);
+
+      database.meet();
+
+      expect(await given(bootDeadline.verdict())).to.deep.equal({
+        held: false, unmet: [], appsUndecided: false, heldFirst: false,
+      });
+      expect(clock.countTimers(), 'the deadline is cancelled').to.equal(0);
+    });
+
+    it('is given at the deadline after the node is held, where a condition it needs to be in service is not met', async () => {
+      const address = condition('this node\'s address');
+      const database = appCondition('the app database ready');
+      bootDeadline.start([address, database]);
+      ownCollateral.set(COLLATERAL);
+      const verdict = bootDeadline.verdict();
+
+      await clock.tickAsync(DEADLINE_MS - 1001);
+      expect(await given(verdict), 'given before the deadline').to.equal(null);
+      await clock.tickAsync(1);
+
+      expect(await given(verdict)).to.deep.equal({
+        held: true, unmet: ['this node\'s address', 'the app database ready'], appsUndecided: false, heldFirst: true,
+      });
+    });
+
+    it('leaves the apps undecided at the deadline, holding nothing, where only a condition for the apps is not met', async () => {
+      const confirmation = appCondition('whether the chain confirms this node');
+      bootDeadline.start([confirmation]);
+      ownCollateral.set(COLLATERAL);
+
+      await clock.tickAsync(DEADLINE_MS);
+
+      expect(await given(bootDeadline.verdict())).to.deep.equal({
+        held: false, unmet: ['whether the chain confirms this node'], appsUndecided: true, heldFirst: false,
+      });
+      sinon.assert.notCalled(nodeDosState.setStickyDos);
+    });
+
+    it('holds nothing, and lifts nothing, for a condition for the apps met after the deadline', async () => {
+      const database = appCondition('the app database ready');
+      bootDeadline.start([database]);
+      ownCollateral.set(COLLATERAL);
+      await clock.tickAsync(DEADLINE_MS);
+
+      database.meet();
+      await clock.tickAsync(0);
+
+      sinon.assert.notCalled(nodeDosState.setStickyDos);
+      sinon.assert.notCalled(nodeDosState.clearStickyDos);
+    });
   });
 
   describe('standing', () => {

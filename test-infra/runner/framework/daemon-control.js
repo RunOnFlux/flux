@@ -57,10 +57,11 @@ export async function mineBlock(tx) {
 }
 
 // Replaces the chain from fromHeight to the tip with a branch of the same length:
-// new hashes and none of the replaced blocks' transactions. The tip's height does
-// not change; the next block mined is the first a node can see the fork from.
-export async function forkChain(fromHeight) {
-  return post('/fork', { fromHeight });
+// new hashes and none of the replaced blocks' transactions. The branch's first block
+// carries a payment of each of `appHashes`. The tip's height does not change; the next
+// block mined is the first a node can see the fork from.
+export async function forkChain(fromHeight, { appHashes = [] } = {}) {
+  return post('/fork', { fromHeight, appHashes });
 }
 
 // The transactions getrawmempool answers with.
@@ -483,6 +484,20 @@ export async function setSystemSecure(ip, secure) {
 
 export async function clearSystemSecure() {
   return del('/system-secure');
+}
+
+/**
+ * Whether the benchmark of the node listed at `ip` is still running: while it is,
+ * fluxbench reports it running and signs no confirmation for the node.
+ * @param {string} ip The node's listed address; a port is ignored.
+ * @param {boolean} running
+ */
+export async function setBenchmarkRunning(ip, running) {
+  return post(`/benchmark-running/${String(ip).split(':')[0]}`, { running });
+}
+
+export async function clearBenchmarksRunning() {
+  return del('/benchmark-running');
 }
 
 // -- RPC failure --

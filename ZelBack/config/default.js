@@ -779,6 +779,10 @@ module.exports = {
     explorerPollIntervalMs: 5000,
     // How long after a recovery that failed the explorer runs it again.
     explorerRecoveryRetryMs: 900000,
+    // How long after a bootstrap that failed an explorer that has scanned blocks tries it
+    // again, reading block by block meanwhile: doubled at each failure, up to the limit.
+    explorerBootstrapRetryMs: 30000,
+    explorerBootstrapRetryMaxMs: 1800000,
     explorerDeepRestoreBlocks: 100,
     syncTimeoutMs: 120000,
     hashSyncMaxRetries: 3,

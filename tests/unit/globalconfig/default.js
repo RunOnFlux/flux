@@ -444,6 +444,8 @@ module.exports = {
     daemonInfoIntervalMs: 30000,
     explorerPollIntervalMs: 5000,
     explorerRecoveryRetryMs: 900000,
+    explorerBootstrapRetryMs: 30000,
+    explorerBootstrapRetryMaxMs: 1800000,
     explorerDeepRestoreBlocks: 100,
     syncTimeoutMs: 120000,
     hashSyncMaxRetries: 3,

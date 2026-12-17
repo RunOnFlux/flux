@@ -38,6 +38,7 @@ describe('explorerService tests', () => {
   beforeEach(() => {
     explorerService.resetBlockCadenceForTests();
     explorerService.forgetScannedBlockForTests();
+    explorerService.forgetBootstrapRetryForTests();
   });
 
   before(requireMongo);
@@ -1644,6 +1645,51 @@ describe('explorerService tests', () => {
       sinon.assert.notCalled(rebuildStub);
     });
 
+    it('bootstraps from the block after its scanned height when it is further behind than the record\'s blocks, and starts the record again', async () => {
+      findInDatabaseStub.returns({ generalScannedHeight: 1000000 });
+      dropCollectionStub.resolves(true);
+      sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+      sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+      const collectionFake = sinon.fake.returns({
+        createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+        find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+      });
+      fakeDatabase(sinon.fake.returns({ collection: collectionFake }));
+      getBlockCountStub.returns({ status: 'success', data: 2000000 });
+      const executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: [] });
+      sinon.stub(daemonServiceUtils, 'executeBatchCall').resolves({ status: 'success', data: [] });
+      const dropStub = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
+
+      const step = await runStep(Step.init(false, false));
+
+      const bootstrapHeight = 2000000 - fluxnodeAddressRecord.RECORD_BLOCKS;
+      const asked = executeCallStub.getCalls().filter((call) => call.args[0] === 'getaddressdeltas').map((call) => call.args[1][0]);
+      expect(asked.length, 'the address index was not asked').to.be.greaterThan(0);
+      asked.forEach(({ start, end }) => expect([start, end]).to.deep.equal([1000001, bootstrapHeight]));
+      sinon.assert.calledOnce(dropStub);
+      expect(step).to.deep.equal({ next: Step.block(bootstrapHeight + 1), waitMs: 0 });
+    });
+
+    it('scans block by block an explorer within the record\'s blocks of the tip', async () => {
+      const scanned = 2000000 - fluxnodeAddressRecord.RECORD_BLOCKS;
+      findInDatabaseStub.returns({ generalScannedHeight: scanned });
+      sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+      sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+      fakeDatabase(sinon.fake.returns({
+        collection: sinon.fake.returns({
+          createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+          find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+        }),
+      }));
+      getBlockCountStub.returns({ status: 'success', data: 2000000 });
+      const executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall').resolves({ status: 'success', data: [] });
+
+      const step = await runStep(Step.init(false, false));
+
+      sinon.assert.neverCalledWith(executeCallStub, 'getaddressdeltas');
+      expect(step.next).to.deep.equal(Step.block(scanned + 1));
+    });
+
     it('scans from epochstart a chain too short to bootstrap below the record\'s blocks', async () => {
       findInDatabaseStub.returns({ generalScannedHeight: 0 });
       dropCollectionStub.resolves(true);
@@ -1832,6 +1878,160 @@ describe('explorerService tests', () => {
       sinon.assert.callCount(executeCallStub.withArgs('getaddressdeltas'), 10);
       sinon.assert.calledWithMatch(logInfoSpy, 'Explorer has scanned nothing, bootstrapping again in 60s');
       sinon.assert.notCalled(daemonServiceBlockchainRpcs.getBlock);
+    });
+
+    describe('a bootstrap that fails on an explorer that has scanned blocks', () => {
+      const SCANNED = 1000000;
+      const TIP = 2000000;
+      let clock;
+      let executeCallStub;
+      let getBlockHashStub;
+      let published;
+
+      const scannedAt = (height) => findInDatabaseStub.returns({ generalScannedHeight: height });
+      const fluxdAnswers = (answers) => executeCallStub.resolves(answers
+        ? { status: 'success', data: [] }
+        : { status: 'error', data: { message: 'RPC unavailable' } });
+      const bootstrap = () => runStep(Step.init(false, false));
+      const block = (height) => {
+        daemonServiceBlockchainRpcs.getBlock.returns({
+          status: 'success', data: { tx: [], height, hash: `h${height}`, previousblockhash: `h${height - 1}`, confirmations: TIP - height + 1, time: 1700000000 },
+        });
+        return runStep(Step.block(height));
+      };
+      const retries = () => published.withArgs('explorer:bootstrapFailed').args.map(([, { retryMs }]) => retryMs);
+
+      beforeEach(() => {
+        clock = sinon.useFakeTimers({ toFake: ['performance'] });
+        sinon.stub(dbHelper, 'findInDatabase').resolves([]);
+        sinon.stub(dbHelper, 'countInDatabase').resolves(1);
+        sinon.stub(dbHelper, 'updateInDatabase').resolves(true);
+        sinon.stub(dbHelper, 'removeDocumentsFromCollection').resolves(true);
+        sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
+        sinon.stub(fluxnodeAddressRecord, 'resumeAt');
+        sinon.stub(fluxnodeAddressRecord, 'recordBlock').resolves();
+        sinon.stub(serviceHelper, 'delay').resolves();
+        published = sinon.spy(fluxEventBus, 'publish');
+        fakeDatabase(sinon.fake.returns({
+          collection: sinon.fake.returns({
+            createIndex: sinon.fake.resolves(true), updateMany: sinon.fake.resolves({ modifiedCount: 0 }), indexes: sinon.fake.resolves([]), deleteMany: sinon.fake.resolves({ deletedCount: 0 }),
+            find: sinon.fake.returns({ toArray: sinon.fake.resolves([]) }),
+          }),
+        }));
+        getBlockCountStub.returns({ status: 'success', data: TIP });
+        executeCallStub = sinon.stub(daemonServiceUtils, 'executeCall');
+        sinon.stub(daemonServiceUtils, 'executeBatchCall').resolves({ status: 'success', data: [] });
+        getBlockHashStub = sinon.stub(daemonServiceBlockchainRpcs, 'getBlockHash').callsFake(async ({ params }) => ({ status: 'success', data: `h${params.index}` }));
+        fluxdAnswers(false);
+        scannedAt(SCANNED);
+      });
+
+      afterEach(() => clock.restore());
+
+      it('reads on at once from the block after its scanned height, restoring nothing', async () => {
+        expect(await bootstrap()).to.deep.equal({ next: Step.block(SCANNED + 1), waitMs: 0 });
+
+        sinon.assert.notCalled(dbHelper.removeDocumentsFromCollection);
+        sinon.assert.neverCalledWithMatch(dbHelper.updateOneInDatabase, sinon.match.object, 'scannedheight');
+        sinon.assert.calledWithMatch(published, 'explorer:bootstrapFailed', { scannedHeight: SCANNED, retryMs: 30000 });
+      });
+
+      it('is tried again at the first block that stores the scanned height once its wait is over', async () => {
+        await bootstrap();
+
+        clock.tick(29999);
+        expect((await block(SCANNED + 500)).next, 'before its wait is over').to.deep.equal(Step.block(SCANNED + 501));
+        clock.tick(1);
+        expect((await block(SCANNED + 501)).next, 'at a block that stores no height').to.deep.equal(Step.block(SCANNED + 502));
+        expect(await block(SCANNED + 1000)).to.deep.equal({ next: Step.init(false, false), waitMs: 0 });
+      });
+
+      it('goes on from the height the explorer has read to', async () => {
+        await bootstrap();
+        scannedAt(SCANNED + 1000);
+        fluxdAnswers(true);
+        executeCallStub.resetHistory();
+
+        const step = await bootstrap();
+
+        const bootstrapHeight = TIP - fluxnodeAddressRecord.RECORD_BLOCKS;
+        const asked = executeCallStub.args.filter(([rpc]) => rpc === 'getaddressdeltas').map(([, [{ start, end }]]) => [start, end]);
+        expect(asked.length, 'the address index was not asked').to.be.greaterThan(0);
+        asked.forEach((range) => expect(range).to.deep.equal([SCANNED + 1001, bootstrapHeight]));
+        expect(step).to.deep.equal({ next: Step.block(bootstrapHeight + 1), waitMs: 0 });
+        clock.tick(60 * 60 * 1000);
+        expect((await block(TIP - 500)).next, 'tried again after it succeeded').to.deep.equal(Step.block(TIP - 499));
+      });
+
+      it('waits twice as long after each failure, up to its limit', async () => {
+        for (let failure = 0; failure < 8; failure += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await bootstrap();
+        }
+
+        expect(retries()).to.deep.equal([30000, 60000, 120000, 240000, 480000, 960000, 1800000, 1800000]);
+      });
+
+      it('starts again from its first wait once a bootstrap has succeeded', async () => {
+        await bootstrap();
+        await bootstrap();
+        fluxdAnswers(true);
+        await bootstrap();
+        fluxdAnswers(false);
+        await bootstrap();
+
+        expect(retries()).to.deep.equal([30000, 60000, 30000]);
+      });
+
+      describe('and the last block it processed', () => {
+        const scannedBlock = (hash) => findInDatabaseStub.returns({ generalScannedHeight: SCANNED, generalScannedHash: hash });
+        const asksOfTheIndex = () => executeCallStub.args.filter(([rpc]) => rpc === 'getaddressdeltas').length;
+
+        beforeEach(() => fluxdAnswers(true));
+
+        it('is on the chain: it catches up, restoring nothing', async () => {
+          scannedBlock(`h${SCANNED}`);
+
+          const step = await bootstrap();
+
+          expect(step.next).to.deep.equal(Step.block(TIP - fluxnodeAddressRecord.RECORD_BLOCKS + 1));
+          sinon.assert.neverCalledWithMatch(published, 'explorer:reorganised');
+        });
+
+        it('was replaced: it restores to the fork before it asks the index for anything', async () => {
+          scannedBlock('stale');
+          sinon.stub(fluxnodeAddressRecord, 'restoreToHeight').resolves();
+          sinon.stub(daemonServiceBlockchainRpcs, 'getBlockHeader').resolves({ status: 'success', data: { previousblockhash: `h${SCANNED - 1}` } });
+
+          expect(await bootstrap()).to.deep.equal({ next: Step.init(false, false), waitMs: 0 });
+
+          sinon.assert.calledWithMatch(published, 'explorer:reorganised', { parentHeight: SCANNED, restoredTo: SCANNED - 1, forkFound: true });
+          expect(asksOfTheIndex()).to.equal(0);
+          sinon.assert.notCalled(fluxnodeAddressRecord.clear);
+        });
+
+        it('cannot be asked about: it reads on block by block and tries again later', async () => {
+          scannedBlock('stale');
+          getBlockHashStub.resolves({ status: 'error', data: { message: 'RPC unavailable' } });
+
+          expect(await bootstrap()).to.deep.equal({ next: Step.block(SCANNED + 1), waitMs: 0 });
+
+          expect(asksOfTheIndex()).to.equal(0);
+          expect(retries()).to.deep.equal([30000]);
+        });
+      });
+
+      it('is not tried again by an explorer that has read to within the record\'s blocks of the tip', async () => {
+        await bootstrap();
+        clock.tick(30000);
+        scannedAt(TIP - 500);
+        executeCallStub.resetHistory();
+
+        expect((await bootstrap()).next).to.deep.equal(Step.block(TIP - 499));
+        sinon.assert.neverCalledWith(executeCallStub, 'getaddressdeltas');
+        clock.tick(60 * 60 * 1000);
+        expect((await block(TIP - 500)).next).to.deep.equal(Step.block(TIP - 499));
+      });
     });
 
     describe('the recovery when fluxd fails', () => {
@@ -2473,6 +2673,43 @@ describe('explorerService tests', () => {
       await explorerService.bootstrapAppHashes(2579000);
       const batchCalls = executeBatchCallStub.getCall(0).args[0];
       expect(batchCalls).to.have.length(2);
+    });
+
+    describe('from above epochstart', () => {
+      const from = 1000001;
+      let findOneStub;
+      let replaceOneStub;
+
+      beforeEach(() => {
+        findOneStub = sinon.stub(dbHelper, 'findOneInDatabase').resolves(null);
+        replaceOneStub = sinon.stub(dbHelper, 'replaceOneInDatabase').resolves();
+      });
+
+      it('asks the address index for the payments and soft forks from that height only', async () => {
+        stubPayments([]);
+
+        await explorerService.bootstrapAppHashes(2579000, from);
+
+        const asked = executeCallStub.getCalls().filter((call) => call.args[0] === 'getaddressdeltas').map((call) => call.args[1][0]);
+        expect(asked.map(({ start, end }) => [start, end])).to.deep.equal([[from, 2579000], [from, 2579000]]);
+      });
+
+      it('records each payment as a scanned block does, a payment the node already holds standing', async () => {
+        stubPayments([{ txid: 'held', height: 1500000, txIndex: 1 }, { txid: 'new', height: 1500001, txIndex: 2 }]);
+        stubTransactions([
+          makeRpcTx('held', 1500000, config.fluxapps.address, 500000000, hashHex1),
+          makeRpcTx('new', 1500001, config.fluxapps.address, 500000000, hashHex2),
+        ]);
+        const heldHash = Buffer.from(hashHex1, 'hex').toString();
+        findOneStub.callsFake(async (_db, _collection, { hash }) => (hash === heldHash ? { txid: 'earlier', height: 900000 } : null));
+
+        await explorerService.bootstrapAppHashes(2579000, from);
+
+        sinon.assert.notCalled(insertManyStub);
+        expect(replaceOneStub.getCalls().map((call) => [call.args[3].txid, call.args[3].txIndex])).to.deep.equal([['new', 2]]);
+        const scanned = updateOneStub.getCalls().find((call) => call.args[1] === config.database.daemon.collections.scannedHeight);
+        expect(scanned.args[3].$set.generalScannedHeight).to.equal(2579000);
+      });
     });
 
     it('should insert in chunks when exceeding threshold', async () => {

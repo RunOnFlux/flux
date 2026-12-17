@@ -65,19 +65,13 @@ function waitForConfirmationStatus() {
   return confirmationStatusGate.wait();
 }
 
-function onConfirmationChange(callback) {
-  confirmationListeners.push(callback);
+/** @returns {boolean} Whether this node knows if the chain confirms it. */
+function isConfirmationStatusKnown() {
+  return confirmationStatusGate.ready;
 }
 
-/**
- * Resolves once fluxd reports this node not confirmed, at once where it has.
- * @returns {Promise<void>}
- */
-function whenNotConfirmed() {
-  if (daemonConfirmed === false) return Promise.resolve();
-  return new Promise((resolve) => {
-    onConfirmationChange((confirmed) => { if (!confirmed) resolve(); });
-  });
+function onConfirmationChange(callback) {
+  confirmationListeners.push(callback);
 }
 
 
@@ -276,8 +270,8 @@ module.exports = {
   canSendMessages,
   waitForConfirmed,
   waitForConfirmationStatus,
+  isConfirmationStatusKnown,
   onConfirmationChange,
-  whenNotConfirmed,
   onDaemonStale,
   onNodeExpired,
   onMessageCapabilityChange,
