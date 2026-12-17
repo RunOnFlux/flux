@@ -7,6 +7,10 @@
 // `config.fluxapps.appTurns`. A holder goes down only once a neighbour has taken its "down"
 // entry: a holder no neighbour hears goes nowhere.
 //
+// An app whose description carries `quorum:true` keeps a quorum among its holders: never more
+// than a minority of them down at once, counting those stuck down and those gone silent while
+// still listed. Any other app's holders are held by the budget alone.
+//
 // A holder is up again once its operation has ended. An app whose description carries
 // `waitHealthy:true` asks for more: up once every component runs and every one whose container declares
 // a Docker HEALTHCHECK reports healthy, so "up" means it serves again. Until then its "down"
@@ -66,9 +70,40 @@ async function takesTurns(appName) {
 }
 
 /**
+ * Whether an app's description carries `<key>:true` (`=` for `:`, spaces around it, and any case
+ * of the key read the same).
+ * @param {object} spec
+ * @param {string} key
+ * @returns {boolean}
+ */
+function asksFor(spec, key) {
+  return typeof spec?.description === 'string' && new RegExp(`\\b${key}\\s*[:=]\\s*true\\b`, 'i').test(spec.description);
+}
+
+/**
+ * Whether an app asks that a holder be up only once its components pass their health checks:
+ * `waitHealthy:true` in its description.
+ * @param {object} spec
+ * @returns {boolean}
+ */
+function waitsHealthy(spec) {
+  return asksFor(spec, 'waitHealthy');
+}
+
+/**
+ * Whether an app's holders keep a quorum, so never more than a minority of them may be down, the
+ * stuck and the dead included (downRules.capOf): `quorum:true` in its description.
+ * @param {object} spec
+ * @returns {boolean}
+ */
+function keepsQuorum(spec) {
+  return asksFor(spec, 'quorum');
+}
+
+/**
  * An app's schedule, from its specification in force.
  * @param {string} appName
- * @returns {Promise<{groups: number, instances: number, specHash: (string|null), timing: object}|null>} Null when the app has no
+ * @returns {Promise<{groups: number, instances: number, quorum: boolean, specHash: (string|null), timing: object}|null>} Null when the app has no
  *   specification in force this node can read.
  */
 async function scheduleOf(appName) {
@@ -80,6 +115,7 @@ async function scheduleOf(appName) {
   return {
     groups: groupSchedule.groupCount(spec.instances ?? 1, { sharePercent: turns.sharePercent, synced }),
     instances: spec.instances ?? 1,
+    quorum: keepsQuorum(spec),
     specHash: spec.hash ?? null,
     timing: {
       turnMs: groupSchedule.turnMs(components, turns),
@@ -123,7 +159,7 @@ async function decide(appName, op, operation, now = Date.now()) {
     timing,
     budget: config.fluxapps.appTurns.budget,
     stopAt: config.fluxapps.appTurns.stopAt,
-    cap: downRules.capOf(schedule.instances),
+    cap: schedule.quorum ? downRules.capOf(schedule.instances) : Infinity,
   });
   // Refused before its turn's late-start point, a holder asks again at it: by then whatever the
   // turn before took down has had time to come back.
@@ -156,16 +192,6 @@ async function goingDown(appName, op, operation) {
  */
 async function announceShrink(appName, operation) {
   return neighbourMesh.publish(appName, { state: 'announced', op: 'shrink', operation });
-}
-
-/**
- * Whether an app asks that a holder be up only once its components pass their health checks:
- * `waitHealthy:true` in its description (`=` for `:`, and spaces around it, read the same).
- * @param {object} spec
- * @returns {boolean}
- */
-function waitsHealthy(spec) {
-  return typeof spec?.description === 'string' && /\bwaitHealthy\s*[:=]\s*true\b/i.test(spec.description);
 }
 
 /**
@@ -233,6 +259,7 @@ module.exports = {
   goingDown,
   announceShrink,
   waitsHealthy,
+  keepsQuorum,
   backUp,
   componentChanged,
 };

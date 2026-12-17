@@ -7,7 +7,7 @@
  * The fleet is that network: every node reports appNeighboursFrom and the floor is raised to
  * it (`release`). Four holders of a one-component app make four groups of one by the product's
  * rule (10% of the instances, at least one, in runs along the ring), which the suite reads from
- * the same rule: what may be down at once is one holder (the budget is 1, the cap 1). A turn is a 30 s slot and a 15 s quiet part, 45 s; four groups take
+ * the same rule: what may be down at once is one holder (the budget is 1). A turn is a 30 s slot and a 15 s quiet part, 45 s; four groups take
  * 3 min a cycle, so every holder has had its turn within two cycles of being ready. Whether each
  * holder runs the app is sampled every 500 ms throughout.
  *

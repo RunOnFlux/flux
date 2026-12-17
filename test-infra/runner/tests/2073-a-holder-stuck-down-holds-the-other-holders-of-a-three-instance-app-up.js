@@ -1,7 +1,7 @@
 // weight: heavy
 /*
- * At most a minority of an app's holders are down at once, and a holder stuck down counts: of a
- * three-instance app's holders, while one is stuck down for an update the other two keep the app
+ * At most a minority of a quorum app's holders are down at once, and a holder stuck down counts:
+ * of a three-instance app's holders whose description carries `quorum:true`, while one is stuck down for an update the other two keep the app
  * running, and they update once it is back.
  *
  * The fleet is the network whose floor is the release that brings app neighbours (`release`),
@@ -60,7 +60,7 @@ describe('a holder stuck down holds the other holders of a three-instance app up
     });
     await bootAndPeer(env);
     app = await installForRollout(env, {
-      appName, holders: HOLDERS, compose: [rolloutComponent(appName, 'v1')], tags: ['v1', 'v2'],
+      appName, holders: HOLDERS, compose: [rolloutComponent(appName, 'v1')], tags: ['v1', 'v2'], description: 'a quorum app, quorum:true',
     });
   });
 
