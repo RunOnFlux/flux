@@ -95,6 +95,14 @@ describe('analytics service', () => {
     expect(batch.events.map((e) => [e.zelid, e.apiEndpoint])).to.deep.equal([['1GrantCaller', '/apps/appstart/web']]);
   });
 
+  it('reports a call\'s path and none of its query string', async () => {
+    await request({ sessionCaller: new SessionCaller({ fluxid: '1GrantCaller', team: false }), url: '/apps/download/web?flux-grant=GRANTLINE&flux-sig=REQUESTSIG' });
+    await analytics.flushEvents();
+
+    const [batch] = await posted();
+    expect(batch.events.map((e) => e.apiEndpoint)).to.deep.equal(['/apps/download/web']);
+  });
+
   it('sends no caller credential to the audit service', async () => {
     await request({ zelidauth: legacyLogin, admittedAs: 'user' });
     await analytics.flushEvents();

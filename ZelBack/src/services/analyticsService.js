@@ -9,6 +9,7 @@ const generalService = require('./generalService');
 const { getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
 const { Privilege, authOf } = require('./utils/privileges');
 const { isSessionCaller, callerFluxId } = require('./sessionGrants/sessionCaller');
+const { pathOf } = require('./utils/requestPath');
 
 /**
  * Audit events, reported by this node to the audit service (config.analytics.url).
@@ -231,7 +232,7 @@ function analyticsMiddleware(req, res, next) {
 
       const event = {
         zelid,
-        apiEndpoint: req.originalUrl || req.url,
+        apiEndpoint: pathOf(req),
         httpMethod: req.method,
         responseCode: res.statusCode,
         responseStatus: res.statusCode < 400 ? 'success' : 'error',
