@@ -1,6 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
+const appsRuntimeStateModule = require('../../ZelBack/src/services/appManagement/appsRuntimeState');
 const { resetGlobalState } = require('./fixtures/globalState');
 
 // A test run is its own unit (appTestRun.test.js); no installer test runs one, which
@@ -39,11 +40,11 @@ const makeDockerServiceStub = (overrides = {}) => ({
 });
 
 describe('appInstaller tests', () => {
-  // The placement record is its own module with its own tests; here it is the
-  // seam an install writes through. Fresh per test.
-  let appPlacementsStub;
+  // The app's runtime document is its own module with its own tests; here its
+  // placement time is the seam an install writes through. Fresh per test.
+  let appRuntimeStub;
   beforeEach(() => {
-    appPlacementsStub = { recordPlacement: sinon.stub().resolves() };
+    appRuntimeStub = { ...appsRuntimeStateModule, recordPlacement: sinon.stub().resolves() };
   });
 
   let appInstaller;
@@ -131,7 +132,7 @@ describe('appInstaller tests', () => {
       checkAppStaticIpRequirements: sinon.stub(),
       dataCenterShortfall: sinon.stub().resolves(null),
       checkAppNodesRequirements: sinon.stub().resolves(),
-      appGeolocationVerdict: sinon.stub().resolves({ verdict: GeoVerdict.PASS, source: null, reason: null }),
+      geolocationAdmits: sinon.stub().resolves({ verdict: GeoVerdict.PASS, source: null, reason: null }),
       GeoVerdict,
     };
 
@@ -160,7 +161,7 @@ describe('appInstaller tests', () => {
     baseStubs = {
       './appSwapPoolService': swapPoolStub,
       './appTestRun': testRunStub(),
-      '../appManagement/appPlacements': appPlacementsStub,
+      '../appManagement/appsRuntimeState': appRuntimeStub,
       config: configStub,
       '../messageHelper': messageHelperStub,
       '../dbHelper': dbHelperStub,
@@ -606,7 +607,7 @@ describe('appInstaller tests', () => {
       expect(hwRequirementsStub.checkAppStaticIpRequirements.calledWith(appSpecs)).to.be.true;
       expect(hwRequirementsStub.dataCenterShortfall.calledWith(appSpecs)).to.be.true;
       expect(hwRequirementsStub.checkAppNodesRequirements.calledWith(appSpecs)).to.be.true;
-      expect(hwRequirementsStub.appGeolocationVerdict.calledWith(appSpecs)).to.be.true;
+      expect(hwRequirementsStub.geolocationAdmits.calledWith(appSpecs)).to.be.true;
     });
 
     it('refuses an app asking for a data centre on a node the give-up pass would hand it back from', async () => {
@@ -618,7 +619,7 @@ describe('appInstaller tests', () => {
     });
 
     it('refuses with the verdict reason when the geolocation verdict is FAIL', async () => {
-      hwRequirementsStub.appGeolocationVerdict.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
+      hwRequirementsStub.geolocationAdmits.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
 
       const refused = await appInstaller.checkAppRequirements({ name: 'testapp' }).then(() => null, (error) => error);
 
@@ -626,7 +627,7 @@ describe('appInstaller tests', () => {
     });
 
     it('refuses when the geolocation verdict is UNKNOWN', async () => {
-      hwRequirementsStub.appGeolocationVerdict.resolves({ verdict: GeoVerdict.UNKNOWN, source: null, reason: 'unproven' });
+      hwRequirementsStub.geolocationAdmits.resolves({ verdict: GeoVerdict.UNKNOWN, source: null, reason: 'unproven' });
 
       const refused = await appInstaller.checkAppRequirements({ name: 'testapp' }).then(() => null, (error) => error);
 
@@ -634,10 +635,10 @@ describe('appInstaller tests', () => {
     });
 
     it('does not read the geolocation verdict when geolocation is skipped', async () => {
-      hwRequirementsStub.appGeolocationVerdict.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
+      hwRequirementsStub.geolocationAdmits.resolves({ verdict: GeoVerdict.FAIL, source: GeoSource.TABLE, reason: 'not here' });
 
       expect(await appInstaller.checkAppRequirements({ name: 'testapp' }, true)).to.be.true;
-      expect(hwRequirementsStub.appGeolocationVerdict.called).to.be.false;
+      expect(hwRequirementsStub.geolocationAdmits.called).to.be.false;
     });
 
     it('should propagate hardware requirement errors', async () => {
@@ -1039,7 +1040,7 @@ describe('appInstaller tests', () => {
 
       const appInstallerForArchTest = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStub,
@@ -1152,7 +1153,7 @@ describe('appInstaller tests', () => {
 
       const appInstallerForArchTest = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStub,
@@ -1361,7 +1362,7 @@ describe('appInstaller tests', () => {
     it('should return false if node tier does not return anything', async () => {
       const appInstallerWithNodeTier = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStub,
@@ -1472,7 +1473,7 @@ describe('appInstaller tests', () => {
     // so a guard that stops matching lands on FAILED rather than running on into the install.
     const installerReachingTheAlreadyInstalledGuard = () => proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
       './appTestRun': testRunStub(),
-      '../appManagement/appPlacements': appPlacementsStub,
+      '../appManagement/appsRuntimeState': appRuntimeStub,
       config: configStub,
       '../messageHelper': messageHelperStub,
       '../dbHelper': {
@@ -1563,7 +1564,7 @@ describe('appInstaller tests', () => {
 
       return proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStubLocal,
@@ -1902,7 +1903,7 @@ describe('appInstaller tests', () => {
 
         await appInstallerWithDb.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() }, true);
 
-        sinon.assert.calledOnceWithExactly(appPlacementsStub.recordPlacement, 'testapp');
+        sinon.assert.calledOnceWithExactly(appRuntimeStub.recordPlacement, 'testapp');
       });
 
       it('is not written when the install gave up before the app\'s row', async () => {
@@ -1910,7 +1911,7 @@ describe('appInstaller tests', () => {
 
         await appInstallerWithDb.registerAppLocally(appSpec, false, { write: sinon.stub(), end: sinon.stub() }, true);
 
-        sinon.assert.notCalled(appPlacementsStub.recordPlacement);
+        sinon.assert.notCalled(appRuntimeStub.recordPlacement);
       });
     });
 
@@ -1932,7 +1933,7 @@ describe('appInstaller tests', () => {
 
       return proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         config: configStub,
         '../messageHelper': messageHelperStub,
         '../dbHelper': dbHelperStubSuccess,
@@ -2087,7 +2088,7 @@ describe('appInstaller tests', () => {
         await buildSucceedingInstaller(dockerService).registerAppLocally(appSpec, false, null, true, { onRecorded });
 
         sinon.assert.calledOnce(onRecorded);
-        expect(onRecorded.calledAfter(appPlacementsStub.recordPlacement), 'told before the placement was written').to.equal(true);
+        expect(onRecorded.calledAfter(appRuntimeStub.recordPlacement), 'told before the placement was written').to.equal(true);
         sinon.assert.called(dockerService.appDockerCreate);
         expect(onRecorded.calledBefore(dockerService.appDockerCreate), 'told only after a container was made').to.equal(true);
       });
@@ -2279,7 +2280,7 @@ describe('appInstaller tests', () => {
       appInstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         '../upnpd': upnpdStub,
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         '../fluxNetworkHelper': firewallStub,
         '../upnpService': upnpStub,
         '../portReconciler': reconcilerStub,
@@ -2378,7 +2379,7 @@ describe('appInstaller tests', () => {
       egressRulesStub = sinon.stub().resolves(true);
       appInstallerNet = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
         './appTestRun': testRunStub(),
-        '../appManagement/appPlacements': appPlacementsStub,
+        '../appManagement/appsRuntimeState': appRuntimeStub,
         '../serviceHelper': { ensureString: sinon.stub().returnsArg(0) },
         '../dockerService': dockerServiceStub,
         '../fluxNetworkHelper': { applyContainerEgressRules: egressRulesStub },

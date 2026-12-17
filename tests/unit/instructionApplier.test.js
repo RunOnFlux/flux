@@ -7,7 +7,6 @@ const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsR
 const appInstructionStore = require('../../ZelBack/src/services/appInstructions/appInstructionStore');
 const appliedInstructions = require('../../ZelBack/src/services/appInstructions/appliedInstructions');
 const appInstructions = require('../../ZelBack/src/services/appInstructions/appInstructions');
-const appPlacements = require('../../ZelBack/src/services/appManagement/appPlacements');
 const advancedWorkflows = require('../../ZelBack/src/services/appLifecycle/advancedWorkflows');
 const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
@@ -137,7 +136,7 @@ describe('instructionApplier', () => {
 
     beforeEach(() => {
       done = { app: {}, components: {} };
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appsRuntimeState, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
       sinon.stub(appliedInstructions, 'appliedFor').callsFake(async () => done);
       sinon.stub(appController, 'restartUnlessStopped').resolves({});
     });
@@ -155,7 +154,7 @@ describe('instructionApplier', () => {
 
     it('restarts and bounces at once, without waiting for the nodes before it', async () => {
       const now = Date.now();
-      appPlacements.placementsOf.resolves(new Map([['MyApp', new Date(now - 60000)]]));
+      appsRuntimeState.placementsOf.resolves(new Map([['MyApp', new Date(now - 60000)]]));
       sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('10.0.0.2:16127');
       sinon.stub(registryManager, 'appLocation').resolves([{ ip: '10.0.0.1:16127' }, { ip: '10.0.0.2:16127' }]);
       record.app.restart = slot('restart', now - 1000);
@@ -182,7 +181,7 @@ describe('instructionApplier', () => {
     });
 
     it('does nothing for an app this node has no record of taking', async () => {
-      appPlacements.placementsOf.resolves(new Map());
+      appsRuntimeState.placementsOf.resolves(new Map());
       record.app.bounce = slot('bounce', 2000);
       expect(await instructionApplier.applyOneOffs('MyApp')).to.deep.equal({ applied: 0, retryAt: null });
       sinon.assert.notCalled(appliedInstructions.markApplied);
@@ -242,7 +241,7 @@ describe('instructionApplier', () => {
 
   describe('applyOneOffs, a redeploy or reinstall', () => {
     beforeEach(() => {
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appsRuntimeState, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
       sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
       ['softRedeploy', 'hardRedeploy', 'softRedeployComponent', 'hardRedeployComponent']
         .forEach((fn) => sinon.stub(advancedWorkflows, fn).resolves(true));
@@ -301,7 +300,7 @@ describe('instructionApplier', () => {
     let takesTurns;
 
     beforeEach(() => {
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appsRuntimeState, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
       sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
       ['softRedeploy', 'hardRedeploy', 'softRedeployComponent', 'hardRedeployComponent']
         .forEach((fn) => sinon.stub(advancedWorkflows, fn).resolves(true));
@@ -357,7 +356,7 @@ describe('instructionApplier', () => {
     const BEFORE = NOW - 120000;
 
     beforeEach(() => {
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(PLACED)]]));
+      sinon.stub(appsRuntimeState, 'placementsOf').resolves(new Map([['MyApp', new Date(PLACED)]]));
       sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
       sinon.stub(appUninstaller, 'removeHere').resolves(RemovalOutcome.REMOVED);
       // Second in address order, with the node before it not reporting: a remove that
@@ -435,7 +434,7 @@ describe('instructionApplier', () => {
 
     beforeEach(() => {
       clock = sinon.useFakeTimers({ now: 1796126400000, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      sinon.stub(appPlacements, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
+      sinon.stub(appsRuntimeState, 'placementsOf').resolves(new Map([['MyApp', new Date(1000)]]));
       sinon.stub(appliedInstructions, 'appliedFor').resolves({ app: {}, components: {} });
       sinon.stub(appController, 'restartUnlessStopped').resolves({});
     });
