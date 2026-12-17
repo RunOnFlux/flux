@@ -2,11 +2,13 @@
 // on one clock for every operation that takes an app down (an update's switch, a redeploy, a
 // reinstall).
 //
-// A holder's group is sha256(app name | its collateral) mod the group count. The count comes from
-// the app's registered instances: groups of `sharePercent` of them, at least one holder each, and
-// one holder each when a component syncs its data between holders. Turn t runs from t x turnMs and
-// belongs to group t mod count. Every input is chain data or the clock, which every node reads the
-// same.
+// The groups are consecutive runs of the app's holders in ring order (neighbourRing), as even as
+// they can be: the holder at index i of n is in group floor(i x count / n), so group sizes differ
+// by at most one. A holder missing from the list takes the group its place on the ring falls in.
+// The count comes from the app's registered instances: groups of `sharePercent` of them, at least
+// one holder each, and one holder each when a component syncs its data between holders. Turn t
+// runs from t x turnMs and belongs to group t mod count. Holders that list the same holders place
+// every holder in the same group.
 //
 // A turn has an open part, where holders of its group decide, a late-start point, by which the
 // longest short operation of the turn before has had time to end, and a quiet part at its end, in
@@ -14,7 +16,7 @@
 //
 // Free of config so the harness computes groups and turns with this same rule.
 
-const crypto = require('crypto');
+const neighbourRing = require('./neighbourRing');
 
 /**
  * How many holders make a group.
@@ -39,15 +41,31 @@ function groupCount(instances, rule) {
 }
 
 /**
- * A holder's group.
+ * A holder's group: its place among the listed holders in ring order, cut into `count` runs.
  * @param {string} appName
- * @param {string} collateral The holder's collateral, `txhash:index`.
- * @param {number} count The app's group count.
- * @returns {number} 0 .. count - 1
+ * @param {string[]} ring The listed holders in ring order (neighbourRing.ringOf).
+ * @param {string} collateral Any holder, listed or not.
+ * @param {number} count The group count.
+ * @returns {number}
  */
-function groupOf(appName, collateral, count) {
-  const digest = crypto.createHash('sha256').update(`${appName}|${collateral}`).digest('hex');
-  return Number(BigInt(`0x${digest}`) % BigInt(count));
+function groupAt(appName, ring, collateral, count) {
+  if (!ring.length) return 0;
+  const listedAt = ring.indexOf(collateral);
+  const place = neighbourRing.placeOf(appName, collateral);
+  const index = listedAt >= 0 ? listedAt : ring.filter((other) => neighbourRing.placeOf(appName, other) < place).length;
+  return Math.min(count - 1, Math.floor((index * count) / ring.length));
+}
+
+/**
+ * Every listed holder's group.
+ * @param {string} appName
+ * @param {string[]} collaterals The listed holders.
+ * @param {number} count The group count.
+ * @returns {Map<string, number>} Collateral to group.
+ */
+function groupsOf(appName, collaterals, count) {
+  const ring = neighbourRing.ringOf(appName, collaterals);
+  return new Map(ring.map((collateral) => [collateral, groupAt(appName, ring, collateral, count)]));
 }
 
 /**
@@ -104,7 +122,8 @@ function latestTurnOf(atMs, group, count, length) {
 module.exports = {
   groupSize,
   groupCount,
-  groupOf,
+  groupAt,
+  groupsOf,
   turnMs,
   turnAt,
   latestTurnOf,

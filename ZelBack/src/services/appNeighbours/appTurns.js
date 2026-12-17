@@ -17,6 +17,7 @@ const appQueryService = require('../appQuery/appQueryService');
 const mountParser = require('../utils/mountParser');
 const { globalAppsInformation } = require('../utils/appConstants');
 const groupSchedule = require('./groupSchedule');
+const neighbourRing = require('./neighbourRing');
 const downRules = require('./downRules');
 const neighbourMesh = require('./neighbourMesh');
 
@@ -38,7 +39,7 @@ async function specInForce(appName) {
   const row = await dbHelper.findOneInDatabase(database, globalAppsInformation, { name: appName }, { projection: { _id: 0 } });
   if (!row) return null;
   const { readable: [spec] } = await appQueryService.decryptEnterpriseApps([row], { formatSpecs: false });
-  return spec ?? null;
+  return spec ? { ...spec, hash: row.hash } : null;
 }
 
 /**
@@ -57,7 +58,7 @@ async function takesTurns(appName) {
 /**
  * An app's schedule, from its specification in force.
  * @param {string} appName
- * @returns {Promise<{groups: number, timing: object}|null>} Null when the app has no
+ * @returns {Promise<{groups: number, instances: number, specHash: (string|null), timing: object}|null>} Null when the app has no
  *   specification in force this node can read.
  */
 async function scheduleOf(appName) {
@@ -68,6 +69,8 @@ async function scheduleOf(appName) {
   const synced = mountParser.syncedComponentIdentifiers(spec).length > 0;
   return {
     groups: groupSchedule.groupCount(spec.instances ?? 1, { sharePercent: turns.sharePercent, synced }),
+    instances: spec.instances ?? 1,
+    specHash: spec.hash ?? null,
     timing: {
       turnMs: groupSchedule.turnMs(components, turns),
       lateMs: components * turns.switchMsPerComponent,
@@ -84,31 +87,40 @@ async function scheduleOf(appName) {
  * @param {string} operation An update's hash or an instruction's key.
  * @param {number} [now]
  * @returns {Promise<{go: boolean, why: string, askAt: (number|null)}>} `askAt` the start of this
- *   holder's group's next turn (its late-start point for a shrink), null when it cannot be told.
+ *   holder's group's turn's late-start point when that is still ahead, otherwise its next turn's
+ *   (its start for a short operation), null when it cannot be told.
  */
 async function decide(appName, op, operation, now = Date.now()) {
-  const [own, schedule] = await Promise.all([neighbourMesh.ownHolder(), scheduleOf(appName)]);
+  const [own, schedule, holders] = await Promise.all([neighbourMesh.ownHolder(), scheduleOf(appName), neighbourMesh.holdersOf(appName)]);
   if (!own || !schedule) return { go: false, why: 'this node or the app\'s schedule is unknown', askAt: null };
   const { groups, timing } = schedule;
-  const group = groupSchedule.groupOf(appName, own.collateral, groups);
-  const entries = neighbourMesh.entriesOf(appName).map((entry) => ({ ...entry, group: groupSchedule.groupOf(appName, entry.holder, groups) }));
+  const listed = new Set(holders.map((holder) => holder.collateral));
+  const ring = neighbourRing.ringOf(appName, [...listed, own.collateral]);
+  const groupOf = (collateral) => groupSchedule.groupAt(appName, ring, collateral, groups);
+  const group = groupOf(own.collateral);
   const decision = downRules.mayGoDown({
     appName,
     own: own.collateral,
     group,
+    groupSize: ring.filter((collateral) => groupOf(collateral) === group).length,
     groups,
     op,
     operation,
-    entries,
+    entries: neighbourMesh.entriesOf(appName).map((entry) => ({ ...entry, group: groupOf(entry.holder) })),
+    listed,
+    specHash: schedule.specHash,
     now,
     timing,
     budget: config.fluxapps.appTurns.budget,
     stopAt: config.fluxapps.appTurns.stopAt,
+    cap: downRules.capOf(schedule.instances),
   });
+  // Refused before its turn's late-start point, a holder asks again at it: by then whatever the
+  // turn before took down has had time to come back.
   const latest = groupSchedule.latestTurnOf(now, group, groups, timing.turnMs);
   const next = latest + groups * timing.turnMs;
-  if (op !== 'shrink') return { ...decision, askAt: next };
-  return { ...decision, askAt: now < latest + timing.lateMs ? latest + timing.lateMs : next + timing.lateMs };
+  if (now < latest + timing.lateMs) return { ...decision, askAt: latest + timing.lateMs };
+  return { ...decision, askAt: op === 'shrink' ? next + timing.lateMs : next };
 }
 
 /**

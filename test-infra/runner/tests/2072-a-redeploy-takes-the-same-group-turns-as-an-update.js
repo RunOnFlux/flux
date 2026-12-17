@@ -5,8 +5,8 @@
  * never more holders down at once than one group.
  *
  * The fleet is that network (`release`), with the session log started so owners' instructions are
- * taken. Three holders of a one-component app make three groups of one by the product's rule, unless
- * two collaterals hash to one group, which the suite reads from the same rule. A turn is 45 s;
+ * taken. Three holders of a one-component app make three groups of one by the product's rule, which
+ * the suite reads from the same rule. A turn is 45 s;
  * three groups take 135 s a cycle. Whether each holder runs the app is sampled every 500 ms from the
  * instruction to the last holder carrying it out.
  */

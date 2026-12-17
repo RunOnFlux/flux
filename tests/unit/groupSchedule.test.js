@@ -1,6 +1,6 @@
 const chai = require('chai');
-const crypto = require('crypto');
 const groupSchedule = require('../../ZelBack/src/services/appNeighbours/groupSchedule');
+const neighbourRing = require('../../ZelBack/src/services/appNeighbours/neighbourRing');
 
 const { expect } = chai;
 
@@ -34,16 +34,40 @@ describe('groupSchedule tests', () => {
     });
   });
 
-  describe('groupOf', () => {
-    it('is sha256 of the app name and the collateral, mod the count', () => {
-      const collateral = `${'cd'.repeat(32)}:1`;
-      const digest = crypto.createHash('sha256').update(`app|${collateral}`).digest('hex');
-      expect(groupSchedule.groupOf('app', collateral, 7)).to.equal(Number(BigInt(`0x${digest}`) % 7n));
+  describe('groupsOf and groupAt', () => {
+    const holders = (n) => Array.from({ length: n }, (unused, i) => `${'ef'.repeat(32)}:${i}`);
+
+    it('cuts the ring into runs whose sizes differ by at most one', () => {
+      const listed = holders(23);
+      const groups = groupSchedule.groupsOf('app', listed, 5);
+      const ring = neighbourRing.ringOf('app', listed);
+      expect(ring.map((c) => groups.get(c))).to.deep.equal([...ring.map((c) => groups.get(c))].sort((a, b) => a - b));
+      const sizes = [0, 1, 2, 3, 4].map((g) => ring.filter((c) => groups.get(c) === g).length);
+      expect(sizes).to.deep.equal([5, 5, 4, 5, 4]);
     });
 
-    it('spreads holders over every group', () => {
-      const groups = new Set(Array.from({ length: 200 }, (unused, i) => groupSchedule.groupOf('app', `${'ef'.repeat(32)}:${i}`, 10)));
-      expect([...groups].sort((a, b) => a - b)).to.deep.equal([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    it('gives three holders in three groups one each', () => {
+      const groups = groupSchedule.groupsOf('app', holders(3), 3);
+      expect([...groups.values()].sort()).to.deep.equal([0, 1, 2]);
+    });
+
+    it('leaves groups empty when there are fewer holders than groups', () => {
+      const groups = groupSchedule.groupsOf('app', holders(2), 4);
+      expect([...groups.values()].sort()).to.deep.equal([0, 2]);
+    });
+
+    it('places a holder missing from the list in the group of the listed holder after it on the ring', () => {
+      const listed = holders(12);
+      const ring = neighbourRing.ringOf('app', listed);
+      const unlisted = holders(40).slice(12).find((c) => neighbourRing.placeOf('app', c) < neighbourRing.placeOf('app', ring[ring.length - 1]));
+      const after = ring.find((c) => neighbourRing.placeOf('app', c) > neighbourRing.placeOf('app', unlisted));
+      expect(groupSchedule.groupAt('app', ring, unlisted, 4)).to.equal(groupSchedule.groupAt('app', ring, after, 4));
+    });
+
+    it('places every holder in the same group for every node that lists the same holders', () => {
+      const listed = holders(9);
+      const reversed = groupSchedule.groupsOf('app', [...listed].reverse(), 3);
+      expect([...groupSchedule.groupsOf('app', listed, 3)]).to.have.deep.members([...reversed]);
     });
   });
 
