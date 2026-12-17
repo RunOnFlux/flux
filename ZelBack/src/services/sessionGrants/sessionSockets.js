@@ -2,6 +2,7 @@ const config = require('config');
 const { DELEGATION_LINE, SESSION_LIMITS, parseLine } = require('@runonflux/flux-spec');
 const { verifySocketConnect } = require('@runonflux/flux-spec-backend');
 const log = require('../../lib/log');
+const fluxEventBus = require('../utils/fluxEventBus');
 const sessionStores = require('./sessionStores');
 const { grantReadiness, teamFluxIds } = require('./sessionAuth');
 const { SessionCaller, sameIdentity } = require('./sessionCaller');
@@ -94,6 +95,7 @@ function authenticateSocket(scope) {
         next(new Error(result.message));
         return;
       }
+      await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SOCKET_GRANT_BEFORE_LISTED, result.fluxid);
       if (!await sessionStores.recordNonce(result.replayKey, SESSION_LIMITS.window)) {
         next(new Error('This connection has already been made'));
         return;
