@@ -13,7 +13,9 @@
  * acts), the team change GET /apps/checkhashes, which only queues a hash check. Node C
  * holds no app and is named by no approval. A file job a grant caller starts is theirs:
  * another owner reading it is told it does not exist. A global command an owner's grant
- * sends to A stops the app on A and is sent nowhere else.
+ * sends to A stops the app on A and is sent nowhere else. A grant caller's Flux ID is the
+ * one whose logins the session routes list and end: a Flux ID signs in twice on C by
+ * wallet, and its grant lists both logins and ends them.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -300,6 +302,40 @@ describe('what a verified grant caller may do', function () {
       const res = await controlFetch(url);
       expect(res.status).to.equal(200);
       expect((await res.json()).data?.message).to.equal(UNAUTHORISED);
+    });
+  });
+
+  describe('the session routes', function () {
+    let logins;
+
+    before(async function () {
+      this.timeout(120000);
+      logins = [await authenticate(env.clients[C].url, otherOwnerKeys()[0]), await authenticate(env.clients[C].url, otherOwnerKeys()[0])];
+      for (const login of logins) {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await env.clients[C].request('GET', '/id/loggedsessions', { headers: { zelidauth: login.zelidauth } });
+        expect(res.data?.status, 'a wallet login works before the grant ends it').to.equal('success');
+      }
+    });
+
+    it('list the logins of the grant caller\'s Flux ID', async function () {
+      const res = await get(stranger, C, '/id/loggedsessions');
+      expect(res.data?.status).to.equal('success');
+      expect(res.data.data.map((row) => row.loginPhrase)).to.include.members(logins.map((login) => login.loginPhrase));
+    });
+
+    it('tell a grant caller logging out its current session that a grant is not a login', async function () {
+      const res = await get(stranger, C, '/id/logoutcurrentsession');
+      expect(messageOf(res)).to.equal('A session grant is not a login: it ends at its expiry or by a revocation');
+    });
+
+    it('end every login of the grant caller\'s Flux ID', async function () {
+      const res = await get(stranger, C, '/id/logoutallsessions');
+      expect(res.data?.status).to.equal('success');
+      const after = await get(stranger, C, '/id/loggedsessions');
+      expect(after.data?.status).to.equal('success');
+      const remaining = after.data.data.map((row) => row.loginPhrase);
+      logins.forEach((login) => expect(remaining, 'the logins after the grant logged out all sessions').to.not.include(login.loginPhrase));
     });
   });
 });
