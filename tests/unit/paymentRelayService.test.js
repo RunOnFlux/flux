@@ -1,6 +1,9 @@
 const chai = require('chai');
 const { requestWithBody } = require('./requestTestHelper');
 const sinon = require('sinon');
+const express = require('express');
+const request = require('supertest');
+const { registerRoutes } = require('../../ZelBack/src/routeBuilder');
 
 const paymentRelayService = require('../../ZelBack/src/services/paymentRelayService');
 const routeTable = require('../../ZelBack/src/routeTableV1');
@@ -244,6 +247,43 @@ describe('paymentRelayService tests', () => {
     const route = routeTable.find((entry) => entry.path === '/payment/verifypayment');
     expect(route.bodyLimit).to.equal(paymentRelayService.MAX_BODY_SIZE);
     expect(paymentRelayService.MAX_BODY_SIZE).to.equal(10000);
+  });
+
+  // A wallet chooses its callback's encoding: ZelCore posts its callbacks as form
+  // fields, others post JSON.
+  describe('the callback route', () => {
+    const appWithCallbackRoute = () => {
+      const app = express();
+      app.set('env', 'test');
+      registerRoutes(app, routeTable.filter((entry) => entry.path === '/payment/verifypayment'));
+      return app;
+    };
+
+    it('takes a wallet\'s transaction id sent as form fields', async () => {
+      const paymentId = issueId();
+
+      const res = await request(appWithCallbackRoute())
+        .post(`/payment/verifypayment?paymentid=${paymentId}`)
+        .type('form')
+        .send('txid=abc123');
+
+      expect(res.status).to.equal(200);
+      expect(res.body.status).to.equal('success');
+      expect(pending.get(paymentId).txid).to.equal('abc123');
+    });
+
+    it('takes a wallet\'s transaction id sent as JSON', async () => {
+      const paymentId = issueId();
+
+      const res = await request(appWithCallbackRoute())
+        .post(`/payment/verifypayment?paymentid=${paymentId}`)
+        .set('Content-Type', 'application/json')
+        .send(JSON.stringify({ txid: 'abc123' }));
+
+      expect(res.status).to.equal(200);
+      expect(res.body.status).to.equal('success');
+      expect(pending.get(paymentId).txid).to.equal('abc123');
+    });
   });
 
   describe('wsRespondPayment', () => {
