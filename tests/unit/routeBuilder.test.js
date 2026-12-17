@@ -172,6 +172,7 @@ describe('routeBuilder', () => {
       expect(declaring('form')).to.deep.equal([
         '/apps/getpublickey',
         '/id/checkprivilege', '/id/logoutspecificsession', '/id/providesign', '/id/verifylogin',
+        '/payment/verifypayment',
         '/zelid/checkprivilege', '/zelid/logoutspecificsession', '/zelid/providesign', '/zelid/verifylogin',
       ]);
       expect(declaring('upload')).to.deep.equal(['/ioutils/fileupload']);
