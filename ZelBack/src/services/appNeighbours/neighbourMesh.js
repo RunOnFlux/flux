@@ -328,6 +328,7 @@ module.exports = {
   link,
   ownHolder,
   holdersOf,
+  holds,
   entriesOf,
   forget,
   holderEntriesAnswer,

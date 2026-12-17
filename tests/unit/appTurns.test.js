@@ -6,6 +6,7 @@ const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
 const appQueryService = require('../../ZelBack/src/services/appQuery/appQueryService');
 const neighbourMesh = require('../../ZelBack/src/services/appNeighbours/neighbourMesh');
 const groupSchedule = require('../../ZelBack/src/services/appNeighbours/groupSchedule');
+const dockerService = require('../../ZelBack/src/services/dockerService');
 const appTurns = require('../../ZelBack/src/services/appNeighbours/appTurns');
 
 const { expect } = chai;
@@ -199,6 +200,111 @@ describe('appTurns tests', () => {
       const publish = sinon.stub(neighbourMesh, 'publish').resolves(0);
       expect(await appTurns.goingDown(APP, 'short', 'hash1')).to.equal(false);
       expect(publish.args[1]).to.deep.equal([APP, { state: 'up', op: null, operation: null }]);
+    });
+  });
+
+  describe('backUp', () => {
+    let state;
+    let publish;
+    let held;
+    const ups = () => publish.args.filter(([, entry]) => entry.state === 'up');
+
+    beforeEach(() => {
+      spec = specOf({ description: 'a quorum app, waitHealthy:true', compose: [component('db'), component('web')] });
+      state = {
+        db_turnsapp: { Running: true, Health: { Status: 'starting' } },
+        web_turnsapp: { Running: true },
+      };
+      held = true;
+      sinon.stub(dockerService, 'dockerContainerInspect').callsFake(async (name) => {
+        if (!state[name]) throw new Error('no such container');
+        return { State: state[name] };
+      });
+      sinon.stub(neighbourMesh, 'holds').callsFake(async () => held);
+      publish = sinon.stub(neighbourMesh, 'publish').resolves(2);
+    });
+
+    it('says it is up at once, whatever Docker shows, for an app whose description does not ask to wait for health', async () => {
+      spec = specOf({ description: 'an app', compose: [component('db'), component('web')] });
+      delete state.web_turnsapp;
+      await appTurns.backUp(APP);
+      expect(ups()).to.have.length(1);
+      sinon.assert.notCalled(dockerService.dockerContainerInspect);
+    });
+
+    it('waits for health only for waitHealthy:true in the description', () => {
+      expect(appTurns.waitsHealthy({ description: 'waitHealthy:true' })).to.equal(true);
+      expect(appTurns.waitsHealthy({ description: 'db cluster; waitHealthy = true; networkWith:[x]' })).to.equal(true);
+      expect(appTurns.waitsHealthy({ description: 'WaitHealthy:True' })).to.equal(true);
+      expect(appTurns.waitsHealthy({ description: 'waitHealthy:false' })).to.equal(false);
+      expect(appTurns.waitsHealthy({ description: 'waitHealthy' })).to.equal(false);
+      expect(appTurns.waitsHealthy({ description: 'nowaitHealthy:true' })).to.equal(false);
+      expect(appTurns.waitsHealthy({ description: 'waitHealthy:trueish' })).to.equal(false);
+      expect(appTurns.waitsHealthy({})).to.equal(false);
+    });
+
+    it('says it is up at once when every component runs and every health check passes', async () => {
+      state.db_turnsapp.Health.Status = 'healthy';
+      await appTurns.backUp(APP);
+      expect(ups()).to.deep.equal([[APP, { state: 'up', op: null, operation: null }]]);
+    });
+
+    it('says it is up once Docker reports the component with a health check healthy', async () => {
+      await appTurns.backUp(APP);
+      expect(ups()).to.have.length(0);
+      appTurns.componentChanged('fluxdb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(0);
+      state.db_turnsapp.Health.Status = 'healthy';
+      appTurns.componentChanged('fluxdb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(1);
+      appTurns.componentChanged('fluxdb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups(), 'one up for one return').to.have.length(1);
+    });
+
+    it('stays down while a component is not running', async () => {
+      state.db_turnsapp.Health.Status = 'healthy';
+      delete state.web_turnsapp;
+      await appTurns.backUp(APP);
+      expect(ups()).to.have.length(0);
+      state.web_turnsapp = { Running: true };
+      appTurns.componentChanged('fluxweb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(1);
+    });
+
+    it('looks at a pending up for a container of its app only, and at every one on a reconnect', async () => {
+      await appTurns.backUp(APP);
+      state.db_turnsapp.Health.Status = 'healthy';
+      appTurns.componentChanged('fluxdb_otherapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(0);
+      appTurns.componentChanged(null);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(1);
+    });
+
+    it('drops a pending up when it goes down again', async () => {
+      await appTurns.backUp(APP);
+      await appTurns.goingDown(APP, 'short', 'hash2');
+      state.db_turnsapp.Health.Status = 'healthy';
+      appTurns.componentChanged('fluxdb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(0);
+    });
+
+    it('drops a pending up once it no longer holds the app', async () => {
+      await appTurns.backUp(APP);
+      held = false;
+      state.db_turnsapp.Health.Status = 'healthy';
+      appTurns.componentChanged('fluxdb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      held = true;
+      appTurns.componentChanged('fluxdb_turnsapp');
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(ups()).to.have.length(0);
     });
   });
 });
