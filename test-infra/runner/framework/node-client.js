@@ -209,9 +209,8 @@ export function nodeClient(nodeNum) {
         // an app boot kept whose location record lapsed before this node announced it
         'boot:keptAppLapsed',
         'boot:removalPastDeadline',
-        // this node's address, learned and lost
+        // this node's address, learned
         'ownAddress:known',
-        'ownAddress:lost',
         // what an announcement names, and the installed apps it leaves out
         'app:snapshot',
         'confirmation:changed',

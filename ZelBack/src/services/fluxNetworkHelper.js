@@ -1026,10 +1026,10 @@ async function keepUPNPPortsOpen(req, res) {
 }
 
 /**
- * Setter for localSocketAddress.
- * Main goal for this is testing availability.
+ * Setter for localSocketAddress. A node that has an address keeps it: FluxOS gives
+ * null only while the node has none.
  *
- * @param {string} value ip or ip:port to be set (normalized to ip:port)
+ * @param {string|null} value ip or ip:port to be set (normalized to ip:port)
  */
 function setLocalSocketAddress(value) {
   const wasKnown = localSocketAddressGate.ready;
@@ -1056,8 +1056,9 @@ function setLocalSocketAddress(value) {
     localSocketAddressEvents.emit('known', localSocketAddress);
     fluxEventBus.publish('ownAddress:known', { address: localSocketAddress });
   }
-  if (!localSocketAddress && wasKnown) fluxEventBus.publish('ownAddress:lost', {});
 }
+
+fluxEventBus.snapshot('ownAddress', () => ({ address: localSocketAddress }));
 
 /**
  * @returns {string|null} The last address this node learned (ip:port), without
