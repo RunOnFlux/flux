@@ -571,6 +571,7 @@ async function startFluxFunctions() {
     peerSetStabilityService.start({
       onPeerEvent: (event, cb) => peerManager.on(event, cb),
       offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
+      onNodeExpired: nodeConfirmationService.onNodeExpired,
       isAboveThreshold: () => peerManager.isAboveThreshold(),
     });
 
