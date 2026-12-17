@@ -4,14 +4,16 @@ import { createTestEnv } from '../framework/test-env.js';
 import { pushImage } from '../framework/registry-helper.js';
 import { buildSeedableSyncthingApp } from '../framework/seed-helper.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
-import { execInContainer } from '../framework/container.js';
+import { execInContainer, crashFluxos, releaseFluxos } from '../framework/container.js';
 import {
   bootAndPeer, placeGAppInOrder, electionOrder, installedInstanceIndices,
 } from '../framework/reconciler-suite.js';
 import { syncthingSeedIndex, placementOrderWithSeedAt } from '../framework/g-app-placement.js';
 import { setSynced, setPeerHasData, resetSyncState } from '../framework/syncthing-control.js';
 import { electMaster, resetFdm } from '../framework/fdm-control.js';
-import { advanceBlock, driveUntil, startTicker, stopTicker } from '../framework/daemon-control.js';
+import {
+  advanceBlock, driveUntil, startTicker, stopTicker, failRpc, clearRpcFailures,
+} from '../framework/daemon-control.js';
 import { waitFor, waitForGiveUpConsidered, waitForStartedGiveUpPasses } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -74,11 +76,21 @@ const HOLDERS = [0, 1, 2];
 const SEED_INDEX = syncthingSeedIndex(HOLDERS);
 const PLACEMENT_ORDER = placementOrderWithSeedAt(HOLDERS, HOLDERS.length - 1);
 const ipOfIndex = (index) => subnet.nodeIp(index + 1);
+// The daemon stub's method by which fluxbench unwraps an enterprise app's key.
+const DECRYPT = 'decryptrsamessage';
 
 // The rule reads the app's components to find its writer, and an enterprise
 // app's components exist only in its encrypted blob - its stored compose is
 // empty. Both storage shapes run the same tests.
-function describeSurplusWriter({ label, enterprise }) {
+//
+// A copy that cannot decrypt the app for a moment - fluxbench refusing it the key
+// after a FluxOS restart emptied its decrypt cache - reads it with no components:
+// no writer for the surplus rule, and nothing synced for the safety gate. The
+// pass's read keeps a failed decrypt for a minute, while the safety gate and the
+// removal ask fluxbench again, so fluxbench answering again just after the read
+// is what lets such a reading go as far as a removal. That copy decides nothing
+// about the app until it can read it.
+function describeSurplusWriter({ label, enterprise, cannotDecrypt = false }) {
   describe(`a surplus copy that is also the writer, ${label}`, function () {
     let env;
     let app;
@@ -284,6 +296,67 @@ function describeSurplusWriter({ label, enterprise }) {
       return shape;
     };
 
+    if (cannotDecrypt) {
+      it('decides nothing about the app on a pass where the newest copy, the writer, cannot decrypt it', async function () {
+        this.timeout(900000);
+        const { newestIndex } = await establishShape();
+        const newest = env.clients[newestIndex];
+        const others = HOLDERS.filter((i) => i !== newestIndex).map((i) => env.clients[i]);
+        expect((await newest.getAppLocations(appName)).data?.length, 'a surplus must exist or the rule has nothing to decide')
+          .to.equal(HOLDERS.length + 1);
+
+        // Only the newest copy's pass decides: the others' passes wait before they
+        // start, so none of them trims the surplus away first.
+        await Promise.all(others.map((c) => c.holdCheckpoint('giveUp:beforePass')));
+        try {
+          await crashFluxos(newest.container, { hold: true });
+          await failRpc(ipOfIndex(newestIndex), DECRYPT, { times: 1000000 });
+          await releaseFluxos(newest.container);
+          await newest.holdCheckpoint('giveUp:afterRead');
+          await newest.holdCheckpoint('giveUp:beforeRemoval', appName);
+          await waitFor(async () => (await newest.getAppLocations(appName)).data?.length === HOLDERS.length + 1, {
+            timeout: 180000, interval: 2000, label: 'the newest copy counts the surplus after its restart',
+          });
+          await waitFor(async () => (await runningComponents(env, newestIndex)).includes(folder), {
+            timeout: 180000, interval: 3000, label: 'the newest copy runs the writer after its restart',
+          });
+
+          const mark = newest.getLastEventId();
+          const since = (name, pred) => newest.getEventBuffer().find((e) => e.id > mark && e.event === name && pred(e.data ?? {}))?.data;
+          await stopTicker();
+          await driveUntil(newest, async () => Boolean(since('checkpoint:held', (d) => d.name === 'giveUp:afterRead')), {
+            timeoutMs: 600000, label: 'the newest copy reads its apps on a give-up pass',
+          });
+          // Read while fluxbench refused it the key; fluxbench answers from here on.
+          await clearRpcFailures(ipOfIndex(newestIndex));
+          await newest.releaseCheckpoint('giveUp:afterRead');
+          const considered = (await newest.waitForEvent(
+            'giveUp:considered', (d) => d.appName === appName, 120000, { afterId: mark },
+          )).data;
+
+          if (considered.giveUp) {
+            await newest.waitForEvent('checkpoint:held', (d) => d.name === 'giveUp:beforeRemoval' && d.key === appName, 120000, { afterId: mark });
+            await newest.releaseCheckpoint('giveUp:beforeRemoval', appName);
+            await waitFor(async () => !(await installedInstanceIndices(env, appName)).includes(newestIndex), {
+              timeout: 180000, interval: 3000, label: 'the newest copy removes the app',
+            }).catch(() => {});
+          }
+
+          expect(await installedInstanceIndices(env, appName), 'the newest copy, the writer, removed the app').to.include(newestIndex);
+          expect(await runningComponents(env, newestIndex), 'the writer stopped').to.include(folder);
+          expect(since('giveUp:safety', (d) => d.appName === appName), 'the safety gate judged an app the copy could not read').to.equal(undefined);
+          expect(considered, 'what the newest copy decided').to.include({ giveUp: false, code: 'UNREADABLE' });
+        } finally {
+          await clearRpcFailures(ipOfIndex(newestIndex)).catch(() => {});
+          await newest.releaseCheckpoint('giveUp:afterRead').catch(() => {});
+          await newest.releaseCheckpoint('giveUp:beforeRemoval', appName).catch(() => {});
+          await Promise.all(others.map((c) => c.releaseCheckpoint('giveUp:beforePass').catch(() => {})));
+          await startTicker().catch(() => {});
+        }
+      });
+      return;
+    }
+
     it('trims nothing while it cannot confirm the newest copy is the writer', async function () {
       this.timeout(900000);
       const { newestIndex, nextIndex } = await establishShape();
@@ -455,3 +528,4 @@ function describeSurplusWriter({ label, enterprise }) {
 
 describeSurplusWriter({ label: 'stored in the clear', enterprise: false });
 describeSurplusWriter({ label: 'stored encrypted, as an enterprise app is', enterprise: true });
+describeSurplusWriter({ label: 'stored encrypted, on a pass the writer cannot decrypt it', enterprise: true, cannotDecrypt: true });

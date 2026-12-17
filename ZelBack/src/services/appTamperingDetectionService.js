@@ -102,10 +102,15 @@ const VOLUME_FAULT_EVENTS = {
   loop_unavailable: 'volume_host_fault',
   mount_host_refused: 'volume_host_fault',
   volume_incomplete_install: 'volume_host_fault',
+  // A filesystem a shrink in place left part shrunk, when a FluxOS restart cut it short, that
+  // e2fsck does not repair.
+  volume_check_failed: 'volume_host_fault',
   // FluxOS deleted the image itself, in a teardown a restart cut short, or owes
   // the component a volume it has not finished making: no fault.
   volume_removed_by_fluxos: null,
   volume_owed: null,
+  // FluxOS is shrinking the volume, and mounts it again itself.
+  volume_reshaping: null,
 };
 
 /**

@@ -26,6 +26,7 @@ const fluxshareService = require('./services/fluxshareService');
 const paymentRelayService = require('./services/paymentRelayService');
 const fluxCommunicationMessagesSender = require('./services/fluxCommunicationMessagesSender');
 const appQueryService = require('./services/appQuery/appQueryService');
+const updatePeers = require('./services/appLifecycle/updatePeers');
 const resourceQueryService = require('./services/appQuery/resourceQueryService');
 const deploymentInfoService = require('./services/appQuery/deploymentInfoService');
 const fileQueryService = require('./services/appQuery/fileQueryService');
@@ -227,6 +228,9 @@ module.exports = [
   // cached here: each answer is for one call, and the handler bounds the docker
   // read behind it instead.
   { method: 'post', path: '/apps/heldcomponents', guards: ['requireOwnIdentityHoldingNothingWhenOut'], module: appQueryService, fn: 'heldComponentsAnswer' },
+  // Asked by another holder of an app before it goes down for the app's update: what this node is
+  // doing for that update, from one database read, signed over the challenge the body carries.
+  { method: 'post', path: '/apps/updatestate', guards: ['requireOwnIdentity'], module: updatePeers, fn: 'updateStateAnswer' },
   // promotedfolders needs no cache: it is served from the set the syncthing monitor
   // already refreshes each pass, so the request touches nothing. Guarded on the
   // same terms as its neighbour - it takes no parameters either, and the two are
@@ -507,7 +511,7 @@ module.exports = [
   { method: 'get', path: '/flux/streamchainpreparation', module: fluxService, fn: 'streamChainPreparation' },
   { method: 'post', path: '/flux/streamchain', module: fluxService, fn: 'streamChain' },
   // POST PROTECTED API - USER LEVEL
-  { method: 'post', path: '/id/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // requires the knowledge of a session loginPhrase so users level is sufficient and user cannot logout another user as he does not know the loginPhrase.
+  { method: 'post', path: '/id/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // ends only a login of the caller's own Flux ID
   { method: 'post', path: '/zelid/logoutspecificsession', module: idService, fn: 'logoutSpecificSession' }, // DEPRECATED
   { method: 'post', path: '/apps/checkdockerexistance', guards: ['refuseBannedCaller'], module: imageManager, fn: 'checkDockerAccessibility' },
   { method: 'post', path: '/apps/appregister', guards: ['refuseBannedCaller'], module: registryManager, fn: 'registerAppGlobalyApi' },

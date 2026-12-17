@@ -322,16 +322,7 @@ module.exports = {
     appSyncMinPeerUptime: 7500,
     appSyncFallbackMinutes: 125,
     installation: {
-      probability: 100, // 1%
       delay: 120, // in seconds
-    },
-    removal: {
-      probability: 25, // 4%
-      delay: 300,
-    },
-    redeploy: {
-      probability: 2, // 50%
-      composedDelay: 5,
     },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week

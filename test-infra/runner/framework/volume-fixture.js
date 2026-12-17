@@ -287,3 +287,38 @@ export async function seedSymlink(container, name, relative, target) {
   }
   return path;
 }
+
+const APP_DISK = '/mnt/appdata';
+const APP_DISK_FILLER = `${APP_DISK}/.filler`;
+const GIB = 1024 ** 3;
+
+/**
+ * Bytes an unprivileged writer can still use on a node's app disk, as FluxOS reads it.
+ * @returns {Promise<number>}
+ */
+export async function appDiskFree(container) {
+  return Number((await run(container, `stat -f -c '%a %S' ${APP_DISK} | awk '{printf "%d", $1 * $2}'`, 'read the app disk\'s free space')).trim());
+}
+
+/**
+ * Fills a node's app disk (createTestEnv appDiskGib) with a file of its own, so what is
+ * left free to a writer is `leaveGib` GiB, as on a node whose disk holds other data. Asserts
+ * what is left, to within a GiB.
+ * @returns {Promise<number>} the bytes left free
+ */
+export async function fillAppDisk(container, leaveGib) {
+  // The last mount listed is the one the path shows: the disk is mounted over the node's volume.
+  const source = (await run(container, `findmnt -n -o SOURCE ${APP_DISK} | tail -n1`, 'read what the app disk is')).trim();
+  if (!/^\/dev\/mapper\/flux-.*-appdisk$/.test(source)) throw new Error(`the app disk of this node is ${source}, not a disk of its own: give it appDiskGib`);
+  await run(container, `rm -f ${APP_DISK_FILLER}`, 'remove an earlier filler');
+  const fill = (await appDiskFree(container)) - leaveGib * GIB;
+  if (fill > 0) await run(container, `fallocate -l ${fill} ${APP_DISK_FILLER}`, 'fill the app disk');
+  const left = await appDiskFree(container);
+  if (Math.abs(left - leaveGib * GIB) > GIB) throw new Error(`the app disk has ${left} bytes free, not about ${leaveGib} GiB`);
+  return left;
+}
+
+/** Removes what fillAppDisk wrote. */
+export async function emptyAppDisk(container) {
+  await run(container, `rm -f ${APP_DISK_FILLER}`, 'empty the app disk');
+}

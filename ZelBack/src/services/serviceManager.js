@@ -18,6 +18,12 @@ const hostStallService = require('./hostStallService');
 const appKill = require('./appLifecycle/appKill');
 // App modular services - replacing appsService
 const appInstaller = require('./appLifecycle/appInstaller');
+const installedSpecRecord = require('./appLifecycle/installedSpecRecord');
+const updateRollout = require('./appLifecycle/updateRollout');
+const volumeResizes = require('./appLifecycle/volumeResizes');
+const shrinkCopies = require('./appLifecycle/shrinkCopies');
+const volumeService = require('./utils/volumeService');
+const registryManager = require('./appDatabase/registryManager');
 const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
@@ -657,6 +663,22 @@ async function startFluxFunctions() {
     peerNotification.initialize();
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    installedSpecRecord.setOnSpecWritten(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    updateRollout.setAnnounce(() => peerNotification.checkAndNotifyPeersOfRunningApps());
+    // An update starts from the event that changes what an installed app should run.
+    registryManager.setRegistryHooks({
+      specApplied: (appName) => updateRollout.evaluate(appName),
+      registryRebuilt: () => globalState.waitForBootAppsDecided().then(() => updateRollout.evaluateAll()),
+    });
+    // An install makes the specification its caller read, and an update that came before the app
+    // was recorded here found nothing to update.
+    appInstaller.setOnInstalled((appName) => updateRollout.evaluate(appName));
+    explorerService.getBlockEmitter().on('blocksProcessed', (height) => updateRollout.onBlock(height));
+    explorerService.getBlockEmitter().on('blocksProcessed', (height) => volumeResizes.onBlock(height));
+    shrinkCopies.configure({ lastPassBudgetMs: updateRollout.lastPassBudgetMs, settled: updateRollout.copySettled });
+    explorerService.getBlockEmitter().on('blocksProcessed', () => shrinkCopies.onBlock());
+    globalState.waitForBootAppsDecided().then(() => updateRollout.start())
+      .catch((error) => log.error(`updateRollout - the installed apps were not evaluated after boot: ${error.message}`));
     // a removed component's in-memory controller verdict dies with it - a
     // reinstalled g:/r: app must await a fresh election, not inherit a stale one
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));
@@ -758,6 +780,11 @@ async function startFluxFunctions() {
     log.info('Reclaiming interrupted file operations...');
     await fileOperationRecovery.recoverInterruptedFileOperations().catch((error) => {
       log.error(`File operation recovery error: ${error.message}`);
+    });
+    // A shrink's copy is made by a job held in memory, so any found now was left by one that
+    // stopped.
+    await volumeService.removeShrinkLeftovers().catch((error) => {
+      log.error(`Shrink copy recovery error: ${error.message}`);
     });
 
     // At boot, before anything installs: an app network is created per app and

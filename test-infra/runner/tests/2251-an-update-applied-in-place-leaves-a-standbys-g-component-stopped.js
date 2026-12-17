@@ -22,8 +22,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // it, and the primary goes on running it. Started, the app would run on both
 // nodes. The plain sibling runs on every holder throughout.
 //
-// DRIVEN BY BLOCKS: the reinstall pass fires on
-// `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0` (suite 85).
+// DRIVEN BY BLOCKS: each holder switches at a block in its slot (updateRollout.js).
 
 const APP_UID = 1000;
 
@@ -98,7 +97,7 @@ describe('an update applied in place leaves a standby\'s g: component stopped', 
   });
 
   it('keeps the standby\'s g: component stopped through an update that redeploys its sibling in place', async function () {
-    // A backstop: the block drive bounds this test (suite 85).
+    // A backstop: the block drive bounds this test.
     this.timeout(1800000);
     const updated = await buildSeedableUpdate(app, (spec) => {
       spec.compose[1].environmentParameters = web('second').environmentParameters;

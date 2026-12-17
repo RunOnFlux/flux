@@ -17,6 +17,16 @@ const appTestRun = require('./appTestRun');
 const fluxCommunicationMessagesSender = require('../fluxCommunicationMessagesSender');
 const { storeAppInstallingErrorMessage, storeSignedAppInstallingErrorBroadcast } = require('../appMessaging/messageStore');
 
+let onInstalled = null;
+/**
+ * Sets what is told the name of each app an install has put on this node, or put a component
+ * of, once the install no longer holds the app. Not awaited.
+ * @param {function(string): void} callback
+ */
+function setOnInstalled(callback) {
+  onInstalled = callback;
+}
+
 let onInstallComplete = null;
 function setOnInstallComplete(callback) {
   onInstallComplete = callback;
@@ -77,6 +87,8 @@ const supportedArchitectures = ['amd64', 'arm64'];
  * @returns {Promise<void>}
  */
 async function setupApplicationPorts(appSpecifications, appName, isComponent, res) {
+  // Whether the ports are mapped is the node's UPnP state, which flux-upnpd gives as it starts.
+  await upnpd.whenUpnpKnown();
   const portStatusInitial = {
     status: isComponent ? `Allowing component ${appSpecifications.name} of Flux App ${appName} ports...` : `Allowing Flux App ${appName} ports...`,
   };
@@ -751,6 +763,7 @@ async function registerAppLocally(appSpecs, componentSpecs, res, sendRemovalMess
     throw error;
   }
   announce(outcome);
+  if (outcome === InstallOutcome.INSTALLED && onInstalled) onInstalled(appSpecs.name);
   return outcome;
 }
 
@@ -1357,5 +1370,6 @@ module.exports = {
   checkAppRequirements,
   testAppInstall,
   setOnInstallComplete,
+  setOnInstalled,
   setupApplicationPorts,
 };

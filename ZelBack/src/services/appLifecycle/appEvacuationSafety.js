@@ -35,7 +35,7 @@ function requiredInstances(spec) {
 /**
  * The components of an app that keep synced state, with the syncthing folder id
  * each one owns. Folder ids ARE app identifiers.
- * @param {object} spec Global app specification.
+ * @param {object} spec App specification.
  * @returns {Array<{name: string, syncMode: string, folderId: string}>}
  */
 function syncedComponents(spec) {
@@ -92,7 +92,11 @@ function otherHostCount(locations, localSocketAddr) {
  * @param {object} deps Injected collaborators, so this is testable without a
  *   database, a docker daemon or a syncthing process.
  * @param {Function} deps.appLocation Instance locations for an app name.
- * @param {Function} deps.getApplicationGlobalSpecifications Global spec for an app name.
+ * @param {Function} deps.getApplicationGlobalSpecifications Global spec for an app name:
+ *   the instance count the network keeps.
+ * @param {Function} deps.installedSpecification The app as this node installed it,
+ *   decrypted, for an app name: the components whose data is on this node, which can
+ *   differ from the registered ones. Required.
  * @param {Function} deps.findSyncedPeer Connected peer that holds a folder, or null.
  * @param {Function} deps.folderHoldsNothing Whether this node's copy of a folder holds
  *   nothing of the owner's. Required.
@@ -112,6 +116,7 @@ async function canSafelyRemoveApp(appName, deps) {
   const {
     appLocation,
     getApplicationGlobalSpecifications,
+    installedSpecification,
     findSyncedPeer,
     folderHoldsNothing,
     isElectedPrimary,
@@ -128,8 +133,9 @@ async function canSafelyRemoveApp(appName, deps) {
     // safe, so the omission throws and the catch below turns it into a refusal
     // that says so.
     if (typeof isElectedPrimary !== 'function' || typeof isComponentRunningLocally !== 'function'
-      || typeof shuttingDownDevices !== 'function' || typeof folderHoldsNothing !== 'function') {
-      throw new Error('isElectedPrimary, isComponentRunningLocally, shuttingDownDevices and folderHoldsNothing are required');
+      || typeof shuttingDownDevices !== 'function' || typeof folderHoldsNothing !== 'function'
+      || typeof installedSpecification !== 'function') {
+      throw new Error('isElectedPrimary, isComponentRunningLocally, shuttingDownDevices, folderHoldsNothing and installedSpecification are required');
     }
     const spec = await getApplicationGlobalSpecifications(appName);
     if (!spec) {
@@ -163,7 +169,11 @@ async function canSafelyRemoveApp(appName, deps) {
       };
     }
 
-    const synced = syncedComponents(spec);
+    const installed = await installedSpecification(appName);
+    if (!installed) {
+      return { safe: false, code: 'NOT_INSTALLED', reason: 'no installed specification to read the data this node holds from' };
+    }
+    const synced = syncedComponents(installed);
     const otherHosts = otherHostCount(locations, localSocketAddr);
 
     if (!synced.length) {

@@ -7,9 +7,9 @@
  * the container is created. An update renames db to pg: db is removed with its
  * volume, pg is installed with its own, and web, whose own specification is
  * unchanged, is created again and mounts pg's data. An update then gives pg a
- * larger disk: pg is installed on a new volume, and web is created again on it.
- * Left as it was, web would mount the volume of a component that is gone, or one
- * that was replaced, and could not start again.
+ * smaller disk: web is down while pg's volume shrinks, and is created again on it.
+ * Left as it was, web would mount the volume of a component that is gone, or hold
+ * one in use while it shrank.
  *
  * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85),
  * so each drive is budgeted at three passes. The image update check never runs
@@ -89,7 +89,7 @@ describe('an update rebuilds a component whose mount names a component it change
     await bootAndPeer(env);
     await pushImage(appName, 'v1');
     app = await buildSeedableApp({
-      env, name: appName, instances: 1, compose: [component('db', '/data'), component('web', '/data|0:/db')],
+      env, name: appName, instances: 1, compose: [component('db', '/data', 2), component('web', '/data|0:/db')],
     });
     await installOnNodes(env, app, [SUBJECT]);
     await stopTicker();
@@ -115,13 +115,13 @@ describe('an update rebuilds a component whose mount names a component it change
     await waitFor(webRunning, { timeout: 120000, interval: 2000, label: 'web runs after the update' });
   });
 
-  it('is created again on the new volume of the component it mounts', async function () {
+  it('is created again on the volume of the component it mounts once that volume has shrunk', async function () {
     this.timeout(1500000);
     const webBefore = await containerOf('web');
 
-    await update((spec) => { spec.compose[0].hdd = 2; }, 'the update pass gives pg a new volume');
+    await update((spec) => { spec.compose[0].hdd = 1; }, 'the update shrinks pg\'s volume');
 
-    expect(await containerOf('web'), 'web was left on the volume the update replaced').to.not.equal(webBefore);
+    expect(await containerOf('web'), 'web ran on while the volume it mounts shrank').to.not.equal(webBefore);
     expect(await webMountsFrom(), 'web does not mount pg\'s data').to.equal(await dataOf('pg'));
     await waitFor(webRunning, { timeout: 120000, interval: 2000, label: 'web runs after the update' });
   });
