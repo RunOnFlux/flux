@@ -574,6 +574,21 @@ async function volumeToRemove(appId, res, owesVolume) {
 }
 
 /**
+ * Clears the restart ladder of a component whose container came down to be built
+ * again: the crashes it holds are the old container's, and the new one starts at
+ * once. A clear that fails leaves the ladder standing and the rebuild goes on.
+ * @param {string} identifier `<component>_<app>`, or the app name for an app of one component
+ * @returns {Promise<void>}
+ */
+async function clearRestartLadder(identifier) {
+  try {
+    await appsRuntimeState.clearRestartLadder(identifier);
+  } catch (error) {
+    log.warn(`The restart ladder of ${identifier} was not cleared for its rebuild: ${error.message}`);
+  }
+}
+
+/**
  * Hard uninstall a component (complete removal including data)
  * @param {string} appName - Parent application name
  * @param {string} appId - Component ID
@@ -666,6 +681,7 @@ async function hardUninstallComponent(appName, appId, componentSpecifications, r
   }
 
   if (containerRemoved) {
+    if (owesVolume) await clearRestartLadder(monitoredName);
     log.info(`Flux App component ${componentName} container removed`);
     if (res) {
       res.write(serviceHelper.ensureString({ status: `Flux App component ${componentName} container removed` }));
@@ -826,6 +842,7 @@ async function hardUninstallApplication(appName, appId, appSpecifications, res, 
   }
 
   if (containerRemoved) {
+    if (owesVolume) await clearRestartLadder(appName);
     log.info(`Flux App ${appName} container removed`);
     if (res) {
       res.write(serviceHelper.ensureString({ status: `Flux App ${appName} container removed` }));
@@ -1026,6 +1043,7 @@ async function softUninstallComponent(appName, appId, componentSpecifications, r
   }
 
   const removedImage = await removeContainerUnlessGone(appId);
+  await clearRestartLadder(monitoredName);
 
   log.info(`Flux App component ${componentName} container removed`);
   if (res) {
@@ -1105,6 +1123,7 @@ async function softUninstallApplication(appName, appId, appSpecifications, res, 
   }
 
   const removedImage = await removeContainerUnlessGone(appId);
+  await clearRestartLadder(appName);
 
   log.info(`Flux App ${appName} container removed`);
   if (res) {

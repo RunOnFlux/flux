@@ -54,13 +54,29 @@ fi
 if [ -n "${UBUNTU_SECURITY_MIRROR:-}" ]; then
   MIRROR_ARGS+=(--build-arg "UBUNTU_SECURITY_MIRROR=${UBUNTU_SECURITY_MIRROR}")
 fi
-# The node's docker release, as apt spells it; unset builds the newest. Build the
-# whole set under its own tag, so it replaces no other build:
+# The node's docker: one of test-infra/docker-versions, the first when unset. The
+# default's images are built under FLUX_E2E_TAG and every other version's under
+# FLUX_E2E_TAG-d<version> (verify-images.sh holds each tag to its version), so
+# DOCKER_VERSIONS=all builds the whole matrix:
 #
-#   DOCKER_VERSION=5:27.5.1-1~ubuntu.24.04~noble FLUX_E2E_TAG=firewall-d27 ./test-infra/build-images.sh
-if [ -n "${DOCKER_VERSION:-}" ]; then
-  MIRROR_ARGS+=(--build-arg "DOCKER_VERSION=${DOCKER_VERSION}")
+#   FLUX_E2E_TAG=gate DOCKER_VERSIONS=all ./test-infra/build-images.sh
+#   FLUX_E2E_TAG=gate-d28.1.1 DOCKER_VERSION=28.1.1 ./test-infra/build-images.sh
+if [ "${DOCKER_VERSIONS:-}" = all ]; then
+  for version in $(test-infra/docker-versions.sh); do
+    if [ "$version" = "$(test-infra/docker-versions.sh default)" ]; then
+      FLUX_E2E_TAG="$TAG" DOCKER_VERSION="$version" DOCKER_VERSIONS= "$REPO_ROOT/test-infra/build-images.sh" "$@"
+    else
+      FLUX_E2E_TAG="${TAG}-d${version}" DOCKER_VERSION="$version" DOCKER_VERSIONS= "$REPO_ROOT/test-infra/build-images.sh" "$@"
+    fi
+  done
+  exit 0
 fi
+DOCKER_VERSION="${DOCKER_VERSION:-$(test-infra/docker-versions.sh default)}"
+if ! test-infra/docker-versions.sh | grep -qx "$DOCKER_VERSION"; then
+  echo "build-images: docker ${DOCKER_VERSION} is not one of test-infra/docker-versions" >&2
+  exit 1
+fi
+MIRROR_ARGS+=(--build-arg "DOCKER_VERSION=$(test-infra/docker-versions.sh apt "$DOCKER_VERSION")")
 
 # The stub set is DERIVED, never listed: it differs by lineage (v9 carries a
 # fluxdrive-stub the development lineage neither builds nor references), and a
@@ -82,12 +98,13 @@ build_fluxos() {
     echo "==> fixture ${fixture}"
     bash "${fixture}/build.sh"
   done
-  echo "==> flux-e2e-fluxos-01:${TAG} (syncthing ${SYNCTHING_VERSION})"
+  echo "==> flux-e2e-fluxos-01:${TAG} (syncthing ${SYNCTHING_VERSION}, docker ${DOCKER_VERSION})"
   docker build -f test-infra/Dockerfile.fluxos \
     ${MIRROR_ARGS[@]+"${MIRROR_ARGS[@]}"} \
     --build-arg "SYNCTHING_VERSION=${SYNCTHING_VERSION}" \
     --label "flux.e2e.src=$(test-infra/image-digest.sh fluxos-01)" \
     --label "flux.e2e.syncthing=${SYNCTHING_VERSION}" \
+    --label "flux.e2e.docker=${DOCKER_VERSION}" \
     -t "flux-e2e-fluxos-01:${TAG}" .
 }
 

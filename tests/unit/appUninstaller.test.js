@@ -167,6 +167,7 @@ describe('appUninstaller tests', () => {
       setRemovedByFluxOs: sinon.stub().resolves(),
       setVolumeImageRemovedByFluxOs: sinon.stub().resolves(),
       setVolumeOwed: sinon.stub().resolves(),
+      clearRestartLadder: sinon.stub().resolves(),
       remove: sinon.stub().resolves(),
     };
     dockerServiceStub = {
@@ -593,6 +594,54 @@ describe('appUninstaller tests', () => {
 
       sinon.assert.calledOnceWithExactly(runtimeStateStub.setVolumeOwed, 'fluxdb_testapp');
       sinon.assert.notCalled(runtimeStateStub.setVolumeImageRemovedByFluxOs);
+    });
+  });
+
+  // The crashes a restart ladder holds are the old container's: a rebuilt one
+  // starts at once, and is paced only for crashes of its own.
+  describe('the restart ladder of a container taken down to be built again', () => {
+    const component = { name: 'web', repotag: 'repo/web:v1' };
+    const app = { name: 'testapp', repotag: 'repo/app:v1' };
+    const REBUILDS = [
+      { name: 'a soft uninstall of a component', identifier: 'web_testapp', run: () => appUninstaller.softUninstallComponent('testapp', 'fluxweb_testapp', component, null) },
+      { name: 'a soft uninstall of an app', identifier: 'testapp', run: () => appUninstaller.softUninstallApplication('testapp', 'fluxtestapp', app, null) },
+      { name: 'a hard uninstall of a component owed a new volume', identifier: 'web_testapp', run: () => appUninstaller.hardUninstallComponent('testapp', 'fluxweb_testapp', component, null, null, false, { owesVolume: true }) },
+      { name: 'a hard uninstall of an app owed a new volume', identifier: 'testapp', run: () => appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', app, null, null, false, { owesVolume: true }) },
+    ];
+
+    REBUILDS.forEach(({ name, identifier, run }) => {
+      it(`is cleared by ${name}, once its container is gone`, async () => {
+        await run();
+
+        sinon.assert.calledOnceWithExactly(runtimeStateStub.clearRestartLadder, identifier);
+        sinon.assert.callOrder(dockerServiceStub.appDockerRemove, runtimeStateStub.clearRestartLadder);
+      });
+
+      it(`stands when ${name} cannot remove the container`, async () => {
+        dockerServiceStub.appDockerRemove.rejects(new Error('(HTTP code 409) removal of container is already in progress'));
+
+        await run().catch(() => {});
+
+        sinon.assert.calledOnce(dockerServiceStub.appDockerRemove);
+        sinon.assert.notCalled(runtimeStateStub.clearRestartLadder);
+      });
+
+      it(`does not stop ${name} when it cannot be cleared`, async () => {
+        runtimeStateStub.clearRestartLadder.rejects(new Error('db down'));
+
+        await run();
+
+        sinon.assert.calledOnce(runtimeStateStub.clearRestartLadder);
+        sinon.assert.calledOnce(imageReaperStub.reclaimImages);
+      });
+    });
+
+    it('is left to the removal of its record by an uninstall that rebuilds nothing', async () => {
+      await appUninstaller.hardUninstallComponent('testapp', 'fluxweb_testapp', component, null, null);
+      await appUninstaller.hardUninstallApplication('testapp', 'fluxtestapp', app, null);
+
+      sinon.assert.calledTwice(dockerServiceStub.appDockerRemove);
+      sinon.assert.notCalled(runtimeStateStub.clearRestartLadder);
     });
   });
 

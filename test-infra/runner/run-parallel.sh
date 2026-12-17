@@ -96,6 +96,11 @@ if ! "$PWD/../verify-images.sh"; then
 fi
 export E2E_IMAGES_VERIFIED=1
 
+# The default image runs the docker the network's nodes run (check-docker-versions.sh).
+if ! "$PWD/../check-docker-versions.sh"; then
+  abort 92 "###ABORT test-infra/docker-versions does not match the network - see above."
+fi
+
 # The kernel neighbor (ARP) table must hold every container across every
 # concurrent fleet. At the default hard cap (gc_thresh3=1024) six 10-node
 # fleets overflow it: new entries are refused, packets to whichever addresses
@@ -182,6 +187,28 @@ for s in $SUITES; do
 done
 if [ ${#chosen_files[@]} -gt 0 ] && ! ./ensure-upgrade-bases.sh "${chosen_files[@]}" 2>&1 | tee -a "$DLOG"; then
   abort 91 "###ABORT a suite's upgrade base could not be built - see above."
+fi
+
+# A suite whose subject is docker's own behaviour says so in its first lines
+# (`// docker: each`) and runs once more on every other docker in
+# test-infra/docker-versions, from the images built under FLUX_E2E_TAG-d<version>.
+# Each run is a slot of its own, <suite>-d<version>; the images of every version a
+# slot needs are verified before anything is launched.
+SLOTS="$SUITES"
+other_dockers=$(../docker-versions.sh | tail -n +2)
+docker_slots=""
+for f in "${chosen_files[@]}"; do
+  head -5 "$f" | grep -qx '// docker: each' || continue
+  n=$(basename "$f" | sed -E 's#^([0-9]+)-.*#\1#')
+  for v in $other_dockers; do docker_slots="$docker_slots ${n}-d${v}"; done
+done
+if [ -n "$docker_slots" ]; then
+  for v in $other_dockers; do
+    if ! FLUX_E2E_TAG="${FLUX_E2E_TAG:-latest}-d${v}" "$PWD/../verify-images.sh"; then
+      abort 96 "###ABORT the docker ${v} images do not match the tree - build them with DOCKER_VERSIONS=all."
+    fi
+  done
+  SLOTS="$SLOTS$docker_slots"
 fi
 
 free_mb(){ free -m | awk '/^Mem:/{print $7}'; }
@@ -361,12 +388,24 @@ trap stop_captures EXIT
 
 declare -A PID2SUITE
 
-launch(){
+# A slot is a suite number, or <number>-d<docker version> for its run on another
+# docker. Its lines name the suite by number, as every reader of this log
+# matches it, and the docker after it.
+slot_label(){
   local s=$1
-  SUITE_GLOB="tests/${s}-*.js" E2E_RUN_LABEL="par-${s}-$$" E2E_LOG_DIR="$LOGROOT/$s" \
+  case "$s" in
+    *-d*) printf '%s docker=%s' "${s%%-d*}" "${s#*-d}" ;;
+    *) printf '%s' "$s" ;;
+  esac
+}
+
+launch(){
+  local s=$1 n=${1%%-d*} tag=${FLUX_E2E_TAG:-latest}
+  case "$s" in *-d*) tag="${tag}-d${s#*-d}" ;; esac
+  FLUX_E2E_TAG="$tag" SUITE_GLOB="tests/${n}-*.js" E2E_RUN_LABEL="par-${s}-$$" E2E_LOG_DIR="$LOGROOT/$s" \
     bash "$RUNNER" > "$LOGROOT/$s.out" 2>&1 {CAPTURE_HOLD}>&- &
   PID2SUITE[$!]=$s
-  log "LAUNCH  suite $s pid=$! inflight=${#PID2SUITE[@]} avail=$(free_mb)MB"
+  log "LAUNCH  suite $(slot_label "$s") pid=$! inflight=${#PID2SUITE[@]} avail=$(free_mb)MB"
 }
 
 reap(){
@@ -376,14 +415,14 @@ reap(){
       wait "$pid"; rc=$?
       s=${PID2SUITE[$pid]}
       res=$(grep -aoE '###RUN-DONE.*' "$LOGROOT/$s.out" 2>/dev/null | tail -1)
-      log "DONE    suite $s rc=$rc :: ${res:-<no RUN-DONE marker>}"
+      log "DONE    suite ${s%%-d*} rc=$rc$(case "$s" in *-d*) printf ' docker=%s' "${s#*-d}" ;; esac) :: ${res:-<no RUN-DONE marker>}"
       unset 'PID2SUITE[$pid]'
     fi
   done
 }
 
-log "START   MAXN=$MAXN MIN_FREE_MB=$MIN_FREE_MB MAX_LOAD=$MAX_LOAD suites=$(echo $SUITES | wc -w) head=$(git -C "$PWD" rev-parse --short HEAD 2>/dev/null)"
-for s in $SUITES; do
+log "START   MAXN=$MAXN MIN_FREE_MB=$MIN_FREE_MB MAX_LOAD=$MAX_LOAD suites=$(echo $SLOTS | wc -w) head=$(git -C "$PWD" rev-parse --short HEAD 2>/dev/null)"
+for s in $SLOTS; do
   while :; do
     reap
     if [ "${#PID2SUITE[@]}" -lt "$MAXN" ] && [ "$(free_mb)" -gt "$MIN_FREE_MB" ] && [ "$(load_1m)" -lt "$MAX_LOAD" ]; then break; fi
@@ -397,7 +436,7 @@ while [ "${#PID2SUITE[@]}" -gt 0 ]; do reap; sleep 3; done
 # ---- aggregate ----
 log "===== AGGREGATE ====="
 pass=0; fail=0; failed=""
-for s in $SUITES; do
+for s in $SLOTS; do
   rd=$(grep -aoE '###RUN-DONE suites_pass=[0-9]+ suites_fail=[0-9]+' "$LOGROOT/$s.out" 2>/dev/null | tail -1)
   sp=$(printf '%s' "$rd" | sed -nE 's/.*suites_pass=([0-9]+).*/\1/p')
   sf=$(printf '%s' "$rd" | sed -nE 's/.*suites_fail=([0-9]+).*/\1/p')
