@@ -309,6 +309,7 @@ module.exports = {
     availabilityRecheckMs: 60000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
+    networkLossConfirmMs: 2 * 60 * 1000,
     publicIpAsksBeforeDos: 48,
     appsPortCheck: {
       timeoutsMs: {

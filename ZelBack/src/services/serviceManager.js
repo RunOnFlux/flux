@@ -85,6 +85,8 @@ const cloudUIUpdateService = require('./cloudUIUpdateService');
 const appTamperingBlocklistService = require('./appTamperingBlocklistService');
 const residentialNodeDosService = require('./residentialNodeDosService');
 const peerSetStabilityService = require('./peerSetStabilityService');
+const networkLossService = require('./networkLossService');
+const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const dosRecurrenceService = require('./dosRecurrenceService');
 const outboundPathService = require('./outboundPathService');
 const uplinkService = require('./uplinkService');
@@ -573,6 +575,16 @@ async function startFluxFunctions() {
       offPeerEvent: (event, cb) => peerManager.removeListener(event, cb),
       onNodeExpired: nodeConfirmationService.onNodeExpired,
       isAboveThreshold: () => peerManager.isAboveThreshold(),
+    });
+
+    // A node with no network is held out of service until a peer connects, or
+    // until fluxd reports it expired. Only a node fluxd confirms can lose its network.
+    networkHealthMonitor.setNodeConfirmed(() => nodeConfirmationService.isConfirmed());
+    networkLossService.start({
+      onNetworkLost: (cb) => networkHealthMonitor.onNetworkLost(cb),
+      onNetworkBack: (cb) => networkHealthMonitor.onNetworkBack(cb),
+      onNodeExpired: nodeConfirmationService.onNodeExpired,
+      forgetLoss: () => networkHealthMonitor.forgetLoss(),
     });
 
     // Whether this node's calls to other nodes reach them. Started beside the
