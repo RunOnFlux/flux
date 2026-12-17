@@ -3,6 +3,8 @@ const sinon = require('sinon');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunicationUtils');
+const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const { NodeForm, nodeCallerOfBody } = require('../../ZelBack/src/services/nodeRequests/nodeRequest');
 const peerIdentityService = require('../../ZelBack/src/services/peerIdentityService');
 const nodeSigner = require('../../ZelBack/src/services/utils/nodeSigner');
 const holderEntries = require('../../ZelBack/src/services/appNeighbours/holderEntries');
@@ -64,7 +66,7 @@ describe('neighbourMesh tests', () => {
     sinon.stub(peerIdentityService, 'askSigned').callsFake(async (ip, path, purpose, body) => {
       const fields = await body('00'.repeat(16));
       asked.push({
-        ip, path, purpose, frames: fields.frames,
+        ip, path, purpose, frames: fields.frames, body: fields,
       });
       if (silent.has(ip)) return { verdict: peerIdentityService.IdentityVerdict.UNREACHABLE };
       const answer = path === neighbourMesh.NEIGHBOUR_PATH ? { appName: APP, frames: answerFrames } : { appName: APP, newer: 1 };
@@ -216,6 +218,48 @@ describe('neighbourMesh tests', () => {
       expect(answered).to.equal(6);
       expect(asked.filter((call) => call.path === neighbourMesh.NEIGHBOUR_PATH)).to.have.length(6);
       expect(neighbourMesh.entriesOf(APP).map((e) => e.holder)).to.deep.equal([colOf(8)]);
+    });
+  });
+
+  describe('a request this node sends, as the receiving node\'s router reads it', () => {
+    const SIGNERS = {
+      1: { version: 1, sender: { pubKey: 'key0' } },
+      2: { version: 2, sender: { version: 2, from: colOf(OWN), cert: 'cert0' } },
+    };
+
+    // What the receiving router makes of the body publish() sent to its first neighbour.
+    async function callerAtNeighbour() {
+      await neighbourMesh.publish(APP, DOWN);
+      const [{ ip, body }] = asked;
+      fluxNetworkHelper.getLocalSocketAddress.resolves(ip);
+      return nodeCallerOfBody(body, [NodeForm.ADDRESSED]);
+    }
+
+    beforeEach(() => {
+      sinon.stub(fluxNetworkHelper, 'verifySignedFluxnodeMessage').resolves(true);
+      sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').callsFake(async (ip) => (ip === ipOf(OWN)
+        ? { pubkey: 'key0', txhash: '78'.repeat(32), outidx: '0' } : null));
+    });
+
+    [1, 2].forEach((version) => {
+      it(`is admitted as this node's collateral when signed in version ${version}`, async () => {
+        const signer = SIGNERS[version];
+        nodeSigner.nodeSigner.resolves(signer);
+        nodeSigner.signedRequestTo.callsFake(async (_, ip, fields) => ({ ...fields, ...signer.sender, signature: 'sig' }));
+        const nodeCaller = await callerAtNeighbour();
+        expect(nodeCaller.address).to.equal(ipOf(OWN));
+        const answer = await neighbourMesh.holderEntriesAnswer({ body: asked[0].body, nodeCaller }, res);
+        expect(answer.status).to.equal('success');
+        expect(neighbourMesh.entriesOf(APP).map((e) => e.holder)).to.include(colOf(OWN));
+      });
+    });
+
+    it('refuses a version 1 caller whose key the list does not hold at its address', async () => {
+      nodeSigner.nodeSigner.resolves(SIGNERS[1]);
+      nodeSigner.signedRequestTo.callsFake(async (_, ip, fields) => ({ ...fields, pubKey: 'other', signature: 'sig' }));
+      const nodeCaller = await callerAtNeighbour();
+      const answer = await neighbourMesh.holderEntriesAnswer({ body: asked[0].body, nodeCaller }, res);
+      expect(answer.data.code).to.equal(401);
     });
   });
 });
