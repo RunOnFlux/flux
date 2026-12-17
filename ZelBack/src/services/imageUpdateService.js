@@ -6,6 +6,7 @@
  * Replaces the external containrrr/watchtower Docker container.
  */
 
+const crypto = require('crypto');
 const config = require('config');
 const log = require('../lib/log');
 const dockerService = require('./dockerService');
@@ -15,6 +16,7 @@ const registryCredentialHelper = require('./utils/registryCredentialHelper');
 const { ImageVerifier } = require('./utils/imageVerifier');
 const serviceHelper = require('./serviceHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
+const appTurns = require('./appNeighbours/appTurns');
 
 const CHECK_INTERVAL = config.fluxapps.imageUpdateCheckIntervalMs || 6 * 60 * 60 * 1000;
 const DELAY_BETWEEN_APPS = config.fluxapps.imageUpdateDelayBetweenAppsMs || 5000;
@@ -22,6 +24,11 @@ const DELAY_AFTER_REDEPLOY = config.fluxapps.imageUpdateDelayAfterRedeployMs || 
 const INITIAL_DELAY_MIN = config.fluxapps.imageUpdateInitialDelayMinMs || 10 * 60 * 1000;
 const INITIAL_DELAY_MAX = config.fluxapps.imageUpdateInitialDelayMaxMs || 30 * 60 * 1000;
 const DELAY_BETWEEN_COMPONENTS = config.fluxapps.imageUpdateDelayBetweenComponentsMs || 1000;
+// How soon an app waiting for its turn asks again when its schedule cannot be told.
+const TURN_RECHECK_MS = 60 * 1000;
+
+// Apps whose new images wait for this holder's turn: appName -> { operation, timer }.
+const waitingForTurn = new Map();
 
 // Track the timers
 let checkIntervalTimer = null;
@@ -306,6 +313,73 @@ async function triggerAppUpdate(appSpec) {
 }
 
 /**
+ * What an app's holders go down for when they move onto new images: the same on every holder that
+ * finds the same digests, so holders stuck on one set of images count toward the stop together.
+ * @param {Array<{name: string, remoteDigest: string}>} components The components with new images.
+ * @returns {string}
+ */
+function imageOperationOf(components) {
+  const digests = components.map(({ name, remoteDigest }) => `${name}@${remoteDigest}`).sort().join('|');
+  return `image:${crypto.createHash('sha256').update(digests).digest('hex').slice(0, 32)}`;
+}
+
+/**
+ * Asks again at `at` whether this holder may move the app onto its new images.
+ * @param {object} appSpec
+ * @param {string} operation
+ * @param {number} at Epoch ms.
+ */
+function askAgainAt(appSpec, operation, at) {
+  clearTimeout(waitingForTurn.get(appSpec.name)?.timer);
+  // eslint-disable-next-line no-use-before-define
+  const timer = setTimeout(() => updateInTurn(appSpec, operation).catch((error) => log.error(`imageUpdateService - ${appSpec.name}: ${error.message}`)), Math.max(0, at - Date.now()));
+  timer.unref?.();
+  waitingForTurn.set(appSpec.name, { operation, timer });
+}
+
+/**
+ * Moves an app onto its new images in this holder's group's turn, once a neighbour has taken its
+ * "down"; otherwise asks again when the turn allows. Tells the app's holders it is up once the
+ * redeploy has ended, whatever its outcome.
+ * @param {object} appSpec
+ * @param {string} operation
+ * @returns {Promise<boolean>} True when the app was taken down to be redeployed.
+ */
+async function updateInTurn(appSpec, operation) {
+  const decision = await appTurns.decide(appSpec.name, 'short', operation);
+  const heard = decision.go && await appTurns.goingDown(appSpec.name, 'short', operation);
+  fluxEventBus.publish('imageUpdate:turn', {
+    appName: appSpec.name, operation, go: heard, why: decision.go && !heard ? 'no neighbour took its down entry' : decision.why, at: Date.now(),
+  });
+  if (!heard) {
+    askAgainAt(appSpec, operation, decision.askAt ?? Date.now() + TURN_RECHECK_MS);
+    return false;
+  }
+  clearTimeout(waitingForTurn.get(appSpec.name)?.timer);
+  waitingForTurn.delete(appSpec.name);
+  try {
+    return await triggerAppUpdate(appSpec);
+  } finally {
+    await appTurns.backUp(appSpec.name).catch((error) => log.error(`imageUpdateService - ${appSpec.name}: its holders were not told it is up: ${error.message}`));
+  }
+}
+
+/**
+ * Moves an app onto the images its tags name now: in this holder's turn while app neighbours are
+ * in force and the app takes turns, at once otherwise. An app already waiting for its turn for
+ * the same images is left waiting.
+ * @param {object} appSpec
+ * @param {Array<{name: string, remoteDigest: string}>} components The components with new images.
+ * @returns {Promise<boolean>} True when the app was taken down to be redeployed.
+ */
+async function updateApp(appSpec, components) {
+  if (!appTurns.inForce() || !await appTurns.takesTurns(appSpec.name)) return triggerAppUpdate(appSpec);
+  const operation = imageOperationOf(components);
+  if (waitingForTurn.get(appSpec.name)?.operation === operation) return false;
+  return updateInTurn(appSpec, operation);
+}
+
+/**
  * Main function that checks all installed apps for updates.
  * Called periodically by the interval timer.
  */
@@ -346,9 +420,14 @@ async function checkForImageUpdates() {
           break;
         }
 
+        if (!updateStatus.needsUpdate && waitingForTurn.has(appSpec.name)) {
+          clearTimeout(waitingForTurn.get(appSpec.name).timer);
+          waitingForTurn.delete(appSpec.name);
+        }
+
         if (updateStatus.needsUpdate) {
           // eslint-disable-next-line no-await-in-loop
-          const redeployTriggered = await triggerAppUpdate(appSpec);
+          const redeployTriggered = await updateApp(appSpec, updateStatus.components);
           if (redeployTriggered) {
             updatesTriggered += 1;
             // Wait longer after triggering a redeploy
@@ -419,6 +498,8 @@ function stopImageUpdateService() {
     clearInterval(checkIntervalTimer);
     checkIntervalTimer = null;
   }
+  waitingForTurn.forEach(({ timer }) => clearTimeout(timer));
+  waitingForTurn.clear();
   log.info('Image update service stopped');
 }
 
@@ -432,4 +513,6 @@ module.exports = {
   digestReference,
   checkAppForUpdates,
   triggerAppUpdate,
+  imageOperationOf,
+  updateApp,
 };
