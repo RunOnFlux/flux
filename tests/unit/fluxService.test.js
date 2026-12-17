@@ -103,10 +103,10 @@ const labFluxService = proxyquire(
 );
 
 // fluxd's published directories laid out on this machine, as fluxd keeps them:
-// a chain with its three databases and a debug log, owned by this test's user.
-async function fluxdLayout() {
+// a chain with its databases (by default all three) and a debug log, owned by this test's user.
+async function fluxdLayout(databases = ['determ_zelnodes', 'chainstate', 'blocks']) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxd-layout-'));
-  await Promise.all(['determ_zelnodes', 'chainstate', 'blocks'].map((db) => fs.mkdir(path.join(dir, 'chain', db), { recursive: true })));
+  await Promise.all(databases.map((db) => fs.mkdir(path.join(dir, 'chain', db), { recursive: true })));
   await fs.mkdir(path.join(dir, 'log'));
   await fs.writeFile(path.join(dir, 'log', 'debug.log'), 'fluxd started\nfluxd synced\n');
   const real = await fs.realpath(dir);
@@ -4323,6 +4323,97 @@ describe('fluxService tests', () => {
         await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, generateResponse());
 
         sinon.assert.calledOnceWithExactly(chainTar, layout.realChain, ['determ_zelnodes', 'chainstate', 'blocks'], process.getuid());
+      } finally {
+        await layout.remove();
+      }
+    });
+
+    // A node whose fluxd keeps the fluxnode state in its chainstate, prepared for a stream:
+    // `exportResult` is what runCommand answers for fluxd's export. Returns the stream's
+    // response, the chainTar stub and the export's call.
+    async function streamWithoutDetermZelnodes(exportResult, body = {}) {
+      delete process.env.FLUXOS_API_SOCKET;
+      const layout = await fluxdLayout(['chainstate', 'blocks']);
+      try {
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
+        const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
+        await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
+        readFluxdDirs.resolves(layout.published);
+        daemonServiceUtils.buildFluxdClient.rejects(
+          Object.assign(new Error('no RPC port'), { code: daemonServiceUtils.FLUXD_RPC_PORT_UNPUBLISHED }),
+        );
+        runCommandStub.withArgs('fluxd').resolves(exportResult);
+        sinon.stub(serviceHelper, 'dirInfo').resolves({ count: 0, size: 0 });
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+        const chainTar = sinon.stub(fluxdFiles, 'chainTar').throws(new Error('stop here'));
+        const res = generateResponse();
+        await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body }, res);
+        const exportCall = runCommandStub.getCalls().find((c) => c.args[0] === 'fluxd');
+        return {
+          res, chainTar, exportCall, realChain: layout.realChain,
+        };
+      } finally {
+        await layout.remove();
+      }
+    }
+
+    it('a chain whose fluxnode state is in its chainstate streams with the determ_zelnodes fluxd writes for an earlier release', async () => {
+      const { chainTar, exportCall, realChain } = await streamWithoutDetermZelnodes({ error: null });
+
+      const { params } = exportCall.args[1];
+      expect(params.slice(0, 2)).to.eql(['-datadir=/home/flux/.flux', '-conf=/home/flux/.flux/flux.conf']);
+      const dir = params[2].replace('-exportlegacynodedb=', '');
+      sinon.assert.calledOnceWithExactly(
+        chainTar,
+        realChain,
+        [{ name: 'determ_zelnodes', base: dir }, 'chainstate', 'blocks'],
+        process.getuid(),
+      );
+      expect(await fs.stat(dir).catch(() => null)).to.equal(null, 'the export is removed after the stream');
+    });
+
+    it('a chain no earlier release follows streams its chainstate and blocks alone', async () => {
+      const refused = { error: Object.assign(new Error('exit 3'), { code: 3 }), stderr: 'under the PON-VRF upgrade' };
+      const { chainTar, realChain } = await streamWithoutDetermZelnodes(refused);
+
+      sinon.assert.calledOnceWithExactly(chainTar, realChain, ['chainstate', 'blocks'], process.getuid());
+    });
+
+    it('a failed export sends no chain', async () => {
+      const failed = { error: Object.assign(new Error('exit 1'), { code: 1 }), stderr: 'Error opening block database' };
+      const { res, chainTar } = await streamWithoutDetermZelnodes(failed);
+
+      sinon.assert.calledWithExactly(res.status, 500);
+      sinon.assert.notCalled(chainTar);
+    });
+
+    it('a chain whose fluxnode state is in its chainstate is refused in unsafe mode', async () => {
+      const { res, chainTar, exportCall } = await streamWithoutDetermZelnodes({ error: null }, { unsafe: true });
+
+      sinon.assert.calledWithExactly(res.status, 422);
+      expect(res.statusMessage).to.include('safe mode only');
+      expect(exportCall).to.equal(undefined);
+      sinon.assert.notCalled(chainTar);
+    });
+
+    it('a determ_zelnodes that is not fluxd\'s own directory refuses the stream', async () => {
+      delete process.env.FLUXOS_API_SOCKET;
+      const layout = await fluxdLayout(['chainstate', 'blocks']);
+      try {
+        await fs.symlink(os.tmpdir(), path.join(layout.realChain, 'determ_zelnodes'));
+        sinon.stub(daemonServiceUtils, 'fluxdDataDir').returns('/home/flux/.flux');
+        const readFluxdDirs = sinon.stub(fluxdCredentials, 'readFluxdDirs').resolves(null);
+        await fluxService.streamChainPreparation(preparationRequest(), generateResponse());
+        readFluxdDirs.resolves(layout.published);
+        fsPromisesStubs.stat = sinon.stub().callsFake((p) => fs.stat(p));
+        const chainTar = sinon.stub(fluxdFiles, 'chainTar').throws(new Error('stop here'));
+        const res = generateResponse();
+
+        await fluxService.streamChain({ socket: { remoteAddress: '10.20.30.40' }, body: {} }, res);
+
+        expect(res.statusMessage).to.equal('Unable to find chain');
+        sinon.assert.calledWithExactly(res.status, 500);
+        sinon.assert.notCalled(chainTar);
       } finally {
         await layout.remove();
       }
