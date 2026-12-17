@@ -89,6 +89,9 @@ const Checkpoint = Object.freeze({
   // A rebuilt address record is in its staging collection, and the staging
   // collection has not yet replaced the record.
   ADDRESS_RECORD_BEFORE_SWAP: 'addressRecord:beforeSwap',
+  // A grant-authenticated socket handshake has verified its grant and is not yet listed among
+  // the open connections. Keyed by the grant's Flux ID.
+  SOCKET_GRANT_BEFORE_LISTED: 'socketGrant:beforeListed',
   // A give-up pass holds the pass lock and has not yet read anything.
   GIVEUP_BEFORE_PASS: 'giveUp:beforePass',
   // A block that arrived inside the node list's fetch interval has waited it out,

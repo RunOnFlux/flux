@@ -6,7 +6,8 @@
  * the node it was posted to or any other.
  *
  * The app is installed on node A. Node B holds a connection only to be closed by a
- * revocation posted to A, which reaches B by gossip.
+ * revocation posted to A, which reaches B by gossip. A handshake held on B after its grant
+ * is verified and before it is listed is refused by a revocation posted to B meanwhile.
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
@@ -25,6 +26,7 @@ import {
 const A = 1;
 const B = 2;
 const EXPIRING_GRANT_MS = 40000;
+const BEFORE_LISTED = 'socketGrant:beforeListed';
 
 describe('a grant-authenticated socket', function () {
   let env;
@@ -140,6 +142,24 @@ describe('a grant-authenticated socket', function () {
   });
 
   // Last: it revokes the owner's grants.
+  it('is refused when its grant is revoked while its handshake is being accepted', async function () {
+    this.timeout(90000);
+    const node = env.clients[B];
+    const mark = node.getLastEventId();
+    await node.holdCheckpoint(BEFORE_LISTED, delegate.fluxid);
+    let handle;
+    try {
+      handle = await open(delegate, B, '/applogs');
+      await node.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_LISTED && d.key === delegate.fluxid, 30000, { afterId: mark });
+      const posted = await postRevocation(node, delegate.revocation());
+      expect(posted.status).to.equal(200);
+    } finally {
+      await node.releaseCheckpoint(BEFORE_LISTED, delegate.fluxid);
+    }
+    const refusal = await within(handle.connected, 30000, 'the handshake answered');
+    expect(refusal?.message, 'the handshake revoked while it was accepted').to.equal('The session grant has been revoked');
+  });
+
   it('is closed on every node when its grant is revoked, and another Flux ID\'s stays open', async function () {
     this.timeout(60000);
     const onA = await open(owner, A, '/applogs');
