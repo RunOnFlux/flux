@@ -142,7 +142,6 @@ module.exports = {
     publicIpAskIntervalMs: 15000,
     // Longer than the harness's discovery pass (discoveryRetryMs 5 s).
     networkLossConfirmMs: 30000,
-    publicIpAsksBeforeDos: 8,
     maxAppsPerNode: 200,
     blocksLasting: 22000,
     newMinBlocksAllowance: 100,

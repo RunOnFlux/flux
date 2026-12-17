@@ -509,7 +509,7 @@ describe('nodeHealthService tests', () => {
       it('still refuses on a later check while the daemon is degraded', async () => {
         healthyHardware();
         daemonSynced(false);
-        getDOSStateStub.returns({ status: 'success', data: { dosState: 100, dosMessage: 'Flux IP detection failed' } });
+        getDOSStateStub.returns({ status: 'success', data: { dosState: 100, dosMessage: 'Flux is not available for outside communication' } });
 
         const fitness = await nodeHealthService.checkNodeFitness();
 
@@ -561,7 +561,7 @@ describe('nodeHealthService tests', () => {
       it('says a node is unfit once, however often it is asked', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
 
         await nodeHealthService.checkNodeFitness();
@@ -579,13 +579,13 @@ describe('nodeHealthService tests', () => {
       it('does not speak again as the dos score climbs under the same message', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 13, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 13, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
@@ -598,7 +598,7 @@ describe('nodeHealthService tests', () => {
       it('speaks again when a different check is the one failing', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
@@ -656,7 +656,7 @@ describe('nodeHealthService tests', () => {
       it('speaks again when a check that names no cause fails with a new message', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
@@ -672,7 +672,7 @@ describe('nodeHealthService tests', () => {
       it('says so once when the node recovers, and not again', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
