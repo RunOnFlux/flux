@@ -38,6 +38,7 @@ const dockerService = require('./ZelBack/src/services/dockerService');
 const syncthingService = require('./ZelBack/src/services/syncthingService');
 const syncthingFolderWrites = require('./ZelBack/src/services/appMonitoring/syncthingFolderWrites');
 const messageStore = require('./ZelBack/src/services/appMessaging/messageStore');
+const nodeConfirmationService = require('./ZelBack/src/services/nodeConfirmationService');
 const { AppSyncOrchestrator } = require('./ZelBack/src/services/appMessaging/appSyncOrchestrator');
 const { PM2_KILL_TIMEOUT_MS } = require('./ZelBack/src/services/fluxService');
 
@@ -439,7 +440,12 @@ async function shutDown() {
   try {
     const { runningAppsCache } = globalState;
 
-    if (runningAppsCache.size > 0) {
+    // A node that cannot be heard (nodeConfirmationService) neither sends nor records
+    // its shutdown: the network cannot hear it, and its own records keep matching the
+    // network's.
+    if (runningAppsCache.size > 0 && !nodeConfirmationService.canSendMessages()) {
+      log.info('This node cannot be heard: its shutdown is neither sent nor recorded');
+    } else if (runningAppsCache.size > 0) {
       log.info(`Node was running ${runningAppsCache.size} apps, broadcasting shutdown notification to peers...`);
 
       const ip = await fluxNetworkHelper.getLocalSocketAddress();

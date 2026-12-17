@@ -28,11 +28,12 @@ const upnpd = require('../upnpd');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const nodeConfirmationService = require('../nodeConfirmationService');
-const { localAppsInformation, ABSENCE_GRACE_MS, RUNNING_EXPIRY_MS } = require('../utils/appConstants');
+const { localAppsInformation, RUNNING_EXPIRY_MS } = require('../utils/appConstants');
 const { getNonGComponentIdentifiers, parseContainerName, appLocationLapsesAt } = require('../utils/appUtilities');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
 const bootDeadline = require('../utils/bootDeadline');
 const ownLocationLapse = require('./ownLocationLapse');
+const { peerManager } = require('../utils/peerState');
 
 /**
  * Get all installed apps from local database
@@ -199,9 +200,10 @@ async function confirmHeldApp(appName, componentsToStart, localSocketAddr, hold,
  *   decided as above (confirmHeldApp).
  * @param {string} localSocketAddr This node's address, which its location records name.
  * @param {string[]} [leaving] Where the apps boot removes are added, each as it is decided.
+ * @param {number} [deadline] By when the apps are decided, epoch ms: boot's deadline.
  * @returns {Promise<Object>} Results of the reconciliation
  */
-async function reconcileAppsOnBoot(localSocketAddr, leaving = []) {
+async function reconcileAppsOnBoot(localSocketAddr, leaving = [], deadline = bootDeadline.at()) {
   const results = {
     appsChecked: 0,
     appsStarted: [],
@@ -212,7 +214,6 @@ async function reconcileAppsOnBoot(localSocketAddr, leaving = []) {
     appsUnconfirmed: [], // location unreadable: held stopped until it can be read
   };
 
-  const deadline = bootDeadline.at();
   try {
     log.info('appStartupManager - Starting boot reconciliation check');
 
@@ -534,8 +535,10 @@ async function manageAppsOnBoot(bootContext) {
     } else if (bootContext.unreadable) {
       log.warn('appStartupManager - Boot context unreadable: whether locations expired is decided app by app');
     } else {
-      const locationsExpired = (bootContext.cleanShutdown && bootContext.downtimeMs > ABSENCE_GRACE_MS)
-        || bootContext.downtimeMs > RUNNING_EXPIRY_MS;
+      // Down past a location record's whole life, every record has lapsed. A shorter
+      // downtime is decided app by app from this node's records, which a shutdown the
+      // network heard has shortened.
+      const locationsExpired = bootContext.downtimeMs > RUNNING_EXPIRY_MS;
 
       if (locationsExpired) {
         log.info(`appStartupManager - Locations expired (downtime ${Math.round(bootContext.downtimeMs / 1000)}s, cleanShutdown=${bootContext.cleanShutdown}), removing all apps`);
@@ -577,15 +580,42 @@ async function manageAppsOnBoot(bootContext) {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const verdict = await unlessTakenOut(bootDeadline.verdict());
     if (verdict === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
-    if (verdict.appsUndecided) {
+    // A node fluxd confirms that has no peer is cut off: it cannot sync, so what is
+    // unmet says nothing of its apps. They are left to their location records lapsing
+    // (ownLocationLapse), stopped ones not started, and decided here once a peer has
+    // brought the app database, bounded by nothing but their records' lapse (a database
+    // that stops answering meanwhile is databaseHealthService's). A node
+    // fluxd does not confirm has no peer by design; it, and a node with a peer, unmet
+    // by the deadline, has its apps removed.
+    const cutOff = nodeConfirmationService.isConfirmationStatusKnown() && nodeConfirmationService.isConfirmed()
+      && peerManager.getNumberOfPeers() === 0;
+    const awaitingPeers = verdict.appsUndecided && cutOff;
+    if (awaitingPeers) {
+      log.warn(`appStartupManager - Not ready by boot's deadline with no peer: ${verdict.unmet.join(', ')}; the apps are left to their location records lapsing, and decided once a peer has brought them`);
+      fluxEventBus.publish('boot:awaitingPeers', { unmet: verdict.unmet });
+      ownLocationLapse.bootDecided();
+      const brought = await unlessTakenOut(Promise.all([globalState.waitForDbReady(), nodeConfirmationService.waitForConfirmationStatus()]));
+      if (brought === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
+      if (!nodeConfirmationService.isConfirmed()) {
+        log.info('appStartupManager - Node not confirmed, removing all apps');
+        return await removeAll('notConfirmed', 'Node not confirmed');
+      }
+      if (nodeDosState.isNodeDos()) {
+        log.error('appStartupManager - Node is in DOS state, removing all apps');
+        return await removeAll('nodeDos', 'Node DOS');
+      }
+    } else if (verdict.appsUndecided) {
       log.error(`appStartupManager - Not ready by boot's deadline: ${verdict.unmet.join(', ')}; removing all apps`);
       return await removeAll('appsUndecided', 'Not ready by boot\'s deadline');
     }
     // The address the apps are decided at is the one this node holds now: known once,
-    // it may have been lost since, which holds nothing.
+    // it may have been lost since, which holds nothing. Past the deadline, waiting for
+    // peers, it is the one it holds then.
     let deadlineTimer;
     const deadlinePassed = new Promise((resolve) => { deadlineTimer = setTimeout(() => resolve(DEADLINE_PASSED), bootDeadline.msLeft()); });
-    const localSocketAddr = await unlessTakenOut(Promise.race([fluxNetworkHelper.waitForLocalSocketAddress(), deadlinePassed]))
+    const localSocketAddr = await unlessTakenOut(awaitingPeers
+      ? fluxNetworkHelper.waitForLocalSocketAddress()
+      : Promise.race([fluxNetworkHelper.waitForLocalSocketAddress(), deadlinePassed]))
       .finally(() => clearTimeout(deadlineTimer));
     if (localSocketAddr === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
     if (localSocketAddr === DEADLINE_PASSED) {
@@ -604,7 +634,7 @@ async function manageAppsOnBoot(bootContext) {
     // departing as it is decided and removed once boot has decided them all.
     const leaving = [];
     try {
-      await reconcileAppsOnBoot(localSocketAddr, leaving);
+      await reconcileAppsOnBoot(localSocketAddr, leaving, awaitingPeers ? Infinity : bootDeadline.at());
     } catch (error) {
       if (!(error instanceof BootAppsReconcileTimeout)) throw error;
       log.error(`appStartupManager - ${error.message}, removing all apps`);

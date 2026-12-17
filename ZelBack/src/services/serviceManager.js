@@ -367,6 +367,16 @@ async function startFluxFunctions() {
     // Before the dependencies are waited for: a stalled one is what this sees.
     // Awaited so a trip recorded in this boot holds the node before boot acts.
     await hostStallService.start();
+    // The database is lost until it first answers: one that never does has the
+    // apps stopped, whatever else boot waits for. Back after that, the reconciler
+    // decides each app again.
+    databaseHealthService.startLossWatch();
+    databaseHealthService.onLossConfirmed(() => {
+      nodeStatusMonitor.stopAppsOnDisk().catch((err) => log.error(`stopping the apps on database loss: ${err.message}`));
+    });
+    databaseHealthService.onBack(() => {
+      appReconciler.enqueueAll('databaseBack').catch((err) => log.error(`reconciling after database loss: ${err.message}`));
+    });
     // Hard dependencies — nothing starts until these are confirmed.
     await dbHelper.waitForMongo();
     databaseHealthService.watch(dbHelper.databaseConnection(), 'main');

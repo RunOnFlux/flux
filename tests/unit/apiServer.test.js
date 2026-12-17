@@ -12,6 +12,7 @@ const globalState = require('../../ZelBack/src/services/utils/globalState');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const fluxCommunicationMessagesSender = require('../../ZelBack/src/services/fluxCommunicationMessagesSender');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
+const nodeConfirmationService = require('../../ZelBack/src/services/nodeConfirmationService');
 const { AppSyncOrchestrator } = require('../../ZelBack/src/services/appMessaging/appSyncOrchestrator');
 const { PM2_KILL_TIMEOUT_MS } = require('../../ZelBack/src/services/fluxService');
 const serviceManager = require('../../ZelBack/src/services/serviceManager');
@@ -676,6 +677,7 @@ describe('handleSigterm drains syncthing folders before it exits', () => {
   });
 
   it('expires only its own location rows broadcast before the sigterm', async () => {
+    sinon.stub(nodeConfirmationService, 'canSendMessages').returns(true);
     globalState.runningAppsCache.add('fluxprobe_app');
     sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('203.0.113.7:16127');
     sinon.stub(fluxCommunicationMessagesSender, 'broadcastMessageToAll').resolves({ version: 1, timestamp: 1, pubKey: 'P', signature: 'S' });
@@ -685,6 +687,22 @@ describe('handleSigterm drains syncthing folders before it exits', () => {
     await apiServer.handleSigterm();
 
     sinon.assert.calledOnceWithExactly(expire, '203.0.113.7:16127', sinon.match.number);
+    globalState.runningAppsCache.clear();
+  });
+
+  it('neither sends nor records its sigterm when the network cannot hear it', async () => {
+    sinon.stub(nodeConfirmationService, 'canSendMessages').returns(false);
+    globalState.runningAppsCache.add('fluxprobe_app');
+    sinon.stub(fluxNetworkHelper, 'getLocalSocketAddress').resolves('203.0.113.7:16127');
+    const broadcast = sinon.stub(fluxCommunicationMessagesSender, 'broadcastMessageToAll').resolves({ version: 1, timestamp: 1, pubKey: 'P', signature: 'S' });
+    const stored = sinon.stub(messageStore, 'storeAppStateEvent').resolves();
+    const expire = sinon.stub(messageStore, 'expireLocationsForSigterm').resolves();
+
+    await apiServer.handleSigterm();
+
+    sinon.assert.notCalled(broadcast);
+    sinon.assert.notCalled(stored);
+    sinon.assert.notCalled(expire);
     globalState.runningAppsCache.clear();
   });
 

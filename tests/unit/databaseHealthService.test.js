@@ -170,3 +170,108 @@ describe('databaseHealthService tests', () => {
     });
   });
 });
+
+describe('databaseHealthService database loss', () => {
+  const LOSS_MS = config.database.lossConfirmMs;
+  let clock;
+  let client;
+  let confirmed;
+  let back;
+  let confirmedCalls;
+  let backCalls;
+
+  const answered = () => client.emit('commandSucceeded', {});
+  const failedCall = () => client.emit('connectionClosed', { connectionId: 1, reason: 'error' });
+
+  before(() => {
+    databaseHealthService.onLossConfirmed(() => confirmed());
+    databaseHealthService.onBack(() => back());
+  });
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+    client = new EventEmitter();
+    databaseHealthService.watch(client, 'main');
+    confirmedCalls = 0;
+    backCalls = 0;
+    confirmed = () => { confirmedCalls += 1; };
+    back = () => { backCalls += 1; };
+  });
+
+  afterEach(() => {
+    databaseHealthService.stop();
+    clock.restore();
+    sinon.restore();
+  });
+
+  it('is lost from FluxOS\'s start until the database first answers', () => {
+    databaseHealthService.startLossWatch();
+    expect(databaseHealthService.isLost()).to.equal(true);
+
+    answered();
+
+    expect(databaseHealthService.isLost()).to.equal(false);
+  });
+
+  it('stops the apps once the database has not answered for lossConfirmMs, once', async () => {
+    databaseHealthService.startLossWatch();
+
+    await clock.tickAsync(LOSS_MS - 1);
+    expect(confirmedCalls).to.equal(0);
+    await clock.tickAsync(1);
+    failedCall();
+    await clock.tickAsync(LOSS_MS);
+
+    expect(confirmedCalls).to.equal(1);
+  });
+
+  it('times the loss from its first call not answered, whatever fails after', async () => {
+    answered();
+    failedCall();
+    await clock.tickAsync(LOSS_MS / 2);
+    client.emit('serverHeartbeatFailed', {});
+    await clock.tickAsync(LOSS_MS / 2);
+
+    expect(confirmedCalls).to.equal(1);
+  });
+
+  it('decides the apps again when the database answers after they were stopped', async () => {
+    failedCall();
+    await clock.tickAsync(LOSS_MS);
+
+    answered();
+
+    expect(backCalls).to.equal(1);
+    expect(databaseHealthService.isLost()).to.equal(false);
+  });
+
+  it('stops nothing and decides nothing again when the database answers within lossConfirmMs', async () => {
+    failedCall();
+    await clock.tickAsync(LOSS_MS - 1);
+
+    answered();
+    await clock.tickAsync(LOSS_MS);
+
+    expect(confirmedCalls).to.equal(0);
+    expect(backCalls).to.equal(0);
+  });
+
+  [
+    ['a connection closed by an error', () => failedCall()],
+    ['a heartbeat failed', () => client.emit('serverHeartbeatFailed', {})],
+    ['no pooled connection to be had', () => client.emit('connectionCheckOutFailed', { reason: 'connectionError' })],
+    ['a wait for a pooled connection that ran out', () => client.emit('connectionCheckOutFailed', { reason: 'timeout' })],
+  ].forEach(([what, fail]) => {
+    it(`is lost on ${what}`, () => {
+      fail();
+
+      expect(databaseHealthService.isLost()).to.equal(true);
+    });
+  });
+
+  it('is not lost on a connection closed for any reason but an error', () => {
+    client.emit('connectionClosed', { connectionId: 1, reason: 'stale' });
+
+    expect(databaseHealthService.isLost()).to.equal(false);
+  });
+});
