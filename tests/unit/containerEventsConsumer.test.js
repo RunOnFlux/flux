@@ -73,7 +73,7 @@ describe('containerEventsConsumer die bridge', () => {
       stubs.dockerService.dockerGetEvents.resolves(stream);
       try {
         await containerEventsConsumer.start();
-        expect(stubs.dockerService.dockerGetEvents.firstCall.args[0].filters.event).to.have.members(['die', 'stop']);
+        expect(stubs.dockerService.dockerGetEvents.firstCall.args[0].filters.event).to.have.members(['die', 'stop', 'start', 'health_status']);
 
         stream.emit('data', Buffer.from(stopLine('fluxwww_app')));
         await new Promise((resolve) => { setImmediate(resolve); });
@@ -101,6 +101,28 @@ describe('containerEventsConsumer die bridge', () => {
   // 'error'/'end' (raw socket teardown), and one outage firing several of the
   // signals must not double the stream (each duplicate doubles every die
   // event's handling from then on).
+  describe('starts and health changes', () => {
+    it('tells onComponentChanged of a flux container\'s start and health change, and reconciles neither', async () => {
+      const stream = new EventEmitter();
+      stream.destroy = sinon.stub();
+      stubs.dockerService.dockerGetEvents.resolves(stream);
+      const changed = sinon.stub();
+      containerEventsConsumer.setOnComponentChanged(changed);
+      try {
+        await containerEventsConsumer.start();
+        stream.emit('data', Buffer.from(`${JSON.stringify({ Action: 'start', Actor: { Attributes: { name: 'fluxdb_app' } } })}\n`));
+        stream.emit('data', Buffer.from(`${JSON.stringify({ Action: 'health_status: healthy', Actor: { Attributes: { name: 'fluxdb_app' } } })}\n`));
+        stream.emit('data', Buffer.from(`${JSON.stringify({ Action: 'start', Actor: { Attributes: { name: 'watchtower' } } })}\n`));
+        await new Promise((resolve) => { setImmediate(resolve); });
+        expect(changed.args).to.deep.equal([['fluxdb_app'], ['fluxdb_app']]);
+        sinon.assert.notCalled(stubs.appReconciler.enqueue);
+        sinon.assert.notCalled(stubs.appsRuntimeState.recordExit);
+      } finally {
+        containerEventsConsumer.stop();
+      }
+    });
+  });
+
   describe('event stream lifecycle', () => {
     const makeStream = () => {
       const stream = new EventEmitter();

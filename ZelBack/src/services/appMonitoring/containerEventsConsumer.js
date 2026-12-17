@@ -4,7 +4,8 @@ const globalState = require('../utils/globalState');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appReconciler = require('./appReconciler');
 
-// Consumes Docker's container events for the reconciler. A 'die' becomes "this
+// Consumes Docker's container events. A 'start' or a 'health_status' goes to onComponentChanged
+// (appTurns: a holder that came back says it is up once its components are). For the reconciler, a 'die' becomes "this
 // component needs reconciling"; a 'stop' records that something asked Docker to
 // stop the container, which is how the reconciler tells a run that was stopped
 // from one that died (both can exit 137). All restart decisions (restart policy,
@@ -19,6 +20,9 @@ let subscribing = false; // a subscribe is mid-await (its stream not yet assigne
 let resubscribeTimer = null; // exactly one pending resubscribe, however many signals fired
 let lineBuf = '';
 let hasConnected = false;
+// Called with a container's name when it starts or its health changes, and with null when the
+// stream reconnects (any such event may have been missed).
+let onComponentChanged = () => {};
 
 const RESUBSCRIBE_DELAY_MS = 10000;
 
@@ -74,8 +78,22 @@ async function handleContainerStop(event) {
   await appsRuntimeState.recordStopRequested(containerName, atMs);
 }
 
-function handleContainerEvent(event) {
+function handleContainerChanged(event) {
+  const containerName = event.Actor?.Attributes?.name;
+  if (containerName && isFluxContainer(containerName)) onComponentChanged(containerName);
+}
+
+async function handleContainerEvent(event) {
+  if (event.Action === 'start' || event.Action?.startsWith('health_status')) return handleContainerChanged(event);
   return event.Action === 'stop' ? handleContainerStop(event) : handleContainerDie(event);
+}
+
+/**
+ * @param {function(string|null): void} fn Told a container's name when it starts or its health
+ *   changes, and null when the stream reconnects.
+ */
+function setOnComponentChanged(fn) {
+  onComponentChanged = fn;
 }
 
 async function subscribe() {
@@ -85,7 +103,7 @@ async function subscribe() {
 
   try {
     const stream = await dockerService.dockerGetEvents({
-      filters: { type: ['container'], event: ['die', 'stop'] },
+      filters: { type: ['container'], event: ['die', 'stop', 'start', 'health_status'] },
     });
     eventStream = stream;
 
@@ -122,10 +140,11 @@ async function subscribe() {
     // a raw socket teardown can emit 'close' without 'error' or 'end'
     stream.on('close', () => onGone('closed'));
 
-    log.info('containerEventsConsumer - listening for container die and stop events');
+    log.info('containerEventsConsumer - listening for container die, stop, start and health events');
 
     // a re-established stream may have missed die events while it was down;
     // reconcile every component from actual state to catch orphans
+    if (hasConnected) onComponentChanged(null);
     if (hasConnected && globalState.bootContainerStateSettled) {
       log.info('containerEventsConsumer - stream reconnected, reconciling all components');
       appReconciler.enqueueAll('reconnect').catch((err) => {
@@ -162,6 +181,7 @@ function stop() {
 module.exports = {
   start,
   stop,
+  setOnComponentChanged,
   // exposed for tests
   handleContainerDie,
   handleContainerStop,

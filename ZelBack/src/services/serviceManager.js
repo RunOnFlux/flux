@@ -28,6 +28,7 @@ const appTestRun = require('./appLifecycle/appTestRun');
 const imageReaper = require('./appLifecycle/imageReaper');
 const appUninstaller = require('./appLifecycle/appUninstaller');
 const neighbourMesh = require('./appNeighbours/neighbourMesh');
+const appTurns = require('./appNeighbours/appTurns');
 const localRemovalQueue = require('./appLifecycle/localRemovalQueue');
 const appController = require('./appManagement/appController');
 const monitoringOrchestrator = require('./appMonitoring/monitoringOrchestrator');
@@ -723,6 +724,8 @@ async function startFluxFunctions() {
     appUninstaller.setOnComponentRemoved((id) => appReconciler.forgetDesiredState(id));
     // an app gone from this node takes its table of the app's holders with it
     appUninstaller.setOnAppRemoved((appName) => neighbourMesh.forget(appName));
+    // a holder that came back tells the app's holders it is up once Docker reports its components up
+    containerEventsConsumer.setOnComponentChanged((containerName) => appTurns.componentChanged(containerName));
     // an app the registry stops listing is removed here and its removal told to peers
     localRemovalQueue.setRemover((appName) => appUninstaller.removeAppLocally(appName, null, true, false, true));
     // the node's address moved, so every app that survived it has to come up on

@@ -7,10 +7,17 @@
 // `config.fluxapps.appTurns`. A holder goes down only once a neighbour has taken its "down"
 // entry: a holder no neighbour hears goes nowhere.
 //
+// A holder is up again once its operation has ended. An app whose description carries
+// `waitHealthy:true` asks for more: up once every component runs and every one whose container declares
+// a Docker HEALTHCHECK reports healthy, so "up" means it serves again. Until then its "down"
+// stands, however long that is.
+//
 // In force once the network's minimum FluxOS version is at least `appNeighboursFrom`, the first
 // release whose nodes answer as app neighbours.
 
 const config = require('config');
+const log = require('../../lib/log');
+const dockerService = require('../dockerService');
 const dbHelper = require('../dbHelper');
 const serviceHelper = require('../serviceHelper');
 const appQueryService = require('../appQuery/appQueryService');
@@ -20,6 +27,9 @@ const groupSchedule = require('./groupSchedule');
 const neighbourRing = require('./neighbourRing');
 const downRules = require('./downRules');
 const neighbourMesh = require('./neighbourMesh');
+
+// appName -> the pending "up" this holder sends once its components are up (componentChanged).
+const pendingUp = new Map();
 
 /**
  * Whether an app's holders take turns by app neighbours.
@@ -132,6 +142,7 @@ async function decide(appName, op, operation, now = Date.now()) {
  * @returns {Promise<boolean>} Whether it may go down.
  */
 async function goingDown(appName, op, operation) {
+  pendingUp.delete(appName);
   if (await neighbourMesh.publish(appName, { state: 'down', op, operation }) > 0) return true;
   await neighbourMesh.publish(appName, { state: 'up', op: null, operation: null });
   return false;
@@ -148,12 +159,70 @@ async function announceShrink(appName, operation) {
 }
 
 /**
- * Tells the app's holders this holder is up.
+ * Whether an app asks that a holder be up only once its components pass their health checks:
+ * `waitHealthy:true` in its description (`=` for `:`, and spaces around it, read the same).
+ * @param {object} spec
+ * @returns {boolean}
+ */
+function waitsHealthy(spec) {
+  return typeof spec?.description === 'string' && /\bwaitHealthy\s*[:=]\s*true\b/i.test(spec.description);
+}
+
+/**
+ * Whether a holder of an app is up again: at once, unless the app waits for health (waitsHealthy),
+ * then once every component runs and every one whose container declares a health check reports
+ * healthy.
  * @param {string} appName
- * @returns {Promise<number>} How many neighbours took it.
+ * @returns {Promise<boolean>}
+ */
+async function componentsUp(appName) {
+  const spec = await specInForce(appName);
+  if (!spec || !waitsHealthy(spec)) return true;
+  const names = spec.version <= 3 ? [appName] : (spec.compose ?? []).map((component) => `${component.name}_${appName}`);
+  const states = await Promise.all(names.map((name) => dockerService.dockerContainerInspect(name).then((inspected) => inspected?.State ?? null, () => null)));
+  return states.every((state) => state?.Running === true && (!state.Health || state.Health.Status === 'healthy'));
+}
+
+/**
+ * Sends the pending "up" for an app if its components are up. A pending "up" replaced meanwhile
+ * (the holder went down again) is not sent.
+ * @param {string} appName
+ * @returns {Promise<void>}
+ */
+async function sendUpIfUp(appName) {
+  const pending = pendingUp.get(appName);
+  if (!pending) return;
+  if (!await neighbourMesh.holds(appName)) {
+    if (pendingUp.get(appName) === pending) pendingUp.delete(appName);
+    return;
+  }
+  if (!await componentsUp(appName).catch(() => false)) return;
+  if (pendingUp.get(appName) !== pending) return;
+  pendingUp.delete(appName);
+  await neighbourMesh.publish(appName, { state: 'up', op: null, operation: null });
+}
+
+/**
+ * Tells the app's holders this holder is up, at once if it is (componentsUp), else when Docker
+ * reports one of its components started or healthy (componentChanged). Going down again, or no
+ * longer holding the app, drops the pending "up".
+ * @param {string} appName
+ * @returns {Promise<void>}
  */
 async function backUp(appName) {
-  return neighbourMesh.publish(appName, { state: 'up', op: null, operation: null });
+  pendingUp.set(appName, {});
+  await sendUpIfUp(appName);
+}
+
+/**
+ * Docker reports a container started or its health changed (containerEventsConsumer), or null when
+ * its event stream reconnected: each pending "up" the container may complete is looked at again.
+ * @param {string|null} containerName
+ */
+function componentChanged(containerName) {
+  [...pendingUp.keys()]
+    .filter((appName) => containerName === null || containerName.endsWith(`_${appName}`) || containerName === dockerService.getAppIdentifier(appName))
+    .forEach((appName) => sendUpIfUp(appName).catch((error) => log.error(`appTurns - ${appName}: ${error.message}`)));
 }
 
 module.exports = {
@@ -163,5 +232,7 @@ module.exports = {
   decide,
   goingDown,
   announceShrink,
+  waitsHealthy,
   backUp,
+  componentChanged,
 };
