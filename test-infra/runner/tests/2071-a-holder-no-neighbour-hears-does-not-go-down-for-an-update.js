@@ -5,9 +5,10 @@
  * running through its turns, and switches once its sends reach a neighbour again.
  *
  * The fleet is the network whose floor is the release that brings app neighbours (`release`).
- * Four holders of a one-component app; holder 2 can open no new connection to any other holder's
- * API (its connections already open, and the others' to it, stay up, so it stays in the mesh and
- * keeps answering). Every other holder updates. Holder 2 reaches its group's turn, finds no
+ * Four holders of a one-component app; from before the app is installed, holder 2 can open no new
+ * connection to any other holder's API (its peer connections, open since boot, and the others'
+ * connections to it stay up, so it stays in the mesh and keeps answering). Applied any later, a
+ * connection holder 2 opened to a neighbour on install is still kept alive when it first sends. Every other holder updates. Holder 2 reaches its group's turn, finds no
  * neighbour took its "down", and keeps its old version running; once its sends are let through
  * it switches in a later turn. A turn is 45 s and four groups take 3 min a cycle.
  */
@@ -49,10 +50,10 @@ describe('a holder no neighbour hears does not go down for an update', function 
       hookCtx: this, nodes: 5, release: APP_NEIGHBOURS_RELEASE, configOverrides: TURNS,
     });
     await bootAndPeer(env);
+    await refuseNewConnectionsTo(env.clients[SILENT].container, otherIps(), API_PORT);
     app = await installForRollout(env, {
       appName, holders: HOLDERS, compose: [rolloutComponent(appName, 'v1')], tags: ['v1', 'v2'],
     });
-    await refuseNewConnectionsTo(env.clients[SILENT].container, otherIps(), API_PORT);
   });
 
   afterTeardown(async function () {
