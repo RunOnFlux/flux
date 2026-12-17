@@ -1796,9 +1796,9 @@ async function expireGlobalApplications() {
           locallyExpired.push(app);
         }
       });
-      // The installed record is only refreshed from a renewal or a transfer by
-      // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
-      // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
+      // The installed record takes a renewal or a transfer only once this node's update rollout
+      // writes it (updateRollout: at once for a change that restarts nothing, in the app's slot for
+      // one that does), so for a while after one it still carries the old expiry and owner. Ask the network before uninstalling: an app it holds in force
       // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
       // tenure only when that owner registered it after the installed term (a transfer is an
       // update, never a registration); that is the case the install is removed for.

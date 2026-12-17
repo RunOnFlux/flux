@@ -97,7 +97,6 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.portTestMaxAttempts` | 5 | 2 | 2.5x |
 | `fluxapps.portTestPeerTimeoutMs` | 30000 | 8000 | 3.8x |
 | `fluxapps.portTestPropagationDelayMs` | 10000 | 100 | 100.0x |
-| `fluxapps.removal.delay` | 300 | 5 | 60.0x |
 | `fluxapps.spawnDeferrals.capacityGap.largeMs.enterprise` | 1800000 | 350 | 5142.9x |
 | `fluxapps.spawnDeferrals.capacityGap.largeMs.standard` | 7020000 | 700 | 10028.6x |
 | `fluxapps.spawnDeferrals.capacityGap.mediumMs.enterprise` | 1260000 | 400 | 3150.0x |

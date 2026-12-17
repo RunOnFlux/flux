@@ -1729,7 +1729,7 @@ describe('registryManager tests', () => {
 
     it('should not uninstall an app whose installed record is stale but the network renewed', async () => {
       await database.collection(appsInformation).insertOne(spec('RenewedApp', 'renewal', 3003381, 88072));
-      // reinstallOldApplications has not refreshed the installed record yet
+      // the update rollout has not written the renewal to the installed record yet
       installed = [spec('RenewedApp', 'cancel', 3003310, 56), spec('GoneApp', 'g', 3003310, 56)];
 
       await registryManager.expireGlobalApplications();
