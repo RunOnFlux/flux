@@ -227,10 +227,12 @@ describe('what a verified grant caller may do', function () {
     it('is refused on every node once its delegation is revoked', async function () {
       this.timeout(60000);
       const marks = env.clients.map((c) => c.getLastEventId());
-      const posted = await postRevocation(env.clients[A], viewOnly.revocation);
+      // Read once: each read is a revocation signed when it is read.
+      const { revocation } = viewOnly;
+      const posted = await postRevocation(env.clients[A], revocation);
       expect(messageOf(posted)).to.equal('Revocation recorded and broadcast');
       await env.clients[B].waitForEvent(
-        'session:revocationRecorded', (data) => data?.line === viewOnly.revocation.line, 30000, { afterId: marks[B] },
+        'session:revocationRecorded', (data) => data?.line === revocation.line, 30000, { afterId: marks[B] },
       );
       for (const index of [A, B]) {
         // eslint-disable-next-line no-await-in-loop
