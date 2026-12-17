@@ -28,9 +28,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // Production's location lifetime, so this node's own row still stands while it
 // has no address.
 const LOCATION_TTL_S = 30 * 60;
-// Long enough that the node is not out of service while the case holds its
-// address back, at the harness's 15 s ask interval.
-const PUBLIC_IP_ASKS_BEFORE_DOS = 40;
 // A node syncs its apps only once it can be heard, which needs its address, and is
 // out of service, giving them up, when it has not synced this long after its start:
 // long enough to hold the address back and keep the app.
@@ -61,7 +58,7 @@ describe('a node that boots without its address dates its records once it has on
       nodes: REAL_NODES,
       tickerAutostart: false,
       configOverrides: {
-        fluxapps: { locationTtlS: LOCATION_TTL_S, publicIpAsksBeforeDos: PUBLIC_IP_ASKS_BEFORE_DOS },
+        fluxapps: { locationTtlS: LOCATION_TTL_S },
         system: { bootDeadlineMs: BOOT_DEADLINE_MS },
       },
     });
