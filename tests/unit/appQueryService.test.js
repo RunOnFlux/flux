@@ -125,7 +125,12 @@ describe('appQueryService tests', () => {
 
     // Proxy require
     fluxCommunicationUtilsStub = { deterministicFluxList: sinon.stub().resolves([]) };
-    syncthingServiceStub = { getConfigFolders: sinon.stub().resolves([]), getDbFile: sinon.stub() };
+    syncthingServiceStub = {
+      getConfigFolders: sinon.stub().resolves([]),
+      getDbFile: sinon.stub(),
+      getDbStatus: sinon.stub().resolves({ sequence: 25 }),
+      getDeviceId: sinon.stub().resolves('LWQSRBY'),
+    };
     appQueryService = proxyquire('../../ZelBack/src/services/appQuery/appQueryService', {
       config: configStub,
       '../dbHelper': dbHelperStub,
@@ -1072,6 +1077,36 @@ describe('appQueryService tests', () => {
         expect(result.folder).to.equal('fluxweb_a');
       });
 
+      it('names this node\'s syncthing device and its position in its own index of the folder', async () => {
+        holder();
+
+        const result = await appQueryService.folderRecords(request());
+
+        expect(result).to.include({ deviceID: 'LWQSRBY', sequence: 25 });
+        sinon.assert.calledWithExactly(syncthingServiceStub.getDbStatus, 'fluxweb_a');
+      });
+
+      it('answers a body without items with the folder\'s position alone', async () => {
+        holder();
+
+        const result = await appQueryService.folderRecords(request({ items: [] }));
+
+        expect(result).to.deep.include({
+          folder: 'fluxweb_a', records: {}, deviceID: 'LWQSRBY', sequence: 25,
+        });
+        sinon.assert.notCalled(syncthingServiceStub.getDbFile);
+      });
+
+      it('answers the error, and no records, when syncthing cannot say where the folder stands', async () => {
+        holder();
+        syncthingServiceStub.getDbStatus.rejects(new Error('syncthing down'));
+
+        const result = await appQueryService.folderRecords(request());
+
+        expect(result).to.equal('syncthing down');
+        sinon.assert.notCalled(peerIdentityServiceStub.answerSealer);
+      });
+
       it('leaves out an item this node has no record of', async () => {
         holder();
         syncthingServiceStub.getDbFile.resolves({});
@@ -1137,12 +1172,14 @@ describe('appQueryService tests', () => {
         sinon.assert.notCalled(syncthingServiceStub.getDbFile);
       });
 
-      it('refuses a body without items', async () => {
+      it('refuses a body whose items are not a list of names', async () => {
         holder();
 
-        await appQueryService.folderRecords(request({ items: [] }));
+        await appQueryService.folderRecords(request({ items: 'x.sav' }));
+        await appQueryService.folderRecords(request({ items: [1] }));
 
         sinon.assert.notCalled(syncthingServiceStub.getDbFile);
+        sinon.assert.notCalled(syncthingServiceStub.getDbStatus);
       });
 
       describe('whether the calling node holds the folder', () => {
