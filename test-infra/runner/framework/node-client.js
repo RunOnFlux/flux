@@ -275,6 +275,8 @@ export function nodeClient(nodeNum) {
         // a volume an update shrinks copied while its app runs, an update waiting on
         // that copy or on another holder's new version, and a switch announced as over
         'volume:shrinkCopy', 'update:copying', 'update:asked', 'update:switchAnnounced', 'volume:resizeDeferred',
+        // an update's holder deciding whether it goes down in its group's turn
+        'update:turn', 'apps:instructionTurn',
         'update:switching',
         'update:retry',
         'update:settled',
@@ -438,6 +440,15 @@ export function nodeClient(nodeNum) {
         'ephemeralSync:requested',
         'ephemeralSync:peerComplete',
         'ephemeralSync:allComplete',
+        // one stream synced from enough peers
+        'ephemeralSync:streamComplete',
+        // a session revocation new to this node, recorded from gossip
+        'session:revocationRecorded',
+        // an app instruction new to this node, from a website, gossip or a sync answer
+        'apps:instructionRecorded',
+        // an app instruction this node carried out, or found already done; one waiting for its turn
+        'apps:instructionApplied',
+        'apps:instructionWaiting',
         'sync:refused',
         'ephemeralSync:peerTimedOut',
         'ephemeralSync:peerUnverified',
@@ -629,6 +640,7 @@ export function nodeClient(nodeNum) {
 
   return {
     get ip() { return ip; },
+    get port() { return port; },
     get url() { return url; },
     followTo,
     num: nodeNum,

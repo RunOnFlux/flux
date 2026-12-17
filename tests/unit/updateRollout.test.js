@@ -15,6 +15,8 @@ const appsRuntimeState = require('../../ZelBack/src/services/appManagement/appsR
 const handbackTurns = require('../../ZelBack/src/services/utils/handbackTurns');
 const updatePeers = require('../../ZelBack/src/services/appLifecycle/updatePeers');
 const updateRollout = require('../../ZelBack/src/services/appLifecycle/updateRollout');
+const appTurns = require('../../ZelBack/src/services/appNeighbours/appTurns');
+const neighbourMesh = require('../../ZelBack/src/services/appNeighbours/neighbourMesh');
 
 const { expect } = chai;
 
@@ -878,6 +880,106 @@ describe('updateRollout', () => {
 
       sinon.assert.calledOnce(cleared);
       sinon.assert.callOrder(cleared, applyAppUpdate);
+    });
+  });
+
+  describe('once app neighbours are in force', () => {
+    const switches = () => applyAppUpdate.getCalls().filter((call) => call.args.length === 1).length;
+    let decide;
+    let goingDown;
+    let backUp;
+    let announceShrink;
+
+    beforeEach(() => {
+      sinon.stub(appTurns, 'inForce').returns(true);
+      decide = sinon.stub(appTurns, 'decide').resolves({ go: true, why: 'clear', askAt: NOW + 600000 });
+      goingDown = sinon.stub(appTurns, 'goingDown').resolves(true);
+      backUp = sinon.stub(appTurns, 'backUp').resolves(1);
+      announceShrink = sinon.stub(appTurns, 'announceShrink').resolves(1);
+    });
+
+    it('switches in its group\'s turn once a neighbour took its down entry, asking no holder, and says it is up after', async () => {
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+
+      expect(goingDown.args).to.deep.equal([['myapp', 'short', 'new']]);
+      expect(switches()).to.equal(1);
+      expect(backUp.callCount).to.equal(1);
+      expect(askHolders.callCount).to.equal(0);
+    });
+
+    it('books its group\'s next turn, switching nothing before it, while its table does not let it go', async () => {
+      decide.resolves({ go: false, why: 'the budget is spent', askAt: NOW + 600000 });
+      await updateRollout.evaluate('myapp');
+      expect(updateRollout.stateOf('myapp').switchAt).to.equal(NOW + 600000);
+      advance(599999);
+      await settle();
+      expect(switches()).to.equal(0);
+
+      decide.resolves({ go: true, why: 'clear', askAt: NOW + 1200000 });
+      advance(1);
+      await settle();
+      expect(switches()).to.equal(1);
+    });
+
+    it('does not switch when no neighbour took its down entry, and books its next turn', async () => {
+      goingDown.resolves(false);
+      decide.onFirstCall().resolves({ go: true, why: 'clear', askAt: NOW + 600000 });
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+
+      expect(switches()).to.equal(0);
+      expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: NOW + 600000 });
+    });
+
+    it('announces a shrink in place when the update is ready, and decides it as a shrink', async () => {
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({
+        kind: 'ready', changed: 1, gApp: false, inPlace: true,
+      });
+      await updateRollout.evaluate('myapp');
+
+      expect(announceShrink.args).to.deep.equal([['myapp', 'new']]);
+      expect(decide.args[0].slice(0, 3)).to.deep.equal(['myapp', 'shrink', 'new']);
+    });
+
+    it('switches an app with a primary/standby component as soon as it is ready, taking no turn', async () => {
+      applyAppUpdate.withArgs('myapp', { prepareOnly: true }).resolves({ kind: 'ready', changed: 1, gApp: true });
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+
+      expect(decide.callCount).to.equal(0);
+      expect(switches()).to.equal(1);
+    });
+
+    it('switches at once on the app\'s only holder, taking no turn', async () => {
+      locations.myapp = [{ ip: OWN }];
+      await updateRollout.evaluate('myapp');
+      advance(0);
+      await settle();
+
+      expect(decide.callCount).to.equal(0);
+      expect(switches()).to.equal(1);
+    });
+
+    it('tells its neighbours it is theirs when an install puts an app on this node, and evaluates its update', async () => {
+      const link = sinon.stub(neighbourMesh, 'link').resolves(6);
+      await updateRollout.installed('myapp');
+
+      expect(link.args).to.deep.equal([['myapp']]);
+      expect(updateRollout.stateOf('myapp')).to.not.equal(null);
+    });
+
+    it('at start, tells its neighbours for every installed app that it is theirs', async () => {
+      installed = { myapp: { hash: 'new' }, other: { hash: 'x' } };
+      inForce = { myapp: { hash: 'new', height: 990 }, other: { hash: 'x', height: 990 } };
+      const link = sinon.stub(neighbourMesh, 'link').resolves(6);
+      sinon.stub(appsRuntimeState, 'clearIntentsNotSwitching').resolves();
+      await updateRollout.start();
+
+      expect(link.args).to.deep.equal([['myapp'], ['other']]);
     });
   });
 

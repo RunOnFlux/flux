@@ -6,17 +6,22 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const express = require('express');
 const request = require('supertest');
-const { requestBody, MAX_BODY_BYTES, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
+const { bodySteps, noBody, BODY_IDLE_MS } = require('../../ZelBack/src/services/utils/requestBody');
 const { sourceFiles } = require('./sourceFiles');
+
+const MAX_BODY_BYTES = 1024 * 1024;
+// The body steps of a route that takes JSON or form fields, and of the upload
+// route, as routeBuilder registers them.
+const requestBody = bodySteps({ limit: MAX_BODY_BYTES, form: true });
+const uploadBody = bodySteps({ limit: MAX_BODY_BYTES, upload: true });
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 function appEchoing() {
   const app = express();
   app.set('env', 'test');
-  app.use(requestBody);
-  app.all('/echo', (req, res) => res.json({ body: req.body, digest: req.bodyDigest ? req.bodyDigest.toString('hex') : null }));
-  app.post('/stream', (req, res) => {
+  app.all('/echo', requestBody, (req, res) => res.json({ body: req.body, digest: req.bodyDigest ? req.bodyDigest.toString('hex') : null }));
+  app.post('/stream', uploadBody, (req, res) => {
     let received = '';
     req.on('data', (chunk) => { received += chunk; });
     req.on('end', () => res.json({ received, body: req.body }));
@@ -243,17 +248,91 @@ describe('requestBody', () => {
 
   // A route that answers without reading its stream, so the answer shows only what
   // the middleware did with the declared length.
+  it('refuses anything but a multipart body on the upload route with 415, at once', async () => {
+    const res = (type, body) => request(app).post('/stream').set('Content-Type', type).send(body);
+    expect((await res('application/json', json)).status).to.equal(415);
+    expect((await res('application/x-www-form-urlencoded', 'a=1')).status).to.equal(415);
+    expect((await request(app).post('/stream')).status).to.equal(415);
+  });
+
   it('leaves a multipart body declared over the limit to its route', async () => {
     const answering = express();
-    answering.use(requestBody);
+    answering.use(uploadBody);
     answering.post('/upload', (req, res) => res.json({ reached: true }));
     const res = await declaring(http.createServer(answering), '/upload', MAX_BODY_BYTES + 1, 'multipart/form-data; boundary=x');
     expect(res.status, 'a multipart body was refused for a length its route streams').to.equal(200);
   });
+
+  it('refuses a body over the limit its route declares', async () => {
+    const small = express();
+    small.set('env', 'test');
+    small.post('/small', bodySteps({ limit: 100 }), (req, res) => res.json({ body: req.body }));
+
+    expect((await request(small).post('/small').send({ a: 'x'.repeat(50) })).status).to.equal(200);
+    const over = await request(small).post('/small').send({ a: 'x'.repeat(200) });
+    expect(over.status).to.equal(413);
+    expect(over.body.data.message).to.equal('A request body is at most 100 bytes');
+  });
+
+  describe('a route that takes JSON alone', () => {
+    const jsonOnly = express();
+    jsonOnly.set('env', 'test');
+    jsonOnly.post('/json', bodySteps({ limit: MAX_BODY_BYTES }), (req, res) => res.json({ body: req.body }));
+    const form = 'hexstring=00ff';
+
+    it('refuses form fields with 415, whatever their content type', async () => {
+      for (const type of ['application/x-www-form-urlencoded', 'text/plain']) {
+        const res = await request(jsonOnly).post('/json').set('Content-Type', type).send(form);
+        expect(res.status, type).to.equal(415);
+        expect(res.body.data.message).to.equal('This route takes a JSON object or array, not form fields');
+      }
+    });
+
+    it('takes a JSON object or array, whatever its content type', async () => {
+      for (const type of ['application/json', 'application/x-www-form-urlencoded', 'text/plain']) {
+        const res = await request(jsonOnly).post('/json').set('Content-Type', type).send(` ${json}`);
+        expect(res.body, type).to.deep.equal({ body: object });
+      }
+      expect((await request(jsonOnly).post('/json').set('Content-Type', 'text/plain').send('[1]')).body).to.deep.equal({ body: [1] });
+    });
+
+    it('takes a request with no body as {}', async () => {
+      expect((await request(jsonOnly).post('/json')).body).to.deep.equal({ body: {} });
+    });
+
+    it('refuses a multipart body with 415 before reading it, and closes the connection', async () => {
+      const res = await declaring(http.createServer(jsonOnly), '/json', 100, 'multipart/form-data; boundary=x');
+      expect(res).to.deep.equal({ status: 415, connection: 'close' });
+    });
+  });
+
+  describe('a route that takes no body', () => {
+    const call = (headers) => {
+      const req = { headers };
+      const res = { set: sinon.stub() };
+      const next = sinon.stub();
+      noBody(req, res, next);
+      return { req, res, next };
+    };
+
+    it('reads none, and answers as for an empty body', () => {
+      const { req, res, next } = call({});
+      expect(req.body).to.deep.equal({});
+      expect(req.bodyDigest.toString('hex')).to.equal(sha256(''));
+      sinon.assert.notCalled(res.set);
+      sinon.assert.calledOnce(next);
+    });
+
+    it('closes a connection that sent one rather than read it', () => {
+      expect(call({ 'content-length': '12' }).res.set.calledWith('Connection', 'close')).to.equal(true);
+      expect(call({ 'transfer-encoding': 'chunked' }).res.set.calledWith('Connection', 'close')).to.equal(true);
+      expect(call({ 'content-length': '0' }).res.set.called).to.equal(false);
+    });
+  });
 });
 
-// The server reads every body (fluxServer.js, through requestBody); a handler
-// that reads the request stream as well waits for data that has already gone.
+// A route reads its body through requestBody (routeBuilder); a handler that reads
+// the request stream as well waits for data that has already gone.
 describe('request bodies in the source', () => {
   const root = path.join(__dirname, '../..');
   let files;

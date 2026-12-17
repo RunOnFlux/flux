@@ -980,11 +980,12 @@ class FluxPeerManager extends EventEmitter {
    * Closed by default. An unsolicited sync response is dropped, which is what
    * happens before anything registers an answer here.
    * @param {FluxPeerSocket} peerSocket
+   * @param {string} [stream] The utils/syncStreams stream the response carries; any stream when absent.
    * @returns {boolean}
    */
-  isSyncResponseWanted(peerSocket) {
+  isSyncResponseWanted(peerSocket, stream) {
     if (!this.syncResponseWanted) return false;
-    return this.syncResponseWanted(peerSocket);
+    return this.syncResponseWanted(peerSocket, stream);
   }
 
   /**
@@ -1658,6 +1659,22 @@ class FluxPeerManager extends EventEmitter {
           if (!decoded) break;
           if (this.hashHandlers?.handleAppInstallingErrorsRequest) {
             this.hashHandlers.handleAppInstallingErrorsRequest(peer, decoded);
+          }
+          break;
+        }
+        case peerCodec.MSG_TYPE.REQUEST_SESSION_REVOCATIONS: {
+          const decoded = peerCodec.decodeSignedSyncRequest(buf);
+          if (!decoded) break;
+          if (this.hashHandlers?.handleSessionRevocationsRequest) {
+            this.hashHandlers.handleSessionRevocationsRequest(peer, decoded);
+          }
+          break;
+        }
+        case peerCodec.MSG_TYPE.REQUEST_APP_INSTRUCTIONS: {
+          const decoded = peerCodec.decodeSignedSyncRequest(buf);
+          if (!decoded) break;
+          if (this.hashHandlers?.handleAppInstructionsRequest) {
+            this.hashHandlers.handleAppInstructionsRequest(peer, decoded);
           }
           break;
         }

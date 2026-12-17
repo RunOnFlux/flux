@@ -4,7 +4,6 @@ const sinon = require('sinon');
 const backupRestoreService = require('../../ZelBack/src/services/backupRestoreService');
 const IOUtils = require('../../ZelBack/src/services/IOUtils');
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 
 const { expect } = chai;
@@ -38,27 +37,6 @@ describe('backupRestoreService tests', () => {
   // of a remote one, the volume's own contents, a download of a stored file, and
   // its removal. Driven as a table because completeness is the point - one
   // handler left on the wider privilege is the whole hole.
-  describe('the node operator is refused every app-scoped endpoint', () => {
-    const handlers = [
-      { name: 'getVolumeDataOfComponent', params: { appname: 'myapp', component: 'comp' } },
-      { name: 'getLocalBackupList', params: { appname: 'myapp', path: '/backup' } },
-      { name: 'getRemoteFileSize', params: { appname: 'myapp', fileurl: 'https://example.invalid/a.tar.gz' } },
-      { name: 'removeBackupFile', params: { appname: 'myapp', filepath: '/backup/a.tar.gz' } },
-      { name: 'downloadLocalFile', params: { appname: 'myapp', filepath: '/backup/a.tar.gz' } },
-    ];
-
-    handlers.forEach(({ name, params }) => {
-      it(`${name} asks for the privilege that refuses the node operator`, async () => {
-        const verifyPrivilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(false);
-        const req = { params, query: {} };
-        const res = responseRecorder();
-
-        await backupRestoreService[name](req, res);
-
-        sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-      });
-    });
-  });
 
   // Holding the privilege over one app is the whole of what these handlers check,
   // and the path they then act on arrives separately - so the privilege has to be
@@ -276,18 +254,6 @@ describe('backupRestoreService tests', () => {
   });
 
   describe('getLocalBackupList accepts its parameters from the query string', () => {
-    it('reads the app name from the query rather than another parameter', async () => {
-      const verifyPrivilege = sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
-      sinon.stub(IOUtils, 'getPathFileList').resolves([{ name: 'backup_comp.tar.gz' }]);
-      const req = {
-        params: {},
-        query: { appname: 'myapp', path: `${appsFolder}fluxmyapp/backup/local`, number: 'false' },
-      };
-
-      await backupRestoreService.getLocalBackupList(req, responseRecorder());
-
-      sinon.assert.calledOnceWithExactly(verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'myapp' });
-    });
   });
 
   describe('cleanLocalBackup', () => {

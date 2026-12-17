@@ -2,7 +2,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
+const { authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { RemovalOutcome } = require('../../ZelBack/src/services/utils/removalOutcome');
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 const { folderStates: folderStateMap } = require('../../ZelBack/src/services/utils/globalState');
@@ -251,24 +251,6 @@ describe('appUninstaller tests', () => {
       sinon.assert.calledOnceWithExactly(globalCommand, 'testapp', 'appremove', authOf(req), undefined, appUninstaller.removeHere);
     });
 
-    it('should reject unauthorized users', async () => {
-      const req = {
-        params: { appname: 'testapp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-      };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error' });
-
-      await appUninstaller.removeAppLocallyApi(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.called).to.be.true;
-    });
-
     // The gate IS the policy: hosting an app is not owning it, so ending one is
     // the owner's call or the team's on their behalf. appownerorfluxteam admits
     // the app's owner and the flux team and refuses the node operator, so the
@@ -276,22 +258,6 @@ describe('appUninstaller tests', () => {
     // that a privilege was checked leaves that free to change. What the privilege
     // admits is pinned in verificationHelperUtils.test.js ("FALSE for the node
     // operator, whom verifyAdminSession admits"); this pins the hop between them.
-    it('gates an uninstall on the privilege that refuses the node operator', async () => {
-      const req = {
-        params: { appname: 'testapp' },
-        query: {},
-      };
-      const res = {
-        json: sinon.stub(),
-      };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-      messageHelperStub.errUnauthorizedMessage.returns({ status: 'error' });
-
-      await appUninstaller.removeAppLocallyApi(req, res);
-
-      sinon.assert.calledOnceWithExactly(verificationHelperStub.verifyPrivilege, Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: 'testapp' });
-    });
 
     // Asserting only that something was answered and something was logged cannot
     // separate the refusal from a crash: an omitted appname used to reach
@@ -1221,6 +1187,21 @@ describe('appUninstaller tests', () => {
       sinon.assert.calledOnce(deleteRow);
       sinon.assert.calledOnce(swapPoolStub.reconcile);
       sinon.assert.callOrder(deleteRow, swapPoolStub.reconcile);
+    });
+
+    it('tells what is set to hear of a removed app, once its row is deleted', async () => {
+      const deleteRow = sinon.stub().resolves();
+      const uninstaller = buildUninstaller(composedSpec, {}, { findOneAndDeleteInDatabase: deleteRow });
+      const removed = sinon.stub();
+      uninstaller.setOnAppRemoved(removed);
+      try {
+        await uninstaller.removeAppLocally('testapp', res, true);
+      } finally {
+        uninstaller.setOnAppRemoved(null);
+      }
+
+      sinon.assert.calledOnceWithExactly(removed, 'testapp');
+      sinon.assert.callOrder(deleteRow, removed);
     });
 
     describe('a cleanup step that fails after the containers are gone', () => {

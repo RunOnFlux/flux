@@ -47,19 +47,20 @@ export function rolloutComponent(appName, tag, fields = {}) {
  * Installs an app on the holders, waits until each runs it and every holder lists all of them,
  * and stops the ticker so the suite mines each block.
  * @param {object} env
- * @param {{appName: string, holders: number[], compose: object[], tags?: string[], padBytes?: number}} options
- *   `tags` are pushed as test-app images first, `padBytes` added to each.
+ * @param {{appName: string, holders: number[], compose: object[], tags?: string[], padBytes?: number, description?: string, healthcheck?: object}} options
+ *   `tags` are pushed as test-app images first, `padBytes` added to each, each with `healthcheck`
+ *   (registry-helper.pushTestApp) when given.
  * @returns {Promise<object>} the app as seeded
  */
 export async function installForRollout(env, {
-  appName, holders, compose, tags = ['v1'], padBytes = 0,
+  appName, holders, compose, tags = ['v1'], padBytes = 0, description = null, healthcheck = null,
 }) {
   for (const tag of tags) {
     // eslint-disable-next-line no-await-in-loop
-    await pushTestApp(appName, tag, tag, { padBytes });
+    await pushTestApp(appName, tag, tag, { padBytes, healthcheck });
   }
   const app = await buildSeedableApp({
-    env, name: appName, instances: holders.length, compose,
+    env, name: appName, instances: holders.length, compose, description,
   });
   await installOnNodes(env, app, holders);
   await waitFor(async () => (await Promise.all(holders.map((i) => isAppContainerRunning(env.clients[i].container, appName)))).every(Boolean), {
@@ -130,17 +131,19 @@ export function hasUpdated(env, i, appName, hash) {
  * Waits until every node named has finished updating the app to `hash`, mining a block every
  * ROLLOUT_BLOCK_MS, and records every moment, sampled every 500 ms, at which no holder ran the app.
  * @param {object} env
- * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[]}} options
- *   `nodes` are the holders that must install it, every holder by default.
+ * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[], onSample?: function(boolean[]): void}} options
+ *   `nodes` are the holders that must install it, every holder by default; `onSample` is
+ *   given each sample, whether each holder ran the app.
  * @returns {Promise<number[]>} the times (ms) at which every holder was down
  */
 export async function untilUpdated(env, {
-  appName, holders, hash, withinMs, nodes = holders,
+  appName, holders, hash, withinMs, nodes = holders, onSample = () => {},
 }) {
   const downTogether = [];
   let minedAt = Date.now();
   await waitFor(async () => {
     const running = await Promise.all(holders.map((i) => isAppContainerRunning(env.clients[i].container, appName)));
+    onSample(running);
     if (!running.some(Boolean)) downTogether.push(Date.now());
     if (nodes.every((i) => hasUpdated(env, i, appName, hash))) return true;
     if (Date.now() - minedAt >= ROLLOUT_BLOCK_MS) {

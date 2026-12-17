@@ -1,7 +1,6 @@
 const util = require('util');
 const systemcrontab = require('crontab');
 const serviceHelper = require('../serviceHelper');
-const verificationHelper = require('../verificationHelper');
 const messageHelper = require('../messageHelper');
 const dockerService = require('../dockerService');
 const imageReaper = require('./imageReaper');
@@ -33,7 +32,7 @@ const volumeService = require('../utils/volumeService');
 const fluxEventBus = require('../utils/fluxEventBus');
 const appSlice = require('./appSlice');
 const appSwapPoolService = require('./appSwapPoolService');
-const { Privilege, authOf } = require('../utils/privileges');
+const { authOf } = require('../utils/privileges');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
 
@@ -63,6 +62,15 @@ const crontabLoad = util.promisify(systemcrontab.load);
 let onComponentRemoved = null;
 function setOnComponentRemoved(callback) {
   onComponentRemoved = callback;
+}
+
+let onAppRemoved = null;
+/**
+ * Sets what is told the name of each app a removal has taken off this node, once its row is gone.
+ * @param {function(string): void} callback
+ */
+function setOnAppRemoved(callback) {
+  onAppRemoved = callback;
 }
 
 // Apps whose removal stopped part way, each being run again until it finishes, with
@@ -1444,6 +1452,7 @@ async function removeAppHolding(app, res, endResponse, sendMessage, { force = fa
       }
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.REMOVAL_BEFORE_ROW_DELETE, appName);
       await dbHelper.findOneAndDeleteInDatabase(appsDatabase, localAppsInformation, appsQuery, appsProjection);
+      if (onAppRemoved) onAppRemoved(appName);
       await appSwapPoolService.reconcile();
       // The app's volume is gone, and the record of when this node took it with it.
       // A record left behind is never read, as the app is not installed, and boot
@@ -1547,22 +1556,6 @@ async function removeAppLocallyApi(req, res) {
     force = force || req.query.force || false;
     force = serviceHelper.ensureBoolean(force);
 
-    // The node operator is deliberately NOT here. Hosting an app is not owning it:
-    // an operator who can remove one can script the removal against every install
-    // and keep a customer's app off their node indefinitely, which the customer
-    // experiences as an app that will not stay deployed and cannot diagnose.
-    // Ending an app is the owner's call, or the team's on their behalf.
-    //
-    // One gate, and vetted status does not narrow it further: appownerorfluxteam
-    // admits exactly {owner, fluxTeam, fluxSupport}, which is who may uninstall a
-    // vetted app too. A second check against the same set can only ever agree, and
-    // asking it costs two database reads and a vetted lookup per uninstall.
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.APP_OWNER_OR_FLUX_TEAM, authOf(req), { appName: appname });
-    if (!authorized) {
-      const errMessage = messageHelper.errUnauthorizedMessage();
-      return res.json(errMessage);
-    }
-
     if (global) {
       // eslint-disable-next-line global-require
       const appController = require('../appManagement/appController');
@@ -1601,4 +1594,5 @@ module.exports = {
   removeAppLocallyApi,
   removeHere,
   setOnComponentRemoved,
+  setOnAppRemoved,
 };

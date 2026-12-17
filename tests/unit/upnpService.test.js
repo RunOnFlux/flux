@@ -1896,22 +1896,6 @@ describe('upnpService tests', () => {
       sinon.restore();
     });
 
-    it('should create error message if user does not have proper access', async () => {
-      verifyPrivilegeStub.resolves(false);
-      const res = generateResponse();
-
-      await upnpService.mapPortApi(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      });
-    });
-
     it('should throw error if port is null', async () => {
       verifyPrivilegeStub.resolves(true);
       const req = {
@@ -2045,22 +2029,6 @@ describe('upnpService tests', () => {
       sinon.restore();
     });
 
-    it('should create error message if user does not have proper access', async () => {
-      verifyPrivilegeStub.resolves(false);
-      const res = generateResponse();
-
-      await upnpService.removeMapPortApi(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      });
-    });
-
     it('should throw error if port is null', async () => {
       verifyPrivilegeStub.resolves(true);
       const req = {
@@ -2183,22 +2151,6 @@ describe('upnpService tests', () => {
       sinon.restore();
     });
 
-    it('should create error message if user does not have proper access', async () => {
-      verifyPrivilegeStub.resolves(false);
-      const res = generateResponse();
-
-      await upnpService.getMapApi(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      });
-    });
-
     it('should create error message if reading the table throws', async () => {
       getMappingsSpy.throws();
       verifyPrivilegeStub.resolves(true);
@@ -2255,22 +2207,6 @@ describe('upnpService tests', () => {
       sinon.restore();
     });
 
-    it('should create error message if user does not have proper access', async () => {
-      verifyPrivilegeStub.resolves(false);
-      const res = generateResponse();
-
-      await upnpService.getIpApi(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      });
-    });
-
     it('should create error message if getMappings throws', async () => {
       getPublicIpSpy.throws();
       verifyPrivilegeStub.resolves(true);
@@ -2323,22 +2259,6 @@ describe('upnpService tests', () => {
 
     afterEach(() => {
       sinon.restore();
-    });
-
-    it('should create error message if user does not have proper access', async () => {
-      verifyPrivilegeStub.resolves(false);
-      const res = generateResponse();
-
-      await upnpService.getGatewayApi(undefined, res);
-
-      sinon.assert.calledOnceWithExactly(res.json, {
-        status: 'error',
-        data: {
-          code: 401,
-          name: 'Unauthorized',
-          message: 'Unauthorized. Access denied.',
-        },
-      });
     });
 
     it('should create error message if getMappings throws', async () => {

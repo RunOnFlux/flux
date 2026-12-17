@@ -56,7 +56,23 @@ export const PRODUCTION = Object.freeze({
   // may take a primary FDM names nobody for.
   masterSlaveIntervalMs: 30000,
   masterSlaveStaggerMs: 180000,
+  // How long a node hears each app-state stream before holding it without a sync.
+  appSyncListenMinutes: Object.freeze({
+    apptemp: 60,
+    apprunning: 125,
+    appinstalling: 15,
+    apperrors: 1440,
+  }),
 });
+
+/**
+ * The same listening time for every app-state stream, for fluxapps.appSyncListenMinutes.
+ * @param {number} minutes
+ * @returns {{[stream: string]: number}}
+ */
+export function listenEvery(minutes) {
+  return Object.fromEntries(Object.keys(PRODUCTION.appSyncListenMinutes).map((stream) => [stream, minutes]));
+}
 
 /**
  * The location expiries of a fleet whose node is judged across its own restart:

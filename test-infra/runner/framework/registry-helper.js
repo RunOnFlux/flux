@@ -169,7 +169,10 @@ function buildBinaryLayerTar(binPath, binName, markerContent, padBytes = 0) {
 //
 // `padBytes` adds that many bytes to the image's one layer, so a node's pull of
 // it takes as long as a suite needs it to under a slowed link (shapeTraffic).
-export async function pushTestApp(repo, tag = 'v1', markerContent = 'testapp', { user, padBytes = 0 } = {}) {
+//
+// `healthcheck` gives the image a Docker HEALTHCHECK: `test-app healthcheck` every `intervalMs`,
+// healthy once the app's HEALTHY_AFTER_MS has passed (test-app.c).
+export async function pushTestApp(repo, tag = 'v1', markerContent = 'testapp', { user, padBytes = 0, healthcheck = null } = {}) {
   const gzippedLayer = buildBinaryLayerTar(TEST_APP_BIN, 'test-app', markerContent, padBytes);
   const layerDigest = await uploadBlob(repo, gzippedLayer);
 
@@ -179,7 +182,15 @@ export async function pushTestApp(repo, tag = 'v1', markerContent = 'testapp', {
   const configObj = {
     architecture: 'amd64',
     os: 'linux',
-    config: { Entrypoint: ['/bin/test-app'], ...(user ? { User: String(user) } : {}) },
+    config: {
+      Entrypoint: ['/bin/test-app'],
+      ...(user ? { User: String(user) } : {}),
+      ...(healthcheck ? {
+        Healthcheck: {
+          Test: ['CMD', '/bin/test-app', 'healthcheck'], Interval: healthcheck.intervalMs * 1e6, Timeout: 5e9, Retries: 1,
+        },
+      } : {}),
+    },
     rootfs: { type: 'layers', diff_ids: [diffId] },
   };
   const configBuf = Buffer.from(JSON.stringify(configObj));

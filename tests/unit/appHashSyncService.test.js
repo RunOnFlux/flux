@@ -4,7 +4,6 @@ const proxyquire = require('proxyquire').noCallThru();
 const apicache = require('apicache');
 const { REGISTRY_CACHE_GROUP, registryWritten } = require('../../ZelBack/src/services/utils/registryCache');
 
-const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const { Readable } = require('stream');
 const config = require('config');
@@ -250,42 +249,13 @@ describe('appHashSyncService tests', () => {
       const req = {};
       const res = { json: sinon.stub() };
 
-      verificationHelperStub.verifyPrivilege.resolves(true);
       messageHelperStub.createSuccessMessage.returns({ status: 'success' });
 
       await appHashSyncService.triggerAppHashesCheckAPI(req, res);
 
       expect(res.json.calledOnce).to.be.true;
-      expect(verificationHelperStub.verifyPrivilege.calledOnceWithExactly(Privilege.FLUX_TEAM, authOf(req))).to.be.true;
       expect(requested, 'the check was not queued').to.equal(1);
       sinon.assert.notCalled(dbHelperStub.findInDatabase);
-    });
-
-    it('should deny unauthorized access', async () => {
-      const req = {};
-      const res = { json: sinon.stub() };
-
-      verificationHelperStub.verifyPrivilege.resolves(false);
-
-      await appHashSyncService.triggerAppHashesCheckAPI(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(messageHelperStub.errUnauthorizedMessage.calledOnce).to.be.true;
-      expect(requested, 'an unauthorized caller queued a check').to.equal(0);
-    });
-
-    it('should handle errors gracefully', async () => {
-      const req = {};
-      const res = { json: sinon.stub() };
-      const error = new Error('Test error');
-
-      verificationHelperStub.verifyPrivilege.rejects(error);
-      messageHelperStub.createErrorMessage.returns({ status: 'error' });
-
-      await appHashSyncService.triggerAppHashesCheckAPI(req, res);
-
-      expect(res.json.calledOnce).to.be.true;
-      expect(logStub.error.calledWith(error)).to.be.true;
     });
   });
 

@@ -318,7 +318,7 @@ describe('syncthingFolderStateMachine tests', () => {
     nodeSignerMock.nodeSigner.resolves(version1Signer('PUB', () => 'SIG'));
     // default: no peer holds a writable copy, so the promotion path is unchanged
     // for every test that is not about this probe
-    axiosMock.get.resolves({ data: { data: { ready: true, folders: [] } } });
+    axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [] } } });
     fluxCommunicationMock.peerResponsiveness.reset();
     // default: this node is evidently well connected, so an unreachable peer reads
     // as a dead peer rather than as this node's own isolation
@@ -2079,7 +2079,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: [] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [] } } });
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
@@ -2101,7 +2101,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: ['test-app'] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: ['test-app'] } } });
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
@@ -2135,7 +2135,7 @@ describe('syncthingFolderStateMachine tests', () => {
         syncthingServiceMock.eachDbLocalChanged.callsFake(feed({ files: ownFiles }));
       };
       const rivalAnswers = (seeding) => {
-        axiosMock.get.resolves({ data: { data: { ready: true, folders: [], seeding } } });
+        axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [], seeding } } });
       };
       let count;
       beforeEach(() => { count = sinon.stub(fluxEventBus, 'count'); });
@@ -2159,7 +2159,7 @@ describe('syncthingFolderStateMachine tests', () => {
         const seenAtRead = [];
         axiosMock.get.callsFake(async () => {
           seenAtRead.push(globalStateMock.seedMarks.get('test-app')?.stage);
-          return { data: { data: { ready: true, folders: [], seeding: {} } } };
+          return { data: { status: 'success', data: { ready: true, folders: [], seeding: {} } } };
         });
 
         await stateMachine.manageFolderSyncState(mockParams);
@@ -2217,8 +2217,8 @@ describe('syncthingFolderStateMachine tests', () => {
 
       it('reads its peers fresh for the decision, not from the answer the pass opened with', async () => {
         confirmedSeed();
-        axiosMock.get.onFirstCall().resolves({ data: { data: { ready: true, folders: [], seeding: {} } } });
-        axiosMock.get.resolves({ data: { data: { ready: true, folders: [], seeding: { 'test-app': { stage: 'decided' } } } } });
+        axiosMock.get.onFirstCall().resolves({ data: { status: 'success', data: { ready: true, folders: [], seeding: {} } } });
+        axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [], seeding: { 'test-app': { stage: 'decided' } } } } });
 
         const result = await stateMachine.manageFolderSyncState(mockParams);
 
@@ -2233,7 +2233,7 @@ describe('syncthingFolderStateMachine tests', () => {
         try {
           axiosMock.get.callsFake(async () => {
             clock.tick(30001);
-            return { data: { data: { ready: true, folders: [], seeding: {} } } };
+            return { data: { status: 'success', data: { ready: true, folders: [], seeding: {} } } };
           });
           const slow = await stateMachine.manageFolderSyncState(mockParams);
           expect(slow.syncthingFolder.type).to.equal('receiveonly');
@@ -2311,7 +2311,7 @@ describe('syncthingFolderStateMachine tests', () => {
         mockParams.liveness = createPeerFolderLiveness();
         mockParams.syncthingFolder = { id: 'test-app' };
         rivalAnswers({});
-        axiosMock.get.resolves({ data: { data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 5 } } } } });
+        axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 5 } } } } });
         await stateMachine.manageFolderSyncState(mockParams);
         expect(globalStateMock.seedMarks.has('test-app')).to.equal(false);
       });
@@ -2343,7 +2343,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: ['test-app'] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: ['test-app'] } } });
       syncthingServiceMock.getDbStatus.resolves({
         globalBytes: 100000, inSyncBytes: 100000, state: 'idle', receiveOnlyChangedFiles: 0,
       });
@@ -2366,7 +2366,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: ['test-app'] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: ['test-app'] } } });
       syncthingServiceMock.getDbStatus.resolves({
         globalBytes: 100000, inSyncBytes: 100000, state: 'idle', receiveOnlyChangedFiles: 0,
       });
@@ -2397,8 +2397,8 @@ describe('syncthingFolderStateMachine tests', () => {
           { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
         ]);
         // Whatever answers holds nothing.
-        axiosMock.get.resolves({ data: { data: { ready: true, folders: [] } } });
-        axiosMock.post.resolves({ data: { data: { ready: true, folders: [] } } });
+        axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [] } } });
+        axiosMock.post.resolves({ data: { status: 'success', data: { ready: true, folders: [] } } });
       };
 
       it('promotes the elected node when the peer proves it holds nothing - the control', async () => {
@@ -2466,7 +2466,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: ['test-app'] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: ['test-app'] } } });
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
@@ -2486,7 +2486,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: false, folders: [] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: false, folders: [] } } });
 
       const result = await stateMachine.manageFolderSyncState(mockParams);
 
@@ -2510,8 +2510,8 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.onFirstCall().resolves({ data: { data: { ready: false, folders: [] } } });
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: [] } } });
+      axiosMock.get.onFirstCall().resolves({ data: { status: 'success', data: { ready: false, folders: [] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [] } } });
       syncthingServiceMock.getDbStatus.resolves({
         globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0,
       });
@@ -2542,7 +2542,7 @@ describe('syncthingFolderStateMachine tests', () => {
         { ip: '10.0.0.1:16127', runningSince: null, broadcastedAt: 1000 },
         { ip: '10.0.0.2:16127', runningSince: null, broadcastedAt: 1000 },
       ]);
-      axiosMock.get.resolves({ data: { data: { ready: true, folders: [] } } });
+      axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [] } } });
       syncthingServiceMock.getDbStatus.resolves({
         globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0,
       });
@@ -3245,7 +3245,7 @@ describe('syncthingFolderStateMachine tests', () => {
     // would give it the seed; only the holdings decide otherwise.
     const peerHoldsOlderData = (bytes = 900, modified = 100) => {
       axiosMock.get.resolves({
-        data: { data: { ready: true, folders: [], holding: { 'test-app': { bytes, newestModified: modified } } } },
+        data: { status: 'success', data: { ready: true, folders: [], holding: { 'test-app': { bytes, newestModified: modified } } } },
       });
       mockParams.appLocation.resolves([
         { ip: '10.0.0.1:16127', runningSince: 2000, broadcastedAt: 1000 },
@@ -3310,7 +3310,7 @@ describe('syncthingFolderStateMachine tests', () => {
         const holder = Object.keys(byHolder).find((ip) => url.includes(ip.split(':')[0]));
         const answer = byHolder[holder];
         if (answer instanceof Error) throw answer;
-        return { data: { data: answer } };
+        return { data: { status: 'success', data: answer } };
       });
       const expectWaits = (result) => {
         expect(result.syncthingFolder.type).to.equal('receiveonly');
@@ -3450,7 +3450,7 @@ describe('syncthingFolderStateMachine tests', () => {
         syncthingServiceMock.getDbStatus.resolves({
           globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0,
         });
-        axiosMock.get.resolves({ data: { data: { ready: true, folders: [], holding: {}, ...peerAnswer } } });
+        axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [], holding: {}, ...peerAnswer } } });
         mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
           restarted: false, numberOfExecutions: 1, leaderStreak: 5,
         });
@@ -3521,7 +3521,7 @@ describe('syncthingFolderStateMachine tests', () => {
         axiosMock.get.callsFake(async (url) => {
           const other = Object.keys(others).find((ip) => url.includes(ip.split(':')[0]));
           const answer = url.includes(BROKEN.split(':')[0]) ? brokenAnswer : (others[other] ?? {});
-          return { data: { data: { ready: true, folders: [], holding: {}, ...answer } } };
+          return { data: { status: 'success', data: { ready: true, folders: [], holding: {}, ...answer } } };
         });
         mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
           restarted: false, numberOfExecutions: 1, leaderStreak: 5,
@@ -3642,7 +3642,7 @@ describe('syncthingFolderStateMachine tests', () => {
         files: [localEntry('world.dat', 5821604997, '2026-09-16T10:00:00Z')],
       }));
       axiosMock.get.resolves({
-        data: { data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 100 } } } },
+        data: { status: 'success', data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 100 } } } },
       });
       syncthingServiceMock.getDbStatus.resolves({
         globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 2,
@@ -3692,7 +3692,7 @@ describe('syncthingFolderStateMachine tests', () => {
       // an empty node and the distinction between "empty" and "unknown" never shows.
       syncthingServiceMock.eachDbLocalChanged.rejects(new Error('syncthing unreachable'));
       axiosMock.get.withArgs(sinon.match(/10\.0\.0\.2/)).resolves({
-        data: { data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 100 } } } },
+        data: { status: 'success', data: { ready: true, folders: [], holding: { 'test-app': { bytes: 900, newestModified: 100 } } } },
       });
       axiosMock.get.withArgs(sinon.match(/10\.0\.0\.3/)).rejects(new Error('connect ECONNREFUSED'));
       mockParams.appLocation.resolves([
@@ -3730,7 +3730,7 @@ describe('syncthingFolderStateMachine tests', () => {
           { ip: self, runningSince: 2000, broadcastedAt: 1000 },
           { ip: peer, runningSince: 2000, broadcastedAt: 1000 },
         ]);
-        axiosMock.get.resolves({ data: { data: { ready: true, folders: [], holding: {}, ...peerAnswer } } });
+        axiosMock.get.resolves({ data: { status: 'success', data: { ready: true, folders: [], holding: {}, ...peerAnswer } } });
         syncthingServiceMock.getDbStatus.resolves({
           globalBytes: 0, inSyncBytes: 0, state: 'idle', receiveOnlyChangedFiles: 0,
         });
@@ -3873,7 +3873,7 @@ describe('syncthingFolderStateMachine tests', () => {
       syncthingServiceMock.eachDbLocalChanged.callsFake(feed({ files: [localEntry('world.sav', 5821604997, '2026-09-16T09:00:00Z')] }));
       // the peer answers, is ready, and claims nothing for this folder
       axiosMock.get.resolves({
-        data: { data: { ready: true, folders: [], holding: { 'test-app': { bytes: 0, newestModified: 0 } } } },
+        data: { status: 'success', data: { ready: true, folders: [], holding: { 'test-app': { bytes: 0, newestModified: 0 } } } },
       });
       mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
         restarted: false, numberOfExecutions: 1, leaderStreak: 5,

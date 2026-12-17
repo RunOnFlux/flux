@@ -3,6 +3,7 @@ const nodeHttps = require('node:https');
 
 const express = require('express');
 const cors = require('cors');
+const { corsPolicy } = require('./corsPolicy');
 const morgan = require('morgan');
 const compression = require('compression');
 const fs = require('node:fs/promises');
@@ -12,12 +13,15 @@ const apiSocket = require('../services/utils/apiSocket');
 const { requireDatabaseFirst } = require('../services/utils/routeGuards');
 const { analyticsMiddleware, startFlushTimer } = require('../services/analyticsService');
 const { MESSAGE_LOG_CONTENT_TYPE } = require('../services/appMessaging/permanentMessageLog');
+const { pathOf } = require('../services/utils/requestPath');
+
+morgan.token('path', (req) => pathOf(req));
 
 const { socketHandlers, admitUpgrade } = require('./socketHandlers');
 const socketIoHandlers = require('./socketIoHandlers');
+const { authenticateSocket } = require('../services/sessionGrants/sessionSockets');
 const { FluxWebsocketServer } = require('./socketServer');
 const { FluxSocketIoServer } = require('./socketIoServer');
-const { requestBody } = require('../services/utils/requestBody');
 
 /**
  * Combines an http(s) server, classic websocket server, and socket.io server
@@ -39,15 +43,18 @@ class FluxServer {
 
   static defaultMode = 'http';
 
+  // morgan's combined format with the request's path in place of its URL: a query string, which
+  // can carry a credential, is never logged.
+  static accessLogFormat = ':remote-addr - :remote-user [:date[clf]] ":method :path HTTP/:http-version" :status :res[content-length] ":referrer" ":user-agent"';
+
   static servers = { http: nodeHttp, https: nodeHttps };
 
   static supportedModes = ['http', 'https'];
 
   static defaultMiddlewares = [
     compression({ filter: FluxServer.shouldCompress }),
-    morgan('combined'),
-    cors(),
-    requestBody,
+    morgan(FluxServer.accessLogFormat),
+    cors(corsPolicy),
     analyticsMiddleware,
     requireDatabaseFirst,
   ];
@@ -121,6 +128,10 @@ class FluxServer {
       errorHandler: this.errorHandler,
     });
 
+    // A grant-authenticated connection is verified in its handshake; the events of
+    // each namespace act within the delegation scope named here.
+    this.socketIoServer.getNamespace('applogs').use(authenticateSocket('view'));
+    this.socketIoServer.getNamespace('terminal').use(authenticateSocket('console'));
     this.socketIoServer.attachNamespaceListeners();
 
     // remove the socket.io listener (so we only handle upgrade once)

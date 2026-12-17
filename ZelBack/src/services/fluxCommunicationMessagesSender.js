@@ -3,7 +3,6 @@ const config = require('config');
 const hash = require('object-hash');
 const log = require('../lib/log');
 const serviceHelper = require('./serviceHelper');
-const verificationHelper = require('./verificationHelper');
 const messageHelper = require('./messageHelper');
 const dbHelper = require('./dbHelper');
 const { peerManager } = require('./utils/peerState');
@@ -11,13 +10,11 @@ const cacheManager = require('./utils/cacheManager').default;
 const { serialiseAndSignFluxBroadcast, getFluxMessageSignature } = require('./utils/fluxBroadcastHelper');
 const fluxEventBus = require('./utils/fluxEventBus');
 const globalState = require('./utils/globalState');
-const { Privilege, authOf } = require('./utils/privileges');
+const appInstructionStore = require('./appInstructions/appInstructionStore');
 const { declaredIntent } = require('./utils/messageRoutes');
 const { INTENT } = require('./utils/messageIntent');
 
 const myMessageCache = cacheManager.tempMessageCache;
-
-
 
 /**
  * Sign and send a message to a peer.
@@ -397,16 +394,10 @@ async function broadcastMessageFromUser(req, res) {
     if (data === undefined || data === null) {
       throw new Error('No message to broadcast attached.');
     }
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-
     let message;
 
-    if (authorized === true) {
-      await broadcastMessageToAll(data);
-      message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
-    } else {
-      message = messageHelper.errUnauthorizedMessage();
-    }
+    await broadcastMessageToAll(data);
+    message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
     res.json(message);
   } catch (error) {
     log.error(error);
@@ -430,16 +421,10 @@ async function broadcastMessageFromUserPost(req, res) {
       throw new Error('No message to broadcast attached.');
     }
     const processedBody = req.body;
-    const authorized = await verificationHelper.verifyPrivilege(Privilege.NODE_OPERATOR_OR_FLUX_TEAM, authOf(req));
-
     let message;
 
-    if (authorized === true) {
-      await broadcastMessageToAll(processedBody);
-      message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
-    } else {
-      message = messageHelper.errUnauthorizedMessage();
-    }
+    await broadcastMessageToAll(processedBody);
+    message = messageHelper.createSuccessMessage('Message successfully broadcasted to Flux network');
     res.json(message);
   } catch (error) {
     log.error(error);
@@ -493,19 +478,12 @@ function syncAnswerBatches(peer, send, label) {
 
 async function respondWithTempMessages(peer, sinceTimestamp = 0) {
   try {
-    // THE SAME INCOMPLETENESS, ON A DIFFERENT COLLECTION. A node still catching
-    // up holds SOME of the network's pending registrations and cannot say which
-    // ones it is missing, so handing them over is exactly the partial answer the
-    // three app-state types refuse to give: the asker has no way to tell a short
-    // set from the whole one, and every message in it verifying says nothing
-    // about the ones that are absent.
-    //
-    // Refusing costs a booting fleet nothing it was going to get: a node
-    // refuses all four streams or none, so a peer that would have been credited
-    // for this one was never going to be credited for the other three either,
-    // and readiness still arrives by the block fallback exactly as before.
-    if (!globalState.appStateAuthoritative) {
-      log.info(`respondWithTempMessages - Refusing ${peer.key}: this node's app state is not authoritative yet`);
+    // A node still catching up holds SOME of the network's pending
+    // registrations and cannot say which ones it is missing; the asker cannot
+    // tell a short set from the whole one, so this node refuses until it holds
+    // the whole stream.
+    if (!globalState.isSyncStreamComplete('apptemp')) {
+      log.info(`respondWithTempMessages - Refusing ${peer.key}: this node does not yet hold every pending message`);
       await sendSignedMessage({ type: 'fluxapptempsync', version: 1, messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: 'fluxapptempsync', peer: peer.key });
       return;
@@ -549,20 +527,17 @@ async function respondWithTempMessages(peer, sinceTimestamp = 0) {
   }
 }
 
-async function streamBatchedSync(peer, { sinceTimestamp, collectionName, validityMs, query, projection, messageType, label }) {
+async function streamBatchedSync(peer, {
+  stream, sinceTimestamp, collectionName, validityMs, query, projection, sort = { broadcastedAt: 1 }, messageType, label,
+}) {
   try {
-    // A NODE THAT DOES NOT KNOW YET SAYS SO, rather than sending what it
-    // happens to hold. An empty response and a complete one are the same three
-    // fields on the wire, so the asker counted a booting node's nothing as one
-    // of the three surveys it needs - and three booting nodes could tell it the
-    // network was empty without one of them saying anything false.
-    //
-    // Refusing is cheaper than answering badly and it is decided here, at the
-    // moment of asking, so there is nothing cached to go stale. Older nodes
-    // send no such field, which reads as a refusal of nothing and leaves them
-    // behaving exactly as they do now.
-    if (!globalState.appStateAuthoritative) {
-      log.info(`${label} - Refusing ${peer.key}: this node's app state is not authoritative yet`);
+    // A NODE THAT DOES NOT HOLD THE STREAM YET SAYS SO, rather than sending what
+    // it happens to hold. An empty response and a complete one are the same
+    // three fields on the wire, so three booting nodes answering with what they
+    // have could tell the asker the network was empty without one of them
+    // saying anything false. Decided per stream, at the moment of asking.
+    if (!globalState.isSyncStreamComplete(stream)) {
+      log.info(`${label} - Refusing ${peer.key}: this node does not yet hold all of ${stream}`);
       await sendSignedMessage({ type: messageType, messages: [], done: true, refused: true }, peer, { awaitDrain: true });
       fluxEventBus.publish('sync:refused', { syncType: messageType, peer: peer.key });
       return;
@@ -581,7 +556,7 @@ async function streamBatchedSync(peer, { sinceTimestamp, collectionName, validit
     const finalProjection = projection ?? { _id: 0, expireAt: 0 };
     const cursor = database.collection(collectionName)
       .find(finalQuery, { projection: finalProjection })
-      .sort({ broadcastedAt: 1 });
+      .sort(sort);
 
     const answer = syncAnswerBatches(
       peer,
@@ -599,6 +574,7 @@ async function streamBatchedSync(peer, { sinceTimestamp, collectionName, validit
 
 async function respondWithAppRunningMessages(peer, sinceTimestamp = 0) {
   return streamBatchedSync(peer, {
+    stream: 'apprunning',
     sinceTimestamp,
     collectionName: config.database.appsglobal.collections.appStateEvents,
     validityMs: 125 * 60 * 1000,
@@ -611,6 +587,7 @@ async function respondWithAppRunningMessages(peer, sinceTimestamp = 0) {
 
 async function respondWithAppInstallingMessages(peer, sinceTimestamp = 0) {
   return streamBatchedSync(peer, {
+    stream: 'appinstalling',
     sinceTimestamp,
     collectionName: config.database.appsglobal.collections.appsInstallingBroadcasts,
     validityMs: 15 * 60 * 1000,
@@ -621,6 +598,7 @@ async function respondWithAppInstallingMessages(peer, sinceTimestamp = 0) {
 
 async function respondWithAppInstallingErrorsMessages(peer, sinceTimestamp = 0) {
   return streamBatchedSync(peer, {
+    stream: 'apperrors',
     sinceTimestamp,
     collectionName: config.database.appsglobal.collections.appsInstallingErrorsBroadcasts,
     validityMs: 24 * 60 * 60 * 1000,
@@ -628,6 +606,67 @@ async function respondWithAppInstallingErrorsMessages(peer, sinceTimestamp = 0) 
     messageType: 'fluxappinstallingerrorssync',
     label: 'respondWithAppInstallingErrorsMessages',
   });
+}
+
+// A revocation is held until what it refuses can no longer be presented: a day for
+// a grant cutoff, a delegation's lifetime (at most 30 days) for a delegation.
+const SESSION_REVOCATION_VALIDITY_MS = 31 * 24 * 60 * 60 * 1000;
+
+/**
+ * Every session revocation this node holds that it received after the asked time,
+ * as the signed lines a peer verifies itself.
+ * @param {object} peer
+ * @param {number} [sinceTimestamp]
+ * @returns {Promise<void>}
+ */
+async function respondWithSessionRevocations(peer, sinceTimestamp = 0) {
+  return streamBatchedSync(peer, {
+    stream: 'sessionrevocations',
+    sinceTimestamp,
+    collectionName: config.database.appsglobal.collections.sessionRevocations,
+    validityMs: SESSION_REVOCATION_VALIDITY_MS,
+    query: (min) => ({ receivedAt: { $gt: min } }),
+    projection: { _id: 0, line: 1, sig: 1 },
+    sort: { receivedAt: 1 },
+    messageType: 'fluxsessionrevocationssync',
+    label: 'respondWithSessionRevocations',
+  });
+}
+
+/**
+ * Every app instruction this node holds whose app's record changed after the asked
+ * time, as the signed instructions a peer verifies itself. An instruction lasts as
+ * long as its app, so none is left out for its age.
+ * @param {object} peer
+ * @param {number} [sinceTimestamp]
+ * @returns {Promise<void>}
+ */
+async function respondWithAppInstructions(peer, sinceTimestamp = 0) {
+  try {
+    if (!globalState.isSyncStreamComplete('appinstructions')) {
+      log.info(`respondWithAppInstructions - Refusing ${peer.key}: this node does not yet hold all of appinstructions`);
+      await sendSignedMessage({ type: 'fluxappinstructionssync', messages: [], done: true, refused: true }, peer, { awaitDrain: true });
+      fluxEventBus.publish('sync:refused', { syncType: 'fluxappinstructionssync', peer: peer.key });
+      return;
+    }
+    const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+    const adjusted = sinceTimestamp > 0 ? new Date(sinceTimestamp - (peer.remoteClockOffsetMs || 0)) : new Date(0);
+    const cursor = database.collection(config.database.appsglobal.collections.appInstructions)
+      .find({ receivedAt: { $gt: adjusted } }, { projection: { _id: 0, app: 1, components: 1 } })
+      .sort({ receivedAt: 1 });
+    const answer = syncAnswerBatches(
+      peer,
+      (messages, done) => sendSignedMessage({ type: 'fluxappinstructionssync', messages, done }, peer, { awaitDrain: true }),
+      'respondWithAppInstructions',
+    );
+    for await (const record of cursor) {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const signed of appInstructionStore.signedInstructions(record)) await answer.add(signed);
+    }
+    await answer.finish();
+  } catch (error) {
+    log.error(error);
+  }
 }
 
 module.exports = {
@@ -641,6 +680,8 @@ module.exports = {
   respondWithAppRunningMessages,
   respondWithAppInstallingMessages,
   respondWithAppInstallingErrorsMessages,
+  respondWithSessionRevocations,
+  respondWithAppInstructions,
   serialiseAndSignFluxBroadcast,
   getFluxMessageSignature,
   broadcastMessageToOutgoingFromUser,

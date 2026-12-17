@@ -751,6 +751,10 @@ const FLUX_CAPABILITIES = Object.freeze([
   // participant, it is not a participant: asking it spends a window waiting for a reply
   // that cannot come, and announcing to it logs an unrecognised type on its side.
   'policyBundle',
+  // This build serves the session revocation stream of the app-state sync (peerCodec 0x24).
+  'sessionRevocationsSync',
+  // This build serves the app instruction stream of the app-state sync (peerCodec 0x25).
+  'appInstructionsSync',
   // This build authenticates links between Arcane nodes (services/arcaneLink.js).
   // Only an Arcane node claims it: a legacy node's fluxbench cannot derive the
   // link secret.

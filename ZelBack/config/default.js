@@ -101,6 +101,9 @@ module.exports = {
         // a login's signature, read by the login websocket for the first minute
         // after the login; a login row never holds it
         loginSignatures: 'loginsignatures',
+        // session grants: request nonces and team approval ids a node has accepted,
+        // each held until it can no longer be presented
+        sessionReplay: 'sessionreplay',
         geolocation: 'geolocation',
         benchmark: 'benchmark',
         appTamperingEvents: 'apptamperingevents',
@@ -129,6 +132,7 @@ module.exports = {
         appsInformation: 'zelappsinformation',
         appsRuntimeState: 'zelappsruntimestate', // node-local per-component controller state: desiredState, restartHistory (crash backoff), last exit
         appsPlacements: 'zelappsplacements', // when this node took each app it holds, kept through redeploys
+        appsInstructionsApplied: 'zelappsinstructionsapplied', // the app instructions this node has carried out, kept through reinstalls
       },
     },
     appsglobal: {
@@ -145,6 +149,12 @@ module.exports = {
         appStateEvents: 'appstateevents', // event log for running app state (apprunning, sigterm, appremoved, evicted)
         appsInstallingBroadcasts: 'fluxappinstallingbroadcasts', // stores signed appinstalling broadcasts for sync
         appsInstallingErrorsBroadcasts: 'fluxappinstallingerrorsbroadcasts', // stores signed appinstalling error broadcasts for sync
+        // session revocations, each held as the signed line it was verified from until
+        // what it refuses could no longer be presented (sessionGrants/sessionStores.js)
+        sessionRevocations: 'sessionrevocations',
+        // each app's instructions: what its owner, the flux team or a delegate has set for it on
+        // every node holding it, as the signed lines they were verified from (appInstructions)
+        appInstructions: 'appinstructions',
       },
     },
     chainparams: {
@@ -240,6 +250,15 @@ module.exports = {
   // it while the identity is active splits the network between nodes that sign
   // only version 2 and nodes that drop it.
   runtimeKeySignsFrom: '8.26.0',
+  // The first release that accepts session grants. A node accepts them, and the
+  // revocation messages, once minimumFluxOSAllowedVersion is at least this, so every
+  // node a revocation must reach relays it (sessionGrants/sessionAuth.js).
+  sessionGrantsFrom: '8.27.0',
+  // The first release whose nodes pass app holders' entries over app neighbours. An app's
+  // holders take turns from them once minimumFluxOSAllowedVersion is at least this, so every
+  // neighbour a holder sends to answers (appNeighbours/appTurns.js).
+  appNeighboursFrom: '8.27.0',
+  sessionRevocationsFromHeight: net.sessionRevocationsFromHeight,
   // The NodeJS this process runs on. Below the floor a node fails whichever
   // paths need what the runtime lacks, one at a time and silently, instead of
   // reporting itself unfit. Unset allows: the check runs bare in
@@ -481,7 +500,7 @@ module.exports = {
     appSyncDegradedThreshold: net.fluxapps.appSyncDegradedThreshold,
     appSyncMinCompletions: net.fluxapps.appSyncMinCompletions,
     appSyncMinPeerUptime: net.fluxapps.appSyncMinPeerUptime,
-    appSyncFallbackMinutes: net.fluxapps.appSyncFallbackMinutes,
+    appSyncListenMinutes: net.fluxapps.appSyncListenMinutes,
     // A NODE WHOSE PEER SET KEEPS COLLAPSING SHOULD BE TAKEN OUT OF SERVICE.
     //
     // A "dip" is the fall edge of the same hysteretic pair the rest of this
@@ -540,6 +559,27 @@ module.exports = {
     outboundPathCheckIntervalMs: 10 * 60 * 1000,
     installation: {
       delay: 120, // in seconds
+    },
+    // How long past its turn a node waits for the nodes before it to report a redeploy
+    // or reinstall instruction done before it carries the instruction out anyway.
+    instructionTurnDeadlineMs: 10 * 60 * 1000,
+    // How an app's holders take turns going down (appNeighbours/appTurns.js). The same on every
+    // node of a network: every holder computes the same groups and turns from them.
+    appTurns: {
+      // A group is this share of the app's instances, at least one holder; one holder when a
+      // component syncs its data.
+      sharePercent: 10,
+      // How many holders of other groups may be down when a holder goes.
+      budget: 1,
+      // How many holders stuck down on an operation stop it.
+      stopAt: 2,
+      // A turn: a slot per component of the app, then the quiet part.
+      slotMsPerComponent: 30 * 1000,
+      // How long a switch is down per component: a turn's late-start point.
+      switchMsPerComponent: 20 * 1000,
+      quietMs: 60 * 1000,
+      // How long a holder shrinking a volume in place counts as down.
+      inPlaceShrinkMs: 60 * 60 * 1000,
     },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week

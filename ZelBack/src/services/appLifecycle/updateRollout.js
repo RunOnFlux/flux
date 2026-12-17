@@ -46,6 +46,13 @@
 // With exactly two holders, one down shrinking and the other's location list missing it at that
 // moment, the other believes itself alone and switches.
 //
+// Once `appNeighboursFrom` is the network's minimum version (appNeighbours/appTurns), an update
+// takes turns instead of asking: the app's holders are in groups that take turns on one clock, a
+// holder goes down in its group's turn when its table of the app's holders, passed between app
+// neighbours, lets it (appNeighbours/downRules), and only once a neighbour has taken its "down"; a
+// shrink in place is announced when the update is ready and goes at its turn's late-start point.
+// An app with a primary/standby component, and an app's only holder, switch as soon as ready.
+//
 // What this module holds is derived: from the installed row, the specification in force and the
 // location table, again at every event, so a node that restarts or misses one finds it again.
 const crypto = require('crypto');
@@ -63,6 +70,8 @@ const dockerService = require('../dockerService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const handbackTurns = require('../utils/handbackTurns');
 const updatePeers = require('./updatePeers');
+const appTurns = require('../appNeighbours/appTurns');
+const neighbourMesh = require('../appNeighbours/neighbourMesh');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
 
 // An update that is declined, or whose switch leaves the app out of date, is tried again after
@@ -180,6 +189,12 @@ async function nextShrinkTurn(appName, update, fromMs) {
  * @returns {Promise<number>} ms since the epoch
  */
 async function nextChance(appName, update, fromMs) {
+  if (update.turns) {
+    const decision = await appTurns.decide(appName, update.inPlace ? 'shrink' : 'short', update.hash, fromMs);
+    if (decision.go) return fromMs;
+    if (decision.askAt === null) throw new Error(decision.why);
+    return decision.askAt;
+  }
   return update.inPlace && !update.gApp ? nextShrinkTurn(appName, update, fromMs) : switchTime(update, fromMs);
 }
 
@@ -249,7 +264,7 @@ function book(appName, update) {
 function inSlot(appName, update) {
   const now = Date.now();
   const window = update.inPlace && !update.gApp ? update.groups * update.gap : update.gap;
-  if (update.gApp || update.alone || now < update.switchAt + window) {
+  if (update.turns || update.gApp || update.alone || now < update.switchAt + window) {
     // eslint-disable-next-line no-use-before-define
     goIfClear(appName, update).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
   } else {
@@ -331,6 +346,11 @@ async function goIfClear(appName, update) {
     await switchNow(appName, update);
     return;
   }
+  if (update.turns) {
+    // eslint-disable-next-line no-use-before-define
+    await goInTurn(appName, update);
+    return;
+  }
   const doing = update.inPlace ? 'shrinking' : 'switching';
   let answers;
   try {
@@ -368,6 +388,37 @@ async function goIfClear(appName, update) {
   await appsRuntimeState.setUpdateIntent(appName, null).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
   const next = verdict.yields ? { ...update, heldSlots: (update.heldSlots ?? 0) + 1 } : update;
   await bookAgain(appName, next, Date.now() + 1);
+}
+
+/**
+ * Switches an update that takes turns if this holder's table lets it go now and a neighbour takes
+ * its "down"; otherwise books it at its group's next turn.
+ * @param {string} appName
+ * @param {object} update
+ */
+async function goInTurn(appName, update) {
+  const op = update.inPlace ? 'shrink' : 'short';
+  let decision;
+  try {
+    decision = await appTurns.decide(appName, op, update.hash);
+    if (decision.go && !await appTurns.goingDown(appName, op, update.hash)) decision = { ...decision, go: false, why: 'no neighbour took its down entry' };
+  } catch (error) {
+    decision = { go: false, why: error.message, askAt: null };
+  }
+  if (updates.get(appName)?.hash !== update.hash) return;
+  fluxEventBus.publish('update:turn', {
+    name: appName, hash: update.hash, op, go: decision.go, why: decision.why, at: Date.now(),
+  });
+  if (decision.go) {
+    // eslint-disable-next-line no-use-before-define
+    await switchNow(appName, update);
+    return;
+  }
+  if (decision.askAt === null) {
+    retryLater(appName, { ...update, attempts: 0 }, currentHeight());
+    return;
+  }
+  book(appName, { ...update, state: 'ready', switchAt: decision.askAt });
 }
 
 function retryLater(appName, update, height) {
@@ -410,6 +461,7 @@ async function prepare(appName, update) {
     let startsAt;
     try {
       place = outcome.gApp ? { group: 0, groups: 1, alone: false } : await placeOf(appName, update.hash);
+      if (!outcome.gApp && !place.alone && appTurns.inForce() && outcome.inPlace) await appTurns.announceShrink(appName, update.hash);
       startsAt = await blockTimeMs(update.height);
     } catch (error) {
       log.error(`updateRollout - ${appName}: its update's slot is unknown: ${error.message}`);
@@ -428,6 +480,7 @@ async function prepare(appName, update) {
         gap: SLOT_MS_PER_COMPONENT * Math.max(1, outcome.changed),
         gApp: outcome.gApp,
         inPlace: Boolean(outcome.inPlace),
+        turns: !outcome.gApp && !place.alone && appTurns.inForce(),
         attempts: 0,
       };
       try {
@@ -505,6 +558,9 @@ async function switchNow(appName, update) {
       name: appName, hash: update.hash, kind, height, retryAt: updates.get(appName).retryAt,
     });
   };
+  if (update.turns) {
+    await appTurns.backUp(appName).catch((error) => log.error(`updateRollout - ${appName}: its holders were not told it is up: ${error.message}`));
+  }
   // A switch that never took the app down leaves nothing for its peers to wait on.
   try {
     if (!(await appsRuntimeState.updateIntent(appName)).down) await appsRuntimeState.setUpdateIntent(appName, null);
@@ -608,6 +664,37 @@ async function evaluateAll() {
     // eslint-disable-next-line no-await-in-loop
     await evaluate(name);
   }
+}
+
+/**
+ * Tells this node's app neighbours, for every installed app, that it is theirs, and catches up on
+ * their tables.
+ * @returns {Promise<void>}
+ */
+async function linkAll() {
+  let rows;
+  try {
+    const database = dbHelper.databaseConnection().db(config.database.appslocal.database);
+    rows = await dbHelper.findInDatabase(database, localAppsInformation, {}, { projection: { _id: 0, name: 1 } });
+  } catch (error) {
+    log.error(`updateRollout - the installed apps could not be listed to link their neighbours: ${error.message}`);
+    return;
+  }
+  await Promise.all(rows.map(({ name }) => neighbourMesh.link(name)
+    .catch((error) => log.error(`updateRollout - ${name}: its neighbours were not told: ${error.message}`))));
+}
+
+/**
+ * An install has put an app on this node: its update is evaluated, and, once app neighbours are in
+ * force, its neighbours are told this node is theirs.
+ * @param {string} appName
+ * @returns {Promise<void>}
+ */
+async function installed(appName) {
+  if (appTurns.inForce()) {
+    neighbourMesh.link(appName).catch((error) => log.error(`updateRollout - ${appName}: its neighbours were not told: ${error.message}`));
+  }
+  await evaluate(appName);
 }
 
 let announce = () => {};
@@ -714,11 +801,13 @@ async function start() {
   } catch (error) {
     log.error(`updateRollout - the intents a stopped process left could not be cleared: ${error.message}`);
   }
+  if (appTurns.inForce()) await linkAll();
   await evaluateAll();
 }
 
 module.exports = {
   evaluate,
+  installed,
   evaluateAll,
   start,
   onBlock,
