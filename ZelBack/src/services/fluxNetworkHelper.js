@@ -1285,9 +1285,22 @@ function addressUnresolved() {
 }
 
 /**
+ * FluxBench gave no address (no answer, an empty one, or its API port alone) to a node
+ * that has one: a FluxBench starting, or one whose lookup failed, says nothing of the
+ * node's address. The node keeps it, served from the cache to every caller; a fresh
+ * read (nodeConfirmationService's, each pollIntervalMs) asks FluxBench again.
+ * @returns {string} This node's socket address.
+ */
+function keepAddressWhileBenchmarkSilent() {
+  localSocketAddressFreshUntil = process.hrtime.bigint() + LOCAL_SOCKET_ADDRESS_TTL_NS;
+  return localSocketAddress;
+}
+
+/**
  * Get this node's socket address (ip:port): fluxd's decided IP, or the IP in
  * FluxBench's benchmarks where fluxd has said it decides none, at FluxOS's own API
- * port. While a fluxd that decides gives none, the node keeps the address it has. The
+ * port. While a fluxd that decides gives none, or FluxBench gives none, the node keeps
+ * the address it has; it has none only until it is first given one. The
  * port is FluxOS's whatever FluxBench reports: FluxOS chooses it, and FluxBench reports
  * the port it last read.
  * @returns {Promise<string|null>} Normalized socket address (always ip:port) or null.
@@ -1297,7 +1310,7 @@ async function getLocalSocketAddress(options = {}) {
   // "what is this node's address", and for the callers below that is all the
   // question is. It is not all of it for a caller reading the ANSWER'S ABSENCE as a
   // fact about the node now: served from memory, a null that meant "no address
-  // right now" (fluxd decides none and FluxBench's benchmarks carry none)
+  // right now" (fluxd decides none and FluxBench has never given one)
   // becomes the last address the node had, for as long as the window lasts.
   const { fresh = false } = options;
 
@@ -1319,12 +1332,13 @@ async function getLocalSocketAddress(options = {}) {
   }
   const benchmarkResponse = await benchmarkService.getBenchmarks();
   const { status, data: { ipaddress = null } = {} } = benchmarkResponse;
-  // The benchmark IP can be a bare IP or ip:port depending on the node's API port,
-  // and while fluxbench is still resolving it the value can be empty or a host-less
-  // ":<port>" - the latter is truthy but useless. parseSocketAddress accepts a real
-  // bare-IP or ip:port and rejects those unresolved forms, so callers (e.g. the
-  // masterSlave election) never act on a bogus own-IP.
-  if (status !== 'success' || !parseSocketAddress(ipaddress)) return addressUnresolved();
+  // FluxBench reports a bare IP or ip:port. Before its first lookup, and in 6.3.1 after
+  // any failed one, it reports "" or its API port alone (":16197"), which
+  // parseSocketAddress rejects: no caller acts on an own address with no IP.
+  if (status !== 'success' || !parseSocketAddress(ipaddress)) {
+    if (localSocketAddress) return keepAddressWhileBenchmarkSilent();
+    return addressUnresolved();
+  }
   return reportLocalSocketAddress(`${extractIp(ipaddress)}:${publicPorts.getApiPort()}`);
 }
 

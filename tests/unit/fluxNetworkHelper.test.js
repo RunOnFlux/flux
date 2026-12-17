@@ -618,13 +618,51 @@ describe('fluxNetworkHelper tests', () => {
       sinon.assert.calledTwice(benchStub);
     });
 
-    it('reports a daemon that stops answering, even inside the freshness window', async () => {
-      benchStub.resolves({ status: 'success', data: { ipaddress: '85.159.213.248:16127' } });
-      expect(await fluxNetworkHelper.getLocalSocketAddress()).to.equal('85.159.213.248:16127');
+    describe('while FluxBench gives no address', () => {
+      const HELD = '85.159.213.248:16127';
 
-      benchStub.resolves({ status: 'error' });
+      beforeEach(async () => {
+        benchStub.resolves({ status: 'success', data: { ipaddress: HELD } });
+        await fluxNetworkHelper.getLocalSocketAddress();
+      });
 
-      expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(null);
+      afterEach(() => {
+        fluxNetworkHelper.resetAddressSource();
+      });
+
+      [
+        ['no answer', { status: 'error' }],
+        ['an empty address', { status: 'success', data: { ipaddress: '' } }],
+        ['its API port alone', { status: 'success', data: { ipaddress: ':16197' } }],
+      ].forEach(([what, answer]) => {
+        it(`keeps the address it has when FluxBench gives ${what}, read fresh`, async () => {
+          benchStub.resolves(answer);
+
+          expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(HELD);
+          expect(fluxNetworkHelper.getKnownLocalSocketAddress()).to.equal(HELD);
+        });
+      });
+
+      it('asks FluxBench on a fresh read while it keeps its address', async () => {
+        benchStub.resolves({ status: 'error' });
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+        benchStub.resetHistory();
+
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+
+        sinon.assert.calledOnce(benchStub);
+      });
+
+      it('serves the address it keeps to every other caller without asking FluxBench', async () => {
+        benchStub.resolves({ status: 'error' });
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+        benchStub.resetHistory();
+
+        expect(await fluxNetworkHelper.getLocalSocketAddress()).to.equal(HELD);
+        expect(await fluxNetworkHelper.getLocalSocketAddress()).to.equal(HELD);
+
+        sinon.assert.notCalled(benchStub);
+      });
     });
 
     it('re-benchmarks after the cache is invalidated (setLocalSocketAddress null)', async () => {
