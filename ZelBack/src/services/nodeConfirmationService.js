@@ -131,7 +131,6 @@ function recheckWhileCapable() {
 
 async function poll() {
   const prevDaemonConfirmed = daemonConfirmed;
-  const prevMessageCapable = messageCapable;
   let rpcReachable = false;
   try {
     const response = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
@@ -196,13 +195,8 @@ async function poll() {
   }
 
   if (!daemonConfirmed) {
-    messageCapable = false;
-    if (prevMessageCapable !== messageCapable) {
-      log.info('nodeConfirmationService - Node not confirmed by daemon, message capability lost');
-      for (const cb of messageCapabilityListeners) {
-        try { cb(false); } catch (e) { log.error(e); }
-      }
-    }
+    // eslint-disable-next-line no-use-before-define
+    setMessageCapable(false, 'not confirmed by daemon');
     return;
   }
 
@@ -223,7 +217,6 @@ function checkMessageCapability() {
 }
 
 async function readMessageCapability() {
-  const prevMessageCapable = messageCapable;
   let newMessageCapable = false;
   try {
     // Read at each check: the node key the chain records for a node changes when
@@ -248,15 +241,23 @@ async function readMessageCapability() {
     log.warn(`nodeConfirmationService - Message capability check failed: ${error.message}`);
   }
 
-  messageCapable = newMessageCapable;
+  setMessageCapable(newMessageCapable, `confirmed=${daemonConfirmed}`);
+}
 
-  if (prevMessageCapable !== messageCapable) {
-    const direction = messageCapable ? 'gained' : 'lost';
-    log.info(`nodeConfirmationService - Message capability ${direction} (confirmed=${daemonConfirmed}, messageCapable=${messageCapable})`);
-    fluxEventBus.publish('messageCapability:changed', { capable: messageCapable });
-    for (const cb of messageCapabilityListeners) {
-      try { cb(messageCapable); } catch (e) { log.error(e); }
-    }
+/**
+ * Sets whether this node can be heard, and tells the capability listeners and the
+ * bus when that changes.
+ * @param {boolean} capable
+ * @param {string} reason Logged.
+ * @returns {void}
+ */
+function setMessageCapable(capable, reason) {
+  if (messageCapable === capable) return;
+  messageCapable = capable;
+  log.info(`nodeConfirmationService - Message capability ${capable ? 'gained' : 'lost'} (${reason})`);
+  fluxEventBus.publish('messageCapability:changed', { capable });
+  for (const cb of messageCapabilityListeners) {
+    try { cb(capable); } catch (e) { log.error(e); }
   }
 }
 
