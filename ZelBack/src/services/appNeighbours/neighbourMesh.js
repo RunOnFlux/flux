@@ -18,6 +18,7 @@ const fluxEventBus = require('../utils/fluxEventBus');
 const dbHelper = require('../dbHelper');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const fluxCommunicationUtils = require('../fluxCommunicationUtils');
+const networkStateService = require('../networkStateService');
 const peerIdentityService = require('../peerIdentityService');
 const messageHelper = require('../messageHelper');
 const serviceHelper = require('../serviceHelper');
@@ -102,10 +103,14 @@ function linkedTo(appName, now) {
  * @returns {Promise<object|null>} The answer, or null when the neighbour did not answer as itself.
  */
 async function ask(ip, path, purpose, fields) {
-  const signer = await nodeSigner.nodeSigner();
+  const own = await fluxNetworkHelper.getLocalSocketAddress();
+  const signer = own ? await nodeSigner.nodeSigner() : null;
   if (!signer) return null;
+  // The router reads the caller's address from `asker` in version 2, where `from` is the signer's
+  // collateral, and from `from` in version 1.
+  const asker = { [signer.version === 2 ? 'asker' : 'from']: own };
   const asked = await peerIdentityService.askSigned(ip, path, purpose, (challenge) => nodeSigner.signedRequestTo(signer, ip, {
-    target: ip, timestamp: Date.now(), challenge, ...fields,
+    target: ip, timestamp: Date.now(), challenge, ...fields, ...asker,
   }), { timeout: ASK_TIMEOUT_MS }).catch((error) => ({ verdict: 'failed', reason: error.message }));
   return asked.verdict === peerIdentityService.IdentityVerdict.VERIFIED ? asked.answer : null;
 }
@@ -208,13 +213,29 @@ async function link(appName) {
 }
 
 /**
- * Whether a caller may be answered: a confirmed node, within its rate.
+ * The holder a verified node caller is: the collateral the node list shows at the address its
+ * request signs. A version 2 caller was checked as listed there by the router; a version 1 caller
+ * is that node only when the list holds its key there.
  * @param {object} req
- * @returns {{caller: {collateral: string, address: string}}|{refused: object}}
+ * @returns {Promise<{collateral: string, address: string}|null>}
  */
-function admit(req) {
+async function holderCalling(req) {
   const caller = nodeCallerOf(req);
-  if (!caller?.collateral || !caller?.address) return { refused: messageHelper.createErrorMessage('A Flux node is required', 'Unauthorized', 401) };
+  if (!caller || typeof caller.address !== 'string') return null;
+  if (caller.collateral) return { collateral: caller.collateral, address: caller.address };
+  const node = await networkStateService.getFluxnodeBySocketAddress(caller.address);
+  if (!node || !caller.pubKey || node.pubkey !== caller.pubKey) return null;
+  return { collateral: `${node.txhash}:${Number(node.outidx)}`, address: caller.address };
+}
+
+/**
+ * Whether a caller may be answered: a listed node, within its rate.
+ * @param {object} req
+ * @returns {Promise<{caller: {collateral: string, address: string}}|{refused: object}>}
+ */
+async function admit(req) {
+  const caller = await holderCalling(req);
+  if (!caller) return { refused: messageHelper.createErrorMessage('A Flux node is required', 'Unauthorized', 401) };
   const minute = Math.floor(Date.now() / 60000);
   const count = callers.get(caller.collateral);
   const now = count?.minute === minute ? count.count + 1 : 1;
@@ -233,7 +254,7 @@ function admit(req) {
  */
 async function holderEntriesAnswer(req, res) {
   try {
-    const admitted = admit(req);
+    const admitted = await admit(req);
     if (admitted.refused) return res.json(admitted.refused);
     const body = serviceHelper.ensureObject(req?.body) || {};
     const { appName, frames } = body;
@@ -260,7 +281,7 @@ async function holderEntriesAnswer(req, res) {
  */
 async function neighbourAnswer(req, res) {
   try {
-    const admitted = admit(req);
+    const admitted = await admit(req);
     if (admitted.refused) return res.json(admitted.refused);
     const body = serviceHelper.ensureObject(req?.body) || {};
     const { appName } = body;
