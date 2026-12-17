@@ -20,7 +20,9 @@ const { SessionCaller, sameIdentity } = require('./sessionCaller');
  * A connection ends when its grant or delegation expires, and when this node
  * records a revocation that covers it: a grant revocation closes the Flux ID's
  * connections opened under grants issued before its cutoff, a delegation
- * revocation the connections using that delegation.
+ * revocation the connections using that delegation. A handshake is listed among
+ * the open connections before the revocations are read for it, so a revocation
+ * recorded at any point refuses it or closes it.
  *
  * A handshake carrying no grant connects as before, its events carrying zelidauth.
  */
@@ -31,15 +33,34 @@ const open = new Set();
 /**
  * @param {import('socket.io').Socket} socket
  * @param {{fluxid: string, issued: number, ends: number, delegation: object|null}} held
+ * @returns {object} The entry, for untrack.
  */
 function track(socket, held) {
   const entry = { socket, ...held };
   entry.timer = setTimeout(() => socket.disconnect(true), Math.max(0, held.ends - Date.now()));
   open.add(entry);
-  socket.on('disconnect', () => {
-    clearTimeout(entry.timer);
-    open.delete(entry);
-  });
+  socket.on('disconnect', () => untrack(entry));
+  return entry;
+}
+
+/**
+ * @param {object} entry From track.
+ */
+function untrack(entry) {
+  clearTimeout(entry.timer);
+  open.delete(entry);
+}
+
+/**
+ * Whether this node holds a revocation that covers a connection: a grant cutoff after its
+ * grant was issued, or a revocation of its delegation.
+ * @param {{fluxid: string, issued: number, delegation: object|null}} held
+ * @returns {Promise<boolean>}
+ */
+async function revoked({ fluxid, issued, delegation }) {
+  const cutoff = await sessionStores.revocationCutoff(fluxid);
+  if (cutoff !== null && issued < cutoff) return true;
+  return Boolean(delegation) && sessionStores.isDelegationRevoked(delegation.fluxid, delegation.id);
 }
 
 /**
@@ -79,14 +100,20 @@ function authenticateSocket(scope) {
       }
       const delegationCredential = result.delegationCredential ?? null;
       const delegation = delegationCredential ? parseLine(delegationCredential.delegation, DELEGATION_LINE)?.fields ?? null : null;
-      socket.data.sessionCaller = new SessionCaller({
-        fluxid: result.fluxid, team: result.team, scope, delegationCredential,
-      });
-      track(socket, {
+      const held = {
         fluxid: result.fluxid,
         issued: result.grant.issued,
         ends: Math.min(result.grant.expires, delegation?.expires ?? Infinity),
         delegation,
+      };
+      const entry = track(socket, held);
+      if (await revoked(held).catch(() => true)) {
+        untrack(entry);
+        next(new Error('The session grant has been revoked'));
+        return;
+      }
+      socket.data.sessionCaller = new SessionCaller({
+        fluxid: result.fluxid, team: result.team, scope, delegationCredential,
       });
       next();
     } catch (error) {
