@@ -748,7 +748,7 @@ async function resetExplorerCollections() {
     });
   }
   pendingStoreChanges.changed();
-  await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
+  await fluxnodeAddressRecord.clear();
   await prepareCollections();
   log.info('Preparation done');
 }
@@ -1321,7 +1321,7 @@ async function initialiseBlockProcessor(restoreDatabase, deepRestore) {
     if (await fluxnodeAddressRecord.isBuilt()) {
       fluxnodeAddressRecord.resumeAt(scannedBlockHeight);
     } else if (daemonHeight - scannedBlockHeight >= fluxnodeAddressRecord.RECORD_BLOCKS) {
-      await fluxnodeAddressRecord.drop(dbHelper.onMaintenanceClient(database));
+      await fluxnodeAddressRecord.clear();
     } else {
       log.info(`Building the fluxnode address record from the blocks up to ${scannedBlockHeight}`);
       try {

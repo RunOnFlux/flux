@@ -154,9 +154,20 @@ async function writeBlock(block, records) {
 }
 
 /**
+ * Empties the record, for a scan of the chain from its start; it rebuilds from
+ * RECORD_BLOCKS below the tip. The collection and its indexes stay, for the
+ * blocks recorded after.
+ * @returns {Promise<void>}
+ */
+async function clear() {
+  await dbHelper.onMaintenanceClient(daemonDatabase()).collection(RECORD_COLLECTION).deleteMany({});
+  recordedHeight = 0;
+}
+
+/**
  * Records the fluxnode starts and confirmations of a block the explorer
  * processes, from RECORD_BLOCKS below the tip. A block deeper than that is
- * skipped, and a record holding blocks from before it is dropped, so the record
+ * skipped, and a record holding blocks from before it is emptied, so the record
  * starts again at the first block it can hold: kept, it would log each node's
  * first confirmation after the skipped blocks as a change of address made
  * there. Rejects when the record cannot be written; the explorer then
@@ -169,7 +180,7 @@ async function recordBlock(block) {
     noteRecorded(block.height);
     const confirmed = [...confirmationsIn(block).keys()];
     if (confirmed.length) confirmationListeners.forEach((listener) => listener(confirmed));
-  } else if (recordedHeight > 0) await drop(dbHelper.onMaintenanceClient(daemonDatabase()));
+  } else if (recordedHeight > 0) await clear();
 }
 
 /**
@@ -286,19 +297,6 @@ async function restoreToHeight(height, database) {
 }
 
 /**
- * Drops the record, for a scan of the chain from its start; it rebuilds from
- * RECORD_BLOCKS below the tip.
- * @param {import('mongodb').Db} database The daemon database, on the maintenance client.
- * @returns {Promise<void>}
- */
-async function drop(database) {
-  await dbHelper.dropCollection(database, RECORD_COLLECTION).catch((error) => {
-    if (error.message !== 'ns not found') throw error;
-  });
-  recordedHeight = 0;
-}
-
-/**
  * Marks a built record as holding every block up to the explorer's scanned
  * height when the explorer starts: each block it processes is recorded before
  * its scanned height moves past it.
@@ -385,7 +383,7 @@ module.exports = {
   lastConfirmation,
   onConfirmed,
   restoreToHeight,
-  drop,
+  clear,
   isBuilt,
   resumeAt,
   rebuild,

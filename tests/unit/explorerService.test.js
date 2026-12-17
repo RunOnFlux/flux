@@ -1023,19 +1023,18 @@ describe('explorerService tests', () => {
       expect(restored.firstCall.args[1].client).to.equal(dbHelper.maintenanceConnection());
     });
 
-    it('is dropped for a scan from the start of the chain', async () => {
+    it('is emptied for a scan from the start of the chain', async () => {
       sinon.stub(dbHelper, 'dropCollection').resolves(true);
       sinon.stub(dbHelper, 'ensureIndexes').resolves();
-      const dropped = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
+      const emptied = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
 
       const changed = sinon.spy(pendingStoreChanges, 'changed');
 
       await explorerService.resetExplorerCollections();
 
-      sinon.assert.calledOnce(dropped);
+      sinon.assert.calledOnce(emptied);
       sinon.assert.calledOnce(changed);
       sinon.assert.callOrder(dbHelper.dropCollection.withArgs(sinon.match.object, 'zelappshashes'), changed);
-      expect(dropped.firstCall.args[0].client).to.equal(dbHelper.maintenanceConnection());
     });
   });
 
@@ -1717,25 +1716,25 @@ describe('explorerService tests', () => {
         sinon.assert.calledOnceWithMatch(rebuildStub, 199500, sinon.match.func);
       });
 
-      it('is dropped, and left to the catch-up, when the explorer is further behind than the blocks it holds', async () => {
+      it('is emptied, and left to the catch-up, when the explorer is further behind than the blocks it holds', async () => {
         atHeight(199000);
         isBuiltStub.resolves(false);
-        const dropStub = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
+        const clearStub = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
 
         await runStep(Step.init(false, false));
 
         sinon.assert.notCalled(rebuildStub);
-        sinon.assert.calledOnce(dropStub);
+        sinon.assert.calledOnce(clearStub);
       });
 
-      it('is not dropped when the explorer is near the tip, where it is built', async () => {
+      it('is not emptied when the explorer is near the tip, where it is built', async () => {
         atHeight(199500);
         isBuiltStub.resolves(false);
-        const dropStub = sinon.stub(fluxnodeAddressRecord, 'drop').resolves();
+        const clearStub = sinon.stub(fluxnodeAddressRecord, 'clear').resolves();
 
         await runStep(Step.init(false, false));
 
-        sinon.assert.notCalled(dropStub);
+        sinon.assert.notCalled(clearStub);
         sinon.assert.calledOnce(rebuildStub);
       });
 

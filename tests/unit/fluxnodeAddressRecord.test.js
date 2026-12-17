@@ -32,8 +32,8 @@ describe('fluxnodeAddressRecord', () => {
     await dbHelper.initiateDB();
     database = dbHelper.databaseConnection().db(config.database.daemon.database);
     records = database.collection(config.database.daemon.collections.fluxnodeAddresses);
-    // dropped, so the heights it has recorded go with it
-    await fluxnodeAddressRecord.drop(database);
+    // emptied, so the heights it has recorded go with it
+    await fluxnodeAddressRecord.clear();
     base += 10_000;
   });
 
@@ -472,14 +472,32 @@ describe('fluxnodeAddressRecord', () => {
     });
   });
 
-  it('is dropped whole, and rebuilt from the blocks recorded after', async () => {
+  it('is emptied whole, and rebuilt from the blocks recorded after', async () => {
     await block(base, [confirmation(A, '203.0.113.1:16127')]);
 
-    await fluxnodeAddressRecord.drop(database);
+    await fluxnodeAddressRecord.clear();
     expect(await records.countDocuments({})).to.equal(0);
-    expect(await fluxnodeAddressRecord.whenRecorded(base, 20), 'nothing is recorded once dropped').to.equal(false);
+    expect(await fluxnodeAddressRecord.whenRecorded(base, 20), 'nothing is recorded once emptied').to.equal(false);
 
     await block(base + 1, [confirmation(A, '203.0.113.1:16127')]);
     expect(await recordOf(A)).to.not.equal(null);
+  });
+
+  it('keeps its indexes once emptied, for the blocks recorded after', async () => {
+    // as FluxOS prepares the explorer's collections at start
+    await fluxnodeAddressRecord.ensureIndexes(database);
+    await block(base, [confirmation(A, '203.0.113.1:16127')]);
+
+    await fluxnodeAddressRecord.clear();
+    await block(base + 1, [confirmation(A, '203.0.113.1:16127')]);
+
+    const names = (await records.indexes()).map((index) => index.name);
+    expect(names).to.include.members([
+      'records by the block of their last confirmation',
+      'records by the block of their first confirmation',
+      'records by the blocks of their changes',
+      'records by the addresses their nodes left',
+      'records by the address their nodes are at',
+    ]);
   });
 });
