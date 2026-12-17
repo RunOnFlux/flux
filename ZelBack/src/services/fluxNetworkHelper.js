@@ -20,6 +20,7 @@ const daemonServiceUtils = require('./daemonService/daemonServiceUtils');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
+const ownListing = require('./ownListing');
 const daemonServiceNetworkRpcs = require('./daemonService/daemonServiceNetworkRpcs');
 const benchmarkService = require('./benchmarkService');
 const verificationHelper = require('./verificationHelper');
@@ -28,6 +29,7 @@ const { peerManager } = require('./utils/peerState');
 const { RemovalOutcome } = require('./utils/removalOutcome');
 const { CLOSE_CODES, DIRECTION } = require('./utils/FluxPeerSocket');
 const networkStateService = require('./networkStateService');
+const { networkHealthMonitor, HEALTH_STATUS } = require('./utils/NetworkHealthMonitor');
 const fluxEventBus = require('./utils/fluxEventBus');
 const { blockWindowRule, holdEnded, inWindow } = require('./utils/blockWindowHolds');
 const nodeDosState = require('./nodeDosState');
@@ -57,17 +59,18 @@ function setOnAddressChanged(callback) {
   onAddressChanged = callback;
 }
 
-// Called with this node's old and new socket address and when it moved, to
-// record its own move as its peers record it - the signed move, and its location
-// rows carried to the new address - before its address switches. serviceManager
-// wires it to fluxCommunication; a seam for the same reason as onAddressChanged.
+// Called with this node's old and new socket address and the move's time, the
+// moment its address switches, to record its own move as its peers record it -
+// the signed move, and its location rows carried to the new address - before its
+// address switches. serviceManager wires it to fluxCommunication; a seam for the
+// same reason as onAddressChanged.
 let onOwnAddressRecorded = null;
 function setOnOwnAddressRecorded(callback) {
   onOwnAddressRecorded = callback;
 }
 
-// Called with the same, once the apps the move cannot keep are removed, to tell
-// the network of the move. serviceManager wires it to fluxCommunication, which
+// Called with the same, the move's time included, once the apps the move cannot
+// keep are removed, to tell the network of the move. serviceManager wires it to fluxCommunication, which
 // owns telling the network; a seam for the same reason as onAddressChanged.
 let onOwnAddressMoved = null;
 function setOnOwnAddressMoved(callback) {
@@ -1023,10 +1026,10 @@ async function keepUPNPPortsOpen(req, res) {
 }
 
 /**
- * Setter for localSocketAddress.
- * Main goal for this is testing availability.
+ * Setter for localSocketAddress. A node that has an address keeps it: FluxOS gives
+ * null only while the node has none.
  *
- * @param {string} value ip or ip:port to be set (normalized to ip:port)
+ * @param {string|null} value ip or ip:port to be set (normalized to ip:port)
  */
 function setLocalSocketAddress(value) {
   const wasKnown = localSocketAddressGate.ready;
@@ -1053,8 +1056,9 @@ function setLocalSocketAddress(value) {
     localSocketAddressEvents.emit('known', localSocketAddress);
     fluxEventBus.publish('ownAddress:known', { address: localSocketAddress });
   }
-  if (!localSocketAddress && wasKnown) fluxEventBus.publish('ownAddress:lost', {});
 }
+
+fluxEventBus.snapshot('ownAddress', () => ({ address: localSocketAddress }));
 
 /**
  * @returns {string|null} The last address this node learned (ip:port), without
@@ -1201,13 +1205,19 @@ function notePublicAddress(note) {
   log.debug(note);
 }
 
+// Whether this node's fluxd decides its address, as it last answered; null before it has.
+// Only a fluxd that decides none leaves the address to FluxBench, whose IP can be one the
+// node has left: taken while a fluxd that decides is silent, it reads as a move.
+let fluxdDecidesAddress = null;
+
 /**
- * Forgets what was last logged about the address source, so the next lookup
- * logs its own.
+ * Forgets what is known of the address source: what was last logged, and whether
+ * fluxd decides the address.
  * @returns {void}
  */
-function resetPublicAddressNote() {
+function resetAddressSource() {
   publicAddressNote = null;
+  fluxdDecidesAddress = null;
 }
 
 /**
@@ -1225,12 +1235,12 @@ async function getDecidedAddress() {
     notePublicAddress('Public address: fluxd did not answer getnetworkinfo');
     return null;
   }
-  const decided = response.data?.decided_address;
-  if (!decided) {
+  fluxdDecidesAddress = ownListing.fluxdDecidesAddresses(response.data);
+  if (!fluxdDecidesAddress) {
     notePublicAddress('Public address: fluxd does not decide addresses');
     return null;
   }
-  const reported = decided.address || '';
+  const reported = response.data.decided_address?.address || '';
   if (!reported) {
     notePublicAddress('Public address: fluxd has not decided an address yet');
     return null;
@@ -1248,27 +1258,52 @@ async function getDecidedAddress() {
 const RPC_METHOD_NOT_FOUND = -32601;
 
 /**
- * This node's public IP address: fluxd's decided address, otherwise FluxBench's
- * public-IP probe. FluxBench 6.5.0 and later have no probe and are packaged only
- * with a fluxd that decides addresses, so a FluxBench without one means the
- * address is fluxd's alone to give, and its absence is "not yet".
- * @returns {Promise<object>} `{status: 'success', data: ip}`; a warning message
- *   while fluxd has no address and FluxBench has no probe, which is "not yet",
- *   never a failure; or otherwise FluxBench's own response.
+ * This node's public IP address: fluxd's decided address, or FluxBench's public-IP
+ * probe where fluxd has said it decides none. Where fluxd decides it, or has not yet
+ * said, the address is fluxd's alone to give, and its absence is "not yet". So it is
+ * beside a FluxBench without a probe, which is packaged only with a fluxd that decides.
+ * @returns {Promise<object>} `{status: 'success', data: ip}`; a warning message for
+ *   "not yet", which is never a failure; or otherwise FluxBench's own response.
  */
 async function getPublicIp() {
   const address = await getDecidedAddress();
   if (address) return messageHelper.createDataMessage(address);
+  const notYet = messageHelper.createWarningMessage('fluxd has no address for this node yet');
+  if (fluxdDecidesAddress !== false) return notYet;
   const probed = await benchmarkService.getPublicIp();
-  if (probed?.status === 'error' && probed.data?.code === RPC_METHOD_NOT_FOUND) {
-    return messageHelper.createWarningMessage('fluxd has no address for this node yet');
-  }
+  if (probed?.status === 'error' && probed.data?.code === RPC_METHOD_NOT_FOUND) return notYet;
   return probed;
 }
 
 /**
- * Get this node's socket address (ip:port): fluxd's decided address at FluxOS's
- * API port when fluxd has one, otherwise the address in FluxBench's benchmarks.
+ * This node has no address now.
+ * @returns {null}
+ */
+function addressUnresolved() {
+  setLocalSocketAddress(null);
+  localSocketAddressEvents.emit('unresolved');
+  return null;
+}
+
+/**
+ * FluxBench gave no address (no answer, an empty one, or its API port alone) to a node
+ * that has one: a FluxBench starting, or one whose lookup failed, says nothing of the
+ * node's address. The node keeps it, served from the cache to every caller; a fresh
+ * read (nodeConfirmationService's, each pollIntervalMs) asks FluxBench again.
+ * @returns {string} This node's socket address.
+ */
+function keepAddressWhileBenchmarkSilent() {
+  localSocketAddressFreshUntil = process.hrtime.bigint() + LOCAL_SOCKET_ADDRESS_TTL_NS;
+  return localSocketAddress;
+}
+
+/**
+ * Get this node's socket address (ip:port): fluxd's decided IP, or the IP in
+ * FluxBench's benchmarks where fluxd has said it decides none, at FluxOS's own API
+ * port. While a fluxd that decides gives none, or FluxBench gives none, the node keeps
+ * the address it has; it has none only until it is first given one. The
+ * port is FluxOS's whatever FluxBench reports: FluxOS chooses it, and FluxBench reports
+ * the port it last read.
  * @returns {Promise<string|null>} Normalized socket address (always ip:port) or null.
  */
 async function getLocalSocketAddress(options = {}) {
@@ -1276,7 +1311,7 @@ async function getLocalSocketAddress(options = {}) {
   // "what is this node's address", and for the callers below that is all the
   // question is. It is not all of it for a caller reading the ANSWER'S ABSENCE as a
   // fact about the node now: served from memory, a null that meant "no address
-  // right now" (fluxd has decided none and FluxBench's benchmarks carry none)
+  // right now" (fluxd decides none and FluxBench has never given one)
   // becomes the last address the node had, for as long as the window lasts.
   const { fresh = false } = options;
 
@@ -1292,28 +1327,28 @@ async function getLocalSocketAddress(options = {}) {
   }
   const decided = await getDecidedAddress();
   if (decided) return reportLocalSocketAddress(`${decided}:${publicPorts.getApiPort()}`);
+  if (fluxdDecidesAddress !== false) {
+    if (localSocketAddress) return localSocketAddress;
+    return addressUnresolved();
+  }
   const benchmarkResponse = await benchmarkService.getBenchmarks();
   const { status, data: { ipaddress = null } = {} } = benchmarkResponse;
-  // The benchmark IP can be a bare IP or ip:port depending on the node's API port,
-  // and while fluxbench is still resolving it the value can be empty or a host-less
-  // ":<port>" - the latter is truthy but useless. parseSocketAddress accepts a real
-  // bare-IP or ip:port and rejects those unresolved forms, so callers (e.g. the
-  // masterSlave election) never act on a bogus own-IP.
+  // FluxBench reports a bare IP or ip:port. Before its first lookup, and in 6.3.1 after
+  // any failed one, it reports "" or its API port alone (":16197"), which
+  // parseSocketAddress rejects: no caller acts on an own address with no IP.
   if (status !== 'success' || !parseSocketAddress(ipaddress)) {
-    setLocalSocketAddress(null);
-    localSocketAddressEvents.emit('unresolved');
-    return null;
+    if (localSocketAddress) return keepAddressWhileBenchmarkSilent();
+    return addressUnresolved();
   }
-  return reportLocalSocketAddress(ipaddress);
+  return reportLocalSocketAddress(`${extractIp(ipaddress)}:${publicPorts.getApiPort()}`);
 }
 
 /**
- * What fluxd or FluxBench reports as this node's address, taken as its own. A node
- * that holds an address and has adopted one stays at it when a different one is
- * reported: an address it has moved away from is a report that lags its move, and
- * any other is a move, which switches the node's address once it is recorded and
- * its location rows carried (adjustExternalIp). Its address and its rows therefore
- * change together.
+ * This node's address as its source reports it, taken as its own. A node that holds
+ * an address and has adopted one stays at it when a different one is reported, which
+ * is a move - an address it held before included - and switches the node's address
+ * once it is recorded and its location rows carried (adjustExternalIp). Its address
+ * and its rows therefore change together.
  * @param {string} reported
  * @returns {string|null} This node's socket address.
  */
@@ -1324,13 +1359,11 @@ function reportLocalSocketAddress(reported) {
     return localSocketAddress;
   }
   localSocketAddressFreshUntil = process.hrtime.bigint() + LOCAL_SOCKET_ADDRESS_TTL_NS;
-  if (!ownAddressesLeft.has(address)) {
-    reportedMoveTo = address;
-    setOwnMoveInProgress(true);
-    if (!socketAddressesMatch(address, reportedMoveHandedOver)) {
-      reportedMoveHandedOver = address;
-      localSocketAddressEvents.emit('reported', address);
-    }
+  reportedMoveTo = address;
+  setOwnMoveInProgress(true);
+  if (!socketAddressesMatch(address, reportedMoveHandedOver)) {
+    reportedMoveHandedOver = address;
+    localSocketAddressEvents.emit('reported', address);
   }
   return localSocketAddress;
 }
@@ -1918,6 +1951,21 @@ const IP_CHANGE_WINDOW_BLOCKS = 2400;
 const IP_CHANGES_ALLOWED = 1;
 
 /**
+ * Whether a change of IP takes this node back to the one it left at its last counted
+ * change, which is not counted: a connection that fails over and returns is one change,
+ * and a node that keeps switching is counted each time it leaves.
+ * @param {object|null} record This node's own address record before the change.
+ * @param {number[]} counted The changes counted inside the window.
+ * @param {string} socketAddress The address the change takes the node to.
+ * @returns {boolean}
+ */
+function returnsToIpLeft(record, counted, socketAddress) {
+  // A record a release without ipLeft wrote says where its last change was from.
+  const left = record?.ipLeft === undefined && record?.ipChanged ? record.movedFrom : record?.ipLeft;
+  return Boolean(left) && counted.length > 0 && ipsMatch(left, socketAddress);
+}
+
+/**
  * The IP changes of `ipChangeHeights` inside the window at `height`, each the
  * height it was made at. A change recorded as null was made while this node
  * knew no chain height and is taken as made at `height`.
@@ -1972,19 +2020,27 @@ async function adjustExternalIp(previous, current, { announceMove = true } = {})
  * so nothing reads the new address beside rows still at the old one. Holds the
  * announcement cycle while it does, so an announcement takes this node's address
  * and its report time on one side of the switch.
+ *
+ * The move's time is the switch's (`switchedAt`, kept in the record before the move
+ * is recorded, so a switch repeated after a restart records the same move): every
+ * row this node reported at the old address was reported before it, and every peer
+ * carries what this node carries.
  * @returns {Promise<void>}
  */
 async function switchToOwnMove() {
   const record = await ownAddressRecord();
   if (!record?.socketAddress || !record.movedAt || record.movedAt === switchedMoveAt) return;
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.OWN_ADDRESS_BEFORE_SWITCH, record.socketAddress);
   const cycle = globalState.announceCycle;
   await cycle.enable();
   await ownAddressSwitch.enable();
   try {
+    const switchedAt = record.switchedAt ?? Date.now();
+    if (record.switchedAt !== switchedAt) await updateOwnAddressRecord({ switchedAt });
     if (record.movedFrom && record.announce && onOwnAddressRecorded) {
-      await onOwnAddressRecorded(record.movedFrom, record.socketAddress, record.movedAt);
+      await onOwnAddressRecorded(record.movedFrom, record.socketAddress, switchedAt);
     }
-    noteOwnAddress(record.socketAddress, record.movedFrom);
+    noteOwnAddress(record.socketAddress);
     setLocalSocketAddress(record.socketAddress);
     switchedMoveAt = record.movedAt;
   } finally {
@@ -2125,12 +2181,15 @@ function ownAddressCollection() {
  * `movedFrom` is where it moved from and `movedAt` when (ms), `ipChanged`
  * whether the IP changed or only the port, and `announce` whether the move is
  * told to the network. `ipChangeHeights` holds the block height of each IP
- * change inside IP_CHANGE_WINDOW_BLOCKS, null for one made before this node knew
- * a height, and `ipChangeHold` the hold a change over the limit started:
+ * change counted inside IP_CHANGE_WINDOW_BLOCKS, null for one made before this node knew
+ * a height, `ipLeft` the IP the last of them left, null once the node is back at it, and
+ * `ipChangeHold` the hold a change over the limit started:
  * `{ fromHeight }`, null when none stands. The rest records which of the move's steps that
  * cannot be read back from the node itself are done, each by the `movedAt` of
- * the move it was done for: `appsHandledAt`, `announcedAt`, `geolocatedAt`,
- * `confirmationAcceptedAt`, and `settledAt` once the move is wholly in place.
+ * the move it was done for: `appsHandledAt`, `announcedAt`, `geolocatedAt`, and
+ * `settledAt` once the move is wholly in place. `confirmation`, `minedElsewhere` and
+ * `askAfterHeight` are ownListing's: the node's own confirmation, held across moves until
+ * the chain has it.
  * @returns {Promise<object|null>}
  */
 async function ownAddressRecord() {
@@ -2144,18 +2203,13 @@ async function updateOwnAddressRecord(fields) {
   await ownAddressCollection().updateOne({ _id: OWN_ADDRESS_RECORD_ID }, { $set: fields });
 }
 
-// The address this node last adopted as its own, and the addresses it has moved
-// away from, held as each is recorded so reading them costs nothing.
+// The address this node last adopted as its own, held as it is recorded so reading
+// it costs nothing.
 let adoptedOwnAddress = null;
-const ownAddressesLeft = new Set();
 
-function noteOwnAddress(current, previous) {
+function noteOwnAddress(current) {
   const to = normalizeSocketAddress(current);
-  if (!to) return;
-  const from = normalizeSocketAddress(previous);
-  if (from && from !== to) ownAddressesLeft.add(from);
-  ownAddressesLeft.delete(to);
-  adoptedOwnAddress = to;
+  if (to) adoptedOwnAddress = to;
 }
 
 /**
@@ -2164,7 +2218,7 @@ function noteOwnAddress(current, previous) {
  * @returns {Promise<void>}
  */
 async function writeOwnAddressRecord(socketAddress) {
-  noteOwnAddress(socketAddress, null);
+  noteOwnAddress(socketAddress);
   await ownAddressCollection().updateOne(
     { _id: OWN_ADDRESS_RECORD_ID },
     { $set: { socketAddress, movedFrom: null, movedAt: null, recordedAt: new Date() }, $unset: { recentIpChanges: '' } },
@@ -2194,7 +2248,10 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
   const height = daemonServiceMiscRpcs.chainHeight();
   const recorded = record?.ipChangeHeights ?? [];
   const ipChangeHeights = height ? ipChangesInWindow(recorded, height) : [...recorded];
-  if (ipChanged) ipChangeHeights.push(height || null);
+  const counted = ipChanged && !returnsToIpLeft(record, ipChangeHeights, currentSocket);
+  if (counted) ipChangeHeights.push(height || null);
+  let ipLeft = record?.ipLeft ?? null;
+  if (ipChanged) ipLeft = counted ? extractIp(previousSocket) : null;
   await ownAddressCollection().updateOne(
     { _id: OWN_ADDRESS_RECORD_ID },
     {
@@ -2202,44 +2259,38 @@ async function recordOwnMove(previousSocket, currentSocket, announce) {
         socketAddress: currentSocket,
         movedFrom: previousSocket,
         movedAt,
+        switchedAt: null,
         ipChanged,
         announce,
         ipChangeHeights,
+        ipLeft,
         appsHandledAt: null,
         announcedAt: null,
         geolocatedAt: null,
-        confirmationAcceptedAt: null,
         settledAt: null,
         recordedAt: new Date(),
       },
-      // what the record held of IP changes before they were counted in blocks
-      $unset: { recentIpChanges: '' },
+      // what the record held of IP changes before they were counted in blocks, and of
+      // a confirmation before it was tracked until mined
+      $unset: { recentIpChanges: '', confirmationAcceptedAt: '' },
     },
     { upsert: true },
   );
   if (ipChanged) await enforceIpChangeHold();
 }
 
+// The own address record, as ownListing keeps this node's confirmation in it.
+const ownListingStore = { read: ownAddressRecord, write: updateOwnAddressRecord };
+
 /**
- * Whether the chain lists this node at `socketAddress`, and if not, asks for a
- * confirmation that lists it there, once per move: a refused one is asked for
- * again on the next pass.
- * @param {object} record This node's own address record.
- * @returns {Promise<boolean>} Whether the chain lists it there.
+ * Whether the chain lists this node at `socketAddress` with nothing of its own on the way,
+ * asking for the confirmation that lists it there where FluxOS is the one to ask
+ * (ownListing).
+ * @param {string} socketAddress
+ * @returns {Promise<boolean>}
  */
-async function confirmOwnAddress(record) {
-  const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
-  const listed = status?.status === 'success' ? status.data?.ip : null;
-  if (listed && socketAddressesMatch(listed, record.socketAddress)) return true;
-  if (record.confirmationAcceptedAt === record.movedAt) return false;
-  const result = await daemonServiceFluxnodeRpcs.createConfirmationTransaction();
-  if (result?.status === 'success' && result.data?.status !== 'Fail to send') {
-    log.info(`createConfirmationTransaction: ${JSON.stringify(result)}`);
-    await updateOwnAddressRecord({ confirmationAcceptedAt: record.movedAt });
-  } else {
-    log.warn(`own address - the confirmation of ${record.socketAddress} was refused, asked again on the next pass: ${JSON.stringify(result)}`);
-  }
-  return false;
+function confirmOwnAddress(socketAddress) {
+  return ownListing.settleOwnListing(socketAddress, ownListingStore);
 }
 
 /**
@@ -2309,7 +2360,7 @@ async function reconcileMoveSteps(record) {
   // so a pass that told it and stopped before writing announcedAt repeats
   // nothing.
   if (announce && onOwnAddressMoved && record.announcedAt !== movedAt) {
-    await onOwnAddressMoved(from, to, movedAt);
+    await onOwnAddressMoved(from, to, (await ownAddressRecord()).switchedAt);
     await updateOwnAddressRecord({ announcedAt: movedAt });
   }
   if (!reportedMoveTo) setOwnMoveInProgress(false);
@@ -2340,13 +2391,17 @@ async function reconcileMoveSteps(record) {
   }
   // Settled only once its apps are handled and it is located: a settled move is
   // not reconciled again.
-  if (await confirmOwnAddress(record) && appsHandled && geolocated) await updateOwnAddressRecord({ settledAt: movedAt });
+  if (await confirmOwnAddress(to) && appsHandled && geolocated) await updateOwnAddressRecord({ settledAt: movedAt });
 }
 
 // Work on this node's own address, one piece at a time in the order it came.
 let ownAddressWork = Promise.resolve();
+let ownAddressWorkInHand = 0;
 function serialiseOwnAddressWork(work) {
-  const run = ownAddressWork.then(work).catch((error) => log.error(`own address - ${error.message}`));
+  ownAddressWorkInHand += 1;
+  const run = ownAddressWork.then(work)
+    .catch((error) => log.error(`own address - ${error.message}`))
+    .finally(() => { ownAddressWorkInHand -= 1; });
   ownAddressWork = run;
   return run;
 }
@@ -2455,6 +2510,34 @@ async function fluxGoneFrom(socketAddress) {
 }
 
 /**
+ * Acts on the collision check's verdict that nothing is at `listed`, where the chain lists
+ * this node's collateral, while what it judged still stands: no other work on this node's
+ * address is in hand, the node is at `held`, and the chain lists the collateral at `listed`.
+ * Otherwise it does nothing, and the next pass of the check judges afresh.
+ * @param {string} listed
+ * @param {string} held The address this node held when the check judged.
+ * @param {function(): Promise<void>} act
+ * @returns {Promise<void>}
+ */
+async function actOnEmptyListing(listed, held, act) {
+  // Waiting for the work in hand would age the verdict by as long as that takes.
+  if (ownAddressWorkInHand) {
+    log.info(`own address - the listing at ${listed} is left to the next pass: this node's address is being worked on`);
+    return;
+  }
+  await serialiseOwnAddressWork(async () => {
+    const current = await getLocalSocketAddress({ fresh: true });
+    const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
+    const stillListed = status?.status === 'success' && socketAddressesMatch(status.data?.ip, listed);
+    if (!stillListed || !socketAddressesMatch(current, held) || pendingOwnMove()) {
+      log.info(`own address - the listing at ${listed} is left to the next pass: it or this node's address has changed`);
+      return;
+    }
+    await act();
+  });
+}
+
+/**
  * Adopts `current` in place of `previous`, the configured address, which this
  * node has no record of leaving. Told to the network as a move only when this
  * node ran apps there. While that cannot be read nothing is adopted: the
@@ -2465,11 +2548,25 @@ async function fluxGoneFrom(socketAddress) {
  * @returns {Promise<void>}
  */
 function leaveConfiguredAddress(previous, current) {
-  return serialiseOwnAddressWork(async () => {
+  return actOnEmptyListing(previous, current, async () => {
     const from = normalizeSocketAddress(previous);
     const ran = await ranAppsAt(from);
     if (ran === null) return;
     await adjustExternalIp(from, current, { announceMove: ran });
+  });
+}
+
+/**
+ * Has the chain list this node at `current` in place of `listed`, another machine's
+ * address.
+ * @param {string} listed
+ * @param {string} current
+ * @returns {Promise<void>}
+ */
+function takeOverListing(listed, current) {
+  return actOnEmptyListing(listed, current, async () => {
+    await confirmOwnAddress(current);
+    releaseDosOwnedBy(isCollisionMessage);
   });
 }
 
@@ -2514,7 +2611,7 @@ async function handleOwnAddressPass(current) {
   const reported = normalizeSocketAddress(current);
   if (!reported) return;
   const record = await ownAddressRecord();
-  if (record) noteOwnAddress(record.socketAddress, record.movedFrom);
+  if (record) noteOwnAddress(record.socketAddress);
   const previous = record ? record.socketAddress : await configuredFormerAddress(reported);
   if (!socketAddressesMatch(previous, reported)) {
     if (!record && !await fluxGoneFrom(previous)) {
@@ -2595,7 +2692,6 @@ const UNREACHABLE_MESSAGE = 'Flux communication is limited, other nodes on the n
 const UNAVAILABLE_MESSAGE = 'Flux is not available for outside communication';
 const BENCH_PUBLIC_IP_MESSAGE = 'Error getting publicIp from FluxBench';
 const REACHABILITY_MESSAGES = [UNREACHABLE_MESSAGE, UNAVAILABLE_MESSAGE, BENCH_PUBLIC_IP_MESSAGE];
-const IP_DETECTION_FAILED_MESSAGE = 'Flux IP detection failed';
 const IP_CHANGES_MESSAGE = 'IP changes over the limit allowed, one in 20 hours';
 const FLUXBENCH_VERSION_MESSAGE_PREFIX = 'Fluxbench Version Error.';
 const COLLISION_MESSAGE_PREFIXES = ['Flux collision detection.', 'Flux earlier collision detection'];
@@ -2928,7 +3024,8 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
   if (resMyAvailability.data.status === 'error' || resMyAvailability.data.data.message.includes('not')) {
     log.error(`My Flux unavailability detected from: ${remoteIp}:${remotePort}`);
     // Asked Flux cannot reach me lets check if ip changed
-    if (retryNumber === 4 || nodeDosState.effectiveDosState() > 10) {
+    if (publicIpAskedFirst || retryNumber === 4 || nodeDosState.effectiveDosState() > 10) {
+      publicIpAskedFirst = false;
       log.info('Getting publicIp from fluxd or FluxBench');
       const benchIpResponse = await getPublicIp();
       if (benchIpResponse.status === 'warning') {
@@ -3102,10 +3199,8 @@ async function checkDeterministicNodesCollisions() {
             await leaveConfiguredAddress(formerSocket, localSocketAddr);
           } else if (errorCall) {
             // Other node is confirmed offline after grace period - take over the collateral
-            log.info(`Other node at ${askingIP}:${askingIpPort} confirmed offline. Creating confirmation transaction to take over collateral...`);
-            const daemonResult = await daemonServiceFluxnodeRpcs.createConfirmationTransaction();
-            log.info(`node was confirmed on a different machine ip - createConfirmationTransaction: ${JSON.stringify(daemonResult)}`);
-            releaseDosOwnedBy(isCollisionMessage);
+            log.info(`Other node at ${askingIP}:${askingIpPort} confirmed offline. Taking over the collateral at ${localSocketAddr}`);
+            await takeOverListing(nodeCollateralDifferentIp.ip, localSocketAddr);
           } else if (peersFind === PeerFinding.UNKNOWN) {
             log.info(`Whether the node at ${askingIP}:${askingIpPort} is gone cannot be said yet; the next pass asks again`);
           } else {
@@ -3166,6 +3261,10 @@ let syncthingListenerKnown = false;
 let availabilityScheduled = false;
 let availabilityTimer = null;
 let availabilityRunning = null;
+// Whether the next failing observer of an availability check has this node ask
+// fluxd or FluxBench for its public IP at once, rather than on the pass's fourth.
+let publicIpAskedFirst = false;
+let stopHealthEvents = null;
 
 /**
  * Whether asking a peer if it can reach this node can be answered yet: the node
@@ -3251,12 +3350,11 @@ function noteSyncthingListenerKnown() {
 }
 
 let publicIpAskTimer = null;
-let emptyPublicIpAsks = 0;
 
 /**
  * While this node knows no address of its own, asks benchmark to detect its
- * public IP every publicIpAskIntervalMs. After publicIpAsksBeforeDos asks in a
- * row find none, the node is out of service until one arrives.
+ * public IP every publicIpAskIntervalMs. A node has none only while it starts, and
+ * boot's deadline holds it out of service, naming its address, until one arrives.
  * @returns {void}
  */
 function askForPublicIpWhileUnknown() {
@@ -3284,26 +3382,16 @@ async function askOnceForPublicIp() {
     ownAddressKnown();
     return;
   }
-  emptyPublicIpAsks += 1;
-  if (emptyPublicIpAsks >= config.fluxapps.publicIpAsksBeforeDos && nodeDosState.effectiveDosState() <= 10) {
-    nodeDosState.setDos(11, nodeDosState.getRawDosMessage() || IP_DETECTION_FAILED_MESSAGE);
-    log.error(nodeDosState.getRawDosMessage());
-  }
   askForPublicIpWhileUnknown();
 }
 
 /**
- * This node knows its address: stops asking for it, and ends the DOS that
- * asking in vain set.
+ * This node knows its address: stops asking for it.
  * @returns {void}
  */
 function ownAddressKnown() {
   clearTimeout(publicIpAskTimer);
   publicIpAskTimer = null;
-  emptyPublicIpAsks = 0;
-  if (nodeDosState.getRawDosMessage() === IP_DETECTION_FAILED_MESSAGE) {
-    nodeDosState.setDos(0, null);
-  }
 }
 
 /**
@@ -3361,10 +3449,12 @@ function stopOwnStandingWatch() {
   offLocalSocketAddressChange(onOwnAddressChanged);
   localSocketAddressEvents.off('unresolved', askForPublicIpWhileUnknown);
   peerManager.off('peerConnected', onPeerConnected);
+  if (stopHealthEvents) stopHealthEvents();
+  stopHealthEvents = null;
+  publicIpAskedFirst = false;
   clearTimeout(availabilityTimer);
   clearTimeout(publicIpAskTimer);
   publicIpAskTimer = null;
-  emptyPublicIpAsks = 0;
   availabilityScheduled = false;
   peerShortfallSeenAt = null;
 }
@@ -3375,6 +3465,23 @@ function setIpChangeHold(value) {
 
 function setSyncthingListenerKnown(value) {
   syncthingListenerKnown = value;
+}
+
+/**
+ * The node's peer connections fell away together and the diagnosis of the wave
+ * found fresh connections working: the node's own address has most likely changed.
+ * Its availability is checked at once, and the first observer that cannot reach it
+ * has it ask for its public IP.
+ * @param {{status: string}} event A NetworkHealthMonitor diagnosis.
+ * @returns {void}
+ */
+function onNetworkHealthEvent(event) {
+  if (event?.status !== HEALTH_STATUS.IP_CHANGE) return;
+  log.warn('Peer connections lost together while new ones work: checking this node\'s address now');
+  publicIpAskedFirst = true;
+  availabilityScheduled = false;
+  clearTimeout(availabilityTimer);
+  requestAvailabilityCheck();
 }
 
 /**
@@ -3389,6 +3496,7 @@ function startOwnStandingWatch() {
     onLocalSocketAddressChange(onOwnAddressChanged);
     localSocketAddressEvents.on('unresolved', askForPublicIpWhileUnknown);
     peerManager.on('peerConnected', onPeerConnected);
+    stopHealthEvents = networkHealthMonitor.onHealthEvent(onNetworkHealthEvent);
     readOwnAddress();
   }
   return stopOwnStandingWatch;
@@ -4114,7 +4222,7 @@ module.exports = {
   checkFluxAvailability,
   getDecidedAddress,
   getPublicIp,
-  resetPublicAddressNote,
+  resetAddressSource,
   getLocalSocketAddress,
   getKnownLocalSocketAddress,
   waitForLocalSocketAddress,

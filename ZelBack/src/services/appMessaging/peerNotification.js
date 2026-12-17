@@ -124,12 +124,13 @@ async function stopBroadcasting() {
   await cycleFinished;
 }
 
-// How many of its own list updates a node that moved waits before it announces.
-// Its peers refuse an announcement at an address their lists do not hold yet, and
-// each list updates on its own schedule, on a block and not within 25 s of the last
-// update. Three of this node's updates span all but a peer that has fallen behind,
-// which keeps the rows the move carried and hears the next timed announcement.
-const LIST_UPDATES_AFTER_MOVE = 3;
+// How many of its own list updates a node that moved waits, once it can send again,
+// before it announces. It can send again once its own list holds it at its new
+// address, and its peers refuse an announcement at an address their lists do not
+// hold yet: each list updates on a block, not within 25 s of the last update, so one
+// more update of this node's spans a peer's. A peer that has fallen further behind
+// keeps the rows the move carried and hears the next timed announcement.
+const LIST_UPDATES_AFTER_MOVE = 1;
 
 // A move of this node's own has not been announced at its new address.
 let moveUnannounced = false;

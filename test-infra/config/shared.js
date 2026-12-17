@@ -140,7 +140,8 @@ module.exports = {
     availabilityRecheckMs: 20000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
-    publicIpAsksBeforeDos: 8,
+    // Longer than the harness's discovery pass (discoveryRetryMs 5 s).
+    networkLossConfirmMs: 30000,
     maxAppsPerNode: 200,
     blocksLasting: 22000,
     newMinBlocksAllowance: 100,

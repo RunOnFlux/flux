@@ -162,9 +162,9 @@ describe('serviceManager apps availability DOS state', () => {
   });
 
   it('reads the node\'s own message, whoever set it', () => {
-    nodeDosState.setDosMessage('Flux IP detection failed');
+    nodeDosState.setDosMessage('Flux is not available for outside communication');
 
-    chai.expect(dosState.dosMessage).to.equal('Flux IP detection failed');
+    chai.expect(dosState.dosMessage).to.equal('Flux is not available for outside communication');
   });
 });
 

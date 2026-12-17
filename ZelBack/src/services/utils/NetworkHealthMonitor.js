@@ -3,6 +3,7 @@ const WebSocket = require('ws');
 const log = require('../../lib/log');
 const { CLOSE_CODES } = require('./FluxPeerSocket');
 const networkStateService = require('../networkStateService');
+const { normalizeSocketAddress } = require('./socketAddressUtils');
 
 // --- Constants ---
 
@@ -60,6 +61,19 @@ class NetworkHealthMonitor {
   // Observers
   #listeners = [];
 
+  // Network loss: suspected when every peer and probe failed, or when the node is
+  // left with no peer, and declared lost when no peer connects for
+  // networkLossConfirmMs after. The node dials peers itself (discovery) and they
+  // dial it, so a peer connecting is the network back, and nothing is polled.
+  // Only a node fluxd confirms is suspected: one that is not, expired among them,
+  // has no peers by design, and reading that as a lost network would hold it out
+  // for ever.
+  #nodeConfirmed = () => false;
+  #lossTimer = null;
+  #lost = false;
+  #lostListeners = [];
+  #backListeners = [];
+
   // Diagnosis history ring buffer
   #history = new Array(DIAGNOSIS_HISTORY_SIZE);
   #historyIndex = 0;
@@ -69,12 +83,21 @@ class NetworkHealthMonitor {
     this.#peerManager = pm;
   }
 
+  /**
+   * @param {function(): boolean} isConfirmed Whether fluxd confirms this node.
+   * @returns {void}
+   */
+  setNodeConfirmed(isConfirmed) {
+    this.#nodeConfirmed = isConfirmed;
+  }
+
   // --- Recording ---
 
   /**
    * Called from peerManager.add() on every new peer connection.
    */
   recordConnect() {
+    this.#networkBack();
     if (!this.#firstPeerConnectedAt) {
       this.#firstPeerConnectedAt = Date.now();
     }
@@ -101,6 +124,7 @@ class NetworkHealthMonitor {
    * @param {number} [closeCode] - WebSocket close code
    */
   recordDisconnect(connectedAt, closeCode) {
+    if (this.#peerManager && this.#peerManager.getNumberOfPeers() === 0) this.#suspectLoss('no peer is left');
     // Filter: only count established peers with unexpected close codes
     if (Date.now() - connectedAt < MIN_CONNECTION_AGE_MS) return;
     if (!isUnexpectedDisconnect(closeCode)) return;
@@ -192,6 +216,7 @@ class NetworkHealthMonitor {
       this.#currentStatus = status;
       this.#recordDiagnosis(event);
       this.#notifyListeners(event);
+      if (status === HEALTH_STATUS.NETWORK_LOSS) this.#suspectLoss('no peer answered and no known node could be reached');
 
       log.warn(`NetworkHealthMonitor: diagnosis complete — ${status}`);
     } catch (e) {
@@ -335,13 +360,78 @@ class NetworkHealthMonitor {
     }
     const candidates = [];
     for (let i = 0; i < PROBE_PEER_COUNT * 3 && candidates.length < PROBE_PEER_COUNT; i++) {
+      // A node at the default port is listed by its IP alone.
       // eslint-disable-next-line no-await-in-loop
-      const addr = await networkStateService.getRandomSocketAddress();
-      if (addr && !connected.has(addr)) {
+      const addr = normalizeSocketAddress(await networkStateService.getRandomSocketAddress());
+      if (addr && !connected.has(addr) && !candidates.includes(addr)) {
         candidates.push(addr);
       }
     }
     return candidates;
+  }
+
+  // --- Network loss ---
+
+  /**
+   * The network may be gone: it is declared lost unless a peer connects within
+   * networkLossConfirmMs. Nothing for a node fluxd does not confirm.
+   * @param {string} reason Logged.
+   * @returns {void}
+   */
+  #suspectLoss(reason) {
+    if (this.#lost || this.#lossTimer || !this.#nodeConfirmed()) return;
+    const confirmMs = config.fluxapps.networkLossConfirmMs;
+    log.warn(`NetworkHealthMonitor: network loss suspected (${reason}); lost unless a peer connects within ${confirmMs / 1000} s`);
+    this.#lossTimer = setTimeout(() => {
+      this.#lossTimer = null;
+      this.#lost = true;
+      log.warn('NetworkHealthMonitor: network lost - no peer connected');
+      this.#lostListeners.forEach((fn) => { try { fn(); } catch (e) { log.error(e); } });
+    }, confirmMs);
+  }
+
+  /**
+   * A peer connected: a suspected loss is no loss, and a lost network is back.
+   * @returns {void}
+   */
+  #networkBack() {
+    clearTimeout(this.#lossTimer);
+    this.#lossTimer = null;
+    if (!this.#lost) return;
+    this.#lost = false;
+    log.info('NetworkHealthMonitor: network back - a peer connected');
+    this.#backListeners.forEach((fn) => { try { fn(); } catch (e) { log.error(e); } });
+  }
+
+  /**
+   * Forgets a suspected or declared loss without telling anyone: fluxd reports the
+   * node expired, and its next loss is a new node's.
+   * @returns {void}
+   */
+  forgetLoss() {
+    clearTimeout(this.#lossTimer);
+    this.#lossTimer = null;
+    this.#lost = false;
+  }
+
+  isNetworkLost() { return this.#lost; }
+
+  /**
+   * @param {function(): void} callback Called when the network is declared lost.
+   * @returns {function(): void} Stops calling it.
+   */
+  onNetworkLost(callback) {
+    this.#lostListeners.push(callback);
+    return () => { this.#lostListeners = this.#lostListeners.filter((fn) => fn !== callback); };
+  }
+
+  /**
+   * @param {function(): void} callback Called when a lost network is back.
+   * @returns {function(): void} Stops calling it.
+   */
+  onNetworkBack(callback) {
+    this.#backListeners.push(callback);
+    return () => { this.#backListeners = this.#backListeners.filter((fn) => fn !== callback); };
   }
 
   // --- Observer ---
@@ -411,6 +501,10 @@ class NetworkHealthMonitor {
     this.#history = new Array(DIAGNOSIS_HISTORY_SIZE);
     this.#historyIndex = 0;
     this.#historyCount = 0;
+    this.forgetLoss();
+    this.#nodeConfirmed = () => false;
+    this.#lostListeners = [];
+    this.#backListeners = [];
   }
 
 }

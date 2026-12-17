@@ -14,7 +14,7 @@ import { waitFor } from '../framework/wait.js';
 import { bootAndPeer, seedAndInstall } from '../framework/reconciler-suite.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
@@ -70,6 +70,7 @@ describe('a node whose api port changes keeps its apps', function () {
     this.timeout(420000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 3,
       tickerAutostart: false,
       configOverrides: {

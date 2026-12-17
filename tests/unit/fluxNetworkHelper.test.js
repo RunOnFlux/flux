@@ -103,7 +103,7 @@ describe('fluxNetworkHelper tests', () => {
     // address comes from the benchmark stubs each case sets up.
     getNetworkInfoStub = sinon.stub(daemonServiceNetworkRpcs, 'getNetworkInfo').resolves(NETWORK_INFO_WITHOUT_DECIDED);
     // Each case logs its own address source.
-    fluxNetworkHelper.resetPublicAddressNote();
+    fluxNetworkHelper.resetAddressSource();
     sinon.stub(upnpService, 'isUPNP').returns(false);
     // The installed copy of the ufw helper is the one to run (utils/ufwHelper has its own tests).
     sinon.stub(ufwHelper, 'path').resolves(ufwHelper.UFW_HELPER);
@@ -352,7 +352,7 @@ describe('fluxNetworkHelper tests', () => {
       benchmarksStub = sinon.stub(benchmarkService, 'getBenchmarks').resolves({ status: 'success', data: { ipaddress: '198.51.100.9:16137' } });
       debugStub = sinon.stub(log, 'debug');
       fluxNetworkHelper.setLocalSocketAddress(null);
-      fluxNetworkHelper.resetPublicAddressNote();
+      fluxNetworkHelper.resetAddressSource();
     });
 
     afterEach(() => {
@@ -375,14 +375,14 @@ describe('fluxNetworkHelper tests', () => {
       expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`203.0.113.7:${apiPort()}`);
     });
 
-    it('is FluxBench\'s answer when fluxd does not decide addresses, with one debug line and no error', async () => {
+    it('is FluxBench\'s IP at FluxOS\'s own port when fluxd does not decide addresses, with one debug line and no error', async () => {
       getNetworkInfoStub.resolves(NETWORK_INFO_WITHOUT_DECIDED);
       const errorStub = sinon.stub(log, 'error');
 
       expect(await fluxNetworkHelper.getPublicIp()).to.deep.equal({ status: 'success', data: '198.51.100.9' });
       sinon.assert.calledOnce(benchPublicIpStub);
       sinon.assert.calledOnce(debugStub);
-      expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal('198.51.100.9:16137');
+      expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`198.51.100.9:${apiPort()}`);
       sinon.assert.calledOnce(benchmarksStub);
       sinon.assert.notCalled(errorStub);
     });
@@ -429,8 +429,53 @@ describe('fluxNetworkHelper tests', () => {
       expect(lines()[2]).to.equal('Public address: fluxd now reports 203.0.113.7');
     });
 
-    describe('while fluxd does not answer', () => {
-      beforeEach(() => {
+    describe('while a fluxd that decides the address gives none', () => {
+      const SILENT = { status: 'error', data: { code: 'ECONNREFUSED', name: 'Error', message: 'connect ECONNREFUSED' } };
+
+      [['does not answer', SILENT], ['has decided none yet', decidedNetworkInfo('')]].forEach(([which, answer]) => {
+        it(`keeps the address the node has when fluxd ${which}, whatever FluxBench reports`, async () => {
+          getNetworkInfoStub.resolves(decidedNetworkInfo('203.0.113.7'));
+          await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+
+          getNetworkInfoStub.resolves(answer);
+
+          expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`203.0.113.7:${apiPort()}`);
+          expect((await fluxNetworkHelper.getPublicIp()).status).to.equal('warning');
+          sinon.assert.notCalled(benchmarksStub);
+          sinon.assert.notCalled(benchPublicIpStub);
+        });
+      });
+
+      it('has no address before fluxd has ever given one', async () => {
+        getNetworkInfoStub.resolves(decidedNetworkInfo(''));
+
+        expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(null);
+        sinon.assert.notCalled(benchmarksStub);
+      });
+
+      it('takes FluxBench\'s once a fluxd that decides none is put in its place', async () => {
+        getNetworkInfoStub.resolves(decidedNetworkInfo('203.0.113.7'));
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+
+        getNetworkInfoStub.resolves(NETWORK_INFO_WITHOUT_DECIDED);
+
+        expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`198.51.100.9:${apiPort()}`);
+      });
+    });
+
+    it('is not FluxBench\'s to give before fluxd has said whether it decides the address', async () => {
+      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+
+      expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(null);
+      expect((await fluxNetworkHelper.getPublicIp()).data.message).to.equal('fluxd has no address for this node yet');
+      sinon.assert.notCalled(benchmarksStub);
+      sinon.assert.notCalled(benchPublicIpStub);
+    });
+
+    describe('while a fluxd that decides none does not answer', () => {
+      beforeEach(async () => {
+        await fluxNetworkHelper.getPublicIp();
+        benchPublicIpStub.resetHistory();
         getNetworkInfoStub.resolves({ status: 'error', data: { code: 'ECONNREFUSED', name: 'Error', message: 'connect ECONNREFUSED' } });
       });
 
@@ -445,8 +490,8 @@ describe('fluxNetworkHelper tests', () => {
         const answer = await fluxNetworkHelper.getPublicIp();
         expect(answer.status).to.equal('warning');
         expect(answer.data.message).to.equal('fluxd has no address for this node yet');
-        // The socket address still comes from FluxBench's benchmarks meanwhile.
-        expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal('198.51.100.9:16137');
+        // The IP still comes from FluxBench's benchmarks meanwhile.
+        expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(`198.51.100.9:${apiPort()}`);
         sinon.assert.calledOnce(benchmarksStub);
       });
 
@@ -481,17 +526,12 @@ describe('fluxNetworkHelper tests', () => {
       benchStub.restore();
     });
 
-    it('should return IP and Port if benchmark response is correct', async () => {
-      const ip = '127.0.0.1:5050';
-      const getBenchmarkResponseData = {
-        status: 'success',
-        data: { ipaddress: ip },
-      };
-      benchStub.resolves(getBenchmarkResponseData);
+    it('should return the benchmark IP at FluxOS\'s port if benchmark response is correct', async () => {
+      benchStub.resolves({ status: 'success', data: { ipaddress: '127.0.0.1:5050' } });
 
       const getIpResult = await fluxNetworkHelper.getLocalSocketAddress();
 
-      expect(getIpResult).to.equal(ip);
+      expect(getIpResult).to.equal(`127.0.0.1:${String(userconfig.initial.apiport || config.server.apiport)}`);
       sinon.assert.calledOnce(benchStub);
     });
 
@@ -545,16 +585,12 @@ describe('fluxNetworkHelper tests', () => {
       expect(result).to.equal('85.159.213.248:16127');
     });
 
-    it('should preserve non-default port from fluxbench', async () => {
-      const getBenchmarkResponseData = {
-        status: 'success',
-        data: { ipaddress: '85.159.213.248:16147' },
-      };
-      benchStub.resolves(getBenchmarkResponseData);
+    it('takes the IP from FluxBench and the port from FluxOS, whatever port FluxBench reports', async () => {
+      benchStub.resolves({ status: 'success', data: { ipaddress: '85.159.213.248:16147' } });
 
       const result = await fluxNetworkHelper.getLocalSocketAddress();
 
-      expect(result).to.equal('85.159.213.248:16147');
+      expect(result).to.equal(`85.159.213.248:${String(userconfig.initial.apiport || config.server.apiport)}`);
     });
 
     it('serves the cached own-IP without a second benchmark RPC while fresh', async () => {
@@ -582,13 +618,51 @@ describe('fluxNetworkHelper tests', () => {
       sinon.assert.calledTwice(benchStub);
     });
 
-    it('reports a daemon that stops answering, even inside the freshness window', async () => {
-      benchStub.resolves({ status: 'success', data: { ipaddress: '85.159.213.248:16127' } });
-      expect(await fluxNetworkHelper.getLocalSocketAddress()).to.equal('85.159.213.248:16127');
+    describe('while FluxBench gives no address', () => {
+      const HELD = '85.159.213.248:16127';
 
-      benchStub.resolves({ status: 'error' });
+      beforeEach(async () => {
+        benchStub.resolves({ status: 'success', data: { ipaddress: HELD } });
+        await fluxNetworkHelper.getLocalSocketAddress();
+      });
 
-      expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(null);
+      afterEach(() => {
+        fluxNetworkHelper.resetAddressSource();
+      });
+
+      [
+        ['no answer', { status: 'error' }],
+        ['an empty address', { status: 'success', data: { ipaddress: '' } }],
+        ['its API port alone', { status: 'success', data: { ipaddress: ':16197' } }],
+      ].forEach(([what, answer]) => {
+        it(`keeps the address it has when FluxBench gives ${what}, read fresh`, async () => {
+          benchStub.resolves(answer);
+
+          expect(await fluxNetworkHelper.getLocalSocketAddress({ fresh: true })).to.equal(HELD);
+          expect(fluxNetworkHelper.getKnownLocalSocketAddress()).to.equal(HELD);
+        });
+      });
+
+      it('asks FluxBench on a fresh read while it keeps its address', async () => {
+        benchStub.resolves({ status: 'error' });
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+        benchStub.resetHistory();
+
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+
+        sinon.assert.calledOnce(benchStub);
+      });
+
+      it('serves the address it keeps to every other caller without asking FluxBench', async () => {
+        benchStub.resolves({ status: 'error' });
+        await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
+        benchStub.resetHistory();
+
+        expect(await fluxNetworkHelper.getLocalSocketAddress()).to.equal(HELD);
+        expect(await fluxNetworkHelper.getLocalSocketAddress()).to.equal(HELD);
+
+        sinon.assert.notCalled(benchStub);
+      });
     });
 
     it('re-benchmarks after the cache is invalidated (setLocalSocketAddress null)', async () => {
@@ -2117,9 +2191,11 @@ describe('fluxNetworkHelper tests', () => {
       }
     });
 
-    it('asks FluxBench while fluxd does not answer, and counts its failure', async () => {
-      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+    it('asks FluxBench while a fluxd that decides no address does not answer, and counts its failure', async () => {
       const benchPublicIp = sinon.stub(benchmarkService, 'getPublicIp').returns({ status: 'error' });
+      await fluxNetworkHelper.getPublicIp();
+      benchPublicIp.resetHistory();
+      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
       sinon.stub(serviceHelper, 'axiosGet').resolves({ data: { status: 'error', data: { message: 'all is good!' } } });
       getRandomExternalObserver.resolves('1.2.3.4:16127');
 
@@ -2137,8 +2213,10 @@ describe('fluxNetworkHelper tests', () => {
     });
 
     it('should return false when no peer reaches the node and fluxd does not answer beside a FluxBench without a probe, with no penalty for the lookup', async () => {
-      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
       const benchPublicIp = sinon.stub(benchmarkService, 'getPublicIp').resolves(FLUXBENCH_WITHOUT_PROBE);
+      await fluxNetworkHelper.getPublicIp();
+      benchPublicIp.resetHistory();
+      getNetworkInfoStub.resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
       sinon.stub(serviceHelper, 'axiosGet').resolves({ data: { status: 'error', data: { message: 'all is good!' } } });
       getRandomExternalObserver.resolves('1.2.3.4:16127');
 
@@ -2196,8 +2274,10 @@ describe('fluxNetworkHelper tests', () => {
       writeFileStub = sinon.stub(fs, 'writeFile').resolves();
       sinon.stub(geolocationService, 'setNodeGeolocation');
       sinon.stub(appQueryService, 'installedApps').resolves({ status: 'success', data: [] });
-      sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction').resolves({ status: 'success', data: null });
-      sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').resolves({ status: 'error', data: { message: 'connect ECONNREFUSED' } });
+      sinon.stub(daemonServiceFluxnodeRpcs, 'createConfirmationTransaction').resolves({ status: 'success', data: { status: 'Successfully Sent', txid: 'confirmtx' } });
+      // listed where the node was, by a fluxd that decides no address: FluxOS confirms the move
+      sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus').resolves({ status: 'success', data: { ip: '127.0.0.1:16127', last_confirmed_height: 0 } });
+      sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1000);
       // Backup original userconfig
       originalUserConfig = globalThis.userconfig;
       // Mock userconfig with expected test values
@@ -2763,7 +2843,7 @@ describe('fluxNetworkHelper tests', () => {
           collateral: 'COutPoint(38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174, 0)',
           txhash: '38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174',
           outidx: '0',
-          ip: '127.0.0.1:5050',
+          ip: '127.0.0.1:16127',
           network: '',
           added_height: 1076533,
           confirmed_height: 1076535,
@@ -2779,6 +2859,8 @@ describe('fluxNetworkHelper tests', () => {
         }];
       getBenchmarksStub = sinon.stub(benchmarkService, 'getBenchmarks');
       isDaemonSyncedStub = sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced');
+      // a chain far enough past the node's last confirmation for it to confirm again
+      sinon.stub(daemonServiceMiscRpcs, 'chainHeight').returns(1080000);
       deterministicFluxListStub = sinon.stub(fluxCommunicationUtils, 'deterministicFluxList');
       getFluxNodeStatusStub = sinon.stub(daemonServiceFluxnodeRpcs, 'getFluxNodeStatus');
       nodeDosState.setDosMessage(null);
@@ -2790,7 +2872,7 @@ describe('fluxNetworkHelper tests', () => {
     });
 
     it('should not change dosMessage', async () => {
-      const ip = '127.0.0.1:5050';
+      const ip = '127.0.0.1:16127';
       const getBenchmarkResponseData = {
         status: 'success',
         data: { ipaddress: ip },
@@ -2819,7 +2901,7 @@ describe('fluxNetworkHelper tests', () => {
       // check would read as no collision anywhere.
       const getBenchmarkResponseData = {
         status: 'success',
-        data: { ipaddress: '127.0.0.1:5050' },
+        data: { ipaddress: '127.0.0.1:16127' },
       };
       getBenchmarksStub.resolves(getBenchmarkResponseData);
       isDaemonSyncedStub.returns({ data: { synced: true } });
@@ -2839,7 +2921,7 @@ describe('fluxNetworkHelper tests', () => {
           collateral: 'COutPoint(38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174, 0)',
           txhash: '38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174',
           outidx: '0',
-          ip: '127.0.0.1:5050',
+          ip: '127.0.0.1:16127',
           network: '',
           added_height: 1076533,
           confirmed_height: 1076535,
@@ -2854,7 +2936,7 @@ describe('fluxNetworkHelper tests', () => {
           rank: 0,
         },
       ];
-      const ip = '127.0.0.1:5050';
+      const ip = '127.0.0.1:16127';
       const getBenchmarkResponseData = {
         status: 'success',
         data: { ipaddress: ip },
@@ -2873,12 +2955,12 @@ describe('fluxNetworkHelper tests', () => {
 
       await fluxNetworkHelper.checkDeterministicNodesCollisions();
 
-      expect(nodeDosState.getDosMessage()).to.equal('Flux earlier collision detection on ip:127.0.0.1:5050');
+      expect(nodeDosState.getDosMessage()).to.equal('Flux earlier collision detection on ip:127.0.0.1:16127');
       expect(nodeDosState.getDosStateValue()).to.equal(100);
     });
 
     it('should trigger collision detection if the collateral is not matching', async () => {
-      const ip = '127.0.0.1:5050';
+      const ip = '127.0.0.1:16127';
       const getBenchmarkResponseData = {
         status: 'success',
         data: { ipaddress: ip },
@@ -2903,9 +2985,9 @@ describe('fluxNetworkHelper tests', () => {
 
     describe('a pass that finds this node listed only at its own address', () => {
       const cleanPass = async () => {
-        getBenchmarksStub.resolves({ status: 'success', data: { ipaddress: '127.0.0.1:5050' } });
+        getBenchmarksStub.resolves({ status: 'success', data: { ipaddress: '127.0.0.1:16127' } });
         isDaemonSyncedStub.returns({ data: { synced: true } });
-        deterministicFluxListStub.returns([{ ...deterministicFluxnodeListResponse[0], ip: '127.0.0.1:5050' }]);
+        deterministicFluxListStub.returns([{ ...deterministicFluxnodeListResponse[0], ip: '127.0.0.1:16127' }]);
         getFluxNodeStatusStub.returns({
           status: 'success',
           data: { status: 'CONFIRMED', collateral: 'COutPoint(38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174, 0)' },
@@ -2916,7 +2998,7 @@ describe('fluxNetworkHelper tests', () => {
       [
         'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.',
         'Flux collision detection. Node at 127.0.0.2:16127 is confirmed and reachable on flux network with the same collateral transaction information.',
-        'Flux earlier collision detection on ip:127.0.0.1:5050',
+        'Flux earlier collision detection on ip:127.0.0.1:16127',
       ].forEach((message) => {
         it(`ends its own DOS: ${message}`, async () => {
           nodeDosState.setDosMessage(message);
@@ -3062,6 +3144,7 @@ describe('fluxNetworkHelper tests', () => {
         data: {
           status: 'CONFIRMED',
           collateral: sharedCollateral,
+          ip: otherIp,
         },
       });
 
@@ -3088,7 +3171,7 @@ describe('fluxNetworkHelper tests', () => {
       getBenchmarksStub.resolves({ status: 'success', data: { ipaddress: movedTo } });
       isDaemonSyncedStub.returns({ data: { synced: true } });
       deterministicFluxListStub.returns([{ ...deterministicFluxnodeListResponse[0], collateral, ip: `${formerIp}:16127` }]);
-      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral } });
+      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral, ip: `${formerIp}:16127` } });
       peersFindNothing(sinon.stub(serviceHelper, 'axiosGet').rejects(new Error('Connection refused')));
 
       try {
@@ -3115,7 +3198,7 @@ describe('fluxNetworkHelper tests', () => {
       getBenchmarksStub.resolves({ status: 'success', data: { ipaddress: `${ip}:16157` } });
       isDaemonSyncedStub.returns({ data: { synced: true } });
       deterministicFluxListStub.returns([{ ...deterministicFluxnodeListResponse[0], collateral, ip: `${ip}:16127` }]);
-      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral } });
+      getFluxNodeStatusStub.returns({ status: 'success', data: { status: 'CONFIRMED', collateral, ip: `${ip}:16127` } });
       peersFindNothing(sinon.stub(serviceHelper, 'axiosGet').rejects(new Error('Connection refused')));
 
       try {

@@ -222,7 +222,7 @@ async function checkNodeFitness() {
   const { data: dos } = fluxNetworkHelper.getDOSState();
   if (dos.dosState > 10 || dos.dosMessage !== null) {
     let error = { message: dos.dosMessage, name: 'DOS', code: dos.dosState };
-    if (dos.dosMessage !== 'Flux IP detection failed' && dos.dosMessage !== 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.') {
+    if (dos.dosMessage !== 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.') {
       error = { message: dos.dosMessage, name: 'CONNERROR', code: dos.dosState };
     }
     return unfit('dos', error, checks);

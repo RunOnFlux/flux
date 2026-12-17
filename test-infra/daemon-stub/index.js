@@ -323,11 +323,15 @@ function reportedAddressOf(node) {
   return listedAddressFor(node.ip.split(':')[0]) ?? node.ip;
 }
 
-// The address benchmark tells the node it has. Moves under `benchmark` and `all`.
+// The address benchmark tells the node it has. Moves under `benchmark` and `all`. A
+// `benchmarkPort` is the port benchmark still reports while the node's confirmation
+// carries another: FluxBench reads FluxOS's port at each countersign, and its report
+// lags it.
 function benchmarkAddressOf(node) {
   if (!node) return null;
   const o = overrideFor(node);
-  return o && (o.scope === 'all' || o.scope === 'benchmark') ? o.reported : node.ip;
+  if (!o || (o.scope !== 'all' && o.scope !== 'benchmark')) return node.ip;
+  return o.benchmarkPort ? `${o.reported.split(':')[0]}:${o.benchmarkPort}` : o.reported;
 }
 
 // What benchmark's public-IP probe answers, which moves under either scope.
@@ -597,7 +601,7 @@ const rpcHandlers = {
   },
 
   getmempoolinfo: () => ({ size: 0, bytes: 0, usage: 0 }),
-  getrawmempool: () => mempool,
+  getrawmempool: () => [...mempool, ...pooledConfirmationTxids.values()],
 
   viewdeterministiczelnodelist: (params, sourceIp) => publishedNodeList(sourceIp),
   viewdeterministicfluxnodelist: (params, sourceIp) => publishedNodeList(sourceIp),
@@ -686,18 +690,31 @@ const rpcHandlers = {
   },
 
   // A confirmation carries the address fluxbench measured for the node, and the
-  // next block mines it: the node's list entry and status move there then.
+  // next block mines it: the node's list entry and status move there then. It is
+  // answered as fluxd answers, with its txid, and held in the mempool until mined.
+  // Under FLUXD_CONFIRMATION_RULES it is refused as fluxd's mempool refuses one:
+  // while the node has one pooled, to another address under
+  // CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
+  // CONFIRM_SAME_ADDRESS_BLOCKS.
   createconfirmationtransaction: (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
-    if (node) {
-      const o = overrideFor(node);
-      const realIp = node.ip.split(':')[0];
-      const aliased = aliasedOwnAddress(sourceIp, node);
-      pendingConfirmations.set(realIp, aliased ?? (o ? o.reported : node.ip));
-      if (aliased) confirmationsFromAliases.add(realIp);
-      else confirmationsFromAliases.delete(realIp);
+    if (!node) return { status: 'Fail to send', txid: '', raw: '' };
+    const o = overrideFor(node);
+    const realIp = node.ip.split(':')[0];
+    const aliased = aliasedOwnAddress(sourceIp, node);
+    const address = aliased ?? (o ? o.reported : node.ip);
+    confirmationsSent += 1;
+    const txid = `stubconfirm${currentHeight + 1}n${confirmationsSent}${node.txhash}`;
+    if (FLUXD_CONFIRMATION_RULES && confirmationRefusal(node, address)) {
+      console.log(`Confirmation of ${address} for ${realIp} refused: ${confirmationRefusal(node, address)}`);
+      return { status: 'Fail to send', txid, raw: 'stub-confirmation-tx-hex' };
     }
-    return { hex: 'stub-confirmation-tx-hex' };
+    pendingConfirmations.set(realIp, address);
+    pooledConfirmationTxids.set(realIp, txid);
+    pooledConfirmationSeconds.set(realIp, signedSecond());
+    if (aliased) confirmationsFromAliases.add(realIp);
+    else confirmationsFromAliases.delete(realIp);
+    return { status: 'Successfully Sent', txid, raw: 'stub-confirmation-tx-hex' };
   },
 
   getaddressbalance: () => ({ balance: 0, received: 0 }),
@@ -860,11 +877,9 @@ async function answerRpc(handlers, request, sourceIp, port) {
     return { body: { result: null, error: { code: -1, message: `${lowerMethod} failed by the harness` }, id } };
   }
 
-  const heldMethods = rpcHolds.get(cleanIp);
-  const waiters = heldMethods && heldMethods.get(lowerMethod);
-  if (waiters) {
-    await new Promise((resolve) => { waiters.add(resolve); });
-  }
+  const hold = rpcHolds.get(cleanIp)?.get(lowerMethod);
+  const released = hold && new Promise((resolve) => { hold.waiters.add(resolve); });
+  if (hold && !hold.handled) await released;
 
   const handler = handlers[lowerMethod];
 
@@ -875,6 +890,7 @@ async function answerRpc(handlers, request, sourceIp, port) {
 
   try {
     const result = typeof handler === 'function' ? handler.call(handlers, params || [], sourceIp) : handler;
+    if (hold?.handled) await released;
     return { body: { result, error: null, id } };
   } catch (e) {
     console.error(`RPC error for ${method} from ${sourceIp}:`, e.message);
@@ -942,8 +958,44 @@ benchd.use(express.json());
 benchd.post('/', (req, res) => { handleRpc(benchHandlers, req, res).catch((err) => { console.error('benchd rpc:', err); }); });
 benchd.listen(BENCHD_PORT, () => console.log(`Fluxbenchd stub listening on port ${BENCHD_PORT}`));
 
-// Confirmations sent since the last block: real ip -> the address each carries.
+// Confirmations sent since the last block: real ip -> the address each carries, and
+// the txid each is pooled under until mined.
 const pendingConfirmations = new Map();
+const pooledConfirmationTxids = new Map();
+// real ip -> the second its pooled confirmation was signed in
+const pooledConfirmationSeconds = new Map();
+const signedSecond = () => Math.floor(Date.now() / 1000);
+let confirmationsSent = 0;
+// real ip -> blocks a node's pooled confirmation stays unmined (/confirmation-hold)
+const confirmationHolds = new Map();
+// Confirmations the network's mempools hold apart from the node's own fluxd, as one
+// relayed to miners before the node's fluxd replaced it: real ip -> { address,
+// signedAt, blocks }, mined once `blocks` more blocks have passed, in place of the
+// node's own for that block (/confirmation-in-network).
+const networkConfirmations = new Map();
+// fluxd's mempool rules for a confirmation, applied when FLUXD_CONFIRMATION_RULES is set:
+// FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1 and the same-address reconfirm floor,
+// and of two confirmations of one node the one signed in a later second stays: a
+// valid one sent while another is pooled takes its place.
+const FLUXD_CONFIRMATION_RULES = process.env.FLUXD_CONFIRMATION_RULES === 'true';
+const CONFIRM_ADDRESS_CHANGE_BLOCKS = 5;
+const CONFIRM_SAME_ADDRESS_BLOCKS = 500;
+
+/**
+ * Why fluxd's mempool would refuse a confirmation of `address` for `node` now, or null.
+ * @param {object} node The node's list entry.
+ * @param {string} address
+ * @returns {string|null}
+ */
+function confirmationRefusal(node, address) {
+  const realIp = node.ip.split(':')[0];
+  const listed = listedAddressFor(realIp) ?? node.ip;
+  const since = currentHeight - (lastConfirmedHeights.get(realIp) ?? 0);
+  if (address !== listed && since < CONFIRM_ADDRESS_CHANGE_BLOCKS) return `another address ${since} blocks after its last confirmation`;
+  if (address === listed && since <= CONFIRM_SAME_ADDRESS_BLOCKS) return `the listed address ${since} blocks after its last confirmation`;
+  if (pendingConfirmations.has(realIp) && signedSecond() <= pooledConfirmationSeconds.get(realIp)) return 'signed no later than the one pooled';
+  return null;
+}
 // Real ips of listed nodes whose pending confirmation another machine on the same
 // collateral sent.
 const confirmationsFromAliases = new Set();
@@ -975,7 +1027,10 @@ function scheduledFrom(node, height) {
   return height + ((((offset - height) % CONFIRMATION_INTERVAL_BLOCKS) + CONFIRMATION_INTERVAL_BLOCKS) % CONFIRMATION_INTERVAL_BLOCKS);
 }
 
-function confirmationTx(node, height, ip) {
+// `sigtime` is when the node signed it: the second it was pooled for one the node
+// sent, which a hold keeps however late it is mined, and the block's time for one
+// the fleet's schedule makes.
+function confirmationTx(node, height, ip, sigtime = blockTimeOf(height)) {
   return {
     txid: `stubconfirm${height}${node.txhash}`,
     version: 5,
@@ -984,6 +1039,7 @@ function confirmationTx(node, height, ip) {
     txhash: node.txhash,
     outidx: node.outidx,
     ip,
+    sigtime,
     update_type: 1,
     vin: [],
     vout: [],
@@ -1008,6 +1064,33 @@ function fluxnodeTxsAt(height) {
 // IP-change confirmation does on chain; one carrying the address it already
 // has moves an entry an earlier one moved back.
 function mineConfirmations() {
+  // A held confirmation stays pooled through this block.
+  const held = new Map();
+  confirmationHolds.forEach((blocks, realIp) => {
+    if (!pendingConfirmations.has(realIp)) return;
+    if (blocks <= 0) {
+      confirmationHolds.delete(realIp);
+      return;
+    }
+    held.set(realIp, pendingConfirmations.get(realIp));
+    pendingConfirmations.delete(realIp);
+    confirmationHolds.set(realIp, blocks - 1);
+  });
+  // The node's own pooled confirmation waits a block behind one the network mines.
+  const heldSeconds = new Map();
+  networkConfirmations.forEach((confirmation, realIp) => {
+    if (confirmation.blocks > 0) {
+      confirmation.blocks -= 1;
+      return;
+    }
+    networkConfirmations.delete(realIp);
+    if (pendingConfirmations.has(realIp)) {
+      held.set(realIp, pendingConfirmations.get(realIp));
+      heldSeconds.set(realIp, pooledConfirmationSeconds.get(realIp));
+    }
+    pendingConfirmations.set(realIp, confirmation.address);
+    pooledConfirmationSeconds.set(realIp, confirmation.signedAt);
+  });
   // eslint-disable-next-line no-restricted-syntax
   for (const [realIp, address] of pendingConfirmations) {
     const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === realIp);
@@ -1036,12 +1119,17 @@ function mineConfirmations() {
   }
   const confirming = deterministicNodeList.filter((node) => pendingConfirmations.has(realIpOf(node))
     || currentHeight >= (confirmationDue.get(realIpOf(node)) ?? scheduledFrom(node, currentHeight)));
+  const signedAt = new Map(confirming.filter((node) => pendingConfirmations.has(realIpOf(node)))
+    .map((node) => [realIpOf(node), pooledConfirmationSeconds.get(realIpOf(node))]));
   pendingConfirmations.clear();
   confirmationsFromAliases.clear();
+  confirming.forEach((node) => pooledConfirmationTxids.delete(realIpOf(node)));
+  held.forEach((address, realIp) => pendingConfirmations.set(realIp, address));
+  heldSeconds.forEach((seconds, realIp) => pooledConfirmationSeconds.set(realIp, seconds));
   fluxnodeTxsByHeight.set(currentHeight, confirming.map((node) => {
     lastConfirmedHeights.set(realIpOf(node), currentHeight);
     confirmationDue.set(realIpOf(node), currentHeight + intervalOf(node));
-    return confirmationTx(node, currentHeight, reportedAddressOf(node));
+    return confirmationTx(node, currentHeight, reportedAddressOf(node), signedAt.get(realIpOf(node)));
   }));
   fluxnodeTxsByHeight.delete(currentHeight - FLUXNODE_TXS_KEPT);
 }
@@ -1355,12 +1443,51 @@ control.post('/benchmark-unresolved/:ip', (req, res) => {
   return res.json({ node: key, unresolved });
 });
 
+// A node's pooled confirmation, and the next one it sends, stays unmined for { blocks }.
+control.post('/confirmation-hold/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const blocks = Number((req.body || {}).blocks);
+  if (!Number.isInteger(blocks) || blocks < 0) return res.status(400).json({ error: 'blocks must be a whole number' });
+  confirmationHolds.set(key, blocks);
+  return res.json({ node: key, blocks });
+});
+
+// A confirmation of a node at its listed address, signed now, that the network's mempools
+// hold apart from the node's own fluxd and mine after { blocks }. Posted again for a node
+// that has one, it sets only the blocks left.
+control.post('/confirmation-in-network/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const node = deterministicNodeList.find((n) => realIpOf(n) === key);
+  if (!node) return res.status(404).json({ error: `no node in the list at ${key}` });
+  const blocks = Number((req.body || {}).blocks);
+  if (!Number.isInteger(blocks) || blocks < 0) return res.status(400).json({ error: 'blocks must be a whole number' });
+  const confirmation = networkConfirmations.get(key) ?? { address: listedAddressFor(key) ?? node.ip, signedAt: signedSecond() };
+  networkConfirmations.set(key, { ...confirmation, blocks });
+  return res.json({ node: key, ...networkConfirmations.get(key) });
+});
+
+// A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
+control.post('/confirmation-drop/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const dropped = pendingConfirmations.delete(key);
+  pooledConfirmationTxids.delete(key);
+  confirmationHolds.delete(key);
+  return res.json({ node: key, dropped });
+});
+
+// A node's pooled confirmation leaves its own fluxd's mempool and stays in its peers', as
+// a restart of its fluxd leaves it: it is still mined.
+control.post('/confirmation-forget/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  return res.json({ node: key, forgotten: pooledConfirmationTxids.delete(key), pending: pendingConfirmations.has(key) });
+});
+
 control.post('/node-address/:ip', (req, res) => {
   const key = String(req.params.ip).split(':')[0];
   const node = deterministicNodeList.find((n) => n.ip.split(':')[0] === key);
   if (!node) return res.status(404).json({ error: `no node in the list at ${key}` });
 
-  const { reported, scope = 'all' } = req.body || {};
+  const { reported, scope = 'all', benchmarkPort = null } = req.body || {};
   if (!reported) {
     // Benchmark is back at once; a move the chain made is undone the way it
     // was made, by a confirmation the next block mines.
@@ -1376,6 +1503,9 @@ control.post('/node-address/:ip', (req, res) => {
   }
   if (!['all', 'benchmark', 'publicip'].includes(scope)) {
     return res.status(400).json({ error: `scope must be 'all', 'benchmark' or 'publicip', got '${scope}'` });
+  }
+  if (benchmarkPort !== null && (scope !== 'benchmark' || !Number.isInteger(benchmarkPort))) {
+    return res.status(400).json({ error: `benchmarkPort is a port under scope 'benchmark', got ${benchmarkPort} under '${scope}'` });
   }
 
   // A bare address keeps the node's own port. The api port is what its peers reach
@@ -1393,9 +1523,17 @@ control.post('/node-address/:ip', (req, res) => {
     if (reportedAddresses.get(key)?.scope !== 'all') reportAddress(key, { reported: full, scope: 'benchmark', ...keepListed });
     pendingConfirmations.set(key, full);
   } else {
-    reportAddress(key, { reported: full, scope, ...keepListed });
+    reportAddress(key, {
+      reported: full, scope, ...keepListed, ...(benchmarkPort ? { benchmarkPort } : {}),
+    });
+    // A fluxd that decides the node's address confirms a changed one itself, from its
+    // decided IP and the port FluxOS publishes: mined in the next block.
+    const decided = decidedAddresses.get(key)?.address;
+    if (decided && scope === 'benchmark') pendingConfirmations.set(key, `${decided.split(':')[0]}:${full.split(':')[1] ?? realPort ?? 16127}`);
   }
-  return res.json({ node: key, reported: full, scope });
+  return res.json({
+    node: key, reported: full, scope, benchmarkPort,
+  });
 });
 
 control.post('/queue-app-tx', (req, res) => {
@@ -1605,7 +1743,7 @@ function releaseHolds(ip) {
   const heldMethods = rpcHolds.get(ip);
   if (!heldMethods) return 0;
   let released = 0;
-  for (const waiters of heldMethods.values()) {
+  for (const { waiters } of heldMethods.values()) {
     for (const resolve of waiters) {
       resolve();
       released += 1;
@@ -1652,13 +1790,13 @@ control.delete('/rpc-fail-method/:ip', (req, res) => {
 
 control.post('/rpc-hold/:ip', (req, res) => {
   if (req.params.ip === 'all') return res.status(500).json({ error: 'route order regressed: /rpc-hold/all must be registered first' });
-  const { method } = req.body;
+  const { method, handled = false } = req.body;
   if (!method) return res.status(400).json({ error: 'method is required' });
   const lower = String(method).toLowerCase();
   if (!rpcHolds.has(req.params.ip)) rpcHolds.set(req.params.ip, new Map());
   const heldMethods = rpcHolds.get(req.params.ip);
-  if (!heldMethods.has(lower)) heldMethods.set(lower, new Set());
-  return res.json({ ip: req.params.ip, method: lower, held: true });
+  if (!heldMethods.has(lower)) heldMethods.set(lower, { handled: Boolean(handled), waiters: new Set() });
+  return res.json({ ip: req.params.ip, method: lower, handled: heldMethods.get(lower).handled, held: true });
 });
 
 control.delete('/rpc-hold/:ip', (req, res) => {
@@ -1886,6 +2024,9 @@ control.post('/reset', (req, res) => {
   reportedAddresses.clear();
   formerReportedAddresses.clear();
   pendingConfirmations.clear();
+  networkConfirmations.clear();
+  pooledConfirmationTxids.clear();
+  confirmationHolds.clear();
   confirmationsFromAliases.clear();
   confirmationIntervals.clear();
   confirmationDue.clear();

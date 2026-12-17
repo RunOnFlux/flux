@@ -453,11 +453,10 @@ module.exports = {
     // DOS state: out of service once it passes 10, about 77 minutes at 0.13.
     peerShortfallDosPerMinute: 0.13,
     // While this node knows no address of its own it asks benchmark to detect its
-    // public IP this often, and is out of service after this many asks find none.
+    // public IP this often.
     // Benchmark caches an address it found for 69 s and none it failed to find, so
     // each ask while none is known is a fresh lookup against public IP services.
     publicIpAskIntervalMs: 15 * 1000,
-    publicIpAsksBeforeDos: 48,
     // The apps port check. timeoutsMs: how long it waits before testing again
     // after a pass, an error, a failed port, once its count reaches the DOS
     // threshold, and after an app error. thresholds: once portsHighEdge ports
@@ -518,6 +517,11 @@ module.exports = {
     // has to keep when it shortens the window, or the suite is measuring the
     // tick instead of the rule.
     peerSetDipEvaluateMs: 60 * 1000,
+    // How long a suspected network loss waits for a peer to connect before the
+    // node is held out of service as having no network (NetworkHealthMonitor).
+    // Longer than a discovery pass (discoveryRetryMs), so a network that is back
+    // has a peer connected inside it.
+    networkLossConfirmMs: 2 * 60 * 1000,
     // Which Flux node answers when this node dials an address (peerIdentityService).
     // A verified identity is reused for longest, since it changes only when an
     // address changes hands; a misroute is rechecked soon, since the fault is on

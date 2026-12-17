@@ -229,12 +229,15 @@ export async function clearDaemonBehind(node) {
  * `scope: 'publicip'` moves only benchmark's public-IP probe, leaving the
  * node listed and reporting itself where it was: the state a node is in the moment
  * its address moves, and the only one in which it can notice.
+ * `benchmarkPort`, under `benchmark`: benchmark's report keeps this port while the
+ * node's confirmation carries `reported`'s, as FluxBench's report lags the port it
+ * countersigns.
  *
  * @param {string} node Where the node really is.
  * @param {string} reported The address the network should now carry for it.
  */
-export async function setNodeAddress(node, reported, { scope = 'all' } = {}) {
-  return post(`/node-address/${String(node).split(':')[0]}`, { reported, scope });
+export async function setNodeAddress(node, reported, { scope = 'all', benchmarkPort = null } = {}) {
+  return post(`/node-address/${String(node).split(':')[0]}`, { reported, scope, benchmarkPort });
 }
 
 /**
@@ -590,11 +593,17 @@ export async function clearSeededData() {
 // any one cycle, and what a suite then observes is not the overlap it named.
 /**
  * Hold a method for one node: every call of it from that node blocks until released.
+ * The daemon handles a held call as it is released, as one that had not got to it yet;
+ * with `handled` it has done what the call asks and only the answer is late, so what
+ * the call changed is there for every other call meanwhile.
  * @param {string} ip Node's fleet IP, without a port.
  * @param {string} method RPC method name, e.g. 'getbenchmarks'.
+ * @param {{handled?: boolean}} [options]
  */
-export async function holdRpc(ip, method) {
-  return post(`/rpc-hold/${ip}`, { method });
+export async function holdRpc(ip, method, { handled = false } = {}) {
+  const answer = await post(`/rpc-hold/${ip}`, { method, handled });
+  if (answer.handled !== handled) throw new Error(`holdRpc ${ip} ${method}: ${JSON.stringify(answer)}`);
+  return answer;
 }
 
 /**
@@ -616,4 +625,45 @@ export async function releaseAllRpc() {
 
 export async function resetAll() {
   return post('/reset');
+}
+
+/**
+ * A node's pooled confirmation, and the next one it sends, stays in the mempool unmined
+ * for `blocks` blocks.
+ * @param {string} node Where the node really is.
+ * @param {number} blocks
+ */
+export async function holdConfirmation(node, blocks) {
+  return post(`/confirmation-hold/${String(node).split(':')[0]}`, { blocks });
+}
+
+/**
+ * A confirmation of the node at its listed address, signed now, that the network's
+ * mempools hold apart from the node's own fluxd and mine after `blocks`: one relayed
+ * before the node's fluxd replaced it. Called again for the node, it sets only the
+ * blocks left.
+ * @param {string} node Where the node really is.
+ * @param {number} blocks
+ */
+export async function confirmationInNetwork(node, blocks) {
+  return post(`/confirmation-in-network/${String(node).split(':')[0]}`, { blocks });
+}
+
+/**
+ * A node's pooled confirmation leaves the mempool unmined, as a fluxd restart drops it.
+ * @param {string} node Where the node really is.
+ */
+export async function dropConfirmation(node) {
+  return post(`/confirmation-drop/${String(node).split(':')[0]}`, {});
+}
+
+/**
+ * A node's own fluxd no longer holds its pooled confirmation, as after a restart, while
+ * its peers' do: it is still mined.
+ * @param {string} node Where the node really is.
+ */
+export async function forgetConfirmation(node) {
+  const answer = await post(`/confirmation-forget/${String(node).split(':')[0]}`, {});
+  if (!answer.forgotten || !answer.pending) throw new Error(`forgetConfirmation ${node}: ${JSON.stringify(answer)}`);
+  return answer;
 }

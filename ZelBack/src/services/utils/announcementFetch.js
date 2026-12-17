@@ -7,6 +7,11 @@
 // peers announce it, and an announcer that never delivers costs a delay, not the
 // message.
 //
+// A copy refused for what it says, not for the copy itself, settles the message:
+// every copy says the same, so no other peer is asked. Such a message stays seen
+// for as long as its refusal stands (wire's `seen`), so an announcement of it asks
+// nobody.
+//
 // A copy under verification holds the message's seen mark without yet being the
 // message, so the sender of an announcement or of another copy arriving meanwhile
 // is kept as a fallback for the copy failing. A second copy's bytes are dropped, so
@@ -200,6 +205,17 @@ function rejected(hash) {
 }
 
 /**
+ * The copy of `hash` was refused for what it says, which every copy says: the
+ * fetch ends, and no other peer is asked or charged.
+ * @param {string} hash
+ */
+function settled(hash) {
+  verifying.delete(hash);
+  const entry = fetches.get(hash);
+  if (entry) clearFetch(hash, entry);
+}
+
+/**
  * A peer's connection ended: it answers nothing more, and its misses go with it.
  * @param {string} peerKey
  */
@@ -235,5 +251,5 @@ function reset() {
 }
 
 module.exports = {
-  announced, verifyingCopy, copyWhileVerifying, delivered, rejected, peerGone, timeoutFor, wire, reset,
+  announced, verifyingCopy, copyWhileVerifying, delivered, rejected, settled, peerGone, timeoutFor, wire, reset,
 };

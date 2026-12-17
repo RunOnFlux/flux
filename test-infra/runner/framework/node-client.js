@@ -209,9 +209,8 @@ export function nodeClient(nodeNum) {
         // an app boot kept whose location record lapsed before this node announced it
         'boot:keptAppLapsed',
         'boot:removalPastDeadline',
-        // this node's address, learned and lost
+        // this node's address, learned
         'ownAddress:known',
-        'ownAddress:lost',
         // what an announcement names, and the installed apps it leaves out
         'app:snapshot',
         'confirmation:changed',
@@ -307,6 +306,7 @@ export function nodeClient(nodeNum) {
         // a suite asserting on it would pass on the tampering enforcer's verdict
         // just as happily.
         'peerSetStability:dos',
+        'networkLoss:held', 'networkLoss:released',
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected
         // by two observers answering as other nodes, and clear again once one
@@ -358,6 +358,7 @@ export function nodeClient(nodeNum) {
         'upnpd:desiredSent',
         'collision:judged',
         'network:originatorNotListed',
+        'gossip:moveRefused',
         'syncthing:namesVisible',
         'syncthing:localChangesReverted',
         'syncthing:localChangesKept',
