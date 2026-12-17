@@ -787,12 +787,34 @@ describe('updateRollout', () => {
       expect(switches()).to.equal(0);
     });
 
-    it('a shrink in place goes to its next turn when no other holder answers', async () => {
+    it('a shrink in place waits for holders that do not answer for at most three of its turns', async () => {
       delete peers[OTHER];
-      await atSwitch(await ready({ inPlace: true }));
+      let booked = await ready({ inPlace: true });
+      for (let turn = 0; turn < 2; turn += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await atSwitch(booked);
+        expect(switches(), `turn ${turn}`).to.equal(0);
+        expect(intents.myapp, `turn ${turn}`).to.equal(null);
+        booked = updateRollout.stateOf('myapp');
+        expect(handbackTurns.turnOwner([OWN, OTHER], `new:${(booked.switchAt - booked.startsAt) / (2 * booked.gap)}`), `turn ${turn}`).to.equal(OWN);
+      }
+      await atSwitch(booked);
+
+      expect(switches()).to.equal(1);
+    });
+
+    it('a shrink in place keeps waiting while a holder that answers is down, whatever the others do not answer', async () => {
+      locations.myapp = [{ ip: OWN }, { ip: OTHER }, { ip: THIRD }];
+      peers[OTHER] = { doing: null, down: true };
+      delete peers[THIRD];
+      let booked = await ready({ inPlace: true });
+      for (let turn = 0; turn < 4; turn += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await atSwitch(booked);
+        booked = updateRollout.stateOf('myapp');
+      }
 
       expect(switches()).to.equal(0);
-      expect(intents.myapp).to.equal(null);
     });
 
     it('asks nobody for a primary/standby app, and switches though another holder does not answer', async () => {
