@@ -504,6 +504,10 @@ let heldForPeers = null;
 /**
  * heldComponents as a peer asks it: `{ held, decided, leaving }`, signed over the
  * challenge the request body carries. `held` and `decided` are holdingsAccount's;
+ * `generation` gives, per app, the generation of its g: folders this node holds -
+ * its opener, its members, and while its opener has not started on it the one it
+ * was opened from - and `ready` the one this node is ready to be admitted to
+ * (folderGeneration): the app's primary admits a holder ready for its generation.
  * `leaving` names the apps this node is handing back (appsRuntimeState.setLeaving),
  * read at every call: a copy counting the copies that stay sets its own mark
  * before it asks, and an answer older than the mark it is asked about would let
@@ -526,7 +530,10 @@ async function heldComponentsAnswer(req, res) {
       heldForPeers = { ...account, at: now };
     }
     const leaving = await appsRuntimeState.leavingApps();
-    return res.json(messageHelper.createDataMessage(await seal({ held: heldForPeers.held, decided: heldForPeers.decided, leaving })));
+    const { generation, ready } = await appsRuntimeState.generationAnswers();
+    return res.json(messageHelper.createDataMessage(await seal({
+      held: heldForPeers.held, decided: heldForPeers.decided, leaving, generation, ready,
+    })));
   } catch (error) {
     log.error(error);
     return res.json(messageHelper.createErrorMessage(error.message || error, error.name, error.code));

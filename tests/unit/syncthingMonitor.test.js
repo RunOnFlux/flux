@@ -133,7 +133,7 @@ const syncthingDroppedDevicesMock = {
   folderRemoved: sinon.stub().resolves(),
 };
 // Whether an unfinished restore holds a folder's component.
-const appsRuntimeStateMock = { isRestoreUnfinished: sinon.stub().resolves(false) };
+const appsRuntimeStateMock = { isRestoreUnfinished: sinon.stub().resolves(false), generationOf: sinon.stub().resolves(null) };
 const syncthingFolderWrites = proxyquire('../../ZelBack/src/services/appMonitoring/syncthingFolderWrites', {
   '../appManagement/appsRuntimeState': appsRuntimeStateMock,
   './syncthingDroppedDevices': syncthingDroppedDevicesMock,
@@ -164,12 +164,15 @@ const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/sy
   '../appSystem/syncthingIgnorePolicy': syncthingIgnorePolicyMock,
   './syncthingHealthMonitor': syncthingHealthMonitorMock,
   './syncthingEventsConsumer': syncthingEventsConsumerMock,
+  '../appManagement/appsRuntimeState': appsRuntimeStateMock,
 });
 
 describe('syncthingMonitor tests', () => {
   beforeEach(() => {
     appsRuntimeStateMock.isRestoreUnfinished.reset();
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
+    appsRuntimeStateMock.generationOf.reset();
+    appsRuntimeStateMock.generationOf.resolves(null);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();
     syncthingFolderStateMachineMock.healHeldSharedFolder.resolves(false);
   });
@@ -1801,6 +1804,104 @@ describe('syncthingMonitor tests', () => {
       // passed over in the loop, so there is nothing of it for the write to hold back
       const passComplete = publish.getCalls().find((c) => c.args[0] === 'syncthing:passComplete');
       expect(passComplete.args[1].heldForBusy).to.deep.equal([]);
+    });
+
+    // A g: folder is shared only within this node's generation of the app: a holder
+    // it does not admit is left out, whatever the locations say.
+    it('shares a g: folder only with the holders its generation admits', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+      appsRuntimeStateMock.generationOf.withArgs('testapp').resolves({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const built = syncthingMonitorHelpersMock.buildDeviceConfiguration.getCalls().map((c) => c.args[0].map((l) => l.ip));
+      expect(built, 'the devices were never built').to.not.deep.equal([]);
+      expect(built[0]).to.deep.equal(['10.0.0.3:16127']);
+    });
+
+    // A copy outside its generation is emptied as it enters; a member's list may
+    // name it before then.
+    it('shares a g: folder with no holder while its generation leaves this node out', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+      appsRuntimeStateMock.generationOf.withArgs('testapp').resolves({ n: 2, by: '10.0.0.3:16127', members: ['10.0.0.2:16127', '10.0.0.3:16127'] });
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const built = syncthingMonitorHelpersMock.buildDeviceConfiguration.getCalls().map((c) => c.args[0].map((l) => l.ip));
+      expect(built, 'the devices were never built').to.not.deep.equal([]);
+      expect(built[0]).to.deep.equal([]);
+    });
+
+    it('shares a g: folder with every holder while it holds no generation', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }, { ip: '10.0.0.3:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      const built = syncthingMonitorHelpersMock.buildDeviceConfiguration.getCalls().map((c) => c.args[0].map((l) => l.ip));
+      expect(built[0]).to.deep.equal(['10.0.0.2:16127', '10.0.0.3:16127']);
+    });
+
+    describe('a g: folder whose holders\' generation changes between its read and its write', () => {
+      const putIds = () => syncthingServiceMock.adjustConfigFolders.getCalls()
+        .filter((c) => c.args[0] === 'put' && Array.isArray(c.args[1]))
+        .flatMap((c) => c.args[1].map((f) => f.id));
+
+      const passBuilding = async ({ generationChangesMidPass }) => {
+        writesAFolder();
+        syncthingServiceMock.adjustConfigFolders.resetHistory();
+        syncthingMonitorHelpersMock.buildDeviceConfiguration.callsFake(async () => {
+          if (generationChangesMidPass) syncthingFolderWrites.generationChanged(['testapp']);
+          return [];
+        });
+        monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+        await clock.tickAsync(100);
+      };
+
+      it('is not written with the holders it read', async () => {
+        await passBuilding({ generationChangesMidPass: true });
+        expect(putIds()).to.not.include('testapp');
+      });
+
+      it('is not written when the generation changes just after the monitor read it', async () => {
+        appsRuntimeStateMock.generationOf.withArgs('testapp').callsFake(async () => {
+          syncthingFolderWrites.generationChanged(['testapp']);
+          return null;
+        });
+        await passBuilding({ generationChangesMidPass: false });
+        expect(putIds()).to.not.include('testapp');
+      });
+
+      it('is written when the generation stays as it read it', async () => {
+        await passBuilding({ generationChangesMidPass: false });
+        expect(putIds()).to.include('testapp');
+      });
+    });
+
+    it('holds a g: folder out of the pass when its generation cannot be read', async () => {
+      writesAFolder();
+      dbHelperMock.findInDatabase.resolves([{ ip: '10.0.0.2:16127' }]);
+      syncthingMonitorHelpersMock.buildDeviceConfiguration.resetHistory();
+      syncthingServiceMock.adjustConfigFolders.resetHistory();
+      appsRuntimeStateMock.generationOf.rejects(new Error('db down'));
+
+      monitorControl = syncthingMonitor.syncthingApps(mockState, mockInstalledAppsFn, mockGetGlobalStateFn);
+      await clock.tickAsync(100);
+
+      expect(syncthingMonitorHelpersMock.buildDeviceConfiguration.called).to.equal(false);
+      const put = syncthingServiceMock.adjustConfigFolders.getCalls().find((c) => c.args[0] === 'put' && Array.isArray(c.args[1]));
+      expect(put?.args[1]?.map((f) => f.id) ?? []).to.not.include('testapp');
     });
 
     it('writes the folder normally when its app is not busy', async () => {

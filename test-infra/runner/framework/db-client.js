@@ -364,6 +364,21 @@ export function dbClient(nodeNum) {
       return state ? state.restore?.unfinished === true : null;
     },
 
+    // The generation of the app's g: folders this node holds ({ n, by, members }),
+    // and the one it held when it last reset them ({ n, by }); null for none.
+    async folderGeneration(name) {
+      const localDb = await db('appsLocal');
+      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, generation: 1, readyIn: 1 } });
+      return { generation: doc?.generation ?? null, readyIn: doc?.readyIn ?? null };
+    },
+
+    // The app's fence on this node ({ since }), or null.
+    async fenced(name) {
+      const localDb = await db('appsLocal');
+      const doc = await localDb.collection('zelappsruntimestate').findOne({ name }, { projection: { _id: 0, fenced: 1 } });
+      return doc?.fenced ?? null;
+    },
+
     // The app's leaving mark on this node ({ since, reason }), or null.
     async leaving(name) {
       const localDb = await db('appsLocal');

@@ -344,6 +344,100 @@ describe('syncthing folder writes', () => {
       sinon.assert.calledTwice(adjust);
     });
 
+    describe('a device list read before the folder\'s generation changed', () => {
+      it('is written when the generation has not changed since it was read', async () => {
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+        const readAt = syncthingFolderWrites.generationMark('fluxgenkept_app');
+
+        const response = await syncthingFolderWrites.patchFolder('fluxgenkept_app', { devices: [{ deviceID: 'B' }] }, { readAt });
+
+        expect(response.status).to.equal('success');
+        expect(adjust.args).to.deep.equal([['patch', { devices: [{ deviceID: 'B' }] }, 'fluxgenkept_app']]);
+      });
+
+      it('is refused, and nothing written, once the generation changed', async () => {
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+        const readAt = syncthingFolderWrites.generationMark('fluxgenstale_app');
+        syncthingFolderWrites.generationChanged(['fluxgenstale_app']);
+
+        const response = await syncthingFolderWrites.patchFolder('fluxgenstale_app', { devices: [{ deviceID: 'A' }, { deviceID: 'B' }] }, { readAt });
+
+        expect(response.status).to.equal('error');
+        expect(response.data.message).to.include('fluxgenstale_app');
+        sinon.assert.notCalled(adjust);
+      });
+
+      it('is refused when the generation changes while it waits behind the folder\'s write before it', async () => {
+        const first = heldWrite();
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders');
+        adjust.onFirstCall().returns(first.promise);
+        adjust.resolves({ status: 'success' });
+        const readAt = syncthingFolderWrites.generationMark('fluxgenqueued_app');
+
+        const before = syncthingFolderWrites.patchFolder('fluxgenqueued_app', { paused: true });
+        const stale = syncthingFolderWrites.patchFolder('fluxgenqueued_app', { devices: [{ deviceID: 'A' }] }, { readAt });
+        await tick();
+        syncthingFolderWrites.generationChanged(['fluxgenqueued_app']);
+        first.answer();
+
+        await before;
+        expect((await stale).status).to.equal('error');
+        expect(adjust.args.map((args) => args[1])).to.deep.equal([{ paused: true }]);
+      });
+
+      it('leaves a write that carries no device list to be written', async () => {
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+        const readAt = syncthingFolderWrites.generationMark('fluxgennodevices_app');
+        syncthingFolderWrites.generationChanged(['fluxgennodevices_app']);
+
+        const response = await syncthingFolderWrites.patchFolder('fluxgennodevices_app', { paused: true }, { readAt });
+
+        expect(response.status).to.equal('success');
+        sinon.assert.calledOnce(adjust);
+      });
+
+      it('leaves a write that was read at no generation to be written', async () => {
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+        syncthingFolderWrites.generationChanged(['fluxgenunread_app']);
+
+        const response = await syncthingFolderWrites.patchFolder('fluxgenunread_app', { devices: [{ deviceID: 'B' }] });
+
+        expect(response.status).to.equal('success');
+        sinon.assert.calledOnce(adjust);
+      });
+
+      it('refuses a whole-folder write, writing none of its folders, when one folder\'s devices were read before', async () => {
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+        const readAt = new Map([
+          ['fluxgenputstale_app', syncthingFolderWrites.generationMark('fluxgenputstale_app')],
+          ['fluxgenputkept_app', syncthingFolderWrites.generationMark('fluxgenputkept_app')],
+        ]);
+        syncthingFolderWrites.generationChanged(['fluxgenputstale_app']);
+
+        const response = await syncthingFolderWrites.putFolders([
+          { id: 'fluxgenputstale_app', type: 'receiveonly', devices: [{ deviceID: 'A' }] },
+          { id: 'fluxgenputkept_app', type: 'receiveonly', devices: [{ deviceID: 'B' }] },
+        ], { readAt });
+
+        expect(response.status).to.equal('error');
+        expect(response.data.message).to.include('fluxgenputstale_app');
+        expect(response.data.message).to.not.include('fluxgenputkept_app');
+        sinon.assert.notCalled(adjust);
+      });
+
+      it('writes a whole-folder write whose folders\' generations have not changed', async () => {
+        const adjust = sinon.stub(syncthingService, 'adjustConfigFolders').resolves({ status: 'success' });
+        const readAt = new Map([['fluxgenputfresh_app', syncthingFolderWrites.generationMark('fluxgenputfresh_app')]]);
+
+        const response = await syncthingFolderWrites.putFolders([
+          { id: 'fluxgenputfresh_app', type: 'receiveonly', devices: [{ deviceID: 'B' }] },
+        ], { readAt });
+
+        expect(response.status).to.equal('success');
+        sinon.assert.calledOnce(adjust);
+      });
+    });
+
     it('holds the next write to a folder while a type change waits to show', async () => {
       sinon.stub(serviceHelper, 'delay').callsFake(() => new Promise((resolve) => { setTimeout(resolve, 5); }));
       let applied = false;

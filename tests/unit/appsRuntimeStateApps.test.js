@@ -236,6 +236,115 @@ describe('appsRuntimeState: the app level', () => {
     });
   });
 
+  describe('the generation of an app\'s g: folders', () => {
+    it('is none for an app that holds none, and nothing is answered for it', async () => {
+      expect(await appsRuntimeState.generationOf('web')).to.equal(null);
+      expect(await appsRuntimeState.readyGenerationOf('web')).to.equal(null);
+      expect(await appsRuntimeState.generationAnswers()).to.deep.equal({ generation: {}, ready: {} });
+    });
+
+    it('is the one last recorded, members and all', async () => {
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
+      expect(await appsRuntimeState.generationOf('web')).to.deep.equal({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127', '10.0.0.3:16127'] });
+    });
+
+    it('records the generation it is ready to be admitted to, and none', async () => {
+      await appsRuntimeState.recordReady('web', { n: 3, by: '10.0.0.2:16127', members: ['ignored'] });
+      expect(await appsRuntimeState.readyGenerationOf('web')).to.deep.equal({ n: 3, by: '10.0.0.2:16127' });
+      await appsRuntimeState.recordReady('web', null);
+      expect(await appsRuntimeState.readyGenerationOf('web')).to.equal(null);
+    });
+
+    it('answers, per app, the generation held with its members and the one it is ready for', async () => {
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      await appsRuntimeState.recordReady('web', { n: 2, by: '10.0.0.1:16127' });
+      await appsRuntimeState.setGeneration('game', { n: 5, by: '10.0.0.4:16127', members: ['10.0.0.4:16127', '10.0.0.5:16127'] });
+      await appsRuntimeState.setFenced('solo');
+
+      expect(await appsRuntimeState.generationAnswers()).to.deep.equal({
+        generation: {
+          web: { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] },
+          game: { n: 5, by: '10.0.0.4:16127', members: ['10.0.0.4:16127', '10.0.0.5:16127'] },
+        },
+        ready: { web: { n: 2, by: '10.0.0.1:16127' } },
+      });
+    });
+
+    it('answers, of a generation its opener has not started on, the one it was opened from and nothing else of the opening', async () => {
+      const opening = {
+        previous: { n: 1, by: '10.0.0.2:16127' }, previousMembers: ['10.0.0.2:16127'], freed: ['10.0.0.2:16127'], sequences: {},
+      };
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'], opening });
+
+      expect((await appsRuntimeState.generationAnswers()).generation.web).to.deep.equal({
+        n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'], opening: { previous: { n: 1, by: '10.0.0.2:16127' } },
+      });
+    });
+
+    it('keeps the opening state of a generation this node opened, and drops it once written without', async () => {
+      const opening = { previous: null, freed: ['10.0.0.2:16127'], sequences: { '10.0.0.3:16127': { fluxweb_web: 4 } } };
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'], opening });
+      expect((await appsRuntimeState.generationOf('web')).opening).to.deep.equal(opening);
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      expect(await appsRuntimeState.generationOf('web')).to.deep.equal({ n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+    });
+
+    it('goes with the app', async () => {
+      await appsRuntimeState.setGeneration('web', { n: 2, by: '10.0.0.1:16127', members: ['10.0.0.1:16127'] });
+      await appsRuntimeState.removeApp('web');
+      expect(await appsRuntimeState.generationOf('web')).to.equal(null);
+    });
+  });
+
+  describe('the fence', () => {
+    it('is none for an app this node has not fenced', async () => {
+      expect(await appsRuntimeState.fencedOf('web')).to.equal(null);
+      expect(await appsRuntimeState.isFenced('www_web')).to.equal(false);
+    });
+
+    it('records the time it was set, and keeps that time when set again', async () => {
+      const before = Date.now();
+      await appsRuntimeState.setFenced('web');
+      const first = await appsRuntimeState.fencedOf('web');
+      expect(first.since.getTime()).to.be.within(before - 1000, Date.now() + 1000);
+
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+      await appsRuntimeState.setFenced('web');
+      expect((await appsRuntimeState.fencedOf('web')).since.getTime()).to.equal(first.since.getTime());
+    });
+
+    it('is read for each component of the app, and for an app named alone', async () => {
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.setFenced('solo');
+      expect(await appsRuntimeState.isFenced('www_web')).to.equal(true);
+      expect(await appsRuntimeState.isFenced('db_web')).to.equal(true);
+      expect(await appsRuntimeState.isFenced('solo')).to.equal(true);
+      expect(await appsRuntimeState.isFenced('www_other')).to.equal(false);
+    });
+
+    it('is cleared on release', async () => {
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.clearFenced('web');
+      expect(await appsRuntimeState.fencedOf('web')).to.equal(null);
+    });
+
+    it('leaves the leaving mark and the components as they are', async () => {
+      await appsRuntimeState.setOperatorStopped('www_web', true);
+      await appsRuntimeState.setLeaving('web', appsRuntimeState.LeavingReason.MISPLACED);
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.clearFenced('web');
+      expect((await appsRuntimeState.leavingOf('web')).reason).to.equal('MISPLACED');
+      expect((await appsRuntimeState.operatorStopState('www_web')).stopped).to.equal(true);
+    });
+
+    it('goes with the app', async () => {
+      await appsRuntimeState.setFenced('web');
+      await appsRuntimeState.removeApp('web');
+      expect(await appsRuntimeState.fencedOf('web')).to.equal(null);
+    });
+  });
+
   describe('components on the app document', () => {
     it('keeps each component under its own name, beside the app level', async () => {
       await appsRuntimeState.recordPlacement('web');

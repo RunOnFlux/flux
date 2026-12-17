@@ -70,6 +70,7 @@ describe('appReconciler tests', () => {
       appsRuntimeState: {
         operatorStopState: sinon.stub().resolves({ stopped: false, force: false }),
         isRestoreUnfinished: sinon.stub().resolves(false),
+        isFenced: sinon.stub().resolves(false),
         operatorStoppedOrThrow: sinon.stub().resolves(false),
         restartWaitMs: sinon.stub().resolves(0),
         recordRestart: sinon.stub().resolves(),
@@ -1127,6 +1128,29 @@ describe('appReconciler tests', () => {
       stubs.globalState.bootContainerStateSettled = true;
       await appReconciler.reconcile('db_App');
       expect(stubs.dockerService.appDockerStart.calledOnceWith('db_App')).to.be.true;
+    });
+
+    it('does not start a fenced g: component the controller sets running', async () => {
+      localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] };
+      stubs.appsRuntimeState.isFenced.resolves(true);
+      stubs.globalState.bootContainerStateSettled = false;
+      appReconciler.setControllerDesired('db_App', 'running', 'test');
+      stubs.globalState.bootContainerStateSettled = true;
+      await appReconciler.reconcile('db_App');
+      expect(stubs.dockerService.appDockerStart.called).to.be.false;
+      expect((await appReconciler.desiredRunState('db_App')).reason).to.equal('fenced');
+    });
+
+    it('does not read a fence for a component that is not g:', async () => {
+      stubs.appsRuntimeState.isFenced.resolves(true);
+      expect((await appReconciler.desiredRunState('www_App')).reason).to.not.equal('fenced');
+    });
+
+    it('reads the operator lock before the fence', async () => {
+      localSpec = { name: 'App', version: 4, compose: [{ name: 'db', containerData: 'g:/data' }] };
+      stubs.appsRuntimeState.operatorStopState.resolves({ stopped: true, force: false });
+      stubs.appsRuntimeState.isFenced.resolves(true);
+      expect((await appReconciler.desiredRunState('db_App')).reason).to.equal('operatorStopped');
     });
 
     // The controller verdict is sampled at reconcile entry, but the syncthing

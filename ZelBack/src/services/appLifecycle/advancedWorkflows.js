@@ -51,13 +51,15 @@ const mountParser = require('../utils/mountParser');
 const appReconciler = require('../appMonitoring/appReconciler');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const primaryRole = require('./primaryRole');
+const cutoffFence = require('./cutoffFence');
+const folderGeneration = require('./folderGeneration');
 const leavingCopy = require('./leavingCopy');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
 const { createPeerFolderLiveness } = require('../appMonitoring/peerFolderLiveness');
 const {
-  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided,
+  PeerComponent, peerComponentState, componentStateOnPeers, componentStateOnOtherHolders, peerUndecided, peersFreedBySilence,
 } = require('../appMonitoring/peerComponent');
 const syncthingFolderStateMachine = require('../appMonitoring/syncthingFolderStateMachine');
 const strandedIndex = require('../appMonitoring/strandedIndex');
@@ -4890,18 +4892,23 @@ function staggerMs(places) {
 /**
  * An app's g: components as the election decides them, in compose order, each
  * with its operator stop lock. `free` is a component the election may run here:
- * not locked, or locked and started by its operator.
+ * not locked, or locked and started by its operator. `unsyncedSubdirs` names the
+ * volume-root entries the spec keeps off the network.
  * @param {object} installedApp Installed app specification, decrypted.
- * @returns {Promise<Array<{identifier: string, appId: string, stop: object, free: boolean}>>}
+ * @returns {Promise<Array<{identifier: string, appId: string, stop: object, free: boolean, unsyncedSubdirs: string[]}>>}
  */
 async function electedMembers(installedApp) {
   const identifiers = mountParser.gComponentIdentifiers(installedApp);
   const stops = await Promise.all(identifiers.map((identifier) => appsRuntimeState.operatorStopState(identifier)));
+  const containerDataOf = (identifier) => (installedApp.version <= 3
+    ? installedApp.containerData
+    : (installedApp.compose || []).find((comp) => `${comp.name}_${installedApp.name}` === identifier)?.containerData);
   return identifiers.map((identifier, index) => ({
     identifier,
     appId: dockerService.getAppIdentifier(identifier),
     stop: stops[index],
     free: !stops[index].stopped || stops[index].startRequested,
+    unsyncedSubdirs: mountParser.getUnsyncedSubdirs(containerDataOf(identifier) || ''),
   }));
 }
 
@@ -4977,11 +4984,27 @@ async function unreadyMembers(appName, members, receiveOnlyCache) {
 /**
  * Begins the start of each given g: component this node may run, in compose
  * order: an operator-started one through its stop lock, any other as primary.
+ * A holder this node counted free by its silence alone may be cut off or frozen
+ * and still writing: this node first opens a generation of the app's folders
+ * without it, and starts only once that is done (folderGeneration). With no such
+ * holder it starts within the generation it holds when every other holder holds
+ * that one too, and opens a new one otherwise. A generation it opened and has not
+ * started on is gone on with (folderGeneration.openGeneration).
+ * @param {string} appName
  * @param {object[]} members The components to start.
  * @param {string[]} runHere The components this node runs (runningHere).
+ * @param {object[]} [appMembers] Every g: component of the app.
+ * @param {object} [opts]
+ * @param {string} [opts.decision] The election's decision this start carries out,
+ *   counted when the start begins on a later pass of a generation opened for it.
  * @returns {Promise<boolean>} Whether a start was begun for any of them.
  */
-async function startMembers(members, runHere) {
+async function startMembers(appName, members, runHere, appMembers = members, { decision } = {}) {
+  const silent = [...new Set(appMembers.flatMap((member) => peersFreedBySilence(member.identifier)))];
+  const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress();
+  const opening = await folderGeneration.openingHere(appName, localSocketAddr).catch(() => false);
+  const within = !opening && !silent.length && await folderGeneration.startsWithin(appName, localSocketAddr).catch(() => false);
+  if (!within && !(await folderGeneration.openGeneration(appName, appMembers, silent, localSocketAddr, { decision }))) return false;
   let begun = false;
   // eslint-disable-next-line no-restricted-syntax
   for (const member of members) {
@@ -5041,7 +5064,7 @@ async function startMissingMembers(appName, members, runHere, receiveOnlyCache, 
     log.info(`masterSlaveApps: not starting app:${appName} that ${namedPrimary ? 'FDM names this node the primary of' : 'this node holds'} - a peer ${others === PeerComponent.RUNNING ? 'holds it' : 'could not be ruled out'}`);
     return false;
   }
-  const begun = await startMembers(toStart, runHere);
+  const begun = await startMembers(appName, toStart, runHere, members);
   if (begun) log.info(`masterSlaveApps: starting docker component:${toStart.map((member) => member.identifier).join(', ')}`);
   return begun;
 }
@@ -5193,6 +5216,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
       }
     }
 
+    cutoffFence.forgetOthers(new Set(appsInstalled.data.map((app) => app.name)));
     // eslint-disable-next-line no-restricted-syntax
     for (const installedApp of appsInstalled.data) {
       let fdmOk = true;
@@ -5250,6 +5274,40 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           // eslint-disable-next-line no-continue
           continue;
         }
+        // Before FDM is asked: a node cut off from the network cannot reach it, and
+        // must neither start a g: component nor release a fence on its answer.
+        cutoffFence.noteMembers(installedApp.name, members);
+        folderGeneration.noteMembers(installedApp.name, members);
+        // eslint-disable-next-line no-await-in-loop
+        const fenceGate = await cutoffFence.gate(installedApp.name, members, async () => componentStateOnOtherHolders(
+          (name) => registryManagerModule.appLocation(name),
+          await fluxNetworkHelper.getLocalSocketAddress(),
+          {
+            appIds: members.map((member) => member.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
+          },
+        ));
+        // eslint-disable-next-line no-continue
+        if (fenceGate === cutoffFence.Gate.HOLD) continue;
+        // eslint-disable-next-line no-await-in-loop
+        await folderGeneration.generationPass(installedApp.name, members, await fluxNetworkHelper.getLocalSocketAddress())
+          .catch((error) => log.warn(`masterSlaveApps: ${installedApp.name}: its folders' generation could not be kept: ${error.message}`));
+        // A take-over this node began, opening a generation the other holders joined,
+        // goes on until it starts, whatever the old primary does meanwhile: the old
+        // primary is outside the generation, and is put outside once it answers.
+        // eslint-disable-next-line no-await-in-loop
+        if (await folderGeneration.openingHere(installedApp.name, await fluxNetworkHelper.getLocalSocketAddress()).catch(() => false)) {
+          // eslint-disable-next-line no-await-in-loop
+          const runHere = await runningHere(members);
+          // eslint-disable-next-line no-await-in-loop
+          const decision = (await appsRuntimeState.generationOf(installedApp.name).catch(() => null))?.opening?.decision;
+          // eslint-disable-next-line no-await-in-loop
+          if (runHere !== null && await startMembers(installedApp.name, members, runHere)) {
+            if (decision) fluxEventBus.count('masterSlave:decision', members[0].identifier, decision);
+            log.info(`masterSlaveApps: starting docker component:${members.map((member) => member.identifier).join(', ')} on the generation it opened`);
+          }
+          // eslint-disable-next-line no-continue
+          continue;
+        }
         // operator explicitly stopped every g: component of the app; don't elect
         // or act on it until they start one. A component stopped on its own stays
         // down by its lock, and the election decides the rest.
@@ -5300,7 +5358,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
           continue;
         }
         const runsHere = members.some((member) => runHere.includes(member.identifier));
-        const start = () => startMembers(members, runHere);
+        const start = (decision) => startMembers(installedApp.name, members, runHere, members, { decision });
         if (fdmOk) {
           // no ip means there was no row with ip on fdm
           // down means there was a row ip with status down
@@ -5437,7 +5495,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                     log.info(`masterSlaveApps: not resuming app:${installedApp.name} as its primary - a peer ${peerState === PeerComponent.RUNNING ? 'holds it' : 'could not be ruled out'}`);
                   } else {
                     // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
+                    if (await start('primaryResumed')) {
                       fluxEventBus.count('masterSlave:decision', identifier, 'primaryResumed');
                       log.info(`masterSlaveApps: resuming docker component:${identifier} as its primary, index: ${index}`);
                     }
@@ -5530,7 +5588,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                       const peerState = await checkPeersRunning();
                       if (peerState === PeerComponent.NOT_RUNNING) {
                         // eslint-disable-next-line no-await-in-loop
-                        if (await start()) {
+                        if (await start('staggeredStart')) {
                           fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
                           log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index}`);
                         }
@@ -5549,7 +5607,7 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                   const peerState = await checkPeersRunning();
                   if (peerState === PeerComponent.NOT_RUNNING) {
                     // eslint-disable-next-line no-await-in-loop
-                    if (await start()) {
+                    if (await start('staggeredStart')) {
                       fluxEventBus.count('masterSlave:decision', identifier, 'staggeredStart');
                       log.info(`masterSlaveApps: starting docker component:${identifier} index: ${index} that was scheduled to start at ${timeTostartNewMasterApp.get(identifier).toString()}`);
                     }
@@ -5687,6 +5745,10 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
                 // eslint-disable-next-line no-await-in-loop
                 if (holdsHere && await peerUndecided(`${extractIp(ip)}:${extractPort(ip)}`, { ...probeCtx, label: 'FDM primary' })) {
                   log.info(`masterSlaveApps: keeping app:${installedApp.name} - FDM names ip:${ip}, which has not decided it holds it`);
+                  // eslint-disable-next-line no-await-in-loop
+                } else if (holdsHere && !(await folderGeneration.standsDownFor(installedApp.name, `${extractIp(ip)}:${extractPort(ip)}`))) {
+                  fluxEventBus.count('masterSlave:decision', identifier, 'namedOutsideGeneration');
+                  log.info(`masterSlaveApps: keeping app:${installedApp.name} - FDM names ip:${ip}, which its folders' generation does not admit`);
                 } else {
                   // Stands down every g: component on this node, and only those.
                   // Non-g siblings (e.g. a DB cluster component that needs all

@@ -10,7 +10,7 @@ import { isDaemonUp, listFolderFiles } from './syncthing-real.js';
 // A single-writer (g:) app on two holders of a three-node fleet, for the suites
 // that take its primary away and watch what the standby does: B runs it, A holds
 // a synced copy and has read B off FDM, C holds nothing and keeps the discovery
-// ring closed.
+// ring closed - or, with `thirdHolder`, holds a synced copy too.
 //
 // Locations outlive every wait a suite makes, so they do not release the standby
 // in place of what the suite is about.
@@ -42,10 +42,13 @@ async function isUp(client, appName) {
  *   other than the shared fleet's
  * @param {object} [opts.env] More fleet: nodes beyond the three, deferred ones,
  *   collateral shared between machines - as createTestEnv takes them
+ * @param {boolean} [opts.thirdHolder] C holds a synced copy as well, a second standby
+ * @param {number} [opts.instances] The app's instances, when the suite places more
+ *   holders later; the holders placed here otherwise
  * @returns {Promise<object>}
  */
 export async function placeSilentPrimaryApp({
-  hookCtx, appName, sigtermExpiryS, peers, system, env: moreFleet = {},
+  hookCtx, appName, sigtermExpiryS, peers, system, env: moreFleet = {}, thirdHolder = false, instances,
 }) {
   const identifier = `${appName}_${appName}`;
   const env = await createTestEnv({
@@ -73,9 +76,9 @@ export async function placeSilentPrimaryApp({
 
   await resetFdm();
   await pushImage(appName, 'v1');
-  // Two instances: the holders the suites place. Wanting more, the spawner would
-  // place a third on C, which would then judge and take over beside them.
-  const app = await buildSeedableSyncthingApp({ name: appName, mode: 'g', instances: 2 });
+  // As many instances as the holders the suite places. Wanting more, the spawner
+  // would place another on C, which would then judge and take over beside them.
+  const app = await buildSeedableSyncthingApp({ name: appName, mode: 'g', instances: instances ?? (thirdHolder ? 3 : 2) });
 
   await electMaster(appName, client(B).ip);
   const primaryAfter = client(B).getLastEventId();
@@ -90,6 +93,14 @@ export async function placeSilentPrimaryApp({
   await waitFor(async () => (await listFolderFiles(client(A), `${appDir(appName)}/appdata`)).split(' ').includes('seed-data'), {
     timeout: 240000, interval: 5000, label: 'the primary\'s data reached the standby',
   });
+  if (thirdHolder) {
+    const thirdAfter = client(C).getLastEventId();
+    await installOnNodes(env, app, [C]);
+    await waitForFolderTakenOn(client(C), identifier, 120000, { afterId: thirdAfter });
+    await waitFor(async () => (await listFolderFiles(client(C), `${appDir(appName)}/appdata`)).split(' ').includes('seed-data'), {
+      timeout: 240000, interval: 5000, label: 'the primary\'s data reached the second standby',
+    });
+  }
   // Once FDM goes quiet the standby asks the primary it read off FDM.
   await waitForElectionDecisions(client(A), identifier, 'primaryObserved', 1, { timeout: 60000 });
 
