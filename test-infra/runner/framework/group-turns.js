@@ -44,7 +44,9 @@ export function turnTimingOf(components, appTurns) {
  */
 export function groupsOf(env, appName, holders, { instances, synced = false, sharePercent }) {
   const count = groupSchedule.groupCount(instances, { sharePercent, synced });
-  const groupOf = Object.fromEntries(holders.map((i) => [i, groupSchedule.groupOf(appName, env.turnHolderOf(i + 1).collateral, count)]));
+  const collateralOf = (i) => env.turnHolderOf(i + 1).collateral;
+  const byCollateral = groupSchedule.groupsOf(appName, holders.map(collateralOf), count);
+  const groupOf = Object.fromEntries(holders.map((i) => [i, byCollateral.get(collateralOf(i))]));
   const sizes = Object.values(groupOf).reduce((acc, g) => ({ ...acc, [g]: (acc[g] ?? 0) + 1 }), {});
   return { count, groupOf, largest: Math.max(...Object.values(sizes)) };
 }

@@ -22,15 +22,18 @@ const specOf = (fields) => ({
 describe('appTurns tests', () => {
   let spec;
   let entries;
+  let listed;
 
   beforeEach(() => {
     spec = specOf({});
     entries = [];
+    listed = Array.from({ length: 30 }, (unused, i) => colOf(i));
     sinon.stub(dbHelper, 'databaseConnection').returns({ db: () => ({}) });
-    sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async () => (spec ? { name: APP } : null));
+    sinon.stub(dbHelper, 'findOneInDatabase').callsFake(async () => (spec ? { name: APP, hash: 'specHash1' } : null));
     sinon.stub(appQueryService, 'decryptEnterpriseApps').callsFake(async () => ({ readable: spec ? [spec] : [] }));
     sinon.stub(neighbourMesh, 'ownHolder').resolves({ ip: '10.0.0.1:16127', collateral: OWN });
     sinon.stub(neighbourMesh, 'entriesOf').callsFake(() => entries);
+    sinon.stub(neighbourMesh, 'holdersOf').callsFake(async () => listed.map((collateral, i) => ({ collateral, ip: `10.0.1.${i}:16127` })));
   });
 
   afterEach(() => {
@@ -51,6 +54,8 @@ describe('appTurns tests', () => {
     it('makes groups of a tenth of the instances and a turn of a slot per component and the quiet part', async () => {
       expect(await appTurns.scheduleOf(APP)).to.deep.equal({
         groups: 10,
+        instances: 30,
+        specHash: 'specHash1',
         timing: {
           turnMs: 2 * 30000 + 60000, lateMs: 2 * 20000, quietMs: 60000, shrinkWindowMs: 3600000,
         },
@@ -77,7 +82,7 @@ describe('appTurns tests', () => {
 
   describe('takesTurns', () => {
     beforeEach(() => {
-      sinon.stub(neighbourMesh, 'holdersOf').resolves([{ collateral: OWN, ip: '10.0.0.1:16127' }, { collateral: colOf(1), ip: '10.0.0.2:16127' }]);
+      listed = [OWN, colOf(1)];
     });
 
     it('takes turns for an app with another holder and no primary/standby component', async () => {
@@ -90,23 +95,37 @@ describe('appTurns tests', () => {
     });
 
     it('takes none on the app\'s only holder', async () => {
-      neighbourMesh.holdersOf.resolves([{ collateral: OWN, ip: '10.0.0.1:16127' }]);
+      listed = [OWN];
       expect(await appTurns.takesTurns(APP)).to.equal(false);
     });
   });
 
   describe('decide', () => {
     const turnMs = 120000;
-    const groupOfOwn = () => groupSchedule.groupOf(APP, OWN, 10);
+    const groupOf = (collateral) => groupSchedule.groupsOf(APP, listed, 10).get(collateral);
+    const groupOfOwn = () => groupOf(OWN);
     const startOfOwnTurn = () => (10 * 100000 + groupOfOwn()) * turnMs;
 
     it('lets this holder go in its group\'s open part with nobody down', async () => {
       const decision = await appTurns.decide(APP, 'short', 'hash1', startOfOwnTurn() + 1000);
-      expect(decision).to.deep.equal({ go: true, why: 'clear', askAt: startOfOwnTurn() + 10 * turnMs });
+      expect(decision).to.deep.equal({ go: true, why: 'clear', askAt: startOfOwnTurn() + 40000 });
+    });
+
+    it('asks a short operation refused before its turn\'s late-start point again at it, and at its next turn after', async () => {
+      const other = listed.find((c) => groupOf(c) === (groupOfOwn() + 9) % 10);
+      entries = [{
+        holder: other, state: 'down', op: 'short', operation: 'hash1', since: startOfOwnTurn() - 1000, signedAt: 1,
+      }];
+      const early = await appTurns.decide(APP, 'short', 'hash1', startOfOwnTurn() + 1000);
+      expect(early).to.include({ go: false, askAt: startOfOwnTurn() + 40000 });
+      const late = await appTurns.decide(APP, 'short', 'hash1', startOfOwnTurn() + 40000);
+      expect(late).to.include({ go: true });
+      entries[0].since = startOfOwnTurn() + 39000;
+      expect(await appTurns.decide(APP, 'short', 'hash1', startOfOwnTurn() + 45000)).to.include({ go: true, askAt: startOfOwnTurn() + 10 * turnMs });
     });
 
     it('places every holder in the table in its own group', async () => {
-      const other = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(colOf).find((c) => groupSchedule.groupOf(APP, c, 10) !== groupOfOwn());
+      const other = listed.find((c) => groupOf(c) === (groupOfOwn() + 9) % 10);
       entries = [{
         holder: other, state: 'down', op: 'short', operation: 'hash1', since: startOfOwnTurn() - 1000, signedAt: 1,
       }];
@@ -123,6 +142,49 @@ describe('appTurns tests', () => {
     it('does not go while this node or the app\'s schedule is unknown', async () => {
       neighbourMesh.ownHolder.resolves(null);
       expect(await appTurns.decide(APP, 'short', 'hash1', startOfOwnTurn() + 1000)).to.include({ go: false, askAt: null });
+    });
+  });
+
+  describe('decide, the cap', () => {
+    it('holds a holder of a three-instance app while another listed holder is stuck down', async () => {
+      spec = specOf({ instances: 3, compose: [component('a')] });
+      listed = [0, 1, 2].map(colOf);
+      const turnMs = 90000;
+      const groupOf = (collateral) => groupSchedule.groupsOf(APP, listed, 3).get(collateral);
+      const start = (3 * 100000 + groupOf(OWN)) * turnMs;
+      const other = listed.find((c) => c !== OWN);
+      const otherTurn = groupSchedule.latestTurnOf(start - 10 * turnMs, groupOf(other), 3, turnMs);
+      entries = [{
+        holder: other, state: 'down', op: 'short', operation: 'hash0', since: otherTurn + 1000, signedAt: 1,
+      }];
+      expect((await appTurns.decide(APP, 'short', 'hash1', start + 1000)).why).to.equal('the cap on holders down is reached');
+    });
+  });
+
+  describe('decide, as its list makes the groups', () => {
+    const turnMs = 90000;
+    const groupOf = (collateral) => groupSchedule.groupsOf(APP, listed, 3).get(collateral);
+    const startOf = (collateral) => (3 * 100000 + groupOf(collateral)) * turnMs;
+
+    beforeEach(() => {
+      spec = specOf({ instances: 3, compose: [component('a')] });
+    });
+
+    it('counts its whole group against the cap', async () => {
+      listed = [0, 1, 2, 3, 4, 5].map(colOf);
+      expect((await appTurns.decide(APP, 'short', 'hash1', startOf(OWN) + 1000)).why).to.equal('the cap on holders down is reached');
+    });
+
+    it('counts a holder down shrinking for the update in force as shrinking, and for another as past its window', async () => {
+      listed = [0, 1, 2].map(colOf);
+      const other = listed.find((c) => groupOf(c) === (groupOf(OWN) + 2) % 3);
+      const shrinking = (operation) => [{
+        holder: other, state: 'down', op: 'shrink', operation, since: startOf(OWN) - turnMs + 30000, signedAt: 1,
+      }];
+      entries = shrinking('specHash1');
+      expect((await appTurns.decide(APP, 'short', 'hash1', startOf(OWN) + 1000)).why).to.equal('a holder is down shrinking');
+      entries = shrinking('another');
+      expect((await appTurns.decide(APP, 'short', 'hash1', startOf(OWN) + 1000)).why).to.equal('the cap on holders down is reached');
     });
   });
 
