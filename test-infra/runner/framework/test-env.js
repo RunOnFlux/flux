@@ -2709,6 +2709,35 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       }));
     },
 
+    // Every other address of the fleet, real node or stub peer: what a node whose
+    // network has gone can no longer reach. Its fluxd, mongo and the runner are
+    // services below the nodes' addresses and stay reachable.
+    fleetAddressesBut(node) {
+      const own = fluxNodes[node].ip;
+      const stubs = [...env.stubContainers.keys()].map((index) => getSubnetConfig().nodeIp(index + 1));
+      return [...new Set([...nodeConfigs.map((cfg) => cfg.ip), ...stubs])].filter((ip) => ip && ip !== own);
+    },
+
+    // Cuts a node off every other node of the fleet, both ways, as when its network
+    // goes, or off the addresses given; rejoin(node) deletes those rules for every
+    // address of the fleet.
+    async isolate(node, addresses = env.fleetAddressesBut(node)) {
+      const rules = addresses.flatMap((ip) => [
+        `iptables -I INPUT -s ${ip} -j DROP`,
+        `iptables -I OUTPUT -d ${ip} -j DROP`,
+      ]);
+      const res = await fluxNodes[node].container.exec(['sh', '-c', rules.join(' && ')]);
+      if (res.exitCode !== 0) throw new Error(`isolate: node ${node} failed (exit ${res.exitCode}): ${res.output}`);
+    },
+
+    async rejoin(node) {
+      const rules = env.fleetAddressesBut(node).flatMap((ip) => [
+        `iptables -D INPUT -s ${ip} -j DROP`,
+        `iptables -D OUTPUT -d ${ip} -j DROP`,
+      ]);
+      await fluxNodes[node].container.exec(['sh', '-c', rules.map((rule) => `${rule} || true`).join('; ')]);
+    },
+
     async partitionGroups(groupA, groupB, { awaitSever = true, severTimeoutMs = 60000 } = {}) {
       const ops = [];
       for (const a of groupA) {
