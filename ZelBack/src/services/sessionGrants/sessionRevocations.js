@@ -18,13 +18,16 @@ const globalState = require('../utils/globalState');
  * website posted it to (POST /session/revoke). A node records and relays one
  * whether or not its own switch admits grants, so a revocation crosses nodes
  * still running with grants off; only accepting grants waits for the switch.
- * Recording one closes the open connections it covers (sessionSockets).
+ * Recording one closes the open connections it covers (sessionSockets). A recorded
+ * revocation is relayed as soon as it is stored: what it changes on this node
+ * (onDelegationRevoked) runs after, and nothing waits for it.
  */
 
 const GOSSIP_TYPE = 'fluxsessionrevoke';
 
 // Called with a delegation's owner, id and the date it was revoked, ms, each time a
-// revocation of it becomes the one this node holds.
+// revocation of it becomes the one this node holds. Not awaited: recording returns, and the
+// revocation is relayed, without waiting for it.
 let onDelegationRevoked = null;
 
 /**
@@ -76,8 +79,12 @@ async function recordRevocation(signed, { via = 'route' } = {}) {
     const recorded = await sessionStores.recordDelegationRevocation(result.owner, result.id, result.expires, result.issued, { line, sig });
     if (recorded) {
       sessionSockets.closeRevokedDelegation(result.owner, result.id);
-      if (onDelegationRevoked) await onDelegationRevoked(result.owner, result.id, result.issued);
       fluxEventBus.publish('session:revocationRecorded', { line, via });
+      if (onDelegationRevoked) {
+        Promise.resolve()
+          .then(() => onDelegationRevoked(result.owner, result.id, result.issued))
+          .catch((error) => log.error(`sessionRevocations - what a revoked delegation changes here failed: ${error.message}`));
+      }
     }
     return { outcome: recorded ? 'recorded' : 'held' };
   }
