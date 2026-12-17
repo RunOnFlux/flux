@@ -1,7 +1,7 @@
 // weight: heavy
 /*
  * A holder that must shrink a volume in place, and that no other holder of the app answers, goes
- * in its third shrink turn: holders that do not answer hold it for at most UNANSWERED_SLOTS of its
+ * in its third shrink turn: holders that do not answer hold it for at most HELD_SLOTS of its
  * turns, as a node on a FluxOS without /apps/updatestate never answers.
  *
  * Two holders. Only the subject's app disk (appDiskGib) is filled until less is free than the
@@ -36,7 +36,7 @@ const API_PORT = 16127;
 const GIB = 1024 ** 3;
 // The system reserve a copy must leave on the disk, harness config as production's.
 const RESERVE_GIB = 20;
-// The turns holders that do not answer hold a shrink in place for (updateRollout UNANSWERED_SLOTS).
+// The turns holders that do not answer hold a shrink in place for (updateRollout HELD_SLOTS).
 const UNANSWERED_TURNS = 3;
 // Three of the subject's turns: a turn is one 60 s cycle of two groups, about half of them its own.
 const TURNS_MS = 900000;

@@ -22,19 +22,21 @@
 // - A switch, in its group's slot, asks every other holder on its location list. One down shrinking
 //   sends it to its group's next slot; one still deciding a shrink is asked once more after
 //   ASK_AGAIN_MS, and still shrinking then, the same. A holder that does not answer sends it to its
-//   next slot, at most UNANSWERED_SLOTS times running: a holder that has stopped keeps its location
-//   row for hours, and must not hold the update up for that long.
+//   next slot: a holder that has stopped keeps its location row for hours, so this holds the
+//   switch for at most HELD_SLOTS of its slots.
 // - The slots set the order; what the holders answer keeps the limit. A switch goes only while the
 //   holders that answer that they are switching or shrinking, this one counted, are at most a
 //   minority (mostDown), so one that overran its slot keeps the next group in its group's next
-//   slot. Held so for BUSY_SLOTS slots running, it goes: a holder that answers that it is switching
-//   for ever, stuck or lying, must not hold the update up for good.
+//   slot. A holder that answers that it is switching for ever, stuck or lying, must not hold the
+//   update up for good, so this too holds the switch for at most HELD_SLOTS of its slots.
+// - HELD_SLOTS bounds the switch, not each reason: the slots held by holders switching and by
+//   holders not answering count together, and the count starts again only once the switch goes.
 // - A shrink in place starts only in a shrink turn of its own: turns are one slot cycle each from
 //   the update's block, each owned by one holder (handbackTurns.turnOwner over the holders'
 //   addresses). It goes only if no holder that answers is down, switching or shrinking, and at
 //   least one answered that it runs the app with nothing under way; otherwise it clears its record
-//   and tries in its next turn. Holders that do not answer hold it for at most UNANSWERED_SLOTS of
-//   its turns running, as they do a switch. It never waits on another holder, so a holder that
+//   and tries in its next turn. Holders that do not answer hold it for at most HELD_SLOTS of its
+//   turns, as they do a switch. It never waits on another holder, so a holder that
 //   never becomes ready (cannot pull, never hears of the update) holds nobody up.
 // - A holder that is the app's only one asks nobody, and nor does a holder of an app with a
 //   primary/standby component: it switches as soon as it is ready, and no answer would stop it.
@@ -69,12 +71,9 @@ const SLOT_MS_PER_COMPONENT = 30000;
 const SWITCH_MS_PER_COMPONENT = 20000;
 // A switch asks a holder still deciding a shrink once more after this.
 const ASK_AGAIN_MS = 5000;
-// Holders that do not answer send a switch to its next slot, or a shrink in place to its next
-// turn, at most this many times running.
-const UNANSWERED_SLOTS = 3;
-// Holders that answer that they are down, or going down, send a switch to its next slot at most
-// this many times running.
-const BUSY_SLOTS = 3;
+// The slots (a shrink in place: its turns) holders that are switching or do not answer hold a
+// switch for, at most, counted together.
+const HELD_SLOTS = 3;
 
 /**
  * How long the last pass of a volume's copy may take inside a switch (shrinkCopies): what a slot
@@ -86,8 +85,7 @@ function lastPassBudgetMs() {
 }
 
 // appName -> { hash, height, state: 'preparing'|'copying'|'ready'|'waiting'|'switching', startsAt,
-//   readyAt, group, groups, gap, alone, inPlace, retryAt, attempts, failedSwitches, unansweredSlots,
-//   busySlots };
+//   readyAt, group, groups, gap, alone, inPlace, retryAt, attempts, failedSwitches, heldSlots };
 //   times in ms since the epoch, gap in ms.
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
@@ -280,28 +278,43 @@ async function bookAgain(appName, update, fromMs) {
 }
 
 /**
- * Whether the answers let this update go down now (see the head of this file), and what held it.
+ * What the answers say of this update going down now (see the head of this file): clear, or
+ * held, and whether that hold yields after HELD_SLOTS. A hold that never yields is found before
+ * one that does, so a hold that yields leaves no other in the way.
  * @param {object} update
  * @param {Array<object>} answers updatePeers.askHolders
- * @returns {{go: boolean, why: string, held?: ('busy'|'unanswered')}}
+ * @returns {{go: boolean, why: string, yields?: boolean}}
  */
 function judgeAnswers(update, answers) {
   if (update.inPlace) {
     if (answers.some((a) => !a.unanswered && (a.down || a.doing))) return { go: false, why: 'another holder is switching or shrinking' };
-    if (!answers.some((a) => !a.unanswered) && (update.unansweredSlots ?? 0) + 1 < UNANSWERED_SLOTS) {
-      return { go: false, why: 'no other holder answered that it runs the app', held: 'unanswered' };
+    if (!answers.some((a) => !a.unanswered)) {
+      return { go: false, why: 'no other holder answered that it runs the app', yields: true };
     }
     return { go: true, why: 'clear' };
   }
   if (answers.some((a) => a.doing === 'shrinking')) return { go: false, why: 'another holder is shrinking in place' };
   const busy = answers.filter((a) => !a.unanswered && (a.down || a.doing)).length;
-  if (busy + 1 > mostDown(answers.length + 1) && (update.busySlots ?? 0) + 1 < BUSY_SLOTS) {
-    return { go: false, why: 'as many other holders as may be down at once are switching', held: 'busy' };
+  if (busy + 1 > mostDown(answers.length + 1)) {
+    return { go: false, why: 'as many other holders as may be down at once are switching', yields: true };
   }
-  if (answers.some((a) => a.unanswered) && (update.unansweredSlots ?? 0) + 1 < UNANSWERED_SLOTS) {
-    return { go: false, why: 'another holder did not answer', held: 'unanswered' };
-  }
+  if (answers.some((a) => a.unanswered)) return { go: false, why: 'another holder did not answer', yields: true };
   return { go: true, why: 'clear' };
+}
+
+/**
+ * The answers' verdict with HELD_SLOTS applied: a hold that yields, on a switch already held
+ * for HELD_SLOTS - 1 of its slots, lets it go.
+ * @param {object} update
+ * @param {Array<object>} answers updatePeers.askHolders
+ * @returns {{go: boolean, why: string, yields?: boolean}}
+ */
+function verdictOf(update, answers) {
+  const verdict = judgeAnswers(update, answers);
+  if (verdict.yields && (update.heldSlots ?? 0) + 1 >= HELD_SLOTS) {
+    return { go: true, why: `${verdict.why}, after ${HELD_SLOTS} slots held` };
+  }
+  return verdict;
 }
 
 /**
@@ -333,7 +346,7 @@ async function goIfClear(appName, update) {
     await appsRuntimeState.setUpdateIntent(appName, null).catch(() => {});
     return;
   }
-  const verdict = answers ? judgeAnswers(update, answers) : { go: false, why: 'its holders could not be asked' };
+  const verdict = answers ? verdictOf(update, answers) : { go: false, why: 'its holders could not be asked' };
   fluxEventBus.publish('update:asked', {
     name: appName,
     hash: update.hash,
@@ -347,15 +360,11 @@ async function goIfClear(appName, update) {
   });
   if (verdict.go) {
     // eslint-disable-next-line no-use-before-define
-    await switchNow(appName, { ...update, unansweredSlots: 0, busySlots: 0 });
+    await switchNow(appName, { ...update, heldSlots: 0 });
     return;
   }
   await appsRuntimeState.setUpdateIntent(appName, null).catch((error) => log.error(`updateRollout - ${appName}: ${error.message}`));
-  const next = {
-    ...update,
-    unansweredSlots: verdict.held === 'unanswered' ? (update.unansweredSlots ?? 0) + 1 : 0,
-    busySlots: verdict.held === 'busy' ? (update.busySlots ?? 0) + 1 : 0,
-  };
+  const next = verdict.yields ? { ...update, heldSlots: (update.heldSlots ?? 0) + 1 } : update;
   await bookAgain(appName, next, Date.now() + 1);
 }
 
