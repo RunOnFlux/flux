@@ -313,6 +313,113 @@ describe('NetworkHealthMonitor', () => {
     }).timeout(10000);
   });
 
+  describe('network loss', () => {
+    const CONFIRM_MS = require('config').fluxapps.networkLossConfirmMs; // eslint-disable-line global-require
+    let lost;
+    let back;
+    // A peer whose connection ends, as FluxPeerManager reports one.
+    const lastPeerGoes = () => monitor.recordDisconnect(Date.now() - 60000, 1006);
+
+    beforeEach(() => {
+      clock.restore();
+      clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      monitor.setNodeConfirmed(() => true);
+      lost = sinon.stub();
+      back = sinon.stub();
+      monitor.onNetworkLost(lost);
+      monitor.onNetworkBack(back);
+    });
+
+    it('is declared lost when the last peer goes and none connects within networkLossConfirmMs', async () => {
+      lastPeerGoes();
+
+      await clock.tickAsync(CONFIRM_MS - 1);
+      sinon.assert.notCalled(lost);
+      await clock.tickAsync(1);
+
+      sinon.assert.calledOnce(lost);
+      expect(monitor.isNetworkLost()).to.equal(true);
+    });
+
+    it('is not lost when a peer connects within networkLossConfirmMs', async () => {
+      lastPeerGoes();
+      await clock.tickAsync(CONFIRM_MS / 2);
+
+      monitor.recordConnect();
+      await clock.tickAsync(CONFIRM_MS);
+
+      sinon.assert.notCalled(lost);
+      sinon.assert.notCalled(back);
+      expect(monitor.isNetworkLost()).to.equal(false);
+    });
+
+    it('is back when a peer connects once it was lost', async () => {
+      lastPeerGoes();
+      await clock.tickAsync(CONFIRM_MS);
+
+      monitor.recordConnect();
+
+      sinon.assert.calledOnce(back);
+      expect(monitor.isNetworkLost()).to.equal(false);
+    });
+
+    it('is suspected when every peer and probe fail', async () => {
+      const ws = createMockWs();
+      ws.ping = sinon.stub(); // no pong
+      manager.add(ws, '44.0.0.1', '16127', { source: 'random' });
+      sinon.stub(networkStateService, 'getRandomSocketAddress').resolves(null);
+
+      const diagnosing = monitor.diagnose(5);
+      await clock.tickAsync(10000);
+      await diagnosing;
+      expect(monitor.getStatus(), 'fixture: diagnosed').to.equal(HEALTH_STATUS.NETWORK_LOSS);
+      await clock.tickAsync(CONFIRM_MS);
+
+      sinon.assert.calledOnce(lost);
+    });
+
+    it('is not suspected while a peer is left', async () => {
+      manager.add(createMockWs(), '44.0.0.2', '16127', { source: 'random' });
+
+      lastPeerGoes();
+      await clock.tickAsync(2 * CONFIRM_MS);
+
+      sinon.assert.notCalled(lost);
+    });
+
+    it('is never suspected for a node fluxd does not confirm, which has no peers by design', async () => {
+      monitor.setNodeConfirmed(() => false);
+
+      lastPeerGoes();
+      await clock.tickAsync(2 * CONFIRM_MS);
+
+      sinon.assert.notCalled(lost);
+    });
+
+    it('is declared lost once for a loss suspected twice', async () => {
+      lastPeerGoes();
+      await clock.tickAsync(CONFIRM_MS / 2);
+      lastPeerGoes();
+
+      await clock.tickAsync(2 * CONFIRM_MS);
+
+      sinon.assert.calledOnce(lost);
+    });
+
+    it('forgets a loss without telling anyone, and judges the next one afresh', async () => {
+      lastPeerGoes();
+      await clock.tickAsync(CONFIRM_MS);
+
+      monitor.forgetLoss();
+      monitor.recordConnect();
+      sinon.assert.notCalled(back);
+
+      lastPeerGoes();
+      await clock.tickAsync(CONFIRM_MS);
+      sinon.assert.calledTwice(lost);
+    });
+  });
+
   describe('diagnose — DEGRADED', () => {
     it('should diagnose DEGRADED when some peers respond', async () => {
       // Peer 1 responds

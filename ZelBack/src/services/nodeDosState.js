@@ -30,6 +30,7 @@ const StickyDosOwner = Object.freeze({
   RESIDENTIAL_DOS: 'residentialDos',
   APP_TAMPERING: 'appTampering',
   PEER_SET_STABILITY: 'peerSetStability',
+  NETWORK_LOSS: 'networkLoss',
   NODEJS_FLOOR: 'nodejsFloor',
   DOCKER_FLOOR: 'dockerFloor',
   MONGODB_FLOOR: 'mongodbFloor',
