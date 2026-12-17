@@ -221,7 +221,7 @@ function settleHeldAppMessage({ message, from }, outcome) {
 }
 
 /**
- * The broadcasts of a sync response that verify. Rejects when any of them
+ * The broadcasts of a sync response that are well formed and verify. Rejects when any of them
  * could not be verified because the database did not answer: the response is
  * then not all recorded, and its peer has not answered.
  * @param {object[]} broadcasts
@@ -231,21 +231,24 @@ function settleHeldAppMessage({ message, from }, outcome) {
 async function batchVerifyBroadcasts(broadcasts, label) {
   if (broadcasts.length === 0) return [];
 
+  // A broadcast not shaped as its type says is not verified: nothing it carries is taken.
+  const shaped = broadcasts.filter((broadcast) => wellFormed(broadcast.data));
+  if (shaped.length < broadcasts.length) log.warn(`${label} - ${broadcasts.length - shaped.length} broadcasts are not well formed`);
+  if (shaped.length === 0) return [];
+
   const { VerifyResult } = fluxCommunicationUtils;
-  const verdicts = await fluxCommunicationUtils.verifyBroadcasts(broadcasts, {
+  const verdicts = await fluxCommunicationUtils.verifyBroadcasts(shaped, {
     verifySignatures: (items) => verifyPool.verify(items),
   });
   const unreadable = verdicts.filter(({ result }) => result === VerifyResult.UNREADABLE).length;
   if (unreadable > 0) throw new Error(`${label} - ${unreadable} broadcasts could not be verified, the database did not answer`);
-  const verified = broadcasts.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
+  const verified = shaped.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
   const refused = Object.entries(fluxCommunicationUtils.countResults(verdicts))
     .filter(([result]) => result !== VerifyResult.OK)
     .map(([result, count]) => `${count} ${result}`);
-  if (refused.length) log.warn(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts, refused: ${refused.join(', ')}`);
-  else log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts`);
-  const taken = verified.filter((broadcast) => wellFormed(broadcast.data));
-  if (taken.length < verified.length) log.warn(`${label} - ${verified.length - taken.length} verified broadcasts are not well formed`);
-  return taken;
+  if (refused.length) log.warn(`${label} - Verified ${verified.length}/${shaped.length} broadcasts, refused: ${refused.join(', ')}`);
+  else log.info(`${label} - Verified ${verified.length}/${shaped.length} broadcasts`);
+  return verified;
 }
 
 async function handleTempSyncResponse(message, peerSocket) {
@@ -1178,8 +1181,9 @@ function noteFetchMiss(peerSocket) {
  * refusal says nothing of that peer: this node's database not answering
  * (UNREADABLE), version 2 before it is in force, a signer the list does not show
  * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), a move the chain
- * has contradicted since it was passed on (MOVE_REFUSED), and a version 2
- * signature that does not verify while this node's fluxd is behind the chain. A
+ * has contradicted since it was passed on (MOVE_REFUSED), a time its node signed
+ * (MISDATED), and a version 2 signature that does not verify while this node's
+ * fluxd is behind the chain. A
  * version 2 certificate names no node key - it is recovered from the signature -
  * so a key the list does not show yet reads as a bad signature; once fluxd is
  * synced its list shows a new key before any node signs under it (runtimeKey
@@ -1190,7 +1194,7 @@ function noteFetchMiss(peerSocket) {
  */
 function chargeable(verifyResult, version) {
   const { VerifyResult } = fluxCommunicationUtils;
-  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MOVE_REFUSED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
+  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MOVE_REFUSED, VerifyResult.MISDATED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
   if (verifyResult === VerifyResult.BAD_SIGNATURE && version === 2) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
   return true;
 }
@@ -1408,6 +1412,27 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GOSSIP_BEFORE_VERIFY, messageHash);
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj, undefined, currentTimeStamp);
 
+  // A refusal that is the relay's fault: it passed on what no listed node signed, or what
+  // no node could have sent.
+  if (verifyResult !== VerifyResult.OK && chargeable(verifyResult, msgObj.version)) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    noteBadMessage(peerSocket, verifyResult);
+    return;
+  }
+  // A broadcast not shaped as its type says is acted on by nothing: every verdict's effects
+  // (a handler, a refused move's hold) read what the shape guarantees. Its node may have
+  // signed it, so the relay is not counted, and every copy is the same data, so its fetch ends.
+  if (!wellFormed(msgObj.data)) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.settled(messageHash);
+    log.warn(`Dropping a malformed ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
+    fluxEventBus.publish('peers:frameDropped', {
+      ip: peerSocket.ip, port: peerSocket.port, type: msgObj.data.type, reason: 'malformed',
+    });
+    return;
+  }
+
   if (verifyResult === VerifyResult.UNREADABLE) {
     // The slot stays claimed while the broadcast waits, so its copies are not
     // verified meanwhile; it is dispatched afresh while it is within its window.
@@ -1438,12 +1463,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
         // It reached the wrong pipeline: the socket routes these to the per-peer queue
         // when they are wanted, so arriving here means nobody asked for it.
         log.warn(`Unsolicited ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
-      } else if (!wellFormed(msgObj.data)) {
-        // Signed, so it says nothing of the peer relaying it.
-        log.warn(`Dropping a malformed ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
-        fluxEventBus.publish('peers:frameDropped', {
-          ip: peerSocket.ip, port: peerSocket.port, type: msgObj.data.type, reason: 'malformed',
-        });
       } else {
         setImmediate(() => {
           // A copy that cannot settle the message lets the next one in once it is handled.
@@ -1478,7 +1497,7 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Its node dated it, and signed the date: the relay passed it on as sent.
     log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${signer}`);
-  } else if (verifyResult === VerifyResult.BAD_SIGNATURE && !chargeable(verifyResult, msgObj.version)) {
+  } else if (verifyResult === VerifyResult.BAD_SIGNATURE) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // This node's fluxd is behind the chain, so its list may not show the key yet.
@@ -1488,10 +1507,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Neither taken nor passed on; the relay may have taken it in good faith.
     log.warn(`Dropping a version 2 ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: version 2 is not in force yet`);
-  } else {
-    releaseSlot();
-    if (claimedSlot) announcementFetch.rejected(messageHash);
-    noteBadMessage(peerSocket, verifyResult);
   }
 }
 

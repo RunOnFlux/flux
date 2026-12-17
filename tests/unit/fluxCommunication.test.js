@@ -1011,7 +1011,7 @@ describe('fluxCommunication tests', () => {
     // a forged copy of any announcement silencing the real one.
     it('gives the slot back when a message does not verify', async () => {
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 1,
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 1, osUptime: 1, staticIp: false,
       };
       verify.resolves(fluxCommunicationUtils.VerifyResult.NODE_NOT_FOUND);
 
@@ -1027,7 +1027,7 @@ describe('fluxCommunication tests', () => {
     it('drops a misdated message without counting it against the peer that relayed it', async () => {
       peerSocket.badMessageTimestamps.length = 0;
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: Date.now() + 600000,
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: Date.now() + 600000, osUptime: 1, staticIp: false,
       };
       verify.resolves(fluxCommunicationUtils.VerifyResult.MISDATED);
 
@@ -1040,7 +1040,7 @@ describe('fluxCommunication tests', () => {
     // A node whose fluxd sees the upgrade active a little sooner passes one on in good faith.
     it('drops a version 2 message before version 2 is in force, without counting it against the peer that relayed it', async () => {
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.6:16127', broadcastedAt: Date.now(),
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.6:16127', broadcastedAt: Date.now(), osUptime: 1, staticIp: false,
       };
       verify.resolves(fluxCommunicationUtils.VerifyResult.VERSION_NOT_IN_FORCE);
 
@@ -1125,7 +1125,7 @@ describe('fluxCommunication tests', () => {
     // verification failing and not the filter having been switched off.
     it('keeps the slot for a message that verifies', async () => {
       const data = {
-        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 2,
+        type: 'fluxapprunning', version: 2, apps: [], ip: '1.2.3.4:16127', broadcastedAt: 2, osUptime: 1, staticIp: false,
       };
 
       await peerManager.messageDispatcher(envelope(data), peerSocket);
@@ -3453,6 +3453,38 @@ describe('fluxCommunication tests', () => {
         expect(dropped()).to.have.length(0);
       });
 
+      it('is dropped before anything acts on its verdict', async () => {
+        await peerManager.messageDispatcher(frame({ type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: { $add: [1, 2] } }), socket);
+        await new Promise((resolve) => { setImmediate(resolve); });
+
+        expect(dropped()).to.have.length(1);
+        sinon.assert.notCalled(expireStub);
+      });
+
+      it('a move with no broadcastedAt is dropped, not held, though the chain refuses it', async () => {
+        fluxCommunicationUtils.verifyFluxBroadcast.resolves(fluxCommunicationUtils.VerifyResult.MOVE_REFUSED);
+        const move = { type: 'fluxipchanged', version: 1, oldIP: '1.2.3.5:16127', newIP: SENDER };
+
+        await peerManager.messageDispatcher(frame(move), socket);
+
+        expect(dropped()).to.have.length(1);
+        expect(handled.getCalls().filter((call) => call.args[0] === 'gossip:moveRefused'), 'the move was refused and held').to.have.length(0);
+        // A copy of a held move is dropped before it is verified.
+        await peerManager.messageDispatcher(frame(move), { ...socket, key: '1.2.3.6:16127', ip: '1.2.3.6' });
+        sinon.assert.calledTwice(fluxCommunicationUtils.verifyFluxBroadcast);
+      });
+
+      it('ends the fetch for it, and keeps no slot for it', async () => {
+        const settled = sinon.spy(announcementFetch, 'settled');
+        const sigterm = { type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: 'soon' };
+
+        await peerManager.messageDispatcher(frame(sigterm), socket);
+
+        expect(dropped()).to.have.length(1);
+        sinon.assert.calledOnceWithExactly(settled, objectHash(sigterm));
+        expect(cacheManager.announcementSeen.has(objectHash(sigterm)), 'a slot held for it').to.equal(false);
+      });
+
       it('drops an app message whose hash is a query before anything reads it', async () => {
         const paid = sinon.stub(tempMessageHold, 'isPaidAndMissing').resolves(false);
         const held = sinon.stub(tempMessageHold, 'hold').resolves(0);
@@ -3488,6 +3520,28 @@ describe('fluxCommunication tests', () => {
       }, PEER_SOCKET);
 
       sinon.assert.notCalled(expireStub);
+    });
+
+    it('verifies no signed event that is not well formed', async () => {
+      const verify = sinon.spy(fluxCommunicationUtils, 'verifyBroadcasts');
+      const malformed = { type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: { $add: [1, 2] } };
+      const wellFormedOne = { type: 'fluxnodesigterm', ip: '1.2.3.9:16127', broadcastedAt: Date.now() };
+
+      await fluxCommunication.handleAppRunningSyncResponse({
+        data: {
+          type: 'fluxapprunningsync',
+          messages: [{
+            type: 'sigterm', ip: SENDER, envelope: { ...envelope, data: malformed }, data: malformed,
+          }, {
+            type: 'sigterm', ip: '1.2.3.9:16127', envelope: { ...envelope, data: wellFormedOne }, data: wellFormedOne,
+          }],
+          done: true,
+        },
+      }, PEER_SOCKET);
+
+      const checked = verify.getCalls().flatMap((call) => call.args[0]).map((broadcast) => broadcast.data?.ip);
+      expect(checked, 'a canary: the well formed one is verified').to.include('1.2.3.9:16127');
+      expect(checked, 'the malformed one is verified').to.not.include(SENDER);
     });
 
     it('takes no eviction of an address that is not text', async () => {
