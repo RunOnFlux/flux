@@ -511,6 +511,8 @@ export function nodeClient(nodeNum) {
         'giveUp:unrunnableImage',
         'residential:decided',
         'residential:staging',
+        // a check of the node's CPUs ended, or was skipped: { state, bad, passes, cpus }
+        'cpuVerify:checked',
         // spawner:noCandidates USED to be published here and was not subscribed:
         // it fires on every pass of a fleet whose apps are all at their instance
         // count, roughly every 240ms per node, and subscribing shrank the

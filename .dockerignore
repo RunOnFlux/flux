@@ -11,3 +11,4 @@ warn.log
 audit
 .claude
 test-infra/flux-upnpd/dist
+test-infra/flux-cpuverifyd/dist

@@ -54,6 +54,8 @@ const primaryRole = require('./primaryRole');
 const cutoffFence = require('./cutoffFence');
 const folderGeneration = require('./folderGeneration');
 const leavingCopy = require('./leavingCopy');
+const containerStartGate = require('../utils/containerStartGate');
+const cpuVerifyService = require('../cpuVerifyService');
 const handbackTurns = require('../utils/handbackTurns');
 const unrunnableSpecifications = require('./unrunnableSpecifications');
 const primaryRoleChanges = require('./primaryRoleChanges');
@@ -3385,12 +3387,14 @@ const GiveUpReason = Object.freeze({
   MISPLACED: 'MISPLACED',
   OUTGROWN: 'OUTGROWN',
   UNSUITED: 'UNSUITED',
+  BAD_CPU: 'BAD_CPU',
 });
 
 // The reasons an app is handed back to the network in turn, one holder per
 // refill, rather than trimmed as a surplus.
 const HANDED_BACK = new Set([
   GiveUpReason.EVACUATION, GiveUpReason.MISPLACED, GiveUpReason.OUTGROWN, GiveUpReason.UNSUITED,
+  GiveUpReason.BAD_CPU,
 ]);
 
 const UnrunnableImage = Object.freeze({
@@ -3420,7 +3424,8 @@ async function unrunnableImageNow(appName, unrunnable) {
 /**
  * Whether this node should give up an app, and why.
  *
- * Five reasons, one answer. SURPLUS: the app runs on more nodes than it needs
+ * Six reasons, one answer. BAD_CPU: this machine's CPU returns wrong results, so
+ * nothing runs here, and one other copy stays (cpuVerifyService). SURPLUS: the app runs on more nodes than it needs
  * and this node holds the junior instance. EVACUATION: the node is shedding what
  * it holds because it is no longer fit to serve, and this app's turn has come.
  * MISPLACED: the published location table places this node outside the app's
@@ -3453,6 +3458,7 @@ async function unrunnableImageNow(appName, unrunnable) {
  * @param {function(string): Promise<{staying: string[], needed: number}>} [deps.leaveByCount]
  *   Marks this node leaving the app for a reason and counts the other copies
  *   that stay; given for an app whose misplaced holders leave by the count.
+ * @param {boolean} [deps.badCpu] Whether this node's CPU returns wrong results.
  * @param {string|null} [deps.outgrown] Why this node cannot hold the app at its
  *   registered specification, otherwise null.
  * @param {string|null} [deps.unsuited] Why this node is not the kind of node the
@@ -3464,6 +3470,18 @@ async function reasonToGiveUpApp(installedApp, runningAppList, localSocketAddr, 
   // eslint-disable-next-line global-require
   const residentialNodeDosService = require('../residentialNodeDosService');
   const minInstances = installedApp.instances || config.fluxapps.minimumInstances;
+
+  // No turn and no instance count: this copy runs nothing, so the app loses none by
+  // its leaving. What it must not be is the only copy.
+  if (deps.badCpu) {
+    const { staying, needed } = await deps.leaveByCount(GiveUpReason.BAD_CPU);
+    const detail = `this machine's CPU returns wrong results; ${staying.length} other copies stay, ${needed} needed`;
+    return staying.length >= needed
+      ? { giveUp: true, reason: GiveUpReason.BAD_CPU, detail }
+      : {
+        giveUp: false, reason: GiveUpReason.BAD_CPU, code: 'AWAITING_STAYING_COPIES', detail,
+      };
+  }
 
   // A surplus this node declined to act on, carried out of the block so the
   // decision can be reported without returning here - a node that is also
@@ -3761,6 +3779,7 @@ async function checkAndRemoveApplicationInstance({
     }
     unrunnableSpecifications.keepOnly(heldNames);
     const evacuating = residentialNodeDosService.isEvacuating();
+    const badCpu = cpuVerifyService.isBad();
     // The GLOBAL spec, the same authority the safety gate reads: an owner's
     // geolocation change this node has not yet reinstalled from must not move
     // the app on the strength of the spec it is about to replace. Only the
@@ -3817,18 +3836,19 @@ async function checkAndRemoveApplicationInstance({
       };
     };
     const readPlacement = async (appName) => {
+      let rule = null;
       try {
         const spec = await registeredSpecification(appName);
         if (!spec) return {
           misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
         };
-        const geo = await hwRequirements.appGeolocationVerdict(spec);
-        const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
         // What a copy leaving the app counts, read from its registered
         // specification; an app whose specification this node cannot read
         // moves nothing. A node that does not run ArcaneOS never decrypts: an
         // app registered as enterprise is handed back (readUnfit).
-        const rule = decryptable(spec) ? await placementRule.placementRuleOf(spec) : null;
+        rule = decryptable(spec) ? await placementRule.placementRuleOf(spec) : null;
+        const geo = await hwRequirements.appGeolocationVerdict(spec);
+        const onTable = geo.verdict === hwRequirements.GeoVerdict.FAIL && geo.source === hwRequirements.GeoSource.TABLE;
         return {
           spec: rule?.readable ?? spec,
           rule,
@@ -3838,8 +3858,9 @@ async function checkAndRemoveApplicationInstance({
         };
       } catch (error) {
         log.warn(`Give-up-an-app pass: geolocation of ${appName} unreadable: ${error.message}`);
+        // Where the app belongs is unknown; what its copies are is not.
         return {
-          misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
+          spec: rule?.readable, misplaced: null, outgrown: null, unsuited: null, unrunnable: null, unread: true, rule: null,
         };
       }
     };
@@ -3862,7 +3883,13 @@ async function checkAndRemoveApplicationInstance({
       const {
         spec, rule, misplaced, outgrown, unsuited, unrunnable, unread,
       } = await placementOf(installedApp.name);
-      const leaving = evacuating || misplaced !== null || outgrown !== null || unsuited !== null;
+      // An app whose specification cannot be read has no copies that can be counted.
+      if (badCpu && !spec) {
+        log.info(`${installedApp.name} not handed back yet: its specification could not be read, so its other copies could not be counted`);
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+      const leaving = !badCpu && (evacuating || misplaced !== null || outgrown !== null || unsuited !== null);
       if (leaving && own === null) {
         // eslint-disable-next-line no-await-in-loop
         const [collateral, key] = await Promise.all([
@@ -3900,8 +3927,9 @@ async function checkAndRemoveApplicationInstance({
       const leaveByCount = async (reason) => {
         await appsRuntimeState.setLeaving(installedApp.name, reason);
         const keeps = geolocationMode.keepsCount(mode);
-        const counted = await stayingCopies.stayingCopies(spec, localSocketAddr, { shuttingDownDevices, inRegion: !keeps });
-        const needed = keeps || reason === GiveUpReason.SURPLUS ? minInstances : 1;
+        const anywhere = keeps || reason === GiveUpReason.BAD_CPU;
+        const counted = await stayingCopies.stayingCopies(spec, localSocketAddr, { shuttingDownDevices, inRegion: !anywhere });
+        const needed = reason !== GiveUpReason.BAD_CPU && (keeps || reason === GiveUpReason.SURPLUS) ? minInstances : 1;
         fluxEventBus.publish('giveUp:counted', {
           appName: installedApp.name, reason, mode, needed, staying: counted.staying, passedOver: counted.reasons,
         });
@@ -3922,7 +3950,8 @@ async function checkAndRemoveApplicationInstance({
         misplaced,
         outgrown,
         unsuited,
-        leaveByCount: misplacedByCount ? leaveByCount : null,
+        badCpu,
+        leaveByCount: badCpu || misplacedByCount ? leaveByCount : null,
       });
       // Every pass reports what it decided about every app it holds. Without
       // this the pass is invisible: it logs nothing at all when it has nothing
@@ -3940,7 +3969,8 @@ async function checkAndRemoveApplicationInstance({
       // once the node holds the app again, which a placement it could not read does
       // not show. A copy leaving by the count holds its mark only while it leaves
       // (leaveByCount). A removal the mark does not cover is not made.
-      const byCount = misplacedByCount && decision.reason === GiveUpReason.MISPLACED;
+      const byCount = decision.reason === GiveUpReason.BAD_CPU
+        || (misplacedByCount && decision.reason === GiveUpReason.MISPLACED);
       const wantsToLeave = (HANDED_BACK.has(decision.reason) && !(byCount && !decision.giveUp))
         || (decision.reason === GiveUpReason.SURPLUS && decision.giveUp);
       try {
@@ -4035,6 +4065,7 @@ async function checkAndRemoveApplicationInstance({
           isComponentRunningLocally,
           shuttingDownDevices,
           handedBack,
+          runsNothing: decision.reason === GiveUpReason.BAD_CPU,
         });
         const reportSafety = (verdict) => fluxEventBus.publish('giveUp:safety', {
           appName: installedApp.name,
@@ -4169,7 +4200,13 @@ async function checkAndRemoveApplicationInstance({
         // eslint-disable-next-line no-continue
         continue;
       }
-      if (handed === ACTED) return;
+      if (handed === ACTED && decision.reason !== GiveUpReason.BAD_CPU) return;
+      // Nothing runs on this node, so no app waits for another's replacement: each
+      // that may leave does so in this pass.
+      if (attempted) {
+        leavingCopy.giveBack(attempted);
+        attempted = null;
+      }
     }
   } catch (error) {
     log.error(error);
@@ -5291,6 +5328,27 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
         // eslint-disable-next-line no-await-in-loop
         await folderGeneration.generationPass(installedApp.name, members, await fluxNetworkHelper.getLocalSocketAddress())
           .catch((error) => log.warn(`masterSlaveApps: ${installedApp.name}: its folders' generation could not be kept: ${error.message}`));
+        // A node that starts no app is no candidate. What it wrote as the primary is
+        // kept for the holder that takes the app over once this node gives it up.
+        if (containerStartGate.refusedBecause()) {
+          fluxEventBus.count('masterSlave:decision', identifier, 'startsRefused');
+          // eslint-disable-next-line no-restricted-syntax
+          for (const member of members.filter((each) => each.free)) {
+            // eslint-disable-next-line no-await-in-loop
+            await primaryRole.holdAsStandby(member.identifier, member.appId, {
+              // eslint-disable-next-line no-loop-func
+              othersHold: async () => componentStateOnOtherHolders(
+                (name) => registryManagerModule.appLocation(name),
+                await fluxNetworkHelper.getLocalSocketAddress(),
+                {
+                  appIds: members.map((each) => each.appId), identifier, appName: installedApp.name, liveness, logPrefix: 'masterSlaveApps',
+                },
+              ),
+            });
+          }
+          // eslint-disable-next-line no-continue
+          continue;
+        }
         // A take-over this node began, opening a generation the other holders joined,
         // goes on until it starts, whatever the old primary does meanwhile: the old
         // primary is outside the generation, and is put outside once it answers.

@@ -978,6 +978,29 @@ describe('advancedWorkflows tests', () => {
       expect(serviceHelperStub.called).to.equal(false);
     });
 
+    it('asks FDM nothing while this node refuses starts, and keeps its copy without running it', async () => {
+      const containerStartGate = require('../../ZelBack/src/services/utils/containerStartGate');
+      const primaryRole = require('../../ZelBack/src/services/appLifecycle/primaryRole');
+      const holdAsStandby = sinon.stub(primaryRole, 'holdAsStandby').resolves();
+      const installedApps = sinon.stub().resolves({
+        status: 'success',
+        data: [{ name: 'testapp', version: 3, containerData: 'g:/data' }],
+      });
+      serviceHelperStub.resolves(fdmNoPrimary());
+      containerStartGate.refuse('this machine\'s CPU returned wrong results');
+      try {
+        await advancedWorkflows.masterSlaveApps(globalState, installedApps, https);
+      } finally {
+        containerStartGate.refuse(null);
+      }
+
+      expect(serviceHelperStub.called).to.equal(false);
+      sinon.assert.calledOnce(holdAsStandby);
+      const [identifier, , options] = holdAsStandby.firstCall.args;
+      expect(identifier).to.equal('testapp');
+      expect(options.othersHold).to.be.a('function');
+    });
+
     it('hands the fence a way to ask the app\'s other holders', async () => {
       const installedApps = sinon.stub().resolves({
         status: 'success',
@@ -9531,6 +9554,111 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
       expect(decision.reason).to.equal(advancedWorkflows.GiveUpReason.NONE);
       sinon.assert.notCalled(probe);
+    });
+  });
+
+  describe('a node whose CPU returns wrong results', () => {
+    const cpuVerifyService = require('../../ZelBack/src/services/cpuVerifyService');
+    const leaving = require('../../ZelBack/src/services/appLifecycle/leavingCopy');
+    const stays = (...addresses) => stayingCopies.stayingCopies.resolves({ staying: addresses, considered: addresses.length, reasons: {} });
+    const removed = () => appUninstaller.removeAppLocally.args.map(([name]) => name);
+
+    beforeEach(() => {
+      sinon.stub(cpuVerifyService, 'isBad').returns(true);
+      sinon.stub(registryManager, 'shuttingDownNodes').resolves([]);
+      sinon.stub(leaving, 'giveBack');
+      sinon.stub(leaving, 'removed');
+      // two of three: short, and this copy runs nothing
+      registryManager.appLocation.resolves(locations('5.6.7.8:16127', LOCAL));
+      dbHelper.findInDatabase.resolves(installed('appone', 'apptwo'));
+    });
+
+    it('gives up every app another copy of stays, in one pass, whatever the count and the turn', async () => {
+      stays('5.6.7.8:16127');
+      residentialNodeDosService.mayEvacuateApp.returns({ ok: false, code: 'AWAITING_TURN', reason: 'not its turn' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['appone', 'apptwo']);
+      expect(evacuationSafety.canSafelyRemoveApp.firstCall.args[1].runsNothing).to.equal(true);
+      expect(stayingCopies.stayingCopies.firstCall.args[2].inRegion, 'a copy anywhere counts').to.equal(false);
+      sinon.assert.calledWith(appsRuntimeState.setLeaving, 'appone', 'BAD_CPU');
+      sinon.assert.callOrder(appsRuntimeState.setLeaving, stayingCopies.stayingCopies);
+    });
+
+    it('needs one other copy of an app that moves by its full count too', async () => {
+      stays('5.6.7.8:16127');
+      const hw = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+      sinon.stub(hw, 'appGeolocationVerdict').resolves({ verdict: hw.GeoVerdict.PASS, source: hw.GeoSource.TABLE });
+      registryManager.getApplicationGlobalSpecifications.resolves({
+        name: 'a',
+        version: 8,
+        instances: 3,
+        description: 'a game geolocationMode:keep',
+        geolocation: ['acEU_GB'],
+        compose: [{ name: 'server', containerData: 'g:/data' }],
+      });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['appone', 'apptwo']);
+    });
+
+    it('keeps the only copy, and takes its leaving mark back', async () => {
+      stays();
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal([]);
+      // the last word on the mark: left standing, no other holder would count this copy
+      ['appone', 'apptwo'].forEach((name) => {
+        const marks = [...appsRuntimeState.setLeaving.getCalls(), ...appsRuntimeState.clearLeaving.getCalls()].filter((call) => call.args[0] === name);
+        expect(marks.sort((a, b) => a.callId - b.callId).pop().proxy, name).to.equal(appsRuntimeState.clearLeaving);
+      });
+    });
+
+    it('gives an app up though it cannot read where the app belongs', async () => {
+      stays('5.6.7.8:16127');
+      const hw = require('../../ZelBack/src/services/appRequirements/hwRequirements');
+      sinon.stub(hw, 'appGeolocationVerdict').rejects(new Error('location table unreadable'));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['appone', 'apptwo']);
+    });
+
+    it('keeps an app whose specification it cannot read, and goes on to the next', async () => {
+      stays('5.6.7.8:16127');
+      registryManager.getApplicationGlobalSpecifications.withArgs('appone').resolves(null);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['apptwo']);
+    });
+
+    it('gives back a copy it could not prove before it goes on to the next app', async () => {
+      stays('5.6.7.8:16127');
+      const stop = [{ identifier: 'web_appone', folderId: 'fluxweb_appone', unsyncedSubdirs: [] }];
+      evacuationSafety.canSafelyRemoveApp.onFirstCall().resolves({
+        safe: false, code: 'STOP_REQUIRED', reason: 'stop first', stop,
+      });
+      sinon.stub(leaving, 'stopAndProve').resolves({ proven: false, code: 'COPY_NOT_HELD', reason: 'no peer held it' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.calledOnceWithExactly(leaving.giveBack, stop);
+      expect(removed()).to.deep.equal(['apptwo']);
+    });
+
+    it('leaves the pass as it was on a node whose CPU is good: one app, and by its turn', async () => {
+      cpuVerifyService.isBad.returns(false);
+      stays('5.6.7.8:16127');
+      residentialNodeDosService.isEvacuating.returns(true);
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      expect(removed()).to.deep.equal(['appone']);
+      expect(evacuationSafety.canSafelyRemoveApp.firstCall.args[1].runsNothing).to.equal(false);
     });
   });
 

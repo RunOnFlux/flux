@@ -304,6 +304,7 @@ describe('route wiring', () => {
       '/apps/registrystatus',
       '/flux/uplink',
       '/flux/kernel',
+      '/flux/cpu',
       '/flux/health',
     ];
 

@@ -434,6 +434,19 @@ describe('appInstaller tests', () => {
         expect(said).to.include('Starting component web of Flux App myapp...');
       });
 
+      it('creates a component and starts nothing while this node refuses starts, and says so', async () => {
+        const containerStartGate = require('../../ZelBack/src/services/utils/containerStartGate');
+        containerStartGate.refuse('this machine\'s CPU returned wrong results');
+        try {
+          const { started, said } = await install('s:/data', { start: true });
+          expect(started).to.equal(false);
+          expect(said).to.include('component web of Flux App myapp is created and not started here: this node starts no app until its own check passes');
+          sinon.assert.notCalled(baseStubs['../dockerService'].appDockerStart);
+        } finally {
+          containerStartGate.refuse(null);
+        }
+      });
+
       it('leaves a g: component to the primary election, and says so', async () => {
         const { started, said } = await install('g:/data', { start: true });
         expect(started).to.equal(false);
@@ -2024,6 +2037,19 @@ describe('appInstaller tests', () => {
         expect(started).to.equal(true);
         expect(said).to.include('Starting Flux App testapp...');
         sinon.assert.calledOnceWithExactly(dockerService.appDockerStart, 'testapp');
+      });
+
+      it('creates a container and starts nothing while this node refuses starts, and says so', async () => {
+        const containerStartGate = require('../../ZelBack/src/services/utils/containerStartGate');
+        containerStartGate.refuse('this machine\'s CPU returned wrong results');
+        try {
+          const { started, said, dockerService } = await install('/config');
+          expect(started).to.equal(false);
+          expect(said).to.include('created and not started here: this node starts no app until its own check passes');
+          sinon.assert.notCalled(dockerService.appDockerStart);
+        } finally {
+          containerStartGate.refuse(null);
+        }
       });
 
       it('leaves a g: container to the primary election, and says so', async () => {
