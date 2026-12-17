@@ -98,6 +98,11 @@
  * deterministically produce a clean exit 0 or any non-zero code on demand.
  * Static + freestanding: it runs in an otherwise-empty rootfs (no libc loader,
  * no shell), exactly like the /bin/pause fixture.
+ *
+ * `test-app healthcheck` is the image's health check (registry-helper.pushTestApp's
+ * `healthcheck`): it exits 0 once HEALTHY_MARKER exists, 1 until then.
+ *   HEALTHY_AFTER_MS  write HEALTHY_MARKER this many milliseconds after the start
+ *                     (0: at once); unset, the app never reports healthy
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -177,8 +182,32 @@ static int write_probe(const char *list)
     return failed;
 }
 
-int main(void)
+#define HEALTHY_MARKER "/healthy"
+
+/* Writes HEALTHY_MARKER after `ms`, from a child, so the main loop is untouched. */
+static void healthy_after(long ms)
 {
+    if (fork() != 0)
+        return;
+    struct timespec wait_for;
+    wait_for.tv_sec = (time_t)(ms / 1000);
+    wait_for.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&wait_for, NULL);
+    int fd = open(HEALTHY_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0)
+        close(fd);
+    _exit(0);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "healthcheck") == 0)
+        return access(HEALTHY_MARKER, F_OK) == 0 ? 0 : 1;
+
+    const char *healthy = getenv("HEALTHY_AFTER_MS");
+    if (healthy)
+        healthy_after(atol(healthy));
+
     const char *probe = getenv("WRITE_PROBE");
     if (probe && write_probe(probe) > 0)
         return WRITE_PROBE_EXIT_CODE;

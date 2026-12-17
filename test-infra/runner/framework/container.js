@@ -289,6 +289,16 @@ function appContainerName(appName, componentName) {
   return `flux${componentName ?? appName}_${appName}`;
 }
 
+// A component's Docker health: 'healthy', 'starting' or 'unhealthy' while it runs with a
+// HEALTHCHECK, 'none' while it runs without one, 'down' when it is not running.
+export async function appContainerHealth(container, appName, componentName) {
+  const r = await execInContainer(container,
+    `docker inspect -f '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${appContainerName(appName, componentName)}`);
+  if (r.exitCode !== 0) return 'down';
+  const [running, health] = r.output.trim().split(' ');
+  return running === 'true' ? health : 'down';
+}
+
 // graceful stop -> the container exits 0 and stays present (not removed). Use to
 // exercise restart-on-clean-exit, as opposed to killAppContainer (docker rm -f,
 // which removes it -> the missing-container/recreate path).
