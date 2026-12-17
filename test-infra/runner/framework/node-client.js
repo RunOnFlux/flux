@@ -206,6 +206,10 @@ export function nodeClient(nodeNum) {
         'stream:gap',
         'boot:settled',
         'boot:deadline',
+        // boot's deadline passed with no peer: its apps are left to their lapse
+        'boot:awaitingPeers',
+        // the local database: lost, lost for its whole window (every app stopped), back
+        'database:lost', 'database:lossConfirmed', 'database:back',
         // an app boot could not confirm this node still holds, held stopped; and the
         // answer once its location record could be read
         'boot:appUnconfirmed',

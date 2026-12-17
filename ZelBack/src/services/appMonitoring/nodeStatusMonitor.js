@@ -138,6 +138,21 @@ async function stopApp(name, containers) {
 }
 
 /**
+ * Stops every app this node holds on disk, through docker, reading nothing from the
+ * database: for a node whose database cannot be read. The apps stay installed; boot
+ * decides them once the database answers.
+ * @returns {Promise<string[]>} The apps asked to stop.
+ */
+async function stopAppsOnDisk() {
+  const read = await withinDeadline(appKill.readContainers(), STOP_WINDOW_MS);
+  const containers = Array.isArray(read) ? read : null;
+  const names = await appKill.appsOnDisk(containers);
+  log.warn(`monitorNodeStatus - stopping ${names.length} applications through docker`);
+  await withinDeadline(Promise.allSettled(names.map((name) => stopApp(name, containers))), STOP_WINDOW_MS);
+  return names;
+}
+
+/**
  * Remove every app from a node whose host is stalled, and make sure none can
  * run again before the network is told.
  *
@@ -322,5 +337,6 @@ module.exports = {
   monitorNodeStatus,
   removeWithinDeadline,
   unloadForHostStall,
+  stopAppsOnDisk,
   STILL_REMOVING,
 };

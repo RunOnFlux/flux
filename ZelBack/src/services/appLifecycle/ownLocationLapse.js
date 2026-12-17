@@ -191,7 +191,8 @@ function announced(broadcastedAt, names) {
 }
 
 /**
- * Boot has handed this node's apps to their lapses: a lapse due acts from now.
+ * Boot has handed this node's apps to their lapses - it has decided them, or is
+ * waiting for peers with none - and a lapse due acts from now.
  * @returns {void}
  */
 function bootDecided() {

@@ -144,6 +144,9 @@ async function connectMongoDb(url, settings = {}) {
     // it fails after two; a write is not, and its outcome is then unknown.
     socketTimeoutMS: config.database.callTimeoutMs,
     waitQueueTimeoutMS: config.database.callTimeoutMs,
+    // Every command's outcome is an event: databaseHealthService reads a command
+    // answered as the database back.
+    monitorCommands: true,
     ...settings,
   };
   const client = await MongoClient.connect(connectUrl, mongoSettings);
