@@ -33,6 +33,7 @@ describe('verificationHelper tests', () => {
       [Privilege.NODE_OPERATOR_OR_FLUX_TEAM, 'verifyNodeOperatorOrFluxTeamSession', false],
       [Privilege.APP_OWNER, 'verifyAppOwnerSession', true],
       [Privilege.APP_OWNER_OR_FLUX_TEAM, 'verifyAppOwnerOrFluxTeamSession', true],
+      [Privilege.INSTALLED_APP_OWNER, 'verifyInstalledAppOwnerSession', true],
     ];
 
     table.forEach(([privilege, verifier, scoped]) => {

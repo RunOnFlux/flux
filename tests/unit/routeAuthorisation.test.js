@@ -275,7 +275,7 @@ const POLICY = {
   'GET /apps/appstats/:appname?': 'appownerorfluxteam app=appname scope=view',
   'GET /apps/appmonitor/:appname?/:range?': 'appownerorfluxteam app=appname scope=view',
   'GET /apps/appchanges/:appname?': 'appownerorfluxteam app=appname scope=view',
-  'POST /apps/appexec': 'appownerorfluxteam app=appname scope=console +approval',
+  'POST /apps/appexec': 'installedappowner app=appname scope=console',
   'GET /apps/appremove/:appname?/:force?/:global?': 'appownerorfluxteam app=appname scope=control +approval',
   'GET /apps/installapplocally/:appname?': 'fluxteam +approval',
   'GET /apps/testappinstall/:appname?': 'fluxteam|user signs=appname',

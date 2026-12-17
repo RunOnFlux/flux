@@ -294,7 +294,7 @@ describe('who may raise a socket event', () => {
 
     await Promise.all(socket.fire('exec', null, 'fluxcomp_myapp'));
 
-    sinon.assert.calledOnceWithExactly(verify, Privilege.APP_OWNER_OR_FLUX_TEAM, caller, { appName: 'myapp' });
+    sinon.assert.calledOnceWithExactly(verify, Privilege.INSTALLED_APP_OWNER, caller, { appName: 'myapp' });
   });
 
   it('refuses a caller the event does not admit, naming the app, without running the handler', async () => {

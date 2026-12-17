@@ -21,7 +21,8 @@ const SOCKET_EVENTS = Object.freeze({
     unsubscribe: Object.freeze({ privilege: PUBLIC }),
   }),
   terminal: Object.freeze({
-    exec: Object.freeze({ privilege: Privilege.APP_OWNER_OR_FLUX_TEAM, app: 1 }),
+    // A shell inside an app's container: its owner's, or a console delegate's, never the flux team's.
+    exec: Object.freeze({ privilege: Privilege.INSTALLED_APP_OWNER, app: 1 }),
     cmd: Object.freeze({ privilege: PUBLIC }),
     resize: Object.freeze({ privilege: PUBLIC }),
   }),

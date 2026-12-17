@@ -24,6 +24,7 @@ const DISPATCH = Object.freeze({
   [Privilege.NODE_OPERATOR_OR_FLUX_TEAM]: (auth) => verificationHelperUtils.verifyNodeOperatorOrFluxTeamSession(auth),
   [Privilege.APP_OWNER]: (auth, appName) => verificationHelperUtils.verifyAppOwnerSession(auth, appName),
   [Privilege.APP_OWNER_OR_FLUX_TEAM]: (auth, appName) => verificationHelperUtils.verifyAppOwnerOrFluxTeamSession(auth, appName),
+  [Privilege.INSTALLED_APP_OWNER]: (auth, appName) => verificationHelperUtils.verifyInstalledAppOwnerSession(auth, appName),
   [Privilege.FLUX_NODE]: (auth) => isNodeCaller(auth),
 });
 
