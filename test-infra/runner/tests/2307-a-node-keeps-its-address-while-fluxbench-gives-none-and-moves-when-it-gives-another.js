@@ -25,7 +25,7 @@ import {
 } from '../framework/daemon-control.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { dbClient } from '../framework/db-client.js';
-import { assertNoEvent, waitFor } from '../framework/wait.js';
+import { waitFor, waitHolding } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -59,11 +59,15 @@ describe('a node whose FluxBench gives no address', function () {
 
   it('keeps its address and stays in service, asking FluxBench again', async function () {
     this.timeout(SILENT_MS + 60000);
-    const mark = subject().getLastEventId();
+    const { address } = await subject().getTestState('ownAddress');
     await clearJournal();
     await setBenchmarkUnresolved(nodeIp);
 
-    await assertNoEvent(subject(), 'ownAddress:lost', () => true, SILENT_MS, { afterId: mark });
+    const silentFrom = Date.now();
+    await waitHolding(async () => {
+      expect((await subject().getTestState('ownAddress')).address, 'the node\'s address').to.equal(address);
+      return Date.now() - silentFrom >= SILENT_MS;
+    }, { timeout: SILENT_MS + 30000, interval: 2000, label: 'FluxBench silent past the address cache' });
 
     expect(await benchmarkAsks(), 'canary: FluxBench asked while silent').to.be.above(0);
     expect((await dosOf(subject())).dosMessage, 'held out of service').to.equal(null);

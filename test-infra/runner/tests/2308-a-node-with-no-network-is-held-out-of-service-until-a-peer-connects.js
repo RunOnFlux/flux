@@ -64,6 +64,7 @@ describe('a node with no network', function () {
     this.timeout(PEERS_GONE_MS + CONFIRM_MS + 60000);
     await untilPeered();
     const mark = subject().getLastEventId();
+    const { address } = await subject().getTestState('ownAddress');
 
     await env.isolate(SUBJECT);
     await untilAlone();
@@ -72,7 +73,7 @@ describe('a node with no network', function () {
 
     expect(Date.now() - aloneAt, 'held before networkLossConfirmMs had passed').to.be.at.least(CONFIRM_MS - 2000);
     expect((await dosOf(subject())).dosMessage ?? '', 'why the node is out of service').to.contain('Network lost');
-    expect(subject().getEventBuffer().filter((e) => e.id > mark && e.event === 'ownAddress:lost'), 'the node dropped its address').to.deep.equal([]);
+    expect((await subject().getTestState('ownAddress')).address, 'the node\'s address').to.equal(address);
   });
 
   it('is released as soon as a peer connects once its network is back', async function () {
