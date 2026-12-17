@@ -88,10 +88,41 @@ describe('session revocations', () => {
         const signed = delegationRevocation();
         const { fields } = parseLine(signed.line, DELEGATION_REVOKE_LINE);
         await sessionRevocations.recordRevocation(signed);
+        await new Promise((resolve) => { setImmediate(resolve); });
         sinon.assert.calledOnceWithExactly(revoked, owner.address, fields.id, fields.issued);
         sessionStores.recordDelegationRevocation.resolves(false);
         await sessionRevocations.recordRevocation(signed);
         sinon.assert.calledOnce(revoked);
+      } finally {
+        sessionRevocations.setOnDelegationRevoked(null);
+      }
+    });
+
+    it('answers recorded, so the revocation is relayed, before what a revoked delegation changes here has finished', async () => {
+      let finish;
+      const revoked = sinon.stub().returns(new Promise((resolve) => { finish = resolve; }));
+      sessionRevocations.setOnDelegationRevoked(revoked);
+      let timer;
+      try {
+        const answer = await Promise.race([
+          sessionRevocations.recordRevocation(delegationRevocation()),
+          new Promise((resolve) => { timer = setTimeout(() => resolve('waited'), 1000); }),
+        ]);
+        expect(answer).to.deep.equal({ outcome: 'recorded' });
+        await new Promise((resolve) => { setImmediate(resolve); });
+        sinon.assert.calledOnce(revoked);
+      } finally {
+        clearTimeout(timer);
+        finish?.();
+        sessionRevocations.setOnDelegationRevoked(null);
+      }
+    });
+
+    it('records a delegation revocation whose changes here fail', async () => {
+      sessionRevocations.setOnDelegationRevoked(sinon.stub().rejects(new Error('database gone')));
+      try {
+        expect(await sessionRevocations.recordRevocation(delegationRevocation())).to.deep.equal({ outcome: 'recorded' });
+        await new Promise((resolve) => { setImmediate(resolve); });
       } finally {
         sessionRevocations.setOnDelegationRevoked(null);
       }
