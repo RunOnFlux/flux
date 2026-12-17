@@ -3268,12 +3268,17 @@ let stopHealthEvents = null;
 
 /**
  * Whether asking a peer if it can reach this node can be answered yet: the node
- * is confirmed and listed at its current address - a peer refuses any other -
- * and what the peer tests on it is known. On a network of few nodes the question
- * waits for six hours of uptime.
+ * has a peer - with none, its network is what fails, and the ask would count that
+ * against reaching it - is confirmed and listed at its current address - a peer
+ * refuses any other - and what the peer tests on it is known. On a network of few
+ * nodes the question waits for six hours of uptime.
  * @returns {Promise<boolean>}
  */
 async function availabilityCanBeAnswered() {
+  if (peerManager.getNumberOfPeers() === 0) {
+    fluxEventBus.count('availability:refused', 'noPeer');
+    return false;
+  }
   if (!syncthingListenerKnown || !networkStateService.isReady()) return false;
   const localSocketAddr = await getLocalSocketAddress();
   if (!localSocketAddr) return false;

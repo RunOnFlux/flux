@@ -12,6 +12,7 @@ const dockerService = require('../../ZelBack/src/services/dockerService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const nodeHealthService = require('../../ZelBack/src/services/nodeHealthService');
+const { networkHealthMonitor } = require('../../ZelBack/src/services/utils/NetworkHealthMonitor');
 // The real nodeDosState, which nodeHealthService listens to.
 const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const apicache = require('apicache');
@@ -412,6 +413,26 @@ describe('nodeHealthService tests', () => {
       }
     });
 
+    it('refuses a node whose network is lost, as the network check, before DOS is read', async () => {
+      healthyHardware();
+      sinon.stub(networkHealthMonitor, 'isNetworkLost').returns(true);
+
+      const fitness = await nodeHealthService.checkNodeFitness();
+
+      expect(fitness.ok).to.equal(false);
+      expect(fitness.failed).to.equal('network');
+      expect(fitness.error.message).to.match(/^Network lost/);
+      sinon.assert.notCalled(getDOSStateStub);
+    });
+
+    it('reports the network as ok while it is not lost', async () => {
+      healthyHardware();
+
+      const fitness = await nodeHealthService.checkNodeFitness();
+
+      expect(fitness.checks.network).to.equal('ok');
+    });
+
     it('checkNodeFitness returns ok with the checks when the node is fit', async () => {
       healthyHardware();
 
@@ -535,7 +556,7 @@ describe('nodeHealthService tests', () => {
         sinon.assert.calledOnceWithExactly(res.json, {
           status: 'success',
           data: {
-            db: 'ok', syncthing: 'ok', docker: 'ok', daemon: 'degraded', udp: 'unmeasured', hardware: 'unmeasured', dos: 'ok', appsDos: 'ok',
+            db: 'ok', syncthing: 'ok', docker: 'ok', daemon: 'degraded', udp: 'unmeasured', hardware: 'unmeasured', network: 'ok', dos: 'ok', appsDos: 'ok',
           },
         });
       });

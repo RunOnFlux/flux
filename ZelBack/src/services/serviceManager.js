@@ -48,6 +48,7 @@ const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
 const bootDeadline = require('./utils/bootDeadline');
+const ownLocationLapse = require('./appLifecycle/ownLocationLapse');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
@@ -85,7 +86,6 @@ const cloudUIUpdateService = require('./cloudUIUpdateService');
 const appTamperingBlocklistService = require('./appTamperingBlocklistService');
 const residentialNodeDosService = require('./residentialNodeDosService');
 const peerSetStabilityService = require('./peerSetStabilityService');
-const networkLossService = require('./networkLossService');
 const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const dosRecurrenceService = require('./dosRecurrenceService');
 const outboundPathService = require('./outboundPathService');
@@ -577,14 +577,11 @@ async function startFluxFunctions() {
       isAboveThreshold: () => peerManager.isAboveThreshold(),
     });
 
-    // A node with no network is held out of service until a peer connects, or
-    // until fluxd reports it expired. Only a node fluxd confirms can lose its network.
+    // Only a node fluxd confirms can lose its network: one that stops being
+    // confirmed has no peers by design, and its loss is forgotten.
     networkHealthMonitor.setNodeConfirmed(() => nodeConfirmationService.isConfirmed());
-    networkLossService.start({
-      onNetworkLost: (cb) => networkHealthMonitor.onNetworkLost(cb),
-      onNetworkBack: (cb) => networkHealthMonitor.onNetworkBack(cb),
-      onNodeExpired: nodeConfirmationService.onNodeExpired,
-      forgetLoss: () => networkHealthMonitor.forgetLoss(),
+    nodeConfirmationService.onConfirmationChange((confirmed) => {
+      if (!confirmed) networkHealthMonitor.forgetLoss();
     });
 
     // Whether this node's calls to other nodes reach them. Started beside the
@@ -654,6 +651,8 @@ async function startFluxFunctions() {
     policyStore.start().catch((err) => log.error(`policyStore start error: ${err.message}`));
     nodeConfirmationService.onMessageCapabilityChange((capable) => orchestrator.onMessageCapabilityChange(capable));
     peerNotification.initialize();
+    // Removes the apps the network stops listing here, as their records lapse.
+    ownLocationLapse.start().catch((err) => log.error(`ownLocationLapse start error: ${err.message}`));
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
     // a removed component's in-memory controller verdict dies with it - a

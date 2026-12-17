@@ -30,6 +30,8 @@ describe('peerNotification tests', () => {
   let listUpdated;
   let ownMoveChanged;
   let announceKeptRemovalsStub;
+  let watchStub;
+  let canSendMessagesStub;
 
   // One stub map, so a test that needs a different interval, expiry or cycle
   // length states only that difference instead of restating sixty lines.
@@ -102,6 +104,7 @@ describe('peerNotification tests', () => {
       enqueueAll: enqueueAllStub,
     },
     '../appLifecycle/bootKeptApps': { announced: announcedStub },
+    '../appLifecycle/ownLocationLapse': { watch: watchStub },
     '../appQuery/appQueryService': {
       installedApps: opts.installedApps ?? installedAppsStub,
       decryptEnterpriseApps: sinon.stub().callsFake(async (apps) => ({ readable: apps, unreadable: [], inPlace: apps })),
@@ -118,7 +121,7 @@ describe('peerNotification tests', () => {
       RUNNING_EXPIRY_MS: opts.runningExpiryMs ?? 7500 * 1000,
     },
     '../nodeConfirmationService': {
-      canSendMessages: sinon.stub().returns(true),
+      canSendMessages: canSendMessagesStub,
       onMessageCapabilityChange: (listener) => { capabilityChanged = listener; },
     },
     '../networkStateService': { onUpdated: (listener) => { listUpdated = listener; } },
@@ -153,6 +156,8 @@ describe('peerNotification tests', () => {
     storeAppRunningMessageStub = sinon.stub().resolves();
     storeAppStateEventStub = sinon.stub().resolves();
     announceKeptRemovalsStub = sinon.stub().resolves();
+    watchStub = sinon.stub();
+    canSendMessagesStub = sinon.stub().returns(true);
     signBroadcastStub = sinon.stub().resolves({ serialised: 'serialised', message: 'signed' });
     sendToAllStub = sinon.stub().resolves();
     nodeSignerStub = sinon.stub().resolves({ pubKey: '04', sign: () => 'sig' });
@@ -512,6 +517,30 @@ describe('peerNotification tests', () => {
 
       sinon.assert.calledOnceWithExactly(announcedStub, ['app1']);
       expect(announcedStub.calledAfter(sendToAllStub)).to.be.true;
+    });
+
+    it('times the lapse of this node\'s records from the announcement it stores', async () => {
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      const [message] = storeAppRunningMessageStub.firstCall.args;
+      sinon.assert.calledOnceWithExactly(watchStub, message.broadcastedAt, ['app1']);
+    });
+
+    it('moves no lapse, and records nothing, when this node cannot be heard', async () => {
+      canSendMessagesStub.returns(false);
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.notCalled(storeAppRunningMessageStub);
+      sinon.assert.notCalled(watchStub);
+    });
+
+    it('moves no lapse for an announcement its own store refuses', async () => {
+      storeAppRunningMessageStub.resolves(new Error('refused'));
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.notCalled(watchStub);
     });
 
     it('ends no wait when it could not sign the announcement', async () => {

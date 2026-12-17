@@ -73,6 +73,7 @@ describe('fluxNetworkHelper own standing tests', () => {
     sinon.stub(benchmarkService, 'getPublicIp').resolves({ status: 'error' });
     sinon.stub(serviceHelper, 'delay').resolves();
     axiosGet = sinon.stub(serviceHelper, 'axiosGet').resolves(reachable);
+    sinon.stub(peerManager, 'getNumberOfPeers').returns(1);
   });
 
   afterEach(() => {
@@ -101,6 +102,17 @@ describe('fluxNetworkHelper own standing tests', () => {
 
       expect(availabilityAsks()).to.equal(0);
       expect(nodeDosState.getDosMessage()).to.equal(null);
+    });
+
+    it('does not ask, and counts nothing against reaching this node, while it has no peer', async () => {
+      answerable();
+      peerManager.getNumberOfPeers.returns(0);
+      axiosGet.resolves(undefined);
+
+      await fluxNetworkHelper.requestAvailabilityCheck();
+
+      expect(availabilityAsks()).to.equal(0);
+      expect(nodeDosState.effectiveDosState()).to.equal(0);
     });
 
     it('does not ask while this node is not confirmed', async () => {

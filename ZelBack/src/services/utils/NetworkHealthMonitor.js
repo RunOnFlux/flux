@@ -1,6 +1,7 @@
 const config = require('config');
 const WebSocket = require('ws');
 const log = require('../../lib/log');
+const fluxEventBus = require('./fluxEventBus');
 const { CLOSE_CODES } = require('./FluxPeerSocket');
 const networkStateService = require('../networkStateService');
 const { normalizeSocketAddress } = require('./socketAddressUtils');
@@ -61,18 +62,20 @@ class NetworkHealthMonitor {
   // Observers
   #listeners = [];
 
-  // Network loss: suspected when every peer and probe failed, or when the node is
-  // left with no peer, and declared lost when no peer connects for
-  // networkLossConfirmMs after. The node dials peers itself (discovery) and they
-  // dial it, so a peer connecting is the network back, and nothing is polled.
-  // Only a node fluxd confirms is suspected: one that is not, expired among them,
-  // has no peers by design, and reading that as a lost network would hold it out
-  // for ever.
+  // Network loss: suspected when one of the node's own discovery passes ends with no
+  // peer connected, and declared lost when no peer connects for networkLossConfirmMs
+  // after. The node dials peers itself and they dial it, so its discovery is the
+  // probe, a peer connecting is the network back, and nothing is polled. Only a
+  // node fluxd confirms is suspected: one that is not has no peers by design.
+  // A lost network takes the node out of service (nodeHealthService) and leaves
+  // its apps alone: they go only as their location records lapse
+  // (peerNotification).
   #nodeConfirmed = () => false;
   #lossTimer = null;
   #lost = false;
-  #lostListeners = [];
-  #backListeners = [];
+  // Told whenever isNetworkLost() changes. Kept across reset(): its listeners
+  // subscribe once, at module load.
+  #lossListeners = new Set();
 
   // Diagnosis history ring buffer
   #history = new Array(DIAGNOSIS_HISTORY_SIZE);
@@ -124,7 +127,6 @@ class NetworkHealthMonitor {
    * @param {number} [closeCode] - WebSocket close code
    */
   recordDisconnect(connectedAt, closeCode) {
-    if (this.#peerManager && this.#peerManager.getNumberOfPeers() === 0) this.#suspectLoss('no peer is left');
     // Filter: only count established peers with unexpected close codes
     if (Date.now() - connectedAt < MIN_CONNECTION_AGE_MS) return;
     if (!isUnexpectedDisconnect(closeCode)) return;
@@ -216,7 +218,6 @@ class NetworkHealthMonitor {
       this.#currentStatus = status;
       this.#recordDiagnosis(event);
       this.#notifyListeners(event);
-      if (status === HEALTH_STATUS.NETWORK_LOSS) this.#suspectLoss('no peer answered and no known node could be reached');
 
       log.warn(`NetworkHealthMonitor: diagnosis complete — ${status}`);
     } catch (e) {
@@ -373,20 +374,23 @@ class NetworkHealthMonitor {
   // --- Network loss ---
 
   /**
-   * The network may be gone: it is declared lost unless a peer connects within
+   * A discovery pass of this node's has ended. Ended with no peer connected, the
+   * network may be gone: it is declared lost unless a peer connects within
    * networkLossConfirmMs. Nothing for a node fluxd does not confirm.
-   * @param {string} reason Logged.
    * @returns {void}
    */
-  #suspectLoss(reason) {
+  discoveryPassEnded() {
     if (this.#lost || this.#lossTimer || !this.#nodeConfirmed()) return;
+    if (!this.#peerManager || this.#peerManager.getNumberOfPeers() > 0) return;
     const confirmMs = config.fluxapps.networkLossConfirmMs;
-    log.warn(`NetworkHealthMonitor: network loss suspected (${reason}); lost unless a peer connects within ${confirmMs / 1000} s`);
+    log.warn(`NetworkHealthMonitor: network loss suspected (a discovery pass ended with no peer); lost unless a peer connects within ${confirmMs / 1000} s`);
+    fluxEventBus.publish('network:lossSuspected', { confirmMs });
     this.#lossTimer = setTimeout(() => {
       this.#lossTimer = null;
       this.#lost = true;
       log.warn('NetworkHealthMonitor: network lost - no peer connected');
-      this.#lostListeners.forEach((fn) => { try { fn(); } catch (e) { log.error(e); } });
+      this.#lossChanged();
+      fluxEventBus.publish('network:lost', {});
     }, confirmMs);
   }
 
@@ -400,39 +404,39 @@ class NetworkHealthMonitor {
     if (!this.#lost) return;
     this.#lost = false;
     log.info('NetworkHealthMonitor: network back - a peer connected');
-    this.#backListeners.forEach((fn) => { try { fn(); } catch (e) { log.error(e); } });
+    this.#lossChanged();
+    fluxEventBus.publish('network:back', {});
   }
 
   /**
-   * Forgets a suspected or declared loss without telling anyone: fluxd reports the
-   * node expired, and its next loss is a new node's.
+   * Forgets a suspected or declared loss: fluxd no longer confirms the node, which
+   * has no peers by design, and its next loss is judged afresh.
    * @returns {void}
    */
   forgetLoss() {
+    const wasLost = this.#lost;
+    const held = wasLost || this.#lossTimer !== null;
     clearTimeout(this.#lossTimer);
     this.#lossTimer = null;
     this.#lost = false;
+    if (wasLost) this.#lossChanged();
+    if (held) fluxEventBus.publish('network:lossForgotten', {});
+  }
+
+  /**
+   * @param {function(): void} callback Called whenever isNetworkLost() changes.
+   * @returns {function(): void} Stops calling it.
+   */
+  onLossChanged(callback) {
+    this.#lossListeners.add(callback);
+    return () => { this.#lossListeners.delete(callback); };
+  }
+
+  #lossChanged() {
+    this.#lossListeners.forEach((fn) => { try { fn(); } catch (e) { log.error(e); } });
   }
 
   isNetworkLost() { return this.#lost; }
-
-  /**
-   * @param {function(): void} callback Called when the network is declared lost.
-   * @returns {function(): void} Stops calling it.
-   */
-  onNetworkLost(callback) {
-    this.#lostListeners.push(callback);
-    return () => { this.#lostListeners = this.#lostListeners.filter((fn) => fn !== callback); };
-  }
-
-  /**
-   * @param {function(): void} callback Called when a lost network is back.
-   * @returns {function(): void} Stops calling it.
-   */
-  onNetworkBack(callback) {
-    this.#backListeners.push(callback);
-    return () => { this.#backListeners = this.#backListeners.filter((fn) => fn !== callback); };
-  }
 
   // --- Observer ---
 
@@ -503,8 +507,6 @@ class NetworkHealthMonitor {
     this.#historyCount = 0;
     this.forgetLoss();
     this.#nodeConfirmed = () => false;
-    this.#lostListeners = [];
-    this.#backListeners = [];
   }
 
 }
