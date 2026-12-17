@@ -123,6 +123,31 @@ describe('the payment relay holds an id against whoever asked for it', function 
     ws.close();
   });
 
+  // ZelCore posts its callbacks as form fields.
+  it('carries a transaction id a wallet sends as form fields', async function () {
+    this.timeout(120000);
+    const issued = await requestId();
+    expect(issued.status, 'no id was issued').to.equal('success');
+    const { paymentId } = issued.data;
+
+    const { ws, open, first } = listen(base, paymentId);
+    await open;
+
+    const res = await fetch(`${base}/payment/verifypayment?paymentid=${paymentId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ txid: 'e2e-form-transaction-id' }).toString(),
+    });
+    const answered = await res.json();
+    expect(res.status, `the form callback was refused: ${JSON.stringify(answered)}`).to.equal(200);
+    expect(answered.status, 'the form callback was not accepted').to.equal('success');
+
+    const message = await first;
+    expect(message.get('status')).to.equal('success');
+    expect(message.get('data[txid]')).to.equal('e2e-form-transaction-id');
+    ws.close();
+  });
+
   it('sends the transaction id as JSON to a browser that offers flux-json', async function () {
     this.timeout(120000);
     const { paymentId } = (await requestId()).data;
