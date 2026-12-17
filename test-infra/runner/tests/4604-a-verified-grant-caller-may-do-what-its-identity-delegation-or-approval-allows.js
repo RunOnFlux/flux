@@ -16,7 +16,8 @@
  * sends to A stops the app on A and is sent nowhere else. A grant caller's Flux ID is the
  * one whose logins the session routes list and end: a Flux ID signs in twice on C by
  * wallet, and its grant lists both logins and ends them. The access log, which is the subject of
- * one case and so read for it, records a signed download's path and none of its grant.
+ * one case and so read for it, records a signed download's path and none of its grant. A command
+ * inside an app is its owner's to run, never the flux team's, approval or not.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -86,6 +87,12 @@ describe('what a verified grant caller may do', function () {
   });
 
   describe('an app\'s owner', function () {
+    it('is admitted to run a command inside their app', async function () {
+      this.timeout(30000);
+      const res = await owner.request(env.clients[A], 'POST', '/apps/appexec', { body: { appname: appName, cmd: ['true'] } });
+      expect(messageOf(res), JSON.stringify(res.data)).to.not.equal(UNAUTHORISED);
+    });
+
     it('reads their app', async function () {
       this.timeout(30000);
       const res = await get(owner, A, statesPath);
@@ -152,6 +159,16 @@ describe('what a verified grant caller may do', function () {
 
   describe('the flux team', function () {
     let approvalOn;
+
+    it('is refused a command inside an app, even with an approval', async function () {
+      this.timeout(30000);
+      const body = { appname: appName, cmd: ['true'] };
+      const approved = team.approval({
+        method: 'POST', path: '/apps/appexec', body, nodes: [env.clients[A]],
+      });
+      const res = await team.request(env.clients[A], 'POST', '/apps/appexec', { body, approval: approved(env.clients[A]) });
+      expect(messageOf(res)).to.equal(UNAUTHORISED);
+    });
 
     it('reads an app without an approval', async function () {
       this.timeout(30000);

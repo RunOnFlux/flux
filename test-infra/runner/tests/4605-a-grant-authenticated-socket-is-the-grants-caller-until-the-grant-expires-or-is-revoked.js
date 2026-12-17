@@ -7,7 +7,8 @@
  *
  * The app is installed on node A. Node B holds a connection only to be closed by a
  * revocation posted to A, which reaches B by gossip. A handshake held on B after its grant
- * is verified and before it is listed is refused by a revocation posted to B meanwhile.
+ * is verified and before it is listed is refused by a revocation posted to B meanwhile. A shell
+ * inside an app is its owner's: the flux team is refused one.
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
@@ -17,7 +18,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { appId } from '../framework/volume-fixture.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
-import { appOwnerKey, otherOwnerKeys } from '../framework/keys.js';
+import { appOwnerKey, otherOwnerKeys, fluxTeamKey } from '../framework/keys.js';
 import {
   openSocket, postRevocation, sessionFor, sessionGrantsConfig, startSessionLog,
 } from '../framework/session-grants.js';
@@ -117,6 +118,14 @@ describe('a grant-authenticated socket', function () {
     expect(await logs.connected).to.equal(null);
     expect(await answer(logs.socket, 'subscribe', null, container)).to.equal('subscribed');
     const terminal = await open(delegate, A, '/terminal', { delegation: viewOnly.credential });
+    expect(await terminal.connected).to.equal(null);
+    expect(await answer(terminal.socket, 'exec', null, container, 'sh', '', '')).to.equal('Not authorized.');
+  });
+
+  it('refuses the flux team a terminal inside an app', async function () {
+    this.timeout(60000);
+    const team = sessionFor(fluxTeamKey());
+    const terminal = await open(team, A, '/terminal');
     expect(await terminal.connected).to.equal(null);
     expect(await answer(terminal.socket, 'exec', null, container, 'sh', '', '')).to.equal('Not authorized.');
   });
