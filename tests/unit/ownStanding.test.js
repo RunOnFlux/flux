@@ -21,7 +21,6 @@ const { networkHealthMonitor, HEALTH_STATUS } = require('../../ZelBack/src/servi
 const OWN = '129.3.3.3:16127';
 const COLLATERAL = 'COutPoint(38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174, 0)';
 const BENCH_PUBLIC_IP = 'Error getting publicIp from FluxBench';
-const IP_DETECTION_FAILED = 'Flux IP detection failed';
 
 const listing = (ip, collateral = COLLATERAL) => ({
   collateral, ip, confirmed_height: 1076535, pubkey: '04ab',
@@ -321,16 +320,17 @@ describe('fluxNetworkHelper own standing tests', () => {
     });
 
     it('leaves another check\'s DOS standing, with the score that check counted', async () => {
-      nodeDosState.setDosMessage(IP_DETECTION_FAILED);
+      const COLLISION = 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.';
+      nodeDosState.setDosMessage(COLLISION);
       nodeDosState.setDosStateValue(11);
       await unreachableEverywhere();
       expect(dos().dosMessage, 'fixture: the message standing is the other check\'s').to.equal(BENCH_PUBLIC_IP);
-      nodeDosState.setDosMessage(IP_DETECTION_FAILED);
+      nodeDosState.setDosMessage(COLLISION);
       enoughPeers();
 
       await fluxNetworkHelper.checkMyFluxAvailability();
 
-      expect(dos()).to.deep.equal({ dosState: 11, dosMessage: IP_DETECTION_FAILED });
+      expect(dos()).to.deep.equal({ dosState: 11, dosMessage: COLLISION });
     });
 
     it('keeps what it counted when another check resets the score it shares', async () => {
@@ -430,25 +430,21 @@ describe('fluxNetworkHelper own standing tests', () => {
       expect(benchmarkService.getPublicIp.callCount).to.equal(2);
     });
 
-    it('is out of service once the configured number of asks found none, and not one ask sooner', async () => {
-      await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs * (config.fluxapps.publicIpAsksBeforeDos - 1));
-      expect(nodeDosState.getDosMessage()).to.equal(null);
+    it('holds nothing out of service however long it asks', async () => {
+      await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs * 60);
 
-      await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs);
-      expect(nodeDosState.getDosMessage()).to.equal(IP_DETECTION_FAILED);
-      expect(nodeDosState.getDosStateValue()).to.be.above(10);
+      expect(benchmarkService.getPublicIp.callCount).to.equal(60);
+      expect(nodeDosState.getDosMessage()).to.equal(null);
     });
 
-    it('stops asking, and ends that DOS, when an address arrives', async () => {
-      await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs * config.fluxapps.publicIpAsksBeforeDos);
-      expect(nodeDosState.getDosMessage()).to.equal(IP_DETECTION_FAILED);
+    it('stops asking when an address arrives', async () => {
+      await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs * 3);
 
       benchmarkService.getBenchmarks.resolves({ status: 'success', data: { ipaddress: OWN } });
       await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs);
       const asks = benchmarkService.getPublicIp.callCount;
       await clock.tickAsync(config.fluxapps.publicIpAskIntervalMs * 3);
 
-      expect(nodeDosState.getDosMessage()).to.equal(null);
       expect(benchmarkService.getPublicIp.callCount).to.equal(asks);
     });
   });

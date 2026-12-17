@@ -2691,7 +2691,6 @@ const UNREACHABLE_MESSAGE = 'Flux communication is limited, other nodes on the n
 const UNAVAILABLE_MESSAGE = 'Flux is not available for outside communication';
 const BENCH_PUBLIC_IP_MESSAGE = 'Error getting publicIp from FluxBench';
 const REACHABILITY_MESSAGES = [UNREACHABLE_MESSAGE, UNAVAILABLE_MESSAGE, BENCH_PUBLIC_IP_MESSAGE];
-const IP_DETECTION_FAILED_MESSAGE = 'Flux IP detection failed';
 const IP_CHANGES_MESSAGE = 'IP changes over the limit allowed, one in 20 hours';
 const FLUXBENCH_VERSION_MESSAGE_PREFIX = 'Fluxbench Version Error.';
 const COLLISION_MESSAGE_PREFIXES = ['Flux collision detection.', 'Flux earlier collision detection'];
@@ -3350,12 +3349,11 @@ function noteSyncthingListenerKnown() {
 }
 
 let publicIpAskTimer = null;
-let emptyPublicIpAsks = 0;
 
 /**
  * While this node knows no address of its own, asks benchmark to detect its
- * public IP every publicIpAskIntervalMs. After publicIpAsksBeforeDos asks in a
- * row find none, the node is out of service until one arrives.
+ * public IP every publicIpAskIntervalMs. A node has none only while it starts, and
+ * boot's deadline holds it out of service, naming its address, until one arrives.
  * @returns {void}
  */
 function askForPublicIpWhileUnknown() {
@@ -3383,26 +3381,16 @@ async function askOnceForPublicIp() {
     ownAddressKnown();
     return;
   }
-  emptyPublicIpAsks += 1;
-  if (emptyPublicIpAsks >= config.fluxapps.publicIpAsksBeforeDos && nodeDosState.effectiveDosState() <= 10) {
-    nodeDosState.setDos(11, nodeDosState.getRawDosMessage() || IP_DETECTION_FAILED_MESSAGE);
-    log.error(nodeDosState.getRawDosMessage());
-  }
   askForPublicIpWhileUnknown();
 }
 
 /**
- * This node knows its address: stops asking for it, and ends the DOS that
- * asking in vain set.
+ * This node knows its address: stops asking for it.
  * @returns {void}
  */
 function ownAddressKnown() {
   clearTimeout(publicIpAskTimer);
   publicIpAskTimer = null;
-  emptyPublicIpAsks = 0;
-  if (nodeDosState.getRawDosMessage() === IP_DETECTION_FAILED_MESSAGE) {
-    nodeDosState.setDos(0, null);
-  }
 }
 
 /**
@@ -3466,7 +3454,6 @@ function stopOwnStandingWatch() {
   clearTimeout(availabilityTimer);
   clearTimeout(publicIpAskTimer);
   publicIpAskTimer = null;
-  emptyPublicIpAsks = 0;
   availabilityScheduled = false;
   peerShortfallSeenAt = null;
 }
