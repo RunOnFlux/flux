@@ -15,7 +15,8 @@
  * another owner reading it is told it does not exist. A global command an owner's grant
  * sends to A stops the app on A and is sent nowhere else. A grant caller's Flux ID is the
  * one whose logins the session routes list and end: a Flux ID signs in twice on C by
- * wallet, and its grant lists both logins and ends them.
+ * wallet, and its grant lists both logins and ends them. The access log, which is the subject of
+ * one case and so read for it, records a signed download's path and none of its grant.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -296,6 +297,18 @@ describe('what a verified grant caller may do', function () {
       const again = await controlFetch(url);
       expect(again.status).to.equal(401);
       expect((await again.json()).data?.message).to.equal('This request has already been received');
+    });
+
+    it('is logged by its path, with none of its grant', async function () {
+      this.timeout(30000);
+      const path = `/apps/downloadfile/${appName}/${appName}`;
+      const logged = env.nodeLogLines(A).filter((line) => line.includes(`GET ${path}`));
+      expect(logged, 'the node logged the download').to.not.deep.equal([]);
+      logged.forEach((line) => {
+        expect(line).to.include(`"GET ${path} HTTP/1.1"`);
+        expect(line).to.not.include('flux-grant');
+        expect(line).to.not.include('flux-sig');
+      });
     });
 
     it('is no credential on a route that takes none in its URL', async function () {
