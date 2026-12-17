@@ -306,7 +306,11 @@ export function nodeClient(nodeNum) {
         // a suite asserting on it would pass on the tampering enforcer's verdict
         // just as happily.
         'peerSetStability:dos',
-        'networkLoss:held', 'networkLoss:released',
+        // this node's network: suspected, lost, back, forgotten once fluxd stops
+        // confirming it; an announcement cycle that could not be heard; the apps
+        // removed as this node's own location records of them lapsed
+        'network:lossSuspected', 'network:lost', 'network:back', 'network:lossForgotten',
+        'app:announcementUnheard', 'apps:ownLocationsLapsed',
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected
         // by two observers answering as other nodes, and clear again once one
@@ -663,6 +667,8 @@ export function nodeClient(nodeNum) {
     getExplorerHeight: () => get('/explorer/scannedheight'),
     isExplorerSynced: () => get('/explorer/issynced'),
     getFluxInfo: () => get('/flux/info'),
+    // Whether the node is fit to serve, as FluxBench asks it.
+    getHealth: () => get('/flux/health'),
     // What /flux/dosstate answers, read now rather than from the route's cache.
     getDOSState: async () => ({ status: 'success', data: await getTestState('dos') }),
     // The node list as this node holds it now, each entry as the daemon lists it.

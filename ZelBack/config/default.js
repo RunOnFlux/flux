@@ -518,10 +518,10 @@ module.exports = {
     // tick instead of the rule.
     peerSetDipEvaluateMs: 60 * 1000,
     // How long a suspected network loss waits for a peer to connect before the
-    // node is held out of service as having no network (NetworkHealthMonitor).
-    // Longer than a discovery pass (discoveryRetryMs), so a network that is back
-    // has a peer connected inside it.
-    networkLossConfirmMs: 2 * 60 * 1000,
+    // node is out of service as having no network (NetworkHealthMonitor,
+    // nodeHealthService): the grace the network gives a node that announced its
+    // shutdown (sigtermExpiryS). Its apps are not touched by it.
+    networkLossConfirmMs: 7 * 60 * 1000,
     // Which Flux node answers when this node dials an address (peerIdentityService).
     // A verified identity is reused for longest, since it changes only when an
     // address changes hands; a misroute is rechecked soon, since the fault is on

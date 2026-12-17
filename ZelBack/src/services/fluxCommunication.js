@@ -2755,6 +2755,9 @@ async function fluxDiscovery() {
 
     // eslint-disable-next-line no-use-before-define
     const linksHeld = await holdAuthenticatedLinks(localSocketAddr, myIpGroup);
+    // A pass that tried the network and ended with no peer is what a lost network
+    // looks like from here; one that could not start says nothing of it.
+    networkHealthMonitor.discoveryPassEnded();
     // eslint-disable-next-line no-use-before-define
     return linksHeld ? discoveryRetryMs() : linkRecoveryDelay(true);
   } catch (error) {

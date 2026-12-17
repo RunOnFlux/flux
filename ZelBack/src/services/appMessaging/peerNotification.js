@@ -13,6 +13,7 @@ const appQueryService = require('../appQuery/appQueryService');
 const appReconciler = require('../appMonitoring/appReconciler');
 const appUninstaller = require('../appLifecycle/appUninstaller');
 const bootKeptApps = require('../appLifecycle/bootKeptApps');
+const ownLocationLapse = require('../appLifecycle/ownLocationLapse');
 
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
@@ -179,8 +180,11 @@ async function checkAndNotifyPeersOfRunningApps() {
     // Observation only. The lock taken below is what a caller waiting on a cycle
     // in flight actually waits for.
     fluxEventBus.publish('app:announcing', {});
+    // A node that cannot be heard announces nothing and renews no record of its apps,
+    // which then lapse with the network's copies (ownLocationLapse).
     if (!nodeConfirmationService.canSendMessages()) {
       log.info('checkAndNotifyPeersOfRunningApps - Node cannot send messages, skipping broadcast');
+      fluxEventBus.publish('app:announcementUnheard', {});
       return;
     }
 
@@ -326,6 +330,8 @@ async function checkAndNotifyPeersOfRunningApps() {
         fluxEventBus.publish('app:announcementRefused', { reason: ownStore.message });
         return;
       }
+      // Its records of these apps now lapse with this announcement.
+      ownLocationLapse.watch(snapshotAt, apps.map((app) => app.name));
       // Recorded before it is sent: a peer that links while it is being sent is
       // answered from this record by the state sync its link starts.
       const signed = await fluxCommunicationMessagesSender.signBroadcast(appRunningMessage);

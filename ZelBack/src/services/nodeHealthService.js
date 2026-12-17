@@ -11,6 +11,7 @@ const syncthingService = require('./syncthingService');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const nodeDosState = require('./nodeDosState');
 const appInspector = require('./appManagement/appInspector');
+const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const { isDaemonUnavailable } = require('./utils/routeGuards');
 
 /**
@@ -23,6 +24,7 @@ const { isDaemonUnavailable } = require('./utils/routeGuards');
 // node's confirm. The DOS state decides fitness, so every change of it empties the cached answers.
 const HEALTH_CACHE_GROUP = 'nodeHealth';
 nodeDosState.onDosChanged(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
+networkHealthMonitor.onLossChanged(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
 
 const CHECK = Object.freeze({
   OK: 'ok',
@@ -215,6 +217,19 @@ async function checkNodeFitness() {
     return unfit('hardware', { message: hardware.reason, name: 'Error', code: undefined }, checks, hardware.cause);
   }
   checks.hardware = hardware.result;
+
+  // network: a node whose network is lost (NetworkHealthMonitor) cannot serve, and
+  // is unfit until a peer connects. Its apps are not touched: they go only as their
+  // location records lapse.
+  if (networkHealthMonitor.isNetworkLost()) {
+    const minutes = Math.round(config.fluxapps.networkLossConfirmMs / 60000);
+    return unfit('network', {
+      message: `Network lost: no peer has connected for ${minutes} minutes. Check this node's network connection.`,
+      name: 'NETWORK',
+      code: undefined,
+    }, checks);
+  }
+  checks.network = CHECK.OK;
 
   // DOS state. getDOSState answers with createDataMessage, which hardcodes
   // status 'success', so there is no error shape to branch on; its data is
