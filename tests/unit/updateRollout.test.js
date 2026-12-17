@@ -746,6 +746,22 @@ describe('updateRollout', () => {
       expect(switches()).to.equal(1);
     });
 
+    it('waits for a holder that stays switching and one that does not answer for at most three of its slots together', async () => {
+      locations.myapp = [{ ip: OWN }, { ip: OTHER }, { ip: THIRD }];
+      peers[OTHER] = { doing: 'switching', down: true };
+      delete peers[THIRD];
+      let booked = await ready();
+      for (let slot = 0; slot < 2; slot += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await atSwitch(booked);
+        expect(switches(), `slot ${slot}`).to.equal(0);
+        booked = updateRollout.stateOf('myapp');
+      }
+      await atSwitch(booked);
+
+      expect(switches()).to.equal(1);
+    });
+
     it('a shrink in place is booked in a shrink turn this node owns', async () => {
       const booked = await ready({ inPlace: true });
       const turn = (booked.switchAt - booked.startsAt) / (2 * booked.gap);
