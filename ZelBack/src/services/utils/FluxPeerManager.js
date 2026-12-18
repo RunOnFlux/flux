@@ -40,10 +40,15 @@ class FluxPeerManager extends EventEmitter {
   /** @type {Map<string, FluxPeerSocket>} */
   #peers = new Map();
 
-  // Open while this node holds a peer: closed when the last one leaves, opened
-  // when the first is added. Its grace, given where the node's absence is known
+  // Open while this node holds the network: opened when the peers it holds reach
+  // appSyncPeerThreshold, closed when they fall below appSyncDegradedThreshold
+  // (#aboveThreshold). Its grace, given where the node's absence is known
   // (serviceManager), confirms the network lost.
   peers = new AsyncGate('peers');
+  // Keys whose joined peer a new connection replaced while that connection's link
+  // handshake has not settled: still held, so a reconnect moves no threshold.
+  /** @type {Set<string>} */
+  #replacing = new Set();
   /** @type {Map<string, FluxPeerSocket>} */
   #ephemeralPeers = new Map();
   /** @type {Set<string>} */
@@ -136,6 +141,7 @@ class FluxPeerManager extends EventEmitter {
     this.#syncDegradedThreshold = config.fluxapps.appSyncDegradedThreshold;
     // A threshold of zero asks for no peers, so it holds before the first.
     this.#aboveThreshold = this.#syncPeerThreshold === 0;
+    if (this.#aboveThreshold) this.peers.open('no peers are asked for');
 
     /**
      * Hash message handlers — set by fluxCommunication.js to break circular dependency.
@@ -235,6 +241,7 @@ class FluxPeerManager extends EventEmitter {
     }
     const handshaking = this.#handshaking.get(key);
     if (handshaking) this.#dropHandshaking(handshaking, CLOSE_CODES.DUPLICATE_PEER, 'replaced');
+    const replacing = this.#replacing.delete(key) || Boolean(existing);
 
     // Between two Arcane nodes a connection joins once its link handshake has
     // settled, so nothing that acts on a peer joining sees a link whose trust is
@@ -243,6 +250,7 @@ class FluxPeerManager extends EventEmitter {
     if (!settled) return this.#register(peer, Boolean(existing), options.source);
     peer.handshaking = true;
     this.#handshaking.set(key, peer);
+    if (replacing) this.#replacing.add(key);
     this.#handshakeDeadlines.set(peer, setTimeout(() => this.#settleHandshake(peer, Boolean(existing), options.source), config.fluxapps.linkHandshakeDeadlineMs));
     settled.catch((error) => log.error(error)).finally(() => {
       this.#settleHandshake(peer, Boolean(existing), options.source);
@@ -261,6 +269,7 @@ class FluxPeerManager extends EventEmitter {
     this.#clearHandshakeDeadline(peer);
     if (this.#handshaking.get(peer.key) !== peer) return;
     this.#handshaking.delete(peer.key);
+    this.#replacing.delete(peer.key);
     peer.handshaking = false;
     this.#register(peer, replaced, source);
     peer.flushQueuedFrames();
@@ -307,7 +316,10 @@ class FluxPeerManager extends EventEmitter {
    */
   removeHandshaking(peer) {
     this.#clearHandshakeDeadline(peer);
-    if (this.#handshaking.get(peer.key) === peer) this.#handshaking.delete(peer.key);
+    if (this.#handshaking.get(peer.key) !== peer) return;
+    this.#handshaking.delete(peer.key);
+    // A replacement that never joined: the peer it replaced is gone.
+    if (this.#replacing.delete(peer.key)) this.#readDegraded();
   }
 
   /**
@@ -386,14 +398,45 @@ class FluxPeerManager extends EventEmitter {
     // "your peer set is complete" while withholding the peer that completed it,
     // and a listener that starts work per connection then has one connection's
     // worth of it unstarted at the moment it is told the set is full.
-    this.peers.open('a peer connected');
     this.emit('peerConnected', peer.key, peer.connectionId);
-    if (!this.#aboveThreshold && this.#peers.size >= this.#syncPeerThreshold) {
+    if (!this.#aboveThreshold && this.#heldCount() >= this.#syncPeerThreshold) {
       this.#aboveThreshold = true;
+      this.peers.open(`${this.#heldCount()} peers held, the threshold ${this.#syncPeerThreshold}`);
       this.emit('peerThresholdReached', this.#peers.size);
       fluxEventBus.publish('peers:thresholdReached', { count: this.#peers.size, threshold: this.#syncPeerThreshold });
     }
     return peer;
+  }
+
+  /**
+   * The peers this node holds: joined, and replacements of joined peers whose
+   * link handshake has not settled.
+   * @returns {number}
+   * @private
+   */
+  #heldCount() {
+    return this.#peers.size + this.#replacing.size;
+  }
+
+  /**
+   * The lower edge: the peers held fell below appSyncDegradedThreshold.
+   * @private
+   */
+  #readDegraded() {
+    const held = this.#heldCount();
+    if (!this.#aboveThreshold || held >= this.#syncDegradedThreshold) return;
+    this.#aboveThreshold = false;
+    this.peers.close(`${held} peers held, below ${this.#syncDegradedThreshold}`);
+    // WHY it fell, not only that it did. Every listener needs the edge - the
+    // orchestrator's readiness budget has to reset whatever emptied the set -
+    // but a listener judging the node's stability must not count a teardown
+    // this node performed on itself.
+    this.emit('peersBelowThreshold', this.#peers.size, { deliberate: this.#deliberateTeardown });
+    fluxEventBus.publish('peers:belowThreshold', {
+      count: this.#peers.size,
+      threshold: this.#syncDegradedThreshold,
+      deliberate: this.#deliberateTeardown,
+    });
   }
 
   /**
@@ -450,23 +493,10 @@ class FluxPeerManager extends EventEmitter {
 
     log.info(`Connection ${key} removed from peerManager (${peer.direction}, code: ${closeCode})`);
     fluxEventBus.publish('peers:removed', { ip: peer.ip, port: peer.port, direction: peer.direction, closeCode: closeCode || null, outbound: this.#outboundKeys.size, inbound: this.#inboundKeys.size, total: this.#peers.size });
-    if (this.#aboveThreshold && this.#peers.size < this.#syncDegradedThreshold) {
-      this.#aboveThreshold = false;
-      // WHY it fell, not only that it did. Every listener needs the edge - the
-      // orchestrator's readiness budget has to reset whatever emptied the set -
-      // but a listener judging the node's stability must not count a teardown
-      // this node performed on itself.
-      this.emit('peersBelowThreshold', this.#peers.size, { deliberate: this.#deliberateTeardown });
-      fluxEventBus.publish('peers:belowThreshold', {
-        count: this.#peers.size,
-        threshold: this.#syncDegradedThreshold,
-        deliberate: this.#deliberateTeardown,
-      });
-    }
+    this.#readDegraded();
     // The counterpart of peerConnected. A listener waiting on this peer for an
     // answer now knows the answer is never coming, which is a fact rather than
     // something to be inferred from a deadline passing.
-    if (!this.#peers.size) this.peers.close('the last peer left');
     this.emit('peerDisconnected', key, peer.connectionId);
     return peer;
   }
@@ -2036,7 +2066,10 @@ class FluxPeerManager extends EventEmitter {
     this.#outboundKeys.clear();
     this.#reconnectQueue.clear();
     this.#unstableNodes.clear();
-    this.peers.close('reset');
+    this.#replacing.clear();
+    this.#aboveThreshold = this.#syncPeerThreshold === 0;
+    if (this.#aboveThreshold) this.peers.open('no peers are asked for');
+    else this.peers.close('reset');
     this.#ipGroupCounts.clear();
     this.#uniqueIps.clear();
     this.#failedConnections.clear();
