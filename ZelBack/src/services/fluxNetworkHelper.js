@@ -2727,6 +2727,16 @@ function releaseUnreachable() {
 }
 
 /**
+ * Ends everything the availability check concluded - its points and its message -
+ * leaving any other check's message standing.
+ * @returns {void}
+ */
+function releaseAvailabilityVerdict() {
+  releaseUnreachable();
+  releaseShortfall();
+}
+
+/**
  * Ends what the availability check counted for too few peer connections, and
  * its message if that is the one standing: the node has enough.
  * @returns {void}
@@ -2948,6 +2958,10 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
 
   const localIp = extractIp(localSocketAddress);
   const localApiPort = extractPort(localSocketAddress);
+  // What a pass learns of an address this node has left counts nothing: the
+  // change of address ended the verdict there.
+  const checkedAddress = localSocketAddress;
+  const addressLeft = () => !socketAddressesMatch(localSocketAddress, checkedAddress);
 
   const url = `http://${remoteIp}:${remotePort}/flux/`
     + `checkfluxavailability?ip=${localIp}&port=${localApiPort}`;
@@ -2960,6 +2974,8 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
       return null;
     },
   );
+
+  if (addressLeft()) return false;
 
   // The observer does not list this address yet - typically a move it has not seen
   // confirmed - so it has not looked: nothing is concluded from it, dosState is
@@ -2997,6 +3013,7 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
       publicIpAskedFirst = false;
       log.info('Getting publicIp from fluxd or FluxBench');
       const benchIpResponse = await getPublicIp();
+      if (addressLeft()) return false;
       if (benchIpResponse.status === 'warning') {
         log.info(`No public IP to compare: ${benchIpResponse.data.message}`);
       } else if (benchIpResponse.status === 'success') {
@@ -3041,6 +3058,7 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
   if (measuredUptime.status === 'success' && measuredUptime.data > config.fluxapps.minUpTime) { // node has been running for 30 minutes. Upon starting a node, there can be dos that needs resetting
     const found = await fluxCommunicationUtils.getFluxnodeFromFluxList(localSocketAddress);
     const nodeCount = await fluxCommunicationUtils.getNodeCount();
+    if (addressLeft()) return false;
 
     if (nodeCount > config.fluxapps.minIncoming + config.fluxapps.minOutgoing && found) { // our node MUST be in confirmed list in order to have some peers
       // check sufficient connections
@@ -3370,11 +3388,14 @@ function ownAddressKnown() {
 
 /**
  * A new address of this node's own: what was checked at the old one no longer
- * holds.
+ * holds. The availability check's verdict ends with it, since that verdict would
+ * refuse the confirmation that lists the node at its new address, and the check
+ * judges the node there only once it is listed there.
  * @returns {void}
  */
 function onOwnAddressChanged() {
   ownAddressKnown();
+  releaseAvailabilityVerdict();
   availabilityScheduled = false;
   clearTimeout(availabilityTimer);
   requestCollisionCheck();

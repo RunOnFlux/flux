@@ -282,6 +282,68 @@ describe('fluxNetworkHelper own standing tests', () => {
       expect(dos()).to.deep.equal({ dosState: 0, dosMessage: null });
     });
 
+    describe('when this node\'s own address changes', () => {
+      const MOVED = '129.3.3.4:16127';
+      // The node switches to its new address, where the chain does not list it yet.
+      // The collision pass the switch starts finds nothing to judge, and has ended.
+      const move = async () => {
+        fluxCommunicationUtils.socketAddressInFluxList.resolves(false);
+        fluxCommunicationUtils.deterministicFluxList.resolves([]);
+        benchmarkService.getBenchmarks.resolves({ status: 'success', data: { ipaddress: MOVED } });
+        fluxNetworkHelper.setLocalSocketAddress(MOVED);
+        await clock.tickAsync(0);
+        await fluxNetworkHelper.requestCollisionCheck();
+      };
+
+      beforeEach(async () => {
+        fluxNetworkHelper.startOwnStandingWatch();
+        await clock.tickAsync(0);
+      });
+
+      it('ends the verdict of a lookup that failed at the old address, so the node is fit to be confirmed at the new one', async () => {
+        await unreachableEverywhere();
+        expect(dos().dosMessage, 'fixture: its own DOS').to.equal(BENCH_PUBLIC_IP);
+        expect(dos().dosState, 'fixture: over the limit').to.be.above(10);
+
+        await move();
+
+        expect(dos()).to.deep.equal({ dosState: 0, dosMessage: null });
+      });
+
+      it('ends its DOS for too few peers', async () => {
+        await fluxNetworkHelper.checkMyFluxAvailability();
+        minutesLater(80);
+        await fluxNetworkHelper.checkMyFluxAvailability();
+        expect(dos().dosMessage, 'fixture: out of service for too few peers').to.match(/^Not enough outgoing connections/);
+
+        await move();
+
+        expect(dos()).to.deep.equal({ dosState: 0, dosMessage: null });
+      });
+
+      it('leaves another check\'s DOS standing', async () => {
+        const version = 'Fluxbench Version Error. Current lower version allowed is v6.2.0';
+        nodeDosState.setDos(100, version);
+
+        await move();
+
+        expect(dos()).to.deep.equal({ dosState: 100, dosMessage: version });
+      });
+
+      it('counts nothing from a pass whose lookup ends after the node has left the address it checked', async () => {
+        axiosGet.resolves(unreachable);
+        benchmarkService.getPublicIp.callsFake(async () => {
+          await move();
+          return { status: 'error' };
+        });
+
+        expect(await fluxNetworkHelper.checkMyFluxAvailability()).to.equal(false);
+
+        sinon.assert.called(benchmarkService.getPublicIp);
+        expect(dos()).to.deep.equal({ dosState: 0, dosMessage: null });
+      });
+    });
+
     it('counts an ask that fails after it was reached', async () => {
       enoughPeers();
       await fluxNetworkHelper.checkMyFluxAvailability();
