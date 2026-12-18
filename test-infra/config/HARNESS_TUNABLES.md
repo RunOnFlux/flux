@@ -59,8 +59,8 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.daemonInfoIntervalMs` | 30000 | 5000 | 6.0x |
 | `fluxapps.defaultSwap` | 2 | 0 | n/a |
 | `fluxapps.discoveryConnectionDelayMs` | 500 | 100 | 5.0x |
-| `fluxapps.discoveryFailRetryMs` | 120000 | 5000 | 24.0x |
-| `fluxapps.discoveryRetryMs` | 60000 | 5000 | 12.0x |
+| `fluxapps.discoveryFailRetryMs` | 120000 | 8572 | 14.0x |
+| `fluxapps.discoveryRetryMs` | 60000 | 4286 | 14.0x |
 | `fluxapps.explorerDeepRestoreBlocks` | 100 | 0 | n/a |
 | `fluxapps.explorerPollIntervalMs` | 5000 | 833 | 6.0x |
 | `fluxapps.forceRemovalIntervalMs` | 7200000 | 120000 | 60.0x |

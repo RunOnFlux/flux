@@ -155,6 +155,26 @@ describe('coupled harness knobs track production', () => {
     expect(fluxapps.absenceGraceS).to.be.below(fluxapps.locationTtlS);
   });
 
+  it('holds the discovery passes it couples to production\'s', () => {
+    const { fluxapps } = productionConfig();
+
+    expect(knobs.PRODUCTION.discoveryRetryMs).to.equal(fluxapps.discoveryRetryMs);
+    expect(knobs.PRODUCTION.discoveryFailRetryMs).to.equal(fluxapps.discoveryFailRetryMs);
+  });
+
+  it('holds the shared fleet\'s absence grace to no more discovery passes than production\'s', () => {
+    expect(() => knobs.assertGraceSpansDiscovery(knobs.loadSharedConfig().fluxapps)).to.not.throw();
+  });
+
+  it('rejects a fleet whose absence grace spans more discovery passes than production\'s, and takes one that spans no more', () => {
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 4000, discoveryFailRetryMs: 8572 }))
+      .to.throw(/discoveryRetryMs/);
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 4286, discoveryFailRetryMs: 5000 }))
+      .to.throw(/discoveryFailRetryMs/);
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 4286, discoveryFailRetryMs: 8572 })).to.not.throw();
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 24 * 60 * 60 * 1000, discoveryFailRetryMs: 8572 })).to.not.throw();
+  });
+
   it('rejects a fleet where the running expiry pre-empts the sigterm window', () => {
     // What making locationTtlS live did: 420s against 63s, so the clean-shutdown
     // grace became unreachable and a node down 300s deleted its apps.
