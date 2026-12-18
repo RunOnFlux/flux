@@ -120,7 +120,7 @@ describe('a node restarted while cut off', function () {
 
   // Boot's deadline passed with no peer, and boot removed nothing (canary: it waits).
   async function awaitingPeers(mark) {
-    const waiting = await subject().waitForEvent('boot:awaitingPeers', () => true, BOOT_DEADLINE_MS + 90000, { afterId: mark });
+    const waiting = await subject().waitForEvent('boot:awaitingAppDatabase', (d) => d.below === 'peers', BOOT_DEADLINE_MS + 90000, { afterId: mark });
     expect(waiting.data.unmet, 'what boot waits for').to.include('the app database ready');
     expect(await installed(), 'the app is installed').to.equal(true);
   }

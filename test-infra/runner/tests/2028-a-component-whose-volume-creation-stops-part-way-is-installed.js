@@ -178,7 +178,7 @@ describe('2028: a component whose volume creation stops part way is installed', 
     const held = await addDbHeldAt(appName, 'volume:beforeCommit');
 
     await restartFluxos(node());
-    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.appDatabase === true, {
       blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
     });
 

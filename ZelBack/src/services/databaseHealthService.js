@@ -1,16 +1,16 @@
 /**
- * Hold this node back from new placements while its database is timing out
- * FluxOS's calls; and stop its apps once the database has not answered for
- * database.lossConfirmMs.
+ * Opens and closes this node's `localDatabase` gate (globalState), and holds the
+ * node back from new placements while its database is timing out FluxOS's calls.
  *
- * DATABASE LOSS. Lost from FluxOS's start until the database first answers, and
+ * LOCAL DATABASE. Closed from FluxOS's start until the database first answers, and
  * again on the first call it does not answer: a round trip that ran out, a
  * connection it dropped, a pooled connection not had, a heartbeat it failed.
- * Back on the first command it answers (the clients' command events). Each is an
- * edge: told once. Lost for database.lossConfirmMs, every app on disk is stopped
- * (onLossConfirmed); back after that, the apps are decided again (onBack). While
- * lost the node calls the database every block (its explorer, and the fitness
- * check fluxbench asks for), so it is back within a block of answering.
+ * Opened on the first data command it answers (the clients' command events): a
+ * database that answers a ping but holds every read does not answer FluxOS's calls. Closed
+ * for the absence grace (ABSENCE_GRACE_MS), it confirms its loss; what that stops,
+ * and what reopening restarts, subscribe to the gate. While it is closed the node
+ * calls the database every block (its explorer, and the fitness check fluxbench
+ * asks for), so it opens within a block of the database answering.
  *
  * WHAT COUNTS. A round trip that ran out: a pooled connection closed by its own
  * socket timeout, or a wait for a pooled connection that ran out. Both are read
@@ -29,81 +29,47 @@
 const config = require('config');
 const log = require('../lib/log');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
-const fluxEventBus = require('./utils/fluxEventBus');
+const globalState = require('./utils/globalState');
+const { ABSENCE_GRACE_MS } = require('./utils/appConstants');
 
 const OWNER = fluxNetworkHelper.PlacementHoldOwner.DATABASE_SUSPECT;
 const SUSPECT_ROUND_TRIPS = config.database.suspectRoundTrips;
 const SUSPECT_WINDOW_MS = config.database.suspectWindowMs;
-const LOSS_CONFIRM_MS = config.database.lossConfirmMs;
-
-let lost = false;
-let lossTimer = null;
-let lossConfirmed = false;
-const confirmedListeners = [];
-const backListeners = [];
-
-function tell(listeners) {
-  listeners.forEach((fn) => { try { fn(); } catch (e) { log.error(e); } });
-}
+// The commands that read or write FluxOS's data: one of these answered opens
+// localDatabase.
+const DATA_COMMANDS = new Set([
+  'find', 'aggregate', 'getMore', 'count', 'distinct',
+  'insert', 'update', 'delete', 'findAndModify',
+]);
 
 /**
- * The database did not answer: lost, unless it is already.
- * @param {string} what Logged.
+ * The database did not answer: closes `localDatabase`.
+ * @param {string} what Why.
  */
 function noteNotAnswering(what) {
-  if (lost) return;
-  lost = true;
-  log.warn(`databaseHealth - database lost (${what}); its apps are stopped unless it answers within ${LOSS_CONFIRM_MS / 1000} s`);
-  fluxEventBus.publish('database:lost', { what });
-  lossTimer = setTimeout(() => {
-    lossTimer = null;
-    lossConfirmed = true;
-    log.error(`databaseHealth - the database has not answered for ${LOSS_CONFIRM_MS / 1000} s; stopping every app`);
-    fluxEventBus.publish('database:lossConfirmed', {});
-    tell(confirmedListeners);
-  }, LOSS_CONFIRM_MS);
-}
-
-/** The database answered a command: back, if it was lost. */
-function noteAnswered() {
-  if (!lost) return;
-  lost = false;
-  clearTimeout(lossTimer);
-  lossTimer = null;
-  const wasConfirmed = lossConfirmed;
-  lossConfirmed = false;
-  log.info('databaseHealth - the database answers again');
-  fluxEventBus.publish('database:back', { appsStopped: wasConfirmed });
-  if (wasConfirmed) tell(backListeners);
+  if (!globalState.localDatabase.ready) return;
+  log.warn(`databaseHealth - database lost (${what}); its apps are stopped unless it answers within ${ABSENCE_GRACE_MS / 1000} s`);
+  globalState.localDatabase.close(what);
 }
 
 /**
- * The database is lost from FluxOS's start until it first answers.
+ * The database answered a command: opens `localDatabase` when it was a data command.
+ * @param {{commandName: string}} event The client's commandSucceeded event.
+ */
+function noteAnswered({ commandName }) {
+  if (!DATA_COMMANDS.has(commandName)) return;
+  if (globalState.localDatabase.ready) return;
+  log.info('databaseHealth - the database answers');
+  globalState.localDatabase.open('the database answered');
+}
+
+/**
+ * Gives `localDatabase` its grace, from FluxOS's start: a database that never
+ * answers has its loss confirmed ABSENCE_GRACE_MS after it.
  * @returns {void}
  */
 function startLossWatch() {
-  noteNotAnswering('not answered since FluxOS started');
-}
-
-/**
- * @param {function(): void} callback Called once the database has been lost for lossConfirmMs.
- * @returns {void}
- */
-function onLossConfirmed(callback) {
-  confirmedListeners.push(callback);
-}
-
-/**
- * @param {function(): void} callback Called when the database answers again after a confirmed loss.
- * @returns {void}
- */
-function onBack(callback) {
-  backListeners.push(callback);
-}
-
-/** @returns {boolean} True while the database is lost. */
-function isLost() {
-  return lost;
+  globalState.localDatabase.setGrace(ABSENCE_GRACE_MS);
 }
 
 /**
@@ -204,15 +170,11 @@ function isSuspect() {
   return releaseTimer !== null;
 }
 
-/** Forget every count and release the hold; forget a loss. */
+/** Forget every count and release the hold. */
 function stop() {
   clearTimeout(releaseTimer);
   timedOut = [];
   release();
-  clearTimeout(lossTimer);
-  lossTimer = null;
-  lost = false;
-  lossConfirmed = false;
 }
 
 module.exports = {
@@ -220,7 +182,4 @@ module.exports = {
   isSuspect,
   stop,
   startLossWatch,
-  onLossConfirmed,
-  onBack,
-  isLost,
 };

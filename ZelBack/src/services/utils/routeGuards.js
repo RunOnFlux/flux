@@ -97,7 +97,7 @@ function requireBootSettled(req, res, next) {
  * does not exist yet.
  *
  * Put before a route's cache, as the other readiness guards are: a refusal that
- * reached the cache would be served for the cache's whole life. Not dbReady,
+ * reached the cache would be served for the cache's whole life. Not appDatabase,
  * which is about the global app registry being current, a later fact.
  * @param {object} req Request
  * @param {object} res Response
@@ -234,7 +234,7 @@ function requireOwnIdentityHoldingNothingWhenOut(held) {
  * unbuilt or behind, and a caller cannot tell that answer from a network with
  * fewer apps: FDM takes it as the app list and routes to it.
  *
- * Keyed on dbReady, which the sync orchestrator opens when a rebuild finishes
+ * Keyed on appDatabase, which the sync orchestrator opens when a rebuild finishes
  * and closes when it degrades. Runs ahead of the cache, so a refusal is never
  * stored and a stored answer is never served while the registry is not current.
  * @param {object} req Request
@@ -243,7 +243,7 @@ function requireOwnIdentityHoldingNothingWhenOut(held) {
  * @returns {*} next(), or a 503 carrying a Retry-After
  */
 function requireRegistryReady(req, res, next) {
-  if (globalState.dbReady) return next();
+  if (globalState.appDatabase.ready) return next();
   return serviceUnavailable(res, 'Node application registry is not current', BOOT_RETRY_AFTER_SECONDS);
 }
 

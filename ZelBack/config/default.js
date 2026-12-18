@@ -91,9 +91,6 @@ module.exports = {
     // being suspect suspectWindowMs after the last one.
     suspectRoundTrips: 4,
     suspectWindowMs: 30 * 60 * 1000,
-    // The database lost (not answering) this long, every app on disk is stopped
-    // (databaseHealthService): the shutdown grace.
-    lossConfirmMs: 7 * 60 * 1000,
     local: {
       database: `${dbPrefix}zelfluxlocal`,
       collections: {

@@ -20,6 +20,7 @@ describe('peerNotification tests', () => {
   // same object.
   let departingApps;
   let unconfirmedApps;
+  let appDatabase;
   let announceCycle;
   let findOneInDatabaseStub;
   let placementsOfStub;
@@ -129,6 +130,7 @@ describe('peerNotification tests', () => {
       announceCycle,
       runningAppsCache: new Set(),
       waitForBootAppsDecided: waitForBootAppsDecidedStub,
+      appDatabase,
     },
     '../utils/nodeSigner': { nodeSigner: nodeSignerStub },
     '../appManagement/appPlacements': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
@@ -169,9 +171,13 @@ describe('peerNotification tests', () => {
     // this suite's alone - evicting the entry instead would hand another object
     // to every module loaded after it, and globalState is a singleton whose
     // flags decide whether an operation may start at all.
+    let localDatabase;
     ({
-      departingApps, unconfirmedApps, announceCycle,
+      departingApps, unconfirmedApps, announceCycle, appDatabase, localDatabase,
     } = proxyquire('../../ZelBack/src/services/utils/globalState', {}));
+    // A node whose app database is current, unless a test says otherwise.
+    localDatabase.open('test');
+    appDatabase.open('test');
 
     peerNotification = loadPeerNotification();
   });
@@ -507,6 +513,18 @@ describe('peerNotification tests', () => {
       expect(sendToAllStub.calledOnce, 'the announcement goes out once boot has decided').to.be.true;
       const [message] = storeAppRunningMessageStub.firstCall.args;
       expect(message.apps.map((a) => a.name)).to.deep.equal(['app1']);
+    });
+
+    it('names no app until the app database is current', async () => {
+      appDatabase.close('not synced');
+
+      const cycle = peerNotification.checkAndNotifyPeersOfRunningApps();
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(installedAppsStub.called, 'read the installed apps from an app database not current').to.be.false;
+
+      appDatabase.open('synced');
+      await cycle;
+      expect(sendToAllStub.calledOnce).to.be.true;
     });
 
     it('renews the lapse of each app the announcement it sent named, from the announcement', async () => {

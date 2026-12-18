@@ -58,7 +58,7 @@ describe('tempMessageHold', () => {
     rows = database.collection(config.database.appsglobal.collections.appsHeldMessages);
     await rows.deleteMany({});
     await rows.createIndex({ key: 1 }, { unique: true });
-    globalState.dbReady = false;
+    globalState.appDatabase.close('test');
     store = sinon.stub().resolves(true);
     // an unpaid message is taken, untagged, unless a case says
     admit = sinon.stub().resolves({ fields: {} });
@@ -69,7 +69,7 @@ describe('tempMessageHold', () => {
 
   afterEach(async () => {
     await Promise.all(loaded.map((loadedHold) => loadedHold.stop()));
-    globalState.dbReady = false;
+    globalState.appDatabase.close('test');
     sinon.restore();
   });
 
@@ -82,7 +82,7 @@ describe('tempMessageHold', () => {
 
   it('checks what it holds once the registry is ready, and removes it', async () => {
     await hold.hold([{ message: message('a') }, { message: message('b') }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 0);
     expect(store.args.map(([m]) => m.hash).sort()).to.deep.equal(['a', 'b']);
   });
@@ -90,7 +90,7 @@ describe('tempMessageHold', () => {
   it('counts each row it removes as a change to what an allowance counts', async () => {
     await hold.hold([{ message: message('a') }, { message: message('b') }]);
     const before = pendingStoreChanges.count();
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 0);
     expect(pendingStoreChanges.count() - before).to.equal(2);
   });
@@ -99,7 +99,7 @@ describe('tempMessageHold', () => {
     const batch = ['a', 'b', 'c'].map((h) => ({ message: message(h) }));
     await Promise.all([1, 2, 3, 4, 5, 6].map(() => hold.hold(batch)));
     expect(await rows.countDocuments({})).to.equal(3);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 0);
     sinon.assert.callCount(store, 3);
   });
@@ -112,7 +112,7 @@ describe('tempMessageHold', () => {
   it('checks a message by the route it arrived on, with its frame', async () => {
     const frame = frameOf(message('a'));
     await hold.hold([{ message: frame.data, authenticated: true, relay: { message: frame, from: 'p' } }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(() => store.called);
     expect(store.firstCall.args[1]).to.deep.include({ furtherVerification: true, authenticated: true, frame });
   });
@@ -120,7 +120,7 @@ describe('tempMessageHold', () => {
   it('hands over the frame around the message it checks, as a live frame carries it', async () => {
     const frame = frameOf(message('a'));
     await hold.hold([{ message: frame.data, relay: { message: frame, from: 'p' } }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(() => store.called);
     expect(store.firstCall.args[1].frame.data).to.equal(store.firstCall.args[0]);
   });
@@ -129,7 +129,7 @@ describe('tempMessageHold', () => {
     const data = message('a', { zeta: 1, alpha: { yankee: [2, { beta: 3 }], bravo: null }, epoch: 1793960000000 });
     const frame = frameOf(JSON.parse(JSON.stringify(data)));
     await hold.hold([{ message: frame.data, relay: { message: frame, from: 'p' } }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(() => store.called);
     expect(JSON.stringify(store.firstCall.args[1].frame.data)).to.equal(JSON.stringify(data));
   });
@@ -148,7 +148,7 @@ describe('tempMessageHold', () => {
     const hop = [5, `${'a'.repeat(87)}=`];
     const frame = { ...frameOf(message('a'), 's', [hop]), padding: 'x'.repeat(1000) };
     await hold.hold([{ message: frame.data, relay: { message: frame, from: 'p' } }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(() => relay.called);
     const passedOn = relay.firstCall.args[0].message;
     expect(passedOn).to.not.have.property('padding');
@@ -194,7 +194,7 @@ describe('tempMessageHold', () => {
     const restarted = loadHold();
     await restarted.start(relay);
     expect(restarted.isEmpty()).to.equal(false);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(() => store.called);
   });
 
@@ -209,7 +209,7 @@ describe('tempMessageHold', () => {
       { message: message('fromsync') },
       { message: message('refused'), relay: { message: frameOf(message('refused')), from: 'p' } },
     ]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 0);
     sinon.assert.calledWith(relay, { message: frameOf(message('good')), from: 'p' }, true);
     sinon.assert.calledWith(relay, { message: frameOf(message('refused')), from: 'p' }, sinon.match.instanceOf(Error));
@@ -219,14 +219,14 @@ describe('tempMessageHold', () => {
   it('relays nothing the store did not take as new', async () => {
     store.resolves(false);
     await hold.hold([{ message: message('known'), relay: { message: frameOf(message('known')), from: 'p' } }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 0);
     sinon.assert.calledOnceWithExactly(relay, { message: frameOf(message('known')), from: 'p' }, false);
   });
 
   it('stops while the registry is rebuilt, and carries on when it opens', async () => {
-    globalState.dbReady = true;
-    store.callsFake(async () => { globalState.dbReady = false; return true; });
+    globalState.appDatabase.open('test');
+    store.callsFake(async () => { globalState.appDatabase.close('test'); return true; });
     await hold.hold([1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({ message: message(`m${i}`) })));
     await until(() => store.callCount >= 1);
     await new Promise((resolve) => { setTimeout(resolve, 30); });
@@ -234,7 +234,7 @@ describe('tempMessageHold', () => {
     expect(await rows.countDocuments({}), 'the drain ran on past the registry closing').to.be.above(0);
     store.resolves(true);
     store.callsFake(async () => true);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 0);
     expect(store.callCount).to.be.above(whileClosed - 1);
   });
@@ -247,7 +247,7 @@ describe('tempMessageHold', () => {
     const waited = hold.drained();
     await new Promise((resolve) => { setTimeout(resolve, 5); });
     await hold.hold(['a', 'b', 'c', 'd', 'last'].map((h) => ({ message: message(h) })));
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await waited;
     expect(await rows.countDocuments({ 'message.hash': 'last' })).to.equal(1);
     release(true);
@@ -277,7 +277,7 @@ describe('tempMessageHold', () => {
     store.withArgs(sinon.match({ hash: 'down' })).rejects(new MongoNetworkTimeoutError('timed out'));
     store.withArgs(sinon.match({ hash: 'bad' })).rejects(new Error('Invalid'));
     await hold.hold([{ message: message('down') }, { message: message('bad') }]);
-    globalState.dbReady = true;
+    globalState.appDatabase.open('test');
     await until(async () => await rows.countDocuments({}) === 1);
     expect((await rows.findOne({})).message.hash).to.equal('down');
   });
@@ -291,7 +291,7 @@ describe('tempMessageHold', () => {
       await hold.hold([{ message: fresh('a'), authenticated: true }]);
 
       expect((await rows.findOne({})).admission).to.deep.equal(fields);
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
       await until(() => store.called);
       expect(store.firstCall.args[1].admitted).to.deep.equal(fields);
     });

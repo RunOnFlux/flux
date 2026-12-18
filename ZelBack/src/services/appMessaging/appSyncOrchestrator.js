@@ -166,6 +166,7 @@ class AppSyncOrchestrator {
   #blockReceivedHandler = null;
   #peerThresholdHandler = null;
   #peersBelowHandler = null;
+  #stopLocalDatabaseWatch = null;
   #peerConnectedHandler = null;
   #peerDisconnectedHandler = null;
   #ephemeralSyncHandler = null;
@@ -303,6 +304,11 @@ class AppSyncOrchestrator {
       this.#peersReady = false;
       this.#onPeersDegraded();
     };
+    this.#stopLocalDatabaseWatch?.();
+    this.#stopLocalDatabaseWatch = globalState.localDatabase.onChange((answering) => {
+      if (answering) this.#onLocalDatabaseBack();
+      else this.#onLocalDatabaseLost();
+    });
     // Every join, because a peer arriving while the pool is short is what can
     // fill it. `peerThresholdReached` is a latched edge that fires once, so it
     // says nothing about a pool that has since lost a member; without this the
@@ -931,11 +937,40 @@ class AppSyncOrchestrator {
   }
 
   #onPeersDegraded() {
+    this.#appDatabaseStale('Degraded, pausing spawner');
+  }
+
+  /**
+   * The local database stopped answering: what it holds of the app database is not
+   * current from here, and is synced again once it answers.
+   * @returns {void}
+   */
+  #onLocalDatabaseLost() {
+    this.#appDatabaseStale('Local database lost, pausing spawner until it answers and the app database is synced again', { resyncing: true });
+  }
+
+  /**
+   * The local database answers again: the sync starts over, from peers or the
+   * block fallback.
+   * @returns {void}
+   */
+  #onLocalDatabaseBack() {
+    if (this.#state === STATES.DEGRADED) this.#tryStartSync();
+  }
+
+  /**
+   * The app database is no longer current: the sync starts over.
+   * @param {string} why Logged.
+   * @param {{resyncing?: boolean}} [options] `resyncing`: a resync under way starts
+   *   over too.
+   * @returns {void}
+   */
+  #appDatabaseStale(why, { resyncing = false } = {}) {
     // ZEROED, and before the state check, because this is not a state
     // transition - it is the counter losing its meaning. #blocksSinceSyncStarted
     // is a claim about time spent in a position to hear announcements, and the
-    // peer set has just gone, so credit earned before the gap does not add to
-    // credit earned after it. The state check below only admits READY and
+    // peer set has just gone, or the local database stopped storing what peers
+    // sent, so credit earned before the gap does not add to credit earned after it. The state check below only admits READY and
     // SYNCING; a node in RESYNCING that loses its peers again changes no state
     // at all and has exactly the same false credit to lose.
     //
@@ -946,15 +981,15 @@ class AppSyncOrchestrator {
     // appSyncDegradedThreshold (4 peers) was not hearing them, so answering
     // anyway served a view it no longer had. Everything else this method does
     // already takes that view - it drops #hashSyncComplete, #dbRebuilt,
-    // globalState.dbReady and #stateSyncComplete.
+    // globalState.appDatabase.ready and #stateSyncComplete.
     this.#blocksSinceSyncStarted = 0;
-    if (this.#state === STATES.READY || this.#state === STATES.SYNCING) {
+    if (this.#state === STATES.READY || this.#state === STATES.SYNCING || (resyncing && this.#state === STATES.RESYNCING)) {
       this.#setState(STATES.DEGRADED);
       this.#hashSyncComplete = false;
       this.#dbRebuilt = false;
-      globalState.dbReady = false;
+      globalState.appDatabase.close('not synced');
       this.#resetSyncState();
-      log.warn('AppSyncOrchestrator - Degraded, pausing spawner');
+      log.warn(`AppSyncOrchestrator - ${why}`);
     }
     this.#publishStateSyncAuthority();
   }
@@ -1160,8 +1195,11 @@ class AppSyncOrchestrator {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPSYNC_BEFORE_REBUILD);
       log.info('AppSyncOrchestrator - Rebuilding globalAppsInformation');
       await registryManager.reindexGlobalAppsInformation();
+      if (!globalState.appDatabase.open('synced')) {
+        this.#appDatabaseStale('Rebuilt while the local database is lost; synced again once it answers', { resyncing: true });
+        return;
+      }
       this.#dbRebuilt = true;
-      globalState.dbReady = true;
       log.info('AppSyncOrchestrator - DB ready');
     } catch (error) {
       log.error(`AppSyncOrchestrator - DB rebuild failed: ${error.message}`);
@@ -1409,6 +1447,8 @@ class AppSyncOrchestrator {
     if (this.#peerThresholdHandler) {
       this.#offPeerEvent('peerThresholdReached', this.#peerThresholdHandler);
     }
+    this.#stopLocalDatabaseWatch?.();
+    this.#stopLocalDatabaseWatch = null;
     if (this.#peersBelowHandler) {
       this.#offPeerEvent('peersBelowThreshold', this.#peersBelowHandler);
     }
@@ -1438,10 +1478,10 @@ class AppSyncOrchestrator {
 }
 
 // The state this node's running orchestrator is in now, where its state-sync attempt
-// stands, and whether its app registry is built (globalState.dbReady, which admitting an
+// stands, and whether its app registry is built (globalState.appDatabase.ready, which admitting an
 // app message needs) - harness-only, see fluxEventBus.js.
 fluxEventBus.snapshot('orchestrator', () => ({
-  state: globalState.appSyncState, attempt: running?.syncAttempt() ?? null, dbReady: globalState.dbReady,
+  state: globalState.appSyncState, attempt: running?.syncAttempt() ?? null, appDatabase: globalState.appDatabase.ready,
 }));
 
 module.exports = { AppSyncOrchestrator, STATES };

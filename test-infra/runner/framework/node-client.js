@@ -206,10 +206,9 @@ export function nodeClient(nodeNum) {
         'stream:gap',
         'boot:settled',
         'boot:deadline',
-        // boot's deadline passed with no peer: its apps are left to their lapse
-        'boot:awaitingPeers',
-        // the local database: lost, lost for its whole window (every app stopped), back
-        'database:lost', 'database:lossConfirmed', 'database:back',
+        // boot's deadline passed with the local database not answering or no peer:
+        // nothing removed, the apps decided once the app database is current
+        'boot:awaitingAppDatabase',
         // an app boot could not confirm this node still holds, held stopped; and the
         // answer once its location record could be read
         'boot:appUnconfirmed',
@@ -316,7 +315,7 @@ export function nodeClient(nodeNum) {
         // Every gate's edges (utils/asyncGate): opened, closed, closed for its
         // grace (`network`: the network lost), and that grace forgotten.
         ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
-          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver']
+          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase']
           .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected

@@ -118,9 +118,14 @@ describe('AppSyncOrchestrator', () => {
     peerEmitter.emit('peerThresholdReached', count);
   }
 
+  // Every orchestrator a test makes, stopped after it: one left started goes on
+  // answering the shared gates it subscribes to.
+  let made = [];
+
   function makeOrchestrator(overrides = {}) {
     const orchestrator = new AppSyncOrchestrator({ blockEmitter, ...makePeerOptions(), ...overrides });
     orchestrator.onMessageCapabilityChange(true);
+    made.push(orchestrator);
     return orchestrator;
   }
 
@@ -137,7 +142,7 @@ describe('AppSyncOrchestrator', () => {
     syncMissingHashesStub = sinon.stub().resolves({ resolved: 0, missing: 0, unreachable: 0, nextRetryHeight: null });
     getMissingHashesStub = sinon.stub().resolves([]);
     reindexStub = sinon.stub().resolves();
-    // The real module. dbReady stays closed - the assertions below are about the
+    // The real module. appDatabase stays closed - the assertions below are about the
     // orchestrator opening it - and only the boot-settled wait is spied, so a
     // test does not sit on a gate nothing here opens.
     globalStateStub = resetGlobalState();
@@ -211,7 +216,9 @@ describe('AppSyncOrchestrator', () => {
     ({ AppSyncOrchestrator, STATES } = proxyquire('../../ZelBack/src/services/appMessaging/appSyncOrchestrator', proxyquireMap));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(made.map((orchestrator) => orchestrator.stop().catch(() => {})));
+    made = [];
     clock.restore();
     sinon.restore();
   });
@@ -257,13 +264,35 @@ describe('AppSyncOrchestrator', () => {
       expect(reindexStub.calledOnce).to.be.true;
     });
 
-    it('should set dbReady after sync', async () => {
+    it('should open appDatabase after sync', async () => {
       const orchestrator = makeOrchestrator();
       orchestrator.start(defaultBootContext);
 
       blockEmitter.emit('blocksProcessed', 2555000);
       await clock.tickAsync(0);
-      expect(globalStateStub.dbReady).to.be.true;
+      expect(globalStateStub.appDatabase.ready).to.be.true;
+    });
+
+    it('closes the app database when the local database stops answering, and syncs it again once it answers', async () => {
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      expect(globalStateStub.appDatabase.ready, 'fixture: synced').to.be.true;
+      const rebuilds = reindexStub.callCount;
+
+      globalStateStub.localDatabase.close('no answer');
+      expect(globalStateStub.appDatabase.ready).to.be.false;
+      expect(orchestrator.state).to.equal(STATES.DEGRADED);
+
+      globalStateStub.localDatabase.open('answered');
+      expect(globalStateStub.appDatabase.ready, 'current again without a sync').to.be.false;
+      await clock.tickAsync(0);
+
+      expect(reindexStub.callCount, 'the app database was not rebuilt').to.be.above(rebuilds);
+      expect(globalStateStub.appDatabase.ready).to.be.true;
+      await orchestrator.stop();
     });
 
     it('should log DB ready after reindex', async () => {
@@ -2331,14 +2360,14 @@ describe('AppSyncOrchestrator', () => {
       startSyncing();
       await clock.tickAsync(0);
       expect(syncMissingHashesStub.callCount, 'the first attempt').to.equal(1);
-      expect(globalStateStub.dbReady, 'a failed attempt rebuilt the registry').to.not.equal(true);
+      expect(globalStateStub.appDatabase.ready, 'a failed attempt rebuilt the registry').to.not.equal(true);
 
       await clock.tickAsync(RETRY_MS - 1);
       expect(syncMissingHashesStub.callCount, 'retried before hashSyncRetryMs').to.equal(1);
 
       await clock.tickAsync(1);
       expect(syncMissingHashesStub.callCount, 'the retry').to.equal(2);
-      expect(globalStateStub.dbReady, 'the retry that succeeded rebuilt the registry').to.equal(true);
+      expect(globalStateStub.appDatabase.ready, 'the retry that succeeded rebuilt the registry').to.equal(true);
     });
 
     it('makes hashSyncMaxRetries attempts in all', async () => {
@@ -2377,7 +2406,7 @@ describe('AppSyncOrchestrator', () => {
       syncMissingHashesStub.resolves(done);
       await clock.tickAsync(RETRY_MS);
       expect(syncMissingHashesStub.callCount, 'the failed sync on recovery was retried').to.equal(MAX_RETRIES + 2);
-      expect(globalStateStub.dbReady).to.equal(true);
+      expect(globalStateStub.appDatabase.ready).to.equal(true);
     });
   });
 
@@ -2523,8 +2552,8 @@ describe('AppSyncOrchestrator', () => {
     });
   });
 
-  describe('dbReady on fallback paths', () => {
-    it('should set dbReady after block timer fallback when hash sync fails', async () => {
+  describe('appDatabase on fallback paths', () => {
+    it('should open appDatabase after block timer fallback when hash sync fails', async () => {
       syncMissingHashesStub.rejects(new Error('failed'));
 
       const orchestrator = makeOrchestrator();
@@ -2540,10 +2569,10 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(STATES.READY);
-      expect(globalStateStub.dbReady).to.be.true;
+      expect(globalStateStub.appDatabase.ready).to.be.true;
     });
 
-    it('should set dbReady when too few sync peers and block timer fires', async () => {
+    it('should open appDatabase when too few sync peers and block timer fires', async () => {
       getEligibleSyncPeersStub = sinon.stub().returns([]);
 
       const orchestrator = makeOrchestrator();
@@ -2559,10 +2588,10 @@ describe('AppSyncOrchestrator', () => {
       await clock.tickAsync(0);
 
       expect(orchestrator.state).to.equal(STATES.READY);
-      expect(globalStateStub.dbReady).to.be.true;
+      expect(globalStateStub.appDatabase.ready).to.be.true;
     });
 
-    it('should leave dbReady false when rebuildDb throws on fallback path', async () => {
+    it('should leave appDatabase closed when rebuildDb throws on fallback path', async () => {
       syncMissingHashesStub.rejects(new Error('failed'));
       reindexStub.rejects(new Error('reindex failed'));
 
@@ -2578,7 +2607,7 @@ describe('AppSyncOrchestrator', () => {
       }
       await clock.tickAsync(0);
 
-      expect(globalStateStub.dbReady).to.be.false;
+      expect(globalStateStub.appDatabase.ready).to.be.false;
       expect(orchestrator.state).to.not.equal(STATES.READY);
     });
   });

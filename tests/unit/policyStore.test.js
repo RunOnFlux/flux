@@ -1274,7 +1274,7 @@ describe('policyStore', () => {
   // WHAT DEPENDS ON THE BUNDLE HAS TO BE TOLD IT ARRIVED.
   //
   // The bundle names the iplocation artifact, so ipLocationSync cannot act until one is
-  // held - and it starts on dbReady, which is a fact about the app database and says
+  // held - and it starts on appDatabase, which is a fact about the app database and says
   // nothing about policy. Both chains hang off the peer threshold and nothing orders them,
   // so a consumer reading getArtifact at some moment of its own was reading a race.
   describe('telling the rest of the node the bundle changed', () => {

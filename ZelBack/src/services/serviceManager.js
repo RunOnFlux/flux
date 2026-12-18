@@ -53,6 +53,7 @@ const hardwareValidationService = require('./appLifecycle/hardwareValidationServ
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
 const { ABSENCE_GRACE_MS } = require('./utils/appConstants');
+const { Edge } = require('./utils/asyncGate');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
@@ -367,15 +368,20 @@ async function startFluxFunctions() {
     // Before the dependencies are waited for: a stalled one is what this sees.
     // Awaited so a trip recorded in this boot holds the node before boot acts.
     await hostStallService.start();
-    // The database is lost until it first answers: one that never does has the
-    // apps stopped, whatever else boot waits for. Back after that, the reconciler
-    // decides each app again.
+    // The local database is closed until it first answers: one closed for the absence
+    // grace has every app stopped and its folders receiving, whatever else boot waits
+    // for. The reconciler decides each app again once the app database is current.
     databaseHealthService.startLossWatch();
-    databaseHealthService.onLossConfirmed(() => {
+    let appsStoppedForDatabase = false;
+    globalState.localDatabase.onEdge((edge) => {
+      if (edge !== Edge.LOSS_CONFIRMED) return;
+      appsStoppedForDatabase = true;
       nodeStatusMonitor.stopAppsOnDisk().catch((err) => log.error(`stopping the apps on database loss: ${err.message}`));
     });
-    databaseHealthService.onBack(() => {
-      appReconciler.enqueueAll('databaseBack').catch((err) => log.error(`reconciling after database loss: ${err.message}`));
+    globalState.appDatabase.onChange((current) => {
+      if (!current || !appsStoppedForDatabase) return;
+      appsStoppedForDatabase = false;
+      appReconciler.enqueueAll('appDatabaseCurrent').catch((err) => log.error(`reconciling after database loss: ${err.message}`));
     });
     // Hard dependencies — nothing starts until these are confirmed.
     await dbHelper.waitForMongo();
@@ -475,7 +481,7 @@ async function startFluxFunctions() {
 
     // Migrate existing containers from 'unless-stopped'/'always' to 'no' restart policy.
     // Non-destructive — doesn't stop containers, just prevents Docker from auto-starting
-    // them on future daemon restarts. FluxOS manages container startup after dbReady.
+    // them on future daemon restarts. FluxOS manages container startup after appDatabase.
     dockerService.migrateContainerRestartPolicies();
 
     // Start the reconcile workqueue (the single container actuator) and the
@@ -515,7 +521,7 @@ async function startFluxFunctions() {
         name: 'whether the chain confirms this node', holds: false, isMet: () => nodeConfirmationService.isConfirmationStatusKnown(), whenMet: () => nodeConfirmationService.waitForConfirmationStatus(),
       },
       {
-        name: 'the app database ready', holds: false, isMet: () => globalState.dbReady, whenMet: () => globalState.waitForDbReady(),
+        name: 'the app database ready', holds: false, isMet: () => globalState.appDatabase.ready, whenMet: () => globalState.appDatabase.wait(),
       },
     ]);
     appStartupManager.manageAppsOnBoot(bootContext).catch((error) => {
@@ -824,7 +830,7 @@ async function startFluxFunctions() {
     // Services that read from zelappsinformation wait for the orchestrator
     // to finish rebuilding it rather than guessing a setTimeout delay.
     const startDbDependentServices = async () => {
-      await globalState.waitForDbReady();
+      await globalState.appDatabase.wait();
       log.info('DB ready - starting db-dependent services');
       // Interim until policyStore supersedes it at the userconfig rebase (see the
       // module header): keep the iplocation table fresh. The cached copy is

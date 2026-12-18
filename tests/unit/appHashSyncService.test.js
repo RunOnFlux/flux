@@ -1,5 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 const proxyquire = require('proxyquire').noCallThru();
 const apicache = require('apicache');
 const { REGISTRY_CACHE_GROUP, registryWritten } = require('../../ZelBack/src/services/utils/registryCache');
@@ -1375,7 +1376,7 @@ describe('appHashSyncService tests', () => {
     let localGlobalState;
 
     beforeEach(() => {
-      localGlobalState = { dbReady: true };
+      localGlobalState = { appDatabase: new AsyncGate(null, { open: true }) };
       localCollectionStub = {
         bulkWrite: sinon.stub().resolves({ ok: 1 }),
         insertMany: sinon.stub().resolves({ insertedCount: 0 }),
@@ -1524,7 +1525,7 @@ describe('appHashSyncService tests', () => {
       });
 
       it('leaves them to the full rebuild on a node whose registry is not built yet', async () => {
-        localGlobalState.dbReady = false;
+        localGlobalState.appDatabase.close('test');
         streamOne();
 
         await localModule.syncMissingHashes();

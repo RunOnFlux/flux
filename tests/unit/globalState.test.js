@@ -195,33 +195,27 @@ describe('globalState tests', () => {
     });
   });
 
-  describe('waitForDbReady', () => {
-    it('should resolve immediately when dbReady is already true', async () => {
-      globalState.dbReady = true;
-      await globalState.waitForDbReady();
+  describe('appDatabase', () => {
+    it('opens only while the local database is open, and closes with it', () => {
+      globalState.localDatabase.open('test');
+      globalState.appDatabase.open('synced');
+      expect(globalState.appDatabase.ready).to.equal(true);
+
+      globalState.localDatabase.close('not answering');
+      expect(globalState.appDatabase.ready).to.equal(false);
+      globalState.localDatabase.open('answering');
+      expect(globalState.appDatabase.ready, 'opened again without a sync').to.equal(false);
+      expect(globalState.appDatabase.open('synced again')).to.equal(true);
     });
 
-    it('should wait until dbReady is set to true', async () => {
-      globalState.dbReady = false;
+    it('resolves a wait once it opens', async () => {
+      globalState.localDatabase.open('test');
+      globalState.appDatabase.close('test');
       let resolved = false;
-      const promise = globalState.waitForDbReady().then(() => { resolved = true; });
+      const promise = globalState.appDatabase.wait().then(() => { resolved = true; });
       await new Promise((r) => setImmediate(r));
       expect(resolved).to.equal(false);
-      globalState.dbReady = true;
-      await promise;
-      expect(resolved).to.equal(true);
-    });
-
-    it('should resolve again after a reset cycle', async () => {
-      globalState.dbReady = true;
-      await globalState.waitForDbReady();
-
-      globalState.dbReady = false;
-      let resolved = false;
-      const promise = globalState.waitForDbReady().then(() => { resolved = true; });
-      await new Promise((r) => setImmediate(r));
-      expect(resolved).to.equal(false);
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
       await promise;
       expect(resolved).to.equal(true);
     });
