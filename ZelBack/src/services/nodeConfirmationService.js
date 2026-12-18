@@ -7,6 +7,7 @@ const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 const { peerManager } = require('./utils/FluxPeerManager');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
+const fluxEventBus = require('./utils/fluxEventBus');
 const log = require('../lib/log');
 
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
@@ -17,13 +18,15 @@ let started = false;
 let lastSuccessfulPoll = null;
 let capabilityCheck = Promise.resolve();
 
-// fluxd confirms this node: unknown until fluxd first says.
+// fluxd confirms this node: unknown until fluxd first gives a status other than
+// LOADING_CHAIN.
 const confirmed = new AsyncGate('confirmed', { unknown: true });
 // fluxd has said whether it confirms this node.
 const confirmationKnown = new AsyncGate('confirmationKnown');
 // The chain lists this node at the address it holds. Only there can it hold peers:
 // a peer refuses a node listed elsewhere until it has heard the node's move.
-const listedHere = new AsyncGate('listedHere', { below: [confirmed] });
+// Unknown while `confirmed` is.
+const listedHere = new AsyncGate('listedHere', { below: [confirmed], unknown: true });
 // Where fluxd last said the chain lists this node.
 let listedAt = null;
 // The node can be heard: listed at the address it reports, under its key, holding
@@ -62,13 +65,12 @@ function waitForConfirmationStatus() {
 }
 
 /**
- * Resolves once the chain is known not to list this node at the address it holds,
- * fluxd confirming it nowhere included: at once where it is not, when fluxd has
- * answered and the node knows its address.
+ * Resolves once fluxd's status says the chain does not list this node at the
+ * address it holds, fluxd confirming it nowhere included. fluxd unanswered or
+ * loading its chain says nothing either way.
  * @returns {Promise<void>}
  */
 async function whenNotListedHere() {
-  await confirmationKnown.wait();
   await fluxNetworkHelper.waitForLocalSocketAddress();
   // eslint-disable-next-line no-use-before-define
   readListedHere();
@@ -135,6 +137,7 @@ async function poll() {
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value
   }
+  fluxEventBus.count('confirmation:polled', 'status', rpcReachable ? (daemonStatus ?? 'none') : 'unanswered');
 
   // Future: use in-band NAK-based confirmation check instead of timeout.
   // See dev/in-band-confirmation-check.md
@@ -152,13 +155,15 @@ async function poll() {
       daemonConfirmed = false;
       log.warn('nodeConfirmationService - Daemon unreachable for full expiration window, confirmation lost');
       confirmed.close('fluxd unanswered for its expiration window');
+      confirmationKnown.open('fluxd unanswered for its expiration window');
     }
   }
 
-  if (rpcReachable) {
+  if (rpcReachable && daemonConfirmed !== null) {
     if (prevDaemonConfirmed !== daemonConfirmed) log.info(`nodeConfirmationService - Confirmation ${daemonConfirmed ? 'gained' : 'lost'}`);
     if (daemonConfirmed) confirmed.open('fluxd confirms the node');
     else confirmed.close(`fluxd reports ${daemonStatus ?? 'no status'}`);
+    confirmationKnown.open(`fluxd reports ${daemonStatus ?? 'no status'}`);
     // eslint-disable-next-line no-use-before-define
     readListedHere();
   }
@@ -219,6 +224,7 @@ async function readMessageCapability() {
  * @returns {void}
  */
 function readListedHere() {
+  if (!confirmed.known) return;
   const held = fluxNetworkHelper.getKnownLocalSocketAddress();
   if (daemonConfirmed && listedAt && held && socketAddressesMatch(listedAt, held)) listedHere.open(`listed at ${held}`);
   else listedHere.close(`listed at ${listedAt ?? 'no address'}, holds ${held ?? 'no address'}`);
@@ -259,7 +265,6 @@ async function start() {
   ownCollateral.onChange(recheckMessageCapability);
   daemonNodeKey.onChange(recheckMessageCapability);
   await poll();
-  confirmationKnown.open('fluxd asked');
   scheduleNext();
   log.info(`nodeConfirmationService - Started (confirmed=${daemonConfirmed}, messageCapable=${heard.ready})`);
 }

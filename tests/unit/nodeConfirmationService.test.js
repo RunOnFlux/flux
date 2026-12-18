@@ -519,6 +519,28 @@ describe('nodeConfirmationService', () => {
       expect(await settled(notListed)).to.equal(true);
     });
 
+    it('waits through fluxd unanswered', async () => {
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      await service.start();
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed)).to.equal(false);
+
+      setupNotConfirmed();
+      await advancePoll();
+      expect(await settled(notListed), 'fluxd then reported the node not confirmed').to.equal(true);
+    });
+
+    it('waits through fluxd loading its chain', async () => {
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await service.start();
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed)).to.equal(false);
+
+      setupNotConfirmed();
+      await advancePoll();
+      expect(await settled(notListed), 'fluxd then reported the node not confirmed').to.equal(true);
+    });
+
     it('resolves at once where fluxd confirms the node at another address', async () => {
       setupConfirmed();
       listedAt('1.2.3.9:16127');
@@ -547,6 +569,20 @@ describe('nodeConfirmationService', () => {
       await service.start();
 
       sinon.assert.calledOnceWithExactly(callback, false);
+    });
+
+    it('reports nothing while fluxd is unanswered or loading its chain', async () => {
+      const callback = sinon.spy();
+      service.confirmed.onChange((confirmed) => callback(confirmed));
+
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      await service.start();
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+
+      sinon.assert.notCalled(callback);
+      expect(service.confirmed.known).to.equal(false);
+      expect(service.listedHere.known).to.equal(false);
     });
 
     it('should fire on false→true transition', async () => {
@@ -1090,6 +1126,30 @@ describe('nodeConfirmationService', () => {
       expect(service.isDaemonStale()).to.be.false;
       expect(service.isConfirmed()).to.be.true;
       expect(service.canSendMessages()).to.be.true;
+    });
+  });
+
+  describe('waitForConfirmationStatus', () => {
+    const settled = async (promise) => {
+      let done = false;
+      promise.then(() => { done = true; });
+      await clock.tickAsync(0);
+      return done;
+    };
+
+    it('waits through fluxd unanswered and loading its chain, and resolves on its status', async () => {
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      await service.start();
+      const known = service.waitForConfirmationStatus();
+      expect(await settled(known), 'fluxd unanswered').to.equal(false);
+
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+      expect(await settled(known), 'fluxd loading its chain').to.equal(false);
+
+      setupConfirmed();
+      await advancePoll();
+      expect(await settled(known)).to.equal(true);
     });
   });
 
