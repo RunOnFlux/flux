@@ -2659,8 +2659,7 @@ function startOwnAddressWatch() {
 // itself, matched against these.
 const UNREACHABLE_MESSAGE = 'Flux communication is limited, other nodes on the network cannot reach yours through API calls';
 const UNAVAILABLE_MESSAGE = 'Flux is not available for outside communication';
-const BENCH_PUBLIC_IP_MESSAGE = 'Error getting publicIp from FluxBench';
-const REACHABILITY_MESSAGES = [UNREACHABLE_MESSAGE, UNAVAILABLE_MESSAGE, BENCH_PUBLIC_IP_MESSAGE];
+const REACHABILITY_MESSAGES = [UNREACHABLE_MESSAGE, UNAVAILABLE_MESSAGE];
 const IP_CHANGES_MESSAGE = 'IP changes over the limit allowed, one in 20 hours';
 const FLUXBENCH_VERSION_MESSAGE_PREFIX = 'Fluxbench Version Error.';
 const COLLISION_MESSAGE_PREFIXES = ['Flux collision detection.', 'Flux earlier collision detection'];
@@ -2700,15 +2699,12 @@ let availabilityMessage = null;
 let peerShortfallSeenAt = null;
 
 /**
- * Sets `message` as the availability check's, when no message stands or
- * `replace` says this one outranks the one standing.
+ * Sets `message` as the availability check's, when no message stands.
  * @param {string} message
- * @param {object} [options]
- * @param {boolean} [options.replace]
  * @returns {void}
  */
-function holdAvailabilityDos(message, { replace = false } = {}) {
-  if (nodeDosState.getRawDosMessage() && !replace) return;
+function holdAvailabilityDos(message) {
+  if (nodeDosState.getRawDosMessage()) return;
   availabilityMessage = message;
   nodeDosState.setDosMessage(message);
 }
@@ -3030,17 +3026,12 @@ async function checkMyFluxAvailability(retryNumber = 0, silent = []) {
         } if (benchMyIp && extractIp(benchMyIp) === localIp) {
           log.info('Public IP reported is the one already in use');
         } else {
-          log.info('FluxBench reported a invalid IP');
-          holdAvailabilityDos(BENCH_PUBLIC_IP_MESSAGE, { replace: true });
-          nodeDosState.addUnreachablePoints(15);
-          log.error('FluxBench wasnt able to detect flux node public ip');
+          log.warn(`No public IP to compare: FluxBench reported ${benchIpResponse.data}`);
         }
       } else {
-        log.info('FluxBench reported returned error on getpublicipcall');
-        holdAvailabilityDos(BENCH_PUBLIC_IP_MESSAGE, { replace: true });
-        nodeDosState.addUnreachablePoints(15);
-        log.error(nodeDosState.getRawDosMessage());
-        return false;
+        // A lookup that fails says nothing of whether this node is reached: the
+        // observer's answer counts as any other's.
+        log.warn('No public IP to compare: the lookup failed');
       }
     }
     nodeDosState.addUnreachablePoints(2);
