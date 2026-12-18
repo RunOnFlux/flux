@@ -38,8 +38,8 @@ const HOLDER = 1;
 const BOOT_DEADLINE_MS = 180000;
 // From FluxOS's release: after boot has decided, with room for a removal and an install.
 const REINSTALLED_LAPSES_AFTER_MS = BOOT_DEADLINE_MS + 150000;
-// A kept app's lapse acts this long before its record lapses (ownLocationLapse.LAPSE_MARGIN_MS).
-const HOLD_MARGIN_MS = 15000;
+// A kept app's lapse acts this long before its record lapses (shared.js fluxapps.lapseMarginS).
+const HOLD_MARGIN_MS = 2000;
 const CANARY_LAPSES_AFTER_MS = REINSTALLED_LAPSES_AFTER_MS + 5000;
 const CYCLE = 'apps:beforeAnnouncementCycle';
 

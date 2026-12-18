@@ -87,7 +87,7 @@ describe('coupled harness knobs track production', () => {
       config: { fluxapps, database: productionConfig().database },
     });
 
-    expect(knobs.announcementLeftAtRenewalMs(fluxapps.locationTtlS))
+    expect(knobs.announcementLeftAtRenewalMs(fluxapps.locationTtlS, fluxapps.lapseMarginS))
       .to.equal(appConstants.RUNNING_EXPIRY_MS - appConstants.ANNOUNCE_INTERVAL_MS);
   });
 
@@ -118,10 +118,10 @@ describe('coupled harness knobs track production', () => {
 
   it('rejects a turn that a renewed announcement does not outlast', () => {
     // No holder would act: each refuses a turn its own announcement lapses in.
-    const fleet = { removeFluxAppsPeriod: 2, daemonInfoIntervalMs: 1000, locationTtlS: 63 };
+    const fleet = { removeFluxAppsPeriod: 2, daemonInfoIntervalMs: 1000, locationTtlS: 63, lapseMarginS: 2 };
 
     expect(() => knobs.assertTurnPacing({
-      ...fleet, handbackTurnMs: knobs.announcementLeftAtRenewalMs(63),
+      ...fleet, handbackTurnMs: knobs.announcementLeftAtRenewalMs(63, 2),
     })).to.throw(/outlasts a renewed announcement/);
   });
 
@@ -150,6 +150,7 @@ describe('coupled harness knobs track production', () => {
 
     expect(knobs.PRODUCTION.absenceGraceS).to.equal(fluxapps.absenceGraceS);
     expect(knobs.PRODUCTION.locationTtlS).to.equal(fluxapps.locationTtlS);
+    expect(knobs.PRODUCTION.lapseMarginS).to.equal(fluxapps.lapseMarginS);
     // The ordering IS the property: appStartupManager expires on
     // (cleanShutdown && downtime > sigterm) || downtime > running.
     expect(fluxapps.absenceGraceS).to.be.below(fluxapps.locationTtlS);

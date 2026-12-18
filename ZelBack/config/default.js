@@ -577,11 +577,14 @@ module.exports = {
     // appConstants.js. Each record carries its own deadline and the collection
     // index is expireAt/expireAfterSeconds:0, so changing one of these takes
     // effect on records written after it, not on the ones already stored.
-    // A running-app location record: 125 minutes. It also SETS how often a node
-    // announces - appConstants derives the interval from it, two announcements
-    // to a lifetime with slack, so the pair cannot drift. There is no separate
-    // announce interval to keep in step with this number.
+    // A running-app location record: 125 minutes. With lapseMarginS it SETS how
+    // often a node announces: appConstants derives the interval from the two, so
+    // there is no separate announce interval to keep in step with them.
     locationTtlS: 7500,
+    // How long an announcement takes to reach every node. A node gives up an app
+    // this long before its own location record of it lapses, so none of its
+    // announcements arrives after the record has lapsed elsewhere.
+    lapseMarginS: 15,
     // How long a node may be absent - shut down, cut off from the network, or
     // without its local database - before it and the network treat its apps as
     // gone. It bounds an announced shutdown's location records, how long a g:

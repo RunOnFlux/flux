@@ -22,19 +22,13 @@ const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { AsyncGate } = require('../utils/asyncGate');
 const { RemovalOutcome } = require('../utils/removalOutcome');
-const { RUNNING_EXPIRY_MS } = require('../utils/appConstants');
+const { RUNNING_EXPIRY_MS, LAPSE_MARGIN_MS } = require('../utils/appConstants');
 const appQueryService = require('../appQuery/appQueryService');
 const appPlacements = require('../appManagement/appPlacements');
 const appUninstaller = require('./appUninstaller');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
 
-/**
- * How long before its record lapses an app's lapse acts: longer than an announcement
- * takes to reach every node, so none that names the app arrives after the record has
- * lapsed there.
- */
-const LAPSE_MARGIN_MS = 15000;
 // After a failed read of the installed apps, the lapses due are judged again this much later.
 const RETRY_MS = 60 * 1000;
 

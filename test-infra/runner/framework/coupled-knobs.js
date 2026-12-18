@@ -42,6 +42,7 @@ export const PRODUCTION = Object.freeze({
   removeFluxAppsPeriod: 11,
   handbackTurnMs: 60 * 60 * 1000,
   locationTtlS: 7500,
+  lapseMarginS: 15,
   absenceGraceS: 420,
   // A node's discovery passes: how often one runs, and how soon one that failed is
   // run again. The absence grace is the network-loss window, and what it has to
@@ -233,20 +234,29 @@ export function productionTurnRatio() {
 export const DEPARTURE_ANNOUNCE_MS = 1500;
 
 // appConstants.js: a node announces ANNOUNCES_PER_EXPIRY times per location
-// lifetime, less ANNOUNCE_SLACK. Held here for the same reason PRODUCTION is;
+// lifetime less its lapse margin, less ANNOUNCE_SLACK. Held here for the same reason PRODUCTION is;
 // tests/unit/coupledKnobs.test.js pins them to the product's.
 export const ANNOUNCES_PER_EXPIRY = 2;
 export const ANNOUNCE_SLACK = 0.04;
 
 /**
- * How long a holder's announcement still has to run at the moment it is renewed.
+ * How often a node announces (appConstants ANNOUNCE_INTERVAL_MS).
  * @param {number} locationTtlS
+ * @param {number} lapseMarginS
  * @returns {number} Milliseconds.
  */
-export function announcementLeftAtRenewalMs(locationTtlS) {
-  const expiryMs = locationTtlS * 1000;
-  const intervalMs = Math.floor((expiryMs * (1 - ANNOUNCE_SLACK)) / ANNOUNCES_PER_EXPIRY / 1000) * 1000;
-  return expiryMs - intervalMs;
+export function announceIntervalMs(locationTtlS, lapseMarginS) {
+  return Math.floor((((locationTtlS - lapseMarginS) * 1000) * (1 - ANNOUNCE_SLACK)) / ANNOUNCES_PER_EXPIRY / 1000) * 1000;
+}
+
+/**
+ * How long a holder's announcement still has to run at the moment it is renewed.
+ * @param {number} locationTtlS
+ * @param {number} lapseMarginS
+ * @returns {number} Milliseconds.
+ */
+export function announcementLeftAtRenewalMs(locationTtlS, lapseMarginS) {
+  return locationTtlS * 1000 - announceIntervalMs(locationTtlS, lapseMarginS);
 }
 
 /**
@@ -304,7 +314,7 @@ export function assertTurnPacing(fluxapps) {
     );
   }
   const ttlS = fluxapps.locationTtlS ?? PRODUCTION.locationTtlS;
-  const left = announcementLeftAtRenewalMs(ttlS);
+  const left = announcementLeftAtRenewalMs(ttlS, fluxapps.lapseMarginS ?? PRODUCTION.lapseMarginS);
   if (turn >= left) {
     throw new Error(
       'coupled-knobs: handbackTurnMs outlasts a renewed announcement.\n'
