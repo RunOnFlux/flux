@@ -3469,12 +3469,18 @@ describe('fluxCommunication tests', () => {
 
         expect(dropped()).to.have.length(1);
         expect(handled.getCalls().filter((call) => call.args[0] === 'gossip:moveRefused'), 'the move was refused and held').to.have.length(0);
-        // A copy of a held move is dropped before it is verified.
-        await peerManager.messageDispatcher(frame(move), { ...socket, key: '1.2.3.6:16127', ip: '1.2.3.6' });
-        sinon.assert.calledTwice(fluxCommunicationUtils.verifyFluxBroadcast);
       });
 
-      it('ends the fetch for it, and keeps no slot for it', async () => {
+      it('drops a further copy unverified: it is the same data', async () => {
+        const data = { type: 'fluxappremoved', ip: SENDER, broadcastedAt: { $add: [3, 4] } };
+        await peerManager.messageDispatcher(frame(data), socket);
+
+        await peerManager.messageDispatcher(frame(data), { ...socket, key: '1.2.3.6:16127', ip: '1.2.3.6' });
+
+        sinon.assert.calledOnce(fluxCommunicationUtils.verifyFluxBroadcast);
+      });
+
+      it('ends the fetch for it, and keeps it seen', async () => {
         const settled = sinon.spy(announcementFetch, 'settled');
         const sigterm = { type: 'fluxnodesigterm', ip: SENDER, broadcastedAt: 'soon' };
 
@@ -3482,7 +3488,7 @@ describe('fluxCommunication tests', () => {
 
         expect(dropped()).to.have.length(1);
         sinon.assert.calledOnceWithExactly(settled, objectHash(sigterm));
-        expect(cacheManager.announcementSeen.has(objectHash(sigterm)), 'a slot held for it').to.equal(false);
+        expect(cacheManager.announcementSeen.has(objectHash(sigterm)), 'no slot held for it').to.equal(true);
       });
 
       it('drops an app message whose hash is a query before anything reads it', async () => {
