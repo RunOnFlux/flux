@@ -20,7 +20,7 @@ const { networkHealthMonitor, HEALTH_STATUS } = require('../../ZelBack/src/servi
 
 const OWN = '129.3.3.3:16127';
 const COLLATERAL = 'COutPoint(38c04da72786b08adb309259cdd6d2128ea9059d0334afca127a5dc4e75bf174, 0)';
-const BENCH_PUBLIC_IP = 'Error getting publicIp from FluxBench';
+const UNAVAILABLE = 'Flux is not available for outside communication';
 
 const listing = (ip, collateral = COLLATERAL) => ({
   collateral, ip, confirmed_height: 1076535, pubkey: '04ab',
@@ -228,7 +228,7 @@ describe('fluxNetworkHelper own standing tests', () => {
 
     it('clears its own "not reachable" once reachable, though this node has too few peers', async () => {
       await unreachableEverywhere();
-      expect(dos().dosMessage, 'fixture: its own DOS').to.equal(BENCH_PUBLIC_IP);
+      expect(dos().dosMessage, 'fixture: its own DOS').to.equal(UNAVAILABLE);
 
       expect(await fluxNetworkHelper.checkMyFluxAvailability()).to.equal(true);
 
@@ -300,9 +300,9 @@ describe('fluxNetworkHelper own standing tests', () => {
         await clock.tickAsync(0);
       });
 
-      it('ends the verdict of a lookup that failed at the old address, so the node is fit to be confirmed at the new one', async () => {
+      it('ends the verdict counted at the old address, so the node is fit to be confirmed at the new one', async () => {
         await unreachableEverywhere();
-        expect(dos().dosMessage, 'fixture: its own DOS').to.equal(BENCH_PUBLIC_IP);
+        expect(dos().dosMessage, 'fixture: its own DOS').to.equal(UNAVAILABLE);
         expect(dos().dosState, 'fixture: over the limit').to.be.above(10);
 
         await move();
@@ -383,6 +383,27 @@ describe('fluxNetworkHelper own standing tests', () => {
       }
     });
 
+    describe('the public IP lookup', () => {
+      // the score and message of a pass that cannot reach the node, with the lookup answering `lookup`
+      const passWithLookup = async (lookup) => {
+        benchmarkService.getPublicIp.resolves(lookup);
+        await unreachableEverywhere();
+        const counted = dos();
+        nodeDosState.setDos(0, null);
+        fluxNetworkHelper.resetAvailabilityDos();
+        return counted;
+      };
+
+      it('counts nothing when it fails: the observers\' answers alone decide', async () => {
+        const ownAddress = await passWithLookup({ status: 'success', data: '129.3.3.3' });
+        expect(ownAddress.dosMessage, 'fixture: the observers took the node out').to.equal(UNAVAILABLE);
+
+        expect(await passWithLookup({ status: 'error' })).to.deep.equal(ownAddress);
+        expect(await passWithLookup({ status: 'success', data: '120' })).to.deep.equal(ownAddress);
+        sinon.assert.called(benchmarkService.getPublicIp);
+      });
+    });
+
     it('ends no DOS of another check\'s once reachable', async () => {
       nodeDosState.setDosMessage('Ports tested from outside failed. No answer over TCP: [49521].');
       nodeDosState.setDosStateValue(100);
@@ -398,8 +419,7 @@ describe('fluxNetworkHelper own standing tests', () => {
       nodeDosState.setDosMessage(COLLISION);
       nodeDosState.setDosStateValue(11);
       await unreachableEverywhere();
-      expect(dos().dosMessage, 'fixture: the message standing is the other check\'s').to.equal(BENCH_PUBLIC_IP);
-      nodeDosState.setDosMessage(COLLISION);
+      expect(dos().dosMessage, 'a pass that cannot reach the node and whose lookup fails').to.equal(COLLISION);
       enoughPeers();
 
       await fluxNetworkHelper.checkMyFluxAvailability();

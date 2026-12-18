@@ -1882,6 +1882,13 @@ describe('fluxNetworkHelper tests', () => {
   describe('checkMyFluxAvailability tests', () => {
     let getRandomExternalObserver;
 
+    // Six observers that cannot reach the node, two each: the score past which it
+    // is out of service, with nothing added for the public IP lookup.
+    const expectOnlyObserversCounted = () => {
+      expect(nodeDosState.effectiveDosState()).to.equal(12);
+      expect(nodeDosState.getDosMessage()).to.equal('Flux is not available for outside communication');
+    };
+
     before(requireMongo);
 
     beforeEach(() => {
@@ -2183,7 +2190,7 @@ describe('fluxNetworkHelper tests', () => {
       try {
         await fluxNetworkHelper.checkMyFluxAvailability();
         sinon.assert.calledWith(infoSpy, 'No public IP to compare: fluxd has no address for this node yet');
-        expect(nodeDosState.getDosMessage()).to.not.equal('Error getting publicIp from FluxBench');
+        expectOnlyObserversCounted();
       } finally {
         fluxNetworkHelper.resetAvailabilityDos();
         nodeDosState.setDosMessage(null);
@@ -2191,7 +2198,7 @@ describe('fluxNetworkHelper tests', () => {
       }
     });
 
-    it('asks FluxBench while a fluxd that decides no address does not answer, and counts its failure', async () => {
+    it('asks FluxBench while a fluxd that decides no address does not answer, and counts only what the observers answered', async () => {
       const benchPublicIp = sinon.stub(benchmarkService, 'getPublicIp').returns({ status: 'error' });
       await fluxNetworkHelper.getPublicIp();
       benchPublicIp.resetHistory();
@@ -2204,7 +2211,7 @@ describe('fluxNetworkHelper tests', () => {
       try {
         expect(result).to.be.false;
         sinon.assert.called(benchPublicIp);
-        expect(nodeDosState.getDosMessage()).to.equal('Error getting publicIp from FluxBench');
+        expectOnlyObserversCounted();
       } finally {
         fluxNetworkHelper.resetAvailabilityDos();
         nodeDosState.setDosMessage(null);
@@ -2225,7 +2232,7 @@ describe('fluxNetworkHelper tests', () => {
       try {
         expect(result).to.be.false;
         sinon.assert.called(benchPublicIp);
-        expect(nodeDosState.getDosMessage()).to.not.equal('Error getting publicIp from FluxBench');
+        expectOnlyObserversCounted();
       } finally {
         // The points this check counted stay with the module.
         fluxNetworkHelper.resetAvailabilityDos();
