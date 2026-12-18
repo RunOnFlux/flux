@@ -1565,25 +1565,85 @@ describe('FluxPeerManager tests', () => {
   });
 
   describe('peers gate', () => {
-    it('opens on the first peer added and closes when the last one leaves', () => {
+    // appSyncPeerThreshold 12 up, appSyncDegradedThreshold 4 down.
+    const UP = config.fluxapps.appSyncPeerThreshold;
+    const DOWN = config.fluxapps.appSyncDegradedThreshold;
+    const ipOf = (n) => `10.0.${Math.floor(n / 250)}.${(n % 250) + 1}`;
+    const addPeers = (from, to) => {
+      for (let n = from; n < to; n += 1) manager.add(createMockWs(ipOf(n)), ipOf(n), '16127', { source: PEER_SOURCE.RANDOM });
+    };
+    const removePeers = (from, to) => {
+      for (let n = from; n < to; n += 1) manager.remove(`${ipOf(n)}:16127`, 1006);
+    };
+
+    it('opens once the peers held reach the threshold, and closes only below the degraded level', () => {
       const seen = [];
       manager.peers.onChange((open) => seen.push(open));
       expect(manager.peers.ready).to.equal(false);
 
-      manager.add(createMockWs('10.0.0.1'), '10.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
-      manager.add(createMockWs('10.0.0.2'), '10.0.0.2', '16127', { source: PEER_SOURCE.INBOUND });
-      manager.remove('10.0.0.1:16127', 1006);
-      expect(manager.peers.ready, 'one peer still held').to.equal(true);
-      manager.remove('10.0.0.2:16127', 1006);
+      addPeers(0, UP - 1);
+      expect(manager.peers.ready, 'below the threshold').to.equal(false);
+      addPeers(UP - 1, UP);
+      expect(manager.peers.ready, 'at the threshold').to.equal(true);
+      removePeers(DOWN, UP);
+      expect(manager.peers.ready, 'at the degraded level').to.equal(true);
+      removePeers(DOWN - 1, DOWN);
+      expect(manager.peers.ready, 'below the degraded level').to.equal(false);
+      addPeers(DOWN - 1, UP - 1);
+      expect(manager.peers.ready, 'back, below the threshold').to.equal(false);
+      addPeers(UP - 1, UP);
 
-      expect(manager.peers.ready).to.equal(false);
-      expect(seen).to.deep.equal([true, false]);
+      expect(manager.peers.ready).to.equal(true);
+      expect(seen).to.deep.equal([true, false, true]);
     });
 
     it('closes when every connection is dropped', () => {
-      manager.add(createMockWs('10.0.0.1'), '10.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
+      addPeers(0, UP);
       manager.dropAllConnections();
       expect(manager.peers.ready).to.equal(false);
+    });
+
+    describe('a peer reconnecting through a link handshake', () => {
+      let settle;
+      // One above the degraded level, so another peer leaving mid-handshake leaves
+      // the node exactly at it only while the reconnect counts.
+      beforeEach(() => {
+        addPeers(0, UP);
+        removePeers(DOWN + 1, UP);
+        expect(manager.peers.ready, 'fixture: held above the degraded level').to.equal(true);
+        manager.linkHandshake = () => new Promise((resolve) => { settle = resolve; });
+      });
+      const reconnectAndLoseAnother = () => {
+        const ws = createMockWs(ipOf(0));
+        manager.add(ws, ipOf(0), '16127', { source: PEER_SOURCE.RANDOM });
+        removePeers(DOWN, DOWN + 1);
+        return ws;
+      };
+
+      it('stays held while its handshake runs, and once it joins', async () => {
+        const below = sinon.spy();
+        manager.on('peersBelowThreshold', below);
+
+        reconnectAndLoseAnother();
+        expect(manager.peers.ready, 'handshaking').to.equal(true);
+        settle();
+        await new Promise(setImmediate);
+
+        expect(manager.peers.ready).to.equal(true);
+        sinon.assert.notCalled(below);
+      });
+
+      it('is gone when its connection closes before the handshake settles', () => {
+        const below = sinon.spy();
+        manager.on('peersBelowThreshold', below);
+
+        const ws = reconnectAndLoseAnother();
+        expect(manager.peers.ready, 'handshaking').to.equal(true);
+        ws.onclose({ code: 1006 });
+
+        expect(manager.peers.ready).to.equal(false);
+        sinon.assert.calledOnce(below);
+      });
     });
   });
 
