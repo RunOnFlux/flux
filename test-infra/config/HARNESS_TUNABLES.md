@@ -79,6 +79,7 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.imageUpdateInitialDelayMinMs` | 600000 | 1000 | 600.0x |
 | `fluxapps.installation.delay` | 120 | 5 | 24.0x |
 | `fluxapps.installCollisionWaitMs` | 90000 | 5000 | 18.0x |
+| `fluxapps.lapseMarginS` | 15 | 2 | 7.5x |
 | `fluxapps.locationTtlS` | 7500 | 63 | 119.0x |
 | `fluxapps.masterSlaveIntervalMs` | 30000 | 3000 | 10.0x |
 | `fluxapps.masterSlaveStaggerMs` | 180000 | 18000 | 10.0x |

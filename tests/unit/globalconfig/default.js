@@ -361,6 +361,7 @@ module.exports = {
     // next app's starts. A removal past it keeps running.
     appRemovalDeadlineMs: 5 * 60 * 1000,
     locationTtlS: 7500,
+    lapseMarginS: 15,
     installingTtlS: 900,
     installErrorTtlS: 86400,
     tempMsgTtlS: 3600,

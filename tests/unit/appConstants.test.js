@@ -110,39 +110,39 @@ describe('appConstants tests', () => {
     });
   });
 
-  describe('the announce interval derived from the location expiry', () => {
+  describe('the announce interval derived from the location expiry and the lapse margin', () => {
     // proxyquire rather than the loaded config, so the derivation is exercised
     // against the numbers the fleet and the harness actually run rather than
     // against one of them.
-    const derive = (locationTtlS) => {
+    const derive = (locationTtlS, lapseMarginS) => {
       // eslint-disable-next-line global-require
       const proxyquire = require('proxyquire');
       const real = require('config');
 
       return proxyquire('../../ZelBack/src/services/utils/appConstants', {
-        config: { ...real, fluxapps: { ...real.fluxapps, locationTtlS } },
+        config: { ...real, fluxapps: { ...real.fluxapps, locationTtlS, lapseMarginS } },
       }).ANNOUNCE_INTERVAL_MS;
     };
 
-    it('reproduces what production and the harness carried by hand', () => {
-      expect(derive(7500), 'production announced hourly against a 125 minute row').to.equal(3600000);
-      expect(derive(63), 'the harness announced every 30s against a 63s row').to.equal(30000);
+    it('gives production and the harness their intervals', () => {
+      expect(derive(7500, 15), 'production: a 125 minute row, given up 15 s early').to.equal(3592000);
+      expect(derive(63, 2), 'the harness: a 63 s row, given up 2 s early').to.equal(29000);
     });
 
-    it('fits two announcements inside one row lifetime, with slack', () => {
-      [7500, 63, 300, 86400].forEach((ttl) => {
-        const expiry = ttl * 1000;
-        const interval = derive(ttl);
+    it('fits two announcements before the node gives its app up, with slack', () => {
+      [[7500, 15], [63, 2], [300, 2], [86400, 15]].forEach(([ttl, margin]) => {
+        const lapse = (ttl - margin) * 1000;
+        const interval = derive(ttl, margin);
 
-        expect(interval * 2, `two announcements do not fit inside a ${ttl}s row`).to.be.below(expiry);
-        // A node that misses one announcement is refreshed by the next with
-        // time to spare, rather than exactly as the row lapses.
-        expect(expiry - interval * 2, `a ${ttl}s row leaves a missed announcement no slack`).to.be.at.least(expiry * 0.03);
+        expect(interval * 2, `two announcements do not fit before a ${ttl}s row's lapse`).to.be.below(lapse);
+        // A node that misses one announcement renews the row with time to
+        // spare, rather than exactly as it gives its app up.
+        expect(lapse - interval * 2, `a ${ttl}s row leaves a missed announcement no slack`).to.be.at.least(lapse * 0.03);
       });
     });
 
-    it('moves with the expiry, so the pair cannot drift', () => {
-      expect(derive(126)).to.equal(derive(63) * 2);
+    it('shortens as the margin grows, so the pair cannot drift', () => {
+      expect(derive(7500, 60)).to.be.below(derive(7500, 15));
     });
   });
 

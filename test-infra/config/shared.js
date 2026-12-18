@@ -205,9 +205,12 @@ module.exports = {
     // appConstants derives that from this number, so compressing this one
     // compresses both and the ratio between them - how many announcements a
     // node may miss before its apps look gone - is structural rather than a
-    // pairing this file has to hold. 63s gives a 30s announce, the value this
-    // file used to carry by hand.
+    // pairing this file has to hold. With lapseMarginS, 63s gives a 29s announce.
     locationTtlS: 63,
+    // How long an announcement takes to reach every node: not compressed, it is
+    // real work. It reaches a harness fleet in under a second
+    // (coupled-knobs DEPARTURE_ANNOUNCE_MS).
+    lapseMarginS: 2,
     // NOT the announce ratio, deliberately. What locationTtlS is coupled to is
     // a compressed clock; what this is measured across is a NODE BOOT, and the
     // harness does not compress boots. Measured on cindy under a MAXN=6 gate: a

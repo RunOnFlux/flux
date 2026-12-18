@@ -41,7 +41,7 @@ describe('ownLocationLapse tests', () => {
       '../utils/globalState': globalState,
       '../utils/fluxEventBus': { publish: sinon.stub() },
       '../utils/removalOutcome': { RemovalOutcome: { REMOVED: 'removed', NOT_INSTALLED: 'notInstalled' } },
-      '../utils/appConstants': { RUNNING_EXPIRY_MS: EXPIRY_MS },
+      '../utils/appConstants': { RUNNING_EXPIRY_MS: EXPIRY_MS, LAPSE_MARGIN_MS: MARGIN_MS },
       '../appQuery/appQueryService': { installedApps },
       '../appManagement/appPlacements': { placementsOf },
       './appUninstaller': appUninstallerStub,

@@ -35,6 +35,7 @@ import { dbClient } from '../framework/db-client.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { announceIntervalMs } from '../framework/coupled-knobs.js';
 
 const subnet = getSubnetConfig();
 const SUBJECT = 1;
@@ -45,10 +46,10 @@ const GRACE_RAN_OUT = 'gate:beforeLossConfirmed';
 // A cut node's peers are gone within this.
 const PEERS_GONE_MS = 30000;
 const LOCATION_TTL_S = 300;
-// appConstants ANNOUNCE_INTERVAL_MS for LOCATION_TTL_S.
-const ANNOUNCE_MS = Math.floor((LOCATION_TTL_S * 1000 * 0.96) / 2 / 1000) * 1000;
-// ownLocationLapse LAPSE_MARGIN_MS: the lapse acts this long before the record does.
-const LAPSE_MARGIN_MS = 15000;
+// shared.js fluxapps.lapseMarginS: the lapse acts this long before the record does.
+const LAPSE_MARGIN_S = 2;
+const LAPSE_MARGIN_MS = LAPSE_MARGIN_S * 1000;
+const ANNOUNCE_MS = announceIntervalMs(LOCATION_TTL_S, LAPSE_MARGIN_S);
 // shared.js availabilityRecheckMs: how soon a failed availability check is run again.
 const AVAILABILITY_RECHECK_MS = 20000;
 const OUT_OF_SERVICE = 'is out of service once it has held no peer for the absence grace, its app running';
