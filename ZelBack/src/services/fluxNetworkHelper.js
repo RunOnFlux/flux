@@ -2771,26 +2771,65 @@ function onPeerConnected() {
   releaseShortfall();
 }
 
-// The IP change hold this node's own address record holds, `{ fromHeight }`,
-// as last read or written: null when none stands.
+// The IP change hold this node's own address record holds, `{ fromHeight, address,
+// inForce }` - `address` the one the record moved the node to, `inForce` whether the
+// hold has taken the node out of service - as last read or written: null when none
+// stands.
 let ipChangeHold = null;
+// Open while the chain lists this node at the address it holds (holdIpChangesOnceListed).
+let listedHereGate = null;
+
+/**
+ * Whether the chain lists this node at the address its hold moved it to. With no
+ * gate given, the node is taken as listed there.
+ * @returns {boolean}
+ */
+function listedAtHoldAddress() {
+  if (!listedHereGate) return true;
+  const { address } = ipChangeHold;
+  return listedHereGate.ready && (!address || socketAddressesMatch(localSocketAddress, address));
+}
 
 /**
  * Holds this node out of service, a sticky DOS of its own owner, while its IP
  * change hold stands: until the chain is IP_CHANGE_WINDOW_BLOCKS past the height
- * it started at, and while no height is known, or none was when it started.
- * Releases that owner's DOS otherwise.
- * @returns {boolean} Whether the node is held.
+ * it started at, and while no height is known, or none was when it started. The
+ * hold takes the node out of service only once the chain lists it at the address
+ * the hold moved it to, so the confirmation that lists it there is signed first;
+ * from then until the hold ends it stays out. Releases that owner's DOS otherwise.
+ * @returns {boolean} Whether a hold stands.
  */
 function applyIpChangeHold() {
   const height = daemonServiceMiscRpcs.chainHeight();
   const fromHeight = ipChangeHold?.fromHeight ?? null;
   if (ipChangeHold && (!height || fromHeight === null || height - fromHeight < IP_CHANGE_WINDOW_BLOCKS)) {
+    if (!ipChangeHold.inForce) {
+      if (!listedAtHoldAddress()) return true;
+      ipChangeHold.inForce = true;
+      // Kept with the hold's start, so a restart holds the node out at once and a
+      // hold started later waits for its own listing.
+      if (fromHeight !== null) {
+        updateOwnAddressRecord({ ipChangeHoldInForceFrom: fromHeight })
+          .catch((error) => log.error(`IP change hold - ${error.message}`));
+      }
+    }
     nodeDosState.setStickyDos(StickyDosOwner.IP_CHANGES, IP_CHANGES_MESSAGE);
     return true;
   }
   nodeDosState.clearStickyDos(StickyDosOwner.IP_CHANGES);
   return false;
+}
+
+/**
+ * Has the IP change hold take this node out of service only once `listedHere` is
+ * open at the address the hold moved it to.
+ * @param {import('./utils/asyncGate').AsyncGate|null} listedHere Open while the chain
+ *   lists this node at the address it holds; null takes the node as listed there.
+ * @returns {void}
+ */
+function holdIpChangesOnceListed(listedHere) {
+  listedHereGate = listedHere;
+  listedHere?.onChange(() => applyIpChangeHold());
 }
 
 /**
@@ -2833,6 +2872,8 @@ async function loadIpChanges() {
   const stored = { heights: record?.ipChangeHeights, hold: record?.ipChangeHold };
   return {
     exists: Boolean(record),
+    address: record?.socketAddress ?? null,
+    inForceFrom: record?.ipChangeHoldInForceFrom ?? null,
     heights: stored.heights ?? [],
     hold: stored.hold ? { fromHeight: stored.hold.fromHeight ?? null, blocks: IP_CHANGE_WINDOW_BLOCKS } : null,
     stored,
@@ -2867,7 +2908,11 @@ const ipChangeRule = blockWindowRule({
   save: saveIpChanges,
   judge: judgeIpChanges,
   apply: (state) => {
-    ipChangeHold = state.hold ? { fromHeight: state.hold.fromHeight } : null;
+    ipChangeHold = state.hold ? {
+      fromHeight: state.hold.fromHeight,
+      address: state.address,
+      inForce: state.hold.fromHeight !== null && state.inForceFrom === state.hold.fromHeight,
+    } : null;
     applyIpChangeHold();
   },
 });
@@ -4260,6 +4305,7 @@ module.exports = {
   startOwnAddressWatch,
   followPublicPorts,
   startIpChangeHoldWatch,
+  holdIpChangesOnceListed,
   setSyncthingListenerKnown,
   enforceIpChangeHold,
   setIpChangeHold,

@@ -21,6 +21,7 @@ const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const spawnerControl = require('../../ZelBack/src/services/utils/spawnerControl');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 const log = require('../../ZelBack/src/lib/log');
 const { Collection } = require('mongodb');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
@@ -867,6 +868,16 @@ describe('fluxNetworkHelper own address tests', () => {
     const HEIGHT = 50000;
     const IP_CHANGES = 'IP changes over the limit allowed, one in 20 hours';
     const fullRecord = () => records.findOne({ _id: 'own' });
+    // the record once `holds` says it has been written so
+    const waitForRecord = async (holds) => {
+      for (let i = 0; i < 100; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        if (holds(await fullRecord())) return;
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+      throw new Error('the record was not written');
+    };
     let height;
     let held;
     let stopListening;
@@ -1168,6 +1179,79 @@ describe('fluxNetworkHelper own address tests', () => {
       const record = await fullRecord();
       expect(record.ipChangeHeights).to.deep.equal([HEIGHT]);
       expect(record).to.not.have.property('recentIpChanges');
+    });
+
+    describe('once the chain lists the node at the address it moved to', () => {
+      let listedHere;
+
+      beforeEach(() => {
+        listedHere = new AsyncGate();
+        fluxNetworkHelper.holdIpChangesOnceListed(listedHere);
+      });
+
+      afterEach(() => {
+        fluxNetworkHelper.holdIpChangesOnceListed(null);
+      });
+
+      const secondChange = async (from, to) => {
+        configure(from);
+        await records.insertOne({ _id: 'own', socketAddress: `${from}:16127`, movedFrom: null, ipChangeHeights: [HEIGHT - 2399] });
+        await fluxNetworkHelper.handleOwnAddress(`${to}:16127`);
+      };
+
+      it('is held in service, so the confirmation there can be signed, until the chain lists it there', async () => {
+        await secondChange('198.51.100.70', '198.51.100.71');
+        expect((await fullRecord()).ipChangeHold, 'fixture: a hold stands').to.deep.equal({ fromHeight: HEIGHT });
+        sinon.assert.notCalled(held);
+        expect(nodeDosState.getDosMessage()).to.equal(null);
+
+        listedHere.open('listed at 198.51.100.71:16127');
+
+        sinon.assert.calledOnceWithExactly(held, IP_CHANGES);
+        expect(nodeDosState.getDosMessage()).to.equal(IP_CHANGES);
+      });
+
+      it('is not taken out of service by the chain listing it at the address it left', async () => {
+        listedHere.open('listed at 198.51.100.72:16127');
+
+        await secondChange('198.51.100.72', '198.51.100.73');
+
+        expect(fluxNetworkHelper.getKnownLocalSocketAddress(), 'fixture: the node switched').to.equal('198.51.100.73:16127');
+        sinon.assert.notCalled(held);
+        expect(nodeDosState.getDosMessage()).to.equal(null);
+      });
+
+      it('stays out of service once held, though the chain stops listing it', async () => {
+        await secondChange('198.51.100.74', '198.51.100.75');
+        listedHere.open('listed at 198.51.100.75:16127');
+
+        listedHere.close('fluxd reports EXPIRED');
+
+        expect(nodeDosState.getDosMessage()).to.equal(IP_CHANGES);
+      });
+
+      it('holds a node out at once on a restart once its hold has taken it out of service', async () => {
+        await secondChange('198.51.100.76', '198.51.100.77');
+        listedHere.open('listed at 198.51.100.77:16127');
+        await waitForRecord((record) => record.ipChangeHoldInForceFrom === HEIGHT);
+        listedHere.close('starting');
+
+        restart();
+        expect(await fluxNetworkHelper.enforceIpChangeHold()).to.equal(true);
+
+        expect(nodeDosState.getDosMessage()).to.equal(IP_CHANGES);
+      });
+
+      it('waits for its own listing where an earlier hold was in force', async () => {
+        await records.insertOne({
+          _id: 'own', socketAddress: '198.51.100.78:16127', movedFrom: '198.51.100.79:16127', ipChangeHold: { fromHeight: HEIGHT }, ipChangeHoldInForceFrom: HEIGHT - 100,
+        });
+
+        restart();
+        expect(await fluxNetworkHelper.enforceIpChangeHold()).to.equal(true);
+
+        expect(nodeDosState.getDosMessage()).to.equal(null);
+      });
     });
 
     it('holds the node out of service across a restart until the chain is 2400 blocks past its hold, whatever the clock says', async () => {
