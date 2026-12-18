@@ -252,8 +252,10 @@ module.exports = {
     spawnReconfirmDelayMs: 30000,
     globalCmdDelayMs: 100,
     discoveryAutostart: false,
-    discoveryRetryMs: 5000,
-    discoveryFailRetryMs: 5000,
+    // Compressed by absenceGraceS's factor (420 s to 30 s): the grace spans as many
+    // passes as in production (coupled-knobs assertGraceSpansDiscovery).
+    discoveryRetryMs: 4286,
+    discoveryFailRetryMs: 8572,
     connectionBackoffMs: [2000, 5000, 10000, 15000],
     nodeMonitorIntervalMs: 10000,
     spawnDeferrals: {

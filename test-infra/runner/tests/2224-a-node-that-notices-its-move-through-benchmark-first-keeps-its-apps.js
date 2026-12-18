@@ -50,6 +50,7 @@ describe('a node that notices its move through benchmark first keeps its apps', 
   let idx;
   let nodeIp;
   let movedIp;
+  let moveMark;
   const appName = `e2ebenchfirst${Date.now()}`;
   const client = (i) => env.clients[i];
   const isUp = async () => {
@@ -105,6 +106,7 @@ describe('a node that notices its move through benchmark first keeps its apps', 
     const heldMove = async (i) => (await dbClient(i + 1).getAppStateEvents({ ip: oldSocket, type: 'ipchanged' }))
       .some((event) => event.data?.newIP === newSocket);
 
+    moveMark = client(idx).getLastEventId();
     await moveNodeAddress(client(idx).container, movedIp, nodeIp);
     await client(idx).followTo(movedIp);
     await setNodeAddress(nodeIp, movedIp, { scope: 'benchmark' });
@@ -114,6 +116,21 @@ describe('a node that notices its move through benchmark first keeps its apps', 
     await waitFor(async () => (await Promise.all(peers.map(heldMove))).every(Boolean), {
       timeout: 240000, interval: 5000, label: 'every peer holds the move',
     });
+  });
+
+  // The move drops every connection the node held (they were made to its old
+  // address), which closes its peers gate and starts its absence grace; discovery
+  // has to bring a peer back first. The shared fleet's grace spans as many discovery
+  // passes as production's (coupled-knobs assertGraceSpansDiscovery).
+  it('keeps its network across its own move: a peer is back before any loss is confirmed', async function () {
+    this.timeout(180000);
+    const since = (name) => client(idx).getEventBuffer().filter((e) => e.event === name && e.id > moveMark);
+    const [lost] = since('peers:lost');
+    expect(lost, 'fixture: the move dropped every peer').to.not.equal(undefined);
+
+    const back = await client(idx).waitForEvent('peers:back', () => true, 120000, { afterId: lost.id });
+
+    expect(since('peers:lossConfirmed').filter((e) => e.id < back.id), 'the loss confirmed before a peer was back').to.deep.equal([]);
   });
 
   it('keeps its app, and holds its own rows only at its new address', async function () {

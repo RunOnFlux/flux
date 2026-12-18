@@ -43,6 +43,11 @@ export const PRODUCTION = Object.freeze({
   handbackTurnMs: 60 * 60 * 1000,
   locationTtlS: 7500,
   absenceGraceS: 420,
+  // A node's discovery passes: how often one runs, and how soon one that failed is
+  // run again. The absence grace is the network-loss window, and what it has to
+  // outlast is the passes that reconnect a node that dropped its own peers.
+  discoveryRetryMs: 60000,
+  discoveryFailRetryMs: 120000,
   // The peer-flap DOS: how far back the tally looks, and how often the sweep
   // that releases it runs. One decision at two scales - a suite that shortens
   // the window without shortening the tick is measuring the tick.
@@ -378,6 +383,35 @@ export function assertListRefreshesEveryBlock(networkState, blockMs = HARNESS_BL
   if (!(networkState?.minFetchIntervalMs < blockMs)) {
     throw new Error(`coupled knobs: networkState.minFetchIntervalMs (${networkState?.minFetchIntervalMs} ms) must be under the block interval (${blockMs} ms), or the node list skips blocks`);
   }
+}
+
+/**
+ * The absence grace, the network-loss window, spans no more discovery passes than in
+ * production. A node that drops its own peers (an address move, a collateral change)
+ * is reconnected by its passes, and its loss is confirmed if none has reconnected it
+ * when the grace runs out. A harness that compressed the passes further than the
+ * grace would give them room production does not, and pass a margin that production
+ * misses. Fewer passes than production is fine: it only tightens the margin. Held by
+ * the shared fleet, which the network-loss suites run on; a suite that lengthens the
+ * grace for a shutdown or a standby's wait tests no loss margin.
+ * @param {object} fluxapps Effective fluxapps config for the fleet.
+ * @throws {Error} When the grace spans more passes, or failed passes, than in production.
+ */
+export function assertGraceSpansDiscovery(fluxapps) {
+  const graceMs = (fluxapps.absenceGraceS ?? PRODUCTION.absenceGraceS) * 1000;
+  const productionGraceMs = PRODUCTION.absenceGraceS * 1000;
+  [['discoveryRetryMs', PRODUCTION.discoveryRetryMs], ['discoveryFailRetryMs', PRODUCTION.discoveryFailRetryMs]].forEach(([knob, production]) => {
+    const passMs = fluxapps[knob] ?? production;
+    const passes = graceMs / passMs;
+    const productionPasses = productionGraceMs / production;
+    if (passes > productionPasses + 1e-9) {
+      throw new Error(
+        `coupled-knobs: absenceGraceS spans ${passes.toFixed(2)} passes of ${knob} `
+        + `(${graceMs}ms / ${passMs}ms); production spans ${productionPasses.toFixed(2)}.\n`
+        + `  Lengthen ${knob} to at least ${Math.ceil(graceMs / productionPasses)}ms.`,
+      );
+    }
+  });
 }
 
 /**
