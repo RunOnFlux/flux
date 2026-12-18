@@ -692,17 +692,23 @@ const rpcHandlers = {
   // A confirmation carries the address fluxbench measured for the node, and the
   // next block mines it: the node's list entry and status move there then. It is
   // answered as fluxd answers, with its txid, and held in the mempool until mined.
-  // Under FLUXD_CONFIRMATION_RULES it is refused as fluxd's mempool refuses one:
-  // while the node has one pooled, to another address under
-  // CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
+  // fluxbench signs it only for a node FluxOS calls fit; for one it does not, fluxd
+  // answers RPC_VERIFY_ERROR. Under FLUXD_CONFIRMATION_RULES it is refused as
+  // fluxd's mempool refuses one: while the node has one pooled, to another address
+  // under CONFIRM_ADDRESS_CHANGE_BLOCKS after its last, to the same address under
   // CONFIRM_SAME_ADDRESS_BLOCKS.
-  createconfirmationtransaction: (params, sourceIp) => {
+  createconfirmationtransaction: async (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
     if (!node) return { status: 'Fail to send', txid: '', raw: '' };
     const o = overrideFor(node);
     const realIp = node.ip.split(':')[0];
     const aliased = aliasedOwnAddress(sourceIp, node);
     const address = aliased ?? (o ? o.reported : node.ip);
+    const unfit = await fluxosRefusesNode(sourceIp, address);
+    if (unfit) {
+      console.log(`Confirmation for ${node.ip} not signed: FluxOS answered ${unfit}`);
+      throw Object.assign(new Error(`Benchmark failed to sign new confirmation transaction: ${unfit}\n`), { rpcCode: RPC_VERIFY_ERROR });
+    }
     confirmationsSent += 1;
     const txid = `stubconfirm${currentHeight + 1}n${confirmationsSent}${node.txhash}`;
     if (FLUXD_CONFIRMATION_RULES && confirmationRefusal(node, address)) {
@@ -889,7 +895,7 @@ async function answerRpc(handlers, request, sourceIp, port) {
   }
 
   try {
-    const result = typeof handler === 'function' ? handler.call(handlers, params || [], sourceIp) : handler;
+    const result = typeof handler === 'function' ? await handler.call(handlers, params || [], sourceIp) : handler;
     if (hold?.handled) await released;
     return { body: { result, error: null, id } };
   } catch (e) {
@@ -962,6 +968,30 @@ benchd.listen(BENCHD_PORT, () => console.log(`Fluxbenchd stub listening on port 
 // the txid each is pooled under until mined.
 const pendingConfirmations = new Map();
 const pooledConfirmationTxids = new Map();
+// fluxd's code for a confirmation fluxbench did not sign.
+const RPC_VERIFY_ERROR = -25;
+
+/**
+ * Why FluxOS on the node calls it unfit, as fluxbench asks before it signs (6.3.1
+ * and 6.4.0 ask /id/loginphrase, which runs FluxOS's fitness check), or null when
+ * it calls it fit. fluxbench asks at FluxOS's port as it reads it to countersign,
+ * which is the port of the address it signs.
+ * @param {string} sourceIp Where the node's request came from.
+ * @param {string} address The address the confirmation carries.
+ * @returns {Promise<string|null>}
+ */
+async function fluxosRefusesNode(sourceIp, address) {
+  const ip = sourceIp.replace('::ffff:', '');
+  const port = String(address).split(':')[1] || 16127;
+  try {
+    const response = await fetch(`http://${ip}:${port}/id/loginphrase`, { signal: AbortSignal.timeout(10000) });
+    const body = await response.json();
+    return body?.status === 'success' ? null : (body?.data?.message ?? JSON.stringify(body));
+  } catch (error) {
+    return error.message;
+  }
+}
+
 // real ip -> the second its pooled confirmation was signed in
 const pooledConfirmationSeconds = new Map();
 const signedSecond = () => Math.floor(Date.now() / 1000);
