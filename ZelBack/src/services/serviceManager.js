@@ -374,9 +374,10 @@ async function startFluxFunctions() {
     // As soon as MongoDB answers: a below-floor node stays up holding a sticky
     // DOS, so /flux/info names the version found and the version required.
     fluxNetworkHelper.checkMongoDbVersionAllowed(await dbHelper.getMongoDbVersion());
-    // A node over the limit on IP changes is out of service from its first
-    // moment with a database, before anything can ask whether it is fit, until
-    // the chain has passed its hold.
+    // A node over the limit on IP changes is out of service until the chain has
+    // passed its hold, from once the chain lists it at the address the hold moved
+    // it to: from its first moment with a database where its hold is in force.
+    fluxNetworkHelper.holdIpChangesOnceListed(nodeConfirmationService.listedHere);
     fluxNetworkHelper.startIpChangeHoldWatch();
     // A node that keeps going out of service is held out longer each time:
     // restored before anything can ask whether it is fit.
