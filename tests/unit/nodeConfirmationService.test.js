@@ -60,6 +60,7 @@ describe('nodeConfirmationService', () => {
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
         getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
+        waitForLocalSocketAddress: async () => getKnownLocalSocketAddressStub(),
         getFluxNodePublicKey: getFluxNodePublicKeyStub,
         address: addressGate,
         addressSettled: settledGate,
@@ -498,36 +499,42 @@ describe('nodeConfirmationService', () => {
     });
   });
 
-  describe('whenNotConfirmed', () => {
+  describe('whenNotListedHere', () => {
+    const HELD = '1.2.3.4:16127';
     const settled = async (promise) => {
       let done = false;
       promise.then(() => { done = true; });
       await clock.tickAsync(0);
       return done;
     };
+    const listedAt = (ip) => getFluxNodeStatusStub.resolves({
+      status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, ip },
+    });
 
     it('resolves when fluxd first reports the node not confirmed', async () => {
-      const notConfirmed = service.whenNotConfirmed();
-      expect(await settled(notConfirmed), 'resolved before fluxd reported').to.equal(false);
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed), 'resolved before fluxd reported').to.equal(false);
       setupNotConfirmed();
       await service.start();
-      expect(await settled(notConfirmed)).to.equal(true);
+      expect(await settled(notListed)).to.equal(true);
     });
 
-    it('resolves at once where fluxd has reported the node not confirmed', async () => {
-      setupNotConfirmed();
-      await service.start();
-      expect(await settled(service.whenNotConfirmed())).to.equal(true);
-    });
-
-    it('waits through a confirmed node, and resolves when fluxd stops confirming it', async () => {
+    it('resolves at once where fluxd confirms the node at another address', async () => {
       setupConfirmed();
+      listedAt('1.2.3.9:16127');
       await service.start();
-      const notConfirmed = service.whenNotConfirmed();
-      expect(await settled(notConfirmed), 'resolved for a confirmed node').to.equal(false);
+      expect(await settled(service.whenNotListedHere())).to.equal(true);
+    });
+
+    it('waits through a node listed where it is, and resolves when fluxd stops confirming it', async () => {
+      setupConfirmed();
+      listedAt(HELD);
+      await service.start();
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed), 'resolved for a node listed where it is').to.equal(false);
       setupNotConfirmed();
       await advancePoll();
-      expect(await settled(notConfirmed)).to.equal(true);
+      expect(await settled(notListed)).to.equal(true);
     });
   });
 
