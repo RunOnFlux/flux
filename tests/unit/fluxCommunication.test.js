@@ -55,7 +55,6 @@ const verifyPool = require('../../ZelBack/src/services/utils/verifyPool');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const daemonNodeKey = require('../../ZelBack/src/services/daemonService/daemonNodeKey');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
-const { networkHealthMonitor } = require('../../ZelBack/src/services/utils/NetworkHealthMonitor');
 const announcementFetch = require('../../ZelBack/src/services/utils/announcementFetch');
 const fluxPeerSocketModule = require('../../ZelBack/src/services/utils/FluxPeerSocket');
 const fluxPeerManagerModule = require('../../ZelBack/src/services/utils/FluxPeerManager');
@@ -230,7 +229,7 @@ describe('fluxCommunication tests', () => {
     let disconnectAll;
 
     beforeEach(() => {
-      onConfirmationChange = sinon.stub(nodeConfirmationService, 'onConfirmationChange');
+      onConfirmationChange = sinon.stub(nodeConfirmationService.confirmed, 'onChange');
       onReady = sinon.stub(networkStateService, 'onReady');
       // eslint-disable-next-line global-require
       const ownCollateral = require('../../ZelBack/src/services/utils/ownCollateral');
@@ -3153,7 +3152,6 @@ describe('fluxCommunication tests', () => {
 
     it('should return warning if node is not confirmed', async () => {
       sinon.stub(nodeConfirmationService, 'isConfirmed').returns(false);
-      const passEnded = sinon.stub(networkHealthMonitor, 'discoveryPassEnded');
       daemonServiceStub.returns({
         data: {
           synced: true,
@@ -3163,7 +3161,6 @@ describe('fluxCommunication tests', () => {
       await fluxCommunication.fluxDiscovery();
 
       sinon.assert.calledOnceWithExactly(logSpy, 'Node not confirmed. Flux discovery is awaiting.');
-      sinon.assert.notCalled(passEnded);
     });
 
     it('dials its deterministic peers and a random one when everything is set up', async () => {
@@ -3195,7 +3192,6 @@ describe('fluxCommunication tests', () => {
       sinon.stub(serviceHelper, 'axiosGet').resolves({ data: { status: 'success', data: { message: 'all is good!' } } });
       daemonServiceStub.returns({ data: { synced: true } });
       const infoSpy = sinon.spy(log, 'info');
-      const passEnded = sinon.stub(networkHealthMonitor, 'discoveryPassEnded');
       UnansweredWebSocket.dialled = [];
       const discovery = loadFluxCommunication({ ws: UnansweredWebSocket });
       try {
@@ -3209,7 +3205,6 @@ describe('fluxCommunication tests', () => {
       const dialledAddresses = UnansweredWebSocket.dialled.map((uri) => new URL(uri).host);
       expect(dialledAddresses, 'no deterministic peer dialled').to.include('44.192.51.10:16127');
       expect(dialledAddresses.some((address) => randomAddresses.includes(address)), `no random peer dialled: ${dialledAddresses}`).to.equal(true);
-      sinon.assert.calledOnce(passEnded);
     });
   });
 

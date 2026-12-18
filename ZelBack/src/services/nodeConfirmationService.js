@@ -4,7 +4,6 @@ const fluxNetworkHelper = require('./fluxNetworkHelper');
 const networkStateService = require('./networkStateService');
 const { AsyncGate } = require('./utils/asyncGate');
 const { peerManager } = require('./utils/FluxPeerManager');
-const fluxEventBus = require('./utils/fluxEventBus');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const log = require('../lib/log');
@@ -13,17 +12,19 @@ const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
 const DAEMON_EXPIRED_MS = config.confirmation.daemonExpiredMs;
 
 let daemonConfirmed = null;
-let daemonStale = false;
-let messageCapable = false;
 let started = false;
 let lastSuccessfulPoll = null;
 let capabilityCheck = Promise.resolve();
 
-const confirmedGate = new AsyncGate();
-const confirmationStatusGate = new AsyncGate();
-const confirmationListeners = [];
-const daemonStaleListeners = [];
-const messageCapabilityListeners = [];
+// fluxd confirms this node: unknown until fluxd first says.
+const confirmed = new AsyncGate('confirmed', { unknown: true });
+// fluxd has said whether it confirms this node.
+const confirmationKnown = new AsyncGate('confirmationKnown');
+// The node can be heard: listed at the address it reports, under its key, holding
+// the peers its messages travel by, and no move of its own under way.
+const heard = new AsyncGate('heard');
+// fluxd has answered within DAEMON_STALE_MS of its last answer.
+const daemonAnswering = new AsyncGate('daemonAnswering', { open: true });
 const expiredListeners = [];
 
 // The status getfluxnodestatus gives while fluxd loads its chain.
@@ -34,64 +35,33 @@ const EXPIRED = 'expired';
 
 let daemonStatus = null;
 
-/**
- * Tells the confirmation listeners the node is confirmed or not.
- * @param {boolean} confirmed
- */
-function announceConfirmation(confirmed) {
-  fluxEventBus.publish('confirmation:changed', { confirmed });
-  for (const cb of confirmationListeners) {
-    try { cb(confirmed); } catch (e) { log.error(e); }
-  }
-}
-
 function isConfirmed() {
   return daemonConfirmed;
 }
 
 function canSendMessages() {
-  return messageCapable;
+  return heard.ready;
 }
 
 function isDaemonStale() {
-  return daemonStale;
+  return !daemonAnswering.ready;
 }
 
 function waitForConfirmed() {
-  return confirmedGate.wait();
+  return confirmed.wait();
 }
 
 function waitForConfirmationStatus() {
-  return confirmationStatusGate.wait();
-}
-
-/**
- * Calls back with each change of fluxd's confirmation of this node.
- * @param {function(boolean): void} callback
- * @returns {function(): void} Stops the calls.
- */
-function onConfirmationChange(callback) {
-  confirmationListeners.push(callback);
-  return () => {
-    const at = confirmationListeners.indexOf(callback);
-    if (at !== -1) confirmationListeners.splice(at, 1);
-  };
+  return confirmationKnown.wait();
 }
 
 /**
  * Resolves once fluxd reports this node not confirmed, at once where it has.
  * @returns {Promise<void>}
  */
-function whenNotConfirmed() {
-  if (daemonConfirmed === false) return Promise.resolve();
-  return new Promise((resolve) => {
-    onConfirmationChange((confirmed) => { if (!confirmed) resolve(); });
-  });
-}
-
-
-function onDaemonStale(callback) {
-  daemonStaleListeners.push(callback);
+async function whenNotConfirmed() {
+  await confirmationKnown.wait();
+  await confirmed.waitClosed();
 }
 
 /**
@@ -105,10 +75,6 @@ function onNodeExpired(callback) {
     const at = expiredListeners.indexOf(callback);
     if (at !== -1) expiredListeners.splice(at, 1);
   };
-}
-
-function onMessageCapabilityChange(callback) {
-  messageCapabilityListeners.push(callback);
 }
 
 /**
@@ -126,7 +92,7 @@ function recheckMessageCapability() {
  * @returns {void}
  */
 function recheckWhileCapable() {
-  if (messageCapable) recheckMessageCapability();
+  if (heard.ready) recheckMessageCapability();
 }
 
 async function poll() {
@@ -137,7 +103,7 @@ async function poll() {
     if (response.status === 'success') {
       rpcReachable = true;
       lastSuccessfulPoll = Date.now();
-      daemonStale = false;
+      daemonAnswering.open('fluxd answered');
       // A fluxd still loading its chain names its collateral, not yet whether the
       // chain confirms or has expired the node: both stay as they were.
       if (response.data?.status !== LOADING_CHAIN) {
@@ -163,35 +129,24 @@ async function poll() {
   if (!rpcReachable && lastSuccessfulPoll !== null) {
     const elapsed = Date.now() - lastSuccessfulPoll;
 
-    // 125 min — remove apps, but messageCapable preserved (can still broadcast)
-    if (elapsed > DAEMON_STALE_MS && !daemonStale) {
-      daemonStale = true;
+    // 125 min — remove apps; `heard` stands (it can still broadcast)
+    if (elapsed > DAEMON_STALE_MS && daemonAnswering.ready) {
       log.warn(`nodeConfirmationService - Daemon unreachable for ${Math.round(elapsed / 60000)} minutes, stale`);
-      for (const cb of daemonStaleListeners) {
-        try { cb(); } catch (e) { log.error(e); }
-      }
+      daemonAnswering.close(`fluxd unanswered for ${Math.round(elapsed / 60000)} minutes`);
     }
 
     // 320 min — definitively expired on-chain, set daemonConfirmed false
     if (elapsed > DAEMON_EXPIRED_MS && daemonConfirmed) {
       daemonConfirmed = false;
-      confirmedGate.close();
       log.warn('nodeConfirmationService - Daemon unreachable for full expiration window, confirmation lost');
-      announceConfirmation(false);
+      confirmed.close('fluxd unanswered for its expiration window');
     }
   }
 
   if (rpcReachable) {
-    if (daemonConfirmed) {
-      confirmedGate.open();
-    } else {
-      confirmedGate.close();
-    }
-    if (prevDaemonConfirmed !== daemonConfirmed) {
-      const direction = daemonConfirmed ? 'gained' : 'lost';
-      log.info(`nodeConfirmationService - Confirmation ${direction}`);
-      announceConfirmation(daemonConfirmed);
-    }
+    if (prevDaemonConfirmed !== daemonConfirmed) log.info(`nodeConfirmationService - Confirmation ${daemonConfirmed ? 'gained' : 'lost'}`);
+    if (daemonConfirmed) confirmed.open('fluxd confirms the node');
+    else confirmed.close(`fluxd reports ${daemonStatus ?? 'no status'}`);
   }
 
   if (!daemonConfirmed) {
@@ -206,9 +161,9 @@ async function poll() {
 /**
  * Whether this node can be heard: it is listed at the address it reports, under
  * its key, it holds the peers its messages travel by (the peer threshold), and
- * no move of its own is under way. Asked when any of those changes, and told to
- * the capability listeners when the answer does. One check runs at a time, so two
- * started together cannot both report the same change.
+ * no move of its own is under way. Asked when any of those changes; the answer
+ * opens or closes `heard`. One check runs at a time, so two started together
+ * cannot both report the same change.
  * @returns {Promise<void>}
  */
 function checkMessageCapability() {
@@ -245,20 +200,16 @@ async function readMessageCapability() {
 }
 
 /**
- * Sets whether this node can be heard, and tells the capability listeners and the
- * bus when that changes.
+ * Opens or closes `heard`.
  * @param {boolean} capable
- * @param {string} reason Logged.
+ * @param {string} reason
  * @returns {void}
  */
 function setMessageCapable(capable, reason) {
-  if (messageCapable === capable) return;
-  messageCapable = capable;
+  if (heard.ready === capable) return;
   log.info(`nodeConfirmationService - Message capability ${capable ? 'gained' : 'lost'} (${reason})`);
-  fluxEventBus.publish('messageCapability:changed', { capable });
-  for (const cb of messageCapabilityListeners) {
-    try { cb(capable); } catch (e) { log.error(e); }
-  }
+  if (capable) heard.open(reason);
+  else heard.close(reason);
 }
 
 function scheduleNext() {
@@ -271,19 +222,18 @@ function scheduleNext() {
 async function start() {
   if (started) return;
   started = true;
-  fluxNetworkHelper.onLocalSocketAddressKnown(recheckMessageCapability);
+  fluxNetworkHelper.address.onChange((known) => (known ? recheckMessageCapability() : recheckWhileCapable()));
   fluxNetworkHelper.onLocalSocketAddressChange(recheckMessageCapability);
-  fluxNetworkHelper.onLocalSocketAddressUnresolved(recheckWhileCapable);
-  fluxNetworkHelper.onOwnMoveUnderwayChange(recheckMessageCapability);
+  fluxNetworkHelper.addressSettled.onChange(recheckMessageCapability);
   networkStateService.onUpdated(recheckMessageCapability);
   peerManager.on('peerThresholdReached', recheckMessageCapability);
   peerManager.on('peersBelowThreshold', recheckMessageCapability);
   ownCollateral.onChange(recheckMessageCapability);
   daemonNodeKey.onChange(recheckMessageCapability);
   await poll();
-  confirmationStatusGate.open();
+  confirmationKnown.open('fluxd asked');
   scheduleNext();
-  log.info(`nodeConfirmationService - Started (confirmed=${daemonConfirmed}, messageCapable=${messageCapable})`);
+  log.info(`nodeConfirmationService - Started (confirmed=${daemonConfirmed}, messageCapable=${heard.ready})`);
 }
 
 module.exports = {
@@ -292,10 +242,11 @@ module.exports = {
   canSendMessages,
   waitForConfirmed,
   waitForConfirmationStatus,
-  onConfirmationChange,
   whenNotConfirmed,
-  onDaemonStale,
   onNodeExpired,
-  onMessageCapabilityChange,
+  confirmed,
+  confirmationKnown,
+  heard,
+  daemonAnswering,
   start,
 };

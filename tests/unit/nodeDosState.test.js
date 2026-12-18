@@ -172,12 +172,15 @@ describe('nodeDosState tests', () => {
     });
   });
 
-  describe('onNodeDos and onNodeDosCleared', () => {
+  describe('clearOfDos', () => {
+    const onEntered = (listener) => nodeDosState.clearOfDos.onChange((clear, reason) => { if (!clear) listener(reason); });
+    const onCleared = (listener) => nodeDosState.clearOfDos.onChange((clear) => { if (clear) listener(); });
+
     it('tell each crossing of the limit once, in either direction', () => {
       const entered = sinon.stub();
       const cleared = sinon.stub();
-      nodeDosState.onNodeDos(entered);
-      nodeDosState.onNodeDosCleared(cleared);
+      onEntered(entered);
+      onCleared(cleared);
 
       nodeDosState.setDosStateValue(99);
       sinon.assert.notCalled(entered);
@@ -196,7 +199,7 @@ describe('nodeDosState tests', () => {
 
     it('count the availability points toward the limit', () => {
       const entered = sinon.stub();
-      nodeDosState.onNodeDos(entered);
+      onEntered(entered);
       nodeDosState.addUnreachablePoints(98);
       sinon.assert.notCalled(entered);
       nodeDosState.addShortfallPoints(2);
@@ -206,8 +209,8 @@ describe('nodeDosState tests', () => {
     it('tell an owner taking the node out of service, and not a second owner joining it', () => {
       const entered = sinon.stub();
       const cleared = sinon.stub();
-      nodeDosState.onNodeDos(entered);
-      nodeDosState.onNodeDosCleared(cleared);
+      onEntered(entered);
+      onCleared(cleared);
       nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.APP_TAMPERING, 'tampering');
       nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.RESIDENTIAL_DOS, 'residential');
       sinon.assert.calledOnceWithExactly(entered, 'tampering');
@@ -223,7 +226,7 @@ describe('nodeDosState tests', () => {
       const entered = sinon.stub().callsFake(() => {
         nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.HOST_STALL, 'held');
       });
-      nodeDosState.onNodeDos(entered);
+      onEntered(entered);
       nodeDosState.setDosStateValue(100);
       sinon.assert.calledOnce(entered);
       expect(nodeDosState.isStickyDosHeldBy(nodeDosState.StickyDosOwner.HOST_STALL)).to.equal(true);
@@ -232,8 +235,8 @@ describe('nodeDosState tests', () => {
     it('a listener that throws does not stop the write or the other listeners', () => {
       const bad = sinon.stub().throws(new Error('boom'));
       const good = sinon.stub();
-      nodeDosState.onNodeDos(bad);
-      nodeDosState.onNodeDos(good);
+      onEntered(bad);
+      onEntered(good);
       nodeDosState.setDosStateValue(100);
       sinon.assert.calledOnce(good);
       expect(nodeDosState.getDosStateValue()).to.equal(100);
@@ -242,8 +245,8 @@ describe('nodeDosState tests', () => {
     it('stop when asked', () => {
       const entered = sinon.stub();
       const cleared = sinon.stub();
-      nodeDosState.onNodeDos(entered)();
-      nodeDosState.onNodeDosCleared(cleared)();
+      onEntered(entered)();
+      onCleared(cleared)();
       nodeDosState.setDosStateValue(100);
       nodeDosState.setDosStateValue(0);
       sinon.assert.notCalled(entered);

@@ -120,12 +120,12 @@ describe('a node held for its IP changes tells the network of a removal once it 
     const start = subject().getLastEventId();
     await stopTicker();
     await move(`${base}.240`);
-    const lost = await subject().waitForEvent('messageCapability:changed', (d) => d.capable === false, 60000, { afterId: start });
+    const lost = await subject().waitForEvent('heard:lost', () => true, 60000, { afterId: start });
     movedAt = subject().getLastEventId();
     await move(`${base}.241`);
     await waitFor(held, { timeout: 60000, interval: 2000, label: 'out of service for the second IP change' });
     // the fixture: held while the chain still lists the node where it was
-    await assertNoEvent(subject(), 'messageCapability:changed', (d) => d.capable === true, 1, { afterId: lost.id });
+    await assertNoEvent(subject(), 'heard:back', () => true, 1, { afterId: lost.id });
     await assertNoEvent(subject(), 'app:removed', (d) => d.name === installing, LEFT_TO_INSTALL_MS, { afterId: movedAt });
     const res = await subject().installedApps();
     expect(res?.data?.map((app) => app.name), 'the record of the app being installed').to.include(installing);
@@ -137,7 +137,7 @@ describe('a node held for its IP changes tells the network of a removal once it 
     const peerMark = peer().getLastEventId();
 
     await startTicker();
-    await subject().waitForEvent('messageCapability:changed', (d) => d.capable === true, 120000, { afterId: movedAt });
+    await subject().waitForEvent('heard:back', () => true, 120000, { afterId: movedAt });
     await subject().waitForEvent('peers:added', (d) => d.ip === peer().ip, 120000, { afterId: movedAt });
     // The peer judges the removal by its own node list, refreshed on a block: the node is
     // heard once the peer lists it where it is.

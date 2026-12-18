@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const { EventEmitter } = require('events');
 const proxyquire = require('proxyquire').noCallThru();
 const config = require('config');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 
 // The service polls on this interval and the staleness helpers below advance the clock
 // by exactly one of them, so reading it keeps the two from drifting apart.
@@ -26,6 +27,8 @@ describe('nodeConfirmationService', () => {
   let ownAddressChanged;
   let ownAddressUnresolved;
   let ownMoveChanged;
+  let addressGate;
+  let settledGate;
   let listUpdated;
   let peerManager;
   let ownMoveUnderwayStub;
@@ -40,6 +43,11 @@ describe('nodeConfirmationService', () => {
     peerManager = new EventEmitter();
     peerManager.isAboveThreshold = sinon.stub().returns(true);
     ownMoveUnderwayStub = sinon.stub().returns(false);
+    addressGate = new AsyncGate();
+    settledGate = new AsyncGate(null, { open: true });
+    ownAddressKnown = (address) => addressGate.open(address);
+    ownAddressUnresolved = () => addressGate.close('no address');
+    ownMoveChanged = (underway) => (underway ? settledGate.close('moving') : settledGate.open('moved'));
 
     ownCollateral = proxyquire('../../ZelBack/src/services/utils/ownCollateral', {});
     daemonNodeKey = proxyquire('../../ZelBack/src/services/daemonService/daemonNodeKey', { '../../lib/log': logStub });
@@ -50,10 +58,9 @@ describe('nodeConfirmationService', () => {
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
         getFluxNodePublicKey: getFluxNodePublicKeyStub,
-        onLocalSocketAddressKnown: (listener) => { ownAddressKnown = listener; },
+        address: addressGate,
+        addressSettled: settledGate,
         onLocalSocketAddressChange: (listener) => { ownAddressChanged = listener; },
-        onLocalSocketAddressUnresolved: (listener) => { ownAddressUnresolved = listener; },
-        onOwnMoveUnderwayChange: (listener) => { ownMoveChanged = listener; },
         ownMoveUnderway: ownMoveUnderwayStub,
       },
       './networkStateService': {
@@ -71,6 +78,7 @@ describe('nodeConfirmationService', () => {
   });
 
   function setupConfirmed() {
+    addressGate.open('1.2.3.4:16127');
     getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS } });
     getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
     getLocalSocketAddressStub.resolves('1.2.3.4:16127');
@@ -82,6 +90,7 @@ describe('nodeConfirmationService', () => {
   }
 
   function setupConfirmedButIpMissing() {
+    addressGate.open('1.2.3.4:16127');
     getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED' } });
     getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
     getLocalSocketAddressStub.resolves('1.2.3.4:16127');
@@ -133,7 +142,7 @@ describe('nodeConfirmationService', () => {
       setupConfirmed();
       await service.start();
       const changes = [];
-      service.onConfirmationChange((confirmed) => changes.push(confirmed));
+      service.confirmed.onChange((confirmed) => changes.push(confirmed));
 
       getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: 'COutPoint(aaaa, 0)' } });
       await advancePoll();
@@ -224,12 +233,13 @@ describe('nodeConfirmationService', () => {
     });
   });
 
-  describe('onMessageCapabilityChange', () => {
+  describe('heard', () => {
     it('is heard the moment the node learns its address', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       getLocalSocketAddressStub.resolves(null);
+      addressGate.close('no address');
       await service.start();
       expect(service.canSendMessages()).to.be.false;
 
@@ -243,9 +253,10 @@ describe('nodeConfirmationService', () => {
 
     it('reports one change when two checks start together', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       getLocalSocketAddressStub.resolves(null);
+      addressGate.close('no address');
       await service.start();
 
       let answerFirstCheck;
@@ -262,7 +273,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire callback on false→true transition', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupConfirmed();
       await service.start();
@@ -273,7 +284,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire callback on true→false transition', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupConfirmed();
       await service.start();
@@ -289,7 +300,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire callback when state unchanged', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupNotConfirmed();
       await service.start();
@@ -300,7 +311,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire when confirmed changes but canSendMessages stays false', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupNotConfirmed();
       await service.start();
@@ -313,7 +324,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire when IP appears in deterministic list after delay', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupConfirmedButIpMissing();
       await service.start();
@@ -340,7 +351,7 @@ describe('nodeConfirmationService', () => {
 
     it('asks again when the daemon starts confirming the node', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupNotConfirmed();
       await service.start();
 
@@ -360,7 +371,7 @@ describe('nodeConfirmationService', () => {
 
     it('loses capability when its peers fall below the threshold, and regains it at the threshold', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
 
@@ -379,7 +390,7 @@ describe('nodeConfirmationService', () => {
 
     it('stays lost through its peers returning while a move is under way', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
 
@@ -397,7 +408,7 @@ describe('nodeConfirmationService', () => {
 
     it('regains capability once when a move ends with the node listed and its peers held', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
       ownMoveUnderwayStub.returns(true);
@@ -461,6 +472,7 @@ describe('nodeConfirmationService', () => {
     it('a node with no address does not check itself in a loop', async () => {
       setupConfirmed();
       getLocalSocketAddressStub.resolves(null);
+      addressGate.close('no address');
       await service.start();
       const reads = getLocalSocketAddressStub.callCount;
 
@@ -516,24 +528,20 @@ describe('nodeConfirmationService', () => {
     });
   });
 
-  describe('onConfirmationChange', () => {
-    it('stops calling a listener once it is removed, and calls the others', async () => {
-      const removed = sinon.spy();
-      const kept = sinon.spy();
-      const remove = service.onConfirmationChange(removed);
-      service.onConfirmationChange(kept);
-      remove();
+  describe('confirmed', () => {
+    it('closes on fluxd\'s first answer that it does not confirm the node', async () => {
+      const callback = sinon.spy();
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
-      setupConfirmed();
+      setupNotConfirmed();
       await service.start();
 
-      expect(kept.calledOnceWith(true), 'the listener kept was not told').to.equal(true);
-      expect(removed.called).to.equal(false);
+      sinon.assert.calledOnceWithExactly(callback, false);
     });
 
     it('should fire on false→true transition', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -544,7 +552,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire on true→false transition', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -558,7 +566,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire when RPC is unreachable', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -572,7 +580,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire when daemon returns error status', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -587,8 +595,8 @@ describe('nodeConfirmationService', () => {
     it('should fire independently from message capability', async () => {
       const confirmCb = sinon.spy();
       const messageCb = sinon.spy();
-      service.onConfirmationChange(confirmCb);
-      service.onMessageCapabilityChange(messageCb);
+      service.confirmed.onChange((confirmed) => confirmCb(confirmed));
+      service.heard.onChange((capable) => messageCb(capable));
 
       setupConfirmedButIpMissing();
       await service.start();
@@ -769,7 +777,7 @@ describe('nodeConfirmationService', () => {
       const renamed = sinon.spy();
       const confirmation = sinon.spy();
       ownCollateral.onChange(renamed);
-      service.onConfirmationChange(confirmation);
+      service.confirmed.onChange((confirmed) => confirmation(confirmed));
       setupConfirmed();
       await service.start();
 
@@ -872,9 +880,9 @@ describe('nodeConfirmationService', () => {
       expect(service.isConfirmed()).to.be.true;
     });
 
-    it('should fire onDaemonStale callback at 125 minutes', async () => {
+    it('closes daemonAnswering at 125 minutes', async () => {
       const callback = sinon.spy();
-      service.onDaemonStale(callback);
+      service.daemonAnswering.onChange((answering) => { if (!answering) callback(); });
 
       setupConfirmed();
       await service.start();
@@ -890,9 +898,9 @@ describe('nodeConfirmationService', () => {
     // Staleness latches: the transition is announced once, not on every poll for the
     // hours the daemon stays unreachable. Each of these polls again past the threshold,
     // which is the only way to exercise the latch.
-    it('should fire onDaemonStale once however long the daemon stays unreachable', async () => {
+    it('closes daemonAnswering once however long the daemon stays unreachable', async () => {
       const callback = sinon.spy();
-      service.onDaemonStale(callback);
+      service.daemonAnswering.onChange((answering) => { if (!answering) callback(); });
 
       setupConfirmed();
       await service.start();
@@ -909,7 +917,7 @@ describe('nodeConfirmationService', () => {
 
     it('should report lost confirmation once however long the daemon stays unreachable', async () => {
       const confirmCb = sinon.spy();
-      service.onConfirmationChange(confirmCb);
+      service.confirmed.onChange((confirmed) => confirmCb(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -925,9 +933,9 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledTwice).to.be.true;
     });
 
-    it('should not fire onDaemonStale on brief RPC failures', async () => {
+    it('does not close daemonAnswering on brief RPC failures', async () => {
       const callback = sinon.spy();
-      service.onDaemonStale(callback);
+      service.daemonAnswering.onChange((answering) => { if (!answering) callback(); });
 
       setupConfirmed();
       await service.start();
@@ -952,7 +960,7 @@ describe('nodeConfirmationService', () => {
 
     it('should set daemonConfirmed false after 320 minutes', async () => {
       const confirmCb = sinon.spy();
-      service.onConfirmationChange(confirmCb);
+      service.confirmed.onChange((confirmed) => confirmCb(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -969,7 +977,7 @@ describe('nodeConfirmationService', () => {
 
     it('should recover when daemon comes back after staleness', async () => {
       const staleCb = sinon.spy();
-      service.onDaemonStale(staleCb);
+      service.daemonAnswering.onChange((answering) => { if (!answering) staleCb(); });
 
       setupConfirmed();
       await service.start();

@@ -8,7 +8,7 @@ import { buildSeedableApp } from '../framework/seed-helper.js';
 import { seedSpawnerApp } from '../framework/reconciler-suite.js';
 import { startTicker, advanceBlock } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppSpecStored, waitForAppInstalled, waitForSpawnerDeferred,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -36,7 +36,7 @@ function localRegistryCompose(appName) {
 async function bootAndPeer(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {

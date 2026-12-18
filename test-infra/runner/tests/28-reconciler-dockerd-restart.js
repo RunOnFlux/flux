@@ -7,7 +7,7 @@ import { deliverApp } from '../framework/app-delivery.js';
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppInstalled, waitFor, waitForReconcileActuated,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -22,7 +22,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 async function bootAndPeer(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {

@@ -140,8 +140,6 @@ module.exports = {
     availabilityRecheckMs: 20000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
-    // Longer than the harness's discovery pass (discoveryRetryMs 5 s).
-    networkLossConfirmMs: 30000,
     maxAppsPerNode: 200,
     blocksLasting: 22000,
     newMinBlocksAllowance: 100,
@@ -221,7 +219,7 @@ module.exports = {
     // comfortably above the 16s drift, comfortably below locationTtlS's 63s so
     // the ordering holds and a clean shutdown still gets a grace the running
     // expiry does not pre-empt. coupled-knobs.js asserts both ends.
-    sigtermExpiryS: 30,
+    absenceGraceS: 30,
     // NOT compressed, and not compressible by a ratio. What this must outlive is
     // an install, and the harness does not compress installs - they are real
     // image pulls and real container starts. The suites' own budgets say so:

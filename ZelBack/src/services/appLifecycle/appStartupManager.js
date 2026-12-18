@@ -518,7 +518,7 @@ async function manageAppsOnBoot(bootContext) {
     } else if (bootContext.unreadable) {
       log.warn('appStartupManager - Boot context unreadable: whether locations expired is decided app by app');
     } else {
-      const locationsExpired = (bootContext.cleanShutdown && bootContext.downtimeMs > SIGTERM_EXPIRY_MS)
+      const locationsExpired = (bootContext.cleanShutdown && bootContext.downtimeMs > ABSENCE_GRACE_MS)
         || bootContext.downtimeMs > RUNNING_EXPIRY_MS;
 
       if (locationsExpired) {

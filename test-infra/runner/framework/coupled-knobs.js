@@ -42,7 +42,7 @@ export const PRODUCTION = Object.freeze({
   removeFluxAppsPeriod: 11,
   handbackTurnMs: 60 * 60 * 1000,
   locationTtlS: 7500,
-  sigtermExpiryS: 420,
+  absenceGraceS: 420,
   // The peer-flap DOS: how far back the tally looks, and how often the sweep
   // that releases it runs. One decision at two scales - a suite that shortens
   // the window without shortening the tick is measuring the tick.
@@ -67,7 +67,7 @@ export const PRODUCTION = Object.freeze({
  * must expire its locations exactly when a real node would, runs on these.
  */
 export const PRODUCTION_LOCATION_EXPIRIES = Object.freeze({
-  sigtermExpiryS: PRODUCTION.sigtermExpiryS,
+  absenceGraceS: PRODUCTION.absenceGraceS,
   locationTtlS: PRODUCTION.locationTtlS,
 });
 
@@ -324,7 +324,7 @@ export function assertTurnPacing(fluxapps) {
  * @throws {Error} When a ratio is below production's.
  */
 export function assertSigtermOrdering(fluxapps) {
-  const sigtermMs = (fluxapps.sigtermExpiryS ?? PRODUCTION.sigtermExpiryS) * 1000;
+  const sigtermMs = (fluxapps.absenceGraceS ?? PRODUCTION.absenceGraceS) * 1000;
   const runningMs = (fluxapps.locationTtlS ?? PRODUCTION.locationTtlS) * 1000;
 
   // appStartupManager: (cleanShutdown && downtime > sigterm) || downtime >
@@ -333,7 +333,7 @@ export function assertSigtermOrdering(fluxapps) {
   // holds 420s under 7500s.
   if (sigtermMs >= runningMs) {
     throw new Error(
-      'coupled-knobs: sigtermExpiryS is not below locationTtlS.\n'
+      'coupled-knobs: absenceGraceS is not below locationTtlS.\n'
       + `  sigterm ${sigtermMs}ms, running ${runningMs}ms\n`
       + '  appStartupManager expires on (cleanShutdown && downtime > sigterm) || downtime >\n'
       + '  running, so at this ordering the running expiry fires first and the clean-shutdown\n'
@@ -346,7 +346,7 @@ export function assertSigtermOrdering(fluxapps) {
   // never be tested from the inside, whatever the fixture pins.
   if (sigtermMs <= BOOT_DRIFT_MS) {
     throw new Error(
-      'coupled-knobs: sigtermExpiryS is at or below one node boot.\n'
+      'coupled-knobs: absenceGraceS is at or below one node boot.\n'
       + `  sigterm ${sigtermMs}ms, measured boot drift ${BOOT_DRIFT_MS}ms\n`
       + '  A fixture pinning any downtime is read by the node as that downtime PLUS a boot,\n'
       + '  so nothing can land inside this window. It is bounded by what it must outlive,\n'

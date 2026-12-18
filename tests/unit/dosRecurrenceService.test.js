@@ -55,9 +55,11 @@ describe('dosRecurrenceService tests', () => {
       './nodeDosState': nodeDosState,
       './nodeConfirmationService': {
         isConfirmed: () => confirmed,
-        onConfirmationChange: (listener) => {
-          confirmationListeners.push(listener);
-          return () => { confirmationListeners = confirmationListeners.filter((other) => other !== listener); };
+        confirmed: {
+          onChange: (listener) => {
+            confirmationListeners.push(listener);
+            return () => { confirmationListeners = confirmationListeners.filter((other) => other !== listener); };
+          },
         },
       },
       './fluxNetworkHelper': {
@@ -86,7 +88,7 @@ describe('dosRecurrenceService tests', () => {
     await heightListener(height);
   }
 
-  // fluxd's confirmation of the node changing, told as nodeConfirmationService tells it.
+  // fluxd's confirmation of the node changing, told as nodeConfirmationService's confirmed gate tells it.
   async function confirm(value) {
     confirmed = value;
     confirmationListeners.forEach((listener) => listener(value));

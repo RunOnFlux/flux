@@ -37,6 +37,9 @@ const RING_BUFFER_SIZE = 1024;
 // window it otherwise cannot reach. Each is named here, so holding a name no
 // code path passes is refused rather than waited on for ever.
 const Checkpoint = Object.freeze({
+  // A gate's grace has run out and it has not yet confirmed its loss; it confirms
+  // nothing if it has opened meanwhile. Keyed by the gate's name.
+  GATE_BEFORE_LOSS_CONFIRMED: 'gate:beforeLossConfirmed',
   // A node is becoming the primary of a g: component: committed, not yet running.
   MASTERSLAVE_BEFORE_START: 'masterSlave:beforeStart',
   // A node's announcement cycle has waited for boot's decision, the placements

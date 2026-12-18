@@ -12,10 +12,10 @@ import { placeSilentPrimaryApp, A, B } from '../framework/silent-primary.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 // A primary that announced its shutdown is rebooting until the announcement
-// expires (sigtermExpiryS): its closed connection is the reboot. One back within
+// expires (absenceGraceS): its closed connection is the reboot. One back within
 // it keeps the app, and the standby never takes it over.
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 
 describe('a primary back within its shutdown announcement keeps the app', function () {
   let fleet;
@@ -25,7 +25,7 @@ describe('a primary back within its shutdown announcement keeps the app', functi
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
   });
 
   afterTeardown(async function () {
@@ -56,7 +56,7 @@ describe('a primary back within its shutdown announcement keeps the app', functi
     await electMaster(appName, client(B).ip);
     await waitForUp(client(B), appName, 'the primary runs the app again', { timeout: 300000, interval: 3000 });
     expect(Date.now() - shutdownAt, 'fixture: the primary was back within its announcement')
-      .to.be.below(SIGTERM_EXPIRY_S * 1000);
+      .to.be.below(ABSENCE_GRACE_S * 1000);
 
     expect(fleet.becamePrimary(A, standbyFrom), 'the standby taking over from a rebooting primary').to.deep.equal([]);
     expect(await fleet.isUp(A), 'the standby running the app').to.equal(false);

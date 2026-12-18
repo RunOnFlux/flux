@@ -50,7 +50,7 @@ describe('a node whose api port moves away and back', function () {
       hookCtx: this, nodes: 4, proxiedNodes: [SUBJECT], confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     });
     await bootAndPeer(env);
-    await node(SUBJECT).waitForEvent('ownAddress:known', (d) => d.address === at(HOME_PORT), 120000);
+    await node(SUBJECT).waitForEvent('address:back', (d) => d.reason === at(HOME_PORT), 120000);
     await waitListedAt(HOME_PORT, 'the chain lists the subject at its first port');
   });
 

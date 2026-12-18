@@ -10,7 +10,7 @@ import {
   startTicker, advanceBlock, setNodeStatus, enableRpcFailure,
 } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppInstalled,
 } from '../framework/wait.js';
 import { waitFor } from '../framework/wait.js';
@@ -20,7 +20,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 async function bootAndPeer(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {
@@ -87,7 +87,7 @@ describe('Confirmation loss removes installed apps', function () {
     const client = env.clients[installedOnIndex];
 
     await setNodeStatus(nodeIp, 'EXPIRED');
-    await client.waitForEvent('confirmation:changed', (d) => d.confirmed === false, 30000);
+    await client.waitForEvent('confirmed:lost', () => true, 30000);
 
     await waitFor(async () => {
       const res = await client.getInstalledApps();

@@ -1564,6 +1564,29 @@ describe('FluxPeerManager tests', () => {
     });
   });
 
+  describe('peers gate', () => {
+    it('opens on the first peer added and closes when the last one leaves', () => {
+      const seen = [];
+      manager.peers.onChange((open) => seen.push(open));
+      expect(manager.peers.ready).to.equal(false);
+
+      manager.add(createMockWs('10.0.0.1'), '10.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
+      manager.add(createMockWs('10.0.0.2'), '10.0.0.2', '16127', { source: PEER_SOURCE.INBOUND });
+      manager.remove('10.0.0.1:16127', 1006);
+      expect(manager.peers.ready, 'one peer still held').to.equal(true);
+      manager.remove('10.0.0.2:16127', 1006);
+
+      expect(manager.peers.ready).to.equal(false);
+      expect(seen).to.deep.equal([true, false]);
+    });
+
+    it('closes when every connection is dropped', () => {
+      manager.add(createMockWs('10.0.0.1'), '10.0.0.1', '16127', { source: PEER_SOURCE.RANDOM });
+      manager.dropAllConnections();
+      expect(manager.peers.ready).to.equal(false);
+    });
+  });
+
   describe('add', () => {
     it('should create FluxPeerSocket, insert into map and correct direction set', () => {
       const ws = createMockWs('10.0.0.1', '16127');

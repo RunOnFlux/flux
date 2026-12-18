@@ -32,7 +32,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // A machine that dies closes none of its connections, so a holder's syncthing keeps
 // them until its own receive timeout (5 min). Then a few election passes and a start.
 const TAKEOVER_MS = 10 * 60 * 1000;
@@ -78,7 +78,7 @@ describe('a former primary left the only holder keeps what it wrote as the prima
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
     await sh(B, `mkdir -p ${root}/${DIR} && printf '${CONTENT}' > ${root}/${FILE} && printf 'inside' > ${root}/${DIR}/inside.txt`);
     await scanFolder(client(B), folder);
     await waitFor(async () => (await readPath(client(A), `${root}/${FILE}`)) === CONTENT, {

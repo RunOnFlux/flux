@@ -2959,7 +2959,7 @@ describe('advancedWorkflows tests', () => {
     });
 
     // A clean shutdown closes the connection too. The network gives a rebooting
-    // node SIGTERM_EXPIRY_MS to come back before its locations expire, and a node
+    // node ABSENCE_GRACE_MS to come back before its locations expire, and a node
     // back within it keeps what it holds.
     it('will not start beside a silent peer that announced a shutdown and has not passed its expiry', async () => {
       const appName = 'rebootingpeerapp';

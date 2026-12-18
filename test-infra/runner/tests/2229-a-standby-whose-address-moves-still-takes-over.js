@@ -26,7 +26,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //
 // A = the standby, B = the primary, C = a bystander the discovery ring needs.
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const DETECTION_MS = 6 * 60 * 1000;
 const ADDRESS_MOVE_PEERS = Object.freeze({ wsPingIntervalMs: 120000, wsMaxMissedPongs: 3 });
 if (peerDeathMs(ADDRESS_MOVE_PEERS) <= DETECTION_MS) {
@@ -49,7 +49,7 @@ describe('a standby whose address moves still takes over', function () {
     fleet = await placeSilentPrimaryApp({
       hookCtx: this,
       appName,
-      sigtermExpiryS: SIGTERM_EXPIRY_S,
+      absenceGraceS: ABSENCE_GRACE_S,
       peers: ADDRESS_MOVE_PEERS,
       env: { confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS },
     });

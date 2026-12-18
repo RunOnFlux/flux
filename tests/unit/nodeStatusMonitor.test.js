@@ -108,8 +108,8 @@ describe('nodeStatusMonitor tests', () => {
         '../appMessaging/messageStore': {},
         '../networkStateService': {},
         '../nodeConfirmationService': {
-          onConfirmationChange: (cb) => { listeners.confirmation = cb; },
-          onDaemonStale: (cb) => { listeners.daemonStale = cb; },
+          confirmed: { onChange: (cb) => { listeners.confirmation = cb; } },
+          daemonAnswering: { onChange: (cb) => { listeners.daemonAnswering = cb; } },
           canSendMessages: () => true,
         },
         '../../lib/log': logStub,
@@ -135,7 +135,7 @@ describe('nodeStatusMonitor tests', () => {
       const installedAppsFn = sinon.stub().resolves({ status: 'error' });
       monitor.initialize(installedAppsFn, sinon.stub());
 
-      listeners.daemonStale();
+      listeners.daemonAnswering(false);
       await new Promise((resolve) => { setImmediate(resolve); });
 
       sinon.assert.calledWithMatch(logStub.error, /daemon unreachable\) failed/);
@@ -202,8 +202,8 @@ describe('nodeStatusMonitor tests', () => {
         '../appMessaging/messageStore': {},
         '../networkStateService': {},
         '../nodeConfirmationService': {
-          onConfirmationChange: sinon.stub(),
-          onDaemonStale: sinon.stub(),
+          confirmed: { onChange: sinon.stub() },
+          daemonAnswering: { onChange: sinon.stub() },
           canSendMessages: () => true,
           isDaemonStale: () => false,
           isConfirmed: () => confirmed,

@@ -140,7 +140,7 @@ const INSTALLING_ERRORS_EXPIRY_MS = (config.fluxapps.installErrorTtlS ?? 86400) 
 // THIS one is measured across is a node boot, and a boot is real work the
 // harness does not compress - see installingTtlS above for the same argument.
 // Bound it by what it must outlive, not by a factor.
-const SIGTERM_EXPIRY_MS = (config.fluxapps.sigtermExpiryS ?? 420) * 1000;
+const ABSENCE_GRACE_MS = (config.fluxapps.absenceGraceS ?? 420) * 1000;
 const EVICTED_EXPIRY_MS = RUNNING_EXPIRY_MS;
 
 /**
@@ -229,7 +229,7 @@ module.exports = {
   ADDRESS_MOVE_WAIT_MS,
   INSTALLING_EXPIRY_MS,
   INSTALLING_ERRORS_EXPIRY_MS,
-  SIGTERM_EXPIRY_MS,
+  ABSENCE_GRACE_MS,
   EVICTED_EXPIRY_MS,
 
   // Hash sync

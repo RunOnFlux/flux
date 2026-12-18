@@ -2,7 +2,7 @@ import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
   waitForPeerThreshold, waitForPeersBelowThreshold,
   waitForBootSettledAndLogged, waitForDosChanged,
@@ -37,7 +37,7 @@ describe('Boundary: peer thresholds', function () {
       },
     });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await env.startDiscovery();
   });
 
@@ -93,7 +93,7 @@ describe('Boundary: DOS state', function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, nodes: 1, tickerAutostart: false });
     await waitForDaemonReady(env.clients[0]);
-    await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(env.clients[0], true, 30000);
     fluxTeamAuth = await authenticate(env.clients[0].url, fluxTeamKey());
   });
 
@@ -153,7 +153,7 @@ describe('Boundary: block timer', function () {
       configOverrides: { fluxapps: { appSyncFallbackMinutes: 125 } },
     });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await waitForExplorerReady(env.clients[0]);
     await waitForOrchestratorStarted(env.clients[0]);
     // BEFORE the first block, and that ordering is the arithmetic. The counter
@@ -203,7 +203,7 @@ describe('Boundary: block timer', function () {
 // boot adds.
 const PRODUCTION_EXPIRIES = { fluxapps: PRODUCTION_LOCATION_EXPIRIES };
 
-describe('Boundary: clean shutdown within SIGTERM_EXPIRY', function () {
+describe('Boundary: clean shutdown within ABSENCE_GRACE', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
@@ -234,7 +234,7 @@ describe('Boundary: clean shutdown within SIGTERM_EXPIRY', function () {
   });
 });
 
-describe('Boundary: clean shutdown beyond SIGTERM_EXPIRY', function () {
+describe('Boundary: clean shutdown beyond ABSENCE_GRACE', function () {
   let env;
   dumpLogsOnFailure(() => env);
 

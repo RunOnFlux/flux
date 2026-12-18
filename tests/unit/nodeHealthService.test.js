@@ -12,7 +12,7 @@ const dockerService = require('../../ZelBack/src/services/dockerService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const nodeHealthService = require('../../ZelBack/src/services/nodeHealthService');
-const { networkHealthMonitor } = require('../../ZelBack/src/services/utils/NetworkHealthMonitor');
+const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 // The real nodeDosState, which nodeHealthService listens to.
 const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const apicache = require('apicache');
@@ -415,7 +415,7 @@ describe('nodeHealthService tests', () => {
 
     it('refuses a node whose network is lost, as the network check, before DOS is read', async () => {
       healthyHardware();
-      sinon.stub(networkHealthMonitor, 'isNetworkLost').returns(true);
+      sinon.stub(peerManager.peers, 'lossConfirmed').get(() => true);
 
       const fitness = await nodeHealthService.checkNodeFitness();
 

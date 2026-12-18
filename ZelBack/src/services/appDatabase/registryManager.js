@@ -20,7 +20,7 @@ const signatureVerifier = require('../signatureVerifier');
 const unpaidAdmission = require('../appMessaging/unpaidAdmission');
 const admissionQuorum = require('../appMessaging/admissionQuorum');
 const {
-  SIGTERM_EXPIRY_MS,
+  ABSENCE_GRACE_MS,
   globalAppsInformation,
   localAppsInformation,
   globalAppsMessages,
@@ -720,7 +720,7 @@ async function appLocationFromEvents(options = {}) {
               $or: [
                 { $eq: ['$shutdown', null] },
                 { $gte: ['$report.at', '$shutdown.at'] },
-                { $and: [{ $eq: ['$shutdown.type', 'sigterm'] }, { $gt: [{ $add: ['$shutdown.at', SIGTERM_EXPIRY_MS] }, now] }] },
+                { $and: [{ $eq: ['$shutdown.type', 'sigterm'] }, { $gt: [{ $add: ['$shutdown.at', ABSENCE_GRACE_MS] }, now] }] },
               ],
             },
           ],
@@ -2508,7 +2508,7 @@ async function getPreviousAppSpecifications(specifications, beforeHeight, before
 
 /**
  * Nodes that have announced a shutdown and not come back: the newest state
- * event from each is a sigterm still inside SIGTERM_EXPIRY_MS, with no apprunning
+ * event from each is a sigterm still inside ABSENCE_GRACE_MS, with no apprunning
  * broadcast after it.
  *
  * @returns {Promise<string[]>} Their socket addresses
@@ -2516,7 +2516,7 @@ async function getPreviousAppSpecifications(specifications, beforeHeight, before
 async function shuttingDownNodes() {
   const db = dbHelper.databaseConnection();
   const events = db.db(config.database.appsglobal.database).collection(globalAppStateEvents);
-  const since = new Date(Date.now() - SIGTERM_EXPIRY_MS);
+  const since = new Date(Date.now() - ABSENCE_GRACE_MS);
   const sigterms = await events.find(
     { type: 'sigterm', broadcastedAt: { $gt: since } },
     { projection: { _id: 0, ip: 1, broadcastedAt: 1 } },

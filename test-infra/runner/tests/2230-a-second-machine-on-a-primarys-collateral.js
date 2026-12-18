@@ -24,7 +24,7 @@ import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-kn
 // A = the standby, B = the primary, C = a bystander, COPY = the second machine.
 
 const COPY = 3;
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // A machine that dies closes none of its connections, so the standby's syncthing
 // holds them until its own receive timeout (5 min, not compressed by the harness).
 const SYNCTHING_DEAD_CONNECTION_MS = 5 * 60 * 1000;
@@ -50,7 +50,7 @@ describe('a second machine on a primary\'s collateral', function () {
     fleet = await placeSilentPrimaryApp({
       hookCtx: this,
       appName,
-      sigtermExpiryS: SIGTERM_EXPIRY_S,
+      absenceGraceS: ABSENCE_GRACE_S,
       env: {
         nodes: 4, deferredNodes: 1, collateralOf: { [COPY + 1]: B + 1 }, confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       },
