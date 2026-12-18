@@ -206,14 +206,9 @@ export function nodeClient(nodeNum) {
         // answer once its location record could be read
         'boot:appUnconfirmed',
         'boot:appConfirmed',
-        // an app boot kept whose location record lapsed before this node announced it
-        'boot:keptAppLapsed',
         'boot:removalPastDeadline',
-        // this node's address, learned
-        'ownAddress:known',
         // what an announcement names, and the installed apps it leaves out
         'app:snapshot',
-        'confirmation:changed',
         'daemon:polled',
         'daemon:blockNotifications',
         'daemon:heightMode',
@@ -305,11 +300,14 @@ export function nodeClient(nodeNum) {
         // a suite asserting on it would pass on the tampering enforcer's verdict
         // just as happily.
         'peerSetStability:dos',
-        // this node's network: suspected, lost, back, forgotten once fluxd stops
-        // confirming it; an announcement cycle that could not be heard; the apps
-        // removed as this node's own location records of them lapsed
-        'network:lossSuspected', 'network:lost', 'network:back', 'network:lossForgotten',
+        // an announcement cycle that could not be heard; the apps removed as this
+        // node's own location records of them lapsed
         'app:announcementUnheard', 'apps:ownLocationsLapsed',
+        // Every gate's edges (utils/asyncGate): opened, closed, closed for its
+        // grace (`peers`: the network lost), and that grace forgotten.
+        ...['confirmed', 'confirmationKnown', 'heard', 'daemonAnswering', 'clearOfDos',
+          'address', 'addressSettled', 'peers', 'bootHandedOver']
+          .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected
         // by two observers answering as other nodes, and clear again once one

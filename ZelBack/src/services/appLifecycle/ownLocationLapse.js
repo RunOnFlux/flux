@@ -1,11 +1,18 @@
-// This node's location records of the apps it runs, all from its last announcement:
-// a node stores its own announcement only when it can be heard (peerNotification), so
-// its records lapse when the network's copies do, at broadcastedAt + RUNNING_EXPIRY_MS.
-// One timer watches that lapse. It is armed from the records at start, whatever boot is
-// still waiting for, and moved by each announcement the node stores. When it runs out the
-// network no longer counts those apps here, and the node removes them: a node cut off,
-// below its peer threshold or unlisted keeps its apps exactly as long as the network
-// lists them on it, a restart included.
+// This node's location record of each app it holds lapses at the record's expireAt: the
+// network stops counting the app here then, and the node removes it. A node cut off,
+// below its peer threshold or unlisted keeps each app exactly as long as the network
+// lists it on it, a restart included.
+//
+// One lapse per app. Armed from this node's own location records at start, and renewed
+// by every announcement of this node's that names the app and reaches the network: a
+// node announces only when it can be heard (peerNotification), so its records lapse
+// when the network's copies do. An app boot keeps is held by its lapse alone.
+//
+// A lapse runs out LAPSE_MARGIN_MS before the record lapses, so no announcement this
+// node makes arrives after it, and nothing renews it from then. It claims its app once
+// boot has handed its apps over - an app boot has not decided is boot's, and one
+// another removal holds is that removal's - and from its claim the app is departing:
+// never started, never announced, and removed.
 
 const config = require('config');
 const log = require('../../lib/log');
@@ -13,36 +20,44 @@ const dbHelper = require('../dbHelper');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
+const { AsyncGate } = require('../utils/asyncGate');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { RUNNING_EXPIRY_MS } = require('../utils/appConstants');
 const appQueryService = require('../appQuery/appQueryService');
 const appPlacements = require('../appManagement/appPlacements');
 const appUninstaller = require('./appUninstaller');
-const { LAPSE_MARGIN_MS } = require('./bootKeptApps');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
-// After a failed read of the installed apps, the lapse is judged again this much later.
-const RETRY_MS = 60 * 1000;
-
-// The announcement the timer is armed from: when it was made, the apps it named, and
-// when its records lapse.
-let watched = null;
-let timer = null;
 
 /**
- * When records lapsing at `expireAt` are as good as lapsed: LAPSE_MARGIN_MS before,
- * so no announcement this node makes arrives after them.
- * @param {number} expireAt Epoch ms.
- * @returns {number} Epoch ms.
+ * How long before its record lapses an app's lapse acts: longer than an announcement
+ * takes to reach every node, so none that names the app arrives after the record has
+ * lapsed there.
  */
-function lapsesAt(expireAt) {
-  return expireAt - LAPSE_MARGIN_MS;
-}
+const LAPSE_MARGIN_MS = 15000;
+// After a failed read of the installed apps, the lapses due are judged again this much later.
+const RETRY_MS = 60 * 1000;
 
-function arm(ms) {
-  clearTimeout(timer);
-  // eslint-disable-next-line no-use-before-define
-  timer = setTimeout(lapse, Math.max(0, ms));
+// Open once boot has handed this node's apps to their lapses.
+const bootHandedOver = new AsyncGate('bootHandedOver');
+
+// App name -> { broadcastedAt, expireAt, timer }: the record each app's lapse is
+// armed from.
+const lapses = new Map();
+// Apps whose lapse has run out and that it has not yet claimed.
+const due = new Set();
+// Apps whose lapse has claimed them, each held as departing until it has acted.
+const claimed = new Set();
+let acting = null;
+let retryTimer = null;
+
+/**
+ * Whether a location record lapsing at `expireAt` leaves time to announce its app.
+ * @param {number} expireAt Epoch ms; 0 for no unexpired record.
+ * @returns {boolean}
+ */
+function outlastsMargin(expireAt) {
+  return expireAt - LAPSE_MARGIN_MS > Date.now();
 }
 
 /**
@@ -53,26 +68,23 @@ function arm(ms) {
  * @returns {Promise<void>}
  */
 async function remove(appName) {
-  globalState.departingApps.enter(appName);
   try {
     const outcome = await appUninstaller.removeAppLocally(appName, null, true, true, true);
     if (outcome !== RemovalOutcome.REMOVED && outcome !== RemovalOutcome.NOT_INSTALLED) appUninstaller.finishRemoval(appName, true, true);
   } catch (error) {
     log.error(`ownLocationLapse - ${appName} was not removed: ${error.message}`);
-  } finally {
-    globalState.departingApps.leave(appName);
   }
 }
 
-async function lapse() {
-  timer = null;
-  if (!watched) return;
-  const { broadcastedAt, names, expireAt } = watched;
-  // The wall clock can step back after the timer was armed.
-  if (Date.now() < lapsesAt(expireAt)) {
-    arm(lapsesAt(expireAt) - Date.now());
-    return;
-  }
+/**
+ * Removes every app whose lapse is due and still stands: installed, and not taken again
+ * here after the record its lapse was armed from (another install of that name). Each
+ * app acted on stops being held as departing once its removal ends.
+ * @returns {Promise<void>}
+ */
+async function actOnClaimed() {
+  const names = [...claimed];
+  if (!names.length) return;
   let installed;
   let placements;
   try {
@@ -82,71 +94,153 @@ async function lapse() {
     placements = await appPlacements.placementsOf(names);
   } catch (error) {
     log.error(`ownLocationLapse - the installed apps could not be read, judged again in ${RETRY_MS / 1000} s: ${error.message}`);
-    arm(RETRY_MS);
+    clearTimeout(retryTimer);
+    // eslint-disable-next-line no-use-before-define
+    retryTimer = setTimeout(act, RETRY_MS);
     return;
   }
-  // A newer announcement moved the watch while the apps were read.
-  if (watched.broadcastedAt !== broadcastedAt) return;
-  watched = null;
-  // An app boot keeps lapses under boot's own hold (bootKeptApps); one departing is
-  // already being removed; one this node took after the announcement is another
-  // install of that name, which the announcement does not name.
-  const takenAfter = (name) => placements.has(name) && new Date(placements.get(name)).getTime() > broadcastedAt;
-  const lapsed = names.filter((name) => installed.has(name) && !takenAfter(name)
-    && !globalState.keptApps.has(name) && !globalState.departingApps.has(name));
+  const lapsed = [];
+  names.forEach((name) => {
+    const lapse = lapses.get(name);
+    claimed.delete(name);
+    lapses.delete(name);
+    const takenAfter = placements.has(name) && new Date(placements.get(name)).getTime() > lapse.broadcastedAt;
+    if (installed.has(name) && !takenAfter) lapsed.push(name);
+    else globalState.departingApps.leave(name);
+  });
   if (!lapsed.length) return;
-  log.warn(`ownLocationLapse - this node's location records of ${lapsed.join(', ')} lapsed with its announcement of ${new Date(broadcastedAt).toISOString()}; removing them`);
-  fluxEventBus.publish('apps:ownLocationsLapsed', { names: lapsed, broadcastedAt });
+  log.warn(`ownLocationLapse - this node's location records of ${lapsed.join(', ')} lapsed; removing them`);
+  fluxEventBus.publish('apps:ownLocationsLapsed', { names: lapsed });
   // One at a time, as every removal runs.
   // eslint-disable-next-line no-restricted-syntax
-  for (const name of lapsed) await remove(name); // eslint-disable-line no-await-in-loop
+  for (const name of lapsed) {
+    await remove(name); // eslint-disable-line no-await-in-loop
+    globalState.departingApps.leave(name);
+  }
 }
 
 /**
- * Watches the lapse of an announcement this node stored, unless it already watches a
- * newer one.
- * @param {number} broadcastedAt When the announcement was made, epoch ms.
- * @param {string[]} names The apps it named.
- * @param {number} [expireAt] When its records lapse, epoch ms: a record's whole life
- *   after it, unless a shutdown the network heard shortened them.
+ * Acts on the lapses claimed, one pass at a time.
+ * @returns {Promise<void>}
+ */
+function act() {
+  retryTimer = null;
+  if (!acting) {
+    acting = actOnClaimed().finally(() => {
+      acting = null;
+      if (claimed.size && !retryTimer) act();
+    });
+  }
+  return acting;
+}
+
+/**
+ * Claims every app whose lapse is due, once boot has handed its apps over, and acts.
  * @returns {void}
  */
-function watch(broadcastedAt, names, expireAt = broadcastedAt + RUNNING_EXPIRY_MS) {
-  if (watched && broadcastedAt <= watched.broadcastedAt) return;
-  watched = { broadcastedAt, names, expireAt };
-  arm(lapsesAt(expireAt) - Date.now());
+function claimDue() {
+  if (!bootHandedOver.ready) return;
+  due.forEach((name) => {
+    due.delete(name);
+    if (globalState.departingApps.has(name)) {
+      lapses.delete(name);
+      return;
+    }
+    globalState.departingApps.enter(name);
+    claimed.add(name);
+  });
+  if (claimed.size) act();
+}
+
+function arm(appName, lapse) {
+  // eslint-disable-next-line no-param-reassign
+  lapse.timer = setTimeout(() => {
+    // eslint-disable-next-line no-param-reassign
+    lapse.timer = null;
+    if (lapses.get(appName) !== lapse) return;
+    // The wall clock can step back after the lapse was armed.
+    if (outlastsMargin(lapse.expireAt)) {
+      arm(appName, lapse);
+      return;
+    }
+    due.add(appName);
+    claimDue();
+  }, Math.max(0, lapse.expireAt - LAPSE_MARGIN_MS - Date.now()));
 }
 
 /**
- * Arms the watch from this node's location records once the node knows its address:
- * its newest announcement, and the apps that named. Boot may still be waiting for
- * peers to decide its apps; an app it removes meanwhile is departing, and skipped.
+ * Arms an app's lapse from a record of it, unless one from a newer record is armed or
+ * its lapse has run out.
+ * @param {string} appName
+ * @param {number} broadcastedAt When the announcement the record is of was made, epoch ms.
+ * @param {number} expireAt When the record lapses, epoch ms.
+ * @returns {void}
+ */
+function set(appName, broadcastedAt, expireAt) {
+  const current = lapses.get(appName);
+  if (due.has(appName) || claimed.has(appName) || (current && broadcastedAt <= current.broadcastedAt)) return;
+  if (current) clearTimeout(current.timer);
+  const lapse = { broadcastedAt, expireAt, timer: null };
+  lapses.set(appName, lapse);
+  arm(appName, lapse);
+}
+
+/**
+ * Renews the lapse of each app an announcement of this node's that reached the
+ * network named.
+ * @param {number} broadcastedAt When the announcement was made, epoch ms.
+ * @param {string[]} names The apps it named.
+ * @returns {void}
+ */
+function announced(broadcastedAt, names) {
+  names.forEach((name) => set(name, broadcastedAt, broadcastedAt + RUNNING_EXPIRY_MS));
+}
+
+/**
+ * Boot has handed this node's apps to their lapses: a lapse due acts from now.
+ * @returns {void}
+ */
+function bootDecided() {
+  bootHandedOver.open('boot decided its apps');
+  claimDue();
+}
+
+/**
+ * Arms each app's lapse from this node's location records once the node knows its
+ * address.
  * @returns {Promise<void>}
  */
 async function start() {
   const localSocketAddr = await fluxNetworkHelper.waitForLocalSocketAddress();
   const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
   const rows = await dbHelper.findInDatabase(database, globalAppsLocations, { ip: localSocketAddr }, { projection: { _id: 0, name: 1, broadcastedAt: 1, expireAt: 1 } });
-  const times = rows.map((row) => new Date(row.broadcastedAt).getTime()).filter(Number.isFinite);
-  if (!times.length) return;
-  const newest = Math.max(...times);
-  const named = rows.filter((row) => new Date(row.broadcastedAt).getTime() === newest);
-  const expiries = named.map((row) => new Date(row.expireAt).getTime()).filter(Number.isFinite);
-  watch(newest, named.map((row) => row.name), expiries.length ? Math.min(...expiries) : undefined);
+  rows.forEach((row) => {
+    const broadcastedAt = new Date(row.broadcastedAt).getTime();
+    const expireAt = new Date(row.expireAt).getTime();
+    if (Number.isFinite(broadcastedAt) && Number.isFinite(expireAt)) set(row.name, broadcastedAt, expireAt);
+  });
 }
 
 /**
- * Stops the watch.
+ * Stops every lapse.
  * @returns {void}
  */
 function stop() {
-  clearTimeout(timer);
-  timer = null;
-  watched = null;
+  lapses.forEach((lapse) => clearTimeout(lapse.timer));
+  lapses.clear();
+  claimed.forEach((name) => globalState.departingApps.leave(name));
+  claimed.clear();
+  due.clear();
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  bootHandedOver.close('stopped');
 }
 
 module.exports = {
+  LAPSE_MARGIN_MS,
+  outlastsMargin,
+  announced,
+  bootDecided,
   start,
   stop,
-  watch,
 };

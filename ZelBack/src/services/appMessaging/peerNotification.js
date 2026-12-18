@@ -12,7 +12,6 @@ const globalState = require('../utils/globalState');
 const appQueryService = require('../appQuery/appQueryService');
 const appReconciler = require('../appMonitoring/appReconciler');
 const appUninstaller = require('../appLifecycle/appUninstaller');
-const bootKeptApps = require('../appLifecycle/bootKeptApps');
 const ownLocationLapse = require('../appLifecycle/ownLocationLapse');
 
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -330,8 +329,6 @@ async function checkAndNotifyPeersOfRunningApps() {
         fluxEventBus.publish('app:announcementRefused', { reason: ownStore.message });
         return;
       }
-      // Its records of these apps now lapse with this announcement.
-      ownLocationLapse.watch(snapshotAt, apps.map((app) => app.name));
       // Recorded before it is sent: a peer that links while it is being sent is
       // answered from this record by the state sync its link starts.
       const signed = await fluxCommunicationMessagesSender.signBroadcast(appRunningMessage);
@@ -339,7 +336,8 @@ async function checkAndNotifyPeersOfRunningApps() {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPS_BEFORE_ANNOUNCEMENT_SENT);
       if (signed) {
         await fluxCommunicationMessagesSender.sendToAll(signed.serialised);
-        bootKeptApps.announced(apps.map((app) => app.name));
+        // The network's records of these apps now lapse with this announcement.
+        ownLocationLapse.announced(snapshotAt, apps.map((app) => app.name));
       }
       fluxEventBus.publish('app:running', { apps, ip: appRunningMessage.ip, unannounced: refused.map((application) => application?.name ?? null) });
       log.info(`App Running Message broadcasted: ${apps.length} apps`);

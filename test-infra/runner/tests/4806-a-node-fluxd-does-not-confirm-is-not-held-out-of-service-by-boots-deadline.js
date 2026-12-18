@@ -157,7 +157,7 @@ describe('a node fluxd does not confirm is not held out of service by boot\'s de
       this.timeout(180000);
       const anchor = holder.getLastEventId();
       await setNodeStatus(holder.ip, 'EXPIRED');
-      await holder.waitForEvent('confirmation:changed', (d) => d.confirmed === false, 90000, { afterId: anchor });
+      await holder.waitForEvent('confirmed:lost', () => true, 90000, { afterId: anchor });
       await waitFor(async () => {
         const { data: dos } = await holder.getDOSState();
         return !BOOT_HOLD.test(dos.dosMessage ?? '');

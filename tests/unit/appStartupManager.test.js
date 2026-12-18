@@ -28,7 +28,7 @@ describe('appStartupManager tests', () => {
   let nodeStatusMonitor;
   let confirmationStub;
   let appNetworkLinkerStub;
-  let bootKeptAppsStub;
+  let ownLocationLapseStub;
   // The owners holding the node out of service, and who listens for a new one.
   let stickyHolds;
   let holdListeners;
@@ -144,15 +144,9 @@ describe('appStartupManager tests', () => {
     nodeStatusMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {});
 
     appNetworkLinkerStub = { reconcileAllAppNetworkLinks: sinon.stub().resolves() };
-    // The real removal, the timers stubbed: bootKeptApps' own tests own them.
-    bootKeptAppsStub = {
-      ...proxyquire('../../ZelBack/src/services/appLifecycle/bootKeptApps', {
-        './appUninstaller': appUninstallerStub,
-        '../../lib/log': logStub,
-        '../utils/globalState': globalStateStub,
-      }),
-      keep: sinon.stub(),
-      announced: sinon.stub(),
+    ownLocationLapseStub = {
+      outlastsMargin: (expireAt) => expireAt - 15000 > Date.now(),
+      bootDecided: sinon.stub(),
     };
     appStartupManager = proxyquire('../../ZelBack/src/services/appLifecycle/appStartupManager', {
       '../../lib/log': logStub,
@@ -171,7 +165,7 @@ describe('appStartupManager tests', () => {
       './appSlice': appSliceStub,
       './appSwapPoolService': swapPoolStub,
       './appNetworkLinker': appNetworkLinkerStub,
-      './bootKeptApps': bootKeptAppsStub,
+      './ownLocationLapse': ownLocationLapseStub,
       '../appMonitoring/nodeStatusMonitor': nodeStatusMonitor,
       '../appManagement/appPlacements': appPlacementsStub,
       '../utils/globalState': globalStateStub,
@@ -397,15 +391,13 @@ describe('appStartupManager tests', () => {
         expect((await reconciling).appsUnconfirmed).to.deep.equal(['AppA']);
       });
 
-      it('is started, kept under its hold until its record lapses, and released, once its record reads valid', async () => {
+      it('is started and released once its record reads valid', async () => {
         const expireAt = futureExpiry();
         dbHelperStub.findInDatabase.onThirdCall().resolves([{ expireAt }]);
-        const held = sinon.spy(globalStateStub.unconfirmedApps, 'set');
 
         await appStartupManager.reconcileAppsOnBoot('10.0.0.1:16127');
 
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
-        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', held.firstCall.args[1], expireAt.getTime());
         expect(globalStateStub.unconfirmedApps.has('AppA'), 'a confirmed app is still held').to.equal(false);
         expect(appUninstallerStub.removeAppLocally.called).to.equal(false);
       });
@@ -448,7 +440,6 @@ describe('appStartupManager tests', () => {
         expect(results.appsLeaving).to.deep.equal(['AppA']);
         expect(globalStateStub.departingApps.has('AppA'), 'not held as departing').to.equal(true);
         expect(appReconcilerStub.enqueue.called, 'an app whose record lapses within the margin was started').to.equal(false);
-        expect(bootKeptAppsStub.keep.called, 'an app whose record lapses within the margin was kept').to.equal(false);
         globalStateStub.departingApps.leave('AppA');
       });
 
@@ -845,7 +836,6 @@ describe('appStartupManager tests', () => {
 
           sinon.assert.calledOnceWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, false);
           expect(appReconcilerStub.enqueue.called, 'an app whose record lapses within the margin was started').to.equal(false);
-          expect(bootKeptAppsStub.keep.called, 'an app whose record lapses within the margin was kept').to.equal(false);
         });
 
         it('stays held as departing while its removal runs past the removal deadline, until the removal ends', async () => {
@@ -917,8 +907,8 @@ describe('appStartupManager tests', () => {
         expect(await boot).to.equal('reconciled');
 
         sinon.assert.calledWithMatch(dbHelperStub.findInDatabase, sinon.match.any, sinon.match.any, { name: 'AppA', ip: '25.1.0.7:16127' });
-        sinon.assert.calledOnceWithExactly(bootKeptAppsStub.keep, 'AppA', sinon.match.symbol, lapsesAt.getTime());
         sinon.assert.calledOnceWithExactly(appReconcilerStub.enqueue, 'AppA');
+        sinon.assert.called(ownLocationLapseStub.bootDecided);
       });
     });
 

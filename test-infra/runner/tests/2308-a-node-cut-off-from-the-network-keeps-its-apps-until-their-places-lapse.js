@@ -38,22 +38,20 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
 const SUBJECT = 1;
-// test-infra/config/shared.js fluxapps.networkLossConfirmMs.
+// test-infra/config/shared.js fluxapps.absenceGraceS.
 const CONFIRM_MS = 30000;
 // Where a gate's grace has run out and it has not yet confirmed its loss (fluxEventBus).
 const GRACE_RAN_OUT = 'gate:beforeLossConfirmed';
 // A cut node's peers are gone within this.
 const PEERS_GONE_MS = 30000;
-// A discovery pass runs every 5 s (shared.js discoveryRetryMs), and starts the window.
-const PASS_MS = 5000;
 const LOCATION_TTL_S = 300;
 // appConstants ANNOUNCE_INTERVAL_MS for LOCATION_TTL_S.
 const ANNOUNCE_MS = Math.floor((LOCATION_TTL_S * 1000 * 0.96) / 2 / 1000) * 1000;
-// bootKeptApps LAPSE_MARGIN_MS: the lapse acts this long before the record does.
+// ownLocationLapse LAPSE_MARGIN_MS: the lapse acts this long before the record does.
 const LAPSE_MARGIN_MS = 15000;
 // shared.js availabilityRecheckMs: how soon a failed availability check is run again.
 const AVAILABILITY_RECHECK_MS = 20000;
-const OUT_OF_SERVICE = 'is out of service once no peer has connected for networkLossConfirmMs, its app running';
+const OUT_OF_SERVICE = 'is out of service once it has held no peer for the absence grace, its app running';
 
 describe('a node cut off from the network', function () {
   let env;
@@ -211,7 +209,8 @@ describe('a node cut off from the network', function () {
   });
 
   it('removes its app once its own record of it lapses, and not before', async function () {
-    this.timeout(PEERS_GONE_MS + LOCATION_TTL_S * 1000 + 240000);
+    // An announcement before the cut, the record's life, and a cycle once heard again.
+    this.timeout(2 * ANNOUNCE_MS + PEERS_GONE_MS + LOCATION_TTL_S * 1000 + 240000);
     await untilPeered();
     await heardAnnouncing(subject().getLastEventId());
     const mark = subject().getLastEventId();
@@ -226,7 +225,13 @@ describe('a node cut off from the network', function () {
     const backMark = subject().getLastEventId();
     await env.rejoin(SUBJECT);
     await untilPeered();
-    await assertNoEvent(subject(), 'app:running', namesApp, ANNOUNCE_MS / 2, { afterId: backMark });
+    // Heard again, its next announcement cycle names the app only for a new install of
+    // it (the spawner may place it here again), never the removed one. The cycle's
+    // snapshot is published whether or not it names anything.
+    const snapshot = await subject().waitForEvent('app:snapshot', () => true, ANNOUNCE_MS + 30000, { afterId: backMark });
+    const installedAgain = subject().getEventBuffer()
+      .some((e) => e.event === 'app:installed' && e.data?.name === appName && e.id > backMark && e.id < snapshot.id);
+    expect(snapshot.data.named.includes(appName) && !installedAgain, 'named the app it removed').to.equal(false);
   });
 
   it('forgets its loss when fluxd stops confirming it', async function () {
