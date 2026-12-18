@@ -305,7 +305,7 @@ export function nodeClient(nodeNum) {
         'app:announcementUnheard', 'apps:ownLocationsLapsed',
         // Every gate's edges (utils/asyncGate): opened, closed, closed for its
         // grace (`peers`: the network lost), and that grace forgotten.
-        ...['confirmed', 'confirmationKnown', 'heard', 'daemonAnswering', 'clearOfDos',
+        ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
           'address', 'addressSettled', 'peers', 'bootHandedOver']
           .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         'peerSetStability:released',
