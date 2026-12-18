@@ -1422,9 +1422,10 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
   }
   // A broadcast not shaped as its type says is acted on by nothing: every verdict's effects
   // (a handler, a refused move's hold) read what the shape guarantees. Its node may have
-  // signed it, so the relay is not counted, and every copy is the same data, so its fetch ends.
+  // signed it, so the relay is not counted. Every copy is the same data, so its fetch ends
+  // and a copy that settles the message keeps it seen: no further copy is verified.
   if (!wellFormed(msgObj.data)) {
-    releaseSlot();
+    if (claimedSlot && !settles) unsettledInHand.delete(messageHash);
     if (claimedSlot) announcementFetch.settled(messageHash);
     log.warn(`Dropping a malformed ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
     fluxEventBus.publish('peers:frameDropped', {
