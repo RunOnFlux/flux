@@ -4,6 +4,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
 const proxyquire = require('proxyquire').noCallThru();
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 
 describe('bootDeadline', () => {
   const DEADLINE_MS = config.system.bootDeadlineMs;
@@ -27,6 +28,8 @@ describe('bootDeadline', () => {
     };
   };
 
+  let localDatabase;
+
   beforeEach(() => {
     // FluxOS started a second ago.
     clock = sinon.useFakeTimers({ now: 1_800_000_000_000, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
@@ -40,10 +43,12 @@ describe('bootDeadline', () => {
       setStickyDos: sinon.stub(),
       clearStickyDos: sinon.stub(),
     };
+    localDatabase = new AsyncGate(null, { open: true });
     bootDeadline = proxyquire('../../ZelBack/src/services/utils/bootDeadline', {
-      '../../lib/log': { info: sinon.stub(), error: sinon.stub() },
+      '../../lib/log': { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() },
       '../nodeDosState': nodeDosState,
       './ownCollateral': ownCollateral,
+      './globalState': { localDatabase },
     });
   });
 
@@ -167,6 +172,23 @@ describe('bootDeadline', () => {
         held: false, unmet: ['whether the chain confirms this node'], appsUndecided: true, heldFirst: false,
       });
       sinon.assert.notCalled(nodeDosState.setStickyDos);
+    });
+
+    it('holds nothing at the deadline while the local database does not answer, and judges the conditions once it does', async () => {
+      const fluxd = condition('fluxd ready');
+      bootDeadline.start([fluxd]);
+      ownCollateral.set(COLLATERAL);
+      localDatabase.close('no answer');
+
+      await clock.tickAsync(DEADLINE_MS);
+      const given = await bootDeadline.verdict();
+
+      expect(given).to.deep.equal({ held: false, unmet: [bootDeadline.LOCAL_DATABASE, 'fluxd ready'], appsUndecided: true });
+      sinon.assert.notCalled(nodeDosState.setStickyDos);
+
+      localDatabase.open('answered');
+      await clock.tickAsync(0);
+      sinon.assert.calledOnceWithMatch(nodeDosState.setStickyDos, 'boot', /fluxd ready/);
     });
 
     it('holds nothing, and lifts nothing, for a condition for the apps met after the deadline', async () => {

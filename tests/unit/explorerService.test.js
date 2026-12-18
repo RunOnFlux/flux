@@ -376,11 +376,11 @@ describe('explorerService tests', () => {
       daemonServiceMiscRpcsStub = sinon.stub(daemonServiceMiscRpcs, 'isDaemonSynced');
       daemonServiceBlockchainRpcsStub = sinon.stub(daemonServiceBlockchainRpcs, 'getBlock');
       logInfoSpy = sinon.spy(log, 'info');
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
     });
 
     afterEach(() => {
-      globalState.dbReady = false;
+      globalState.appDatabase.close('test');
       sinon.restore();
     });
 
@@ -977,11 +977,11 @@ describe('explorerService tests', () => {
   describe('the fluxnode address record', () => {
     beforeEach(async () => {
       await dbHelper.initiateDB();
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
     });
 
     afterEach(() => {
-      globalState.dbReady = false;
+      globalState.appDatabase.close('test');
       sinon.restore();
     });
 

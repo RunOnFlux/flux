@@ -283,7 +283,7 @@ export async function electionIndexOf(env, appName, holderIndex, { timeout = 900
 }
 
 /**
- * Every node's app registry built (the orchestrator's dbReady): until then a node refuses
+ * Every node's app registry built (the orchestrator's appDatabase): until then a node refuses
  * to admit an app message, and a peer it asks refuses it too, so an app registered before
  * every node is ready can be refused by the network.
  * @param {object[]} nodes Node clients.
@@ -291,7 +291,7 @@ export async function electionIndexOf(env, appName, holderIndex, { timeout = 900
  */
 export async function waitForRegistriesBuilt(nodes, timeout = 180000) {
   await waitFor(
-    async () => (await Promise.all(nodes.map((n) => n.getTestState('orchestrator')))).every((s) => s?.dbReady === true),
+    async () => (await Promise.all(nodes.map((n) => n.getTestState('orchestrator')))).every((s) => s?.appDatabase === true),
     { timeout, interval: 1000, label: `the app registry built on each of ${nodes.length} nodes` },
   );
 }

@@ -80,7 +80,7 @@ describe('reconciler honours a durable operator stop', function () {
     await env.restartNode(idx);
     client = env.clients[idx];
     // THE BOOT RECONCILE IS THE SUBJECT, so the window has to contain it. It runs
-    // behind dbReady, which waits for this node to re-peer and finish its app-state
+    // behind appDatabase, which waits for this node to re-peer and finish its app-state
     // sync - so "nothing started it" is also true of a node that has not begun
     // reconciling, and a fixed window that closes first asserts nothing at all.
     await waitForBootSettled(client);

@@ -193,15 +193,31 @@ describe('ownLocationLapse tests', () => {
     sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, true);
   });
 
-  it('judges the lapse again after a read of the installed apps that fails', async () => {
-    installedApps.onFirstCall().rejects(new Error('database gone'));
+  it('judges a lapse whose installed apps could not be read again once the local database answers', async () => {
+    installedApps.onFirstCall().callsFake(async () => {
+      globalState.localDatabase.close('no answer');
+      throw new Error('database gone');
+    });
     ownLocationLapse.announced(Date.now(), ['AppA']);
 
-    await clock.tickAsync(EXPIRY_MS);
+    await clock.tickAsync(EXPIRY_MS * 2);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-    await clock.tickAsync(60000);
+    globalState.localDatabase.open('answered');
+    await clock.tickAsync(0);
 
     expect(removed()).to.deep.equal(['AppA']);
+  });
+
+  it('arms nothing until the local database answers', async () => {
+    globalState.localDatabase.close('no answer');
+    findInDatabaseStub.resolves([record('AppA', Date.now())]);
+    const started = ownLocationLapse.start();
+    await clock.tickAsync(0);
+    sinon.assert.notCalled(findInDatabaseStub);
+
+    globalState.localDatabase.open('answered');
+    await started;
+    sinon.assert.calledOnce(findInDatabaseStub);
   });
 
   it('waits on when the wall clock stepped back after the lapse was armed', async () => {

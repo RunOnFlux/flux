@@ -1,13 +1,15 @@
 /*
- * A node whose database does not answer for database.lossConfirmMs stops its apps,
- * and runs them again once the database answers. The database is lost on the first
- * call it does not answer, and from FluxOS's start until it first answers; back on the
- * first command it answers. Answering again within the window, it stops nothing.
+ * A node whose local database does not answer for the absence grace (absenceGraceS)
+ * stops its apps, and runs them again once the database answers and the app database
+ * is synced again. The localDatabase gate closes on the first call the database does
+ * not answer, and is closed from FluxOS's start until it first answers; it opens on
+ * the first command answered. Answering again within the grace, it stops nothing.
+ * Restarted with the database not answering, boot removes nothing.
  *
  * The fleet shares one mongod, made to hold every command (mongo-control) while it
  * goes on answering the driver's heartbeats, so a call fails only when its bound
- * (callTimeoutMs, 10 s here) runs out. lossConfirmMs is 30 s here: the database is
- * lost about 10 s into a hold, and the apps stopped about 30 s after that. A hold
+ * (callTimeoutMs, 10 s here) runs out. absenceGraceS is 30 s in the fleet: the gate
+ * closes about 10 s into a hold, and the apps are stopped about 30 s after that. A hold
  * shorter than the window takes nothing down (3301).
  */
 import { describe, it, before } from 'mocha';
@@ -22,7 +24,11 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 const CALL_TIMEOUT_MS = 10 * 1000;
 const MAINTENANCE_CALL_TIMEOUT_MS = 20 * 1000;
+// test-infra/config/shared.js fluxapps.absenceGraceS.
 const LOSS_CONFIRM_MS = 30 * 1000;
+const LOCATION_TTL_S = 300;
+// Where a gate's grace has run out and it has not yet confirmed its loss (fluxEventBus).
+const GRACE_RAN_OUT = 'gate:beforeLossConfirmed';
 // A call held from the start of a hold fails within its bound and the retry of a read.
 const LOST_WITHIN_MS = 3 * CALL_TIMEOUT_MS + 15000;
 // The hold mongod applies: longer than any case holds for, so each case releases it.
@@ -53,8 +59,10 @@ describe('a database lost for its window stops the apps until it answers', funct
         database: {
           callTimeoutMs: CALL_TIMEOUT_MS,
           maintenanceCallTimeoutMs: MAINTENANCE_CALL_TIMEOUT_MS,
-          lossConfirmMs: LOSS_CONFIRM_MS,
         },
+        // A record outlives the loss, as it does in production (125 minutes against
+        // the 7-minute grace): the node announces nothing while its database is lost.
+        fluxapps: { locationTtlS: LOCATION_TTL_S },
       },
     });
     await bootAndPeer(env);
@@ -68,40 +76,46 @@ describe('a database lost for its window stops the apps until it answers', funct
     await env?.teardown();
   });
 
-  it('stops nothing when the database answers within lossConfirmMs', async function () {
+  // The grace's confirmation is held from before the hold until the database answers,
+  // so a release that takes longer than the grace still lands inside it.
+  it('stops nothing when the database answers within the absence grace', async function () {
     this.timeout(LOST_WITHIN_MS + LOSS_CONFIRM_MS + 120000);
     const mark = holder.getLastEventId();
 
-    await hold();
+    await holder.holdCheckpoint(GRACE_RAN_OUT, 'localDatabase');
     try {
-      await holder.waitForEvent('database:lost', () => true, LOST_WITHIN_MS, { afterId: mark });
+      await hold();
+      try {
+        await holder.waitForEvent('localDatabase:lost', () => true, LOST_WITHIN_MS, { afterId: mark });
+      } finally {
+        await release();
+      }
+      await holder.waitForEvent('localDatabase:back', () => true, 60000, { afterId: mark });
     } finally {
-      await release();
+      await holder.releaseCheckpoint(GRACE_RAN_OUT, 'localDatabase');
     }
 
-    const back = await holder.waitForEvent('database:back', () => true, 60000, { afterId: mark });
-    expect(back.data.appsStopped, 'the apps were stopped').to.equal(false);
-    await assertNoEvent(holder, 'database:lossConfirmed', () => true, LOSS_CONFIRM_MS + 15000, { afterId: mark });
+    await assertNoEvent(holder, 'localDatabase:lossConfirmed', () => true, 5000, { afterId: mark });
     await waitForUp(holder, appName, 'the app runs');
   });
 
-  it('stops its apps once the database has not answered for lossConfirmMs, and runs them again once it answers', async function () {
+  it('stops its apps once the database has not answered for the absence grace, and runs them again once the app database is synced', async function () {
     this.timeout(LOST_WITHIN_MS + LOSS_CONFIRM_MS + 300000);
     const mark = holder.getLastEventId();
 
     await hold();
     try {
-      const lost = await holder.waitForEvent('database:lost', () => true, LOST_WITHIN_MS, { afterId: mark });
+      const lost = await holder.waitForEvent('localDatabase:lost', () => true, LOST_WITHIN_MS, { afterId: mark });
       const lostAt = Date.now();
-      await holder.waitForEvent('database:lossConfirmed', () => true, LOSS_CONFIRM_MS + 30000, { afterId: lost.id });
-      expect(Date.now() - lostAt, 'stopped before lossConfirmMs had passed').to.be.at.least(LOSS_CONFIRM_MS - 3000);
+      await holder.waitForEvent('localDatabase:lossConfirmed', () => true, LOSS_CONFIRM_MS + 30000, { afterId: lost.id });
+      expect(Date.now() - lostAt, 'stopped before the absence grace had passed').to.be.at.least(LOSS_CONFIRM_MS - 3000);
       await waitForDown(holder, appName, 'the app is stopped', { timeout: 60000 });
     } finally {
       await release();
     }
 
-    const back = await holder.waitForEvent('database:back', () => true, 60000, { afterId: mark });
-    expect(back.data.appsStopped, 'the apps were stopped').to.equal(true);
+    const back = await holder.waitForEvent('localDatabase:back', () => true, 60000, { afterId: mark });
+    await holder.waitForEvent('appDatabase:back', () => true, 180000, { afterId: back.id });
     await waitForUp(holder, appName, 'the app runs again', { timeout: 180000 });
   });
 
@@ -113,13 +127,14 @@ describe('a database lost for its window stops the apps until it answers', funct
     await hold();
     try {
       await releaseFluxos(holder.container, { readyTimeoutMs: 180000 });
-      await holder.waitForEvent('database:lossConfirmed', () => true, LOST_WITHIN_MS + LOSS_CONFIRM_MS + 60000, { afterId: mark });
+      await holder.waitForEvent('localDatabase:lossConfirmed', () => true, LOST_WITHIN_MS + LOSS_CONFIRM_MS + 60000, { afterId: mark });
       await waitForDown(holder, appName, 'the app is stopped', { timeout: 60000 });
     } finally {
       await release();
     }
 
-    await holder.waitForEvent('database:back', (d) => d.appsStopped === true, 120000, { afterId: mark });
+    const back = await holder.waitForEvent('localDatabase:back', () => true, 120000, { afterId: mark });
+    await holder.waitForEvent('appDatabase:back', () => true, 240000, { afterId: back.id });
     await waitForUp(holder, appName, 'the app runs again', { timeout: 240000 });
   });
 });

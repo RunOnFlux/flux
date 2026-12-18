@@ -3,7 +3,8 @@
 // below its peer threshold or unlisted keeps each app exactly as long as the network
 // lists it on it, a restart included.
 //
-// One lapse per app. Armed from this node's own location records at start, and renewed
+// One lapse per app. Armed from this node's own location records once the local
+// database answers, and renewed
 // by every announcement of this node's that names the app and reaches the network: a
 // node announces only when it can be heard (peerNotification), so its records lapse
 // when the network's copies do. An app boot keeps is held by its lapse alone.
@@ -29,8 +30,6 @@ const appUninstaller = require('./appUninstaller');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
 
-// After a failed read of the installed apps, the lapses due are judged again this much later.
-const RETRY_MS = 60 * 1000;
 
 // Open once boot has handed this node's apps to their lapses.
 const bootHandedOver = new AsyncGate('bootHandedOver');
@@ -43,7 +42,6 @@ const due = new Set();
 // Apps whose lapse has claimed them, each held as departing until it has acted.
 const claimed = new Set();
 let acting = null;
-let retryTimer = null;
 
 /**
  * Whether a location record lapsing at `expireAt` leaves time to announce its app.
@@ -87,10 +85,11 @@ async function actOnClaimed() {
     installed = new Set(res.data.map((application) => application.name));
     placements = await appPlacements.placementsOf(names);
   } catch (error) {
-    log.error(`ownLocationLapse - the installed apps could not be read, judged again in ${RETRY_MS / 1000} s: ${error.message}`);
-    clearTimeout(retryTimer);
-    // eslint-disable-next-line no-use-before-define
-    retryTimer = setTimeout(act, RETRY_MS);
+    log.error(`ownLocationLapse - the installed apps could not be read, judged again once the local database answers: ${error.message}`);
+    // A read the database did not answer has closed the gate by now; one it
+    // answered with an error waits for it to close and open again.
+    if (globalState.localDatabase.ready) await globalState.localDatabase.waitClosed();
+    await globalState.localDatabase.wait();
     return;
   }
   const lapsed = [];
@@ -118,11 +117,10 @@ async function actOnClaimed() {
  * @returns {Promise<void>}
  */
 function act() {
-  retryTimer = null;
   if (!acting) {
     acting = actOnClaimed().finally(() => {
       acting = null;
-      if (claimed.size && !retryTimer) act();
+      if (claimed.size) act();
     });
   }
   return acting;
@@ -202,11 +200,12 @@ function bootDecided() {
 
 /**
  * Arms each app's lapse from this node's location records once the node knows its
- * address.
+ * address and the local database answers.
  * @returns {Promise<void>}
  */
 async function start() {
   const localSocketAddr = await fluxNetworkHelper.waitForLocalSocketAddress();
+  await globalState.localDatabase.wait();
   const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
   const rows = await dbHelper.findInDatabase(database, globalAppsLocations, { ip: localSocketAddr }, { projection: { _id: 0, name: 1, broadcastedAt: 1, expireAt: 1 } });
   rows.forEach((row) => {
@@ -226,8 +225,6 @@ function stop() {
   claimed.forEach((name) => globalState.departingApps.leave(name));
   claimed.clear();
   due.clear();
-  clearTimeout(retryTimer);
-  retryTimer = null;
   bootHandedOver.close('stopped');
 }
 

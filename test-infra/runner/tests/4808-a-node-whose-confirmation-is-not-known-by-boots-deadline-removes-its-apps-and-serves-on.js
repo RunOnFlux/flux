@@ -131,7 +131,7 @@ describe('a node whose confirmation is not known by boot\'s deadline', function 
     const answered = holder.getLastEventId();
     await clearRpcFailures(holder.ip);
     await holder.waitForEvent('confirmed:back', () => true, 60000, { afterId: answered });
-    await waitFor(async () => (await holder.getTestState('orchestrator'))?.dbReady === true, {
+    await waitFor(async () => (await holder.getTestState('orchestrator'))?.appDatabase === true, {
       timeout: 300000, interval: 2000, label: 'the node\'s app database is ready',
     });
     expect(await isUp(), 'the app it removed was started').to.equal(false);

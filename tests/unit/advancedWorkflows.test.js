@@ -66,6 +66,13 @@ const GIVE_UP_PASS = {
 };
 
 describe('advancedWorkflows tests', () => {
+  // The election waits for a current app database.
+  beforeEach(() => {
+    const state = require('../../ZelBack/src/services/utils/globalState'); // eslint-disable-line global-require
+    state.localDatabase.open('test');
+    state.appDatabase.open('test');
+  });
+
   // Docker as a node with no app containers answers, for every path a test
   // does not stub itself.
   beforeEach(() => {

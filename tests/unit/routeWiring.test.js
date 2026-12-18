@@ -537,12 +537,12 @@ describe('route wiring', () => {
 
     beforeEach(() => {
       clearCache();
-      wasReady = globalState.dbReady;
-      globalState.dbReady = true;
+      wasReady = globalState.appDatabase.ready;
+      globalState.appDatabase.open('test');
     });
 
     afterEach(() => {
-      globalState.dbReady = wasReady;
+      globalState.appDatabase.ready = wasReady;
       sinon.restore();
       clearCache();
     });

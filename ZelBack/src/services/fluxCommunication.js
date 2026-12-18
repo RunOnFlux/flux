@@ -133,7 +133,7 @@ async function handleAppProposal(msg, peer) {
   const { RECEIPT_STATE } = admissionQuorum;
   admissionQuorum.sendReceipt(peer, appHash, RECEIPT_STATE.RECEIVED);
   // Its checks read the registry, so a node rebuilding it holds no opinion.
-  if (!globalState.dbReady) {
+  if (!globalState.appDatabase.ready) {
     admissionQuorum.sendReceipt(peer, appHash, RECEIPT_STATE.REFUSED, 'its registry is not ready');
     return;
   }

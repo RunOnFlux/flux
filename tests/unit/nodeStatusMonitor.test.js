@@ -570,4 +570,50 @@ describe('nodeStatusMonitor tests', () => {
       await unload;
     });
   });
+
+  describe('stopAppsOnDisk', () => {
+    let monitor;
+    let order;
+    let appDockerStop;
+    let clearControllerDesired;
+    let demoteForSafety;
+
+    beforeEach(() => {
+      order = [];
+      appDockerStop = sinon.stub().callsFake(async (name) => { order.push(`stop ${name}`); });
+      clearControllerDesired = sinon.stub();
+      demoteForSafety = sinon.stub().callsFake(async (id) => { order.push(`receive ${id}`); return { status: 'success' }; });
+      monitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {
+        config: { fluxapps: { appRemovalDeadlineMs: 300000 }, hostStall: { stopWindowMs: 60000 } },
+        '../appLifecycle/appKill': {
+          readContainers: sinon.stub().resolves([{ name: 'fluxweb_shop', app: 'shop' }, { name: 'fluxdb_shop', app: 'shop' }, { name: 'fluxblog', app: 'blog' }]),
+          appsOnDisk: sinon.stub().resolves(['shop', 'blog']),
+          containersOf: (app, containers) => containers.filter((container) => container.app === app).map(({ name }) => name),
+        },
+        '../dockerService': { appDockerStop },
+        '../syncthingService': {
+          getConfigFolders: sinon.stub().resolves([
+            { id: 'fluxweb_shop', type: 'sendreceive' },
+            { id: 'fluxdb_shop', type: 'receiveonly' },
+            { id: 'fluxblog', type: 'sendreceive' },
+            { id: 'fluxweb_other', type: 'sendreceive' },
+          ]),
+        },
+        './appReconciler': { clearControllerDesired },
+        '../appLifecycle/primaryRole': { demoteForSafety },
+        '../../lib/log': logStub,
+      });
+    });
+
+    it('stops every app on disk, then sets each of their folders receiving and drops the reconciler\'s running state of its component', async () => {
+      expect(await monitor.stopAppsOnDisk()).to.deep.equal(['shop', 'blog']);
+
+      expect(appDockerStop.getCalls().map((call) => call.args[0])).to.have.members(['fluxweb_shop', 'fluxdb_shop', 'fluxblog']);
+      expect(demoteForSafety.getCalls().map((call) => call.args[0])).to.have.members(['fluxweb_shop', 'fluxdb_shop', 'fluxblog']);
+      expect(clearControllerDesired.getCalls().map((call) => call.args[0])).to.have.members(['fluxweb_shop', 'fluxdb_shop', 'fluxblog']);
+      const lastStop = Math.max(...order.map((step, i) => (step.startsWith('stop') ? i : -1)));
+      const firstReceive = order.findIndex((step) => step.startsWith('receive'));
+      expect(firstReceive, 'a folder received before every container stopped').to.be.above(lastStop);
+    });
+  });
 });

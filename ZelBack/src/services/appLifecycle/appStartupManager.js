@@ -580,21 +580,26 @@ async function manageAppsOnBoot(bootContext) {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const verdict = await unlessTakenOut(bootDeadline.verdict());
     if (verdict === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
-    // A node fluxd confirms that has no peer is cut off: it cannot sync, so what is
-    // unmet says nothing of its apps. They are left to their location records lapsing
-    // (ownLocationLapse), stopped ones not started, and decided here once a peer has
-    // brought the app database, bounded by nothing but their records' lapse (a database
-    // that stops answering meanwhile is databaseHealthService's). A node
-    // fluxd does not confirm has no peer by design; it, and a node with a peer, unmet
-    // by the deadline, has its apps removed.
+    // With the app database not current by the deadline, the gate below it that is
+    // closed decides. The local database not answering: nothing is removed, the apps
+    // are stopped if it stays closed for the absence grace (databaseHealthService),
+    // and decided here once the app database is current. A node fluxd confirms that
+    // has no peer is cut off: it cannot sync, so what is unmet says nothing of its
+    // apps; they are left to their location records lapsing (ownLocationLapse),
+    // stopped ones not started, and decided here once a peer has brought the app
+    // database. Either wait is bounded by nothing but the records' lapse. A node
+    // fluxd does not confirm has no peer by design; it, and a node with a peer and
+    // an answering database, unmet by the deadline, has its apps removed.
+    const localDatabaseLost = verdict.unmet.includes(bootDeadline.LOCAL_DATABASE) || !globalState.localDatabase.ready;
     const cutOff = nodeConfirmationService.isConfirmationStatusKnown() && nodeConfirmationService.isConfirmed()
       && peerManager.getNumberOfPeers() === 0;
-    const awaitingPeers = verdict.appsUndecided && cutOff;
-    if (awaitingPeers) {
-      log.warn(`appStartupManager - Not ready by boot's deadline with no peer: ${verdict.unmet.join(', ')}; the apps are left to their location records lapsing, and decided once a peer has brought them`);
-      fluxEventBus.publish('boot:awaitingPeers', { unmet: verdict.unmet });
+    const awaitingAppDatabase = verdict.appsUndecided && (localDatabaseLost || cutOff);
+    if (awaitingAppDatabase) {
+      const below = localDatabaseLost ? 'localDatabase' : 'peers';
+      log.warn(`appStartupManager - Not ready by boot's deadline (${verdict.unmet.join(', ')}) with ${localDatabaseLost ? 'the local database not answering' : 'no peer'}; nothing is removed, and the apps are decided once the app database is current`);
+      fluxEventBus.publish('boot:awaitingAppDatabase', { unmet: verdict.unmet, below });
       ownLocationLapse.bootDecided();
-      const brought = await unlessTakenOut(Promise.all([globalState.waitForDbReady(), nodeConfirmationService.waitForConfirmationStatus()]));
+      const brought = await unlessTakenOut(Promise.all([globalState.appDatabase.wait(), nodeConfirmationService.waitForConfirmationStatus()]));
       if (brought === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
       if (!nodeConfirmationService.isConfirmed()) {
         log.info('appStartupManager - Node not confirmed, removing all apps');
@@ -610,10 +615,10 @@ async function manageAppsOnBoot(bootContext) {
     }
     // The address the apps are decided at is the one this node holds now: known once,
     // it may have been lost since, which holds nothing. Past the deadline, waiting for
-    // peers, it is the one it holds then.
+    // the app database, it is the one it holds then.
     let deadlineTimer;
     const deadlinePassed = new Promise((resolve) => { deadlineTimer = setTimeout(() => resolve(DEADLINE_PASSED), bootDeadline.msLeft()); });
-    const localSocketAddr = await unlessTakenOut(awaitingPeers
+    const localSocketAddr = await unlessTakenOut(awaitingAppDatabase
       ? fluxNetworkHelper.waitForLocalSocketAddress()
       : Promise.race([fluxNetworkHelper.waitForLocalSocketAddress(), deadlinePassed]))
       .finally(() => clearTimeout(deadlineTimer));
@@ -634,7 +639,7 @@ async function manageAppsOnBoot(bootContext) {
     // departing as it is decided and removed once boot has decided them all.
     const leaving = [];
     try {
-      await reconcileAppsOnBoot(localSocketAddr, leaving, awaitingPeers ? Infinity : bootDeadline.at());
+      await reconcileAppsOnBoot(localSocketAddr, leaving, awaitingAppDatabase ? Infinity : bootDeadline.at());
     } catch (error) {
       if (!(error instanceof BootAppsReconcileTimeout)) throw error;
       log.error(`appStartupManager - ${error.message}, removing all apps`);

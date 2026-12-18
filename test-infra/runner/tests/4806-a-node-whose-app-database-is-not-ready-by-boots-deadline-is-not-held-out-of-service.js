@@ -49,7 +49,7 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
 
   const isUp = async () => (await listAppContainers(holder.container))
     .some((c) => c.name === `flux${appName}_${appName}` && c.status?.startsWith('Up'));
-  const dbReady = async () => (await holder.getTestState('orchestrator'))?.dbReady === true;
+  const appDatabaseCurrent = async () => (await holder.getTestState('orchestrator'))?.appDatabase === true;
 
   // FluxOS started again with the build of its app database held, the app's container
   // stopped where it has one.
@@ -120,7 +120,7 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
       this.timeout(PAST_DEADLINE_MS + 60000);
       await assertNoEvent(holder, 'dos:changed', (d) => BOOT_HOLD.test(d?.dosMessage ?? ''),
         Math.max(1000, start.releasedAt + PAST_DEADLINE_MS - Date.now()), { afterId: start.anchor });
-      expect(await dbReady(), 'fixture: the app database became ready, so the deadline was met').to.equal(false);
+      expect(await appDatabaseCurrent(), 'fixture: the app database became ready, so the deadline was met').to.equal(false);
       const { data: dos } = await holder.getDOSState();
       expect(dos.dosMessage ?? '', 'held out of service by boot').to.not.match(BOOT_HOLD);
     });
@@ -159,7 +159,7 @@ describe('a node whose app database is not ready by boot\'s deadline', function 
       this.timeout(PAST_DEADLINE_MS + 60000);
       await assertNoEvent(holder, 'dos:changed', (d) => BOOT_HOLD.test(d?.dosMessage ?? ''),
         Math.max(1000, start.releasedAt + PAST_DEADLINE_MS - Date.now()), { afterId: start.anchor });
-      expect(await dbReady(), 'fixture: the app database became ready, so the deadline was met').to.equal(false);
+      expect(await appDatabaseCurrent(), 'fixture: the app database became ready, so the deadline was met').to.equal(false);
       const { data: dos } = await holder.getDOSState();
       expect(dos.dosMessage ?? '', 'held out of service by boot').to.not.match(BOOT_HOLD);
     });

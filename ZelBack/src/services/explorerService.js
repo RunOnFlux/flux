@@ -597,7 +597,7 @@ async function processBlock(blockHeight) {
       tipReported = true;
       blockEmitter.emit('blocksProcessed', scannedHeight);
 
-      if (globalState.dbReady && blockDataVerbose.height >= config.fluxapps.epochstart) {
+      if (globalState.appDatabase.ready && blockDataVerbose.height >= config.fluxapps.epochstart) {
         if (blockWorkDue('expireGlobalApplications', blockHeight, 2 * speedMultiplier)) {
           await registryManager.expireGlobalApplications();
         }

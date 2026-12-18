@@ -3,6 +3,7 @@ const log = require('../../lib/log');
 const fluxEventBus = require('./fluxEventBus');
 const nodeDosState = require('../nodeDosState');
 const ownCollateral = require('./ownCollateral');
+const globalState = require('./globalState');
 
 /**
  * Boot's one deadline: bootDeadlineMs from FluxOS's start. A node that announced its
@@ -20,11 +21,17 @@ const ownCollateral = require('./ownCollateral');
  * Boot's verdict is given once, when every condition is met or at the deadline,
  * whichever is first, and at the deadline only after the node is held. A condition
  * lost after every one was met is answered by what loses it, not by boot.
+ *
+ * The local database not answering at the deadline holds nothing: every condition
+ * waits on it, so what is unmet says nothing of the node. The verdict names it
+ * (LOCAL_DATABASE) and leaves the apps undecided, and the conditions are judged once
+ * it answers - the node held then for any that holds and is still not met.
  */
 const DEADLINE_MS = config.system.bootDeadlineMs ?? 300000;
 // FluxOS's own start: the process's, the earliest point FluxOS controls.
 const STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
 const COLLATERAL = 'fluxd naming this node\'s collateral';
+const LOCAL_DATABASE = 'the local database answering';
 
 let conditions = null;
 // The conditions boot has not met yet: name -> whether missing it holds the node.
@@ -88,14 +95,24 @@ function conditionMet(name) {
   nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.BOOT);
 }
 
+function holdForUnmet() {
+  if (!unmetHolding().length) return;
+  log.error(`bootDeadline - ${holdReason()}`);
+  fluxEventBus.publish('boot:deadline', { unmet: unmetHolding() });
+  nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.BOOT, holdReason());
+}
+
 function deadlinePassed() {
   deadline = null;
   passed = true;
-  if (unmetHolding().length) {
-    log.error(`bootDeadline - ${holdReason()}`);
-    fluxEventBus.publish('boot:deadline', { unmet: unmetHolding() });
-    nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.BOOT, holdReason());
+  if (!globalState.localDatabase.ready) {
+    log.warn(`bootDeadline - the local database does not answer at boot's deadline; ${[...unmet.keys()].join(', ')} judged once it answers`);
+    fluxEventBus.publish('boot:deadline', { unmet: [LOCAL_DATABASE, ...unmet.keys()] });
+    giveVerdict({ held: false, unmet: [LOCAL_DATABASE, ...unmet.keys()], appsUndecided: true });
+    globalState.localDatabase.wait().then(holdForUnmet);
+    return;
   }
+  holdForUnmet();
   deliverVerdict();
 }
 
@@ -150,6 +167,7 @@ function standing() {
 
 module.exports = {
   OUT_OF_SERVICE: 'fluxd has not named this node\'s collateral',
+  LOCAL_DATABASE,
   at,
   msLeft,
   standing,

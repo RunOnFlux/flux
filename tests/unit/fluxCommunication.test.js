@@ -351,7 +351,7 @@ describe('fluxCommunication tests', () => {
     const propose = (env = envelope) => fluxCommunication.handleAppProposal({ type: 'appproposal', envelope: { ...env, timestamp: Date.now() } }, peer);
 
     beforeEach(() => {
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
       peer = fakePeer(9001);
       broadcastHashStub = sinon.stub(peerManager, 'broadcastHash');
       sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.OK);
@@ -390,14 +390,14 @@ describe('fluxCommunication tests', () => {
     });
 
     it('holds no opinion while its registry is rebuilt, as its checks read it', async () => {
-      globalState.dbReady = false;
+      globalState.appDatabase.close('test');
       const store = sinon.stub(messageStore, 'storeAppTemporaryMessage');
 
       await propose();
 
       expect(receipts()).to.eql(['received', 'refused: its registry is not ready']);
       sinon.assert.notCalled(store);
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
     });
 
     it('should refuse, with why, a message admission does not take', async () => {

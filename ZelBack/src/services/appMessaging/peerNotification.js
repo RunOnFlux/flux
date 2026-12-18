@@ -191,6 +191,10 @@ async function checkAndNotifyPeersOfRunningApps() {
     // app boot keeps is named before it starts, inside the window its location
     // record has left, and an app boot removes is held as departing by then.
     await globalState.waitForBootAppsDecided();
+    // It names apps from the app database only once that is current: one not synced
+    // since the local database last answered could name an app the network has
+    // since removed, and renew its record.
+    await globalState.appDatabase.wait();
     // Every app installed at start has a record before the first snapshot reads them.
     await appPlacements.waitForBackfill();
 
