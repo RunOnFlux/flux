@@ -18,7 +18,7 @@ module.exports = {
     bootIdPath: '/proc/sys/kernel/random/boot_id',
     heartbeatIntervalMs: 30000,
     // Boot's one deadline from FluxOS's start (services/utils/bootDeadline.js): the
-    // shutdown grace (fluxapps.sigtermExpiryS) less the time a machine takes to come back.
+    // absence grace (fluxapps.absenceGraceS) less the time a machine takes to come back.
     bootDeadlineMs: 300000,
   },
   peers: {
@@ -517,11 +517,6 @@ module.exports = {
     // has to keep when it shortens the window, or the suite is measuring the
     // tick instead of the rule.
     peerSetDipEvaluateMs: 60 * 1000,
-    // How long a suspected network loss waits for a peer to connect before the
-    // node is out of service as having no network (NetworkHealthMonitor,
-    // nodeHealthService): the grace the network gives a node that announced its
-    // shutdown (sigtermExpiryS). Its apps are not touched by it.
-    networkLossConfirmMs: 7 * 60 * 1000,
     // Which Flux node answers when this node dials an address (peerIdentityService).
     // A verified identity is reused for longest, since it changes only when an
     // address changes hands; a misroute is rechecked soon, since the fault is on
@@ -587,12 +582,12 @@ module.exports = {
     // to a lifetime with slack, so the pair cannot drift. There is no separate
     // announce interval to keep in step with this number.
     locationTtlS: 7500,
-    // Grace after a node announces its own shutdown, before peers drop its
-    // locations. MUST stay below locationTtlS: appStartupManager expires on
-    // `(cleanShutdown && downtime > sigterm) || downtime > running`, so a value
-    // above the running expiry makes this window unreachable and a clean
-    // shutdown gets no grace at all.
-    sigtermExpiryS: 420,
+    // How long a node may be absent - shut down, cut off from the network, or
+    // without its local database - before it and the network treat its apps as
+    // gone. It bounds an announced shutdown's location records, how long a g:
+    // standby waits on a primary that announced its shutdown, and every loss
+    // grace (the peers gate, the local database). MUST stay below locationTtlS.
+    absenceGraceS: 420,
     installingTtlS: 900, // an in-progress install: 15 minutes
     // 24 hours. This was 3600 while a collection-level TTL index on `cachedAt`
     // drove it; that index was dropped when expiry moved per-document, and the

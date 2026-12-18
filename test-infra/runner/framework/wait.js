@@ -251,8 +251,14 @@ export async function waitForComponentRedeployed(node, appName, componentName, h
   );
 }
 
-export async function waitForNodeStatus(node, predicate, timeout = 30000, opts) {
-  return node.waitForEvent('confirmation:changed', predicate, timeout, opts);
+// fluxd's verdict on the node: the `confirmed` gate opening (true) or closing (false).
+export async function waitForConfirmed(node, confirmed, timeout = 30000, opts) {
+  return node.waitForEvent(confirmed ? 'confirmed:back' : 'confirmed:lost', () => true, timeout, opts);
+}
+
+// fluxd's first verdict on the node, whichever it is.
+export async function waitForConfirmationKnown(node, timeout = 30000, opts) {
+  return node.waitForEvent('confirmationKnown:back', () => true, timeout, opts);
 }
 
 export async function waitForAppSpecStored(node, appName, timeout = 120000, opts) {
@@ -271,8 +277,9 @@ export async function waitForExplorerReady(node, timeout = 120000, opts) {
   return node.waitForEvent('explorer:ready', () => true, timeout, opts);
 }
 
-export async function waitForMessageCapabilityChanged(node, capable, timeout = 30000, opts) {
-  return node.waitForEvent('messageCapability:changed', (d) => d.capable === capable, timeout, opts);
+// The `heard` gate opening (true) or closing (false).
+export async function waitForHeard(node, heard, timeout = 30000, opts) {
+  return node.waitForEvent(heard ? 'heard:back' : 'heard:lost', () => true, timeout, opts);
 }
 
 export async function waitForOrchestratorStarted(node, timeout = 120000, opts) {

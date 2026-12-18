@@ -7,6 +7,7 @@ const { FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_
 const { DEFAULT_API_PORT, compareSocketAddresses } = require('./socketAddressUtils');
 const peerCodec = require('./peerCodec');
 const fluxEventBus = require('./fluxEventBus');
+const { AsyncGate } = require('./asyncGate');
 
 const UNSTABLE_DISCONNECT_THRESHOLD = 5;
 const UNSTABLE_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -38,6 +39,11 @@ class FluxPeerManager extends EventEmitter {
 
   /** @type {Map<string, FluxPeerSocket>} */
   #peers = new Map();
+
+  // Open while this node holds a peer: closed when the last one leaves, opened
+  // when the first is added. Its grace, given where the node's absence is known
+  // (serviceManager), confirms the network lost.
+  peers = new AsyncGate('peers');
   /** @type {Map<string, FluxPeerSocket>} */
   #ephemeralPeers = new Map();
   /** @type {Set<string>} */
@@ -380,6 +386,7 @@ class FluxPeerManager extends EventEmitter {
     // "your peer set is complete" while withholding the peer that completed it,
     // and a listener that starts work per connection then has one connection's
     // worth of it unstarted at the moment it is told the set is full.
+    this.peers.open('a peer connected');
     this.emit('peerConnected', peer.key, peer.connectionId);
     if (!this.#aboveThreshold && this.#peers.size >= this.#syncPeerThreshold) {
       this.#aboveThreshold = true;
@@ -459,6 +466,7 @@ class FluxPeerManager extends EventEmitter {
     // The counterpart of peerConnected. A listener waiting on this peer for an
     // answer now knows the answer is never coming, which is a fact rather than
     // something to be inferred from a deadline passing.
+    if (!this.#peers.size) this.peers.close('the last peer left');
     this.emit('peerDisconnected', key, peer.connectionId);
     return peer;
   }
@@ -2028,6 +2036,7 @@ class FluxPeerManager extends EventEmitter {
     this.#outboundKeys.clear();
     this.#reconnectQueue.clear();
     this.#unstableNodes.clear();
+    this.peers.close('reset');
     this.#ipGroupCounts.clear();
     this.#uniqueIps.clear();
     this.#failedConnections.clear();

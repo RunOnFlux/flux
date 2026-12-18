@@ -52,6 +52,7 @@ const ownLocationLapse = require('./appLifecycle/ownLocationLapse');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
+const { ABSENCE_GRACE_MS } = require('./utils/appConstants');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
@@ -86,7 +87,6 @@ const cloudUIUpdateService = require('./cloudUIUpdateService');
 const appTamperingBlocklistService = require('./appTamperingBlocklistService');
 const residentialNodeDosService = require('./residentialNodeDosService');
 const peerSetStabilityService = require('./peerSetStabilityService');
-const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const dosRecurrenceService = require('./dosRecurrenceService');
 const outboundPathService = require('./outboundPathService');
 const uplinkService = require('./uplinkService');
@@ -577,12 +577,10 @@ async function startFluxFunctions() {
       isAboveThreshold: () => peerManager.isAboveThreshold(),
     });
 
-    // Only a node fluxd confirms can lose its network: one that stops being
-    // confirmed has no peers by design, and its loss is forgotten.
-    networkHealthMonitor.setNodeConfirmed(() => nodeConfirmationService.isConfirmed());
-    nodeConfirmationService.onConfirmationChange((confirmed) => {
-      if (!confirmed) networkHealthMonitor.forgetLoss();
-    });
+    // The network is lost once the node has held no peer for the absence grace.
+    // Only a node fluxd confirms can lose it: one fluxd does not confirm has no
+    // peers by design, and its loss is forgotten.
+    peerManager.peers.setGrace(ABSENCE_GRACE_MS, { whileOpen: [nodeConfirmationService.confirmed] });
 
     // Whether this node's calls to other nodes reach them. Started beside the
     // peer-set watch because it draws its observer from the same network state,
@@ -649,7 +647,7 @@ async function startFluxFunctions() {
     // that stops exactly at the threshold has nothing left to re-trigger the decision.
     peerManager.on('peerThresholdReached', () => policyStore.noteThresholdReached());
     policyStore.start().catch((err) => log.error(`policyStore start error: ${err.message}`));
-    nodeConfirmationService.onMessageCapabilityChange((capable) => orchestrator.onMessageCapabilityChange(capable));
+    nodeConfirmationService.heard.onChange((capable) => orchestrator.onMessageCapabilityChange(capable));
     peerNotification.initialize();
     // Removes the apps the network stops listing here, as their records lapse.
     ownLocationLapse.start().catch((err) => log.error(`ownLocationLapse start error: ${err.message}`));

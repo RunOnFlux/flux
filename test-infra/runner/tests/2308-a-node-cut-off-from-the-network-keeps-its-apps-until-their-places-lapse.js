@@ -1,8 +1,8 @@
 // weight: heavy
 /*
  * A node cut off from the network keeps its apps for as long as the network lists
- * them there. A loss is suspected when one of its discovery passes ends with no peer,
- * and once no peer has connected for networkLossConfirmMs the node is out of service
+ * them there. Once it has held no peer for the absence grace (absenceGraceS) the
+ * network is lost and the node is out of service
  * (/flux/health and /id/loginphrase refuse it, so FluxBench signs nothing for it); its apps run on, and no
  * availability check runs. Below its peer threshold it cannot be heard, so it announces
  * nothing and renews no record of its apps. Each app goes once the node's own location
@@ -14,8 +14,8 @@
  *
  * The network is cut at the node (env.isolate): every other node of the fleet is
  * dropped both ways, while its fluxd, mongo and the runner stay reachable. Peers ping
- * every 2 s, so a cut node loses its peers in seconds; a discovery pass runs every 5 s
- * and networkLossConfirmMs is 30 s. locationTtlS is 300 s here, so a record outlasts
+ * every 2 s, so a cut node loses its peers in seconds, and absenceGraceS is 30 s.
+ * locationTtlS is 300 s here, so a record outlasts
  * the loss window: announcements go out every 144 s, and a record lapses 141 to 285 s
  * after the cut, less nothing the suite controls. The lapse runs on the node's own
  * timers, which the harness clock does not move, so the lapse cases wait it out.
@@ -40,6 +40,8 @@ const subnet = getSubnetConfig();
 const SUBJECT = 1;
 // test-infra/config/shared.js fluxapps.networkLossConfirmMs.
 const CONFIRM_MS = 30000;
+// Where a gate's grace has run out and it has not yet confirmed its loss (fluxEventBus).
+const GRACE_RAN_OUT = 'gate:beforeLossConfirmed';
 // A cut node's peers are gone within this.
 const PEERS_GONE_MS = 30000;
 // A discovery pass runs every 5 s (shared.js discoveryRetryMs), and starts the window.
@@ -131,16 +133,24 @@ describe('a node cut off from the network', function () {
     await env?.teardown();
   });
 
-  it('keeps serving through a loss shorter than networkLossConfirmMs', async function () {
+  // The grace's confirmation is held from before the cut until a peer is back, so a
+  // rejoin that takes longer than the grace still lands inside it.
+  it('keeps serving through a loss shorter than the absence grace', async function () {
     this.timeout(PEERS_GONE_MS + CONFIRM_MS + 180000);
     await untilPeered();
     const mark = subject().getLastEventId();
 
-    await env.isolate(SUBJECT);
-    await untilAlone();
-    await env.rejoin(SUBJECT);
+    await subject().holdCheckpoint(GRACE_RAN_OUT, 'peers');
+    try {
+      await env.isolate(SUBJECT);
+      await subject().waitForEvent('peers:lost', () => true, PEERS_GONE_MS, { afterId: mark });
+      await env.rejoin(SUBJECT);
+      await subject().waitForEvent('peers:back', () => true, 120000, { afterId: mark });
+    } finally {
+      await subject().releaseCheckpoint(GRACE_RAN_OUT, 'peers');
+    }
 
-    await assertNoEvent(subject(), 'network:lost', () => true, CONFIRM_MS + PASS_MS + 15000, { afterId: mark });
+    await assertNoEvent(subject(), 'peers:lossConfirmed', () => true, 5000, { afterId: mark });
     expect(await running(), 'the app runs').to.equal(true);
     await untilPeered();
   });
@@ -154,9 +164,9 @@ describe('a node cut off from the network', function () {
     await env.isolate(SUBJECT);
     await untilAlone();
     const aloneAt = Date.now();
-    await subject().waitForEvent('network:lost', () => true, PASS_MS + CONFIRM_MS + 30000, { afterId: mark });
+    await subject().waitForEvent('peers:lossConfirmed', () => true, CONFIRM_MS + 30000, { afterId: mark });
 
-    expect(Date.now() - aloneAt, 'out of service before networkLossConfirmMs had passed').to.be.at.least(CONFIRM_MS - 2000);
+    expect(Date.now() - aloneAt, 'out of service before the absence grace had passed').to.be.at.least(CONFIRM_MS - 2000);
     const refused = await health();
     expect(refused.status, 'what /flux/health answers').to.equal('error');
     expect(refused.data?.failed, 'the check that refused it').to.equal('network');
@@ -188,7 +198,7 @@ describe('a node cut off from the network', function () {
 
     await env.rejoin(SUBJECT);
 
-    await subject().waitForEvent('network:back', () => true, 120000, { afterId: backMark });
+    await subject().waitForEvent('peers:back', () => true, 120000, { afterId: backMark });
     const rejoinedAt = Date.now();
     await heardAnnouncing(backMark);
     expect(Date.now() - rejoinedAt, 'announced once heard, not on the next interval').to.be.below(ANNOUNCE_MS / 2);
@@ -225,12 +235,12 @@ describe('a node cut off from the network', function () {
     const mark = subject().getLastEventId();
     await env.isolate(SUBJECT);
     await untilAlone();
-    await subject().waitForEvent('network:lossSuspected', () => true, PASS_MS + 30000, { afterId: mark });
+    await subject().waitForEvent('peers:lost', () => true, 30000, { afterId: mark });
 
     await setNodeStatus(nodeIp, 'expired');
 
-    await subject().waitForEvent('network:lossForgotten', () => true, 60000, { afterId: mark });
-    await assertNoEvent(subject(), 'network:lost', () => true, CONFIRM_MS + PASS_MS + 15000, { afterId: mark });
+    await subject().waitForEvent('peers:lossForgotten', () => true, 60000, { afterId: mark });
+    await assertNoEvent(subject(), 'peers:lossConfirmed', () => true, CONFIRM_MS + 15000, { afterId: mark });
     await clearNodeStatus(nodeIp);
   });
 });

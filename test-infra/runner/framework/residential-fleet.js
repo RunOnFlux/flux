@@ -11,7 +11,7 @@ import {
   advanceBlock, driveUntil, startTicker, stopTicker, setSystemSecure,
 } from './daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
   waitForPeerThreshold, waitFor,
 } from './wait.js';
@@ -173,7 +173,7 @@ export const HOSTING_GEO = {
 
 export async function bootToReady(env) {
   await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-  await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+  await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
   await waitForExplorerReady(env.clients[0]);
   await waitForOrchestratorStarted(env.clients[0]);
   await advanceBlock();

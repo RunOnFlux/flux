@@ -26,7 +26,7 @@ import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { startTicker, advanceBlock } from '../framework/daemon-control.js';
 import { installingErrorsByNode } from '../framework/reconciler-suite.js';
 import {
-  waitFor, waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitFor, waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppInstalled, waitForAppSpecStored,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -53,7 +53,7 @@ function composeWith(appName, cpu) {
 async function bootAndPeer(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {

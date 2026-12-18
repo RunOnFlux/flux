@@ -4,7 +4,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { nodeKey, fluxTeamKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
 import { buildAppSpec, registerAndConfirm } from '../framework/app-helper.js';
-import { waitForDaemonReady, waitForBlockProcessed, waitFor, waitForNodeStatus } from '../framework/wait.js';
+import { waitForDaemonReady, waitForBlockProcessed, waitFor, waitForConfirmed } from '../framework/wait.js';
 import { advanceBlock, startTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -15,7 +15,7 @@ async function bootAndPeer(env) {
     if (client) await waitForDaemonReady(client);
   }
   for (const client of env.clients) {
-    if (client) await waitForNodeStatus(client, (d) => d.confirmed === true, 30000);
+    if (client) await waitForConfirmed(client, true, 30000);
   }
   await advanceBlock();
   for (const client of env.clients) {
@@ -63,7 +63,7 @@ describe('Hash sync: late-joining node', function () {
 
     await env.startNode(env.lastNodeIndex);
     await waitForDaemonReady(env.clients[env.lastNodeIndex]);
-    await waitForNodeStatus(env.clients[env.lastNodeIndex], (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(env.clients[env.lastNodeIndex], true, 30000);
     await waitForBlockProcessed(env.clients[env.lastNodeIndex], (d) => d.height > env.initialHeight, 60000);
     await env.startDiscovery();
   });

@@ -147,11 +147,11 @@ function onListUpdated() {
 }
 
 function initialize() {
-  fluxNetworkHelper.onOwnMoveUnderwayChange((underway) => {
-    if (underway) moveUnannounced = true;
+  fluxNetworkHelper.addressSettled.onChange((settled) => {
+    if (!settled) moveUnannounced = true;
   });
   networkStateService.onUpdated(onListUpdated);
-  nodeConfirmationService.onMessageCapabilityChange((capable) => {
+  nodeConfirmationService.heard.onChange((capable) => {
     listUpdatesDue = 0;
     if (!capable || !broadcasting) return;
     if (moveUnannounced) {

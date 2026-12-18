@@ -2,7 +2,7 @@ import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForMessageCapabilityChanged, waitFor,
+  waitForDaemonReady, waitForConfirmed, waitForHeard, waitFor,
 } from '../framework/wait.js';
 import {
   advanceBlock, enableRpcFailure, disableAllRpcFailure,
@@ -28,8 +28,8 @@ describe('Confirmation service: CONFIRMED detection', function () {
 
   it('should detect confirmed status via poll', async function () {
     this.timeout(30000);
-    const event = await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 20000);
-    expect(event.data.confirmed).to.equal(true);
+    const event = await waitForConfirmed(env.clients[0], true, 20000);
+    expect(event.event).to.equal('confirmed:back');
   });
 });
 
@@ -41,10 +41,10 @@ describe('Confirmation service: node list removal → message capability lost', 
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, nodes: 3, tickerAutostart: false });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await bootAndPeer(env);
     await stopTicker();
-    await waitForMessageCapabilityChanged(env.clients[0], true, 30000);
+    await waitForHeard(env.clients[0], true, 30000);
   });
 
   afterTeardown(async function () {
@@ -63,8 +63,8 @@ describe('Confirmation service: node list removal → message capability lost', 
       .then(() => true, () => false);
     await driveUntil(node, listRead, { timeoutMs: 90000, label: 'the node read the list without itself' });
     await advanceBlock();
-    const event = await waitForMessageCapabilityChanged(node, false, 20000);
-    expect(event.data.capable).to.equal(false);
+    const event = await waitForHeard(node, false, 20000);
+    expect(event.event).to.equal('heard:lost');
   });
 });
 
@@ -83,7 +83,7 @@ describe('Confirmation service: RPC failure windows', function () {
       configOverrides: { confirmation: { daemonStaleMs: 10000, daemonExpiredMs: 20000 } },
     });
     await waitForDaemonReady(env.clients[0]);
-    await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(env.clients[0], true, 30000);
   });
 
   afterEach(async function () {
@@ -100,7 +100,7 @@ describe('Confirmation service: RPC failure windows', function () {
     await enableRpcFailure(env.clients[0].ip);
     await new Promise((r) => setTimeout(r, 5000));
     const events = env.clients[0].getEventBuffer()
-      .filter((e) => e.event === 'confirmation:changed' && e.data.confirmed === false);
+      .filter((e) => e.event === 'confirmed:lost');
     expect(events.length, 'confirmation should be preserved within stale window').to.equal(0);
   });
 
@@ -116,22 +116,14 @@ describe('Confirmation service: RPC failure windows', function () {
   it('should lose confirmation beyond expired window', async function () {
     this.timeout(45000);
     await enableRpcFailure(env.clients[0].ip);
-    const event = await waitForNodeStatus(
-      env.clients[0],
-      (d) => d.confirmed === false,
-      35000,
-    );
-    expect(event.data.confirmed).to.equal(false);
+    const event = await waitForConfirmed(env.clients[0], false, 35000);
+    expect(event.event).to.equal('confirmed:lost');
   });
 
   it('should recover confirmation when RPC becomes available', async function () {
     this.timeout(30000);
     await disableAllRpcFailure();
-    const event = await waitForNodeStatus(
-      env.clients[0],
-      (d) => d.confirmed === true,
-      20000,
-    );
-    expect(event.data.confirmed).to.equal(true);
+    const event = await waitForConfirmed(env.clients[0], true, 20000);
+    expect(event.event).to.equal('confirmed:back');
   });
 });

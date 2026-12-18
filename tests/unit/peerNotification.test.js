@@ -70,7 +70,7 @@ describe('peerNotification tests', () => {
     '../fluxNetworkHelper': {
       waitForLocalSocketAddress: waitForLocalSocketAddressStub,
       getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
-      onOwnMoveUnderwayChange: (listener) => { ownMoveChanged = listener; },
+      addressSettled: { onChange: (listener) => { ownMoveChanged = (underway) => listener(!underway); } },
     },
     '../geolocationService': {
       isStaticIP: sinon.stub().returns(true),
@@ -122,7 +122,7 @@ describe('peerNotification tests', () => {
     },
     '../nodeConfirmationService': {
       canSendMessages: canSendMessagesStub,
-      onMessageCapabilityChange: (listener) => { capabilityChanged = listener; },
+      heard: { onChange: (listener) => { capabilityChanged = listener; } },
     },
     '../networkStateService': { onUpdated: (listener) => { listUpdated = listener; } },
     '../utils/globalState': {

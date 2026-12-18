@@ -472,7 +472,7 @@ describe('fluxNetworkHelper own address tests', () => {
       await holding('198.51.100.171:16127');
       sinon.stub(benchmarkService, 'getBenchmarks').resolves({ status: 'success', data: { ipaddress: '198.51.100.172:16127' } });
       const changes = [];
-      fluxNetworkHelper.onOwnMoveUnderwayChange((underway) => changes.push(underway));
+      fluxNetworkHelper.addressSettled.onChange((settled) => changes.push(!settled));
       let told;
       moved.onFirstCall().callsFake(() => new Promise((resolve) => { told = resolve; }));
       const stop = fluxNetworkHelper.startOwnAddressWatch();
@@ -506,7 +506,7 @@ describe('fluxNetworkHelper own address tests', () => {
         report.resolves({ status: 'success', data: { ipaddress: '198.51.100.175:16127' } });
         await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
         const changes = [];
-        fluxNetworkHelper.onOwnMoveUnderwayChange((underway) => changes.push(underway));
+        fluxNetworkHelper.addressSettled.onChange((settled) => changes.push(!settled));
         told();
         await fluxNetworkHelper.handleOwnAddress('198.51.100.175:16127');
         expect(moved.callCount, 'fixture: both moves were told').to.equal(2);

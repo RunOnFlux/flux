@@ -1,7 +1,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { waitForDaemonReady, waitForNodeStatus, waitFor } from '../framework/wait.js';
+import { waitForDaemonReady, waitForConfirmed, waitFor } from '../framework/wait.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -79,7 +79,7 @@ describe('a node held out before it starts', function () {
 
     const joiner = await env.startNode(PENDING);
     await waitForDaemonReady(joiner);
-    await waitForNodeStatus(joiner, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(joiner, true, 60000);
 
     // Everyone dials, the held node included. The drop is the only reason it
     // should fail, so it is given the same chance the others got.

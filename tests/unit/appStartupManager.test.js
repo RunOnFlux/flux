@@ -189,7 +189,7 @@ describe('appStartupManager tests', () => {
         },
       },
       '../appQuery/appQueryService': appQueryServiceStub,
-      '../utils/appConstants': { localAppsInformation: 'localAppsInformation', SIGTERM_EXPIRY_MS: 420000, RUNNING_EXPIRY_MS: 7500000 },
+      '../utils/appConstants': { localAppsInformation: 'localAppsInformation', ABSENCE_GRACE_MS: 420000, RUNNING_EXPIRY_MS: 7500000 },
       '../utils/appUtilities': appUtilities,
       '../nodeConfirmationService': confirmationStub,
       '../upnpd': upnpdStub,
@@ -1233,7 +1233,7 @@ describe('appStartupManager tests', () => {
       expect(globalStateStub.waitForDbReady.calledOnce, 'the apps are reconciled one by one instead').to.be.true;
     });
 
-    it('should remove all apps when clean shutdown and downtime > SIGTERM_EXPIRY', async () => {
+    it('should remove all apps when clean shutdown and downtime > ABSENCE_GRACE', async () => {
       const bootContext = {
         machineRebooted: true, downtimeMs: 500000, cleanShutdown: true,
       };

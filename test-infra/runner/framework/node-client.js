@@ -241,7 +241,6 @@ export function nodeClient(nodeNum) {
         'firewall:defaultsWritten',
         'fileops:recovered',
         'locations:moved',
-        'messageCapability:changed',
         'networkstate:updated',
         'networkstate:deferred',
         'orchestrator:started',

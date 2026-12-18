@@ -18,7 +18,7 @@ describe('the key change wait', () => {
     'an app running announcement (locationTtlS)': production.fluxapps.locationTtlS,
     'an app installing announcement (installingTtlS)': production.fluxapps.installingTtlS ?? 900,
     'an install error (installErrorTtlS)': production.fluxapps.installErrorTtlS ?? 86400,
-    'a SIGTERM (sigtermExpiryS)': production.fluxapps.sigtermExpiryS ?? 420,
+    'a SIGTERM (absenceGraceS)': production.fluxapps.absenceGraceS ?? 420,
   };
 
   it('is 3,000 blocks, 20 of them for the pending key to spread', () => {

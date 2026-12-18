@@ -86,7 +86,7 @@ describe('a node is heard while it holds the peers its messages travel by', func
     const anchor = subject().getLastEventId();
     await env.partitionGroups([SUBJECT], FIRST_CUT);
     await untilPeers(2, 'fixture: the node is cut to two peers');
-    await assertNoEvent(subject(), 'messageCapability:changed', () => true, STEADY_MS, { afterId: anchor });
+    await assertNoEvent(subject(), 'heard:lost', () => true, STEADY_MS, { afterId: anchor });
   });
 
   it('stops being heard below it', async function () {
@@ -94,7 +94,7 @@ describe('a node is heard while it holds the peers its messages travel by', func
     const anchor = subject().getLastEventId();
     await env.partitionGroups([SUBJECT], SECOND_CUT);
     await untilPeers(1, 'fixture: the node is cut to one peer');
-    await subject().waitForEvent('messageCapability:changed', (d) => d.capable === false, 30000, { afterId: anchor });
+    await subject().waitForEvent('heard:lost', () => true, 30000, { afterId: anchor });
     lostAt = subject().getLastEventId();
   });
 
@@ -102,14 +102,14 @@ describe('a node is heard while it holds the peers its messages travel by', func
     this.timeout(180000);
     await env.healPartition([SUBJECT], SECOND_CUT);
     await untilPeers(2, 'fixture: the node has two peers back');
-    await assertNoEvent(subject(), 'messageCapability:changed', () => true, STEADY_MS, { afterId: lostAt });
+    await assertNoEvent(subject(), 'heard:back', () => true, STEADY_MS, { afterId: lostAt });
   });
 
   it('announces its apps once when it is heard again', async function () {
     this.timeout(240000);
     const healedAt = Date.now();
     await env.healPartition([SUBJECT], FIRST_CUT);
-    await subject().waitForEvent('messageCapability:changed', (d) => d.capable === true, 120000, { afterId: lostAt });
+    await subject().waitForEvent('heard:back', () => true, 120000, { afterId: lostAt });
     await waitFor(async () => {
       const [row] = await dbClient(LAST_PEER[0] + 1).getAppLocations(appName);
       return row && new Date(row.broadcastedAt).getTime() >= healedAt;

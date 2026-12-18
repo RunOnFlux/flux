@@ -263,13 +263,14 @@ function initialize(installedAppsFn, removeAppLocallyFn) {
     log.info(`monitorNodeStatus - Out of service (${reason}), triggering app removal`);
     removeAllAppsOnSignal(installedAppsFn, removeAppLocallyFn, reason);
   });
-  nodeConfirmationService.onConfirmationChange((confirmed) => {
+  nodeConfirmationService.confirmed.onChange((confirmed) => {
     if (!confirmed) {
       log.info('monitorNodeStatus - Confirmation lost, triggering immediate app removal');
       removeAllAppsOnSignal(installedAppsFn, removeAppLocallyFn, 'node lost confirmation');
     }
   });
-  nodeConfirmationService.onDaemonStale(() => {
+  nodeConfirmationService.daemonAnswering.onChange((answering) => {
+    if (answering) return;
     log.info('monitorNodeStatus - Daemon stale, triggering app removal');
     removeAllAppsOnSignal(installedAppsFn, removeAppLocallyFn, 'daemon unreachable');
   });

@@ -5,7 +5,7 @@ const ownCollateral = require('./ownCollateral');
 
 /**
  * Boot's one deadline: bootDeadlineMs from FluxOS's start. A node that announced its
- * shutdown keeps its locations for the shutdown grace (SIGTERM_EXPIRY_MS); this
+ * shutdown keeps its locations for the shutdown grace (ABSENCE_GRACE_MS); this
  * deadline is that grace less the time a machine takes to come back, so a node that
  * meets it is announcing again before its locations lapse.
  *

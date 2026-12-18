@@ -285,7 +285,7 @@ describe('a second machine started from a clone of the listed node\'s disk', fun
     try {
       const clone = await env.startNode(COPY);
       await clone.waitForEvent('checkpoint:held', (d) => d.name === BOOT_BEFORE_SYNC_WAIT, 180000);
-      await clone.waitForEvent('messageCapability:changed', (d) => d.capable === true, 180000);
+      await clone.waitForEvent('heard:back', () => true, 180000);
       await clone.releaseCheckpoint(BOOT_BEFORE_SYNC_WAIT);
       expect((await dbClient(COPY + 1).globalAppSpec(appName))?.hash, 'fixture: the clone holds the app').to.equal(app.hash);
       await waitFor(async () => (await getAppContainerStatus(env.clients[COPY].container, appName, { all: true })) !== null, {

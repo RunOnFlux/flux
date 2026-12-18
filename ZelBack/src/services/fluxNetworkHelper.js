@@ -164,13 +164,15 @@ let reportedMoveTo = null;
 let reportedMoveHandedOver = null;
 // A move of this node's own is under way: from the report of the new address
 // until the network has been told, which drops every peer it held.
-let ownMoveInProgress = false;
 // Emits 'change' with the new address when the node learns one that differs
-// from lastKnownSocketAddress, and 'known' with it when the node has an address
-// after having none.
+// from lastKnownSocketAddress, and 'unresolved' each time a read of it finds none.
 const localSocketAddressEvents = new EventEmitter();
-// Open while localSocketAddress holds an address.
-const localSocketAddressGate = new AsyncGate();
+// Open while this node holds an address, its reason the address; closed, the
+// reason it has none.
+const addressGate = new AsyncGate('address');
+// Open while no move of this node's own is under way: from the report of its new
+// address until the network has been told of it.
+const addressSettled = new AsyncGate('addressSettled', { open: true });
 
 /**
  * The device an os.networkInterfaces() entry is bound on. A labelled address
@@ -1032,7 +1034,6 @@ async function keepUPNPPortsOpen(req, res) {
  * @param {string|null} value ip or ip:port to be set (normalized to ip:port)
  */
 function setLocalSocketAddress(value) {
-  const wasKnown = localSocketAddressGate.ready;
   localSocketAddress = value ? normalizeSocketAddress(value) : null;
   if (!localSocketAddress || socketAddressesMatch(localSocketAddress, reportedMoveTo)) {
     reportedMoveTo = null;
@@ -1041,8 +1042,6 @@ function setLocalSocketAddress(value) {
   // (Re)set the freshness deadline whenever the value changes, so getLocalSocketAddress
   // serves it without a benchmark RPC until it goes stale (cleared when set to null).
   localSocketAddressFreshUntil = localSocketAddress ? process.hrtime.bigint() + LOCAL_SOCKET_ADDRESS_TTL_NS : 0n;
-  if (localSocketAddress) localSocketAddressGate.open();
-  else localSocketAddressGate.close();
   // Told here because this is the one place the node learns what it is. The
   // peer manager needs it to keep this node out of its own peer draws - a node
   // that syncs from itself learns nothing, and it spends one of very few
@@ -1052,10 +1051,8 @@ function setLocalSocketAddress(value) {
     lastKnownSocketAddress = localSocketAddress;
     localSocketAddressEvents.emit('change', localSocketAddress);
   }
-  if (localSocketAddress && !wasKnown) {
-    localSocketAddressEvents.emit('known', localSocketAddress);
-    fluxEventBus.publish('ownAddress:known', { address: localSocketAddress });
-  }
+  if (localSocketAddress) addressGate.open(localSocketAddress);
+  else addressGate.close('no address');
 }
 
 fluxEventBus.snapshot('ownAddress', () => ({ address: localSocketAddress }));
@@ -1078,7 +1075,7 @@ async function waitForLocalSocketAddress() {
   let address = await getLocalSocketAddress();
   while (!address) {
     // eslint-disable-next-line no-await-in-loop
-    await localSocketAddressGate.wait();
+    await addressGate.wait();
     address = localSocketAddress;
   }
   return address;
@@ -1099,33 +1096,6 @@ function onLocalSocketAddressChange(listener) {
  */
 function offLocalSocketAddressChange(listener) {
   localSocketAddressEvents.off('change', listener);
-}
-
-/**
- * @param {function(string): void} listener Called with the address each time the
- *   node has one after having none.
- * @returns {void}
- */
-function onLocalSocketAddressKnown(listener) {
-  localSocketAddressEvents.on('known', listener);
-}
-
-/**
- * @param {function(): void} listener Called each time a read of this node's
- *   address finds it has none.
- * @returns {void}
- */
-function onLocalSocketAddressUnresolved(listener) {
-  localSocketAddressEvents.on('unresolved', listener);
-}
-
-/**
- * @param {function(boolean): void} listener Called when a move of this node's
- *   own comes under way, and when it no longer is.
- * @returns {void}
- */
-function onOwnMoveUnderwayChange(listener) {
-  localSocketAddressEvents.on('moveUnderway', listener);
 }
 
 // Whether this node's ports answer over UDP, as the availability check last
@@ -1373,9 +1343,8 @@ function reportLocalSocketAddress(reported) {
  * @returns {void}
  */
 function setOwnMoveInProgress(inProgress) {
-  if (ownMoveInProgress === inProgress) return;
-  ownMoveInProgress = inProgress;
-  localSocketAddressEvents.emit('moveUnderway', inProgress);
+  if (inProgress) addressSettled.close('a move of this node\'s own is under way');
+  else addressSettled.open('the move is told');
 }
 
 /**
@@ -1384,7 +1353,7 @@ function setOwnMoveInProgress(inProgress) {
  * @returns {boolean}
  */
 function ownMoveUnderway() {
-  return ownMoveInProgress;
+  return !addressSettled.ready;
 }
 
 /**
@@ -4233,7 +4202,8 @@ module.exports = {
   waitForLocalSocketAddress,
   onLocalSocketAddressChange,
   offLocalSocketAddressChange,
-  onLocalSocketAddressKnown,
+  address: addressGate,
+  addressSettled,
   getFluxNodePrivateKey,
   getFluxNodePublicKey,
   MAX_KEEPALIVE_PORTS,
@@ -4286,8 +4256,6 @@ module.exports = {
   withSteadyOwnAddress,
   pendingOwnMove,
   ownMoveUnderway,
-  onOwnMoveUnderwayChange,
-  onLocalSocketAddressUnresolved,
   setOnOwnAddressMoved,
   setInstalledAppsListedAt,
   allowPort,

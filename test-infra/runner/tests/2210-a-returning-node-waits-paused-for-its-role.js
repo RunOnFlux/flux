@@ -74,7 +74,7 @@ const API_PORT = 16127;
 const IDENTITY_TTL_MS = 5000;
 // A shutdown announcement long enough to reboot inside, and locations that
 // outlive every return below.
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const LOCATION_TTL_S = 600;
 
 describe('a returning node waits paused until its role is decided', function () {
@@ -163,7 +163,7 @@ describe('a returning node waits paused until its role is decided', function () 
           minIncoming: 1,
           peerIdentityVerifiedTtlMs: IDENTITY_TTL_MS,
           peerIdentityMisroutedTtlMs: IDENTITY_TTL_MS,
-          sigtermExpiryS: SIGTERM_EXPIRY_S,
+          absenceGraceS: ABSENCE_GRACE_S,
           locationTtlS: LOCATION_TTL_S,
         },
         // A boot held at the daemon outlasts the harness's 60s, after which the

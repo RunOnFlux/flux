@@ -25,7 +25,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // A machine that dies closes none of its connections, so the standby's syncthing
 // holds them until its own receive timeout (5 min).
 const DISCONNECT_MS = 10 * 60 * 1000;
@@ -48,7 +48,7 @@ describe('a standby\'s own changes kept while no holder ran the app are reverted
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
   });
 
   afterTeardown(async function () {

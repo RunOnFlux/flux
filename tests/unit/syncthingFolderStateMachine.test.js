@@ -1896,7 +1896,7 @@ describe('syncthingFolderStateMachine tests', () => {
 
     it('leaves a holder that announced a shutdown in the election until its expiry has passed', async () => {
       // A clean shutdown closes the holder's connection as surely as a death,
-      // and a node back from a reboot within SIGTERM_EXPIRY_MS keeps what it holds.
+      // and a node back from a reboot within ABSENCE_GRACE_MS keeps what it holds.
       mockParams.localSocketAddr = '10.0.0.2:16127';
       mockParams.receiveOnlySyncthingAppsCache.set('test-app', {
         restarted: false,
