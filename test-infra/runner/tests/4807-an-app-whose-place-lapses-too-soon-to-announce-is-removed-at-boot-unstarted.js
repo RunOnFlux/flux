@@ -15,8 +15,8 @@
  * holder's first reads of its location records are refused, so boot holds the app,
  * and the read that answers is the one held.
  *
- * What a removal decided by boot looks like: no boot:keptAppLapsed (the lapse of a
- * kept app), no start, the app removed.
+ * What a removal decided by boot looks like: no apps:ownLocationsLapsed (the lapse of
+ * a kept app), no start, the app removed.
  */
 import {
   describe, it, before, afterEach,
@@ -158,7 +158,7 @@ describe('an app whose place lapses too soon to announce is removed at boot', fu
     await holder.waitForEvent('app:removed', (d) => d.name === firstReadApp, 120000, { afterId: anchor });
     await waitFor(() => isUp(canaryApp), { timeout: 200000, interval: 3000, label: 'the canary is started' });
 
-    expect(did('boot:keptAppLapsed', anchor, (d) => d.name === firstReadApp), 'boot kept the app and its lapse removed it').to.equal(false);
+    expect(did('apps:ownLocationsLapsed', anchor, (d) => d.names.includes(firstReadApp)), 'boot kept the app and its lapse removed it').to.equal(false);
     expect(started(firstReadApp, anchor), 'the app was started').to.equal(false);
     expect(await holderDb.localAppNames()).to.not.include(firstReadApp);
     expect(await holderDb.localAppNames(), 'the canary was removed').to.include(canaryApp);
@@ -183,7 +183,7 @@ describe('an app whose place lapses too soon to announce is removed at boot', fu
       const confirmed = await holder.waitForEvent('boot:appConfirmed', (d) => d.name === heldApp, 60000, { afterId: anchor });
       expect(confirmed.data?.valid, 'boot read a record lapsing within the margin as one to keep').to.equal(false);
       await holder.waitForEvent('app:removed', (d) => d.name === heldApp, 120000, { afterId: anchor });
-      expect(did('boot:keptAppLapsed', anchor, (d) => d.name === heldApp), 'boot kept the app and its lapse removed it').to.equal(false);
+      expect(did('apps:ownLocationsLapsed', anchor, (d) => d.names.includes(heldApp)), 'boot kept the app and its lapse removed it').to.equal(false);
       expect(started(heldApp, anchor), 'the app was started').to.equal(false);
     } finally {
       if (refusing) await refuse();

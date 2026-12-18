@@ -752,3 +752,18 @@ export function dbClient(nodeNum) {
     },
   };
 }
+
+/**
+ * Sets the expiry of one node's location record of an app on every node of the fleet,
+ * as an announcement the whole network heard would: a record one node holds and the
+ * others do not is a state the network never reaches, and a node syncing from its
+ * peers takes theirs.
+ * @param {number} nodes How many nodes the fleet has.
+ * @param {string} appName
+ * @param {string} ip The holder's address (ip or ip:port).
+ * @param {number} ms From now.
+ * @returns {Promise<number[]>} The records matched on each node, by index.
+ */
+export async function extendAppLocationEverywhere(nodes, appName, ip, ms) {
+  return Promise.all(Array.from({ length: nodes }, (_, i) => dbClient(i + 1).extendAppLocation(appName, ip, ms)));
+}

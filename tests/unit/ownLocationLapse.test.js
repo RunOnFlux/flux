@@ -17,11 +17,11 @@ describe('ownLocationLapse tests', () => {
 
   const installed = (...names) => installedApps.resolves({ status: 'success', data: names.map((name) => ({ name })) });
   const removed = () => appUninstallerStub.removeAppLocally.getCalls().map((call) => call.args[0]);
+  const record = (name, broadcastedAt, expireAt = broadcastedAt + EXPIRY_MS) => ({ name, broadcastedAt: new Date(broadcastedAt), expireAt: new Date(expireAt) });
 
   beforeEach(() => {
     clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     globalState = resetGlobalState();
-    globalState.bootAppsDecided = true;
     appUninstallerStub = {
       removeAppLocally: sinon.stub().resolves('removed'),
       finishRemoval: sinon.stub(),
@@ -45,8 +45,8 @@ describe('ownLocationLapse tests', () => {
       '../appQuery/appQueryService': { installedApps },
       '../appManagement/appPlacements': { placementsOf },
       './appUninstaller': appUninstallerStub,
-      './bootKeptApps': { LAPSE_MARGIN_MS: MARGIN_MS },
     });
+    ownLocationLapse.bootDecided();
   });
 
   afterEach(() => {
@@ -55,93 +55,147 @@ describe('ownLocationLapse tests', () => {
     sinon.restore();
   });
 
-  it('removes the apps an announcement named the margin before its records lapse, and announces the removals', async () => {
-    ownLocationLapse.watch(Date.now(), ['AppA', 'AppB']);
+  it('removes each app the margin before its own record lapses, and announces the removal', async () => {
+    const now = Date.now();
+    findInDatabaseStub.resolves([record('AppA', now, now + 60000), record('AppB', now, now + 3600000)]);
+    await ownLocationLapse.start();
+    sinon.assert.calledOnceWithMatch(findInDatabaseStub, sinon.match.any, 'appsLocations', { ip: OWN });
+
+    await clock.tickAsync(60000 - MARGIN_MS - 1);
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    await clock.tickAsync(1);
+
+    expect(removed(), 'the app whose record runs on was removed with the other').to.deep.equal(['AppA']);
+    sinon.assert.calledWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, true);
+    await clock.tickAsync(3600000);
+    expect(removed()).to.deep.equal(['AppA', 'AppB']);
+  });
+
+  it('removes nothing while each announcement renews the records before they lapse', async () => {
+    ownLocationLapse.announced(Date.now(), ['AppA', 'AppB']);
+    await clock.tickAsync(EXPIRY_MS / 2);
+    ownLocationLapse.announced(Date.now(), ['AppA', 'AppB']);
+    await clock.tickAsync(EXPIRY_MS / 2);
+    ownLocationLapse.announced(Date.now(), ['AppA', 'AppB']);
+
+    await clock.tickAsync(EXPIRY_MS - MARGIN_MS - 1);
+
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+  });
+
+  it('renews only the apps an announcement named', async () => {
+    ownLocationLapse.announced(Date.now(), ['AppA', 'AppB']);
+    await clock.tickAsync(EXPIRY_MS / 2);
+    ownLocationLapse.announced(Date.now(), ['AppB']);
+
+    await clock.tickAsync(EXPIRY_MS / 2);
+
+    expect(removed()).to.deep.equal(['AppA']);
+  });
+
+  it('times each lapse from the newest record of the app, whatever order they come in', async () => {
+    const newest = Date.now();
+    ownLocationLapse.announced(newest, ['AppA']);
+    ownLocationLapse.announced(newest - 60000, ['AppA']);
 
     await clock.tickAsync(EXPIRY_MS - MARGIN_MS - 1);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
     await clock.tickAsync(1);
 
-    expect(removed()).to.deep.equal(['AppA', 'AppB']);
-    sinon.assert.calledWithExactly(appUninstallerStub.removeAppLocally, 'AppA', null, true, true, true);
-  });
-
-  it('removes nothing while each announcement renews the records before they lapse', async () => {
-    ownLocationLapse.watch(Date.now(), ['AppA', 'AppB']);
-    await clock.tickAsync(EXPIRY_MS / 2);
-    ownLocationLapse.watch(Date.now(), ['AppA', 'AppB']);
-    await clock.tickAsync(EXPIRY_MS / 2);
-    ownLocationLapse.watch(Date.now(), ['AppA', 'AppB']);
-
-    await clock.tickAsync(EXPIRY_MS - MARGIN_MS - 1);
-
-    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-  });
-
-  it('times the lapse from the newest announcement, whatever order they are watched in', async () => {
-    const newest = Date.now();
-    ownLocationLapse.watch(newest, ['AppA']);
-    ownLocationLapse.watch(newest - 60000, ['AppA']);
-
-    await clock.tickAsync(EXPIRY_MS - MARGIN_MS - 60000);
-    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-    await clock.tickAsync(60000);
-
     expect(removed()).to.deep.equal(['AppA']);
   });
 
-  it('removes only the apps the newest announcement named that are still installed', async () => {
+  it('holds an app as departing from the moment its lapse runs out, and an announcement inside the margin renews nothing', async () => {
+    let finish;
+    appUninstallerStub.removeAppLocally.returns(new Promise((done) => { finish = done; }));
+    ownLocationLapse.announced(Date.now(), ['AppA']);
+
+    await clock.tickAsync(EXPIRY_MS - MARGIN_MS);
+    expect(globalState.departingApps.has('AppA')).to.equal(true);
+    ownLocationLapse.announced(Date.now(), ['AppA']);
+    await clock.tickAsync(0);
+    expect(removed()).to.deep.equal(['AppA']);
+
+    finish('removed');
+    await clock.tickAsync(0);
+    expect(globalState.departingApps.has('AppA')).to.equal(false);
+  });
+
+  it('removes an app only once boot has handed its apps over, a lapse due meanwhile renewed by nothing', async () => {
+    ownLocationLapse.stop();
+    ownLocationLapse.announced(Date.now(), ['AppA']);
+
+    await clock.tickAsync(EXPIRY_MS);
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    ownLocationLapse.announced(Date.now(), ['AppA']);
+
+    ownLocationLapse.bootDecided();
+    await clock.tickAsync(0);
+    expect(removed()).to.deep.equal(['AppA']);
+  });
+
+  it('removes only apps still installed, and lets the others go', async () => {
     installed('AppA');
-    ownLocationLapse.watch(Date.now(), ['AppA', 'AppB']);
+    ownLocationLapse.announced(Date.now(), ['AppA', 'AppB']);
 
     await clock.tickAsync(EXPIRY_MS);
 
     expect(removed()).to.deep.equal(['AppA']);
+    expect(globalState.departingApps.has('AppB')).to.equal(false);
   });
 
-  it('leaves an app this node took again after the announcement, which names another install', async () => {
+  it('leaves an app this node took again after the record, which is another install', async () => {
     const announcedAt = Date.now();
     placementsOf.resolves(new Map([['AppA', new Date(announcedAt + 60000)], ['AppB', new Date(announcedAt - 60000)]]));
-    ownLocationLapse.watch(announcedAt, ['AppA', 'AppB']);
+    ownLocationLapse.announced(announcedAt, ['AppA', 'AppB']);
 
     await clock.tickAsync(EXPIRY_MS);
 
     expect(removed()).to.deep.equal(['AppB']);
   });
 
-  it('leaves an app boot keeps, and one departing, to what holds them', async () => {
-    globalState.keptApps.set('AppA', Symbol('boot'));
+  it('leaves an app boot decided to remove, whose lapse ran out before boot handed its apps over, to boot', async () => {
+    ownLocationLapse.stop();
+    ownLocationLapse.announced(Date.now(), ['AppA']);
+    await clock.tickAsync(EXPIRY_MS);
+    globalState.departingApps.enter('AppA');
+
+    ownLocationLapse.bootDecided();
+    await clock.tickAsync(0);
+
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    globalState.departingApps.leave('AppA');
+    expect(globalState.departingApps.has('AppA')).to.equal(false);
+  });
+
+  it('leaves an app another removal holds to that removal', async () => {
     globalState.departingApps.enter('AppB');
-    ownLocationLapse.watch(Date.now(), ['AppA', 'AppB']);
+    ownLocationLapse.announced(Date.now(), ['AppA', 'AppB']);
 
     try {
       await clock.tickAsync(EXPIRY_MS);
 
-      sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+      expect(removed()).to.deep.equal(['AppA']);
     } finally {
       globalState.departingApps.leave('AppB');
     }
+    expect(globalState.departingApps.has('AppB')).to.equal(false);
   });
 
-  it('finishes a removal that did not, and holds the app as departing only while it removes it', async () => {
-    let departingDuring;
-    appUninstallerStub.removeAppLocally.callsFake(async (name) => {
-      departingDuring = globalState.departingApps.has(name);
-      return 'failed';
-    });
-    ownLocationLapse.watch(Date.now(), ['AppA']);
+  it('finishes a removal that did not', async () => {
+    appUninstallerStub.removeAppLocally.resolves('failed');
     installed('AppA');
+    ownLocationLapse.announced(Date.now(), ['AppA']);
 
     await clock.tickAsync(EXPIRY_MS);
 
-    expect(departingDuring).to.equal(true);
     expect(globalState.departingApps.has('AppA')).to.equal(false);
     sinon.assert.calledOnceWithExactly(appUninstallerStub.finishRemoval, 'AppA', true, true);
   });
 
   it('judges the lapse again after a read of the installed apps that fails', async () => {
     installedApps.onFirstCall().rejects(new Error('database gone'));
-    ownLocationLapse.watch(Date.now(), ['AppA']);
+    ownLocationLapse.announced(Date.now(), ['AppA']);
 
     await clock.tickAsync(EXPIRY_MS);
     sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
@@ -150,8 +204,8 @@ describe('ownLocationLapse tests', () => {
     expect(removed()).to.deep.equal(['AppA']);
   });
 
-  it('waits on when the wall clock stepped back after the watch was armed', async () => {
-    ownLocationLapse.watch(Date.now(), ['AppA']);
+  it('waits on when the wall clock stepped back after the lapse was armed', async () => {
+    ownLocationLapse.announced(Date.now(), ['AppA']);
     await clock.tickAsync(EXPIRY_MS - MARGIN_MS - 10000);
     clock.setSystemTime(Date.now() - 60000);
 
@@ -162,54 +216,18 @@ describe('ownLocationLapse tests', () => {
     expect(removed()).to.deep.equal(['AppA']);
   });
 
-  describe('started at boot', () => {
-    it('watches the newest announcement this node\'s records hold, and the apps it named', async () => {
-      const newest = Date.now() - 60000;
-      findInDatabaseStub.resolves([
-        { name: 'AppA', broadcastedAt: new Date(newest) },
-        { name: 'AppB', broadcastedAt: new Date(newest) },
-        { name: 'AppOld', broadcastedAt: new Date(newest - 3600000) },
-      ]);
-      installed('AppA', 'AppB', 'AppOld');
+  it('arms nothing when this node holds no record of its own', async () => {
+    await ownLocationLapse.start();
+    await clock.tickAsync(2 * EXPIRY_MS);
 
-      await ownLocationLapse.start();
-      sinon.assert.calledOnceWithMatch(findInDatabaseStub, sinon.match.any, 'appsLocations', { ip: OWN });
-      await clock.tickAsync(EXPIRY_MS - MARGIN_MS - 60000 - 1);
-      sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-      await clock.tickAsync(1000);
+    sinon.assert.notCalled(installedApps);
+  });
 
-      expect(removed()).to.deep.equal(['AppA', 'AppB']);
-    });
-
-    it('times the lapse from the records\' own expiry, which a shutdown the network heard shortened', async () => {
-      const newest = Date.now() - 60000;
-      findInDatabaseStub.resolves([{ name: 'AppA', broadcastedAt: new Date(newest), expireAt: new Date(Date.now() + 420000) }]);
-      installed('AppA');
-
-      await ownLocationLapse.start();
-      await clock.tickAsync(420000 - MARGIN_MS - 1);
-      sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-      await clock.tickAsync(1000);
-
-      expect(removed()).to.deep.equal(['AppA']);
-    });
-
-    it('arms without waiting for boot to decide the installed apps', async () => {
-      sinon.stub(globalState, 'waitForBootAppsDecided').returns(new Promise(() => {}));
-      findInDatabaseStub.resolves([{ name: 'AppA', broadcastedAt: new Date(Date.now()) }]);
-      installed('AppA');
-
-      await ownLocationLapse.start();
-      await clock.tickAsync(EXPIRY_MS);
-
-      expect(removed()).to.deep.equal(['AppA']);
-    });
-
-    it('watches nothing when this node holds no record of its own', async () => {
-      await ownLocationLapse.start();
-      await clock.tickAsync(2 * EXPIRY_MS);
-
-      sinon.assert.notCalled(installedApps);
+  describe('outlastsMargin', () => {
+    it('holds a record that lapses after the margin, and none that lapses within it', () => {
+      expect(ownLocationLapse.outlastsMargin(Date.now() + MARGIN_MS + 1)).to.equal(true);
+      expect(ownLocationLapse.outlastsMargin(Date.now() + MARGIN_MS)).to.equal(false);
+      expect(ownLocationLapse.outlastsMargin(0)).to.equal(false);
     });
   });
 });

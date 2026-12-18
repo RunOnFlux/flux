@@ -128,7 +128,7 @@ describe('boot checks its apps\' places only once it knows its address', functio
       settledWithoutAddress = holder.getEventBuffer().find((e) => e.id > releasedFrom && e.event === 'boot:settled')?.data ?? null;
       upWhileUndecided = await isUp();
       installedWhileUndecided = await holderDb.localAppNames();
-      known = holder.getEventBuffer().find((e) => e.id > anchor && e.event === 'ownAddress:known') ?? null;
+      known = holder.getEventBuffer().find((e) => e.id > anchor && e.event === 'address:back') ?? null;
       await setBenchmarkUnresolved(holderAddress, false);
       settled = (await holder.waitForEvent('boot:settled', () => true, 180000, { afterId: releasedFrom }).catch(() => null))?.data ?? null;
       await restoreStartConfig(holder.container);
