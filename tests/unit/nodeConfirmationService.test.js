@@ -20,6 +20,7 @@ describe('nodeConfirmationService', () => {
   let clock;
   let getFluxNodeStatusStub;
   let getLocalSocketAddressStub;
+  let getKnownLocalSocketAddressStub;
   let getFluxNodePublicKeyStub;
   let getFluxnodeBySocketAddressStub;
   let logStub;
@@ -37,6 +38,7 @@ describe('nodeConfirmationService', () => {
     clock = sinon.useFakeTimers({ shouldAdvanceTime: false });
     getFluxNodeStatusStub = sinon.stub();
     getLocalSocketAddressStub = sinon.stub();
+    getKnownLocalSocketAddressStub = sinon.stub().returns('1.2.3.4:16127');
     getFluxNodePublicKeyStub = sinon.stub();
     getFluxnodeBySocketAddressStub = sinon.stub();
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
@@ -57,6 +59,7 @@ describe('nodeConfirmationService', () => {
       './daemonService/daemonServiceFluxnodeRpcs': { getFluxNodeStatus: getFluxNodeStatusStub },
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
+        getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
         getFluxNodePublicKey: getFluxNodePublicKeyStub,
         address: addressGate,
         addressSettled: settledGate,
@@ -604,6 +607,94 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledOnce).to.be.true;
       expect(confirmCb.calledWith(true)).to.be.true;
       expect(messageCb.called).to.be.false;
+    });
+  });
+
+  describe('listedHere', () => {
+    const HELD = '1.2.3.4:16127';
+    const MOVED = '1.2.3.9:16127';
+    const listedAt = (ip, status = 'CONFIRMED') => getFluxNodeStatusStub.resolves({
+      status: 'success', data: { status, collateral: COLLATERAL_STATUS, ip },
+    });
+
+    beforeEach(() => {
+      setupConfirmed();
+    });
+
+    it('opens once fluxd confirms the node at the address it holds', async () => {
+      listedAt(HELD);
+
+      await service.start();
+
+      expect(service.listedHere.ready).to.equal(true);
+    });
+
+    it('stays closed while the chain lists the node at another address', async () => {
+      listedAt(HELD);
+      getKnownLocalSocketAddressStub.returns(MOVED);
+
+      await service.start();
+
+      expect(service.listedHere.ready).to.equal(false);
+    });
+
+    it('closes when the node\'s own address changes, and opens once the chain lists it there', async () => {
+      listedAt(HELD);
+      await service.start();
+      expect(service.listedHere.ready, 'fixture: listed where it is').to.equal(true);
+
+      getKnownLocalSocketAddressStub.returns(MOVED);
+      ownAddressChanged(MOVED);
+      await clock.tickAsync(0);
+      expect(service.listedHere.ready, 'moved, listed at the old address').to.equal(false);
+
+      listedAt(MOVED);
+      await advancePoll();
+      expect(service.listedHere.ready).to.equal(true);
+    });
+
+    it('closes when fluxd no longer confirms the node', async () => {
+      listedAt(HELD);
+      await service.start();
+
+      listedAt(HELD, 'EXPIRED');
+      await advancePoll();
+
+      expect(service.listedHere.ready).to.equal(false);
+    });
+
+    describe('a grace that runs while it is open', () => {
+      const GRACE_MS = 10 * POLL_INTERVAL_MS;
+      let peers;
+      let lossConfirmed;
+
+      beforeEach(() => {
+        peers = new AsyncGate();
+        peers.setGrace(GRACE_MS, { whileOpen: [service.listedHere] });
+        lossConfirmed = false;
+        peers.onEdge((edge) => { if (edge === 'lossConfirmed') lossConfirmed = true; });
+      });
+
+      it('confirms no loss while the node is listed elsewhere, however long it has no peer', async () => {
+        listedAt(HELD);
+        getKnownLocalSocketAddressStub.returns(MOVED);
+        await service.start();
+        peers.close('no peer');
+
+        await clock.tickAsync(3 * GRACE_MS);
+
+        expect(lossConfirmed).to.equal(false);
+      });
+
+      it('confirms the loss once the node, listed where it is, has had no peer for the grace', async () => {
+        listedAt(HELD);
+        await service.start();
+        peers.close('no peer');
+
+        await clock.tickAsync(GRACE_MS + POLL_INTERVAL_MS);
+
+        expect(lossConfirmed).to.equal(true);
+      });
     });
   });
 

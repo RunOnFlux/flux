@@ -3,6 +3,7 @@ const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnode
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const networkStateService = require('./networkStateService');
 const { AsyncGate } = require('./utils/asyncGate');
+const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 const { peerManager } = require('./utils/FluxPeerManager');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
@@ -20,6 +21,11 @@ let capabilityCheck = Promise.resolve();
 const confirmed = new AsyncGate('confirmed', { unknown: true });
 // fluxd has said whether it confirms this node.
 const confirmationKnown = new AsyncGate('confirmationKnown');
+// The chain lists this node at the address it holds. Only there can it hold peers:
+// a peer refuses a node listed elsewhere until it has heard the node's move.
+const listedHere = new AsyncGate('listedHere', { below: [confirmed] });
+// Where fluxd last said the chain lists this node.
+let listedAt = null;
 // The node can be heard: listed at the address it reports, under its key, holding
 // the peers its messages travel by, and no move of its own under way.
 const heard = new AsyncGate('heard');
@@ -101,7 +107,10 @@ async function poll() {
       daemonAnswering.open('fluxd answered');
       // A fluxd still loading its chain names its collateral, not yet whether the
       // chain confirms the node: the confirmation stays as it was.
-      if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
+      if (response.data?.status !== LOADING_CHAIN) {
+        daemonConfirmed = response.data?.status === 'CONFIRMED';
+        listedAt = response.data?.ip ?? null;
+      }
       const prevDaemonStatus = daemonStatus;
       daemonStatus = response.data?.status ?? null;
       if (daemonStatus === EXPIRED && prevDaemonStatus !== EXPIRED) {
@@ -140,6 +149,8 @@ async function poll() {
     if (prevDaemonConfirmed !== daemonConfirmed) log.info(`nodeConfirmationService - Confirmation ${daemonConfirmed ? 'gained' : 'lost'}`);
     if (daemonConfirmed) confirmed.open('fluxd confirms the node');
     else confirmed.close(`fluxd reports ${daemonStatus ?? 'no status'}`);
+    // eslint-disable-next-line no-use-before-define
+    readListedHere();
   }
 
   if (!daemonConfirmed) {
@@ -193,6 +204,17 @@ async function readMessageCapability() {
 }
 
 /**
+ * Opens or closes `listedHere`: whether the chain lists this node at the address
+ * it holds, as fluxd last said.
+ * @returns {void}
+ */
+function readListedHere() {
+  const held = fluxNetworkHelper.getKnownLocalSocketAddress();
+  if (daemonConfirmed && listedAt && held && socketAddressesMatch(listedAt, held)) listedHere.open(`listed at ${held}`);
+  else listedHere.close(`listed at ${listedAt ?? 'no address'}, holds ${held ?? 'no address'}`);
+}
+
+/**
  * Opens or closes `heard`.
  * @param {boolean} capable
  * @param {string} reason
@@ -216,7 +238,10 @@ async function start() {
   if (started) return;
   started = true;
   fluxNetworkHelper.address.onChange((known) => (known ? recheckMessageCapability() : recheckWhileCapable()));
-  fluxNetworkHelper.onLocalSocketAddressChange(recheckMessageCapability);
+  fluxNetworkHelper.onLocalSocketAddressChange(() => {
+    recheckMessageCapability();
+    readListedHere();
+  });
   fluxNetworkHelper.addressSettled.onChange(recheckMessageCapability);
   networkStateService.onUpdated(recheckMessageCapability);
   peerManager.on('peerThresholdReached', recheckMessageCapability);
@@ -239,6 +264,7 @@ module.exports = {
   onNodeExpired,
   confirmed,
   confirmationKnown,
+  listedHere,
   heard,
   daemonAnswering,
   start,
