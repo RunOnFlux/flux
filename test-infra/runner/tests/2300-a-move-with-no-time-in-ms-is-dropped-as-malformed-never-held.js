@@ -12,6 +12,7 @@
  */
 import { describe, it, before, after } from 'mocha';
 import { expect } from 'chai';
+import objectHash from 'object-hash';
 import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { nodeKey } from '../framework/keys.js';
@@ -90,9 +91,21 @@ describe('a move with no time in ms', function () {
     expect(await judged(move), 'what the subject made of the move').to.equal('peers:frameDropped');
   });
 
-  it('is dropped again in a later copy: no refusal of it was held', async function () {
+  it('is dropped unverified in a later copy, as one already seen: no refusal of it was held', async function () {
     this.timeout(120000);
-    expect(await judged(move), 'what the subject made of a later copy').to.equal('peers:frameDropped');
+    const seen = () => subject().getDecisionCount('gossip:seenCopy', objectHash(move), stub.ip);
+    const before = await seen();
+    const mark = subject().getLastEventId();
+    const signed = await version2Broadcast({
+      collateral: env.turnHolderOf(STUB + 1).collateral, certifiedBy: nodeKey(STUB + 1).privkey, data: move,
+    });
+    expect((await stub.sendRaw([signed])).sent, 'the stub holds the subject').to.be.at.least(1);
+    await waitFor(async () => (await seen()) > before, {
+      timeout: 90000, interval: 500, label: 'the subject drops the later copy as one already seen',
+    });
+    const judgedAgain = subject().getEventBuffer().filter((e) => e.id > mark && OUTCOMES[e.event]?.(e.data));
+    expect(judgedAgain, 'the later copy was judged again').to.have.lengthOf(0);
+    expect(await subject().getDecisionCount('gossip:refusedMoveCopy', objectHash(move), stub.ip), 'a refusal of it was held').to.equal(0);
   });
 
   it('a canary: with its time it is refused and held', async function () {
