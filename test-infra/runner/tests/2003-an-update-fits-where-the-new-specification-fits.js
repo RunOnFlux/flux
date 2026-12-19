@@ -26,6 +26,7 @@ import { execInContainer, getAppContainerId } from '../framework/container.js';
 import { volumeImage } from '../framework/volume-fixture.js';
 import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { updateBlocks } from '../framework/update-rollout.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -33,8 +34,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const HOLDER = 2;
 const ROOM_FOR_ONE_COPY = { lockedSystemResources: { hdd: 0, extrahdd: 203 } };
 const GIB = 1024 ** 3;
-// A lone holder switches once it is ready: a few blocks.
-const UPDATE_BLOCKS = 30;
+// The node is the app's only holder, and the update changes one component.
+const UPDATE_BLOCKS = updateBlocks();
 
 describe('an update is taken by a node with room for its new specification alone', function () {
   let env;

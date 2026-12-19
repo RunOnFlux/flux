@@ -2,20 +2,44 @@
 // booked into its half's slot), switched, settled, or asked again later. Slots are timed from the
 // update block's chain timestamp, so a rollout is waited for in time while the chain moves at
 // the ticker's pace.
+import { createRequire } from 'node:module';
 import { REGISTRY_REPO_HOST } from './subnet-config.js';
 import { pushTestApp } from './registry-helper.js';
 import { buildSeedableApp } from './seed-helper.js';
 import { installOnNodes } from './reconciler-suite.js';
 import { isAppContainerRunning } from './container.js';
-import { stopTicker } from './daemon-control.js';
+import { BLOCK_SPACING_MS, stopTicker } from './daemon-control.js';
 import { mineFleetBlock } from './fleet-chain.js';
 import { dbClient } from './db-client.js';
 import { waitFor } from './wait.js';
 
+const require = createRequire(import.meta.url);
+// The product's own timing of an update across its holders.
+const {
+  SLOT_MS_PER_COMPONENT, HELD_SLOTS, MAX_RETRY_BLOCKS, groupsOf,
+} = require('../../../ZelBack/src/services/utils/updateSlots.js');
+
+export { SLOT_MS_PER_COMPONENT };
+
 // A block every 5 s, the ticker's pace, while a rollout is waited for.
 export const ROLLOUT_BLOCK_MS = 5000;
-// A slot's length per changed component, as the node books it.
-export const SLOT_MS_PER_COMPONENT = 30000;
+
+/**
+ * The most blocks driveUntil makes before every holder of an app has switched to an update,
+ * by the product's rule (updateSlots): the holders' groups switch in turn, a slot each, and a
+ * switch is held for at most HELD_SLOTS of its slots, so the last group switches within
+ * HELD_SLOTS + 1 rounds of slots. A lone holder switches as soon as it is ready, within the
+ * same bound. A declined update is asked again within MAX_RETRY_BLOCKS. Slots run on block
+ * timestamps, the wall clock's here, and driveUntil's blocks come at least BLOCK_SPACING_MS
+ * apart.
+ * @param {{holders?: number, components?: number, declined?: boolean}} [rollout]
+ *   `components`: how many the update changes.
+ * @returns {number} blocks
+ */
+export function updateBlocks({ holders = 1, components = 1, declined = false } = {}) {
+  const roundMs = groupsOf(holders) * SLOT_MS_PER_COMPONENT * components;
+  return Math.ceil(((HELD_SLOTS + 1) * roundMs) / BLOCK_SPACING_MS) + (declined ? MAX_RETRY_BLOCKS : 0);
+}
 
 /**
  * A one-component app's component at an image tag.

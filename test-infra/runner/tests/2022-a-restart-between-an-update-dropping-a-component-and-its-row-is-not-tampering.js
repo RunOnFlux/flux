@@ -28,14 +28,15 @@ import {
 } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { updateBlocks } from '../framework/update-rollout.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const SUBJECT = 1;
 const A_DAY_MS = 24 * 60 * 60 * 1000;
-// A lone holder switches once it is ready: a few blocks.
-const UPDATE_BLOCKS = 30;
+// The node is the app's only holder, and the update changes one component.
+const UPDATE_BLOCKS = updateBlocks();
 const AFTER_TEARDOWN = 'update:afterTeardown';
 const BEFORE_UPDATE = 'reinstall:beforeUpdate';
 // the registry is built on the first block a restarted node processes
