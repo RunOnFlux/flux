@@ -1,9 +1,9 @@
 /*
  * A node a group of the signed `teamholds` policy document names is held: it takes no
- * new app and hands the apps it holds back in its turns, while it stays in service.
- * It goes out of service only for a group that says so, and only once it runs no
- * app. It is released when the group leaves the document, and at the height the
- * group holds until.
+ * new app and hands the apps it holds back in its turns, while it stays in service,
+ * and publishes the hold in /run/fluxos/teamhold.json. A group with
+ * `outOfService: true` takes it out of service at once, apps and all. It is released
+ * when the group leaves the document, and at the height the group holds until.
  *
  * Three nodes, every one holding the app, on the harness clock: the held node's
  * hand-back turn is reached by moving the clock to it (driveOwnedTurns). The bundle
@@ -21,6 +21,7 @@ import {
   advanceBlocks, getState, startTicker, stopTicker,
 } from '../framework/daemon-control.js';
 import { setPolicyDocuments } from '../framework/external-http-control.js';
+import { execInContainer } from '../framework/container.js';
 import { waitFor, waitForAppInstalled, waitForDosChanged } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -35,6 +36,7 @@ const UNNAMED = 3;
 const SOURCE_INDEX = 0;
 
 const APP = `e2eteamhold${Date.now()}`;
+const SECOND_APP = `e2eteamholdb${Date.now()}`;
 const MESSAGE = 'This node loses most of the packets sent to it.';
 const CONTACT = 'https://discord.gg/runonflux';
 // Far past any height this suite reaches.
@@ -49,6 +51,11 @@ describe('a node the Flux team holds hands its apps back and stays in service', 
   const client = (node) => env.clients[node - 1];
   const teamHold = async (node) => (await client(node).get('/flux/teamhold'))?.data;
   const dosState = async (node) => (await client(node).getDOSState())?.data;
+  // The hold file as the node's other services read it; null when there is none.
+  const holdFile = async (node) => {
+    const { stdout } = await execInContainer(client(node).container, 'cat /run/fluxos/teamhold.json 2>/dev/null; true');
+    return stdout.trim() ? JSON.parse(stdout) : null;
+  };
 
   /**
    * Publishes the `teamholds` document and resolves once the held and the unnamed
@@ -107,8 +114,11 @@ describe('a node the Flux team holds hands its apps back and stays in service', 
     await client(HELD).waitForEvent('placementHold:set', (d) => d.owner === 'teamHold', 60000, { afterId: mark });
     const hold = await teamHold(HELD);
     expect(hold).to.include({ held: true, outOfService: false });
-    expect(hold.groups.map((g) => [g.group, g.message, g.contact, g.level]))
-      .to.deep.equal([['line', MESSAGE, CONTACT, 'hold']]);
+    expect(hold.groups.map((g) => [g.group, g.message, g.contact, g.outOfService]))
+      .to.deep.equal([['line', MESSAGE, CONTACT, false]]);
+    const file = await holdFile(HELD);
+    expect(file, 'the hold is published in /run/fluxos').to.include({ held: true, outOfService: false });
+    expect(file.groups.map((g) => g.group)).to.deep.equal(['line']);
     expect(hold.apps, 'the held node reports the app it still holds').to.deep.equal([APP]);
 
     expect(client(HELD).getEventBuffer().filter((e) => e.id > mark && e.event === 'dos:changed' && e.data.dosState >= 100),
@@ -158,14 +168,15 @@ describe('a node the Flux team holds hands its apps back and stays in service', 
       'an empty node under a hold group went out of service').to.be.empty;
   });
 
-  it('goes out of service, empty, once its group says outOfService', async function () {
+  it('goes out of service once its group says outOfService: true', async function () {
     this.timeout(300000);
     const mark = client(HELD).getLastEventId();
-    await publish({ line: group({ untilHeight: (await heightNow()) + FAR_BLOCKS, level: 'outOfService' }) });
+    await publish({ line: group({ untilHeight: (await heightNow()) + FAR_BLOCKS, outOfService: true }) });
 
     const dos = await waitForDosChanged(client(HELD), (d) => d.dosState >= 100, 90000, { afterId: mark });
     expect(dos.data.dosMessage).to.contain(MESSAGE).and.to.contain(CONTACT);
     expect(await teamHold(HELD)).to.include({ held: true, outOfService: true });
+    expect(await holdFile(HELD)).to.include({ held: true, outOfService: true });
   });
 
   it('is released, and returns to service, when its group leaves the document', async function () {
@@ -176,6 +187,7 @@ describe('a node the Flux team holds hands its apps back and stays in service', 
     await client(HELD).waitForEvent('placementHold:cleared', (d) => d.owner === 'teamHold', 60000, { afterId: mark });
     await waitForDosChanged(client(HELD), (d) => d.dosState < 100, 60000, { afterId: mark });
     expect(await teamHold(HELD)).to.include({ held: false, outOfService: false, since: null });
+    expect(await holdFile(HELD), 'the released node removed its hold file').to.equal(null);
   });
 
   it('is released at the height its group holds until', async function () {
@@ -192,5 +204,23 @@ describe('a node the Flux team holds hands its apps back and stays in service', 
     expect(cleared.id).to.be.above(set.id);
     expect(await teamHold(HELD)).to.include({ held: false });
     await startTicker();
+  });
+
+  it('goes out of service at once, with the app it holds, when its group says outOfService: true', async function () {
+    this.timeout(600000);
+    await seedApp(env, SECOND_APP, { instances: NODES });
+    await advanceBlocks(3);
+    await waitForAppInstalled(client(HELD), SECOND_APP, 300000);
+    await expectHoldsOnly(env, HELD, SECOND_APP);
+
+    const mark = client(HELD).getLastEventId();
+    await publish({ cpu: group({ untilHeight: (await heightNow()) + FAR_BLOCKS, outOfService: true }) });
+    const dos = await waitForDosChanged(client(HELD), (d) => d.dosState >= 100, 90000, { afterId: mark });
+    expect(dos.data.dosMessage).to.contain(MESSAGE);
+    const removed = await client(HELD).waitForEvent('app:removed', (d) => d.name === SECOND_APP, 120000, { afterId: mark });
+    expect(removed.id, 'the app was removed once the node was out of service').to.be.above(dos.id);
+
+    await publish({});
+    await waitForDosChanged(client(HELD), (d) => d.dosState < 100, 60000, { afterId: removed.id });
   });
 });

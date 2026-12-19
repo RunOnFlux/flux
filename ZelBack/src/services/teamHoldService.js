@@ -8,22 +8,26 @@ const generalService = require('./generalService');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
 const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const handbackTurns = require('./utils/handbackTurns');
-const operationRegistry = require('./utils/operationRegistry');
 const messageHelper = require('./messageHelper');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
+const { removeRunFile, writeRunFile } = require('./utils/runFile');
 
 // The Flux team holds a node through the signed network policy.
 //
 // The `teamholds` document names groups of nodes. A group carries what is wrong,
-// where the operator reaches the team, the chain height it holds until, a level,
-// and the nodes it names: by collateral (`txhash:index`), by IP, or by IPv4 range.
-// A node named by a group whose height has not passed is held:
+// where the operator reaches the team, the chain height it holds until, whether it
+// takes its nodes out of service, and the nodes it names: by collateral
+// (`txhash:index`), by IP, or by IPv4 range. A node named by a group whose height
+// has not passed is held:
 //
 //   - it takes no new apps (a placement hold);
 //   - the give-up pass hands its apps back, each in its turn and only once
 //     appEvacuationSafety finds it safe to remove;
-//   - it stays in service, unless a group naming it is `outOfService` and it runs
-//     no app, when it holds itself out of service.
+//   - it stays in service, unless a group naming it has `outOfService: true`; then
+//     it holds itself out of service at once. Anything else, or no field, is false.
+//
+// The hold is published as HOLD_FILE in /run/fluxos whenever it changes, and the
+// file removed when the node is held by no group, so a service on the node learns
+// of it from the file and asks FluxOS nothing.
 //
 // The node judges itself against the document when a bundle is adopted and at every
 // chain height fluxd reports, by what fluxd lists for it. A node fluxd does not list,
@@ -31,11 +35,7 @@ const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
 // shape is wrong is ignored, and the others stand.
 
 const DOCUMENT = 'teamholds';
-
-const Level = Object.freeze({
-  HOLD: 'hold',
-  OUT_OF_SERVICE: 'outOfService',
-});
+const HOLD_FILE = 'teamhold.json';
 
 const MATCH_KEYS = Object.freeze(['collateral', 'ip', 'cidr']);
 const MAX_MESSAGE_LENGTH = 500;
@@ -54,11 +54,9 @@ let stopListening = [];
 // One decision at a time; a cause arriving during one is decided after it.
 let deciding = null;
 let decideAgain = false;
-
-// Whether this node knows what it runs: raised by the signal the spawner waits on.
-let nodeReady = false;
-appSyncEvents.on(SYNC_EVENTS.SPAWNER_READY, () => { nodeReady = true; });
-appSyncEvents.on(SYNC_EVENTS.READINESS_LOST, () => { nodeReady = false; });
+// The hold file's content as last published: null once removed, undefined before
+// the first decision, so a file a previous process left is replaced or removed.
+let published;
 
 /**
  * @param {*} value
@@ -108,12 +106,11 @@ function inRange(address, range) {
 function parseGroup(name, group) {
   if (!group || typeof group !== 'object' || Array.isArray(group)) return null;
   const {
-    message, contact, untilHeight, level = Level.HOLD, match,
+    message, contact, untilHeight, match,
   } = group;
   if (typeof message !== 'string' || !message.trim() || message.length > MAX_MESSAGE_LENGTH) return null;
   if (typeof contact !== 'string' || !contact.startsWith('https://')) return null;
   if (!Number.isSafeInteger(untilHeight) || untilHeight <= 0) return null;
-  if (!Object.values(Level).includes(level)) return null;
   if (!match || typeof match !== 'object' || Array.isArray(match)) return null;
   if (Object.keys(match).some((key) => !MATCH_KEYS.includes(key))) return null;
   const collateral = match.collateral ?? [];
@@ -128,7 +125,7 @@ function parseGroup(name, group) {
     message: message.trim(),
     contact,
     untilHeight,
-    level,
+    outOfService: group.outOfService === true,
     match: { collateral, ip, cidr: cidr.map(parseCidr) },
   };
 }
@@ -189,28 +186,29 @@ async function listedNode() {
 }
 
 /**
- * Whether this node runs no app and none is arriving; null when it cannot say.
- * @returns {Promise<boolean|null>}
- */
-async function runsNoApp() {
-  if (!nodeReady || !installedAppsFn) return null;
-  try {
-    const response = await installedAppsFn();
-    if (response?.status !== 'success' || !Array.isArray(response.data)) return null;
-    return response.data.length === 0 && operationRegistry.listArriving().length === 0;
-  } catch (error) {
-    log.warn(`teamHold - could not list installed apps: ${error.message}`);
-    return null;
-  }
-}
-
-/**
  * @param {object[]} groups
  * @returns {string} What the operator reads while the node is out of service.
  */
 function outOfServiceMessage(groups) {
   const reasons = groups.map((group) => `${group.message} Contact the team: ${group.contact}`);
   return `Held out of service by the Flux team: ${reasons.join(' ')}`;
+}
+
+/**
+ * Publish the hold in HOLD_FILE, or remove the file when the node is not held.
+ * A write that fails is made again at the next decision.
+ * @returns {Promise<void>}
+ */
+async function publishHold() {
+  const status = getStatus();
+  const content = status.held ? JSON.stringify(status) : null;
+  if (content === published) return;
+  if (content === null) {
+    removeRunFile(HOLD_FILE);
+    published = null;
+    return;
+  }
+  if (await writeRunFile(HOLD_FILE, content)) published = content;
 }
 
 /**
@@ -227,25 +225,20 @@ async function apply(groups) {
     fluxNetworkHelper.clearPlacementHold(fluxNetworkHelper.PlacementHoldOwner.TEAM_HOLD);
     nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.TEAM_HOLD);
     if (before) log.warn(`teamHold - released (was held by ${before})`);
+    await publishHold();
     return;
   }
   heldSince ??= Date.now();
   fluxNetworkHelper.setPlacementHold(fluxNetworkHelper.PlacementHoldOwner.TEAM_HOLD, `held by the Flux team (${after})`);
   if (before !== after) log.warn(`teamHold - held by ${after}: no new apps, and its apps are handed back`);
 
-  const outOfService = groups.filter((group) => group.level === Level.OUT_OF_SERVICE);
-  if (!outOfService.length) {
+  const outOfService = groups.filter((group) => group.outOfService);
+  if (outOfService.length) {
+    nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.TEAM_HOLD, outOfServiceMessage(outOfService));
+  } else {
     nodeDosState.clearStickyDos(nodeDosState.StickyDosOwner.TEAM_HOLD);
-    return;
   }
-  if (nodeDosState.isStickyDosHeldBy(nodeDosState.StickyDosOwner.TEAM_HOLD)) {
-    nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.TEAM_HOLD, outOfServiceMessage(outOfService));
-    return;
-  }
-  if (await runsNoApp() === true) {
-    log.warn(`teamHold - runs no app, going out of service (${outOfService.map((group) => group.group).join(',')})`);
-    nodeDosState.setStickyDos(nodeDosState.StickyDosOwner.TEAM_HOLD, outOfServiceMessage(outOfService));
-  }
+  await publishHold();
 }
 
 /**
@@ -322,6 +315,7 @@ function stop() {
   installedAppsFn = null;
   holding = [];
   heldSince = null;
+  published = undefined;
 }
 
 /**
@@ -360,7 +354,7 @@ function getStatus() {
       message: group.message,
       contact: group.contact,
       untilHeight: group.untilHeight,
-      level: group.level,
+      outOfService: group.outOfService,
     })),
   };
 }
@@ -384,7 +378,7 @@ async function getTeamHoldApi(req, res) {
 
 module.exports = {
   DOCUMENT,
-  Level,
+  HOLD_FILE,
   decide,
   getStatus,
   getTeamHoldApi,
@@ -394,6 +388,4 @@ module.exports = {
   parseDocument,
   start,
   stop,
-  // Test seam for the readiness gate, which is otherwise only moved by events.
-  setNodeReadyForTests: (value) => { nodeReady = value; },
 };

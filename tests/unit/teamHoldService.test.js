@@ -1,10 +1,8 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
-const { EventEmitter } = require('node:events');
 const config = require('config');
 const proxyquire = require('proxyquire').noCallThru();
 
-const { EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyncEvents');
 const { makeStickyDosDouble } = require('./stickyDosTestDouble');
 
 const TXHASH = 'a'.repeat(64);
@@ -31,12 +29,10 @@ describe('teamHoldService tests', () => {
   let height;
   let nodeStatus;
   let installed;
-  let arriving;
+  let runFiles;
   let mayHandBack;
-  let syncEvents;
 
   function load() {
-    syncEvents = new EventEmitter();
     return proxyquire('../../ZelBack/src/services/teamHoldService', {
       '../lib/log': { error: sinon.stub(), warn: sinon.stub(), info: sinon.stub() },
       './policyStore': {
@@ -63,8 +59,10 @@ describe('teamHoldService tests', () => {
         getFluxNodeStatus: async () => nodeStatus,
       },
       './utils/handbackTurns': { mayHandBack },
-      './utils/operationRegistry': { listArriving: () => arriving },
-      './utils/appSyncEvents': { appSyncEvents: syncEvents, EVENTS: SYNC_EVENTS },
+      './utils/runFile': {
+        writeRunFile: async (name, content) => { runFiles.set(name, JSON.parse(content)); return true; },
+        removeRunFile: (name) => runFiles.delete(name),
+      },
     });
   }
 
@@ -95,10 +93,9 @@ describe('teamHoldService tests', () => {
     height = 1000;
     nodeStatus = { status: 'success', data: OWN };
     installed = ['app1'];
-    arriving = [];
+    runFiles = new Map([['teamhold.json', { left: 'by a previous process' }]]);
     mayHandBack = sinon.stub().returns({ ok: true, code: 'OWN_TURN', reason: 'this node owns the turn' });
     service = load();
-    service.setNodeReadyForTests(true);
   });
 
   afterEach(() => {
@@ -106,15 +103,18 @@ describe('teamHoldService tests', () => {
   });
 
   describe('parseDocument', () => {
-    it('keeps a group shaped as a group must be, with its level defaulted to hold', () => {
+    it('keeps a group shaped as a group must be, in service unless it says outOfService: true', () => {
       const [parsed] = service.parseDocument({ line: group() });
       expect(parsed).to.include({
         group: 'line',
         message: 'This node loses most of the packets sent to it.',
         contact: 'https://discord.gg/runonflux',
         untilHeight: 2000000,
-        level: 'hold',
+        outOfService: false,
       });
+      const outOf = (value) => service.parseDocument({ g: group({ outOfService: value }) })[0].outOfService;
+      expect(outOf(true)).to.equal(true);
+      ['true', 1, 'yes', null, false].forEach((value) => expect(outOf(value), String(value)).to.equal(false));
     });
 
     const malformed = {
@@ -125,7 +125,6 @@ describe('teamHoldService tests', () => {
       'no height': { untilHeight: undefined },
       'a height that is not an integer': { untilHeight: 12.5 },
       'a height of zero': { untilHeight: 0 },
-      'an unknown level': { level: 'delete' },
       'an unknown match key': { match: { zelid: ['1abc'] } },
       'a match naming nothing': { match: {} },
       'a collateral without its index': { match: { collateral: [TXHASH] } },
@@ -193,7 +192,7 @@ describe('teamHoldService tests', () => {
         message: 'This node loses most of the packets sent to it.',
         contact: 'https://discord.gg/runonflux',
         untilHeight: 2000000,
-        level: 'hold',
+        outOfService: false,
       }]);
     });
 
@@ -257,64 +256,59 @@ describe('teamHoldService tests', () => {
   });
 
   describe('out of service', () => {
-    it('never takes a node out of service for a hold group, empty or not', async () => {
+    it('never takes a node out of service for a group that does not say so, empty or not', async () => {
       installed = [];
       await startService();
       await adopt({ teamholds: { line: group() } });
       expect(dos.holds.size).to.equal(0);
     });
 
-    it('takes a node out of service only once it runs no app', async () => {
+    it('takes a node out of service at once for a group that says so, while it still holds apps', async () => {
       await startService();
-      await adopt({ teamholds: { cpu: group({ level: 'outOfService' }) } });
-      expect(dos.holds.size).to.equal(0);
-
-      installed = [];
-      await reachHeight(1001);
+      await adopt({ teamholds: { cpu: group({ outOfService: true }) } });
       expect(dos.holds.get('teamHold')).to.equal(
         'Held out of service by the Flux team: This node loses most of the packets sent to it. Contact the team: https://discord.gg/runonflux',
       );
       expect(service.getStatus().outOfService).to.equal(true);
-    });
-
-    it('does not take an empty node out of service while an app is arriving', async () => {
-      installed = [];
-      arriving = [{ appName: 'app2', type: 'install' }];
-      await startService();
-      await adopt({ teamholds: { cpu: group({ level: 'outOfService' }) } });
-      expect(dos.holds.size).to.equal(0);
-    });
-
-    it('does not take a node out of service before it knows what it runs', async () => {
-      installed = [];
-      service.setNodeReadyForTests(false);
-      await startService();
-      await adopt({ teamholds: { cpu: group({ level: 'outOfService' }) } });
-      expect(dos.holds.size).to.equal(0);
-
-      syncEvents.emit(SYNC_EVENTS.SPAWNER_READY);
-      await reachHeight(1001);
-      expect(dos.holds.has('teamHold')).to.equal(true);
+      expect(placementHolds.has('teamHold')).to.equal(true);
     });
 
     it('returns the node to service when the group is removed', async () => {
-      installed = [];
       await startService();
-      await adopt({ teamholds: { cpu: group({ level: 'outOfService' }) } });
-      expect(dos.holds.has('teamHold')).to.equal(true);
-
+      await adopt({ teamholds: { cpu: group({ outOfService: true }) } });
       await adopt({ teamholds: {} });
       expect(dos.holds.size).to.equal(0);
       expect(placementHolds.size).to.equal(0);
     });
 
-    it('returns the node to service, still held, when its group becomes a hold', async () => {
-      installed = [];
+    it('returns the node to service, still held, when its group no longer says so', async () => {
       await startService();
-      await adopt({ teamholds: { cpu: group({ level: 'outOfService' }) } });
+      await adopt({ teamholds: { cpu: group({ outOfService: true }) } });
       await adopt({ teamholds: { cpu: group() } });
       expect(dos.holds.size).to.equal(0);
       expect(service.isHeld()).to.equal(true);
+    });
+  });
+
+  describe('the hold file', () => {
+    it('removes a file a previous process left when the node is not held', async () => {
+      await startService();
+      expect(runFiles.has('teamhold.json')).to.equal(false);
+    });
+
+    it('publishes the hold when it starts and when it changes, and removes it on release', async () => {
+      await startService();
+      await adopt({ teamholds: { line: group() } });
+      const held = runFiles.get('teamhold.json');
+      expect(held).to.deep.equal(service.getStatus());
+      expect(held).to.include({ held: true, outOfService: false });
+
+      await adopt({ teamholds: { line: group({ outOfService: true }) } });
+      expect(runFiles.get('teamhold.json')).to.include({ held: true, outOfService: true });
+      expect(runFiles.get('teamhold.json').groups[0]).to.include({ outOfService: true });
+
+      await adopt({ teamholds: {} });
+      expect(runFiles.has('teamhold.json')).to.equal(false);
     });
   });
 
