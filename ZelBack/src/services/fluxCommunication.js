@@ -1390,6 +1390,8 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (announcementSeen.has(messageHash)) {
       if (announcementFetch.copyWhileVerifying(messageHash, peerSocket.key)) {
         fluxEventBus.count('gossip:copyWhileVerifying', messageHash, peerSocket.ip);
+      } else {
+        fluxEventBus.count('gossip:seenCopy', messageHash, peerSocket.ip);
       }
       return;
     }
