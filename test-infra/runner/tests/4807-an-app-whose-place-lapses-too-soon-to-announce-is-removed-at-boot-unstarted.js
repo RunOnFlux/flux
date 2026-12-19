@@ -1,5 +1,5 @@
 /*
- * Boot keeps an app only when this node's location record of it outlasts the 15 s
+ * Boot keeps an app only when this node's location record of it outlasts the margin
  * an announcement needs to reach every node. An app whose record lapses sooner is
  * decided for removal by boot itself, as one whose record has lapsed: never kept,
  * never started.
@@ -35,13 +35,16 @@ import { waitFor } from '../framework/wait.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION } from '../framework/coupled-knobs.js';
 
 const NODES = 3;
 const HOLDER = 1;
 const BOOT_DEADLINE_MS = 180000;
 const READ = 'boot:beforeLocationRead';
-// Inside the 15 s margin, with room for the read.
-const LAPSES_IN_MS = 10000;
+// Production's margin, set for the fleet: a record lapsing inside it, with this much of
+// the margin left for the read.
+const READ_ROOM_MS = 5000;
+const LAPSES_IN_MS = PRODUCTION.lapseMarginS * 1000 - READ_ROOM_MS;
 const LASTS_MS = 60 * 60 * 1000;
 
 function plainComponent(appName) {
@@ -119,7 +122,7 @@ describe('an app whose place lapses too soon to announce is removed at boot', fu
       hookCtx: this,
       nodes: NODES,
       tickerAutostart: false,
-      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS } },
+      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, fluxapps: { lapseMarginS: PRODUCTION.lapseMarginS } },
     });
     await bootAndPeer(env);
     holder = env.clients[HOLDER];
