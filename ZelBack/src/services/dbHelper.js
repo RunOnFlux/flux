@@ -45,11 +45,13 @@ let maintenanceDBConnection = null;
 // pooled one and one round trip each end in an error after
 // config.database.quickCallTimeoutMs. A write that ends so has an unknown
 // outcome. Its timeouts are not counted by databaseHealthService: running out
-// of so short a limit is no sign that the database is stuck.
+// of so short a limit is no sign that the database is stuck, and it is not
+// watched, so its commands raise no events.
 function quickSettings() {
   const limit = config.database.quickCallTimeoutMs;
   return {
     maxPoolSize: 10,
+    monitorCommands: false,
     serverSelectionTimeoutMS: limit,
     connectTimeoutMS: limit,
     socketTimeoutMS: limit,
