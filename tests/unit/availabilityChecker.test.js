@@ -1182,11 +1182,11 @@ describe('availabilityChecker tests', () => {
     });
 
     it('ends its count and leaves another check\'s DOS alone', () => {
-      const state = { dosMessage: 'Flux IP detection failed', dosStateValue: 11, portFailureScore: 100 };
+      const state = { dosMessage: 'Flux is not available for outside communication', dosStateValue: 11, portFailureScore: 100 };
 
       availabilityChecker.releaseOwnDos(state);
 
-      expect(state).to.deep.equal({ dosMessage: 'Flux IP detection failed', dosStateValue: 11, portFailureScore: 0 });
+      expect(state).to.deep.equal({ dosMessage: 'Flux is not available for outside communication', dosStateValue: 11, portFailureScore: 0 });
     });
   });
 
@@ -1210,11 +1210,11 @@ describe('availabilityChecker tests', () => {
     });
 
     it('does not take over another check\'s DOS at the threshold', () => {
-      const state = { dosMessage: 'Flux IP detection failed', dosStateValue: 11, portFailureScore: 96 };
+      const state = { dosMessage: 'Flux is not available for outside communication', dosStateValue: 11, portFailureScore: 96 };
 
       expect(availabilityChecker.countPortFailure(state, 100, ports)).to.equal(false);
 
-      expect(state).to.deep.equal({ dosMessage: 'Flux IP detection failed', dosStateValue: 11, portFailureScore: 100 });
+      expect(state).to.deep.equal({ dosMessage: 'Flux is not available for outside communication', dosStateValue: 11, portFailureScore: 100 });
     });
   });
 });

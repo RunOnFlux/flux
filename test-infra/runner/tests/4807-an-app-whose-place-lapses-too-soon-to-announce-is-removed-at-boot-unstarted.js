@@ -1,5 +1,5 @@
 /*
- * Boot keeps an app only when this node's location record of it outlasts the 15 s
+ * Boot keeps an app only when this node's location record of it outlasts the margin
  * an announcement needs to reach every node. An app whose record lapses sooner is
  * decided for removal by boot itself, as one whose record has lapsed: never kept,
  * never started.
@@ -15,8 +15,8 @@
  * holder's first reads of its location records are refused, so boot holds the app,
  * and the read that answers is the one held.
  *
- * What a removal decided by boot looks like: no boot:keptAppLapsed (the lapse of a
- * kept app), no start, the app removed.
+ * What a removal decided by boot looks like: no apps:ownLocationsLapsed (the lapse of
+ * a kept app), no start, the app removed.
  */
 import {
   describe, it, before, afterEach,
@@ -35,13 +35,16 @@ import { waitFor } from '../framework/wait.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION } from '../framework/coupled-knobs.js';
 
 const NODES = 3;
 const HOLDER = 1;
 const BOOT_DEADLINE_MS = 180000;
 const READ = 'boot:beforeLocationRead';
-// Inside the 15 s margin, with room for the read.
-const LAPSES_IN_MS = 10000;
+// Production's margin, set for the fleet: a record lapsing inside it, with this much of
+// the margin left for the read.
+const READ_ROOM_MS = 5000;
+const LAPSES_IN_MS = PRODUCTION.lapseMarginS * 1000 - READ_ROOM_MS;
 const LASTS_MS = 60 * 60 * 1000;
 
 function plainComponent(appName) {
@@ -119,7 +122,7 @@ describe('an app whose place lapses too soon to announce is removed at boot', fu
       hookCtx: this,
       nodes: NODES,
       tickerAutostart: false,
-      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS } },
+      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, fluxapps: { lapseMarginS: PRODUCTION.lapseMarginS } },
     });
     await bootAndPeer(env);
     holder = env.clients[HOLDER];
@@ -158,7 +161,7 @@ describe('an app whose place lapses too soon to announce is removed at boot', fu
     await holder.waitForEvent('app:removed', (d) => d.name === firstReadApp, 120000, { afterId: anchor });
     await waitFor(() => isUp(canaryApp), { timeout: 200000, interval: 3000, label: 'the canary is started' });
 
-    expect(did('boot:keptAppLapsed', anchor, (d) => d.name === firstReadApp), 'boot kept the app and its lapse removed it').to.equal(false);
+    expect(did('apps:ownLocationsLapsed', anchor, (d) => d.names.includes(firstReadApp)), 'boot kept the app and its lapse removed it').to.equal(false);
     expect(started(firstReadApp, anchor), 'the app was started').to.equal(false);
     expect(await holderDb.localAppNames()).to.not.include(firstReadApp);
     expect(await holderDb.localAppNames(), 'the canary was removed').to.include(canaryApp);
@@ -183,7 +186,7 @@ describe('an app whose place lapses too soon to announce is removed at boot', fu
       const confirmed = await holder.waitForEvent('boot:appConfirmed', (d) => d.name === heldApp, 60000, { afterId: anchor });
       expect(confirmed.data?.valid, 'boot read a record lapsing within the margin as one to keep').to.equal(false);
       await holder.waitForEvent('app:removed', (d) => d.name === heldApp, 120000, { afterId: anchor });
-      expect(did('boot:keptAppLapsed', anchor, (d) => d.name === heldApp), 'boot kept the app and its lapse removed it').to.equal(false);
+      expect(did('apps:ownLocationsLapsed', anchor, (d) => d.names.includes(heldApp)), 'boot kept the app and its lapse removed it').to.equal(false);
       expect(started(heldApp, anchor), 'the app was started').to.equal(false);
     } finally {
       if (refusing) await refuse();

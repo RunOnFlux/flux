@@ -1,6 +1,7 @@
 const chai = require('chai');
 const cacheManager = require('../../ZelBack/src/services/utils/cacheManager').default;
 const networkStateService = require('../../ZelBack/src/services/networkStateService');
+const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
 const sinon = require('sinon');
 
 const { expect } = chai;
@@ -519,6 +520,22 @@ describe('fluxCommunicationUtils tests', () => {
     });
   });
 
+  describe('countResults', () => {
+    it('counts each result by its own name, a refused move and a version not in force among them', () => {
+      const { VerifyResult } = fluxCommunicationUtils;
+      const verdicts = [VerifyResult.OK, VerifyResult.MOVE_REFUSED, VerifyResult.NODE_NOT_FOUND, VerifyResult.OK,
+        VerifyResult.VERSION_NOT_IN_FORCE, VerifyResult.MISDATED].map((result) => ({ result }));
+
+      expect(fluxCommunicationUtils.countResults(verdicts)).to.deep.equal({
+        [VerifyResult.OK]: 2,
+        [VerifyResult.MOVE_REFUSED]: 1,
+        [VerifyResult.NODE_NOT_FOUND]: 1,
+        [VerifyResult.VERSION_NOT_IN_FORCE]: 1,
+        [VerifyResult.MISDATED]: 1,
+      });
+    });
+  });
+
   describe('verifyTimestampInFluxBroadcast tests', () => {
     afterEach(() => {
       sinon.restore();
@@ -610,12 +627,72 @@ describe('fluxCommunicationUtils tests', () => {
       type: 'fluxipchanged', version: 1, oldIP: OLD, newIP: NEW, broadcastedAt: Date.now(),
     });
 
+    let lastConfirmation;
+
     beforeEach(() => {
       listedAt = sinon.stub(networkStateService, 'getFluxnodeBySocketAddress').resolves(null);
+      sinon.stub(fluxnodeAddressRecord, 'whenRecorded').resolves(true);
+      // the chain has no record of the node unless a case says
+      lastConfirmation = sinon.stub(fluxnodeAddressRecord, 'lastConfirmation').resolves(null);
     });
 
     afterEach(() => {
       sinon.restore();
+    });
+
+    describe('signed by the node the list shows at the address it left', () => {
+      const atOld = {
+        ip: OLD, pubkey: pubKey, txhash: 'ee'.repeat(32), outidx: '1', last_confirmed_height: 2100,
+      };
+      const moveAt = (broadcastedAt) => signed({
+        type: 'fluxipchanged', version: 1, oldIP: OLD, newIP: NEW, broadcastedAt,
+      });
+
+      beforeEach(() => {
+        listedAt.withArgs(OLD).resolves(atOld);
+      });
+
+      it('accepts a move made after the chain last confirmed the node there: its confirmation is on its way', async () => {
+        const madeAt = Date.now() - 60_000;
+        lastConfirmation.resolves({ ip: OLD, height: 2100, signedAt: Math.floor((madeAt - 600_000) / 1000) });
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.OK);
+        sinon.assert.calledWith(fluxnodeAddressRecord.lastConfirmation, `${'ee'.repeat(32)}:1`);
+      });
+
+      it('refuses a move the node signed a confirmation there after: the node went back', async () => {
+        const madeAt = Date.now() - 600_000;
+        lastConfirmation.resolves({ ip: OLD, height: 2100, signedAt: Math.floor((madeAt + 300_000) / 1000) });
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.MOVE_REFUSED);
+      });
+
+      it('accepts a confirmation there signed inside the clock skew allowed after the move', async () => {
+        const madeAt = Date.now() - 600_000;
+        lastConfirmation.resolves({ ip: OLD, height: 2100, signedAt: Math.floor((madeAt + 60_000) / 1000) });
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.OK);
+      });
+
+      it('accepts a move whose node signed its confirmation there before the move, however late it was mined', async () => {
+        const madeAt = Date.now() - 600_000;
+        lastConfirmation.resolves({ ip: OLD, height: 2140, signedAt: Math.floor((madeAt - 5_000) / 1000) });
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(madeAt))).to.equal(VerifyResult.OK);
+      });
+
+      it('accepts a move whose node the record holds with no signing time', async () => {
+        lastConfirmation.resolves({ ip: OLD, height: 2100 });
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(Date.now() - 600_000))).to.equal(VerifyResult.OK);
+      });
+
+      it('waits for the record to hold the node\'s last confirmation, and defers the move while it cannot', async () => {
+        fluxnodeAddressRecord.whenRecorded.resolves(false);
+
+        expect(await fluxCommunicationUtils.verifyFluxBroadcast(await moveAt(Date.now()))).to.equal(VerifyResult.UNREADABLE);
+        sinon.assert.calledWith(fluxnodeAddressRecord.whenRecorded, 2100);
+      });
     });
 
     it('accepts a move signed by the node the list still shows at the address it left', async () => {

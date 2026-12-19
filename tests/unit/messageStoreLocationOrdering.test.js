@@ -2,7 +2,7 @@ const { expect } = require('chai');
 const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
-const { SIGTERM_EXPIRY_MS, RUNNING_EXPIRY_MS, EVICTED_EXPIRY_MS } = require('../../ZelBack/src/services/utils/appConstants');
+const { ABSENCE_GRACE_MS, RUNNING_EXPIRY_MS, EVICTED_EXPIRY_MS } = require('../../ZelBack/src/services/utils/appConstants');
 const sinon = require('sinon');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const fluxnodeAddressRecord = require('../../ZelBack/src/services/fluxnodeAddressRecord');
@@ -66,7 +66,7 @@ describe('messageStore location ordering', () => {
       await messageStore.expireLocationsForSigterm(ip, now);
 
       const expired = await find('app');
-      expect(expired.expireAt.getTime()).to.equal(now + SIGTERM_EXPIRY_MS);
+      expect(expired.expireAt.getTime()).to.equal(now + ABSENCE_GRACE_MS);
     });
 
     it('treats a row broadcast at the sigterm instant as the node running again', async () => {

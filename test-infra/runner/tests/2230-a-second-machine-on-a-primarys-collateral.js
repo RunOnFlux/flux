@@ -11,6 +11,7 @@ import { socketAddr } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A second machine starts on the collateral of a single-writer app's primary. It
 // is not listed - the network lists the collateral at the primary - and while the
@@ -23,7 +24,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // A = the standby, B = the primary, C = a bystander, COPY = the second machine.
 
 const COPY = 3;
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // A machine that dies closes none of its connections, so the standby's syncthing
 // holds them until its own receive timeout (5 min, not compressed by the harness).
 const SYNCTHING_DEAD_CONNECTION_MS = 5 * 60 * 1000;
@@ -49,8 +50,10 @@ describe('a second machine on a primary\'s collateral', function () {
     fleet = await placeSilentPrimaryApp({
       hookCtx: this,
       appName,
-      sigtermExpiryS: SIGTERM_EXPIRY_S,
-      env: { nodes: 4, deferredNodes: 1, collateralOf: { [COPY + 1]: B + 1 } },
+      absenceGraceS: ABSENCE_GRACE_S,
+      env: {
+        nodes: 4, deferredNodes: 1, collateralOf: { [COPY + 1]: B + 1 }, confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
+      },
     });
     await fleet.env.startNode(COPY);
   });

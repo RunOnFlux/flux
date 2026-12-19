@@ -38,8 +38,8 @@ const HOLDER = 1;
 const BOOT_DEADLINE_MS = 180000;
 // From FluxOS's release: after boot has decided, with room for a removal and an install.
 const REINSTALLED_LAPSES_AFTER_MS = BOOT_DEADLINE_MS + 150000;
-// A kept app's hold ends this long before its record lapses (bootKeptApps.LAPSE_MARGIN_MS).
-const HOLD_MARGIN_MS = 15000;
+// A kept app's lapse acts this long before its record lapses (shared.js fluxapps.lapseMarginS).
+const HOLD_MARGIN_MS = 2000;
 const CANARY_LAPSES_AFTER_MS = REINSTALLED_LAPSES_AFTER_MS + 5000;
 const CYCLE = 'apps:beforeAnnouncementCycle';
 
@@ -134,13 +134,13 @@ describe('a kept app\'s lapse leaves a reinstall alone', function () {
 
   it('removes the canary, kept by the same boot, once its record lapses unannounced', async function () {
     this.timeout(REINSTALLED_LAPSES_AFTER_MS + 180000);
-    await holder.waitForEvent('boot:keptAppLapsed', (d) => d.name === canaryApp, CANARY_LAPSES_AFTER_MS + 60000, { afterId: anchor });
+    await holder.waitForEvent('apps:ownLocationsLapsed', (d) => d.names.includes(canaryApp), CANARY_LAPSES_AFTER_MS + 60000, { afterId: anchor });
     await holder.waitForEvent('app:removed', (d) => d.name === canaryApp, 120000, { afterId: anchor });
     expect(await holderDb.localAppNames()).to.not.include(canaryApp);
   });
 
   it('leaves the app installed again after its removal alone when its earlier record lapses', async function () {
-    const lapsed = holder.getEventBuffer().some((e) => e.id > anchor && e.event === 'boot:keptAppLapsed' && e.data?.name === reinstalledApp);
+    const lapsed = holder.getEventBuffer().some((e) => e.id > anchor && e.event === 'apps:ownLocationsLapsed' && e.data?.names?.includes(reinstalledApp));
     expect(lapsed, 'the earlier record\'s lapse acted on the app installed after its removal').to.equal(false);
     const removed = holder.getEventBuffer().some((e) => e.id > reinstallMark && e.event === 'app:removed' && e.data?.name === reinstalledApp);
     expect(removed, 'the app installed after the removal was removed').to.equal(false);

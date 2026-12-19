@@ -4,6 +4,9 @@ import { EventSource } from 'eventsource';
 import { getSubnetConfig } from './subnet-config.js';
 import { infraDeathError, offInfraDeath, onInfraDeath } from './infra-death.js';
 import { dbClient } from './db-client.js';
+import { RENAMED_EVENTS, currentName, refuseUnusedRows } from './renamed-events.js';
+
+refuseUnusedRows();
 
 export function nodeClient(nodeNum) {
   // Not constants: a node's address can change, and a client bound to where the
@@ -206,15 +209,9 @@ export function nodeClient(nodeNum) {
         // answer once its location record could be read
         'boot:appUnconfirmed',
         'boot:appConfirmed',
-        // an app boot kept whose location record lapsed before this node announced it
-        'boot:keptAppLapsed',
         'boot:removalPastDeadline',
-        // this node's address, learned and lost
-        'ownAddress:known',
-        'ownAddress:lost',
         // what an announcement names, and the installed apps it leaves out
         'app:snapshot',
-        'confirmation:changed',
         'daemon:polled',
         'daemon:blockNotifications',
         'daemon:heightMode',
@@ -242,7 +239,6 @@ export function nodeClient(nodeNum) {
         'firewall:defaultsWritten',
         'fileops:recovered',
         'locations:moved',
-        'messageCapability:changed',
         'networkstate:updated',
         'networkstate:deferred',
         'orchestrator:started',
@@ -307,6 +303,14 @@ export function nodeClient(nodeNum) {
         // a suite asserting on it would pass on the tampering enforcer's verdict
         // just as happily.
         'peerSetStability:dos',
+        // an announcement cycle that could not be heard; the apps removed as this
+        // node's own location records of them lapsed
+        'app:announcementUnheard', 'apps:ownLocationsLapsed',
+        // Every gate's edges (utils/asyncGate): opened, closed, closed for its
+        // grace (`network`: the network lost), and that grace forgotten.
+        ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
+          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver']
+          .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected
         // by two observers answering as other nodes, and clear again once one
@@ -358,6 +362,7 @@ export function nodeClient(nodeNum) {
         'upnpd:desiredSent',
         'collision:judged',
         'network:originatorNotListed',
+        'gossip:moveRefused',
         'syncthing:namesVisible',
         'syncthing:localChangesReverted',
         'syncthing:localChangesKept',
@@ -472,16 +477,18 @@ export function nodeClient(nodeNum) {
         // pass over an app CHANGING - excluded becoming a candidate, or the
         // reverse. That happens rarely, which is what makes it an event.
         'spawner:candidacy',
+        ...RENAMED_EVENTS.map((row) => row.name),
       ]) {
         eventSource.addEventListener(name, (e) => {
+          const data = JSON.parse(e.data);
           const entry = {
-            event: e.type,
-            data: JSON.parse(e.data),
+            event: currentName(e.type, data),
+            data,
             id: parseInt(e.lastEventId, 10) || 0,
           };
           eventBuffer.push(entry);
-          emitter.emit(e.type, entry);
-          subscribers.emit(e.type, entry);
+          emitter.emit(entry.event, entry);
+          subscribers.emit(entry.event, entry);
         });
       }
     });
@@ -662,6 +669,8 @@ export function nodeClient(nodeNum) {
     getExplorerHeight: () => get('/explorer/scannedheight'),
     isExplorerSynced: () => get('/explorer/issynced'),
     getFluxInfo: () => get('/flux/info'),
+    // Whether the node is fit to serve, as FluxBench asks it.
+    getHealth: () => get('/flux/health'),
     // What /flux/dosstate answers, read now rather than from the route's cache.
     getDOSState: async () => ({ status: 'success', data: await getTestState('dos') }),
     // The node list as this node holds it now, each entry as the daemon lists it.

@@ -9,7 +9,7 @@ import {
   startTicker, advanceBlock, setNodeStatus, clearAllNodeStatus,
 } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForOrchestratorState, waitForPeerThreshold, waitForAppInstalled,
   waitForPeerSetDos, waitForPeerSetDosReleased, assertNoEvent, waitFor,
 } from '../framework/wait.js';
@@ -63,7 +63,7 @@ function releaseKnobs(windowMinutes) {
 async function bootAndPeerFleet(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {
@@ -262,13 +262,13 @@ describe('Losing confirmation tears the peer set down and is not counted against
     for (let round = 0; round < DIP_THRESHOLD; round += 1) {
       const anchor = node.getLastEventId();
       await setNodeStatus(nodeIp, 'EXPIRED');
-      await node.waitForEvent('confirmation:changed', (d) => d.confirmed === false, 60000, { afterId: anchor });
+      await node.waitForEvent('confirmed:lost', () => true, 60000, { afterId: anchor });
       const fall = await node.waitForEvent('peers:belowThreshold', () => true, 60000, { afterId: anchor });
       seen.push(fall.data.deliberate);
 
       const backAnchor = node.getLastEventId();
       await clearAllNodeStatus();
-      await node.waitForEvent('confirmation:changed', (d) => d.confirmed === true, 60000, { afterId: backAnchor });
+      await node.waitForEvent('confirmed:back', () => true, 60000, { afterId: backAnchor });
       // Anchored for the same reason as restorePeerSet: this fleet has crossed
       // the threshold before, so the unanchored wait is satisfied by history.
       await waitForPeerThreshold(node, 120000, { afterId: backAnchor });
@@ -474,7 +474,7 @@ describe('An expired node is released, and its start is a new node', function ()
 
     const backAnchor = node.getLastEventId();
     await clearAllNodeStatus();
-    await node.waitForEvent('confirmation:changed', (d) => d.confirmed === true, 60000, { afterId: backAnchor });
+    await node.waitForEvent('confirmed:back', () => true, 60000, { afterId: backAnchor });
     await restorePeerSet(env);
 
     // One collapse short of the threshold: with the old tally kept it is the third.

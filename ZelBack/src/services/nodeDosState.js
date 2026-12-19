@@ -1,5 +1,6 @@
 const log = require('../lib/log');
 const fluxEventBus = require('./utils/fluxEventBus');
+const { AsyncGate } = require('./utils/asyncGate');
 
 // This node's DOS state: whether it is fit to serve the network. Every check that
 // can take the node out of service writes here, and every reader asks here.
@@ -14,7 +15,7 @@ const fluxEventBus = require('./utils/fluxEventBus');
 //     the score says until their owner releases them.
 //
 // Every write goes through this module, so the moment the node enters or leaves
-// DOS is seen here, once, and told to the onNodeDos / onNodeDosCleared listeners.
+// DOS is seen here, once, and closes or opens `clearOfDos`.
 
 let dosState = 0;
 let dosMessage = null;
@@ -56,10 +57,10 @@ const STICKY_DOS_STATE = 100;
 const DOS_LIMIT = 100;
 
 const stickyHeldListeners = new Set();
-const enteredListeners = new Set();
-const clearedListeners = new Set();
 const changedListeners = new Set();
-let wasNodeDos = false;
+// The node is not in DOS. Closed with the DOS message when a write takes it in,
+// opened when one takes it out.
+const clearOfDos = new AsyncGate('clearOfDos', { open: true });
 
 /**
  * Calls each listener with `args`. A listener that throws is logged and the
@@ -142,17 +143,14 @@ function getDosData() {
 fluxEventBus.snapshot('dos', getDosData);
 
 /**
- * Runs after every write: publishes the state a reader now sees, and tells the
- * listeners when the write took the node into DOS or out of it.
+ * Runs after every write: publishes the state a reader now sees, and closes or
+ * opens `clearOfDos` when the write took the node into DOS or out of it.
  */
 function changed() {
   fluxEventBus.publish('dos:changed', getDosData());
   notify(changedListeners, 'changed');
-  const nowNodeDos = isNodeDos();
-  if (nowNodeDos === wasNodeDos) return;
-  wasNodeDos = nowNodeDos;
-  if (nowNodeDos) notify(enteredListeners, 'entered', getDosMessage());
-  else notify(clearedListeners, 'cleared');
+  if (isNodeDos()) clearOfDos.close(getDosMessage());
+  else clearOfDos.open('DOS cleared');
 }
 
 /**
@@ -164,27 +162,6 @@ function changed() {
 function onDosChanged(listener) {
   changedListeners.add(listener);
   return () => { changedListeners.delete(listener); };
-}
-
-/**
- * Calls `listener` with the reason each time the node enters DOS. Not called
- * again while it stays there; called again once it has left and re-enters.
- * @param {function(string|null): void} listener
- * @returns {function(): void} Stops the calls.
- */
-function onNodeDos(listener) {
-  enteredListeners.add(listener);
-  return () => { enteredListeners.delete(listener); };
-}
-
-/**
- * Calls `listener` each time the node leaves DOS.
- * @param {function(): void} listener
- * @returns {function(): void} Stops the calls.
- */
-function onNodeDosCleared(listener) {
-  clearedListeners.add(listener);
-  return () => { clearedListeners.delete(listener); };
 }
 
 /**
@@ -342,8 +319,7 @@ module.exports = {
   isScoreDos,
   isStickyDosHeldBy,
   onDosChanged,
-  onNodeDos,
-  onNodeDosCleared,
+  clearOfDos,
   onStickyDos,
   setDos,
   setDosMessage,

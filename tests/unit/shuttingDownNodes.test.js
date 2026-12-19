@@ -2,7 +2,7 @@ const { expect } = require('chai');
 const config = require('config');
 const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
-const { SIGTERM_EXPIRY_MS } = require('../../ZelBack/src/services/utils/appConstants');
+const { ABSENCE_GRACE_MS } = require('../../ZelBack/src/services/utils/appConstants');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 describe('registryManager.shuttingDownNodes', () => {
@@ -43,7 +43,7 @@ describe('registryManager.shuttingDownNodes', () => {
   });
 
   it('does not name a node whose sigterm is older than the sigterm window', async () => {
-    await sigterm(ips[2], Date.now() - SIGTERM_EXPIRY_MS - 60 * 1000);
+    await sigterm(ips[2], Date.now() - ABSENCE_GRACE_MS - 60 * 1000);
 
     expect(await registryManager.shuttingDownNodes()).to.not.include(ips[2]);
   });

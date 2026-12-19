@@ -85,7 +85,7 @@ describe('a node out of service stops an install and removes its app', function 
     this.timeout(INSTALLED_MS + REMOVED_MS + 60000);
     const mark = client().getLastEventId();
     await setNodeStatus(client().ip, 'EXPIRED');
-    await client().waitForEvent('confirmation:changed', (d) => d.confirmed === false, 60000, { afterId: mark });
+    await client().waitForEvent('confirmed:lost', () => true, 60000, { afterId: mark });
 
     await waitForAppRemoved(client(), running, REMOVED_MS, { afterId: mark });
     await client().waitForEvent('app:operationPreempted', (d) => d.appName === installing && d.operation === 'install' && d.by === 'removal', REMOVED_MS, { afterId: mark });

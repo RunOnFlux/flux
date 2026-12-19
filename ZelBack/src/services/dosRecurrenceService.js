@@ -219,10 +219,10 @@ async function start() {
   // out of service, so it is never one either.
   holdBy(record);
   stopListening = [
-    nodeDosState.onNodeDos(() => {
-      if (outOnFailure()) onEntered();
+    nodeDosState.clearOfDos.onChange((clear) => {
+      if (clear) onCleared();
+      else if (outOnFailure()) onEntered();
     }),
-    nodeDosState.onNodeDosCleared(() => { onCleared(); }),
     rule.watch((error) => log.error(`dosRecurrence - ${error.message}`)),
   ];
   if (record.awaitingExit && !nodeDosState.isNodeDos()) await onCleared();

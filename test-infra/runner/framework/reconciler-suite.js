@@ -19,7 +19,7 @@ import {
 import { authenticate } from '../auth.js';
 import { fluxTeamKey } from './keys.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed, waitForAppInstalled, waitFor,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed, waitForAppInstalled, waitFor,
   waitForInstallSettled,
   waitForFolderTakenOn, waitForBootSettled,
 } from './wait.js';
@@ -304,7 +304,7 @@ export async function bootAndPeer(env, { minOutbound, minInbound } = {}) {
   const nodes = env.clients.filter(Boolean);
   for (const client of nodes) await waitForDaemonReady(client);
   await Promise.all(nodes.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of nodes) {

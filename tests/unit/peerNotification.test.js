@@ -30,6 +30,7 @@ describe('peerNotification tests', () => {
   let listUpdated;
   let ownMoveChanged;
   let announceKeptRemovalsStub;
+  let canSendMessagesStub;
 
   // One stub map, so a test that needs a different interval, expiry or cycle
   // length states only that difference instead of restating sixty lines.
@@ -68,7 +69,7 @@ describe('peerNotification tests', () => {
     '../fluxNetworkHelper': {
       waitForLocalSocketAddress: waitForLocalSocketAddressStub,
       getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
-      onOwnMoveUnderwayChange: (listener) => { ownMoveChanged = listener; },
+      addressSettled: { onChange: (listener) => { ownMoveChanged = (underway) => listener(!underway); } },
     },
     '../geolocationService': {
       isStaticIP: sinon.stub().returns(true),
@@ -101,7 +102,7 @@ describe('peerNotification tests', () => {
     '../appMonitoring/appReconciler': {
       enqueueAll: enqueueAllStub,
     },
-    '../appLifecycle/bootKeptApps': { announced: announcedStub },
+    '../appLifecycle/ownLocationLapse': { announced: announcedStub },
     '../appQuery/appQueryService': {
       installedApps: opts.installedApps ?? installedAppsStub,
       decryptEnterpriseApps: sinon.stub().callsFake(async (apps) => ({ readable: apps, unreadable: [], inPlace: apps })),
@@ -118,8 +119,8 @@ describe('peerNotification tests', () => {
       RUNNING_EXPIRY_MS: opts.runningExpiryMs ?? 7500 * 1000,
     },
     '../nodeConfirmationService': {
-      canSendMessages: sinon.stub().returns(true),
-      onMessageCapabilityChange: (listener) => { capabilityChanged = listener; },
+      canSendMessages: canSendMessagesStub,
+      heard: { onChange: (listener) => { capabilityChanged = listener; } },
     },
     '../networkStateService': { onUpdated: (listener) => { listUpdated = listener; } },
     '../utils/globalState': {
@@ -153,6 +154,7 @@ describe('peerNotification tests', () => {
     storeAppRunningMessageStub = sinon.stub().resolves();
     storeAppStateEventStub = sinon.stub().resolves();
     announceKeptRemovalsStub = sinon.stub().resolves();
+    canSendMessagesStub = sinon.stub().returns(true);
     signBroadcastStub = sinon.stub().resolves({ serialised: 'serialised', message: 'signed' });
     sendToAllStub = sinon.stub().resolves();
     nodeSignerStub = sinon.stub().resolves({ pubKey: '04', sign: () => 'sig' });
@@ -507,14 +509,32 @@ describe('peerNotification tests', () => {
       expect(message.apps.map((a) => a.name)).to.deep.equal(['app1']);
     });
 
-    it('ends the wait of each app boot kept that the announcement it sent named', async () => {
+    it('renews the lapse of each app the announcement it sent named, from the announcement', async () => {
       await peerNotification.checkAndNotifyPeersOfRunningApps();
 
-      sinon.assert.calledOnceWithExactly(announcedStub, ['app1']);
+      const [message] = storeAppRunningMessageStub.firstCall.args;
+      sinon.assert.calledOnceWithExactly(announcedStub, message.broadcastedAt, ['app1']);
       expect(announcedStub.calledAfter(sendToAllStub)).to.be.true;
     });
 
-    it('ends no wait when it could not sign the announcement', async () => {
+    it('moves no lapse, and records nothing, when this node cannot be heard', async () => {
+      canSendMessagesStub.returns(false);
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.notCalled(storeAppRunningMessageStub);
+      sinon.assert.notCalled(announcedStub);
+    });
+
+    it('moves no lapse for an announcement its own store refuses', async () => {
+      storeAppRunningMessageStub.resolves(new Error('refused'));
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.notCalled(announcedStub);
+    });
+
+    it('renews no lapse when it could not sign the announcement', async () => {
       signBroadcastStub.resolves(null);
 
       await peerNotification.checkAndNotifyPeersOfRunningApps();
@@ -773,15 +793,13 @@ describe('peerNotification tests', () => {
       sinon.assert.calledOnce(sendToAllStub);
     });
 
-    it('announces a move on its third list update after capability returns, and once', async () => {
+    it('announces a move on its first list update after capability returns, and once', async () => {
       await started();
       ownMoveChanged(true);
       ownMoveChanged(false);
       capabilityChanged(false);
 
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
 
@@ -806,25 +824,23 @@ describe('peerNotification tests', () => {
       sinon.assert.notCalled(sendToAllStub);
 
       capabilityChanged(true);
-      listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
+      listUpdated();
+      await settle();
+      sinon.assert.calledOnce(sendToAllStub);
     });
 
     it('starts the count again when capability goes and returns', async () => {
       await started();
       ownMoveChanged(true);
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
       capabilityChanged(false);
       listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
 
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
       await settle();
       sinon.assert.notCalled(sendToAllStub);
       listUpdated();
@@ -844,8 +860,8 @@ describe('peerNotification tests', () => {
       ownMoveChanged(true);
       capabilityChanged(false);
       capabilityChanged(true);
-      listUpdated();
-      listUpdated();
+      await settle();
+      sinon.assert.notCalled(announceKeptRemovalsStub);
       listUpdated();
       await settle();
       sinon.assert.calledOnce(announceKeptRemovalsStub);

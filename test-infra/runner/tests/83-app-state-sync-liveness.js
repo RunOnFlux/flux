@@ -3,7 +3,7 @@ import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { advanceBlock } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed, waitFor,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed, waitFor,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { dbClient } from '../framework/db-client.js';
@@ -96,7 +96,7 @@ describe('a node that cannot answer a state sync declines it', function () {
 
     const clients = BOOTED.map((i) => env.clients[i]);
     for (const client of clients) await waitForDaemonReady(client);
-    await Promise.all(clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(clients.map((c) => waitForConfirmed(c, true, 30000)));
     await advanceBlock();
     for (const client of clients) {
       await waitForBlockProcessed(client, (d) => d.height > env.initialHeight, 50000);
@@ -110,7 +110,7 @@ describe('a node that cannot answer a state sync declines it', function () {
     await env.holdOutPendingNode(ANSWERER, BOOTED);
     const answerer = await env.startNode(ANSWERER);
     await waitForDaemonReady(answerer);
-    await waitForNodeStatus(answerer, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(answerer, true, 60000);
 
     // THE TESTS BELOW ALL EXAMINE ONE NODE'S ONE ATTEMPT, so its budget is held
     // from before the attempt opens until they are done: however long they take,
@@ -313,7 +313,7 @@ describe('a state sync at the production requirement completes on three distinct
     const booted = [...ANSWERERS, DECLINER];
     const clients = booted.map((i) => env.clients[i]);
     for (const client of clients) await waitForDaemonReady(client);
-    await Promise.all(clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(clients.map((c) => waitForConfirmed(c, true, 30000)));
     await advanceBlock();
     for (const client of clients) {
       await waitForBlockProcessed(client, (d) => d.height > env.initialHeight, 50000);
@@ -340,7 +340,7 @@ describe('a state sync at the production requirement completes on three distinct
 
     const client = await env.startNode(UNDER_TEST);
     await waitForDaemonReady(client);
-    await waitForNodeStatus(client, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(client, true, 60000);
     await env.startDiscovery([UNDER_TEST]);
 
     await client.waitForEvent('ephemeralSync:requested', () => true, 180000);
@@ -476,7 +476,7 @@ describe('a state sync carries a peer\'s pending registrations', function () {
 
     const receiver = await env.startNode(RECEIVER);
     await waitForDaemonReady(receiver);
-    await waitForNodeStatus(receiver, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(receiver, true, 60000);
     await env.startDiscovery([RECEIVER]);
 
     await waitFor(async () => (await dbClient(RECEIVER + 1).tempMessageCount()) >= 1, {
@@ -537,7 +537,7 @@ describe('a peer whose connection dies mid-sync has had its turn', function () {
 
     const clients = env.clients.slice(0, CUT_REAL_NODES);
     for (const client of clients) await waitForDaemonReady(client);
-    await Promise.all(clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(clients.map((c) => waitForConfirmed(c, true, 30000)));
     await advanceBlock();
     for (const client of clients) {
       await waitForBlockProcessed(client, (d) => d.height > env.initialHeight, 50000);

@@ -1,7 +1,10 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const config = require('config');
-const fetch = require('../../ZelBack/src/services/utils/announcementFetch');
+const proxyquire = require('proxyquire');
+
+// A copy of its own, so the wiring these tests give it is not the one fluxCommunication gave the module.
+const fetch = proxyquire('../../ZelBack/src/services/utils/announcementFetch', {});
 
 describe('announcementFetch tests', () => {
   const HASH = 'a'.repeat(40);
@@ -86,6 +89,24 @@ describe('announcementFetch tests', () => {
     fetch.verifyingCopy(HASH);
     fetch.rejected(HASH);
     expect(asked()).to.deep.equal(['A', 'B']);
+  });
+
+  it('asks no other announcer, and charges nobody, when the copy is refused for what it says', () => {
+    fetch.announced(HASH, 'A');
+    fetch.announced(HASH, 'B');
+    fetch.verifyingCopy(HASH);
+    fetch.settled(HASH);
+    timeout(60_000);
+    expect(asked()).to.deep.equal(['A']);
+    sinon.assert.notCalled(onMiss);
+  });
+
+  it('ends the fetch when a copy refused for what it says arrives unverified', () => {
+    fetch.announced(HASH, 'A');
+    fetch.announced(HASH, 'B');
+    fetch.settled(HASH);
+    timeout(60_000);
+    expect(asked()).to.deep.equal(['A']);
   });
 
   it('keeps an announcement that arrives while a copy verifies, and asks it when the copy fails', () => {
