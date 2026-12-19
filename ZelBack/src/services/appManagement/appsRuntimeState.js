@@ -783,8 +783,125 @@ async function remove(rawIdentifier) {
  */
 async function setVolumeImage(identifier, volumeImagePath, volumeFsUuid) {
   await setFields(identifier, {
-    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false,
+    volumeImagePath, volumeFsUuid: volumeFsUuid || null, volumeImageRemovedByFluxOs: false, volumeOwed: false, resizeOwed: null, shrinkIntent: null,
   });
+}
+
+/**
+ * Records the filesystem UUID of the smaller image a shrink is about to rename over the
+ * component's image, before the rename. Until the new image is recorded, the UUID the image
+ * file carries says which of the two it is (volumeService.resolveShrinkIntent).
+ *
+ * Rejects when the record cannot be written: the rename must not happen without it.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {string|null} fsUuid
+ */
+async function setShrinkIntent(identifier, fsUuid) {
+  await setFields(identifier, { shrinkIntent: fsUuid });
+}
+
+/**
+ * Records that a component's volume is being shrunk in place: set before it is unmounted, cleared
+ * once its filesystem is whole at the new size. A record a FluxOS restart left behind says the
+ * filesystem may be half shrunk (volumeService.ensureAppVolumeMounted checks it before mounting).
+ *
+ * Rejects when the record cannot be written: the volume must not be unmounted without it.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {boolean} shrinking
+ */
+async function setShrinkingInPlace(identifier, shrinking) {
+  await setFields(identifier, { shrinkingInPlace: shrinking });
+}
+
+/**
+ * Whether a shrink in place of the component's volume was started and not finished
+ * (setShrinkingInPlace). Rejects when the record cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<boolean>}
+ */
+async function getShrinkingInPlace(rawIdentifier) {
+  return (await getState(rawIdentifier))?.shrinkingInPlace === true;
+}
+
+// The record that an app's update is switching, kept apart from every component's under a key no
+// component identifier takes.
+const switchKey = (appName) => `switch:${appName}`;
+
+/**
+ * Records the version an app announces while its update switches: set before the update's row is
+ * written, cleared once its containers have started on the new version. Until then the node
+ * announces the version it held before.
+ *
+ * Rejects when the record cannot be written: the switch must not start without it.
+ *
+ * @param {string} appName
+ * @param {string|null} hash the version held before the switch; null once it is over
+ */
+async function setSwitchingFrom(appName, hash) {
+  await setFields(switchKey(appName), { switchingFrom: hash });
+}
+
+/**
+ * Records what this node is about to do to an app for its update, which its peers are told when
+ * they ask (updatePeers): 'switching' or 'shrinking' (in place), set before it asks them and
+ * cleared when it backs off or its containers have started again. Rejects when the record cannot
+ * be written: the node must not ask, nor go down, without it.
+ * @param {string} appName
+ * @param {('switching'|'shrinking'|null)} doing
+ */
+async function setUpdateIntent(appName, doing) {
+  await setFields(switchKey(appName), { doing });
+}
+
+/**
+ * What this node is doing to an app for its update: `doing` as setUpdateIntent recorded it, and
+ * `down` while its switch is in progress (setSwitchingFrom). Rejects when the record cannot be read.
+ * @param {string} appName
+ * @returns {Promise<{doing: (string|null), down: boolean}>}
+ */
+async function updateIntent(appName) {
+  const row = await getState(switchKey(appName));
+  return { doing: row?.doing ?? null, down: typeof row?.switchingFrom === 'string' };
+}
+
+/**
+ * Clears every intent whose switch has not begun: one a process left when it stopped while asking.
+ * Run once at start, before this node asks or answers.
+ * @returns {Promise<void>}
+ */
+async function clearIntentsNotSwitching() {
+  await dbHelper.updateInDatabase(
+    collection(),
+    appsRuntimeState,
+    { identifier: { $regex: '^switch:' }, doing: { $type: 'string' }, switchingFrom: { $not: { $type: 'string' } } },
+    { $set: { doing: null, updatedAt: Date.now() } },
+  );
+}
+
+/**
+ * The apps whose update is switching, with the version each announces meanwhile. Rejects when the
+ * records cannot be read.
+ * @returns {Promise<Map<string, string>>} app name -> version held before the switch
+ */
+async function switchesInProgress() {
+  const rows = await dbHelper.findInDatabase(collection(), appsRuntimeState, { switchingFrom: { $type: 'string' } }, { projection: { _id: 0, identifier: 1, switchingFrom: 1 } });
+  return new Map(rows
+    .filter((row) => String(row.identifier).startsWith('switch:'))
+    .map((row) => [row.identifier.slice('switch:'.length), row.switchingFrom]));
+}
+
+/**
+ * The UUID a shrink was renaming over the component's image (setShrinkIntent), or null.
+ * Rejects when the record cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<string|null>}
+ */
+async function getShrinkIntent(rawIdentifier) {
+  return (await getState(rawIdentifier))?.shrinkIntent ?? null;
 }
 
 /**
@@ -817,6 +934,40 @@ async function isVolumeOwed(rawIdentifier) {
   const identifier = canonical(rawIdentifier);
   const state = await dbHelper.findOneInDatabase(collection(), appsRuntimeState, { identifier }, { projection: { _id: 0 } });
   return state?.volumeOwed === true;
+}
+
+/**
+ * Records the size an update owes the component's volume, or null once it has it: set
+ * before the update's row is written, so a resize that fails or that a restart cuts short is
+ * made later (volumeResizes). A new volume is owed none: recording its image clears it.
+ *
+ * Rejects when the record cannot be written.
+ *
+ * @param {string} identifier Component identifier or docker app id.
+ * @param {number|null} hdd GB.
+ */
+async function setResizeOwed(identifier, hdd) {
+  await setFields(identifier, { resizeOwed: hdd });
+}
+
+/**
+ * The size owed to the component's volume (setResizeOwed), or null. Rejects when the record
+ * cannot be read.
+ *
+ * @param {string} rawIdentifier Component identifier or docker app id.
+ * @returns {Promise<number|null>}
+ */
+async function getResizeOwed(rawIdentifier) {
+  return (await getState(rawIdentifier))?.resizeOwed ?? null;
+}
+
+/**
+ * Every component whose volume is owed a size.
+ *
+ * @returns {Promise<Array<{identifier: string, resizeOwed: number}>>}
+ */
+async function resizesOwed() {
+  return dbHelper.findInDatabase(collection(), appsRuntimeState, { resizeOwed: { $gt: 0 } }, { projection: { _id: 0, identifier: 1, resizeOwed: 1 } });
 }
 
 /**
@@ -931,6 +1082,7 @@ async function prepareCollection() {
           volumeImagePath: image.volumeImagePath,
           volumeFsUuid: image.volumeFsUuid || null,
           volumeImageRemovedByFluxOs: image.volumeImageRemovedByFluxOs === true,
+          shrinkIntent: image.shrinkIntent || null,
         } : {}),
         identifier,
         // a lock anywhere is a lock: never auto-start a deliberately stopped app
@@ -940,6 +1092,8 @@ async function prepareCollection() {
         operatorStopForce: twins.some((t) => t.operatorStopForce === true),
         // a removal anywhere is FluxOS's: the absence it explains is not tampering
         removedByFluxOs: twins.some((t) => t.removedByFluxOs === true),
+        // an unfinished shrink anywhere leaves the filesystem to be checked before it is mounted
+        shrinkingInPlace: twins.some((t) => t.shrinkingInPlace === true),
         // an unfinished restore anywhere holds the component: starting it on a
         // half-replaced folder is the harm, and the owner can start it
         ...(restore ? {
@@ -1017,8 +1171,20 @@ module.exports = {
   recordStopRequested,
   stopRequestedSince,
   setVolumeImage,
+  setShrinkIntent,
+  getShrinkIntent,
+  setShrinkingInPlace,
+  getShrinkingInPlace,
+  setSwitchingFrom,
+  switchesInProgress,
+  setUpdateIntent,
+  updateIntent,
+  clearIntentsNotSwitching,
   setVolumeImageRemovedByFluxOs,
   setVolumeOwed,
+  setResizeOwed,
+  getResizeOwed,
+  resizesOwed,
   isVolumeOwed,
   getVolumeImage,
   remove,

@@ -6,16 +6,16 @@
  * In a block a node processes at the tip, the passes run before the block's own messages are
  * stored and before its height is recorded: the expiry pass in block h judges terms at h - 1, and
  * a message paid in block h is seen by the passes of later blocks. The expiry pass runs on
- * multiples of the expiry period, the reinstall pass on multiples of four times its period, and
- * a block's expiry pass runs before its reinstall pass.
+ * multiples of the expiry period.
  *
  * Alice registers two apps with a 24-block term in block R, one short of a multiple of the expiry
  * period, and each is installed on a holder of its own with a file of hers in its volume. Both
  * terms end at E = R + 24. One app is sold to Bob in block E - 2 and updated by Bob in block E.
  * The expiry pass in block E + 1 judges both at E: each installed record has lapsed, and the
- * network holds the sold one in force under Bob and the other not at all. Neither block between
- * the sale and that pass runs a reinstall pass, so the sold app's record is still Alice's when it
- * is judged. The pass's decision about each installed app is read from its counter.
+ * network holds the sold one in force under Bob and the other not at all. The sold app's holder
+ * holds its updates (reinstall:beforeUpdate) from before the sale until that pass, as a node that
+ * has not applied them yet does, so its record is still Alice's when it is judged. The pass's
+ * decision about each installed app is read from its counter.
  *
  * A node with a name installed refuses another owner's registration of it at its door, relayed or
  * requested; one that has fallen more than 500 messages behind catches up in bulk, which stores
@@ -26,8 +26,8 @@
  * more than 500 behind - the payment records of the mainnet message slice, the messages held by
  * its peers - and released, and its next sync fetches them in bulk with Bob's registration among
  * them. Its removal of Alice's install is held at removalQueue:beforeRemoval, as a node with
- * removals queued ahead of it would hold it. Its reinstall pass then finds Alice's install under a
- * name Bob registered afresh.
+ * removals queued ahead of it would hold it. Its update then finds Alice's install under a name Bob
+ * registered afresh.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -63,14 +63,15 @@ const SOLD_HOLDER = 3; // holds the app that is sold
 const TAKEN_HOLDER = 4; // holds the app whose name is registered again
 
 const CHECKPOINT = 'removalQueue:beforeRemoval';
+const BEFORE_UPDATE = 'reinstall:beforeUpdate';
 const BEFORE_HASH_SELECT = 'hashSync:beforeSelect';
 const DECISION = 'expiry:installedApp';
 const TERM = 24;
 const RENEWED_TERM = 88000;
-// explorerService: the expiry pass every 2 blocks, the reinstall pass every 4-9, both times the
-// PON speed multiplier.
+// explorerService: the expiry pass every 2 blocks times the PON speed multiplier.
 const EXPIRY_PERIOD = 2 * PON_SPEED_MULTIPLIER;
-const REINSTALL_BUDGET = 9 * PON_SPEED_MULTIPLIER + EXPIRY_PERIOD;
+// An update is applied in its holder's slot, within a few blocks of being released.
+const UPDATE_BLOCKS = 8;
 
 describe('a name past its installed term is kept for a buyer and removed for a new registrant', function () {
   let env;
@@ -182,6 +183,7 @@ describe('a name past its installed term is kept for a buyer and removed for a n
       blocks: TERM, label: 'three blocks before the terms end',
     });
     // Alice's update naming Bob, inside her term, paid in block E - 2.
+    await soldHolder.holdCheckpoint(BEFORE_UPDATE, soldName);
     const sale = await submit({ ...soldSpec, owner: bob.zelid, expire: RENEWED_TERM }, 'fluxappupdate', alice);
     await queueAppTx(sale);
     await mineFleetBlock(env, { label: 'the sale' });
@@ -203,6 +205,7 @@ describe('a name past its installed term is kept for a buyer and removed for a n
 
   afterTeardown(async function () {
     await env?.clients[TAKEN_HOLDER]?.releaseAllCheckpoints().catch(() => {});
+    await env?.clients[SOLD_HOLDER]?.releaseAllCheckpoints().catch(() => {});
     await env?.teardown();
   });
 
@@ -216,8 +219,9 @@ describe('a name past its installed term is kept for a buyer and removed for a n
 
   it('rebuilds the sold app at Bob\'s spec, with Alice\'s files', async function () {
     this.timeout(1500000);
+    await soldHolder.releaseCheckpoint(BEFORE_UPDATE, soldName);
     await driveFleetUntil(env, async () => (await installedRecord(soldHolder, soldName))?.hash === bobUpdate, {
-      blocks: REINSTALL_BUDGET, label: `the holder runs ${soldName} at Bob's update`,
+      blocks: UPDATE_BLOCKS, label: `the holder runs ${soldName} at Bob's update`,
     });
     expect(await installedRecord(soldHolder, soldName)).to.include({ owner: bob.zelid });
     expect(await contentOf(soldHolder.container, aliceFilePath(soldName))).to.equal('alice');

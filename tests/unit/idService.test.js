@@ -13,6 +13,7 @@ const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
+const messageHelper = require('../../ZelBack/src/services/messageHelper');
 const generalService = require('../../ZelBack/src/services/generalService');
 const dockerService = require('../../ZelBack/src/services/dockerService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
@@ -1096,6 +1097,54 @@ describe('idService tests', () => {
         },
       });
       sinon.assert.calledOnce(dbStub);
+    });
+  });
+
+  describe('logoutSpecificSession', () => {
+    const sessions = () => dbHelper.databaseConnection().db(config.database.local.database)
+      .collection(config.database.local.collections.loggedUsers);
+    const stored = { $in: ['z1', 'z2'] };
+    const logoutAs = async (zelid, loginPhrase) => {
+      const req = {
+        headers: { zelidauth: JSON.stringify({ zelid, loginPhrase: 'p0', signature: 'sig' }) },
+        body: { loginPhrase },
+      };
+      const res = generateResponse();
+      res.json = sinon.fake();
+      await idService.logoutSpecificSession(req, res);
+      return res;
+    };
+
+    beforeEach(async () => {
+      sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
+      await dbHelper.initiateDB();
+      await sessions().deleteMany({ zelid: stored });
+      await sessions().insertMany([{ zelid: 'z1', loginPhrase: 'p1' }, { zelid: 'z2', loginPhrase: 'p2' }]);
+    });
+
+    afterEach(async () => {
+      sinon.restore();
+      await sessions().deleteMany({ zelid: stored });
+    });
+
+    it('ends a login of the caller\'s own Flux ID', async () => {
+      const res = await logoutAs('z1', 'p1');
+
+      sinon.assert.calledOnceWithExactly(res.json, messageHelper.createSuccessMessage('Session successfully logged out'));
+      expect(await sessions().countDocuments({ loginPhrase: 'p1' })).to.equal(0);
+    });
+
+    it('leaves a login of another Flux ID, answering that it was already logged out', async () => {
+      const res = await logoutAs('z1', 'p2');
+
+      sinon.assert.calledOnceWithExactly(res.json, messageHelper.createWarningMessage('Specified user was already logged out'));
+      expect(await sessions().countDocuments({ zelid: 'z2', loginPhrase: 'p2' })).to.equal(1);
+    });
+
+    it('answers once that a session already ended was logged out', async () => {
+      const res = await logoutAs('z1', 'p9');
+
+      sinon.assert.calledOnceWithExactly(res.json, messageHelper.createWarningMessage('Specified user was already logged out'));
     });
   });
 

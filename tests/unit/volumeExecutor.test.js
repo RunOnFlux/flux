@@ -2725,6 +2725,43 @@ describe('volumeExecutor tests', () => {
       expect(dockerServiceStub.createContainer.called, 'a container was created').to.equal(false);
     });
 
+    describe('a volume held against file operations', () => {
+      const ID = 'fluxdata_app';
+
+      it('refuses one as busy, with a wait, until it is let go', () => {
+        const release = volumeExecutor.reserveVolume(ID);
+
+        let refusal;
+        try { volumeExecutor.acquireSlot(ID); } catch (error) { refusal = error; }
+        expect(refusal).to.include({ kind: 'busy' });
+        expect(refusal.message).to.match(/is being resized/);
+        expect(refusal.retryAfterMs).to.be.greaterThan(0);
+
+        release();
+        volumeExecutor.acquireSlot(ID)();
+      });
+
+      it('is not held while one runs on it', () => {
+        const ends = volumeExecutor.acquireSlot(ID);
+        expect(volumeExecutor.reserveVolume(ID)).to.equal(null);
+
+        ends();
+        volumeExecutor.reserveVolume(ID)();
+      });
+
+      it('is held once at a time', () => {
+        const release = volumeExecutor.reserveVolume(ID);
+        expect(volumeExecutor.reserveVolume(ID)).to.equal(null);
+        release();
+      });
+
+      it('leaves every other volume to its file operations', () => {
+        const release = volumeExecutor.reserveVolume(ID);
+        volumeExecutor.acquireSlot('fluxother_app')();
+        release();
+      });
+    });
+
     it('runs inside a slot the caller already holds, without taking a second', async () => {
       const vol = await openSession();
       const release = volumeExecutor.acquireSlot(vol.identifier);
@@ -2769,4 +2806,89 @@ describe('volumeExecutor tests', () => {
     });
   });
 
+  describe('copyVolume', () => {
+    const SOURCE = `${APPS_FOLDER}fluxcomp_myapp`;
+    const DESTINATION = `${APPS_FOLDER}.shrink/fluxcomp_myapp`;
+
+    it('mounts the source read-only and the destination writable, nothing else, isolated as a file operation that may keep a setgid bit', async () => {
+      await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+
+      const [options] = dockerServiceStub.createContainer.firstCall.args;
+      expect(options.HostConfig.Binds).to.deep.equal([`${SOURCE}:/s:ro`, `${DESTINATION}:/d`]);
+      expect(options.HostConfig).to.include({ ReadonlyRootfs: true, NetworkMode: 'none', AutoRemove: true });
+      expect(options.HostConfig.CapDrop).to.deep.equal(['ALL']);
+      expect(options.HostConfig.CapAdd).to.deep.equal(['CHOWN', 'FOWNER', 'DAC_OVERRIDE', 'FSETID']);
+      expect(options.HostConfig.SecurityOpt).to.deep.equal(['no-new-privileges']);
+      expect(options.Labels).to.include({ 'runonflux.role': 'fileop', 'runonflux.app': 'comp_myapp' });
+      expect(options.Image).to.equal(IMAGE_ID);
+    });
+
+    it('runs one rsync pass that keeps owners, links, ACLs, xattrs and holes and deletes what went', async () => {
+      await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+
+      const [{ Cmd }] = dockerServiceStub.createContainer.firstCall.args;
+      expect(Cmd).to.deep.equal(['rsync', '-aHAX', '--numeric-ids', '--delete', '--inplace', '--sparse', '-x', '/s/', '/d/']);
+    });
+
+    it('with checkSince, also compares the contents of every file whose inode changed since then, rounded out to whole minutes', async () => {
+      const clock = sinon.useFakeTimers({ now: 10 * 60000, toFake: ['Date'] });
+      try {
+        await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION, { checkSince: 10 * 60000 - 90000 });
+      } finally {
+        clock.restore();
+      }
+
+      const [{ Cmd }] = dockerServiceStub.createContainer.firstCall.args;
+      expect(Cmd[0]).to.equal('sh');
+      expect(Cmd[2]).to.include('rsync -aHAX --numeric-ids --delete --inplace --sparse -x /s/ /d/ || exit $?');
+      expect(Cmd[2]).to.include('find . -xdev -type f -cmin "-$1" -print0 | rsync -aHAX --numeric-ids --delete --inplace --sparse -x --checksum --from0 --files-from=- /s/ /d/');
+      expect(Cmd[2]).to.include('set -o pipefail');
+      // 90 s ago: within the last 3 minutes, a superset of what changed.
+      expect(Cmd.slice(3)).to.deep.equal(['copy', '3']);
+    });
+
+    it('answers rsync\'s exit status and output', async () => {
+      containerStub.wait = sinon.stub().resolves({ StatusCode: 24 });
+      containerOutput = 'file has vanished: "/s/tmp.log"';
+
+      const result = await volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+
+      expect(result).to.deep.equal({ exitCode: 24, output: 'file has vanished: "/s/tmp.log"' });
+    });
+
+    it('is not reaped as an orphan while it runs', async () => {
+      let finish;
+      containerStub.wait = sinon.stub().returns(new Promise((resolve) => { finish = resolve; }));
+      dockerServiceStub.dockerListContainers.resolves([{ Id: 'container-1', Labels: { 'runonflux.role': 'fileop' } }]);
+
+      const copying = volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION);
+      await settleTick();
+      await settleTick();
+      expect(await volumeExecutor.reapOrphanedContainers()).to.equal(0);
+
+      finish({ StatusCode: 0 });
+      await copying;
+      expect(await volumeExecutor.reapOrphanedContainers()).to.equal(1);
+    });
+
+    it('stops the container once the caller cancels', async () => {
+      let canceled = false;
+      containerStub.wait = stoppableFor(10000);
+
+      const copying = volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION, { isCanceled: () => canceled });
+      await settleTick();
+      canceled = true;
+      const result = await copying;
+
+      expect(containerStub.stop.called).to.equal(true);
+      expect(result.exitCode).to.equal(143);
+    });
+
+    it('removes a container that never started', async () => {
+      containerStub.start.rejects(new Error('no such image'));
+
+      await expect(volumeExecutor.copyVolume('comp_myapp', SOURCE, DESTINATION)).to.be.rejectedWith('no such image');
+      expect(containerStub.remove.calledWith({ force: true })).to.equal(true);
+    });
+  });
 });

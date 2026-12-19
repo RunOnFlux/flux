@@ -1,5 +1,7 @@
 const fs = require('fs').promises;
+const config = require('config');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const dockerService = require('../dockerService');
 const deviceHelper = require('../deviceHelper');
 const serviceHelper = require('../serviceHelper');
@@ -8,8 +10,9 @@ const { requirePlainMountSources } = require('./plainPaths');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appTamperingDetectionService = require('../appTamperingDetectionService');
 const log = require('../../lib/log');
+const fluxEventBus = require('./fluxEventBus');
 const {
-  appsFolder, appVolumesPath, legacyAppVolumesPath, APP_VOLUME_MOUNT_OPTIONS,
+  appsFolder, appVolumesPath, legacyAppVolumesPath, volumeShrinkPath, APP_VOLUME_MOUNT_OPTIONS,
 } = require('./appConstants');
 
 /**
@@ -584,6 +587,435 @@ async function useDirectIo(mountPoint) {
   return true;
 }
 
+// A volume is shrunk only when what it holds fits in the new size with this share of it left for
+// the filesystem's own blocks.
+const SHRINK_HEADROOM = 0.1;
+
+/**
+ * Whether a component's volume can take the size an update gives it and keep what it holds: a
+ * smaller one holds the data now on it, with headroom, and a larger one fits on the disk that
+ * holds its image. Asked while the component runs, before anything is taken down.
+ * @param {string} appId
+ * @param {number} sizeGib the size the update gives it
+ * @returns {Promise<{fits: boolean, refusal: (string|null)}>}
+ */
+async function checkResize(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) return { fits: false, refusal: `the volume of ${appId} could not be found` };
+  const target = sizeGib * BYTES_PER_GIB;
+  const { size } = await fs.stat(image);
+  if (target === size) return { fits: true, refusal: null };
+  if (target > size) {
+    const disk = await fs.statfs(path.dirname(image));
+    const free = disk.bavail * disk.bsize;
+    if (target - size + config.lockedSystemResources.extrahdd * BYTES_PER_GIB > free) {
+      return { fits: false, refusal: `the disk holding the volume of ${appId} has ${(free / BYTES_PER_GIB).toFixed(1)} GB free, too little to grow it to ${sizeGib} GB` };
+    }
+    return { fits: true, refusal: null };
+  }
+  const mountPoint = path.join(appsFolder, appId);
+  if (!await isPathMounted(mountPoint)) return { fits: false, refusal: `the volume of ${appId} is not mounted, so what it holds cannot be measured` };
+  const volume = await fs.statfs(mountPoint);
+  const used = (volume.blocks - volume.bfree) * volume.bsize;
+  if (used > target * (1 - SHRINK_HEADROOM)) {
+    return { fits: false, refusal: `the volume of ${appId} holds ${(used / BYTES_PER_GIB).toFixed(1)} GB, more than fits in ${sizeGib} GB` };
+  }
+  return { fits: true, refusal: null };
+}
+
+/**
+ * Whether a size would shrink a component's volume, by the size its image has now.
+ * @param {string} appId
+ * @param {number} sizeGib
+ * @returns {Promise<boolean>} False when there is no volume.
+ */
+async function wouldShrink(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) return false;
+  const { size } = await fs.stat(image);
+  return sizeGib * BYTES_PER_GIB < size;
+}
+
+const SHRINK_IMAGE_SUFFIX = '.shrink';
+
+// The docker app ids of the volumes this process is shrinking, in place or by a copy: the shrink
+// unmounts each and alone mounts it again (ensureAppVolumeMounted refuses it meanwhile).
+const reshaping = new Set();
+
+/**
+ * The smaller image a shrink copies a volume into: beside the image, so the rename that puts it
+ * in place is one atomic step on one filesystem.
+ * @param {string} volumeFile the component's image
+ * @returns {string}
+ */
+function shrinkImagePath(volumeFile) {
+  return `${volumeFile}${SHRINK_IMAGE_SUFFIX}`;
+}
+
+/**
+ * Where the smaller image is mounted while it is filled.
+ * @param {string} appId
+ * @returns {string}
+ */
+function shrinkMountPoint(appId) {
+  return path.join(volumeShrinkPath, `${appId}${SHRINK_IMAGE_SUFFIX}`);
+}
+
+/**
+ * Whether a component's volume can be shrunk by copying it into a smaller one: what it holds fits
+ * the new size with headroom, and the disk holding its image has room for that a second time
+ * (the copy holds only what is written to it).
+ * @param {string} appId
+ * @param {number} sizeGib
+ * @returns {Promise<{image: (string|null), fits: boolean, room: boolean, refusal: (string|null)}>}
+ */
+async function shrinkPlan(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) return { image: null, fits: false, room: false, refusal: `the volume of ${appId} could not be found` };
+  const mountPoint = path.join(appsFolder, appId);
+  if (!await isPathMounted(mountPoint)) {
+    return { image, fits: false, room: false, refusal: `the volume of ${appId} is not mounted, so what it holds cannot be measured` };
+  }
+  const volume = await fs.statfs(mountPoint);
+  const used = (volume.blocks - volume.bfree) * volume.bsize;
+  if (used > sizeGib * BYTES_PER_GIB * (1 - SHRINK_HEADROOM)) {
+    return {
+      image, fits: false, room: false, refusal: `the volume of ${appId} holds ${(used / BYTES_PER_GIB).toFixed(1)} GB, more than fits in ${sizeGib} GB`,
+    };
+  }
+  const disk = await fs.statfs(path.dirname(image));
+  const free = disk.bavail * disk.bsize;
+  if (used + config.lockedSystemResources.extrahdd * BYTES_PER_GIB > free) {
+    return {
+      image, fits: true, room: false, refusal: `the disk holding the volume of ${appId} has ${(free / BYTES_PER_GIB).toFixed(1)} GB free, too little for a copy of the ${(used / BYTES_PER_GIB).toFixed(1)} GB it holds`,
+    };
+  }
+  return {
+    image, fits: true, room: true, refusal: null,
+  };
+}
+
+/**
+ * Removes what a shrink by copy left: its mount, its image beside the recorded image and every
+ * place an image can be, and the mount point. Nothing under the image's own name is touched.
+ * @param {string} appId
+ * @returns {Promise<void>} Rejects when the mount cannot be taken down.
+ */
+async function removeShrinkCopy(appId) {
+  const mountPoint = shrinkMountPoint(appId);
+  if (await isPathMounted(mountPoint)) {
+    const error = await asRoot('umount', [mountPoint], { hostMountNamespace: true });
+    if (error) throw new Error(`the copy of ${appId}'s volume could not be unmounted: ${error.message}`);
+  }
+  const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
+  const recorded = await recordedVolumeImage(appId).catch(() => null);
+  if (recorded?.path) dirs.add(path.dirname(recorded.path));
+  try {
+    (await eligibleHostMounts()).forEach((mount) => dirs.add(mount.target));
+  } catch (error) {
+    log.warn(`removeShrinkCopy - findmnt failed (${error.message}), so only the appvolumes locations and the recorded image's are cleared for ${appId}`);
+  }
+  const images = [...dirs].map((dir) => shrinkImagePath(path.join(dir, `${appId}FLUXFSVOL`)));
+  const removed = await asRoot('rm', ['-f', ...images]);
+  if (removed) log.warn(`removeShrinkCopy - the copy of ${appId}'s volume could not be removed: ${removed.message}`);
+  await asRoot('rmdir', [mountPoint]);
+}
+
+/**
+ * Removes every copy a shrink left: run at start, before any shrink can be under way, since a
+ * shrink's job is held in memory. Unmounts everything under volumeshrink/, removes its empty
+ * mount points, and deletes every `<appId>FLUXFSVOL.shrink` beside the places an image can be.
+ * @returns {Promise<number>} the copies removed
+ */
+async function removeShrinkLeftovers() {
+  let removed = 0;
+  const shrinkRoot = volumeShrinkPath.replace(/\/+$/, '');
+  const mounts = await deviceHelper.listMountedFilesystems().catch(() => []);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const mount of mounts.filter((row) => String(row.target).startsWith(`${shrinkRoot}/`))) {
+    // eslint-disable-next-line no-await-in-loop
+    const error = await asRoot('umount', [mount.target], { hostMountNamespace: true });
+    if (error) log.error(`removeShrinkLeftovers - ${mount.target} could not be unmounted: ${error.message}`);
+  }
+  // The mount points, now empty; rmdir removes nothing else.
+  const mountPoints = await fs.readdir(volumeShrinkPath).catch(() => []);
+  if (mountPoints.length) await asRoot('rmdir', mountPoints.map((entry) => path.join(volumeShrinkPath, entry)));
+  const dirs = new Set([appVolumesPath, legacyAppVolumesPath]);
+  (await eligibleHostMounts().catch(() => [])).forEach((mount) => dirs.add(mount.target));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const dir of dirs) {
+    // eslint-disable-next-line no-await-in-loop
+    const entries = await fs.readdir(dir).catch(() => []);
+    const copies = entries.filter((entry) => entry.endsWith(`FLUXFSVOL${SHRINK_IMAGE_SUFFIX}`)).map((entry) => path.join(dir, entry));
+    if (copies.length) {
+      // eslint-disable-next-line no-await-in-loop
+      const error = await asRoot('rm', ['-f', ...copies]);
+      if (error) log.error(`removeShrinkLeftovers - ${copies.join(', ')} could not be removed: ${error.message}`);
+      else removed += copies.length;
+    }
+  }
+  if (removed) log.info(`removeShrinkLeftovers - removed ${removed} copies a shrink left`);
+  return removed;
+}
+
+/**
+ * Makes the smaller image a volume is copied into, beside its image, and mounts it at
+ * shrinkMountPoint. A copy left by an earlier attempt is removed first.
+ * @param {string} appId
+ * @param {string} image the component's image
+ * @param {number} sizeGib
+ * @returns {Promise<{image: string, mountPoint: string, fsUuid: string}>} the copy
+ */
+async function makeShrinkCopy(appId, image, sizeGib) {
+  await removeShrinkCopy(appId);
+  const copy = shrinkImagePath(image);
+  const mountPoint = shrinkMountPoint(appId);
+  const fsUuid = crypto.randomUUID();
+  try {
+    let error = await asRoot('fallocate', ['-l', `${sizeGib}G`, copy]);
+    if (!error) error = await asRoot('mke2fs', ['-t', 'ext4', '-q', '-F', '-U', fsUuid, copy]);
+    if (!error) error = await asRoot('mkdir', ['-p', mountPoint]);
+    if (!error) error = await asRoot('mount', ['-o', APP_VOLUME_MOUNT_OPTIONS, copy, mountPoint], { hostMountNamespace: true });
+    if (error) throw new Error(`the copy of ${appId}'s volume could not be made: ${error.message}`);
+  } catch (error) {
+    await removeShrinkCopy(appId).catch(() => {});
+    throw error;
+  }
+  await useDirectIo(mountPoint);
+  return { image: copy, mountPoint, fsUuid };
+}
+
+/**
+ * The loop devices still backed by an image, as `losetup -j` lists them.
+ * @param {string} image
+ * @returns {Promise<string[]>} Rejects when losetup cannot be asked.
+ */
+async function loopDevicesOf(image) {
+  const res = await serviceHelper.runCommand('losetup', { runAsRoot: true, params: ['-j', image], logError: false });
+  if (res.error) throw new Error(`losetup could not be asked about ${image}: ${res.error.message}`);
+  return String(res.stdout || '').split('\n').filter(Boolean);
+}
+
+/**
+ * Puts a filled copy in place of a component's volume, with nothing running on either: unmounts
+ * the copy and the volume, records the copy's UUID as the intent, renames the copy over the image,
+ * records the image, and mounts it. Before the rename a failure leaves the volume mounted again as
+ * it was; after it the image is the copy and is recorded as such.
+ * @param {string} appId
+ * @param {string} image the component's image
+ * @param {{image: string, mountPoint: string, fsUuid: string}} copy from makeShrinkCopy
+ * @returns {Promise<void>}
+ */
+async function swapInShrinkCopy(appId, image, copy) {
+  reshaping.add(appId);
+  try {
+    await swapInShrinkCopyHeld(appId, image, copy);
+  } finally {
+    reshaping.delete(appId);
+  }
+}
+
+async function swapInShrinkCopyHeld(appId, image, copy) {
+  const volumeMount = path.join(appsFolder, appId);
+  const remountVolume = async () => {
+    if (await isPathMounted(volumeMount)) return;
+    const error = await asRoot('mount', ['-o', APP_VOLUME_MOUNT_OPTIONS, image, volumeMount], { hostMountNamespace: true });
+    if (error) log.error(`swapInShrinkCopy - the volume of ${appId} could not be mounted again: ${error.message}`);
+    else await useDirectIo(volumeMount);
+  };
+
+  await asRoot('sync', []);
+  let error = await asRoot('umount', [copy.mountPoint], { hostMountNamespace: true });
+  if (error) throw new Error(`the copy of ${appId}'s volume could not be unmounted: ${error.message}`);
+  error = await asRoot('umount', [volumeMount], { hostMountNamespace: true });
+  if (error) throw new Error(`the volume of ${appId} could not be unmounted: ${error.message}`);
+  // Something still holding the old filesystem (a container that mounts it and was not taken
+  // down) would keep writing to it after the copy replaced it.
+  const holders = await loopDevicesOf(image).catch((failure) => [failure.message]);
+  if (holders.length) {
+    await remountVolume();
+    throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
+  }
+
+  try {
+    await appsRuntimeState.setShrinkIntent(appId, copy.fsUuid);
+  } catch (failure) {
+    await remountVolume();
+    throw failure;
+  }
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_BEFORE_RENAME, appId);
+  error = await asRoot('mv', ['-f', copy.image, image]);
+  if (error) {
+    await appsRuntimeState.setShrinkIntent(appId, null).catch(() => {});
+    await remountVolume();
+    throw new Error(`the copy of ${appId}'s volume could not be put in its place: ${error.message}`);
+  }
+  await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_BEFORE_RECORD, appId);
+  await appsRuntimeState.setVolumeImage(appId, image, copy.fsUuid);
+  await asRoot('rmdir', [copy.mountPoint]);
+  await remountVolume();
+  if (!await isPathMounted(volumeMount)) throw new Error(`the shrunk volume of ${appId} could not be mounted`);
+}
+
+/**
+ * Settles a shrink that stopped between recording its intent and recording the new image: the
+ * UUID the image file carries says whether the copy was renamed over it. Anything else is left for
+ * the mount's own check to refuse.
+ * @param {string} appId
+ * @returns {Promise<void>}
+ */
+async function resolveShrinkIntent(appId) {
+  const intent = await appsRuntimeState.getShrinkIntent(appId);
+  if (!intent) return;
+  const recorded = await recordedVolumeImage(appId);
+  if (!recorded?.path) return;
+  const carried = await imageFsUuid(recorded.path);
+  if (carried === intent) {
+    await appsRuntimeState.setVolumeImage(appId, recorded.path, intent);
+    log.info(`resolveShrinkIntent - ${appId}'s shrunk image was in place; recorded`);
+  } else if (carried && carried === recorded.fsUuid) {
+    await appsRuntimeState.setShrinkIntent(appId, null);
+    log.info(`resolveShrinkIntent - ${appId}'s shrink stopped before its copy was put in place`);
+  }
+}
+
+async function asRoot(command, params, options = {}) {
+  const res = await serviceHelper.runCommand(command, { runAsRoot: true, params, logError: false, ...options });
+  return res.error;
+}
+
+/**
+ * Brings a component's volume to the size an update gives it, keeping what it holds. The component
+ * is stopped. A volume grows mounted; one that shrinks is unmounted, checked and shrunk, and mounted
+ * again whether or not it shrank. An unmount leaves the filesystem in use in every container that has
+ * it mounted, so before a volume shrinks its caller takes down each component that mounts it and
+ * holds it against file operations (volumeExecutor.reserveVolume).
+ * @param {string} appId
+ * @param {number} sizeGib
+ * @returns {Promise<('unchanged'|'grown'|'shrunk')>} Rejects when the volume cannot be brought to
+ *   the size; it then holds what it held, at its old size.
+ */
+async function resizeVolume(appId, sizeGib) {
+  const { path: image } = await getVolumeFilePath(appId);
+  if (!image) throw new Error(`the volume of ${appId} could not be found`);
+  const target = sizeGib * BYTES_PER_GIB;
+  const { size } = await fs.stat(image);
+  const mountPoint = path.join(appsFolder, appId);
+
+  // An image already at the size can hold a filesystem that is not, from a resize cut short.
+  if (target >= size) {
+    let error = await asRoot('fallocate', ['-l', `${sizeGib}G`, image]);
+    if (error) throw new Error(`the volume of ${appId} could not be extended: ${error.message}`);
+    const loop = await mountedLoopDevice(mountPoint);
+    if (loop) {
+      error = await asRoot('losetup', ['-c', `/dev/${loop}`]);
+      if (!error) error = await asRoot('resize2fs', [`/dev/${loop}`], { hostMountNamespace: true });
+    } else {
+      error = await asRoot('e2fsck', ['-f', '-p', image]);
+      if (error && error.code === 1) error = null;
+      if (!error) error = await asRoot('resize2fs', [image]);
+    }
+    if (error) throw new Error(`the filesystem of ${appId} could not be grown: ${error.message}`);
+    if (target === size) return 'unchanged';
+    log.info(`resizeVolume - ${appId} grown to ${sizeGib} GB`);
+    return 'grown';
+  }
+
+  await appsRuntimeState.setShrinkingInPlace(appId, true);
+  reshaping.add(appId);
+  try {
+    await shrinkInPlace(appId, image, mountPoint, sizeGib);
+  } finally {
+    reshaping.delete(appId);
+  }
+  log.info(`resizeVolume - ${appId} shrunk to ${sizeGib} GB`);
+  return 'shrunk';
+}
+
+/**
+ * Shrinks a volume's filesystem and image with the volume unmounted, recorded as shrinking in
+ * place (appsRuntimeState.setShrinkingInPlace). The record is cleared and the volume mounted again
+ * once the filesystem is whole: shrunk, untouched, or checked clean after a resize2fs that failed.
+ * One that does not check clean keeps the record and stays unmounted, for the check before its
+ * next mount.
+ * @param {string} appId
+ * @param {string} image
+ * @param {string} mountPoint
+ * @param {number} sizeGib
+ * @returns {Promise<void>}
+ */
+async function shrinkInPlace(appId, image, mountPoint, sizeGib) {
+  const wasMounted = await isPathMounted(mountPoint);
+  if (wasMounted) {
+    const error = await asRoot('umount', [mountPoint], { hostMountNamespace: true });
+    if (error) {
+      await appsRuntimeState.setShrinkingInPlace(appId, false);
+      throw new Error(`the volume of ${appId} could not be unmounted to shrink it: ${error.message}`);
+    }
+  }
+  let whole = true;
+  try {
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.SHRINK_IN_PLACE, appId);
+    // A filesystem something still holds (a container mounting it) is not shrunk under it.
+    const holders = await loopDevicesOf(image).catch((failure) => [failure.message]);
+    if (holders.length) throw new Error(`the volume of ${appId} is still in use after it was unmounted: ${holders.join('; ')}`);
+    let error = await asRoot('e2fsck', ['-f', '-p', image]);
+    if (error && error.code === 1) error = null;
+    if (error) throw new Error(`the filesystem of ${appId} could not be checked: ${error.message}`);
+    whole = false;
+    error = await asRoot('resize2fs', [image, `${sizeGib}G`]);
+    if (error) throw new Error(`the filesystem of ${appId} does not shrink to ${sizeGib} GB: ${error.message}`);
+    whole = true;
+    error = await asRoot('truncate', ['-s', `${sizeGib}G`, image]);
+    if (error) throw new Error(`the volume of ${appId} could not be truncated to ${sizeGib} GB: ${error.message}`);
+  } finally {
+    if (!whole) {
+      // resize2fs refuses most shrinks before it changes anything; one it stopped part way leaves a
+      // filesystem the check does not pass.
+      let error = await asRoot('e2fsck', ['-f', '-p', image]);
+      if (error && error.code === 1) error = null;
+      whole = !error;
+    }
+    if (whole) {
+      await appsRuntimeState.setShrinkingInPlace(appId, false).catch((failure) => {
+        log.error(`resizeVolume - the end of the shrink of ${appId} could not be recorded, so it is checked before its next mount: ${failure.message}`);
+      });
+      if (wasMounted) {
+        const error = await asRoot('mount', ['-o', APP_VOLUME_MOUNT_OPTIONS, image, mountPoint], { hostMountNamespace: true });
+        if (error) log.error(`resizeVolume - the volume of ${appId} could not be mounted again: ${error.message}`);
+        else await useDirectIo(mountPoint);
+      }
+    } else {
+      log.error(`resizeVolume - the filesystem of ${appId} may be part shrunk; it is checked before it is mounted again`);
+    }
+  }
+}
+
+/**
+ * Settles a shrink in place that a FluxOS restart cut short (appsRuntimeState.setShrinkingInPlace):
+ * the filesystem is checked and repaired before anything mounts it. A resize2fs or e2fsck still
+ * running on the image is waited for.
+ * @param {string} appId
+ * @param {string} image
+ * @returns {Promise<string|null>} null once the filesystem is whole, otherwise why it is not mounted
+ */
+async function settleCutShrink(appId, image) {
+  const escaped = image.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const running = await serviceHelper.runCommand('pgrep', { params: ['-f', `(resize2fs|e2fsck) .*${escaped}`], logError: false });
+  if (!running.error) return 'volume_reshaping';
+  if (running.error.code !== 1) return 'volume_reshaping';
+  let error = await asRoot('e2fsck', ['-f', '-p', image]);
+  if (error && error.code === 1) error = null;
+  if (error) {
+    log.error(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, does not check clean: ${error.message}`);
+    return 'volume_check_failed';
+  }
+  await appsRuntimeState.setShrinkingInPlace(appId, false);
+  log.info(`ensureAppVolumeMounted - the filesystem of ${appId}, left by a shrink cut short, checked clean`);
+  fluxEventBus.publish('volume:checkedAfterShrink', { identifier: appId });
+  return null;
+}
+
 /**
  * Locates the backing FLUXFSVOL image for an app component deterministically,
  * without consulting the crontab (whose entries can silently vanish - relying
@@ -801,7 +1233,8 @@ function stagedContentsPath(volumeFile) {
 
 /**
  * Deletes what an unfinished build of a component's volume left, on every disk
- * a volume can be built on. Nothing under the image's own name is touched.
+ * a volume can be built on, and any copy a shrink left. Nothing under the
+ * image's own name is touched.
  * @param {string} appId Docker app id.
  * @returns {Promise<void>}
  */
@@ -816,6 +1249,9 @@ async function removeUnfinishedVolume(appId) {
   const paths = volumeFiles.flatMap((volumeFile) => [unfinishedImagePath(volumeFile), stagedContentsPath(volumeFile)]);
   const removed = await serviceHelper.runCommand('rm', { runAsRoot: true, params: ['-rf', ...paths], logError: false });
   if (removed.error) log.warn(`removeUnfinishedVolume - ${appId}'s unfinished volume could not be removed: ${removed.error.message}`);
+  await removeShrinkCopy(appId).catch((error) => {
+    log.warn(`removeUnfinishedVolume - ${appId}'s shrink copy could not be removed: ${error.message}`);
+  });
 }
 
 /**
@@ -842,6 +1278,10 @@ async function volumeOwed(appId) {
 async function ensureAppVolumeMounted(identifier) {
   const appId = dockerService.getAppIdentifier(identifier);
   const mountPoint = path.join(appsFolder, appId);
+
+  await resolveShrinkIntent(appId).catch((error) => {
+    log.warn(`ensureAppVolumeMounted - a shrink of ${appId} could not be settled (${error.message})`);
+  });
 
   if (await isPathMounted(mountPoint)) {
     // The stamp is checked when THIS node mounts the volume, below. One already
@@ -889,6 +1329,8 @@ async function ensureAppVolumeMounted(identifier) {
     return { mounted: true, alreadyMounted: true };
   }
 
+  if (reshaping.has(appId)) return { mounted: false, reason: 'volume_reshaping' };
+
   const discovered = await getVolumeFilePath(appId);
   if (!discovered.path) {
     if (!discovered.conclusive) return { mounted: false, reason: discovered.blocked };
@@ -911,6 +1353,18 @@ async function ensureAppVolumeMounted(identifier) {
   if (!discovered.recordSettled && (!discovered.recorded || discovered.recorded.path !== volumeFile)) {
     log.warn(`ensureAppVolumeMounted - ${volumeFile} was found for ${appId} while ${discovered.blocked}, so it is not adopted`);
     return { mounted: false, reason: discovered.blocked };
+  }
+
+  let shrinkCut;
+  try {
+    shrinkCut = await appsRuntimeState.getShrinkingInPlace(appId);
+  } catch (error) {
+    log.warn(`ensureAppVolumeMounted - whether a shrink of ${appId} was cut short could not be read (${error.message})`);
+    return { mounted: false, reason: 'record_unreadable' };
+  }
+  if (shrinkCut) {
+    const unsettled = await settleCutShrink(appId, volumeFile);
+    if (unsettled) return { mounted: false, reason: unsettled };
   }
 
   // A disk the kernel remounted read-only after an I/O error still holds the
@@ -1272,6 +1726,16 @@ module.exports = {
   ensureMountPathsExist,
   isPathMounted,
   getVolumeFilePath,
+  checkResize,
+  resizeVolume,
+  wouldShrink,
+  shrinkPlan,
+  makeShrinkCopy,
+  swapInShrinkCopy,
+  removeShrinkCopy,
+  removeShrinkLeftovers,
+  resolveShrinkIntent,
+  shrinkMountPoint,
   imageFsType,
   imageFsUuid,
   mountedImagePath,

@@ -454,14 +454,52 @@ async function dataCenterShortfall(appSpecs) {
 }
 
 /**
+ * Whether an app's `nodes` list names this node.
+ */
+const PinState = Object.freeze({
+  // The specification names no nodes.
+  UNPINNED: 'unpinned',
+  NAMED: 'named',
+  // Not named by the identifiers this node could read, and one of them could not be read.
+  UNKNOWN: 'unknown',
+  ELSEWHERE: 'elsewhere',
+});
+
+/**
+ * Whether an app's `nodes` list names this node. An entry names a node by socket
+ * address or by collateral outpoint, so a match stands on either identifier, and
+ * "not named" needs both.
+ * @param {object} appSpecs App specifications.
+ * @returns {Promise<string>} A PinState.
+ */
+async function pinState(appSpecs) {
+  const pinned = Array.isArray(appSpecs.nodes) ? appSpecs.nodes : [];
+  if (!pinned.length) return PinState.UNPINNED;
+  const collateral = await generalService.obtainNodeCollateralInformation().catch(() => null);
+  const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress().catch(() => null);
+  const outpoint = collateralOutpoint(collateral);
+  if (nodesNameThisNode(pinned, localSocketAddr, outpoint)) return PinState.NAMED;
+  return localSocketAddr && outpoint ? PinState.ELSEWHERE : PinState.UNKNOWN;
+}
+
+/**
  * Why this node is not the kind of node an app's specification asks for, or null
- * when it is or cannot tell: a static IP where the node sees it is behind NAT, or
- * a data centre where the published table classes the node as residential
- * (dataCenterShortfall). An unknown or conflicting answer is not a shortfall.
- * @param {object} appSpecs App specifications, decrypted.
+ * when it is or cannot tell: an enterprise app where the node does not run
+ * ArcaneOS, a `nodes` list that names other nodes, a static IP where the node sees
+ * it is behind NAT, or a data centre where the published table classes the node as
+ * residential (dataCenterShortfall). An unknown or conflicting answer is not a
+ * shortfall.
+ * @param {object} appSpecs App specifications. An enterprise one is read without
+ *   decrypting it where the node does not run ArcaneOS.
  * @returns {Promise<string|null>}
  */
 async function nodeKindShortfall(appSpecs) {
+  if (appSpecs.version >= 8 && appSpecs.enterprise && !process.env.FLUXOS_PATH) {
+    return 'it is an enterprise app and this node does not run ArcaneOS';
+  }
+  if (await pinState(appSpecs) === PinState.ELSEWHERE) {
+    return 'its specification names other nodes';
+  }
   if (appSpecs.version >= 7 && appSpecs.staticip
     && geolocationService.getStaticIpState() === geolocationService.STATIC_IP_STATE.DYNAMIC) {
     return 'it requires a static IP address and this node is behind NAT';
@@ -622,6 +660,8 @@ module.exports = {
   hwShortfall,
   dataCenterShortfall,
   nodeKindShortfall,
+  pinState,
+  PinState,
   checkAppHWRequirements,
   admitApp,
   checkAppCpuBurstHeadroom,

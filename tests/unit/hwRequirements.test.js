@@ -241,6 +241,71 @@ describe('hwRequirements tests', () => {
     it('names nothing for a data centre below version 8, where it is not read', async () => {
       expect(await withNode({ classification: 'RESIDENTIAL' }).nodeKindShortfall({ ...dataCenterApp, version: 7 })).to.equal(null);
     });
+
+    describe('an enterprise app', () => {
+      const enterpriseApp = { name: 'testapp', version: 8, enterprise: 'sealed' };
+      let arcanePath;
+      beforeEach(() => { arcanePath = process.env.FLUXOS_PATH; });
+      afterEach(() => {
+        if (arcanePath === undefined) delete process.env.FLUXOS_PATH; else process.env.FLUXOS_PATH = arcanePath;
+      });
+
+      it('names a node not running ArcaneOS', async () => {
+        delete process.env.FLUXOS_PATH;
+        expect(await withNode().nodeKindShortfall(enterpriseApp)).to.equal('it is an enterprise app and this node does not run ArcaneOS');
+      });
+
+      it('names nothing on ArcaneOS', async () => {
+        process.env.FLUXOS_PATH = '/usr/local/fluxos';
+        expect(await withNode().nodeKindShortfall(enterpriseApp)).to.equal(null);
+      });
+    });
+
+    describe('a nodes list', () => {
+      const OWN = '203.0.113.10:16127';
+      const OUTPOINT = `${'aa'.repeat(32)}:0`;
+      const atNode = ({ address = OWN, collateral = { txhash: 'aa'.repeat(32), txindex: 0 } } = {}) => proxyquire('../../ZelBack/src/services/appRequirements/hwRequirements', {
+        '../geolocationService': {
+          STATIC_IP_STATE: { STATIC: 'STATIC', DYNAMIC: 'DYNAMIC', UNKNOWN: 'UNKNOWN' },
+          getStaticIpState: sinon.stub().returns('STATIC'),
+          getNetworkClassification: sinon.stub().resolves(null),
+        },
+        '../generalService': {
+          obtainNodeCollateralInformation: collateral instanceof Error ? sinon.stub().rejects(collateral) : sinon.stub().resolves(collateral),
+        },
+        '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves(address) },
+        '../../lib/log': logStub,
+      });
+      const pinnedTo = (nodes) => ({ name: 'testapp', version: 8, nodes });
+
+      it('names a list that names other nodes', async () => {
+        expect(await atNode().nodeKindShortfall(pinnedTo(['198.51.100.7:16127']))).to.equal('its specification names other nodes');
+        expect(await atNode().pinState(pinnedTo(['198.51.100.7:16127']))).to.equal('elsewhere');
+      });
+
+      it('names nothing for a list naming this node by address or by collateral', async () => {
+        expect(await atNode().nodeKindShortfall(pinnedTo([OWN]))).to.equal(null);
+        expect(await atNode().nodeKindShortfall(pinnedTo([OUTPOINT]))).to.equal(null);
+        expect(await atNode().pinState(pinnedTo([OUTPOINT]))).to.equal('named');
+      });
+
+      it('names nothing for an empty list', async () => {
+        expect(await atNode().nodeKindShortfall(pinnedTo([]))).to.equal(null);
+        expect(await atNode().pinState(pinnedTo([]))).to.equal('unpinned');
+      });
+
+      it('names nothing while this node cannot read one of its identifiers', async () => {
+        const noCollateral = atNode({ collateral: new Error('daemon unreachable') });
+        expect(await noCollateral.nodeKindShortfall(pinnedTo(['198.51.100.7:16127']))).to.equal(null);
+        expect(await noCollateral.pinState(pinnedTo(['198.51.100.7:16127']))).to.equal('unknown');
+        const noAddress = atNode({ address: null });
+        expect(await noAddress.pinState(pinnedTo(['198.51.100.7:16127']))).to.equal('unknown');
+      });
+
+      it('a match stands on the identifier that made it while the other cannot be read', async () => {
+        expect(await atNode({ collateral: new Error('daemon unreachable') }).pinState(pinnedTo([OWN]))).to.equal('named');
+      });
+    });
   });
 
   describe('appGeolocationVerdict, for a node the table cannot place', () => {

@@ -2357,6 +2357,26 @@ describe('appInstaller tests', () => {
       });
     });
 
+    it('tells of an app it installed once the install no longer holds it, and of none it did not install', async () => {
+      const held = [];
+      const onInstalled = sinon.stub().callsFake((name) => held.push(operationRegistry.isHeld(name)));
+      const installer = buildSucceedingInstaller();
+      installer.setOnInstalled(onInstalled);
+      const response = () => ({ write: sinon.stub(), end: sinon.stub() });
+
+      expect(await installer.registerAppLocally(appSpec, false, response())).to.equal(InstallOutcome.INSTALLED);
+      sinon.assert.calledOnceWithExactly(onInstalled, appSpec.name);
+      expect(held).to.deep.equal([false]);
+
+      const token = operationRegistry.acquire(appSpec.name, 'backup', 'test');
+      try {
+        expect(await installer.registerAppLocally(appSpec, false, response(), false, { wait: false })).to.equal(InstallOutcome.BUSY);
+      } finally {
+        operationRegistry.release(appSpec.name, token);
+      }
+      sinon.assert.calledOnce(onInstalled);
+    });
+
     it('runs the post-install broadcast only after releasing its port claims', async () => {
       // The announcement runs for as long as a broadcast cycle takes, and another
       // install waits on a port this install claims, so the claims are released
@@ -2383,6 +2403,7 @@ describe('appInstaller tests', () => {
     let appInstallerPorts;
     let firewallStub;
     let upnpStub;
+    let upnpdStub;
     let reconcilerStub;
     let logStub;
 
@@ -2393,9 +2414,11 @@ describe('appInstaller tests', () => {
         allowAppPorts: sinon.stub().resolves({ failed: [], locked: false }),
       };
       upnpStub = { isUPNP: sinon.stub().returns(true) };
+      upnpdStub = { whenUpnpKnown: sinon.stub().resolves() };
       reconcilerStub = { want: sinon.stub().resolves(MAPPED), declare: sinon.stub().resolves() };
       logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
       appInstallerPorts = proxyquire('../../ZelBack/src/services/appLifecycle/appInstaller', {
+        '../upnpd': upnpdStub,
         './appTestRun': testRunStub(),
         '../appManagement/appPlacements': appPlacementsStub,
         '../fluxNetworkHelper': firewallStub,
@@ -2407,6 +2430,20 @@ describe('appInstaller tests', () => {
 
     afterEach(() => {
       sinon.restore();
+    });
+
+    it('maps nothing until the node knows whether it maps its ports through UPnP', async () => {
+      let known;
+      upnpdStub.whenUpnpKnown.returns(new Promise((resolve) => { known = resolve; }));
+
+      const setup = appInstallerPorts.setupApplicationPorts({ ports: [31000] }, 'myapp', false, null);
+      await new Promise((resolve) => { setImmediate(resolve); });
+
+      sinon.assert.notCalled(upnpStub.isUPNP);
+      sinon.assert.notCalled(reconcilerStub.want);
+      known();
+      await setup;
+      expect(reconcilerStub.want.calledWith(31000, 'Flux_App_myapp')).to.be.true;
     });
 
     it('maps app ports on the router and opens them in the host firewall', async () => {
