@@ -33,7 +33,6 @@ const { getNonGComponentIdentifiers, parseContainerName, appLocationLapsesAt } =
 const { untilSucceeds, BOOT_STEP_RETRY_MS } = require('../utils/untilSucceeds');
 const bootDeadline = require('../utils/bootDeadline');
 const ownLocationLapse = require('./ownLocationLapse');
-const { peerManager } = require('../utils/peerState');
 
 /**
  * Get all installed apps from local database
@@ -580,26 +579,17 @@ async function manageAppsOnBoot(bootContext) {
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.BOOT_BEFORE_SYNC_WAIT);
     const verdict = await unlessTakenOut(bootDeadline.verdict());
     if (verdict === OUT_OF_SERVICE) return decide(leaveToItsRemoval());
-    // With the app database not current by the deadline, the gate below it that is
-    // closed decides. The local database not answering: nothing is removed, the apps
-    // are stopped if it stays closed for the absence grace (databaseHealthService),
-    // and decided here once the app database is current. A node fluxd confirms that
-    // does not hold the network (the peers gate: below appSyncPeerThreshold since it
-    // last fell below appSyncDegradedThreshold, or never reached it) is cut off: it
-    // cannot sync, so what is unmet says nothing of its apps; they are left to their
-    // location records lapsing (ownLocationLapse), stopped ones not started, and
-    // decided here once peers have brought the app database. Each app is held by its
-    // record's lapse alone. A node fluxd does not confirm has no peer by design; it,
-    // and a node holding the network with an answering database, unmet by the
-    // deadline, has its apps removed.
-    const localDatabaseLost = verdict.unmet.includes(bootDeadline.LOCAL_DATABASE) || !globalState.localDatabase.ready;
-    const cutOff = nodeConfirmationService.isConfirmationStatusKnown() && nodeConfirmationService.isConfirmed()
-      && !peerManager.peers.ready;
-    const awaitingAppDatabase = verdict.appsUndecided && (localDatabaseLost || cutOff);
+    // The app database not current by the deadline is a node that cannot know which
+    // apps it should run: it removes them, whatever peers it holds, and tells the
+    // network where it can be heard. The one exception is the local database not
+    // answering: nothing is removed, the apps are stopped if it stays closed for the
+    // absence grace (databaseHealthService), and decided here once the app database
+    // is current.
+    const awaitingAppDatabase = verdict.appsUndecided
+      && (verdict.unmet.includes(bootDeadline.LOCAL_DATABASE) || !globalState.localDatabase.ready);
     if (awaitingAppDatabase) {
-      const below = localDatabaseLost ? 'localDatabase' : 'peers';
-      log.warn(`appStartupManager - Not ready by boot's deadline (${verdict.unmet.join(', ')}) with ${localDatabaseLost ? 'the local database not answering' : 'the network not held'}; nothing is removed, and the apps are decided once the app database is current`);
-      fluxEventBus.publish('boot:awaitingAppDatabase', { unmet: verdict.unmet, below });
+      log.warn(`appStartupManager - Not ready by boot's deadline (${verdict.unmet.join(', ')}) with the local database not answering; nothing is removed, and the apps are decided once the app database is current`);
+      fluxEventBus.publish('boot:awaitingAppDatabase', { unmet: verdict.unmet, below: 'localDatabase' });
       ownLocationLapse.bootDecided();
       const brought = await unlessTakenOut(Promise.all([globalState.appDatabase.wait(), nodeConfirmationService.waitForConfirmationStatus()]));
       if (brought === OUT_OF_SERVICE) return decide(leaveToItsRemoval());

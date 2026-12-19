@@ -1,23 +1,18 @@
 /*
- * A node restarted while cut off from the network leaves its apps to their lapse.
- * With no peer it cannot sync, so its app database is not ready by boot's deadline;
- * boot then removes nothing. After a FluxOS restart its apps run on; after a reboot
- * (its app containers stopped) it starts none. A peer back before the app's location
- * record lapses brings the app database and boot decides the apps as usual: running
- * on, or started. No peer by then, and the app goes as its record lapses (its last
- * announcement the network heard, plus locationTtlS), started or not.
+ * A node restarted without the network removes its apps at boot's deadline, and the
+ * network does not hear it. With no peer it cannot sync, so its app database is not
+ * ready by the deadline: it cannot know which apps it should run, and removes them,
+ * as a node holding the network whose app database is not ready does (4806). Not
+ * holding the network it cannot be heard, so its removals are not announced, and the
+ * network keeps its records of the apps there until they lapse. After a FluxOS restart
+ * the app it removes was running; after a reboot (its app containers stopped) it is
+ * removed never started.
  *
  * The node is cut off at itself (env.isolate) before each restart. A FluxOS restart
  * leaves the app's container running; a reboot is FluxOS killed and held, the app's
- * container stopped, and FluxOS started again, as 4806 does. bootDeadlineMs is 60 s
- * here, and locationTtlS 300 s, so a record outlives boot's deadline: announcements
- * go out every 144 s, and a record lapses 141 to 285 s after the node's last one. The
- * cases set the app's record, on every node, while FluxOS is held stopped: to lapse 45 s
- * past boot's deadline where the lapse is the subject, an hour on where a peer comes
- * back first.
- *
- * Holding the network (the peers gate open) with the app database still not ready, boot
- * removes the apps: 4806.
+ * container stopped, and FluxOS started again, as 4806 does. The removal cases set the
+ * app's record, on every node, while FluxOS is held stopped, to last an hour: the app
+ * goes at boot's deadline (bootDeadlineMs, 60 s here), not as its record lapses.
  *
  * A node shut down while it cannot be heard neither sends nor records its shutdown, so
  * its own location records keep their expiry and match the network's; heard, it
@@ -31,7 +26,7 @@ import { bootAndPeer, installOnNodes, installSeededOnNodes } from '../framework/
 import { buildSeedableApp } from '../framework/seed-helper.js';
 import { pushImage } from '../framework/registry-helper.js';
 import {
-  containerStartedAt, crashFluxos, getAppContainerStatus, releaseFluxos, shutdownFluxosGracefully, stopAppContainer,
+  crashFluxos, getAppContainerStatus, releaseFluxos, shutdownFluxosGracefully, stopAppContainer,
 } from '../framework/container.js';
 import { REGISTRY_REPO_HOST, getSubnetConfig } from '../framework/subnet-config.js';
 import { dbClient, extendAppLocationEverywhere } from '../framework/db-client.js';
@@ -44,26 +39,20 @@ const SUBJECT = 1;
 // test-infra/config/shared.js system.bootDeadlineMs.
 const BOOT_DEADLINE_MS = 60000;
 const LOCATION_TTL_S = 300;
-// A lapse case sets its record to lapse this long after FluxOS comes back: past boot's
-// deadline, so boot has left the app to its lapse first.
-const LAPSE_AFTER_MS = BOOT_DEADLINE_MS + 45000;
-// A case whose peer comes back before the lapse sets its record to lapse this long on.
+// A removal case sets the app's record to lapse this long on: past boot's deadline.
 const LASTS_MS = 60 * 60 * 1000;
 const NODES = 4;
 // appConstants ANNOUNCE_INTERVAL_MS for LOCATION_TTL_S.
 const ANNOUNCE_MS = Math.floor((LOCATION_TTL_S * 1000 * 0.96) / 2 / 1000) * 1000;
-// ownLocationLapse LAPSE_MARGIN_MS: the lapse acts this long before the record does.
-const LAPSE_MARGIN_MS = 15000;
 const PEERS_GONE_MS = 30000;
 
-describe('a node restarted while cut off', function () {
+describe('a node restarted without the network', function () {
   let env;
   let app;
   dumpLogsOnFailure(() => env);
   const subject = () => env.clients[SUBJECT];
   const nodeIp = subnet.nodeIp(SUBJECT + 1);
   const appName = `e2ecutboot${Date.now()}`;
-  const containerName = `fluxweb_${appName}`;
 
   const peersOf = async () => {
     const [outbound, inbound] = await Promise.all([subject().getPeers(), subject().getIncomingPeers()]);
@@ -86,7 +75,6 @@ describe('a node restarted while cut off', function () {
   const expiryOf = (row) => new Date(row?.expireAt ?? 0).getTime();
   const namesApp = (d) => (d.apps ?? []).some((a) => a.name === appName);
   const heardAnnouncing = (mark) => subject().waitForEvent('app:running', namesApp, ANNOUNCE_MS + 30000, { afterId: mark });
-  const lapsedApp = (mark, timeout) => subject().waitForEvent('apps:ownLocationsLapsed', (d) => d.names.includes(appName), timeout, { afterId: mark });
 
   // Cut off once the app's record has just been renewed, so it outlives boot's deadline.
   async function cutOff() {
@@ -103,7 +91,7 @@ describe('a node restarted while cut off', function () {
   // lapse `lapsesAfterMs` on: what its last announcement before the cut would leave,
   // without waiting out a record's whole life. With `reboot` the app's container is
   // stopped too. Resolves to when the record lapses.
-  async function cutOffLapsing({ reboot: rebooted, lapsesAfterMs = LAPSE_AFTER_MS }) {
+  async function cutOffLapsing({ reboot: rebooted, lapsesAfterMs = LASTS_MS }) {
     await untilPeered();
     const mark = subject().getLastEventId();
     await env.isolate(SUBJECT);
@@ -119,11 +107,23 @@ describe('a node restarted while cut off', function () {
     return { mark, lapsesAt };
   }
 
-  // Boot's deadline passed with no peer, and boot removed nothing (canary: it waits).
-  async function awaitingPeers(mark) {
-    const waiting = await subject().waitForEvent('boot:awaitingAppDatabase', (d) => d.below === 'peers', BOOT_DEADLINE_MS + 90000, { afterId: mark });
-    expect(waiting.data.unmet, 'what boot waits for').to.include('the app database ready');
-    expect(await installed(), 'the app is installed').to.equal(true);
+  // Boot's deadline passed with no peer: boot removed every app, and the app is gone.
+  async function removedAtDeadline(mark) {
+    const settled = await subject().waitForEvent('boot:settled', () => true, BOOT_DEADLINE_MS + 90000, { afterId: mark });
+    expect(settled.data.decision, 'what boot decided').to.equal('appsUndecided');
+    await waitFor(async () => !(await installed()), { timeout: 120000, interval: 2000, label: 'the app is removed' });
+  }
+
+  // Back in the network and fit, with the app installed and announced.
+  async function backWithTheApp() {
+    await env.rejoin(SUBJECT);
+    await untilPeered();
+    // Back in service: a node whose network is lost refuses the login an install needs.
+    await waitFor(async () => (await subject().getHealth())?.status === 'success', {
+      timeout: 120000, interval: 2000, label: '/flux/health fit again',
+    });
+    if (!(await installed())) await installSeededOnNodes(env, app, [SUBJECT]);
+    await heardAnnouncing(subject().getLastEventId());
   }
 
   before(async function () {
@@ -139,7 +139,7 @@ describe('a node restarted while cut off', function () {
       instances: 1,
       compose: [{
         name: 'web',
-        description: 'runs on a node restarted while cut off',
+        description: 'runs on a node restarted without the network',
         repotag: `${REGISTRY_REPO_HOST}/${appName}:v1`,
         ports: [],
         domains: [],
@@ -165,39 +165,7 @@ describe('a node restarted while cut off', function () {
     await env?.teardown();
   });
 
-  it('runs its app on past boot\'s deadline after a FluxOS restart, and decides it once a peer is back', async function () {
-    this.timeout(ANNOUNCE_MS + BOOT_DEADLINE_MS + 420000);
-    const startedAt = await containerStartedAt(subject().container, containerName);
-    const { mark } = await cutOffLapsing({ reboot: false, lapsesAfterMs: LASTS_MS });
-
-    await awaitingPeers(mark);
-    expect(await running(), 'the app runs past boot\'s deadline').to.equal(true);
-    const backMark = subject().getLastEventId();
-
-    await env.rejoin(SUBJECT);
-
-    const settled = await subject().waitForEvent('boot:settled', () => true, 180000, { afterId: backMark });
-    expect(settled.data.decision, 'what boot decided').to.equal('reconciled');
-    await heardAnnouncing(backMark);
-    expect(await containerStartedAt(subject().container, containerName), 'the app restarted').to.equal(startedAt);
-  });
-
-  it('starts no app after a reboot, and starts it once a peer is back', async function () {
-    this.timeout(ANNOUNCE_MS + BOOT_DEADLINE_MS + 480000);
-    const { mark } = await cutOffLapsing({ reboot: true, lapsesAfterMs: LASTS_MS });
-
-    await awaitingPeers(mark);
-    expect(await running(), 'the app started with no peer').to.equal(false);
-    const backMark = subject().getLastEventId();
-
-    await env.rejoin(SUBJECT);
-
-    const settled = await subject().waitForEvent('boot:settled', () => true, 180000, { afterId: backMark });
-    expect(settled.data.decision, 'what boot decided').to.equal('reconciled');
-    await waitFor(running, { timeout: 120000, interval: 2000, label: 'the app is started' });
-  });
-
-  it('neither sends nor records its shutdown while cut off, its records keeping their expiry', async function () {
+  it('neither sends nor records its shutdown while it cannot be heard, its records keeping their expiry', async function () {
     this.timeout(ANNOUNCE_MS + 300000);
     const { mark, lapsesAt } = await cutOff();
     const shutDownAt = Date.now();
@@ -207,57 +175,16 @@ describe('a node restarted while cut off', function () {
       expect(await ownShutdowns(shutDownAt), 'its shutdown recorded').to.deep.equal([]);
       expect(expiryOf(await ownRow()), 'its own record shortened').to.equal(lapsesAt);
     } finally {
+      await env.rejoin(SUBJECT);
       await releaseFluxos(subject().container, { readyTimeoutMs: 120000 });
     }
-    await awaitingPeers(mark);
-    await env.rejoin(SUBJECT);
-    await subject().waitForEvent('boot:settled', () => true, 180000, { afterId: mark });
-    await heardAnnouncing(subject().getLastEventId());
-  });
-
-  it('removes its running app as its record lapses after a FluxOS restart', async function () {
-    this.timeout(LAPSE_AFTER_MS + 300000);
-    const { mark, lapsesAt } = await cutOffLapsing({ reboot: false });
-
-    await awaitingPeers(mark);
-    expect(await running(), 'the app runs past boot\'s deadline').to.equal(true);
-    await lapsedApp(mark, lapsesAt - Date.now() + 60000);
-
-    expect(Date.now(), 'removed before its record lapsed').to.be.at.least(lapsesAt - LAPSE_MARGIN_MS - 3000);
-    await waitFor(async () => !(await installed()), { timeout: 120000, interval: 2000, label: 'the app is removed' });
-  });
-
-  it('removes its app unstarted as its record lapses after a reboot', async function () {
-    this.timeout(LAPSE_AFTER_MS + 480000);
-    await env.rejoin(SUBJECT);
-    await untilPeered();
-    // Back in service: a node whose network is lost refuses the login an install needs.
-    await waitFor(async () => (await subject().getHealth())?.status === 'success', {
-      timeout: 120000, interval: 2000, label: '/flux/health fit again',
-    });
-    await installSeededOnNodes(env, app, [SUBJECT]);
-    const { mark, lapsesAt } = await cutOffLapsing({ reboot: true });
-
-    await awaitingPeers(mark);
-    expect(await running(), 'the app started with no peer').to.equal(false);
-    await lapsedApp(mark, lapsesAt - Date.now() + 60000);
-
-    expect(Date.now(), 'removed before its record lapsed').to.be.at.least(lapsesAt - LAPSE_MARGIN_MS - 3000);
-    await waitFor(async () => !(await installed()), { timeout: 120000, interval: 2000, label: 'the app is removed' });
-    const actuated = subject().getEventBuffer().filter((e) => e.id > mark && e.event === 'reconciler:actuated'
-      && String(e.data?.identifier ?? '').includes(appName));
-    expect(actuated, 'the reconciler acted on the app before its removal').to.deep.equal([]);
+    const settled = await subject().waitForEvent('boot:settled', () => true, BOOT_DEADLINE_MS + 90000, { afterId: mark });
+    expect(settled.data.decision, 'what boot decided, back in the network').to.equal('reconciled');
   });
 
   it('sends and records its shutdown when heard, its records and its peers\' shortened alike', async function () {
     this.timeout(ANNOUNCE_MS + 300000);
-    await env.rejoin(SUBJECT);
-    await untilPeered();
-    await waitFor(async () => (await subject().getHealth())?.status === 'success', {
-      timeout: 120000, interval: 2000, label: '/flux/health fit again',
-    });
-    if (!(await installed())) await installSeededOnNodes(env, app, [SUBJECT]);
-    await heardAnnouncing(subject().getLastEventId());
+    await backWithTheApp();
     const lapsesAt = expiryOf(await ownRow());
     const shutDownAt = Date.now();
 
@@ -272,5 +199,30 @@ describe('a node restarted while cut off', function () {
     } finally {
       await releaseFluxos(subject().container, { readyTimeoutMs: 120000 });
     }
+  });
+
+  it('removes its running app at boot\'s deadline after a FluxOS restart, unheard', async function () {
+    this.timeout(ANNOUNCE_MS + BOOT_DEADLINE_MS + 420000);
+    await backWithTheApp();
+    const { mark } = await cutOffLapsing({ reboot: false });
+    expect(await running(), 'fixture: the app runs through the restart').to.equal(true);
+
+    await removedAtDeadline(mark);
+
+    expect(await peerRow(), 'a peer heard the removal').to.not.equal(undefined);
+  });
+
+  it('removes its app at boot\'s deadline after a reboot, never starting it, unheard', async function () {
+    this.timeout(ANNOUNCE_MS + BOOT_DEADLINE_MS + 480000);
+    await backWithTheApp();
+    const { mark } = await cutOffLapsing({ reboot: true });
+    expect(await running(), 'fixture: the app stopped by the reboot').to.equal(false);
+
+    await removedAtDeadline(mark);
+
+    expect(await peerRow(), 'a peer heard the removal').to.not.equal(undefined);
+    const started = subject().getEventBuffer().filter((e) => e.id > mark && e.event === 'reconciler:actuated'
+      && String(e.data?.identifier ?? '').includes(appName));
+    expect(started, 'the reconciler acted on the app before its removal').to.deep.equal([]);
   });
 });
