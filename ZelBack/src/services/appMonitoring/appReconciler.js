@@ -1983,14 +1983,18 @@ async function start() {
   const stopLoss = globalState.localDatabase.onEdge((edge) => {
     if (edge === Edge.LOSS_CONFIRMED) heldForDatabase = true;
   });
-  const stopCurrent = globalState.appDatabase.onChange((current) => {
-    if (!current || !heldForDatabase) return;
+  // Released once the database answers and the app database is current, in either order.
+  const releaseIfCurrent = () => {
+    if (!heldForDatabase || !globalState.localDatabase.ready || !globalState.appDatabase.ready) return;
     heldForDatabase = false;
     // eslint-disable-next-line no-use-before-define
     drainPending();
-  });
+  };
+  const stopAnswering = globalState.localDatabase.onChange(releaseIfCurrent);
+  const stopCurrent = globalState.appDatabase.onChange(releaseIfCurrent);
   stopDatabaseWatch = () => {
     stopLoss();
+    stopAnswering();
     stopCurrent();
   };
   await globalState.waitForBootContainerStateSettled();

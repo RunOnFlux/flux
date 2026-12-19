@@ -361,6 +361,7 @@ module.exports = {
     appRemovalDeadlineMs: 5 * 60 * 1000,
     locationTtlS: 7500,
     lapseMarginS: 15,
+    heldAppMessagesMaxBytes: 32 * 1024 * 1024,
     installingTtlS: 900,
     installErrorTtlS: 86400,
     tempMsgTtlS: 3600,

@@ -378,11 +378,15 @@ async function startFluxFunctions() {
       appsStoppedForDatabase = true;
       nodeStatusMonitor.stopAppsOnDisk().catch((err) => log.error(`stopping the apps on database loss: ${err.message}`));
     });
-    globalState.appDatabase.onChange((current) => {
-      if (!current || !appsStoppedForDatabase) return;
+    // Every app is reconciled once the database answers and the app database is current,
+    // in either order.
+    const reconcileIfCurrent = () => {
+      if (!appsStoppedForDatabase || !globalState.localDatabase.ready || !globalState.appDatabase.ready) return;
       appsStoppedForDatabase = false;
       appReconciler.enqueueAll('appDatabaseCurrent').catch((err) => log.error(`reconciling after database loss: ${err.message}`));
-    });
+    };
+    globalState.localDatabase.onChange(reconcileIfCurrent);
+    globalState.appDatabase.onChange(reconcileIfCurrent);
     // Hard dependencies — nothing starts until these are confirmed.
     await dbHelper.waitForMongo();
     databaseHealthService.watch(dbHelper.databaseConnection(), 'main');

@@ -6,6 +6,8 @@ const log = require('../lib/log');
 const { callerAddress } = require('./utils/apiSocket');
 const serviceHelper = require('./serviceHelper');
 const messageStore = require('./appMessaging/messageStore');
+const heldAppMessages = require('./appMessaging/heldAppMessages');
+const dbHelper = require('./dbHelper');
 const messageVerifier = require('./appMessaging/messageVerifier');
 const admissionQuorum = require('./appMessaging/admissionQuorum');
 const verificationHelper = require('./verificationHelper');
@@ -108,6 +110,8 @@ async function handleAppMessages(message, fromIP, port) {
     }
     await tempMessageHold.hold([{ message: message.data, authenticated, relay: { message, from: `${fromIP}:${port}` } }]);
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     // Not kept, so a copy from another peer has to be let through.
     announcementSeen.delete(hash(message.data));
     log.error(error);
@@ -622,6 +626,8 @@ async function handleAppRunningMessage(message, fromIP, port) {
       });
     }
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     log.error(error);
   }
 }
@@ -653,6 +659,8 @@ async function handleAppInstallingMessage(message, fromIP, port) {
       announceToPeers(message, `${fromIP}:${port}`);
     }
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     log.error(error);
   }
 }
@@ -678,6 +686,8 @@ async function handleAppInstallingErrorMessage(message, fromIP, port) {
       announceToPeers(message, `${fromIP}:${port}`);
     }
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     log.error(error);
   }
 }
@@ -1015,6 +1025,8 @@ async function handleIPChangedMessage(message, fromIP, port) {
       announceToPeers(message, `${fromIP}:${port}`);
     }
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     log.error(error);
   }
 }
@@ -1043,6 +1055,8 @@ async function handleAppRemovedMessage(message, fromIP, port) {
       announceToPeers(message, `${fromIP}:${port}`);
     }
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     log.error(error);
   }
 }
@@ -1084,6 +1098,8 @@ async function handleNodeSigtermMessage(message, fromIP, port) {
     // Rebroadcast to other peers
     announceToPeers(message, `${fromIP}:${port}`);
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     log.error(error);
   }
 }
@@ -1471,7 +1487,11 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
           // A copy that cannot settle the message lets the next one in once it is handled.
           Promise.resolve()
             .then(() => handler(msgObj, peerSocket))
-            .catch((e) => log.error(e))
+            .catch((e) => {
+              // The database did not write it: held, and handled again once it may.
+              if (dbHelper.isDatabaseError(e)) heldAppMessages.hold(msgObj, messageHash, () => handler(msgObj, peerSocket));
+              else log.error(e);
+            })
             .finally(() => { if (claimedSlot && !settles) unsettledInHand.delete(messageHash); });
         });
       }

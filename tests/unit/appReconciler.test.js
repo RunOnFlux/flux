@@ -1843,10 +1843,8 @@ describe('appReconciler tests', () => {
       expect(stubs.dockerService.dockerContainerInspect.called).to.be.true;
     });
 
-    it('holds every pass from a confirmed loss of the local database until the app database is current, then runs them', async () => {
-      stubs.globalState.waitForBootContainerStateSettled = async () => {};
-      await appReconciler.start();
-      stubs.globalState.appDatabase.open('synced');
+    // A confirmed loss of the local database, its grace run out.
+    async function loseTheDatabase() {
       const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         stubs.globalState.localDatabase.setGrace(1000);
@@ -1855,6 +1853,15 @@ describe('appReconciler tests', () => {
       } finally {
         clock.restore();
       }
+    }
+
+    it('holds every pass from a confirmed loss of the local database until the app database is current, then runs them', async () => {
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
+      stubs.globalState.appDatabaseSynced.open('synced');
+      await loseTheDatabase();
+      // the app messages held meanwhile were dropped: the app database is synced again
+      stubs.globalState.appDatabaseSynced.close('dropped');
 
       appReconciler.enqueue('www_App');
       stubs.globalState.localDatabase.open('answered');
@@ -1864,7 +1871,24 @@ describe('appReconciler tests', () => {
 
       const done = deferred();
       stubs.appInspector.startAppMonitoring = sinon.stub().callsFake(() => done.resolve());
-      stubs.globalState.appDatabase.open('synced');
+      stubs.globalState.appDatabaseSynced.open('synced');
+      await done.promise;
+      expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
+    });
+
+    it('holds every pass from a confirmed loss of the local database until it answers, the app database current throughout', async () => {
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
+      stubs.globalState.appDatabaseSynced.open('synced');
+      await loseTheDatabase();
+
+      appReconciler.enqueue('www_App');
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      expect(stubs.dockerService.dockerContainerInspect.called, 'a pass ran before the database answered').to.be.false;
+
+      const done = deferred();
+      stubs.appInspector.startAppMonitoring = sinon.stub().callsFake(() => done.resolve());
+      stubs.globalState.localDatabase.open('answered');
       await done.promise;
       expect(stubs.dockerService.appDockerStart.calledOnceWith('www_App')).to.be.true;
     });

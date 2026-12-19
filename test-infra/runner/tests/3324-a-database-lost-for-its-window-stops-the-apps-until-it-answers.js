@@ -1,7 +1,7 @@
 /*
  * A node whose local database does not answer for the absence grace (absenceGraceS)
  * stops its apps, and runs them again once the database answers and the app database
- * is synced again. The localDatabase gate closes on the first call the database does
+ * is current: synced, and holding every app message the node took. The localDatabase gate closes on the first call the database does
  * not answer, and is closed from FluxOS's start until it first answers; it opens on
  * the first command answered. Answering again within the grace, it stops nothing.
  * Restarted with the database not answering, boot removes nothing.
@@ -18,7 +18,9 @@ import { createTestEnv } from '../framework/test-env.js';
 import { bootAndPeer, seedSimpleApp } from '../framework/reconciler-suite.js';
 import { holdCommands, releaseCommands } from '../framework/mongo-control.js';
 import { crashFluxos, releaseFluxos } from '../framework/container.js';
-import { assertNoEvent, waitForUp, waitForDown } from '../framework/wait.js';
+import {
+  assertNoEvent, waitFor, waitForUp, waitForDown,
+} from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -76,6 +78,11 @@ describe('a database lost for its window stops the apps until it answers', funct
     await env?.teardown();
   });
 
+  // The app database current now: synced, and holding every app message the node took.
+  const appDatabaseCurrent = (timeout) => waitFor(async () => (await holder.getTestState('orchestrator'))?.appDatabase === true, {
+    timeout, interval: 2000, label: 'the app database is current',
+  });
+
   // The grace's confirmation is held from before the hold until the database answers,
   // so a release that takes longer than the grace still lands inside it.
   it('stops nothing when the database answers within the absence grace', async function () {
@@ -99,7 +106,7 @@ describe('a database lost for its window stops the apps until it answers', funct
     await waitForUp(holder, appName, 'the app runs');
   });
 
-  it('stops its apps once the database has not answered for the absence grace, and runs them again once the app database is synced', async function () {
+  it('stops its apps once the database has not answered for the absence grace, and runs them again once the app database is current', async function () {
     this.timeout(LOST_WITHIN_MS + LOSS_CONFIRM_MS + 300000);
     const mark = holder.getLastEventId();
 
@@ -114,8 +121,8 @@ describe('a database lost for its window stops the apps until it answers', funct
       await release();
     }
 
-    const back = await holder.waitForEvent('localDatabase:back', () => true, 60000, { afterId: mark });
-    await holder.waitForEvent('appDatabase:back', () => true, 180000, { afterId: back.id });
+    await holder.waitForEvent('localDatabase:back', () => true, 60000, { afterId: mark });
+    await appDatabaseCurrent(180000);
     await waitForUp(holder, appName, 'the app runs again', { timeout: 180000 });
   });
 
@@ -133,8 +140,8 @@ describe('a database lost for its window stops the apps until it answers', funct
       await release();
     }
 
-    const back = await holder.waitForEvent('localDatabase:back', () => true, 120000, { afterId: mark });
-    await holder.waitForEvent('appDatabase:back', () => true, 240000, { afterId: back.id });
+    await holder.waitForEvent('localDatabase:back', () => true, 120000, { afterId: mark });
+    await appDatabaseCurrent(240000);
     await waitForUp(holder, appName, 'the app runs again', { timeout: 240000 });
   });
 });

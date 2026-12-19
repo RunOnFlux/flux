@@ -7,6 +7,7 @@ const appHashSyncService = require('./appHashSyncService');
 const peerNotification = require('./peerNotification');
 const tempMessageHold = require('./tempMessageHold');
 const registryManager = require('../appDatabase/registryManager');
+const heldAppMessages = require('./heldAppMessages');
 const globalState = require('../utils/globalState');
 const peerCodec = require('../utils/peerCodec');
 const { appSyncEvents, EVENTS } = require('../utils/appSyncEvents');
@@ -167,6 +168,8 @@ class AppSyncOrchestrator {
   #peerThresholdHandler = null;
   #peersBelowHandler = null;
   #stopLocalDatabaseWatch = null;
+
+  #stopDroppedWatch = null;
   #peerConnectedHandler = null;
   #peerDisconnectedHandler = null;
   #ephemeralSyncHandler = null;
@@ -307,8 +310,9 @@ class AppSyncOrchestrator {
     this.#stopLocalDatabaseWatch?.();
     this.#stopLocalDatabaseWatch = globalState.localDatabase.onChange((answering) => {
       if (answering) this.#onLocalDatabaseBack();
-      else this.#onLocalDatabaseLost();
     });
+    this.#stopDroppedWatch?.();
+    this.#stopDroppedWatch = heldAppMessages.onDropped((why) => this.#onAppMessagesDropped(why));
     // Every join, because a peer arriving while the pool is short is what can
     // fill it. `peerThresholdReached` is a latched edge that fires once, so it
     // says nothing about a pool that has since lost a member; without this the
@@ -941,12 +945,15 @@ class AppSyncOrchestrator {
   }
 
   /**
-   * The local database stopped answering: what it holds of the app database is not
-   * current from here, and is synced again once it answers.
+   * App messages the local database did not write were dropped (heldAppMessages): the app
+   * database has lost them, and is synced again, at once while the database answers and
+   * otherwise once it does.
+   * @param {string} why
    * @returns {void}
    */
-  #onLocalDatabaseLost() {
-    this.#appDatabaseStale('Local database lost, pausing spawner until it answers and the app database is synced again', { resyncing: true });
+  #onAppMessagesDropped(why) {
+    this.#appDatabaseStale(`App messages dropped unwritten (${why}); synced again`, { resyncing: true });
+    if (globalState.localDatabase.ready) this.#onLocalDatabaseBack();
   }
 
   /**
@@ -987,7 +994,7 @@ class AppSyncOrchestrator {
       this.#setState(STATES.DEGRADED);
       this.#hashSyncComplete = false;
       this.#dbRebuilt = false;
-      globalState.appDatabase.close('not synced');
+      globalState.appDatabaseSynced.close('not synced');
       this.#resetSyncState();
       log.warn(`AppSyncOrchestrator - ${why}`);
     }
@@ -1195,10 +1202,11 @@ class AppSyncOrchestrator {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPSYNC_BEFORE_REBUILD);
       log.info('AppSyncOrchestrator - Rebuilding globalAppsInformation');
       await registryManager.reindexGlobalAppsInformation();
-      if (!globalState.appDatabase.open('synced')) {
-        this.#appDatabaseStale('Rebuilt while the local database is lost; synced again once it answers', { resyncing: true });
+      if (!globalState.localDatabase.ready) {
+        this.#appDatabaseStale('Rebuilt while the local database does not answer; synced again once it answers', { resyncing: true });
         return;
       }
+      globalState.appDatabaseSynced.open('synced');
       this.#dbRebuilt = true;
       log.info('AppSyncOrchestrator - DB ready');
     } catch (error) {
@@ -1449,6 +1457,8 @@ class AppSyncOrchestrator {
     }
     this.#stopLocalDatabaseWatch?.();
     this.#stopLocalDatabaseWatch = null;
+    this.#stopDroppedWatch?.();
+    this.#stopDroppedWatch = null;
     if (this.#peersBelowHandler) {
       this.#offPeerEvent('peersBelowThreshold', this.#peersBelowHandler);
     }

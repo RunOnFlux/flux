@@ -23,6 +23,7 @@ const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunica
 const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/daemonServiceMiscRpcs');
 const nodeConfirmationService = require('../../ZelBack/src/services/nodeConfirmationService');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
+const heldAppMessages = require('../../ZelBack/src/services/appMessaging/heldAppMessages');
 const messageVerifier = require('../../ZelBack/src/services/appMessaging/messageVerifier');
 const admissionQuorum = require('../../ZelBack/src/services/appMessaging/admissionQuorum');
 const arcaneLink = require('../../ZelBack/src/services/arcaneLink');
@@ -1878,11 +1879,13 @@ describe('fluxCommunication tests', () => {
           sinon.assert.calledOnceWithExactly(broadcastHash, objectHash(message.data), `${fromIp}:${port}`, undefined);
         });
 
-        it('does not relay a claim whose signed broadcast could not be stored', async () => {
+        it('does not relay a claim whose signed broadcast could not be stored, and gives the database\'s error to be held', async () => {
           const storeSignedStub = sinon.stub(messageStore, storeSigned).rejects(new MongoNetworkTimeoutError('connection timed out'));
 
-          await fluxCommunication[name](claim(type), fromIp, port);
+          let thrown = null;
+          await fluxCommunication[name](claim(type), fromIp, port).catch((error) => { thrown = error; });
 
+          expect(thrown).to.be.instanceOf(MongoNetworkTimeoutError);
           sinon.assert.calledOnce(storeSignedStub);
           sinon.assert.notCalled(broadcastHash);
         });
@@ -3420,6 +3423,54 @@ describe('fluxCommunication tests', () => {
 
     afterEach(() => {
       sinon.restore();
+    });
+
+    describe('a broadcast the database does not write', () => {
+      const socket = {
+        key: '1.2.3.4:16127', ip: '1.2.3.4', port: '16127', direction: 'inbound', closeCodes: {}, msgMap: new Map(), close: sinon.stub(), sendNak: sinon.stub(),
+      };
+      const removal = () => ({
+        ...envelope,
+        timestamp: Date.now(),
+        data: {
+          type: 'fluxappremoved', version: 1, ip: SENDER, appName: `app${removals += 1}`, broadcastedAt: Date.now(),
+        },
+      });
+      let holdStub;
+      let removals = 0;
+      // The handler runs off the dispatch, a few turns later.
+      const settled = async (done) => {
+        for (let turn = 0; turn < 50 && !done(); turn += 1) {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => { setImmediate(resolve); });
+        }
+      };
+
+      beforeEach(() => {
+        sinon.stub(fluxCommunicationUtils, 'verifyFluxBroadcast').resolves(fluxCommunicationUtils.VerifyResult.OK);
+        sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+        holdStub = sinon.stub(heldAppMessages, 'hold');
+      });
+
+      it('is held to be handled again', async () => {
+        messageStore.storeAppStateEvent.rejects(new MongoNetworkTimeoutError('connection timed out'));
+        const message = removal();
+
+        await peerManager.messageDispatcher(message, socket);
+        await settled(() => holdStub.called);
+
+        sinon.assert.calledOnce(holdStub);
+        expect(holdStub.firstCall.args[0]).to.equal(message);
+        expect(holdStub.firstCall.args[2]).to.be.a('function');
+      });
+
+      it('a canary: one the database writes is not held', async () => {
+        await peerManager.messageDispatcher(removal(), socket);
+        await settled(() => messageStore.storeAppStateEvent.called);
+
+        sinon.assert.calledOnce(messageStore.storeAppStateEvent);
+        sinon.assert.notCalled(holdStub);
+      });
     });
 
     describe('a signed broadcast that is not well formed', () => {
