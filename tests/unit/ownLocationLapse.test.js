@@ -208,6 +208,48 @@ describe('ownLocationLapse tests', () => {
     expect(removed()).to.deep.equal(['AppA']);
   });
 
+  it('judges a lapse again a minute after the local database answered the read of the installed apps with an error, and acts on later lapses', async () => {
+    installedApps.onFirstCall().resolves({ status: 'error', data: { message: 'unreadable' } });
+    ownLocationLapse.announced(Date.now(), ['AppA']);
+
+    await clock.tickAsync(EXPIRY_MS - MARGIN_MS);
+    sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
+    expect(globalState.departingApps.has('AppA')).to.equal(true);
+    await clock.tickAsync(ownLocationLapse.READ_RETRY_MS);
+    expect(removed()).to.deep.equal(['AppA']);
+
+    ownLocationLapse.announced(Date.now(), ['AppB']);
+    await clock.tickAsync(EXPIRY_MS - MARGIN_MS);
+    expect(removed()).to.deep.equal(['AppA', 'AppB']);
+  });
+
+  it('reads this node\'s records again a minute after a read that failed, and arms their lapses', async () => {
+    findInDatabaseStub.onFirstCall().rejects(new Error('interrupted'));
+    findInDatabaseStub.resolves([record('AppA', Date.now())]);
+    await ownLocationLapse.start();
+    sinon.assert.calledOnce(findInDatabaseStub);
+
+    await clock.tickAsync(ownLocationLapse.READ_RETRY_MS);
+    sinon.assert.calledTwice(findInDatabaseStub);
+    await clock.tickAsync(EXPIRY_MS);
+    expect(removed()).to.deep.equal(['AppA']);
+  });
+
+  it('reads this node\'s records again once the local database answers after a read it did not answer', async () => {
+    findInDatabaseStub.onFirstCall().callsFake(async () => {
+      globalState.localDatabase.close('no answer');
+      throw new Error('database gone');
+    });
+    findInDatabaseStub.resolves([record('AppA', Date.now())]);
+    await ownLocationLapse.start();
+
+    await clock.tickAsync(ownLocationLapse.READ_RETRY_MS * 2);
+    sinon.assert.calledOnce(findInDatabaseStub);
+    globalState.localDatabase.open('answered');
+    await clock.tickAsync(0);
+    sinon.assert.calledTwice(findInDatabaseStub);
+  });
+
   it('arms nothing until the local database answers', async () => {
     globalState.localDatabase.close('no answer');
     findInDatabaseStub.resolves([record('AppA', Date.now())]);
