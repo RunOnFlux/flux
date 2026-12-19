@@ -7,6 +7,7 @@ const dockerService = require('../dockerService');
 const volumeService = require('../utils/volumeService');
 const mountParser = require('../utils/mountParser');
 const globalState = require('../utils/globalState');
+const { Edge } = require('../utils/asyncGate');
 const operationRegistry = require('../utils/operationRegistry');
 const appInspector = require('../appManagement/appInspector');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
@@ -76,10 +77,15 @@ const operationDesired = new Map();
 // to know when a pass has finished, not merely that one is running.
 const inFlight = new Map(); // per-key single-flight
 const dirty = new Set(); // ids re-requested while in flight -> reconcile again
-const bootPending = new Set(); // ids enqueued before the boot gate opened
+const bootPending = new Set(); // ids enqueued while passes are held: before the boot gate opened, or for the database
 const backoffTimers = new Map(); // id -> scheduled retry timeout
 const unhandledFailures = new Map(); // id -> consecutive passes that threw
 let stopped = false; // set by stop(): nothing is enqueued or retried until start()
+// Set when the local database's loss is confirmed, and the apps are stopped for it:
+// no pass runs until the app database is current again, so nothing starts an app
+// before what the node holds of its apps is synced.
+let heldForDatabase = false;
+let stopDatabaseWatch = null;
 
 // while an install/remove/redeploy/backup/restore or a deliberate stop owns a
 // container, defer and re-check shortly (the operation also re-enqueues on
@@ -1453,13 +1459,14 @@ function runReconcile(identifier) {
 /**
  * Schedule a reconcile of one component. Coalesces: if a reconcile for the
  * same identifier is in flight, it re-runs once when that finishes. Held until
- * the boot gate opens so nothing actuates before daemon/DB are ready. Does
+ * the boot gate opens so nothing actuates before daemon/DB are ready, and from a
+ * confirmed loss of the local database until the app database is current. Does
  * nothing once the reconciler is stopped.
  */
 function enqueue(rawIdentifier) {
   if (stopped) return null;
   const identifier = canonical(rawIdentifier);
-  if (!globalState.bootContainerStateSettled) {
+  if (!globalState.bootContainerStateSettled || heldForDatabase) {
     bootPending.add(identifier);
     return null;
   }
@@ -1973,8 +1980,30 @@ async function start() {
   started = true;
   stopped = false;
   operationRegistry.setBeforeRun(passesActingOn);
+  const stopLoss = globalState.localDatabase.onEdge((edge) => {
+    if (edge === Edge.LOSS_CONFIRMED) heldForDatabase = true;
+  });
+  const stopCurrent = globalState.appDatabase.onChange((current) => {
+    if (!current || !heldForDatabase) return;
+    heldForDatabase = false;
+    // eslint-disable-next-line no-use-before-define
+    drainPending();
+  });
+  stopDatabaseWatch = () => {
+    stopLoss();
+    stopCurrent();
+  };
   await globalState.waitForBootContainerStateSettled();
   // drain everything enqueued during boot now that daemon/DB are ready
+  drainPending();
+}
+
+/**
+ * Runs every pass held, unless passes are still held.
+ * @returns {void}
+ */
+function drainPending() {
+  if (!globalState.bootContainerStateSettled || heldForDatabase) return;
   const pending = [...bootPending];
   bootPending.clear();
   pending.forEach((id) => enqueue(id));
@@ -1994,6 +2023,9 @@ function stop() {
   inFlight.clear();
   dirty.clear();
   bootPending.clear();
+  stopDatabaseWatch?.();
+  stopDatabaseWatch = null;
+  heldForDatabase = false;
 }
 
 module.exports = {
