@@ -8885,6 +8885,7 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
   const appUninstaller = require('../../ZelBack/src/services/appLifecycle/appUninstaller');
   const evacuationSafety = require('../../ZelBack/src/services/appLifecycle/appEvacuationSafety');
   const residentialNodeDosService = require('../../ZelBack/src/services/residentialNodeDosService');
+  const teamHoldService = require('../../ZelBack/src/services/teamHoldService');
 
   const LOCAL = '1.2.3.4:16127';
   const OWN_KEY = 'key-own';
@@ -8918,6 +8919,8 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
     sinon.stub(residentialNodeDosService, 'isEvacuating').returns(false);
     sinon.stub(residentialNodeDosService, 'mayEvacuateApp').returns({ ok: true, reason: 'ready' });
     sinon.stub(residentialNodeDosService, 'noteEvacuated');
+    sinon.stub(teamHoldService, 'isHeld').returns(false);
+    sinon.stub(teamHoldService, 'mayEvacuateApp').returns({ ok: true, code: 'OWN_TURN', reason: 'ready' });
     sinon.stub(registryManager, 'signedHoldersOf').resolves(HOLDERS);
     sinon.stub(fluxNetworkHelper, 'getFluxNodePublicKey').resolves(OWN_KEY);
     sinon.stub(generalService, 'obtainNodeCollateralInformation').resolves({ txhash: `tx-${OWN_KEY}`, txindex: 0 });
@@ -8971,6 +8974,39 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
       expect(decision.giveUp).to.equal(false);
       expect(decision.reason).to.equal(advancedWorkflows.GiveUpReason.NONE);
+    });
+
+    it('names EVACUATION when the Flux team holds the node, paced by the team hold alone', async () => {
+      teamHoldService.isHeld.returns(true);
+      residentialNodeDosService.isEvacuating.returns(true);
+      residentialNodeDosService.mayEvacuateApp.returns({ ok: false, code: 'DEPARTURE_INTERVAL', reason: 'next departure in 300m' });
+
+      const decision = await advancedWorkflows.reasonToGiveUpApp(
+        { name: 'a', instances: 2 },
+        locations(LOCAL, '5.6.7.8:16127'),
+        LOCAL,
+        { turn: TURN },
+      );
+
+      expect(decision).to.include({ giveUp: true, reason: advancedWorkflows.GiveUpReason.EVACUATION });
+      sinon.assert.calledOnceWithExactly(teamHoldService.mayEvacuateApp, TURN.holders, TURN.own, 2, TURN.pass);
+      sinon.assert.notCalled(residentialNodeDosService.mayEvacuateApp);
+    });
+
+    it('answers a team-held node\'s app whose turn has not come with the team hold\'s code', async () => {
+      teamHoldService.isHeld.returns(true);
+      teamHoldService.mayEvacuateApp.returns({ ok: false, code: 'NOT_OWN_TURN', reason: 'another holder owns this turn' });
+
+      const decision = await advancedWorkflows.reasonToGiveUpApp(
+        { name: 'a', instances: 2 },
+        locations(LOCAL, '5.6.7.8:16127'),
+        LOCAL,
+        { turn: TURN },
+      );
+
+      expect(decision).to.include({
+        giveUp: false, reason: advancedWorkflows.GiveUpReason.EVACUATION, code: 'NOT_OWN_TURN',
+      });
     });
 
     it('names EVACUATION when the node is evacuating and this app\'s turn has come', async () => {
@@ -9793,6 +9829,29 @@ describe('giving up an app: one pass, two reasons, one safety gate', function ()
 
       sinon.assert.calledWith(appUninstaller.removeAppLocally, 'appone');
       sinon.assert.calledWith(residentialNodeDosService.noteEvacuated, 'appone');
+    });
+
+    it('hands back a safe app of a node the Flux team holds, without spending a residential departure', async () => {
+      teamHoldService.isHeld.returns(true);
+      registryManager.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.calledWith(appUninstaller.removeAppLocally, 'appone');
+      sinon.assert.notCalled(residentialNodeDosService.noteEvacuated);
+      sinon.assert.calledWith(teamHoldService.mayEvacuateApp, HOLDERS, OWN, 3, {
+        timeMs: GIVE_UP_PASS.time * 1000, previousTimeMs: GIVE_UP_PASS.previousTime * 1000,
+      });
+    });
+
+    it('keeps an app of a node the Flux team holds while removing it is not safe', async () => {
+      teamHoldService.isHeld.returns(true);
+      registryManager.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));
+      evacuationSafety.canSafelyRemoveApp.resolves({ safe: false, code: 'NO_SYNCED_PEER', reason: 'no connected peer holds it' });
+
+      await advancedWorkflows.checkAndRemoveApplicationInstance(GIVE_UP_PASS);
+
+      sinon.assert.notCalled(appUninstaller.removeAppLocally);
     });
 
     it('judges the evacuation turn on the signed holders, its own collateral and key, and the due blocks\' times', async () => {

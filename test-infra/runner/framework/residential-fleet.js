@@ -55,6 +55,55 @@ export const RESIDENTIAL_PACING = (() => {
   return { handbackTurnMs, residentialEvacuationIntervalMs: Math.ceil(PASS_MS / 1000) * 1000 };
 })();
 
+/**
+ * The `fluxapps` settings every fleet that hands apps back runs on: the height read,
+ * the give-up pass and the hand-back turn it is derived from.
+ */
+export const HANDBACK_FLEET_FLUXAPPS = {
+  // A HARNESS WORKAROUND, and deliberately not a fix.
+  //
+  // The node learns the chain height from a cache refreshed on this
+  // interval, and processBlock then chains through every block that
+  // arrived since. Only the LAST of such a burst is still the tip, so
+  // only that one satisfies explorerService's `confirmations < 2` gate
+  // and runs the app maintenance hung off it - including the give-up
+  // pass this suite exercises.
+  //
+  // The harness default is 5000 against a 5000ms block, which is 1:1 -
+  // and so is production, 30s blocks against a 30s poll, post-PON. The
+  // race is real on a live node: blocks periodically arrive two to a
+  // window and the earlier one skips maintenance silently. What the
+  // harness adds is PERMANENCE - a steady two-block burst pins the
+  // surviving block to one parity, and `height % 4 === 0` then never
+  // lands for an entire run, so evacuation could never be observed.
+  //
+  // It is not fixed on this lineage because it cannot be fixed cheaply:
+  // the only chain height a node holds is that same cached value, so
+  // comparing against it is the identical race with an extra step, and
+  // knowing the true tip needs a fresh RPC per block on every node. v9
+  // solves it properly - fluxd's `hashblockheight` is pushed to
+  // chainTipSource, which drives both the cached tip and the explorer
+  // scan, leaving the 30s poll as a fallback only.
+  //
+  // So: shorten the poll here so the suite can see the path at all.
+  daemonInfoIntervalMs: HEIGHT_READ_MS,
+  // A holder restarted inside a case keeps its app: the harness does not
+  // compress a restart. Turns read signed holders, departures are signed
+  // removals, and a node announces as it starts, so nothing here waits on a
+  // location row expiring.
+  ...PRODUCTION_LOCATION_EXPIRIES,
+  // The give-up pass runs every removeFluxAppsPeriod * 4 blocks, and a
+  // block costs one daemonInfoIntervalMs. A departure has to be VISIBLE
+  // to the other holders within one pass, because one pass is what
+  // separates two holders acting. Set from PASS_PERIOD_BLOCKS above.
+  removeFluxAppsPeriod: PASS_PERIOD_BLOCKS,
+  // DERIVED, never written as a literal: the turn has to hold two passes
+  // and the pass is a function of daemonInfoIntervalMs. coupled-knobs
+  // carries the derivation and test-env asserts it on every fleet boot.
+  handbackTurnMs: RESIDENTIAL_PACING.handbackTurnMs,
+  residentialEvacuationIntervalMs: RESIDENTIAL_PACING.residentialEvacuationIntervalMs,
+};
+
 /** The fleet's nodes, 1-based: every app these fleets seed is held by all of them. */
 export function fleetNodes(env) {
   return Array.from({ length: env.nodeCount }, (_, i) => i + 1);
@@ -318,6 +367,28 @@ export const VETOING = 5;
 export const SECOND_TARGET = 3;
 
 /**
+ * A fleet on the hand-back pacing and nothing else: every node in a data centre,
+ * booted to READY with the ticker running.
+ * @param {object} hookCtx The before() hook's context.
+ * @param {object} [opts]
+ * @param {number} [opts.nodes] Fleet size.
+ * @param {boolean} [opts.harnessClock] Run the fleet on the harness clock (toOwnedTurn).
+ * @param {object} [opts.nodeConfigOverrides] Per-node config, by 0-based index.
+ */
+export async function bootHandbackFleet(hookCtx, { nodes = 3, harnessClock = false, nodeConfigOverrides } = {}) {
+  const env = await createTestEnv({
+    hookCtx,
+    harnessClock,
+    nodes,
+    tickerAutostart: false,
+    nodeConfigOverrides,
+    configOverrides: { fluxapps: { ...HANDBACK_FLEET_FLUXAPPS } },
+  });
+  await bootToReady(env);
+  return env;
+}
+
+/**
  * A fleet with node 1 residential and attested, the rest in a data centre, and a
  * published table that decides all of them.
  *
@@ -355,57 +426,16 @@ export async function bootResidentialFleet(hookCtx, { nodes = 5, harnessClock = 
     },
     configOverrides: {
       fluxapps: {
+        ...HANDBACK_FLEET_FLUXAPPS,
         // Compressed the same way every other suite compresses the interval it
         // is exercising. The production values are hours; the behaviour under
         // test is the ordering, not the wall-clock.
-        // A HARNESS WORKAROUND, and deliberately not a fix.
-        //
-        // The node learns the chain height from a cache refreshed on this
-        // interval, and processBlock then chains through every block that
-        // arrived since. Only the LAST of such a burst is still the tip, so
-        // only that one satisfies explorerService's `confirmations < 2` gate
-        // and runs the app maintenance hung off it - including the give-up
-        // pass this suite exercises.
-        //
-        // The harness default is 5000 against a 5000ms block, which is 1:1 -
-        // and so is production, 30s blocks against a 30s poll, post-PON. The
-        // race is real on a live node: blocks periodically arrive two to a
-        // window and the earlier one skips maintenance silently. What the
-        // harness adds is PERMANENCE - a steady two-block burst pins the
-        // surviving block to one parity, and `height % 4 === 0` then never
-        // lands for an entire run, so evacuation could never be observed.
-        //
-        // It is not fixed on this lineage because it cannot be fixed cheaply:
-        // the only chain height a node holds is that same cached value, so
-        // comparing against it is the identical race with an extra step, and
-        // knowing the true tip needs a fresh RPC per block on every node. v9
-        // solves it properly - fluxd's `hashblockheight` is pushed to
-        // chainTipSource, which drives both the cached tip and the explorer
-        // scan, leaving the 30s poll as a fallback only.
-        //
-        // So: shorten the poll here so the suite can see the path at all.
-        daemonInfoIntervalMs: HEIGHT_READ_MS,
-        // A holder restarted inside a case keeps its app: the harness does not
-        // compress a restart. Turns read signed holders, departures are signed
-        // removals, and a node announces as it starts, so nothing here waits on a
-        // location row expiring.
-        ...PRODUCTION_LOCATION_EXPIRIES,
         residentialCheckIntervalMs: 3000,
-        // The give-up pass runs every removeFluxAppsPeriod * 4 blocks, and a
-        // block costs one daemonInfoIntervalMs. A departure has to be VISIBLE
-        // to the other holders within one pass, because one pass is what
-        // separates two holders acting. Set from PASS_PERIOD_BLOCKS above.
-        removeFluxAppsPeriod: PASS_PERIOD_BLOCKS,
         // Left LONG on purpose, and opened by the test when it is ready. A
         // short window would let evacuation start while the hold is still
         // being asserted, and the ordering - hold first, deletes nothing, and
         // only later gives an app up - is the property under test.
         residentialSettleMs: 600000,
-        // DERIVED, never written as a literal: the turn has to hold two passes
-        // and the pass is a function of daemonInfoIntervalMs. coupled-knobs
-        // carries the derivation and test-env asserts it on every fleet boot.
-        handbackTurnMs: RESIDENTIAL_PACING.handbackTurnMs,
-        residentialEvacuationIntervalMs: RESIDENTIAL_PACING.residentialEvacuationIntervalMs,
       },
     },
   });

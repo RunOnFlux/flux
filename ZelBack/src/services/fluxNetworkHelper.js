@@ -112,6 +112,7 @@ const PlacementHoldOwner = Object.freeze({
   DATABASE_SUSPECT: 'databaseSuspect',
   HOST_STALL: 'hostStall',
   DOS_RECURRENCE: 'dosRecurrence',
+  TEAM_HOLD: 'teamHold',
 });
 
 // Stops the node taking on NEW apps without declaring it unfit for the ones it
