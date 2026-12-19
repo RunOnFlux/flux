@@ -584,6 +584,11 @@ module.exports = {
     // this long before its own location record of it lapses, so none of its
     // announcements arrives after the record has lapsed elsewhere.
     lapseMarginS: 15,
+    // The app messages a node holds to write again while its database does not write
+    // them, before it drops them and syncs its app database again. A node takes about 120
+    // app messages a minute at most, about 0.8 MB over the absence grace: this is forty
+    // times that, and four times it for a network ten times the size.
+    heldAppMessagesMaxBytes: 32 * 1024 * 1024,
     // How long a node may be absent - shut down, cut off from the network, or
     // without its local database - before it and the network treat its apps as
     // gone. It bounds an announced shutdown's location records, how long a g:

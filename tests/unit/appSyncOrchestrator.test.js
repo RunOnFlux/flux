@@ -23,6 +23,7 @@ describe('AppSyncOrchestrator', () => {
   let syncMissingHashesStub;
   let getMissingHashesStub;
   let reindexStub;
+  let droppedListeners = [];
   let globalStateStub;
   let checkAndNotifyStub;
   let startBroadcastingStub;
@@ -145,6 +146,7 @@ describe('AppSyncOrchestrator', () => {
     // The real module. appDatabase stays closed - the assertions below are about the
     // orchestrator opening it - and only the boot-settled wait is spied, so a
     // test does not sit on a gate nothing here opens.
+    droppedListeners = [];
     globalStateStub = resetGlobalState();
     sinon.stub(globalStateStub, 'waitForBootContainerStateSettled').resolves();
     checkAndNotifyStub = sinon.stub().resolves();
@@ -173,6 +175,12 @@ describe('AppSyncOrchestrator', () => {
       '../dbHelper': dbHelperStub,
       './appHashSyncService': { syncMissingHashes: syncMissingHashesStub, getMissingHashes: getMissingHashesStub, resetHashSyncForUpgrade: resetHashSyncForUpgradeStub },
       './tempMessageHold': { drained: sinon.stub().resolves(), isEmpty: sinon.stub().returns(true) },
+      './heldAppMessages': {
+        onDropped: (listener) => {
+          droppedListeners.push(listener);
+          return () => droppedListeners.splice(droppedListeners.indexOf(listener), 1);
+        },
+      },
       './peerNotification': {
         checkAndNotifyPeersOfRunningApps: checkAndNotifyStub,
         startBroadcasting: startBroadcastingStub,
@@ -273,7 +281,7 @@ describe('AppSyncOrchestrator', () => {
       expect(globalStateStub.appDatabase.ready).to.be.true;
     });
 
-    it('closes the app database when the local database stops answering, and syncs it again once it answers', async () => {
+    it('keeps the app database current while the local database does not answer, nothing being lost', async () => {
       const orchestrator = makeOrchestrator();
       orchestrator.start(defaultBootContext);
       peerEmitter.emit('peerThresholdReached', 12);
@@ -283,11 +291,26 @@ describe('AppSyncOrchestrator', () => {
       const rebuilds = reindexStub.callCount;
 
       globalStateStub.localDatabase.close('no answer');
-      expect(globalStateStub.appDatabase.ready).to.be.false;
-      expect(orchestrator.state).to.equal(STATES.DEGRADED);
-
       globalStateStub.localDatabase.open('answered');
-      expect(globalStateStub.appDatabase.ready, 'current again without a sync').to.be.false;
+      await clock.tickAsync(0);
+
+      expect(globalStateStub.appDatabase.ready).to.be.true;
+      expect(orchestrator.state).to.not.equal(STATES.DEGRADED);
+      expect(reindexStub.callCount, 'the app database was rebuilt').to.equal(rebuilds);
+      await orchestrator.stop();
+    });
+
+    it('syncs the app database again once app messages the database did not write are dropped', async () => {
+      const orchestrator = makeOrchestrator();
+      orchestrator.start(defaultBootContext);
+      peerEmitter.emit('peerThresholdReached', 12);
+      blockEmitter.emit('blocksProcessed', 2555000);
+      await clock.tickAsync(0);
+      const rebuilds = reindexStub.callCount;
+
+      droppedListeners.forEach((listener) => listener('the local database is lost'));
+      expect(globalStateStub.appDatabase.ready).to.be.false;
+      expect(orchestrator.state).to.equal(STATES.RESYNCING);
       await clock.tickAsync(0);
 
       expect(reindexStub.callCount, 'the app database was not rebuilt').to.be.above(rebuilds);

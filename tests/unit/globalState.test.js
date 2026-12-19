@@ -196,16 +196,24 @@ describe('globalState tests', () => {
   });
 
   describe('appDatabase', () => {
-    it('opens only while the local database is open, and closes with it', () => {
-      globalState.localDatabase.open('test');
-      globalState.appDatabase.open('synced');
+    it('is open while it is synced and every app message taken is written', () => {
+      globalState.appDatabaseSynced.open('synced');
       expect(globalState.appDatabase.ready).to.equal(true);
 
-      globalState.localDatabase.close('not answering');
+      globalState.appMessagesWritten.close('1 app message held unwritten');
       expect(globalState.appDatabase.ready).to.equal(false);
-      globalState.localDatabase.open('answering');
-      expect(globalState.appDatabase.ready, 'opened again without a sync').to.equal(false);
-      expect(globalState.appDatabase.open('synced again')).to.equal(true);
+      expect(globalState.appDatabase.reason).to.equal('1 app message held unwritten');
+      globalState.appMessagesWritten.open('written');
+      expect(globalState.appDatabase.ready, 'current again once written, without a sync').to.equal(true);
+
+      globalState.appDatabaseSynced.close('not synced');
+      expect(globalState.appDatabase.ready).to.equal(false);
+    });
+
+    it('stays as it is while the local database does not answer', () => {
+      globalState.appDatabaseSynced.open('synced');
+      globalState.localDatabase.close('not answering');
+      expect(globalState.appDatabase.ready).to.equal(true);
     });
 
     it('resolves a wait once it opens', async () => {
