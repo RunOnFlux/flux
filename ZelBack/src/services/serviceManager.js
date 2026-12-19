@@ -578,10 +578,10 @@ async function startFluxFunctions() {
       isAboveThreshold: () => peerManager.isAboveThreshold(),
     });
 
-    // The network is lost once the node has held no peer for the absence grace.
+    // The network is lost once the node has not held it for the absence grace.
     // Only a node the chain lists at the address it holds can lose it: one listed
     // elsewhere, or not at all, has no peers by design, and its loss is forgotten.
-    peerManager.peers.setGrace(ABSENCE_GRACE_MS, { whileOpen: [nodeConfirmationService.listedHere] });
+    peerManager.network.setGrace(ABSENCE_GRACE_MS, { whileOpen: [nodeConfirmationService.listedHere] });
 
     // Whether this node's calls to other nodes reach them. Started beside the
     // peer-set watch because it draws its observer from the same network state,

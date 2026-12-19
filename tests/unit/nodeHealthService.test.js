@@ -415,7 +415,7 @@ describe('nodeHealthService tests', () => {
 
     it('refuses a node whose network is lost, as the network check, before DOS is read', async () => {
       healthyHardware();
-      sinon.stub(peerManager.peers, 'lossConfirmed').get(() => true);
+      sinon.stub(peerManager.network, 'lossConfirmed').get(() => true);
 
       const fitness = await nodeHealthService.checkNodeFitness();
 

@@ -25,7 +25,7 @@ const { isDaemonUnavailable } = require('./utils/routeGuards');
 // node's confirm. The DOS state decides fitness, so every change of it empties the cached answers.
 const HEALTH_CACHE_GROUP = 'nodeHealth';
 nodeDosState.onDosChanged(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
-peerManager.peers.onEdge(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
+peerManager.network.onEdge(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
 
 const CHECK = Object.freeze({
   OK: 'ok',
@@ -219,13 +219,13 @@ async function checkNodeFitness() {
   }
   checks.hardware = hardware.result;
 
-  // network: a node that has held no peer for the absence grace (the peers gate's
-  // confirmed loss) cannot serve, and is unfit until a peer connects. Its apps are
-  // not touched: they go only as their location records lapse.
-  if (peerManager.peers.lossConfirmed) {
+  // network: a node that has not held the network for the absence grace (the network
+  // gate's confirmed loss) cannot serve, and is unfit until it holds it again. Its
+  // apps are not touched: they go only as their location records lapse.
+  if (peerManager.network.lossConfirmed) {
     const minutes = Math.round(ABSENCE_GRACE_MS / 60000);
     return unfit('network', {
-      message: `Network lost: no peer has connected for ${minutes} minutes. Check this node's network connection.`,
+      message: `Network lost: fewer than ${config.fluxapps.appSyncDegradedThreshold} peers for ${minutes} minutes. Check this node's network connection.`,
       name: 'NETWORK',
       code: undefined,
     }, checks);

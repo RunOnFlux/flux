@@ -48,7 +48,7 @@ describe('nodeConfirmationService', () => {
     getFluxnodeBySocketAddressStub = sinon.stub();
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
     peerManager = new EventEmitter();
-    peerManager.isAboveThreshold = sinon.stub().returns(true);
+    peerManager.network = new AsyncGate(null, { open: true });
     ownMoveUnderwayStub = sinon.stub().returns(false);
     addressGate = new AsyncGate();
     settledGate = new AsyncGate(null, { open: true });
@@ -375,27 +375,25 @@ describe('nodeConfirmationService', () => {
       sinon.assert.calledOnceWithExactly(callback, true);
     });
 
-    it('a node below the peer threshold cannot be heard, however well listed', async () => {
+    it('a node that does not hold the network cannot be heard, however well listed', async () => {
       setupConfirmed();
-      peerManager.isAboveThreshold.returns(false);
+      peerManager.network.close('0 peers held, below 4');
       await service.start();
 
       expect(service.canSendMessages()).to.be.false;
     });
 
-    it('loses capability when its peers fall below the threshold, and regains it at the threshold', async () => {
+    it('loses capability when it stops holding the network, and regains it once it holds it again', async () => {
       const callback = sinon.spy();
       service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
 
-      peerManager.isAboveThreshold.returns(false);
-      peerManager.emit('peersBelowThreshold', 3, { deliberate: false });
+      peerManager.network.close('3 peers held, below 4');
       await clock.tickAsync(0);
       expect(service.canSendMessages()).to.be.false;
 
-      peerManager.isAboveThreshold.returns(true);
-      peerManager.emit('peerThresholdReached', 12);
+      peerManager.network.open('4 peers held, at least 4');
       await clock.tickAsync(0);
       expect(service.canSendMessages()).to.be.true;
 
@@ -411,7 +409,8 @@ describe('nodeConfirmationService', () => {
       ownMoveUnderwayStub.returns(true);
       ownMoveChanged(true);
       await clock.tickAsync(0);
-      peerManager.emit('peerThresholdReached', 12);
+      peerManager.network.close('3 peers held, below 4');
+      peerManager.network.open('4 peers held, at least 4');
       listUpdated();
       ownAddressChanged('5.6.7.8:16127');
       await clock.tickAsync(0);
@@ -501,7 +500,8 @@ describe('nodeConfirmationService', () => {
       await service.start();
       const reads = getLocalSocketAddressStub.callCount;
 
-      peerManager.emit('peerThresholdReached', 12);
+      peerManager.network.close('3 peers held, below 4');
+      peerManager.network.open('4 peers held, at least 4');
       listUpdated();
       await clock.tickAsync(0);
 
