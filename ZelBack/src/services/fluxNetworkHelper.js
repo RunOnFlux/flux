@@ -1055,7 +1055,8 @@ function setLocalSocketAddress(value) {
   else addressGate.close('no address');
 }
 
-fluxEventBus.snapshot('ownAddress', () => ({ address: localSocketAddress }));
+// The address held, and whether fluxd decides it (null before fluxd has said).
+fluxEventBus.snapshot('ownAddress', () => ({ address: localSocketAddress, fluxdDecides: fluxdDecidesAddress }));
 
 /**
  * @returns {string|null} The last address this node learned (ip:port), without
