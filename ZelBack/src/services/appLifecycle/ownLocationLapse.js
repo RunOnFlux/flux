@@ -1,7 +1,7 @@
 // This node's location record of each app it holds lapses at the record's expireAt: the
-// network stops counting the app here then, and the node removes it. A node cut off,
-// below its peer threshold or unlisted keeps each app exactly as long as the network
-// lists it on it, a restart included.
+// network stops counting the app here then, and the node removes it. A running node
+// that does not hold the network, or is unlisted, keeps each app exactly as long as the
+// network lists it on it.
 //
 // One lapse per app. Armed from this node's own location records once the local
 // database answers, and renewed

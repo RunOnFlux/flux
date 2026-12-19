@@ -1183,89 +1183,18 @@ describe('appStartupManager tests', () => {
       sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
     });
 
-    describe('with the network not held at boot\'s deadline: below the peer threshold, no peer included', () => {
-      let bringDb;
+    it('removes every app when its app database is not ready by boot\'s deadline, though it holds too few peers to sync', async () => {
+      peersHeld = false;
+      globalStateStub.appDatabase.wait.returns(new Promise(() => {}));
+      appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
 
-      beforeEach(() => {
-        peersHeld = false;
-        globalStateStub.appDatabase.wait.returns(new Promise((resolve) => { bringDb = resolve; }));
-        appQueryServiceStub.installedApps.resolves({ status: 'success', data: [{ name: 'app1' }] });
-        dockerServiceStub.dockerListContainers.resolves([]);
-        dbHelperStub.findInDatabase.resolves([]);
-      });
+      const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      passDeadline({ held: false, unmet: ['the app database ready'], appsUndecided: true });
 
-      it('removes nothing, hands its apps to their lapses, and reconciles them once peers have brought the app database', async () => {
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
-        await new Promise((resolve) => { setImmediate(resolve); });
-        passDeadline({ held: false, unmet: ['the app database ready'], appsUndecided: true });
-        await removalsRun();
-        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-        expect(globalStateStub.bootContainerStateSettled, 'decided without the network').to.not.equal(true);
-        sinon.assert.called(ownLocationLapseStub.bootDecided);
-
-        bringDb();
-
-        expect(await boot).to.equal('reconciled');
-        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-      });
-
-      it('removes every app once a peer has brought the app database and the node is not confirmed', async () => {
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
-        await new Promise((resolve) => { setImmediate(resolve); });
-        passDeadline({ held: false, unmet: ['the app database ready'], appsUndecided: true });
-        await removalsRun();
-        confirmationStub.isConfirmed.returns(false);
-
-        bringDb();
-
-        expect(await boot).to.equal('notConfirmed');
-        await removalsRun();
-        sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
-      });
-
-      it('removes every app at the deadline when fluxd has not confirmed it, which has no peer by design', async () => {
-        confirmationStub.isConfirmationStatusKnown.returns(false);
-        confirmationStub.isConfirmed.returns(null);
-
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
-        await new Promise((resolve) => { setImmediate(resolve); });
-        passDeadline({ held: false, unmet: ['whether the chain confirms this node', 'the app database ready'], appsUndecided: true });
-
-        expect(await boot).to.equal('appsUndecided');
-        await removalsRun();
-        sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
-      });
-
-      it('starts a stopped app whose record is valid once a peer has brought the app database, past boot\'s deadline', async () => {
-        bootDeadlineStub.at.returns(Date.now() - 1);
-        dockerServiceStub.dockerListContainers.resolves([{ Names: ['/fluxAppA'], State: 'exited' }]);
-        registryManagerStub.getApplicationGlobalSpecifications.resolves({ version: 3, containerData: '' });
-        dbHelperStub.findInDatabase.callsFake(async (database, collection, query) => (query && query.ip
-          ? [{ name: 'AppA', ip: '10.0.0.1:16127', expireAt: new Date(Date.now() + 3600000) }]
-          : [{ name: 'AppA' }]));
-
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
-        await new Promise((resolve) => { setImmediate(resolve); });
-        passDeadline({ held: false, unmet: ['the app database ready'], appsUndecided: true });
-        await removalsRun();
-        bringDb();
-
-        expect(await boot).to.equal('reconciled');
-        expect(appReconcilerStub.enqueue.calledWith('AppA'), 'the app was started').to.equal(true);
-        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-      });
-
-      it('leaves its apps to the hold\'s removal when the node is held while it waits', async () => {
-        const boot = appStartupManager.manageAppsOnBoot({ machineRebooted: false, downtimeMs: 1000, cleanShutdown: true });
-        await new Promise((resolve) => { setImmediate(resolve); });
-        passDeadline({ held: false, unmet: ['the app database ready'], appsUndecided: true });
-        await removalsRun();
-
-        nodeDosStateStub.setStickyDos('hostStall', 'the host stalled');
-
-        expect(await boot).to.equal('outOfService');
-        sinon.assert.notCalled(appUninstallerStub.removeAppLocally);
-      });
+      expect(await boot).to.equal('appsUndecided');
+      await removalsRun();
+      sinon.assert.calledWith(appUninstallerStub.removeAppLocally, 'app1');
     });
 
     it('removes every app when whether the node is confirmed is not known by boot\'s deadline, holding nothing', async () => {
