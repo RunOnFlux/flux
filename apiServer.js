@@ -32,13 +32,10 @@ const dnsLookup = require('./ZelBack/src/services/utils/dnsLookup');
 const requestHistoryStore = require('./ZelBack/src/services/utils/requestHistory');
 const globalState = require('./ZelBack/src/services/utils/globalState');
 const fluxEventBus = require('./ZelBack/src/services/utils/fluxEventBus');
-const fluxNetworkHelper = require('./ZelBack/src/services/fluxNetworkHelper');
-const fluxCommunicationMessagesSender = require('./ZelBack/src/services/fluxCommunicationMessagesSender');
 const dockerService = require('./ZelBack/src/services/dockerService');
 const syncthingService = require('./ZelBack/src/services/syncthingService');
 const syncthingFolderWrites = require('./ZelBack/src/services/appMonitoring/syncthingFolderWrites');
-const messageStore = require('./ZelBack/src/services/appMessaging/messageStore');
-const nodeConfirmationService = require('./ZelBack/src/services/nodeConfirmationService');
+const announcementWithdrawal = require('./ZelBack/src/services/appMessaging/announcementWithdrawal');
 const { AppSyncOrchestrator } = require('./ZelBack/src/services/appMessaging/appSyncOrchestrator');
 const { PM2_KILL_TIMEOUT_MS } = require('./ZelBack/src/services/fluxService');
 
@@ -438,44 +435,8 @@ async function shutDown() {
   globalState.setShutdownInProgressTrue();
 
   try {
-    const { runningAppsCache } = globalState;
-
-    // A node that cannot be heard (nodeConfirmationService) neither sends nor records
-    // its shutdown: the network cannot hear it, and its own records keep matching the
-    // network's.
-    if (runningAppsCache.size > 0 && !nodeConfirmationService.canSendMessages()) {
-      log.info('This node cannot be heard: its shutdown is neither sent nor recorded');
-    } else if (runningAppsCache.size > 0) {
-      log.info(`Node was running ${runningAppsCache.size} apps, broadcasting shutdown notification to peers...`);
-
-      const ip = await fluxNetworkHelper.getLocalSocketAddress();
-      if (ip) {
-        const sigtermMessage = {
-          type: 'fluxnodesigterm',
-          version: 1,
-          ip,
-          broadcastedAt: Date.now(),
-        };
-
-        log.info(`Broadcasting fluxnodesigterm message: ${JSON.stringify(sigtermMessage)}`);
-
-        const signedMessage = await fluxCommunicationMessagesSender.broadcastMessageToAll(sigtermMessage);
-
-        // Store sigterm event in event log and shorten location TTL to ~7 minutes.
-        // Peers apply the same when receiving the sigterm via gossip.
-        try {
-          const envelope = { version: signedMessage.version, timestamp: signedMessage.timestamp, pubKey: signedMessage.pubKey, signature: signedMessage.signature };
-          await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.SIGTERM, { message: sigtermMessage, envelope });
-          await messageStore.expireLocationsForSigterm(ip, sigtermMessage.broadcastedAt);
-          log.info('Local sigterm event stored and location records updated to expire in ~7 minutes');
-        } catch (dbError) {
-          log.warn(`Failed to update local app expiration: ${dbError.message}`);
-        }
-
-        log.info('Shutdown notification broadcasted successfully');
-      } else {
-        log.warn('Could not get IP address, skipping shutdown broadcast');
-      }
+    if (globalState.runningAppsCache.size > 0) {
+      await announcementWithdrawal.withdrawOwnAnnouncements('shutdown');
     } else {
       log.info('No running apps cached, skipping shutdown broadcast');
     }

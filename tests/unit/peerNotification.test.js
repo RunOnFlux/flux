@@ -789,6 +789,35 @@ describe('peerNotification tests', () => {
     });
   });
 
+  describe('announcing now', () => {
+    const settle = async () => {
+      for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop
+    };
+
+    afterEach(() => peerNotification.stopBroadcasting());
+
+    it('announces at once, rather than at the next cycle, while it announces', async () => {
+      peerNotification.initialize();
+      peerNotification.startBroadcasting();
+      await settle();
+      sendToAllStub.resetHistory();
+
+      peerNotification.announceNow('the apps stopped for a lost database run again');
+      await settle();
+
+      sinon.assert.calledOnce(sendToAllStub);
+    });
+
+    it('announces nothing while it does not announce', async () => {
+      peerNotification.initialize();
+
+      peerNotification.announceNow('the apps stopped for a lost database run again');
+      await settle();
+
+      sinon.assert.notCalled(sendToAllStub);
+    });
+  });
+
   describe('announcing after losing and regaining message capability', () => {
     const settle = async () => {
       for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => { setImmediate(resolve); }); // eslint-disable-line no-await-in-loop

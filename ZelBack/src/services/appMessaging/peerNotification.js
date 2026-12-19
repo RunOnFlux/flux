@@ -108,6 +108,20 @@ function startBroadcasting() {
 }
 
 /**
+ * Announce this node's apps now rather than at the next cycle, where it announces at
+ * all. A node that withdrew its announcements (announcementWithdrawal) renews them so
+ * once it runs its apps again: its records were shortened to the absence grace, and the
+ * next cycle can come after they lapse.
+ * @param {string} reason For the log.
+ * @returns {void}
+ */
+function announceNow(reason) {
+  if (!broadcasting) return;
+  log.info(`peerNotification - ${reason}, broadcasting now`);
+  checkAndNotifyPeersOfRunningApps();
+}
+
+/**
  * Stop announcing, and return once the cycle in flight has finished.
  *
  * @returns {Promise<void>}
@@ -377,4 +391,5 @@ module.exports = {
   checkAndNotifyPeersOfRunningApps,
   startBroadcasting,
   stopBroadcasting,
+  announceNow,
 };

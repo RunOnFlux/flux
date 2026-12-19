@@ -577,9 +577,13 @@ describe('nodeStatusMonitor tests', () => {
     let appDockerStop;
     let clearControllerDesired;
     let demoteForSafety;
+    let appsOnDisk;
+    let withdrawOwnAnnouncements;
 
     beforeEach(() => {
       order = [];
+      appsOnDisk = sinon.stub().resolves(['shop', 'blog']);
+      withdrawOwnAnnouncements = sinon.stub().callsFake(async () => { order.push('withdraw'); return 'sent'; });
       appDockerStop = sinon.stub().callsFake(async (name) => { order.push(`stop ${name}`); });
       clearControllerDesired = sinon.stub();
       demoteForSafety = sinon.stub().callsFake(async (id) => { order.push(`receive ${id}`); return { status: 'success' }; });
@@ -587,7 +591,7 @@ describe('nodeStatusMonitor tests', () => {
         config: { fluxapps: { appRemovalDeadlineMs: 300000 }, hostStall: { stopWindowMs: 60000 } },
         '../appLifecycle/appKill': {
           readContainers: sinon.stub().resolves([{ name: 'fluxweb_shop', app: 'shop' }, { name: 'fluxdb_shop', app: 'shop' }, { name: 'fluxblog', app: 'blog' }]),
-          appsOnDisk: sinon.stub().resolves(['shop', 'blog']),
+          appsOnDisk,
           containersOf: (app, containers) => containers.filter((container) => container.app === app).map(({ name }) => name),
         },
         '../dockerService': { appDockerStop },
@@ -601,6 +605,7 @@ describe('nodeStatusMonitor tests', () => {
         },
         './appReconciler': { clearControllerDesired },
         '../appLifecycle/primaryRole': { demoteForSafety },
+        '../appMessaging/announcementWithdrawal': { withdrawOwnAnnouncements },
         '../../lib/log': logStub,
       });
     });
@@ -614,6 +619,23 @@ describe('nodeStatusMonitor tests', () => {
       const lastStop = Math.max(...order.map((step, i) => (step.startsWith('stop') ? i : -1)));
       const firstReceive = order.findIndex((step) => step.startsWith('receive'));
       expect(firstReceive, 'a folder received before every container stopped').to.be.above(lastStop);
+      expect(withdrawOwnAnnouncements.called, 'stopping the apps on disk withdrew the announcements').to.equal(false);
+    });
+
+    it('stops every app for a lost database, then withdraws the node\'s announcements', async () => {
+      expect(await monitor.stopAppsForLostDatabase()).to.deep.equal(['shop', 'blog']);
+
+      sinon.assert.calledOnce(withdrawOwnAnnouncements);
+      const lastStop = Math.max(...order.map((step, i) => (step.startsWith('stop') ? i : -1)));
+      expect(order.indexOf('withdraw'), 'withdrawn before every container stopped').to.be.above(lastStop);
+    });
+
+    it('withdraws nothing for a lost database when no app is on disk', async () => {
+      appsOnDisk.resolves([]);
+
+      expect(await monitor.stopAppsForLostDatabase()).to.deep.equal([]);
+
+      sinon.assert.notCalled(withdrawOwnAnnouncements);
     });
   });
 });
