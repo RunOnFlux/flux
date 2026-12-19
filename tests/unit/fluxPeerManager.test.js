@@ -12,6 +12,7 @@ const {
 } = require('../../ZelBack/src/services/utils/FluxPeerSocket');
 const { FluxPeerManager, peerManager } = require('../../ZelBack/src/services/utils/FluxPeerManager');
 const peerCodec = require('../../ZelBack/src/services/utils/peerCodec');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const log = require('../../ZelBack/src/lib/log');
 const messageRoutes = require('../../ZelBack/src/services/utils/messageRoutes');
@@ -1601,6 +1602,53 @@ describe('FluxPeerManager tests', () => {
       addPeers(0, UP);
       manager.dropAllConnections();
       expect(manager.peers.ready).to.equal(false);
+    });
+
+    it('holds the network from the degraded level, whatever the peers gate', () => {
+      const seen = [];
+      manager.network.onChange((open) => seen.push(open));
+      expect(manager.network.ready).to.equal(false);
+
+      addPeers(0, DOWN - 1);
+      expect(manager.network.ready, 'below the degraded level').to.equal(false);
+      addPeers(DOWN - 1, DOWN);
+      expect(manager.network.ready, 'at the degraded level').to.equal(true);
+      expect(manager.peers.ready, 'the peers gate, below its threshold').to.equal(false);
+      addPeers(DOWN, UP);
+      removePeers(DOWN - 1, UP);
+      expect(manager.network.ready, 'below the degraded level again').to.equal(false);
+      addPeers(DOWN - 1, DOWN);
+
+      expect(manager.network.ready).to.equal(true);
+      expect(manager.peers.ready, 'the peers gate, below its threshold since it fell').to.equal(false);
+      expect(seen).to.deep.equal([true, false, true]);
+    });
+
+    it('has not lost the network through the grace holding fewer peers than sync needs, and has below the degraded level', async () => {
+      const GRACE_MS = 420000;
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const listedHere = new AsyncGate(null, { open: true });
+        manager.network.setGrace(GRACE_MS, { whileOpen: [listedHere] });
+        addPeers(0, DOWN * 2);
+        await clock.tickAsync(2 * GRACE_MS);
+
+        expect(manager.peers.ready, 'fixture: too few peers to sync from').to.equal(false);
+        expect(manager.network.lossConfirmed, `the network lost holding ${DOWN * 2} peers`).to.equal(false);
+
+        removePeers(DOWN - 1, DOWN * 2);
+        await clock.tickAsync(2 * GRACE_MS);
+
+        expect(manager.network.lossConfirmed, 'the network lost below the degraded level').to.equal(true);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('loses the network when every connection is dropped', () => {
+      addPeers(0, UP);
+      manager.dropAllConnections();
+      expect(manager.network.ready).to.equal(false);
     });
 
     describe('a peer reconnecting through a link handshake', () => {

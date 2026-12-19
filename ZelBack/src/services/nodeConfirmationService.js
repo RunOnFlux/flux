@@ -199,7 +199,7 @@ async function poll() {
 
 /**
  * Whether this node can be heard: it is listed at the address it reports, under
- * its key, it holds the peers its messages travel by (the peer threshold), and
+ * its key, it holds the network its messages travel by (peerManager.network), and
  * no move of its own is under way. Asked when any of those changes; the answer
  * opens or closes `heard`. One check runs at a time, so two started together
  * cannot both report the same change.
@@ -225,7 +225,7 @@ async function readMessageCapability() {
     // FluxBench's benchmark results. A value served from memory answers the
     // address and not the question.
     const localSocketAddr = await fluxNetworkHelper.getLocalSocketAddress({ fresh: true });
-    if (localSocketAddr && ourPubkey && peerManager.isAboveThreshold() && !fluxNetworkHelper.ownMoveUnderway()) {
+    if (localSocketAddr && ourPubkey && peerManager.network.ready && !fluxNetworkHelper.ownMoveUnderway()) {
       const node = await networkStateService.getFluxnodeBySocketAddress(localSocketAddr);
       if (node && node.pubkey === ourPubkey) {
         newMessageCapable = true;
@@ -280,8 +280,7 @@ async function start() {
   });
   fluxNetworkHelper.addressSettled.onChange(recheckMessageCapability);
   networkStateService.onUpdated(recheckMessageCapability);
-  peerManager.on('peerThresholdReached', recheckMessageCapability);
-  peerManager.on('peersBelowThreshold', recheckMessageCapability);
+  peerManager.network.onChange(recheckMessageCapability);
   ownCollateral.onChange(recheckMessageCapability);
   daemonNodeKey.onChange(recheckMessageCapability);
   await poll();

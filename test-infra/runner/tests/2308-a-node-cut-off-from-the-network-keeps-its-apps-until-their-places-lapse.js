@@ -1,10 +1,11 @@
 // weight: heavy
 /*
  * A node cut off from the network keeps its apps for as long as the network lists
- * them there. Once it has held no peer for the absence grace (absenceGraceS) the
- * network is lost and the node is out of service
+ * them there. Once it has held fewer than appSyncDegradedThreshold peers (the network
+ * gate) for the absence grace (absenceGraceS) the network is lost and the node is out
+ * of service
  * (/flux/health and /id/loginphrase refuse it, so FluxBench signs nothing for it); its apps run on, and no
- * availability check runs. Below its peer threshold it cannot be heard, so it announces
+ * availability check runs. Without the network it cannot be heard, so it announces
  * nothing and renews no record of its apps. Each app goes once the node's own location
  * record of it lapses - its last announcement the network heard, plus locationTtlS -
  * which is when every other node drops it, and not before. Heard again, it announces at once, which renews the records: the node
@@ -139,17 +140,17 @@ describe('a node cut off from the network', function () {
     await untilPeered();
     const mark = subject().getLastEventId();
 
-    await subject().holdCheckpoint(GRACE_RAN_OUT, 'peers');
+    await subject().holdCheckpoint(GRACE_RAN_OUT, 'network');
     try {
       await env.isolate(SUBJECT);
-      await subject().waitForEvent('peers:lost', () => true, PEERS_GONE_MS, { afterId: mark });
+      await subject().waitForEvent('network:lost', () => true, PEERS_GONE_MS, { afterId: mark });
       await env.rejoin(SUBJECT);
-      await subject().waitForEvent('peers:back', () => true, 120000, { afterId: mark });
+      await subject().waitForEvent('network:back', () => true, 120000, { afterId: mark });
     } finally {
-      await subject().releaseCheckpoint(GRACE_RAN_OUT, 'peers');
+      await subject().releaseCheckpoint(GRACE_RAN_OUT, 'network');
     }
 
-    await assertNoEvent(subject(), 'peers:lossConfirmed', () => true, 5000, { afterId: mark });
+    await assertNoEvent(subject(), 'network:lossConfirmed', () => true, 5000, { afterId: mark });
     expect(await running(), 'the app runs').to.equal(true);
     await untilPeered();
   });
@@ -163,7 +164,7 @@ describe('a node cut off from the network', function () {
     await env.isolate(SUBJECT);
     await untilAlone();
     const aloneAt = Date.now();
-    await subject().waitForEvent('peers:lossConfirmed', () => true, CONFIRM_MS + 30000, { afterId: mark });
+    await subject().waitForEvent('network:lossConfirmed', () => true, CONFIRM_MS + 30000, { afterId: mark });
 
     expect(Date.now() - aloneAt, 'out of service before the absence grace had passed').to.be.at.least(CONFIRM_MS - 2000);
     const refused = await health();
@@ -197,7 +198,7 @@ describe('a node cut off from the network', function () {
 
     await env.rejoin(SUBJECT);
 
-    await subject().waitForEvent('peers:back', () => true, 120000, { afterId: backMark });
+    await subject().waitForEvent('network:back', () => true, 120000, { afterId: backMark });
     const rejoinedAt = Date.now();
     await heardAnnouncing(backMark);
     expect(Date.now() - rejoinedAt, 'announced once heard, not on the next interval').to.be.below(ANNOUNCE_MS / 2);
@@ -241,12 +242,12 @@ describe('a node cut off from the network', function () {
     const mark = subject().getLastEventId();
     await env.isolate(SUBJECT);
     await untilAlone();
-    await subject().waitForEvent('peers:lost', () => true, 30000, { afterId: mark });
+    await subject().waitForEvent('network:lost', () => true, 30000, { afterId: mark });
 
     await setNodeStatus(nodeIp, 'expired');
 
-    await subject().waitForEvent('peers:lossForgotten', () => true, 60000, { afterId: mark });
-    await assertNoEvent(subject(), 'peers:lossConfirmed', () => true, CONFIRM_MS + 15000, { afterId: mark });
+    await subject().waitForEvent('network:lossForgotten', () => true, 60000, { afterId: mark });
+    await assertNoEvent(subject(), 'network:lossConfirmed', () => true, CONFIRM_MS + 15000, { afterId: mark });
     await clearNodeStatus(nodeIp);
   });
 });

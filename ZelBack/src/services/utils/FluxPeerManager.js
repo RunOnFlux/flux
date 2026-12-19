@@ -40,11 +40,16 @@ class FluxPeerManager extends EventEmitter {
   /** @type {Map<string, FluxPeerSocket>} */
   #peers = new Map();
 
-  // Open while this node holds the network: opened when the peers it holds reach
-  // appSyncPeerThreshold, closed when they fall below appSyncDegradedThreshold
-  // (#aboveThreshold). Its grace, given where the node's absence is known
-  // (serviceManager), confirms the network lost.
+  // Open while this node holds enough peers to sync the app database from: opened
+  // when the peers it holds reach appSyncPeerThreshold, closed when they fall below
+  // appSyncDegradedThreshold (#aboveThreshold). Between the two it keeps its state.
   peers = new AsyncGate('peers');
+  // Open while this node holds the network: at least appSyncDegradedThreshold peers,
+  // enough for what it sends to reach the network. A different fact from `peers`: a
+  // node can be heard long before it holds enough peers to sync from. Its grace,
+  // given where the node's absence is known (serviceManager), confirms the network
+  // lost.
+  network = new AsyncGate('network');
   // Keys whose joined peer a new connection replaced while that connection's link
   // handshake has not settled: still held, so a reconnect moves no threshold.
   /** @type {Set<string>} */
@@ -142,6 +147,7 @@ class FluxPeerManager extends EventEmitter {
     // A threshold of zero asks for no peers, so it holds before the first.
     this.#aboveThreshold = this.#syncPeerThreshold === 0;
     if (this.#aboveThreshold) this.peers.open('no peers are asked for');
+    this.#readNetwork();
 
     /**
      * Hash message handlers — set by fluxCommunication.js to break circular dependency.
@@ -399,6 +405,7 @@ class FluxPeerManager extends EventEmitter {
     // and a listener that starts work per connection then has one connection's
     // worth of it unstarted at the moment it is told the set is full.
     this.emit('peerConnected', peer.key, peer.connectionId);
+    this.#readNetwork();
     if (!this.#aboveThreshold && this.#heldCount() >= this.#syncPeerThreshold) {
       this.#aboveThreshold = true;
       this.peers.open(`${this.#heldCount()} peers held, the threshold ${this.#syncPeerThreshold}`);
@@ -419,10 +426,21 @@ class FluxPeerManager extends EventEmitter {
   }
 
   /**
+   * Opens or closes `network` by the peers held now.
+   * @private
+   */
+  #readNetwork() {
+    const held = this.#heldCount();
+    if (held >= this.#syncDegradedThreshold) this.network.open(`${held} peers held, at least ${this.#syncDegradedThreshold}`);
+    else this.network.close(`${held} peers held, below ${this.#syncDegradedThreshold}`);
+  }
+
+  /**
    * The lower edge: the peers held fell below appSyncDegradedThreshold.
    * @private
    */
   #readDegraded() {
+    this.#readNetwork();
     const held = this.#heldCount();
     if (!this.#aboveThreshold || held >= this.#syncDegradedThreshold) return;
     this.#aboveThreshold = false;
@@ -2070,6 +2088,7 @@ class FluxPeerManager extends EventEmitter {
     this.#aboveThreshold = this.#syncPeerThreshold === 0;
     if (this.#aboveThreshold) this.peers.open('no peers are asked for');
     else this.peers.close('reset');
+    this.#readNetwork();
     this.#ipGroupCounts.clear();
     this.#uniqueIps.clear();
     this.#failedConnections.clear();
