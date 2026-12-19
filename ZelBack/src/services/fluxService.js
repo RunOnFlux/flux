@@ -37,6 +37,7 @@ const upnpService = require('./upnpService');
 const uplinkService = require('./uplinkService');
 const kernelService = require('./kernelService');
 const containerRuntimeService = require('./containerRuntimeService');
+const teamHoldService = require('./teamHoldService');
 const enterpriseConfig = require('./utils/enterpriseConfig');
 const { answerDaemonUnavailable } = require('./utils/routeGuards');
 
@@ -1658,6 +1659,7 @@ async function getFluxInfo(req, res) {
     // reaches back into fluxNetworkHelper, which reaches here.
     // eslint-disable-next-line global-require
     info.flux.dosStaging = require('./residentialNodeDosService').getDosStaging();
+    info.flux.teamHold = teamHoldService.getStatus();
     info.flux.upnp = upnpService.isUPNP();
     info.flux.maxNumberOfIpChanges = fluxNetworkHelper.getMaxNumberOfIpChanges();
     const zelidRes = await getFluxZelID();
