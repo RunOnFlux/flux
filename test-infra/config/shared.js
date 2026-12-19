@@ -58,7 +58,6 @@ module.exports = {
     // (production is minutes-scale). Suites that exercise the stale/expiry
     // removal flows override these per-env to fast values.
     daemonStaleMs: 300000,
-    daemonExpiredMs: 600000,
   },
   // Under the stub's 5 s block, as production's 25 s is under its 30 s block, so the
   // list refreshes on every block (coupled-knobs.js assertListRefreshesEveryBlock).

@@ -33,8 +33,13 @@ describe('nodeConfirmationService', () => {
   let listUpdated;
   let peerManager;
   let ownMoveUnderwayStub;
+  let chainHeightStub;
+  // The chain's height in these tests, and a node fluxd last confirmed at it.
+  const TIP = 2000000;
+  const EXPIRY_MS = 640 * 30000;
 
   beforeEach(() => {
+    chainHeightStub = sinon.stub().returns(TIP);
     clock = sinon.useFakeTimers({ shouldAdvanceTime: false });
     getFluxNodeStatusStub = sinon.stub();
     getLocalSocketAddressStub = sinon.stub();
@@ -57,6 +62,7 @@ describe('nodeConfirmationService', () => {
       './utils/ownCollateral': ownCollateral,
       './daemonService/daemonNodeKey': daemonNodeKey,
       './daemonService/daemonServiceFluxnodeRpcs': { getFluxNodeStatus: getFluxNodeStatusStub },
+      './daemonService/daemonServiceMiscRpcs': { chainHeight: chainHeightStub },
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
         getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
@@ -83,10 +89,14 @@ describe('nodeConfirmationService', () => {
 
   function setupConfirmed() {
     addressGate.open('1.2.3.4:16127');
-    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS } });
+    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, last_confirmed_height: TIP } });
     getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
     getLocalSocketAddressStub.resolves('1.2.3.4:16127');
     getFluxnodeBySocketAddressStub.resolves({ pubkey: '04abcdef1234567890' });
+  }
+
+  function confirmedAt(height) {
+    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, last_confirmed_height: height } });
   }
 
   function setupNotConfirmed() {
@@ -813,7 +823,7 @@ describe('nodeConfirmationService', () => {
       await service.start();
 
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
-      clock.setSystemTime(Date.now() + config.confirmation.daemonExpiredMs + 60 * 1000);
+      clock.setSystemTime(Date.now() + EXPIRY_MS + 60 * 1000);
       await advancePoll();
 
       expect(service.isConfirmed(), 'the unreachable window did not pass').to.equal(false);
@@ -1033,6 +1043,59 @@ describe('nodeConfirmationService', () => {
       await advancePoll();
 
       expect(confirmCb.calledTwice).to.be.true;
+    });
+
+    describe('while fluxd does not answer, the network\'s expiry of the node', () => {
+      it('is counted from the block that last confirmed the node, not from fluxd\'s last answer', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 40 * 30000 - POLL_INTERVAL_MS - 1);
+        await advancePoll();
+        expect(service.isConfirmed(), 'lost before the expiry').to.equal(true);
+        await advancePoll();
+        expect(service.isConfirmed(), 'kept past the expiry').to.equal(false);
+        expect(service.confirmationKnown.ready).to.equal(true);
+      });
+
+      it('moves on with a later confirmation fluxd reports', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        confirmedAt(TIP);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 41 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'lost at the expiry of the earlier confirmation').to.equal(true);
+      });
+
+      it('ends nothing while fluxd answers that it confirms the node', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 639);
+        await service.start();
+
+        clock.setSystemTime(Date.now() + 10 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed()).to.equal(true);
+      });
+
+      it('is kept from an earlier answer while the chain\'s height is unknown', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        chainHeightStub.returns(0);
+        confirmedAt(TIP);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 41 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'an expiry set without the chain\'s height').to.equal(false);
+      });
     });
 
     it('does not close daemonAnswering on brief RPC failures', async () => {

@@ -3,6 +3,7 @@ const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
 const log = require('../../lib/log');
 const fluxEventBus = require('../utils/fluxEventBus');
+const { BLOCK_MS } = require('../utils/chainFacts');
 
 let currentDaemonHeight = 0;
 let currentDaemonHeader = config.daemon.initialHeaderFloor;
@@ -180,9 +181,6 @@ function getLastSuccessfulRpcCall() {
 function setLastSuccessfulRpcCall(newValue) {
   lastSuccessfulRpcCall = newValue;
 }
-
-// A chain fact since the PON fork.
-const BLOCK_MS = 30 * 1000;
 
 /**
  * The chain's height now: while the daemon is synced to the chain's tip, the

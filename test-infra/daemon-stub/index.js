@@ -41,6 +41,9 @@ if (!process.env.INITIAL_HEIGHT) {
   throw new Error('daemon-stub: INITIAL_HEIGHT is required - the chain start comes from runner/framework/chain-start.cjs, never from a default here');
 }
 let currentHeight = Number(process.env.INITIAL_HEIGHT);
+// The block every listed node last confirmed in until it confirms here: the chain's
+// start, so each starts within its confirmation expiry, as a listed node is.
+const CHAIN_START_HEIGHT = currentHeight;
 let deterministicNodeList = [];
 let originalNodeList = [];
 let pendingBlocks = [];
@@ -1167,8 +1170,8 @@ function mineConfirmations() {
 // A list entry as fluxd reports it, last_confirmed_height the block that last
 // confirmed the node.
 function withLastConfirmed(node) {
-  const height = lastConfirmedHeights.get(node.ip.split(':')[0]);
-  return height === undefined ? node : { ...node, last_confirmed_height: height };
+  const height = lastConfirmedHeights.get(node.ip.split(':')[0]) ?? CHAIN_START_HEIGHT;
+  return { ...node, last_confirmed_height: height };
 }
 
 // -- Block ticker --
@@ -1926,6 +1929,19 @@ control.delete('/seed-data', (req, res) => {
 // A node's own confirmation schedule: every `intervalBlocks` after its last
 // confirmation, the next one due at `nextHeight` (default: one interval after
 // its last). An empty body returns it to the fleet's interval.
+// The block a node last confirmed in, as fluxd reports it (last_confirmed_height),
+// until it next confirms. `:ip` is where the node really is.
+control.post('/last-confirmed/:ip', (req, res) => {
+  const key = String(req.params.ip).split(':')[0];
+  const height = Number(req.body?.height);
+  if (!deterministicNodeList.some((n) => realIpOf(n) === key)) return res.status(404).json({ error: `no node in the list at ${key}` });
+  if (!Number.isInteger(height) || height < 1 || height > currentHeight) {
+    return res.status(400).json({ error: `height must be a block at or below ${currentHeight}, got ${req.body?.height}` });
+  }
+  lastConfirmedHeights.set(key, height);
+  return res.json({ node: key, height });
+});
+
 control.post('/confirmation-schedule/:ip', (req, res) => {
   const key = String(req.params.ip).split(':')[0];
   const node = deterministicNodeList.find((n) => realIpOf(n) === key);

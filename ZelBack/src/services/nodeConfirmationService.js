@@ -7,15 +7,20 @@ const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 const { peerManager } = require('./utils/FluxPeerManager');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
+const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
+const { BLOCK_MS, CONFIRMATION_EXPIRY_BLOCKS } = require('./utils/chainFacts');
 const fluxEventBus = require('./utils/fluxEventBus');
 const log = require('../lib/log');
 
 const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
-const DAEMON_EXPIRED_MS = config.confirmation.daemonExpiredMs;
 
 let daemonConfirmed = null;
 let started = false;
 let lastSuccessfulPoll = null;
+// When the network expires this node, as fluxd last confirmed it: CONFIRMATION_EXPIRY_BLOCKS
+// after the block that last confirmed it, timed from the chain's height at fluxd's answer.
+// null while unknown.
+let expiresAt = null;
 let capabilityCheck = Promise.resolve();
 
 // fluxd confirms this node: unknown until fluxd first gives a status other than
@@ -103,6 +108,23 @@ function recheckWhileCapable() {
   if (heard.ready) recheckMessageCapability();
 }
 
+/**
+ * Sets when the network expires this node from fluxd's status: unknown for a node fluxd
+ * does not confirm, kept as it was while the chain's height is unknown.
+ * @param {object} status getfluxnodestatus's data.
+ * @returns {void}
+ */
+function readExpiry(status) {
+  if (status?.status !== 'CONFIRMED') {
+    if (status?.status !== LOADING_CHAIN) expiresAt = null;
+    return;
+  }
+  const lastConfirmed = Number(status.last_confirmed_height);
+  const height = daemonServiceMiscRpcs.chainHeight();
+  if (!(lastConfirmed > 0) || !height) return;
+  expiresAt = Date.now() + (lastConfirmed + CONFIRMATION_EXPIRY_BLOCKS - height) * BLOCK_MS;
+}
+
 async function poll() {
   const prevDaemonConfirmed = daemonConfirmed;
   let rpcReachable = false;
@@ -128,6 +150,8 @@ async function poll() {
       }
       ownCollateral.set(ownCollateral.fromStatus(response.data));
       daemonNodeKey.take(response.data);
+      // eslint-disable-next-line no-use-before-define
+      readExpiry(response.data);
     }
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value
@@ -145,12 +169,13 @@ async function poll() {
       daemonAnswering.close(`fluxd unanswered for ${Math.round(elapsed / 60000)} minutes`);
     }
 
-    // 320 min — definitively expired on-chain, set daemonConfirmed false
-    if (elapsed > DAEMON_EXPIRED_MS && daemonConfirmed) {
+    // Past the moment the network expires the node, a question fluxd leaves unanswered
+    // ends the confirmation it last gave.
+    if (expiresAt !== null && Date.now() >= expiresAt && daemonConfirmed) {
       daemonConfirmed = false;
-      log.warn('nodeConfirmationService - Daemon unreachable for full expiration window, confirmation lost');
-      confirmed.close('fluxd unanswered for its expiration window');
-      confirmationKnown.open('fluxd unanswered for its expiration window');
+      log.warn('nodeConfirmationService - fluxd unanswered past this node\'s confirmation expiry, confirmation lost');
+      confirmed.close('fluxd unanswered past the node\'s confirmation expiry');
+      confirmationKnown.open('fluxd unanswered past the node\'s confirmation expiry');
     }
   }
 

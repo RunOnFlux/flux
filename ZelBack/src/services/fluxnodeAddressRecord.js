@@ -9,13 +9,9 @@ const dbHelper = require('./dbHelper');
 const { RUNNING_EXPIRY_MS } = require('./utils/appConstants');
 const { normalizeSocketAddress } = require('./utils/socketAddressUtils');
 const fluxEventBus = require('./utils/fluxEventBus');
+const { BLOCK_MS, CONFIRMATION_EXPIRY_BLOCKS } = require('./utils/chainFacts');
 
-// fluxd's FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4: a node that does not
-// confirm within this many blocks leaves the node list, so every listed node's
-// address is in the last this-many blocks.
-const CONFIRMATION_EXPIRY_BLOCKS = 640;
-// A chain fact since the PON fork.
-const BLOCK_MS = 30_000;
+// Every listed node's address is in the last CONFIRMATION_EXPIRY_BLOCKS blocks.
 // A move is applied for IP_CHANGED_VALIDITY_MS (= RUNNING_EXPIRY_MS) after it
 // is made, and the confirmation before the change can be up to
 // CONFIRMATION_EXPIRY_BLOCKS older, so a record built from this many blocks

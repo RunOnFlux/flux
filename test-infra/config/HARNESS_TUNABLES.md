@@ -37,7 +37,6 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 
 | key | production | harness | factor |
 |---|---:|---:|---:|
-| `confirmation.daemonExpiredMs` | 19200000 | 600000 | 32.0x |
 | `confirmation.daemonStaleMs` | 7500000 | 300000 | 25.0x |
 | `confirmation.pollIntervalMs` | 30000 | 5000 | 6.0x |
 | `daemon.subscriptions.silenceThresholdMs` | 120000 | 20000 | 6.0x |
