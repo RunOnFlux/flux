@@ -691,18 +691,23 @@ async function verifyFluxBroadcast(broadcast) {
   return result;
 }
 
-/**
- * To verify timestamp in Flux broadcast.
- * @param {object} data Data.
- * @param {number} currentTimeStamp Current timestamp.
- * @returns {boolean} False unless current timestamp is within 5 minutes of the data object's timestamp.
- */
-function verifyTimestampInFluxBroadcast(data, currentTimeStamp, maxOld = 300_000) {
-  // eslint-disable-next-line no-param-reassign
-  const dataObj = serviceHelper.ensureObject(data);
-  const { timestamp } = dataObj; // ms
+// A broadcast is taken while it is younger than this, by its signed timestamp.
+const BROADCAST_ACCEPT_MS = 5 * 60 * 1000;
+// A node passes a broadcast on only while it is younger than this: the accept window
+// less the time a relayed copy takes to reach a peer and the two clocks may differ,
+// so every copy relayed is inside the accept window of the peer it reaches.
+const BROADCAST_RELAY_MS = 4 * 60 * 1000;
 
-  // A NUMBER, because the bound below is arithmetic on it. `timestamp + maxOld`
+/**
+ * Whether a broadcast is younger than `windowMs` by its signed timestamp.
+ * @param {object} data The signed broadcast.
+ * @param {number} now ms.
+ * @param {number} windowMs
+ * @returns {boolean}
+ */
+function broadcastYoungerThan(data, now, windowMs) {
+  const { timestamp } = serviceHelper.ensureObject(data); // ms
+  // A NUMBER, because the bound below is arithmetic on it. `timestamp + windowMs`
   // CONCATENATES for a string or an array, giving a figure orders of magnitude
   // beyond now, and every message of every age then reads as fresh - the check
   // inverted rather than loosened. The type is the sender's to choose and it
@@ -710,18 +715,33 @@ function verifyTimestampInFluxBroadcast(data, currentTimeStamp, maxOld = 300_000
   // timestamp joined as text, where a number and its string are the same
   // preimage, so a captured message can be replayed for as long as it is held.
   if (!Number.isFinite(timestamp) || timestamp <= 0) return false;
+  return now < timestamp + windowMs;
+}
 
-  // eslint-disable-next-line no-param-reassign
-  currentTimeStamp = currentTimeStamp || Date.now(); // ms
-  if (currentTimeStamp < (timestamp + maxOld)) { // not older than 5 mins
-    return true;
-  }
-  const age = Math.round((currentTimeStamp - timestamp) / 1_000);
-  const maxAge = maxOld / 1_000;
-  log.warn('Unable to verify mesage. Timestamp '
-    + `${timestamp} is too old: ${age}s, Max: ${maxAge}`);
-
+/**
+ * Whether a broadcast is young enough to take: within BROADCAST_ACCEPT_MS, or
+ * `maxOld`. Logs one that is not.
+ * @param {object} data The signed broadcast.
+ * @param {number} currentTimeStamp ms; now when left out.
+ * @param {number} maxOld ms.
+ * @returns {boolean}
+ */
+function verifyTimestampInFluxBroadcast(data, currentTimeStamp, maxOld = BROADCAST_ACCEPT_MS) {
+  const now = currentTimeStamp || Date.now();
+  if (broadcastYoungerThan(data, now, maxOld)) return true;
+  const { timestamp } = serviceHelper.ensureObject(data);
+  log.warn(`Unable to verify message. Timestamp ${timestamp} is too old: ${Math.round((now - timestamp) / 1_000)}s, Max: ${maxOld / 1_000}`);
   return false;
+}
+
+/**
+ * Whether this node may pass a broadcast on: younger than BROADCAST_RELAY_MS.
+ * @param {object} data The signed broadcast.
+ * @param {number} [now] ms.
+ * @returns {boolean}
+ */
+function mayRelay(data, now = Date.now()) {
+  return broadcastYoungerThan(data, now, BROADCAST_RELAY_MS);
 }
 
 /**
@@ -746,7 +766,10 @@ module.exports = {
   collateralAt,
   VerifyResult,
   getNodeCount,
+  BROADCAST_ACCEPT_MS,
+  BROADCAST_RELAY_MS,
   verifyTimestampInFluxBroadcast,
+  mayRelay,
   verifyOriginalFluxBroadcast,
   deterministicFluxList,
   socketAddressInFluxList,

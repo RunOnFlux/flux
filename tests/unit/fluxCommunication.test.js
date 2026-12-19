@@ -681,7 +681,7 @@ describe('fluxCommunication tests', () => {
 
       fluxCommunication.settleHeldAppMessage({ message: frame, from: '1.2.3.4:16127' }, new Error('refused'));
       expect(cacheManager.announcementStore.has(objectHash(data))).to.equal(false);
-      sinon.stub(fluxCommunicationUtils, 'verifyTimestampInFluxBroadcast').returns(true);
+      sinon.stub(fluxCommunicationUtils, 'mayRelay').returns(true);
       fluxCommunication.settleHeldAppMessage({ message: frame, from: '1.2.3.4:16127' }, true);
 
       expect(cacheManager.announcementStore.get(objectHash(data))).to.deep.equal({
@@ -3213,7 +3213,6 @@ describe('fluxCommunication tests', () => {
 
   describe('handleNodeSigtermMessage tests', () => {
     let broadcastHashSpy;
-    let findInDatabaseStub;
     let updateInDatabaseStub;
     let logInfoSpy;
 
@@ -3233,7 +3232,7 @@ describe('fluxCommunication tests', () => {
         }),
       };
       sinon.stub(dbHelper, 'databaseConnection').returns(mockDb);
-      findInDatabaseStub = sinon.stub(dbHelper, 'findInDatabase');
+      sinon.stub(dbHelper, 'findInDatabase');
       updateInDatabaseStub = sinon.stub(dbHelper, 'updateInDatabase').resolves();
       sinon.stub(messageStore, 'storeAppStateEvent');
       sinon.stub(registryManager, 'appLocationFromEvents').resolves([]);
@@ -3303,10 +3302,10 @@ describe('fluxCommunication tests', () => {
       sinon.assert.notCalled(broadcastHashSpy);
     });
 
-    it('should not rebroadcast when message timestamp is too old', async () => {
+    it('applies a sigterm too old to relay, and does not pass it on', async () => {
       const fromIp = '127.0.0.5';
       const port = '16127';
-      const broadcastedAt = Date.now() - (5 * 60 * 1000); // 5 minutes ago (exceeds 4 minute limit)
+      const broadcastedAt = Date.now() - fluxCommunicationUtils.BROADCAST_RELAY_MS - 1000;
       const message = {
         data: {
           type: 'fluxnodesigterm',
@@ -3316,11 +3315,29 @@ describe('fluxCommunication tests', () => {
         },
         timestamp: broadcastedAt,
       };
+      registryManager.appLocationFromEvents.resolves([{ name: 'app1', ip: '192.168.1.100:16127' }]);
 
       await fluxCommunication.handleNodeSigtermMessage(message, fromIp, port);
 
-      // Should not proceed to database lookup
-      sinon.assert.notCalled(findInDatabaseStub);
+      sinon.assert.calledOnce(updateInDatabaseStub);
+      sinon.assert.notCalled(broadcastHashSpy);
+    });
+
+    it('passes a database error up, so the sigterm is held and applied again', async () => {
+      const broadcastedAt = Date.now();
+      const message = {
+        data: {
+          type: 'fluxnodesigterm', ip: '192.168.1.100:16127', broadcastedAt, version: 1,
+        },
+        timestamp: broadcastedAt,
+      };
+      const lost = new Error('connection closed');
+      sinon.stub(dbHelper, 'isDatabaseError').callsFake((error) => error === lost);
+      registryManager.appLocationFromEvents.rejects(lost);
+
+      const handled = await fluxCommunication.handleNodeSigtermMessage(message, '127.0.0.5', '16127').then(() => null, (error) => error);
+
+      expect(handled).to.equal(lost);
       sinon.assert.notCalled(broadcastHashSpy);
     });
 
