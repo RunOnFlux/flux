@@ -1,8 +1,8 @@
 /*
  * A component whose restore stopped part way through is released only by data that
- * replaces what the restore left - a new volume from a hard redeploy or a hard
- * update reinstall - or by its owner's start. A soft redeploy keeps its volume
- * and so keeps it held, and a FluxOS restart forgets nothing.
+ * replaces what the restore left - a new volume from a hard redeploy - or by its
+ * owner's start. A soft redeploy, and an update that resizes the volume in place,
+ * keep its volume and so keep it held, and a FluxOS restart forgets nothing.
  *
  * Each case has an app of its own, one component that does not sync, on one node of
  * three (the ring needs three): with no peer to heal from, nothing but these releases
@@ -30,6 +30,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const RESTORED = Object.freeze({ 'restored.txt': 'restored' });
 // reconciler passes a held component is watched through
 const PASSES = 3;
+// A lone holder switches once it is ready: a few blocks.
+const UPDATE_BLOCKS = 30;
 
 describe('a restore left part replaced is released only by new data or its owner', function () {
   let env;
@@ -134,21 +136,21 @@ describe('a restore left part replaced is released only by new data or its owner
     await released(held, mark, 'a hard redeploy');
   });
 
-  it('releases it with the new volume of a hard update reinstall', async function () {
-    this.timeout(1800000);
+  it('keeps it held, and does not start it, through an update that resizes its volume in place', async function () {
+    this.timeout(900000);
     const held = await heldApp('rsupd');
-    await unlockPart(client(), held.appName);
     const updated = await buildSeedableUpdate(held.app, (spec) => {
-      // a change of storage reinstalls the component hard
       // eslint-disable-next-line no-param-reassign
       spec.compose[0].hdd += 1;
     });
     const mark = client().getLastEventId();
     await deliverApp(env, updated, [SUBJECT]);
     await stopTicker();
-    await driveUntil(client(), () => recordWrites(client(), held.identifier, mark).includes(false), {
-      blocks: 216, label: 'the hard update reinstall clears the record',
+    await driveUntil(client(), () => client().getEventBuffer().some((e) => e.id > mark && e.event === 'app:updated'
+      && e.data?.name === held.appName && e.data?.hash === updated.hash), {
+      blocks: UPDATE_BLOCKS, label: 'the update resizes the volume and writes the new row',
     });
-    await released(held, mark, 'a hard update reinstall');
+    await holdThroughPasses(held.appName, 'held after an update that kept its volume');
+    expect(recordWrites(client(), held.identifier, mark), 'record writes since the update').to.deep.equal([]);
   });
 });
