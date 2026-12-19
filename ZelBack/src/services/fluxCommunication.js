@@ -6,6 +6,8 @@ const log = require('../lib/log');
 const { callerAddress } = require('./utils/apiSocket');
 const serviceHelper = require('./serviceHelper');
 const messageStore = require('./appMessaging/messageStore');
+const heldAppMessages = require('./appMessaging/heldAppMessages');
+const dbHelper = require('./dbHelper');
 const messageVerifier = require('./appMessaging/messageVerifier');
 const admissionQuorum = require('./appMessaging/admissionQuorum');
 const verificationHelper = require('./verificationHelper');
@@ -108,6 +110,8 @@ async function handleAppMessages(message, fromIP, port) {
     }
     await tempMessageHold.hold([{ message: message.data, authenticated, relay: { message, from: `${fromIP}:${port}` } }]);
   } catch (error) {
+    // Held and written again (heldAppMessages).
+    if (dbHelper.isDatabaseError(error)) throw error;
     // Not kept, so a copy from another peer has to be let through.
     announcementSeen.delete(hash(message.data));
     log.error(error);
@@ -133,7 +137,7 @@ async function handleAppProposal(msg, peer) {
   const { RECEIPT_STATE } = admissionQuorum;
   admissionQuorum.sendReceipt(peer, appHash, RECEIPT_STATE.RECEIVED);
   // Its checks read the registry, so a node rebuilding it holds no opinion.
-  if (!globalState.dbReady) {
+  if (!globalState.appDatabase.ready) {
     admissionQuorum.sendReceipt(peer, appHash, RECEIPT_STATE.REFUSED, 'its registry is not ready');
     return;
   }
@@ -217,7 +221,7 @@ function settleHeldAppMessage({ message, from }, outcome) {
   }
   if (outcome !== true) return;
   fluxEventBus.publish('network:appmessage', { hash: message.data.hash, type: message.data.type, name: message.data.appSpecifications?.name });
-  if (fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, Date.now())) announceToPeers(message, from);
+  if (fluxCommunicationUtils.mayRelay(message)) announceToPeers(message, from);
 }
 
 /**
@@ -591,38 +595,56 @@ async function handleRequestMessageHash(messageHash, fromIP, port) {
 }
 
 /**
+ * Handles an app state broadcast a peer sent. `write` records it and answers whether
+ * it is one to pass on; it is passed on while this node may relay it (mayRelay). A
+ * database error is passed up, so the dispatcher holds the message and handles it
+ * again once the database may write it (heldAppMessages); any other is logged. The
+ * message's age was judged when it arrived: a held message handled later is
+ * written whatever its age, and relayed only while it may be.
+ * @param {object} message The signed broadcast.
+ * @param {string} from `ip:port` of the peer it came from.
+ * @param {function(): Promise<boolean>} write
+ * @returns {Promise<boolean>} Whether it was passed on.
+ */
+async function handleAppStateBroadcast(message, from, write) {
+  try {
+    const relayed = (await write()) === true && fluxCommunicationUtils.mayRelay(message);
+    if (relayed) announceToPeers(message, from);
+    return relayed;
+  } catch (error) {
+    if (dbHelper.isDatabaseError(error)) throw error;
+    log.error(error);
+    return false;
+  }
+}
+
+/**
  * To handle running app messages.
  * @param {object} message Message.
  * @param {string} fromIP Sender's IP address.
  * @param {string} port Sender's node Api port.
  */
 async function handleAppRunningMessage(message, fromIP, port) {
-  try {
+  let result = null;
+  const relayed = await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPRUNNING, { signedBroadcast: message });
-    const result = await messageStore.storeAppRunningMessage(message.data);
+    result = await messageStore.storeAppRunningMessage(message.data);
     if (result instanceof Error) {
       log.warn(`handleAppRunningMessage - not stored, from ${fromIP}:${port} for ${message.data?.ip}: ${result.message}`);
-      return;
+      return false;
     }
-    const currentTimeStamp = Date.now();
-    const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp, 240000);
-    const relayed = Boolean(result.rebroadcast && timestampOK);
-    if (relayed) {
-      announceToPeers(message, `${fromIP}:${port}`);
-    }
-    // Everything this node did with the message: the entries it wrote, whether it
-    // cleared the sender's rows, and whether it passed it on. A message that did
-    // none of these, such as a copy of one already stored, publishes nothing.
-    if (result.written.length || result.cleared || relayed) {
-      fluxEventBus.publish('network:apprunning', {
-        ip: message.data.ip,
-        apps: result.written,
-        cleared: result.cleared,
-        relayed,
-      });
-    }
-  } catch (error) {
-    log.error(error);
+    return Boolean(result.rebroadcast);
+  });
+  // Everything this node did with the message: the entries it wrote, whether it
+  // cleared the sender's rows, and whether it passed it on. A message that did
+  // none of these, such as a copy of one already stored, publishes nothing.
+  if (result && !(result instanceof Error) && (result.written.length || result.cleared || relayed)) {
+    fluxEventBus.publish('network:apprunning', {
+      ip: message.data.ip,
+      apps: result.written,
+      cleared: result.cleared,
+      relayed,
+    });
   }
 }
 
@@ -633,7 +655,7 @@ async function handleAppRunningMessage(message, fromIP, port) {
  * @param {string} port Sender's node Api port.
  */
 async function handleAppInstallingMessage(message, fromIP, port) {
-  try {
+  await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     const rebroadcastToPeers = await messageStore.storeAppInstallingMessage(message.data);
     if (rebroadcastToPeers === true) {
       // Version 2 withdraws the sender's claim rather than recording one and
@@ -647,14 +669,8 @@ async function handleAppInstallingMessage(message, fromIP, port) {
     // The signed claim is what this node serves to peers syncing from it: one that is
     // not recorded is not relayed as though it were.
     await messageStore.storeSignedAppInstallingBroadcast(message);
-    const currentTimeStamp = Date.now();
-    const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp);
-    if (rebroadcastToPeers === true && timestampOK) {
-      announceToPeers(message, `${fromIP}:${port}`);
-    }
-  } catch (error) {
-    log.error(error);
-  }
+    return rebroadcastToPeers === true;
+  });
 }
 
 /**
@@ -664,7 +680,7 @@ async function handleAppInstallingMessage(message, fromIP, port) {
  * @param {string} port Sender's node Api port.
  */
 async function handleAppInstallingErrorMessage(message, fromIP, port) {
-  try {
+  await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     const rebroadcastToPeers = await messageStore.storeAppInstallingErrorMessage(message.data);
     if (rebroadcastToPeers === true) {
       fluxEventBus.publish('network:appinstallingerror', { ip: message.data.ip, name: message.data.name });
@@ -672,14 +688,8 @@ async function handleAppInstallingErrorMessage(message, fromIP, port) {
       fluxEventBus.publish('network:appinstallingerrorRefused', { ip: message.data?.ip, name: message.data?.name, reason: rebroadcastToPeers.message });
     }
     await messageStore.storeSignedAppInstallingErrorBroadcast(message);
-    const currentTimeStamp = Date.now();
-    const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp);
-    if (rebroadcastToPeers === true && timestampOK) {
-      announceToPeers(message, `${fromIP}:${port}`);
-    }
-  } catch (error) {
-    log.error(error);
-  }
+    return rebroadcastToPeers === true;
+  });
 }
 
 /**
@@ -710,9 +720,8 @@ async function recordOwnAddressMove(oldIp, newIp, broadcastedAt) {
 }
 
 // A signed copy of a move is re-signed once it is this old, so a peer it reaches
-// still has at least half of the relay window (verifyTimestampInFluxBroadcast's
-// 240s in handleIPChangedMessage) to pass it on.
-const OWN_MOVE_RESIGN_MS = 120 * 1000;
+// still has at least half of the relay window (BROADCAST_RELAY_MS) to pass it on.
+const OWN_MOVE_RESIGN_MS = fluxCommunicationUtils.BROADCAST_RELAY_MS / 2;
 
 // This node's latest move, while it is told to the network: sent to every peer as
 // it connects until this node's fluxd lists the node at the move's new address and
@@ -999,7 +1008,7 @@ function announceRecordedOwnMovesWhenConnected() {
  * @param {string} port Sender's node Api port.
  */
 async function handleIPChangedMessage(message, fromIP, port) {
-  try {
+  await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, { message: message.data, envelope });
     // storeIPChangedMessage answers true, false for a move too old to apply, or an
@@ -1009,14 +1018,8 @@ async function handleIPChangedMessage(message, fromIP, port) {
       fluxEventBus.publish('network:ipchanged', { oldIP: message.data.oldIP, newIP: message.data.newIP });
       await arcaneLink.noteMoveTaken(message.data.newIP, signerName(message), message.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS);
     }
-    const currentTimeStamp = Date.now();
-    const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp, 240000);
-    if (rebroadcastToPeers === true && timestampOK) {
-      announceToPeers(message, `${fromIP}:${port}`);
-    }
-  } catch (error) {
-    log.error(error);
-  }
+    return rebroadcastToPeers === true;
+  });
 }
 
 /**
@@ -1026,9 +1029,7 @@ async function handleIPChangedMessage(message, fromIP, port) {
  * @param {string} port Sender's node Api port.
  */
 async function handleAppRemovedMessage(message, fromIP, port) {
-  try {
-    // check if we have it any app running on that location and if yes, delete that information
-    // rebroadcast message to the network if it's valid
+  await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.APPREMOVED, { message: message.data, envelope });
     // storeAppRemovedMessage answers true, false for a removal too old to apply, or
@@ -1037,55 +1038,36 @@ async function handleAppRemovedMessage(message, fromIP, port) {
     if (rebroadcastToPeers === true) {
       messageStore.removedAppNames(message.data).forEach((name) => fluxEventBus.publish('network:appremoved', { ip: message.data.ip, name }));
     }
-    const currentTimeStamp = Date.now();
-    const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp, 240000);
-    if (rebroadcastToPeers === true && timestampOK) {
-      announceToPeers(message, `${fromIP}:${port}`);
-    }
-  } catch (error) {
-    log.error(error);
-  }
+    return rebroadcastToPeers === true;
+  });
 }
 
 /**
- * To handle node sigterm messages (graceful shutdown notifications).
+ * To handle node sigterm messages: the sender withdraws the locations it announced
+ * before it (announcementWithdrawal). Applied whatever its age once taken: its rows
+ * are shortened from its broadcast time, so applying it late is still right.
  * @param {object} message Message.
  * @param {string} fromIP Sender's IP address.
  * @param {string} port Sender's node Api port.
  */
 async function handleNodeSigtermMessage(message, fromIP, port) {
-  try {
+  await handleAppStateBroadcast(message, `${fromIP}:${port}`, async () => {
     const { ip, broadcastedAt } = message.data;
     log.info(`Received SIGTERM notification from node ${ip} (broadcasted at ${new Date(broadcastedAt).toISOString()})`);
 
-    // Verify timestamp - only accept messages from last 4 minutes
-    const currentTimeStamp = Date.now();
-    const timestampOK = fluxCommunicationUtils.verifyTimestampInFluxBroadcast(message, currentTimeStamp, 240000);
-
-    if (!timestampOK) {
-      return;
-    }
-
     const appsOnNode = await registryManager.appLocationFromEvents({ ip });
-
     if (!appsOnNode || appsOnNode.length === 0) {
       log.info(`No apps found for node ${ip} in event log view, not rebroadcasting sigterm`);
-      return;
+      return false;
     }
-
     log.info(`Found ${appsOnNode.length} apps for node ${ip}, updating expiration and rebroadcasting sigterm`);
 
     const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.SIGTERM, { message: message.data, envelope });
     fluxEventBus.publish('network:sigterm', { ip });
-
     await messageStore.expireLocationsForSigterm(ip, broadcastedAt);
-
-    // Rebroadcast to other peers
-    announceToPeers(message, `${fromIP}:${port}`);
-  } catch (error) {
-    log.error(error);
-  }
+    return true;
+  });
 }
 
 /**
@@ -1471,7 +1453,11 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
           // A copy that cannot settle the message lets the next one in once it is handled.
           Promise.resolve()
             .then(() => handler(msgObj, peerSocket))
-            .catch((e) => log.error(e))
+            .catch((e) => {
+              // The database did not write it: held, and handled again once it may.
+              if (dbHelper.isDatabaseError(e)) heldAppMessages.hold(msgObj, messageHash, () => handler(msgObj, peerSocket));
+              else log.error(e);
+            })
             .finally(() => { if (claimedSlot && !settles) unsettledInHand.delete(messageHash); });
         });
       }

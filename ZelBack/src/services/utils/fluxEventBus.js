@@ -70,7 +70,7 @@ const Checkpoint = Object.freeze({
   // by the component identifier.
   MASTERSLAVE_BEFORE_DECISION: 'masterSlave:beforeDecision',
   // The hash sync is done and the registry has not begun to be rebuilt, so
-  // dbReady is still closed.
+  // appDatabase is still closed.
   APPSYNC_BEFORE_REBUILD: 'appSync:beforeRebuild',
   // A state-sync attempt's budget has run out and the attempt is still open.
   APPSYNC_BEFORE_BUDGET_SPENT: 'appSync:beforeBudgetSpent',

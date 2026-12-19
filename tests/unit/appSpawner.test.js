@@ -56,7 +56,7 @@ describe('appSpawner tests', () => {
   // unrelated assertion.
   function createGlobalStateStub() {
     const state = resetGlobalState();
-    state.dbReady = true;
+    state.appDatabase.open('test');
     // Acquisition waits on the network policy the way it waits on the db. Open by
     // default here so every other case exercises what it means to; the gate's own
     // behaviour is asserted in 'policy gate' below.

@@ -69,17 +69,9 @@ function waitForConfirmationStatus() {
   return confirmationKnown.wait();
 }
 
-/**
- * Resolves once fluxd's status says the chain does not list this node at the
- * address it holds, fluxd confirming it nowhere included. fluxd unanswered or
- * loading its chain says nothing either way.
- * @returns {Promise<void>}
- */
-async function whenNotListedHere() {
-  await fluxNetworkHelper.waitForLocalSocketAddress();
-  // eslint-disable-next-line no-use-before-define
-  readListedHere();
-  await listedHere.waitClosed();
+/** @returns {boolean} Whether this node knows if the chain confirms it. */
+function isConfirmationStatusKnown() {
+  return confirmationKnown.ready;
 }
 
 /**
@@ -294,7 +286,7 @@ module.exports = {
   canSendMessages,
   waitForConfirmed,
   waitForConfirmationStatus,
-  whenNotListedHere,
+  isConfirmationStatusKnown,
   onNodeExpired,
   confirmed,
   confirmationKnown,

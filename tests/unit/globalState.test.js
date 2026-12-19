@@ -195,33 +195,35 @@ describe('globalState tests', () => {
     });
   });
 
-  describe('waitForDbReady', () => {
-    it('should resolve immediately when dbReady is already true', async () => {
-      globalState.dbReady = true;
-      await globalState.waitForDbReady();
+  describe('appDatabase', () => {
+    it('is open while it is synced and every app message taken is written', () => {
+      globalState.appDatabaseSynced.open('synced');
+      expect(globalState.appDatabase.ready).to.equal(true);
+
+      globalState.appMessagesWritten.close('1 app message held unwritten');
+      expect(globalState.appDatabase.ready).to.equal(false);
+      expect(globalState.appDatabase.reason).to.equal('1 app message held unwritten');
+      globalState.appMessagesWritten.open('written');
+      expect(globalState.appDatabase.ready, 'current again once written, without a sync').to.equal(true);
+
+      globalState.appDatabaseSynced.close('not synced');
+      expect(globalState.appDatabase.ready).to.equal(false);
     });
 
-    it('should wait until dbReady is set to true', async () => {
-      globalState.dbReady = false;
-      let resolved = false;
-      const promise = globalState.waitForDbReady().then(() => { resolved = true; });
-      await new Promise((r) => setImmediate(r));
-      expect(resolved).to.equal(false);
-      globalState.dbReady = true;
-      await promise;
-      expect(resolved).to.equal(true);
+    it('stays as it is while the local database does not answer', () => {
+      globalState.appDatabaseSynced.open('synced');
+      globalState.localDatabase.close('not answering');
+      expect(globalState.appDatabase.ready).to.equal(true);
     });
 
-    it('should resolve again after a reset cycle', async () => {
-      globalState.dbReady = true;
-      await globalState.waitForDbReady();
-
-      globalState.dbReady = false;
+    it('resolves a wait once it opens', async () => {
+      globalState.localDatabase.open('test');
+      globalState.appDatabase.close('test');
       let resolved = false;
-      const promise = globalState.waitForDbReady().then(() => { resolved = true; });
+      const promise = globalState.appDatabase.wait().then(() => { resolved = true; });
       await new Promise((r) => setImmediate(r));
       expect(resolved).to.equal(false);
-      globalState.dbReady = true;
+      globalState.appDatabase.open('test');
       await promise;
       expect(resolved).to.equal(true);
     });

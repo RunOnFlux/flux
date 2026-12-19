@@ -880,7 +880,7 @@ describe('a fleet too small to finish peering never asks the source', function (
 // THE TABLE FOLLOWS THE BUNDLE, AND IT FOLLOWS IT ON AN EVENT.
 //
 // The signed bundle names which file is the iplocation table and what it must hash to, so
-// ipLocationSync cannot act until one is held. It starts on dbReady - a fact about the app
+// ipLocationSync cannot act until one is held. It starts on appDatabase - a fact about the app
 // database, which says nothing about policy - and when it found nothing it backed off for ten
 // minutes. Both chains hang off the peer threshold and nothing orders them, so which finished
 // first was a race; and a bundle arriving LATER, naming a new baseline, was not noticed until

@@ -8,6 +8,7 @@ const fluxNetworkHelper = require('../fluxNetworkHelper');
 const messageHelper = require('../messageHelper');
 const syncthingService = require('../syncthingService');
 const fluxEventBus = require('../utils/fluxEventBus');
+const globalState = require('../utils/globalState');
 const { decryptEnterpriseApps } = require('../appQuery/appQueryService');
 const log = require('../../lib/log');
 const {
@@ -532,6 +533,10 @@ async function logSyncState(foldersConfiguration, allFolders) {
 async function syncthingAppsCore(state, installedAppsFn, getGlobalStateFn) {
   // Sync global state before checking
   getGlobalStateFn();
+
+  // Every pass reads the installed apps: none runs while the local database does
+  // not answer.
+  await globalState.localDatabase.wait();
 
   // Early return if operations in progress
   if (state.updateSyncthingRunning || state.shutdownInProgress) {

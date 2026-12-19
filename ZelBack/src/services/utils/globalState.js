@@ -10,7 +10,23 @@ let shutdownInProgress = false;
 const daemonReadyGate = new AsyncGate();
 const bootContainerStateSettledGate = new AsyncGate();
 const bootAppsDecidedGate = new AsyncGate();
-const dbReadyGate = new AsyncGate();
+// The local database answers FluxOS's commands (databaseHealthService): closed from
+// FluxOS's start until it first answers, and on any call it does not answer.
+const localDatabaseGate = new AsyncGate('localDatabase');
+// The app sync orchestrator has synced the app database since it last missed data.
+const appDatabaseSyncedGate = new AsyncGate('appDatabaseSynced');
+// Every app message this node took is written to the app database: closed while one
+// the database did not write is held to be written again (heldAppMessages).
+const appMessagesWrittenGate = new AsyncGate('appMessagesWritten', { open: true });
+// The app database is current: synced, and holding every app message this node took.
+const appDatabaseGate = new AsyncGate('appDatabase');
+function readAppDatabase() {
+  if (!appDatabaseSyncedGate.ready) appDatabaseGate.close(appDatabaseSyncedGate.reason ?? 'not synced');
+  else if (!appMessagesWrittenGate.ready) appDatabaseGate.close(appMessagesWrittenGate.reason);
+  else appDatabaseGate.open('synced, every app message written');
+}
+appDatabaseSyncedGate.onChange(readAppDatabase);
+appMessagesWrittenGate.onChange(readAppDatabase);
 const policyReadyGate = new AsyncGate();
 let appStateAuthoritative = false;
 let appSyncState = 'INITIALIZING';
@@ -201,9 +217,10 @@ module.exports = {
   set bootAppsDecided(value) { if (value) bootAppsDecidedGate.open(); else bootAppsDecidedGate.close(); },
   waitForBootAppsDecided() { return bootAppsDecidedGate.wait(); },
 
-  get dbReady() { return dbReadyGate.ready; },
-  set dbReady(value) { if (value) dbReadyGate.open(); else dbReadyGate.close(); },
-  waitForDbReady() { return dbReadyGate.wait(); },
+  get localDatabase() { return localDatabaseGate; },
+  get appDatabase() { return appDatabaseGate; },
+  get appDatabaseSynced() { return appDatabaseSyncedGate; },
+  get appMessagesWritten() { return appMessagesWrittenGate; },
 
   // Whether this node may act on the network policy: it holds a verified bundle AND has
   // established that no peer it can reach is ahead of it. Written only by policyStore,
@@ -227,7 +244,7 @@ module.exports = {
 
   // Whether this node's ephemeral app-state store is worth another node's
   // survey: its own state sync completed, or it has spent the block timer
-  // taking live broadcasts. NOT dbReady, which is about globalAppsInformation
+  // taking live broadcasts. NOT appDatabase, which is about globalAppsInformation
   // and a different set of collections entirely.
   //
   // It lives here rather than being read off the orchestrator because the only

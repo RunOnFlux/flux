@@ -119,7 +119,7 @@ describe('boot checks its apps\' places only once it knows its address', functio
       anchor = holder.getLastEventId();
       await releaseFluxos(holder.container, { readyTimeoutMs: 180000 });
       await holder.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_WAIT, 180000, { afterId: anchor });
-      await waitFor(async () => (await holder.getTestState('orchestrator'))?.dbReady === true, {
+      await waitFor(async () => (await holder.getTestState('orchestrator'))?.appDatabase === true, {
         timeout: 300000, interval: 2000, label: 'the holder\'s app database is ready',
       });
       const releasedFrom = holder.getLastEventId();

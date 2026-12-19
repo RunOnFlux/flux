@@ -536,6 +536,25 @@ describe('fluxCommunicationUtils tests', () => {
     });
   });
 
+  describe('mayRelay tests', () => {
+    it('relays a broadcast younger than the relay window, and none older though it is still taken', () => {
+      const now = Date.now();
+      const { BROADCAST_RELAY_MS, BROADCAST_ACCEPT_MS } = fluxCommunicationUtils;
+
+      expect(fluxCommunicationUtils.mayRelay({ timestamp: now - BROADCAST_RELAY_MS + 1000 }, now)).to.equal(true);
+      const tooOldToRelay = { timestamp: now - BROADCAST_RELAY_MS - 1000 };
+      expect(fluxCommunicationUtils.mayRelay(tooOldToRelay, now)).to.equal(false);
+      expect(fluxCommunicationUtils.verifyTimestampInFluxBroadcast(tooOldToRelay, now), 'taken').to.equal(true);
+      expect(BROADCAST_RELAY_MS, 'relay window inside the accept window').to.be.below(BROADCAST_ACCEPT_MS);
+    });
+
+    it('relays no broadcast whose timestamp is not a number', () => {
+      [String(Date.now()), null, undefined, NaN, 0].forEach((timestamp) => {
+        expect(fluxCommunicationUtils.mayRelay({ timestamp })).to.equal(false);
+      });
+    });
+  });
+
   describe('verifyTimestampInFluxBroadcast tests', () => {
     afterEach(() => {
       sinon.restore();

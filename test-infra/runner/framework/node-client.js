@@ -205,6 +205,10 @@ export function nodeClient(nodeNum) {
         'masterSlave:operatorStartSettled',
         'stream:gap',
         'boot:settled',
+        'boot:deadline',
+        // boot's deadline passed with the local database not answering or no peer:
+        // nothing removed, the apps decided once the app database is current
+        'boot:awaitingAppDatabase',
         // an app boot could not confirm this node still holds, held stopped; and the
         // answer once its location record could be read
         'boot:appUnconfirmed',
@@ -224,6 +228,8 @@ export function nodeClient(nodeNum) {
         'dosRecurrence:changed',
         'explorer:ready',
         'explorer:appPayment',
+        'explorer:bootstrapped',
+        'explorer:bootstrapFailed',
         'app:specApplied',
         'app:paidMessageNotHeld',
         // a block that did not follow the last processed one, and the height the records were restored to
@@ -309,8 +315,11 @@ export function nodeClient(nodeNum) {
         // Every gate's edges (utils/asyncGate): opened, closed, closed for its
         // grace (`network`: the network lost), and that grace forgotten.
         ...['confirmed', 'confirmationKnown', 'listedHere', 'heard', 'daemonAnswering', 'clearOfDos',
-          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver']
+          'address', 'addressSettled', 'peers', 'network', 'bootHandedOver', 'localDatabase', 'appDatabase',
+          'appDatabaseSynced', 'appMessagesWritten']
           .flatMap((gate) => ['back', 'lost', 'lossConfirmed', 'lossForgotten'].map((edge) => `${gate}:${edge}`)),
+        // App messages the local database did not write, dropped unwritten.
+        'appMessages:dropped',
         'peerSetStability:released',
         // Whether this node's calls to other nodes reach them: proven redirected
         // by two observers answering as other nodes, and clear again once one
