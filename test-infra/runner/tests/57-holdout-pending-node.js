@@ -110,7 +110,9 @@ describe('a node held out before it starts', function () {
     this.timeout(240000);
 
     await env.releasePendingNode(PENDING, RUNNING);
-    await env.startDiscovery();
+    // The held node's discovery runs from before(). Peerless for the absence grace,
+    // it refuses a login until a peer connects, so only the fleet is asked again.
+    await env.startDiscovery(RUNNING);
 
     const started = Date.now();
     await waitFor(async () => (await contacts()).length > 0, {
