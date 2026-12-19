@@ -9,6 +9,7 @@ const dockerService = require('../dockerService');
 const syncthingService = require('../syncthingService');
 const appReconciler = require('./appReconciler');
 const primaryRole = require('../appLifecycle/primaryRole');
+const announcementWithdrawal = require('../appMessaging/announcementWithdrawal');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { withinDeadline, TIMED_OUT } = require('../utils/withinDeadline');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -180,6 +181,19 @@ async function stopAppsOnDisk() {
     const answer = await primaryRole.demoteForSafety(folderId);
     if (answer?.status !== 'success') log.error(`monitorNodeStatus - folder ${folderId} not set to receive: ${JSON.stringify(answer?.data ?? answer)}`);
   }));
+  return names;
+}
+
+/**
+ * Stops every app on disk for a lost local database (stopAppsOnDisk), then withdraws
+ * this node's announcements when it stopped any: the network stops counting the apps
+ * here once the absence grace has passed, unless the node announces them again
+ * (announcementWithdrawal).
+ * @returns {Promise<string[]>} The apps asked to stop.
+ */
+async function stopAppsForLostDatabase() {
+  const names = await stopAppsOnDisk();
+  if (names.length > 0) await announcementWithdrawal.withdrawOwnAnnouncements('local database lost');
   return names;
 }
 
@@ -369,5 +383,6 @@ module.exports = {
   removeWithinDeadline,
   unloadForHostStall,
   stopAppsOnDisk,
+  stopAppsForLostDatabase,
   STILL_REMOVING,
 };

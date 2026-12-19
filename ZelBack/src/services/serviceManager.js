@@ -369,21 +369,23 @@ async function startFluxFunctions() {
     // Awaited so a trip recorded in this boot holds the node before boot acts.
     await hostStallService.start();
     // The local database is closed until it first answers: one closed for the absence
-    // grace has every app stopped and its folders receiving, whatever else boot waits
-    // for. The reconciler decides each app again once the app database is current.
+    // grace has every app stopped and its folders receiving, and the node's
+    // announcements withdrawn, whatever else boot waits for. The reconciler decides
+    // each app again once the app database is current.
     databaseHealthService.startLossWatch();
     let appsStoppedForDatabase = false;
     globalState.localDatabase.onEdge((edge) => {
       if (edge !== Edge.LOSS_CONFIRMED) return;
       appsStoppedForDatabase = true;
-      nodeStatusMonitor.stopAppsOnDisk().catch((err) => log.error(`stopping the apps on database loss: ${err.message}`));
+      nodeStatusMonitor.stopAppsForLostDatabase().catch((err) => log.error(`stopping the apps on database loss: ${err.message}`));
     });
     // Every app is reconciled once the database answers and the app database is current,
-    // in either order.
+    // in either order, and announced at once: the stop withdrew the node's announcements.
     const reconcileIfCurrent = () => {
       if (!appsStoppedForDatabase || !globalState.localDatabase.ready || !globalState.appDatabase.ready) return;
       appsStoppedForDatabase = false;
       appReconciler.enqueueAll('appDatabaseCurrent').catch((err) => log.error(`reconciling after database loss: ${err.message}`));
+      peerNotification.announceNow('the apps stopped for a lost database run again');
     };
     globalState.localDatabase.onChange(reconcileIfCurrent);
     globalState.appDatabase.onChange(reconcileIfCurrent);

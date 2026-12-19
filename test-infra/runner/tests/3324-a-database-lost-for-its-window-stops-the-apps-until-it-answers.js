@@ -4,7 +4,10 @@
  * is current: synced, and holding every app message the node took. The localDatabase gate closes on the first call the database does
  * not answer, and is closed from FluxOS's start until it first answers; it opens on
  * the first command answered. Answering again within the grace, it stops nothing.
- * Restarted with the database not answering, boot removes nothing.
+ * Restarted with the database not answering, boot removes nothing. Stopping its apps,
+ * the node withdraws its announcements (fluxnodesigterm), and its peers take the
+ * withdrawal once their own database answers; running them again, it announces them at
+ * once, renewing the records the withdrawal shortened.
  *
  * The fleet shares one mongod, made to hold every command (mongo-control) while it
  * goes on answering the driver's heartbeats, so a call fails only when its bound
@@ -33,6 +36,8 @@ const LOCATION_TTL_S = 300;
 const GRACE_RAN_OUT = 'gate:beforeLossConfirmed';
 // A call held from the start of a hold fails within its bound and the retry of a read.
 const LOST_WITHIN_MS = 3 * CALL_TIMEOUT_MS + 15000;
+// An address without its port.
+const bare = (address) => String(address).split(':')[0];
 // The hold mongod applies: longer than any case holds for, so each case releases it.
 const HOLD_MS = 10 * 60 * 1000;
 
@@ -109,6 +114,8 @@ describe('a database lost for its window stops the apps until it answers', funct
   it('stops its apps once the database has not answered for the absence grace, and runs them again once the app database is current', async function () {
     this.timeout(LOST_WITHIN_MS + LOSS_CONFIRM_MS + 300000);
     const mark = holder.getLastEventId();
+    const peers = env.clients.filter((client) => client !== holder);
+    const peerMarks = peers.map((peer) => peer.getLastEventId());
 
     await hold();
     try {
@@ -121,9 +128,20 @@ describe('a database lost for its window stops the apps until it answers', funct
       await release();
     }
 
-    await holder.waitForEvent('localDatabase:back', () => true, 60000, { afterId: mark });
+    const back = await holder.waitForEvent('localDatabase:back', () => true, 60000, { afterId: mark });
+    // Every node's database is the one held, so a peer takes the withdrawal once its
+    // own answers (heldAppMessages).
+    await Promise.any(peers.map((peer, i) => peer.waitForEvent(
+      'network:sigterm',
+      (d) => bare(d.ip) === holder.ip,
+      120000,
+      { afterId: peerMarks[i] },
+    ))).catch(() => expect.fail('no peer took the node\'s withdrawal of its announcements'));
     await appDatabaseCurrent(180000);
     await waitForUp(holder, appName, 'the app runs again', { timeout: 180000 });
+    // The withdrawal shortened the app's records to the absence grace: the node renews
+    // them by announcing at once, not at its next cycle.
+    await holder.waitForEvent('app:running', (d) => (d.apps ?? []).some((a) => a.name === appName), LOSS_CONFIRM_MS, { afterId: back.id });
   });
 
   it('stops its apps when the database does not answer from FluxOS\'s start, and runs them once it answers', async function () {
