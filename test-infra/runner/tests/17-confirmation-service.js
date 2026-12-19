@@ -2,11 +2,11 @@ import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForConfirmed, waitForHeard, waitFor,
+  waitForDaemonReady, waitForConfirmed, waitForHeard, waitFor, assertNoEvent,
 } from '../framework/wait.js';
 import {
   advanceBlock, enableRpcFailure, disableAllRpcFailure,
-  removeFromNodeList, resetNodeList, driveUntil, stopTicker,
+  removeFromNodeList, resetNodeList, driveUntil, stopTicker, getState, setLastConfirmed,
 } from '../framework/daemon-control.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -74,13 +74,13 @@ describe('Confirmation service: RPC failure windows', function () {
 
   before(async function () {
     this.timeout(120000);
-    // fast stale/expiry windows: this describe exercises those flows directly
-    // (the fleet default is stall-proof and would take minutes here)
+    // a fast stale window: this describe exercises that flow directly (the fleet
+    // default is stall-proof and would take minutes here)
     env = await createTestEnv({
       hookCtx: this,
       nodes: 1,
       tickerAutostart: false,
-      configOverrides: { confirmation: { daemonStaleMs: 10000, daemonExpiredMs: 20000 } },
+      configOverrides: { confirmation: { daemonStaleMs: 10000 } },
     });
     await waitForDaemonReady(env.clients[0]);
     await waitForConfirmed(env.clients[0], true, 30000);
@@ -113,10 +113,21 @@ describe('Confirmation service: RPC failure windows', function () {
     );
   });
 
-  it('should lose confirmation beyond expired window', async function () {
-    this.timeout(45000);
-    await enableRpcFailure(env.clients[0].ip);
-    const event = await waitForConfirmed(env.clients[0], false, 35000);
+  // fluxd's expiry is 640 blocks of 30 s from the node's last confirmation: one
+  // confirmed 639 blocks ago expires 30 s on.
+  it('should lose confirmation once fluxd stays silent past the node\'s confirmation expiry', async function () {
+    this.timeout(120000);
+    const client = env.clients[0];
+    const { currentHeight } = await getState();
+    await setLastConfirmed(client.ip, currentHeight - 639);
+    const answered = await client.getDecisionCount('confirmation:polled', 'status', 'CONFIRMED');
+    await waitFor(async () => (await client.getDecisionCount('confirmation:polled', 'status', 'CONFIRMED')) > answered, {
+      timeout: 30000, interval: 500, label: 'fluxd answers with the old confirmation',
+    });
+    const mark = client.getLastEventId();
+    await enableRpcFailure(client.ip);
+    await assertNoEvent(client, 'confirmed:lost', () => true, 20000, { afterId: mark });
+    const event = await waitForConfirmed(client, false, 60000, { afterId: mark });
     expect(event.event).to.equal('confirmed:lost');
   });
 

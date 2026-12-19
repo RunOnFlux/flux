@@ -262,7 +262,7 @@ export async function recordNodeMove(from, to) {
  * @param {string|null} address
  */
 export async function setDecidedAddress(node, address) {
-  return post(`/decided-address/${String(node).split(':')[0]}`, { address });
+  return assertControlled(await post(`/decided-address/${String(node).split(':')[0]}`, { address }), 'setDecidedAddress');
 }
 
 /**
@@ -305,6 +305,16 @@ export async function setBenchmarkUnresolved(node, unresolved = true) {
  */
 export async function setConfirmationSchedule(node, schedule) {
   return post(`/confirmation-schedule/${String(node).split(':')[0]}`, schedule);
+}
+
+/**
+ * Have fluxd report that `node` last confirmed in block `height`, until it next
+ * confirms.
+ * @param {string} node Where the node really is.
+ * @param {number} height
+ */
+export async function setLastConfirmed(node, height) {
+  return assertControlled(await post(`/last-confirmed/${String(node).split(':')[0]}`, { height }), 'setLastConfirmed');
 }
 
 /** Return a node to the fleet's confirmation interval. */

@@ -16,7 +16,6 @@ module.exports = {
   confirmation: {
     pollIntervalMs: 30000,
     daemonStaleMs: 7500000,
-    daemonExpiredMs: 19200000,
   },
   server: {
     allowedPorts: [11, 13, 16127, 16137, 16147, 16157, 16167, 16177, 16187, 16197],
