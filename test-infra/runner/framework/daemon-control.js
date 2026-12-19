@@ -78,7 +78,7 @@ export async function advanceBlocks(count) {
 
 // The least time between two blocks driveUntil makes, for a node that is told of
 // each block and so is never the one waited for.
-const BLOCK_SPACING_MS = 833;
+export const BLOCK_SPACING_MS = 833;
 
 /**
  * Drive the chain until a condition holds, at a stated RATE, up to a stated

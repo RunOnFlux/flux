@@ -17,6 +17,7 @@ import { buildSeedableApp, buildSeedableUpdate } from '../framework/seed-helper.
 import { bootAndPeer, installOnNodes } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { updateBlocks } from '../framework/update-rollout.js';
 import { waitFor, waitHolding, waitForUp } from '../framework/wait.js';
 import {
   ORIGINAL, DELETED_BY_CLEAR, writeAppdata, readAppdata, lockPart, unlockPart, stageLocalArchive,
@@ -30,8 +31,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const RESTORED = Object.freeze({ 'restored.txt': 'restored' });
 // reconciler passes a held component is watched through
 const PASSES = 3;
-// A lone holder switches once it is ready: a few blocks.
-const UPDATE_BLOCKS = 30;
+// The node is the app's only holder, and the update changes one component.
+const UPDATE_BLOCKS = updateBlocks();
 
 describe('a restore left part replaced is released only by new data or its owner', function () {
   let env;

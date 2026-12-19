@@ -3,7 +3,8 @@
  * A specification a node found it cannot run, whose image is then republished
  * with a build for the node, is no longer one the node hands back.
  *
- * Three nodes hold one app, and every give-up pass is held at its start. The
+ * Three nodes hold one app, nodes 1 to 3: node 0 has no room for it. Every give-up
+ * pass is held at its start. The
  * owner's update adds a component, extra, whose tag is moved to an s390x image
  * once the update is delivered: each holder's update pass declines the update
  * and finds the registered specification is one it cannot run. extra's tag is
@@ -16,8 +17,8 @@
  * it unrunnable would report the app UNSUITED and hand it back in its turn.
  * Released, the update installs extra on every holder, a group at a time.
  *
- * A declined update is asked again after 1, 2, 4 ... blocks (64 at most); a drive
- * is budgeted at 108 blocks.
+ * A drive is budgeted by the product's rule for three holders and a declined update
+ * (updateBlocks).
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -29,18 +30,21 @@ import { bootAndPeer, waitForInstanceCount } from '../framework/reconciler-suite
 import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId } from '../framework/container.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { updateBlocks } from '../framework/update-rollout.js';
 import { dbClient } from '../framework/db-client.js';
 import { GIVE_UP_PERIOD_BLOCKS, PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING, seedApp } from '../framework/residential-fleet.js';
 import { allowFromNow } from '../framework/time-budget.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const NODES = 3;
+const NODES = 4;
 const GIVEUP_BEFORE_PASS = 'giveUp:beforePass';
 const UPDATE_AFTER_TEARDOWN = 'update:afterTeardown';
-const HOLDERS = [0, 1, 2];
-// a declined update asked again, then each of the three holders' groups in its slot
-const UPDATE_BLOCKS = 108;
+// The app's holders, off node 0, which has no room for it (NO_ROOM).
+const HOLDERS = [1, 2, 3];
+const NO_ROOM = { lockedSystemResources: { hdd: 0, extrahdd: 228 } };
+// a declined update asked again, then each of the holders' groups in its slot
+const UPDATE_BLOCKS = updateBlocks({ holders: HOLDERS.length, declined: true });
 // two give-up passes
 const GIVEUP_PASS_BLOCKS = 2 * GIVE_UP_PERIOD_BLOCKS;
 
@@ -67,6 +71,8 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
       hookCtx: this,
       nodes: NODES,
       tickerAutostart: false,
+      nodeTiers: { 1: 'CUMULUS' },
+      nodeConfigOverrides: { 0: NO_ROOM },
       configOverrides: {
         fluxapps: {
           // The give-up pass hangs off the last block of a burst; a cached height
@@ -79,8 +85,10 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
     });
     await bootAndPeer(env);
 
-    const app = await seedApp(env, appName, { instances: NODES });
-    await waitForInstanceCount(env, appName, NODES, { timeout: 300000 });
+    const app = await seedApp(env, appName, { instances: HOLDERS.length });
+    await waitForInstanceCount(env, appName, HOLDERS.length, { timeout: 300000 });
+    const holding = await Promise.all(env.clients.map(async (c, i) => Boolean(await dbClient(i + 1).localApp(appName))));
+    expect(holding, 'fixture: the app is on nodes 1 to 3 and not on node 0').to.deep.equal(env.clients.map((c, i) => HOLDERS.includes(i)));
 
     await Promise.all(HOLDERS.map((i) => client(i).holdCheckpoint(GIVEUP_BEFORE_PASS)));
     await pushImage(extraRepo, 'v1');

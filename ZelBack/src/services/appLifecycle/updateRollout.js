@@ -64,18 +64,12 @@ const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const handbackTurns = require('../utils/handbackTurns');
 const updatePeers = require('./updatePeers');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
+const {
+  MAX_RETRY_BLOCKS, SLOT_MS_PER_COMPONENT, SWITCH_MS_PER_COMPONENT, HELD_SLOTS, mostDown, groupsOf,
+} = require('../utils/updateSlots');
 
-// An update that is declined, or whose switch leaves the app out of date, is tried again after
-// 1, 2, 4 ... blocks, at most this many.
-const MAX_RETRY_BLOCKS = 64;
-// A slot's length per component the update changes, and what a switch takes of it per component.
-const SLOT_MS_PER_COMPONENT = 30000;
-const SWITCH_MS_PER_COMPONENT = 20000;
 // A switch asks a holder still deciding a shrink once more after this.
 const ASK_AGAIN_MS = 5000;
-// The slots (a shrink in place: its turns) holders that are shrinking, switching or do not answer
-// hold a switch for, at most, counted together.
-const HELD_SLOTS = 3;
 
 /**
  * How long the last pass of a volume's copy may take inside a switch (shrinkCopies): what a slot
@@ -107,26 +101,6 @@ function currentHeight() {
 function advancedWorkflows() {
   // eslint-disable-next-line global-require
   return require('./advancedWorkflows');
-}
-
-/**
- * The most of an app's holders an update takes down at once: a minority of them, so that a quorum
- * kept among its instances (a Raft cluster across its holders) survives.
- * @param {number} holders
- * @returns {number} max(1, floor((holders - 1) / 2))
- */
-function mostDown(holders) {
-  return Math.max(1, Math.floor((holders - 1) / 2));
-}
-
-/**
- * How many groups an app's holders are dealt into for an update, so that a group, which goes down
- * in a slot of its own, is at most mostDown of them.
- * @param {number} holders
- * @returns {number}
- */
-function groupsOf(holders) {
-  return Math.max(1, Math.ceil(holders / mostDown(holders)));
 }
 
 /**
