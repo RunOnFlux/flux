@@ -4,6 +4,9 @@ import { EventSource } from 'eventsource';
 import { getSubnetConfig } from './subnet-config.js';
 import { infraDeathError, offInfraDeath, onInfraDeath } from './infra-death.js';
 import { dbClient } from './db-client.js';
+import { RENAMED_EVENTS, currentName, refuseUnusedRows } from './renamed-events.js';
+
+refuseUnusedRows();
 
 export function nodeClient(nodeNum) {
   // Not constants: a node's address can change, and a client bound to where the
@@ -474,16 +477,18 @@ export function nodeClient(nodeNum) {
         // pass over an app CHANGING - excluded becoming a candidate, or the
         // reverse. That happens rarely, which is what makes it an event.
         'spawner:candidacy',
+        ...RENAMED_EVENTS.map((row) => row.name),
       ]) {
         eventSource.addEventListener(name, (e) => {
+          const data = JSON.parse(e.data);
           const entry = {
-            event: e.type,
-            data: JSON.parse(e.data),
+            event: currentName(e.type, data),
+            data,
             id: parseInt(e.lastEventId, 10) || 0,
           };
           eventBuffer.push(entry);
-          emitter.emit(e.type, entry);
-          subscribers.emit(e.type, entry);
+          emitter.emit(entry.event, entry);
+          subscribers.emit(entry.event, entry);
         });
       }
     });
