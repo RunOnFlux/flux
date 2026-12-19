@@ -16,7 +16,8 @@
  * past boot's deadline where the lapse is the subject, an hour on where a peer comes
  * back first.
  *
- * With a peer and the app database still not ready, boot removes the apps: 4806.
+ * Holding the network (the peers gate open) with the app database still not ready, boot
+ * removes the apps: 4806.
  *
  * A node shut down while it cannot be heard neither sends nor records its shutdown, so
  * its own location records keep their expiry and match the network's; heard, it
