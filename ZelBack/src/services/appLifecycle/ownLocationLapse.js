@@ -14,6 +14,9 @@
 // boot has handed its apps over - an app boot has not decided is boot's, and one
 // another removal holds is that removal's - and from its claim the app is departing:
 // never started, never announced, and removed.
+//
+// A read of the local database that fails - this node's records, or its installed apps
+// when it acts - is made again once the database may answer it (utils/databaseRetry).
 
 const config = require('config');
 const log = require('../../lib/log');
@@ -22,6 +25,7 @@ const fluxNetworkHelper = require('../fluxNetworkHelper');
 const globalState = require('../utils/globalState');
 const fluxEventBus = require('../utils/fluxEventBus');
 const { AsyncGate } = require('../utils/asyncGate');
+const { DatabaseRetry, RETRY_MS: READ_RETRY_MS } = require('../utils/databaseRetry');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { RUNNING_EXPIRY_MS, LAPSE_MARGIN_MS } = require('../utils/appConstants');
 const appQueryService = require('../appQuery/appQueryService');
@@ -29,7 +33,6 @@ const appPlacements = require('../appManagement/appPlacements');
 const appUninstaller = require('./appUninstaller');
 
 const globalAppsLocations = config.database.appsglobal.collections.appsLocations;
-
 
 // Open once boot has handed this node's apps to their lapses.
 const bootHandedOver = new AsyncGate('bootHandedOver');
@@ -42,6 +45,8 @@ const due = new Set();
 // Apps whose lapse has claimed them, each held as departing until it has acted.
 const claimed = new Set();
 let acting = null;
+// Each failed read waiting to be made again.
+const retries = new DatabaseRetry();
 
 /**
  * Whether a location record lapsing at `expireAt` leaves time to announce its app.
@@ -72,11 +77,12 @@ async function remove(appName) {
  * Removes every app whose lapse is due and still stands: installed, and not taken again
  * here after the record its lapse was armed from (another install of that name). Each
  * app acted on stops being held as departing once its removal ends.
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} Whether the installed apps were read; unread, every app
+ *   stays claimed.
  */
 async function actOnClaimed() {
   const names = [...claimed];
-  if (!names.length) return;
+  if (!names.length) return true;
   let installed;
   let placements;
   try {
@@ -85,12 +91,8 @@ async function actOnClaimed() {
     installed = new Set(res.data.map((application) => application.name));
     placements = await appPlacements.placementsOf(names);
   } catch (error) {
-    log.error(`ownLocationLapse - the installed apps could not be read, judged again once the local database answers: ${error.message}`);
-    // A read the database did not answer has closed the gate by now; one it
-    // answered with an error waits for it to close and open again.
-    if (globalState.localDatabase.ready) await globalState.localDatabase.waitClosed();
-    await globalState.localDatabase.wait();
-    return;
+    log.error(`ownLocationLapse - the installed apps could not be read, read again: ${error.message}`);
+    return false;
   }
   const lapsed = [];
   names.forEach((name) => {
@@ -101,7 +103,7 @@ async function actOnClaimed() {
     if (installed.has(name) && !takenAfter) lapsed.push(name);
     else globalState.departingApps.leave(name);
   });
-  if (!lapsed.length) return;
+  if (!lapsed.length) return true;
   log.warn(`ownLocationLapse - this node's location records of ${lapsed.join(', ')} lapsed; removing them`);
   fluxEventBus.publish('apps:ownLocationsLapsed', { names: lapsed });
   // One at a time, as every removal runs.
@@ -110,6 +112,7 @@ async function actOnClaimed() {
     await remove(name); // eslint-disable-line no-await-in-loop
     globalState.departingApps.leave(name);
   }
+  return true;
 }
 
 /**
@@ -117,12 +120,13 @@ async function actOnClaimed() {
  * @returns {Promise<void>}
  */
 function act() {
-  if (!acting) {
-    acting = actOnClaimed().finally(() => {
-      acting = null;
-      if (claimed.size) act();
-    });
-  }
+  if (acting) return acting;
+  retries.cancel('installedApps');
+  acting = actOnClaimed().catch(() => false).then((read) => {
+    acting = null;
+    if (!read) retries.schedule('installedApps', act);
+    else if (claimed.size) act();
+  });
   return acting;
 }
 
@@ -199,15 +203,20 @@ function bootDecided() {
 }
 
 /**
- * Arms each app's lapse from this node's location records once the node knows its
- * address and the local database answers.
+ * Arms each app's lapse from this node's location records at `localSocketAddr`.
+ * @param {string} localSocketAddr
  * @returns {Promise<void>}
  */
-async function start() {
-  const localSocketAddr = await fluxNetworkHelper.waitForLocalSocketAddress();
-  await globalState.localDatabase.wait();
-  const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
-  const rows = await dbHelper.findInDatabase(database, globalAppsLocations, { ip: localSocketAddr }, { projection: { _id: 0, name: 1, broadcastedAt: 1, expireAt: 1 } });
+async function armFromRecords(localSocketAddr) {
+  let rows;
+  try {
+    const database = dbHelper.databaseConnection().db(config.database.appsglobal.database);
+    rows = await dbHelper.findInDatabase(database, globalAppsLocations, { ip: localSocketAddr }, { projection: { _id: 0, name: 1, broadcastedAt: 1, expireAt: 1 } });
+  } catch (error) {
+    log.error(`ownLocationLapse - this node's location records could not be read, read again: ${error.message}`);
+    retries.schedule('records', () => { armFromRecords(localSocketAddr); });
+    return;
+  }
   rows.forEach((row) => {
     const broadcastedAt = new Date(row.broadcastedAt).getTime();
     const expireAt = new Date(row.expireAt).getTime();
@@ -216,10 +225,22 @@ async function start() {
 }
 
 /**
+ * Arms each app's lapse from this node's location records once the node knows its
+ * address and the local database answers.
+ * @returns {Promise<void>}
+ */
+async function start() {
+  const localSocketAddr = await fluxNetworkHelper.waitForLocalSocketAddress();
+  await globalState.localDatabase.wait();
+  await armFromRecords(localSocketAddr);
+}
+
+/**
  * Stops every lapse.
  * @returns {void}
  */
 function stop() {
+  retries.cancelAll();
   lapses.forEach((lapse) => clearTimeout(lapse.timer));
   lapses.clear();
   claimed.forEach((name) => globalState.departingApps.leave(name));
@@ -230,6 +251,7 @@ function stop() {
 
 module.exports = {
   LAPSE_MARGIN_MS,
+  READ_RETRY_MS,
   outlastsMargin,
   announced,
   bootDecided,
