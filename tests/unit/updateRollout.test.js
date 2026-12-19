@@ -670,6 +670,35 @@ describe('updateRollout', () => {
       expect(updateRollout.stateOf('myapp')).to.include({ state: 'ready', switchAt: booked.switchAt + 2 * booked.gap });
     });
 
+    it('neither switches nor takes another slot while its holders cannot be asked, and asks again once the database answers', async () => {
+      const wasAnswering = globalState.localDatabase.ready;
+      globalState.localDatabase.close('no answer');
+      try {
+        askHolders.onFirstCall().rejects(new Error('server selection timed out'));
+        const booked = await ready();
+        await atSwitch(booked);
+        for (let slot = 0; slot < 4; slot += 1) {
+          advance(booked.gap);
+          // eslint-disable-next-line no-await-in-loop
+          await settle();
+        }
+
+        expect(switches(), 'switched without asking').to.equal(0);
+        sinon.assert.calledOnce(askHolders);
+        expect(intents.myapp, 'its intent kept').to.equal(null);
+
+        globalState.localDatabase.open('answered');
+        await settle();
+        await atSwitch(updateRollout.stateOf('myapp'));
+
+        sinon.assert.calledTwice(askHolders);
+        expect(switches()).to.equal(1);
+      } finally {
+        if (wasAnswering) globalState.localDatabase.open('answered');
+        else globalState.localDatabase.close('as it was');
+      }
+    });
+
     it('asks a holder still deciding a shrink once more, and goes if it has backed off', async () => {
       askHolders.onFirstCall().resolves([{ ip: OTHER, doing: 'shrinking', down: false }]);
       askHolders.onSecondCall().resolves([{ ip: OTHER, doing: null, down: false }]);

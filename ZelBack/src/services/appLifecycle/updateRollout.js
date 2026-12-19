@@ -63,6 +63,7 @@ const dockerService = require('../dockerService');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const handbackTurns = require('../utils/handbackTurns');
 const updatePeers = require('./updatePeers');
+const { DatabaseRetry } = require('../utils/databaseRetry');
 const { localAppsInformation, globalAppsInformation, globalAppsLocations } = require('../utils/appConstants');
 const {
   MAX_RETRY_BLOCKS, SLOT_MS_PER_COMPONENT, SWITCH_MS_PER_COMPONENT, HELD_SLOTS, mostDown, groupsOf,
@@ -86,6 +87,9 @@ function lastPassBudgetMs() {
 const updates = new Map();
 // appName -> the timer that switches its update in its slot.
 const timers = new Map();
+// Updates whose holders could not be asked, the local database not completing what the asking
+// needs: each is taken up again once the database may answer.
+const unasked = new DatabaseRetry();
 // Apps whose evaluation failed, evaluated again at the next block; EVERY_APP when the installed
 // apps could not be listed.
 const unevaluated = new Set();
@@ -189,6 +193,7 @@ function switchTime({
 function cancelTimer(appName) {
   clearTimeout(timers.get(appName));
   timers.delete(appName);
+  unasked.cancel(appName);
 }
 
 function forget(appName) {
@@ -318,18 +323,33 @@ async function goIfClear(appName, update) {
     log.error(`updateRollout - ${appName}: its holders could not be asked: ${error.message}`);
     answers = null;
   }
+  if (!answers) {
+    await appsRuntimeState.setUpdateIntent(appName, null).catch(() => {});
+    if (updates.get(appName)?.hash !== update.hash) return;
+    fluxEventBus.publish('update:asked', {
+      name: appName, hash: update.hash, doing, go: false, why: 'its holders could not be asked', answers: [], at: Date.now(),
+    });
+    // Never down without asking: that could take more of the app's holders down than may be.
+    // Asked again once the database may answer, in its slot if that is still running, or in
+    // its group's next.
+    unasked.schedule(appName, () => {
+      const current = updates.get(appName);
+      if (current?.hash === update.hash) inSlot(appName, current);
+    });
+    return;
+  }
   if (updates.get(appName)?.hash !== update.hash) {
     await appsRuntimeState.setUpdateIntent(appName, null).catch(() => {});
     return;
   }
-  const verdict = answers ? verdictOf(update, answers) : { go: false, why: 'its holders could not be asked' };
+  const verdict = verdictOf(update, answers);
   fluxEventBus.publish('update:asked', {
     name: appName,
     hash: update.hash,
     doing,
     go: verdict.go,
     why: verdict.why,
-    answers: (answers ?? []).map(({ ip, doing: theirs, down, unanswered }) => ({
+    answers: answers.map(({ ip, doing: theirs, down, unanswered }) => ({
       ip, doing: theirs ?? null, down: Boolean(down), unanswered: Boolean(unanswered),
     })),
     at: Date.now(),
@@ -707,6 +727,7 @@ module.exports = {
   // For tests.
   clearForTests: () => {
     [...timers.keys()].forEach(cancelTimer);
+    unasked.cancelAll();
     updates.clear();
     unevaluated.clear();
   },
