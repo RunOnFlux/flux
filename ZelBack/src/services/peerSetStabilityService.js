@@ -32,9 +32,10 @@
  * EXPIRY ENDS IT. The DOS stops the node confirming, so a node whose network does
  * not settle falls off fluxd's list. Off the list it holds no peers and can show
  * nothing, so when fluxd reports it expired the DOS is released and the tally
- * cleared: the operator's start is a new node. If its network still fails it
- * collapses five more times and is out again, and dosRecurrenceService holds a
- * node that keeps doing so out for longer each time.
+ * cleared, and the operator's start brings it back. If its network still fails
+ * it collapses five more times and is out again; dosRecurrenceService quarantines
+ * it once it is confirmed again, and holds a node that keeps failing out for
+ * longer each time.
  */
 
 const config = require('config');

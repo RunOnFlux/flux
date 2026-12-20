@@ -14,10 +14,12 @@ import {
   waitForPeerSetDos, waitForPeerSetDosReleased, assertNoEvent, waitFor,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { peerSetSweepsPerWindow, PARTITION_PEERS } from '../framework/coupled-knobs.js';
+import { peerSetSweepsPerWindow, PARTITION_PEERS, loadSharedConfig } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
+// the fleet's quarantine after a failure, in blocks (config.dosRecurrence)
+const { quarantineBlocks: QUARANTINE_BLOCKS } = loadSharedConfig().dosRecurrence;
 
 // THE FLEET IS THE POINT OF THIS SUITE. The rule is unit-tested down to the
 // arithmetic - five dips inside two hours, the window rolling, the tally capped
@@ -416,11 +418,14 @@ describe('Coming back needs the peer set up, not merely quiet', function () {
 
 // The DOS stops the node confirming, so a node whose network does not settle
 // falls off fluxd's list. Off it the node holds no peers and can never show a
-// peered window, so fluxd reporting it expired is what ends the DOS.
-describe('An expired node is released, and its start is a new node', function () {
+// peered window, so fluxd reporting it expired is what ends the DOS and clears
+// the tally. The quarantine a failure earns runs once the operator's start has
+// the node confirmed again, when it can take apps.
+describe('An expired node is released, and its start brings it back', function () {
   let env;
   let node;
   let nodeIp;
+  let expiredAt;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
@@ -457,9 +462,9 @@ describe('An expired node is released, and its start is a new node', function ()
     const held = await node.getDOSState();
     expect(held.data.dosMessage ?? '', 'the node was not out of service before it expired').to.contain('Peer set unstable');
 
-    const anchor = node.getLastEventId();
+    expiredAt = node.getLastEventId();
     await setNodeStatus(nodeIp, 'expired');
-    const released = await waitForPeerSetDosReleased(node, 120000, { afterId: anchor });
+    const released = await waitForPeerSetDosReleased(node, 120000, { afterId: expiredAt });
     expect(released.data.reason).to.contain('expired');
 
     const res = await node.getDOSState();
@@ -467,14 +472,26 @@ describe('An expired node is released, and its start is a new node', function ()
     expect(res.data.dosState, 'the node is still out of service').to.not.equal(100);
   });
 
+  it('quarantines the node from its confirmation after the operator starts it, not while it was expired', async function () {
+    this.timeout(180000);
+    const { record } = await node.getTestState('dosRecurrence');
+    expect(record.episodeHeights.length, 'the peer-set DOS was not counted as a failure').to.equal(1);
+    expect(record.awaitingExit, 'the episode was closed while the node was expired').to.equal(true);
+    await assertNoEvent(node, 'placementHold:set', (d) => d.owner === 'dosRecurrence', 15000, { afterId: expiredAt });
+
+    const backAnchor = node.getLastEventId();
+    await clearAllNodeStatus();
+    const { id: confirmedAt } = await node.waitForEvent('confirmation:changed', (d) => d.confirmed === true, 60000, { afterId: backAnchor });
+    const { id: heldAt } = await node.waitForEvent('placementHold:set', (d) => d.owner === 'dosRecurrence', 30000, { afterId: backAnchor });
+    expect(heldAt, 'quarantined before fluxd confirmed the node').to.be.greaterThan(confirmedAt);
+    const { record: after } = await node.getTestState('dosRecurrence');
+    expect(after.placementHold?.blocks).to.equal(QUARANTINE_BLOCKS);
+  });
+
   it('does not count the collapses from before the expiry once the operator starts it', async function () {
     this.timeout(300000);
     const released = await node.getDOSState();
     expect(released.data.dosMessage ?? '', 'the node was never released, so a collapse could not raise a new DOS').to.not.contain('Peer set unstable');
-
-    const backAnchor = node.getLastEventId();
-    await clearAllNodeStatus();
-    await node.waitForEvent('confirmation:changed', (d) => d.confirmed === true, 60000, { afterId: backAnchor });
     await restorePeerSet(env);
 
     // One collapse short of the threshold: with the old tally kept it is the third.
