@@ -89,7 +89,7 @@ describe.skip('2284: a removal cut short by a restart finishes and is not tamper
     since = Date.now();
     restarted = subject().getLastEventId();
     await restartFluxos(subject().container);
-    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.appDatabase === true, {
       blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
     });
   });

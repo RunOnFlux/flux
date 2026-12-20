@@ -45,6 +45,9 @@ const READ_ANSWERED_WITHIN_MS = 3 * CALL_TIMEOUT_MS + 10 * 1000;
 // Over a read's whole budget with room to tell it from the hold, and over three
 // of the schema step's bounds.
 const HOLD_MS = 75 * 1000;
+// Longer than HOLD_MS, below LOCATION_TTL_S (coupled-knobs).
+const ABSENCE_GRACE_S = 120;
+const LOCATION_TTL_S = 300;
 // The driver's own words for a round trip and for a pooled-connection wait that ran
 // out, in a whole error and in its message alike, and nothing else logs them. One of
 // them shows the calls failed, so the assertions below are about failed calls.
@@ -70,7 +73,12 @@ describe('a database that stops answering takes nothing down', function () {
       hookCtx: this,
       nodes: 10,
       tickerAutostart: false,
-      configOverrides: { database: { callTimeoutMs: CALL_TIMEOUT_MS, maintenanceCallTimeoutMs: MAINTENANCE_CALL_TIMEOUT_MS } },
+      configOverrides: {
+        database: { callTimeoutMs: CALL_TIMEOUT_MS, maintenanceCallTimeoutMs: MAINTENANCE_CALL_TIMEOUT_MS },
+        // A hold outlasts a read's whole budget, and the absence grace outlasts the
+        // hold: the stall is a failure each caller handles, never a lost database.
+        fluxapps: { absenceGraceS: ABSENCE_GRACE_S, locationTtlS: LOCATION_TTL_S },
+      },
     });
     await bootAndPeer(env);
     ({ index: runningIdx } = await seedSimpleApp(env, runningName));

@@ -108,6 +108,20 @@ function startBroadcasting() {
 }
 
 /**
+ * Announce this node's apps now rather than at the next cycle, where it announces at
+ * all. A node that withdrew its announcements (announcementWithdrawal) renews them so
+ * once it runs its apps again: its records were shortened to the absence grace, and the
+ * next cycle can come after they lapse.
+ * @param {string} reason For the log.
+ * @returns {void}
+ */
+function announceNow(reason) {
+  if (!broadcasting) return;
+  log.info(`peerNotification - ${reason}, broadcasting now`);
+  checkAndNotifyPeersOfRunningApps();
+}
+
+/**
  * Stop announcing, and return once the cycle in flight has finished.
  *
  * @returns {Promise<void>}
@@ -191,6 +205,10 @@ async function checkAndNotifyPeersOfRunningApps() {
     // app boot keeps is named before it starts, inside the window its location
     // record has left, and an app boot removes is held as departing by then.
     await globalState.waitForBootAppsDecided();
+    // It names apps from the app database only once that is current: one not synced
+    // since the local database last answered could name an app the network has
+    // since removed, and renew its record.
+    await globalState.appDatabase.wait();
     // Every app installed at start has a record before the first snapshot reads them.
     await appPlacements.waitForBackfill();
 
@@ -373,4 +391,5 @@ module.exports = {
   checkAndNotifyPeersOfRunningApps,
   startBroadcasting,
   stopBroadcasting,
+  announceNow,
 };

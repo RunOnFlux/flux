@@ -274,7 +274,7 @@ describe('Orchestrator: SYNCING to READY', function () {
       await waitForSpawnerResumed(env.clients[0], 20000);
     });
 
-    it('should have dbReady set (spawner not blocked on db_not_ready)', async function () {
+    it('should have appDatabase set (spawner not blocked on db_not_ready)', async function () {
       this.timeout(30000);
       const resumeEvent = env.clients[0].getEventBuffer()
         .find((e) => e.event === 'spawner:resumed');

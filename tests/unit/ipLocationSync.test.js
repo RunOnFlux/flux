@@ -354,7 +354,7 @@ describe('ipLocationSync tests', () => {
   // THE TABLE IS FETCHED ON THE BUNDLE, NOT ON A TIMER.
   //
   // The bundle names which file is the table and what it must hash to, so this module cannot
-  // do anything until one arrives. It starts on dbReady, which is a fact about the app
+  // do anything until one arrives. It starts on appDatabase, which is a fact about the app
   // database and says nothing about policy; both chains hang off the peer threshold and
   // nothing orders them. Before the subscription the two outcomes were "policy happened to
   // be there" and "wait out a ten-minute backoff", picked by a race.

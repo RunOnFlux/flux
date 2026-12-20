@@ -110,7 +110,7 @@ describe('2022: a restart between an update dropping a component and its row is 
     const since = Date.now();
     const restarted = subject().getLastEventId();
     await restartFluxos(subject().container);
-    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.appDatabase === true, {
       blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
     });
 

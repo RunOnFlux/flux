@@ -579,20 +579,22 @@ describe('routeGuards', () => {
   [
     {
       guard: requireRegistryReady,
-      flag: 'dbReady',
+      read: () => globalState.appDatabase.ready,
+      set: (open) => (open ? globalState.appDatabase.open('test') : globalState.appDatabase.close('test')),
       path: '/apps/globalappsspecifications',
       names: /registry/i,
       notNames: /location/i,
     },
     {
       guard: requireAppStateReady,
-      flag: 'appStateAuthoritative',
+      read: () => globalState.appStateAuthoritative,
+      set: (value) => { globalState.appStateAuthoritative = value; },
       path: '/apps/locations',
       names: /location/i,
       notNames: /registry/i,
     },
   ].forEach(({
-    guard, flag, path, names, notNames,
+    guard, read, set, path, names, notNames,
   }) => {
     describe(guard.name, () => {
       let app;
@@ -602,8 +604,8 @@ describe('routeGuards', () => {
 
       beforeEach(() => {
         clearCache();
-        flagBefore = globalState[flag];
-        globalState[flag] = false;
+        flagBefore = read();
+        set(false);
         handlerCalls = 0;
         app = express();
         app.get(path, guard, cache('30 seconds'), (req, res) => {
@@ -613,7 +615,7 @@ describe('routeGuards', () => {
       });
 
       afterEach(async () => {
-        globalState[flag] = flagBefore;
+        set(flagBefore);
         clearCache();
         if (server) { await closeServer(server); server = null; }
       });
@@ -639,17 +641,17 @@ describe('routeGuards', () => {
 
       it('answers from the handler once the store is ready, not from a remembered refusal', async () => {
         await get();
-        globalState[flag] = true;
+        set(true);
         const res = await get();
         expect(res.status).to.equal(200);
         expect(handlerCalls).to.equal(1);
       });
 
       it('refuses again when the store stops being ready, over an answer the cache remembered', async () => {
-        globalState[flag] = true;
+        set(true);
         const open = await get();
         expect(open.status).to.equal(200);
-        globalState[flag] = false;
+        set(false);
         const res = await get();
         expect(res.status).to.equal(503);
         expect(handlerCalls).to.equal(1);
