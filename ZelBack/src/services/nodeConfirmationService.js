@@ -140,10 +140,13 @@ function readExpiry(status) {
 async function poll() {
   const prevDaemonConfirmed = daemonConfirmed;
   let rpcReachable = false;
+  // What fluxd answered this question.
+  let answered = 'unanswered';
   try {
     const response = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
     if (response.status === 'success') {
       rpcReachable = true;
+      answered = response.data?.status ?? 'none';
       lastSuccessfulPoll = Date.now();
       daemonAnswering.open('fluxd answered');
       // A fluxd still loading its chain names its collateral, not yet whether the
@@ -168,7 +171,7 @@ async function poll() {
   } catch (error) {
     // RPC unreachable — keep previous daemonConfirmed value
   }
-  fluxEventBus.count('confirmation:polled', 'status', rpcReachable ? (daemonStatus ?? 'none') : 'unanswered');
+  fluxEventBus.count('confirmation:polled', 'status', answered);
 
   // Future: use in-band NAK-based confirmation check instead of timeout.
   // See dev/in-band-confirmation-check.md
