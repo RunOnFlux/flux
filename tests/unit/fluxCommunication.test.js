@@ -7,7 +7,7 @@ const config = require('config');
 const objectHash = require('object-hash');
 const WebSocket = require('ws');
 const { expect } = require('chai');
-const { MongoNetworkTimeoutError } = require('mongodb');
+const { MongoNetworkTimeoutError, MongoServerError } = require('mongodb');
 const log = require('../../ZelBack/src/lib/log');
 const { Privilege, authOf } = require('../../ZelBack/src/services/utils/privileges');
 const { FluxTTLCache } = require('../../ZelBack/src/services/utils/cacheManager');
@@ -3487,6 +3487,42 @@ describe('fluxCommunication tests', () => {
 
         sinon.assert.calledOnce(messageStore.storeAppStateEvent);
         sinon.assert.notCalled(holdStub);
+      });
+
+      // Two upserts of one row racing: the database answers a duplicate key, and the
+      // write goes through when made again.
+      it('is handled again at once, and not held, when the database answered with an error and then writes it', async () => {
+        messageStore.storeAppStateEvent.onFirstCall().rejects(new MongoServerError({ message: 'E11000 duplicate key error', code: 11000 }));
+        messageStore.storeAppStateEvent.resolves();
+
+        await peerManager.messageDispatcher(removal(), socket);
+        await settled(() => messageStore.storeAppStateEvent.calledTwice);
+        await settled(() => false);
+
+        sinon.assert.calledTwice(messageStore.storeAppStateEvent);
+        sinon.assert.notCalled(holdStub);
+      });
+
+      it('is held when the database answers with an error twice', async () => {
+        messageStore.storeAppStateEvent.rejects(new MongoServerError({ message: 'E11000 duplicate key error', code: 11000 }));
+        const message = removal();
+
+        await peerManager.messageDispatcher(message, socket);
+        await settled(() => holdStub.called);
+
+        sinon.assert.calledTwice(messageStore.storeAppStateEvent);
+        sinon.assert.calledOnce(holdStub);
+        expect(holdStub.firstCall.args[0]).to.equal(message);
+      });
+
+      it('is held at once, not handled again, when the database did not answer in time', async () => {
+        messageStore.storeAppStateEvent.rejects(new MongoServerError({ message: 'operation exceeded time limit', code: 50, codeName: 'MaxTimeMSExpired' }));
+
+        await peerManager.messageDispatcher(removal(), socket);
+        await settled(() => holdStub.called);
+
+        sinon.assert.calledOnce(messageStore.storeAppStateEvent);
+        sinon.assert.calledOnce(holdStub);
       });
     });
 

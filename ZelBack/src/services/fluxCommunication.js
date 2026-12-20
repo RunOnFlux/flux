@@ -1453,6 +1453,9 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
           // A copy that cannot settle the message lets the next one in once it is handled.
           Promise.resolve()
             .then(() => handler(msgObj, peerSocket))
+            // An error the database answered with (a write conflict, two upserts of one
+            // row racing) is handled again at once, before the message is held.
+            .catch((e) => (dbHelper.isAnsweredDatabaseError(e) ? handler(msgObj, peerSocket) : Promise.reject(e)))
             .catch((e) => {
               // The database did not write it: held, and handled again once it may.
               if (dbHelper.isDatabaseError(e)) heldAppMessages.hold(msgObj, messageHash, () => handler(msgObj, peerSocket));
