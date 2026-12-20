@@ -617,6 +617,22 @@ describe('nodeConfirmationService', () => {
       expect(callback.calledOnce).to.equal(true);
     });
 
+    it('fires once for one expiry that fluxd reports again after loading its chain', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+
+      setupExpired();
+      await advancePoll();
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+      setupExpired();
+      await advancePoll();
+
+      expect(callback.calledOnce).to.equal(true);
+    });
+
     it('fires again when a node started after expiring expires again', async () => {
       const callback = sinon.spy();
       service.onNodeExpired(callback);

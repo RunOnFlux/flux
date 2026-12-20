@@ -126,14 +126,16 @@ async function poll() {
       lastSuccessfulPoll = Date.now();
       daemonStale = false;
       // A fluxd still loading its chain names its collateral, not yet whether the
-      // chain confirms the node: the confirmation stays as it was.
-      if (response.data?.status !== LOADING_CHAIN) daemonConfirmed = response.data?.status === 'CONFIRMED';
-      const prevDaemonStatus = daemonStatus;
-      daemonStatus = response.data?.status ?? null;
-      if (daemonStatus === EXPIRED && prevDaemonStatus !== EXPIRED) {
-        log.info('nodeConfirmationService - fluxd reports this node expired');
-        for (const cb of expiredListeners) {
-          try { cb(); } catch (e) { log.error(e); }
+      // chain confirms or has expired the node: both stay as they were.
+      if (response.data?.status !== LOADING_CHAIN) {
+        daemonConfirmed = response.data?.status === 'CONFIRMED';
+        const prevDaemonStatus = daemonStatus;
+        daemonStatus = response.data?.status ?? null;
+        if (daemonStatus === EXPIRED && prevDaemonStatus !== EXPIRED) {
+          log.info('nodeConfirmationService - fluxd reports this node expired');
+          for (const cb of expiredListeners) {
+            try { cb(); } catch (e) { log.error(e); }
+          }
         }
       }
       ownCollateral.set(ownCollateral.fromStatus(response.data));
