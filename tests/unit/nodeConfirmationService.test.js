@@ -36,7 +36,8 @@ describe('nodeConfirmationService', () => {
   let chainHeightStub;
   // The chain's height in these tests, and a node fluxd last confirmed at it.
   const TIP = 2000000;
-  const EXPIRY_MS = 640 * 30000;
+  // A confirmation's longest life past fluxd's answer: 640 blocks and the 10-block margin.
+  const EXPIRY_MS = 650 * 30000;
 
   beforeEach(() => {
     chainHeightStub = sinon.stub().returns(TIP);
@@ -1068,7 +1069,7 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledOnce).to.be.true;
 
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
-      await advanceByMinutes(321);
+      await advanceByMinutes(326);
       expect(confirmCb.calledTwice).to.be.true;
 
       await advancePoll();
@@ -1078,13 +1079,13 @@ describe('nodeConfirmationService', () => {
     });
 
     describe('while fluxd does not answer, the network\'s expiry of the node', () => {
-      it('is counted from the block that last confirmed the node, not from fluxd\'s last answer', async () => {
+      it('is counted from the block that last confirmed the node, with the margin for slow blocks', async () => {
         setupConfirmed();
         confirmedAt(TIP - 600);
         await service.start();
         getFluxNodeStatusStub.rejects(new Error('connection refused'));
 
-        clock.setSystemTime(Date.now() + 40 * 30000 - POLL_INTERVAL_MS - 1);
+        clock.setSystemTime(Date.now() + 50 * 30000 - POLL_INTERVAL_MS - 1);
         await advancePoll();
         expect(service.isConfirmed(), 'lost before the expiry').to.equal(true);
         await advancePoll();
@@ -1115,7 +1116,20 @@ describe('nodeConfirmationService', () => {
         expect(service.isConfirmed()).to.equal(true);
       });
 
-      it('is kept from an earlier answer while the chain\'s height is unknown', async () => {
+      it('is kept while fluxd reports the same confirmation and the chain\'s height is unknown', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        chainHeightStub.returns(0);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 51 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'the moment from the chain\'s height was dropped').to.equal(false);
+      });
+
+      it('counts 650 blocks from an answer that reports a later confirmation while the chain\'s height is unknown', async () => {
         setupConfirmed();
         confirmedAt(TIP - 600);
         await service.start();
@@ -1124,9 +1138,38 @@ describe('nodeConfirmationService', () => {
         await advancePoll();
         getFluxNodeStatusStub.rejects(new Error('connection refused'));
 
-        clock.setSystemTime(Date.now() + 41 * 30000);
+        clock.setSystemTime(Date.now() + 51 * 30000);
         await advancePoll();
-        expect(service.isConfirmed(), 'an expiry set without the chain\'s height').to.equal(false);
+        expect(service.isConfirmed(), 'ended at the earlier confirmation\'s moment').to.equal(true);
+        clock.setSystemTime(Date.now() + EXPIRY_MS);
+        await advancePoll();
+        expect(service.isConfirmed(), 'kept past 650 blocks from the answer').to.equal(false);
+      });
+
+      it('ends 650 blocks after fluxd\'s last answer when the chain\'s height was never known', async () => {
+        chainHeightStub.returns(0);
+        setupConfirmed();
+        await service.start();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + EXPIRY_MS - POLL_INTERVAL_MS - 1);
+        await advancePoll();
+        expect(service.isConfirmed(), 'lost before 650 blocks').to.equal(true);
+        await advancePoll();
+        expect(service.isConfirmed(), 'kept past 650 blocks with no height ever known').to.equal(false);
+      });
+
+      it('counts 650 blocks from the last answer while the chain\'s height is unknown', async () => {
+        chainHeightStub.returns(0);
+        setupConfirmed();
+        await service.start();
+        clock.setSystemTime(Date.now() + 300 * 30000);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 349 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'counted from the first answer, not the last').to.equal(true);
       });
     });
 
@@ -1155,7 +1198,7 @@ describe('nodeConfirmationService', () => {
       expect(service.canSendMessages()).to.be.true;
     });
 
-    it('should set daemonConfirmed false after 320 minutes', async () => {
+    it('should set daemonConfirmed false after 325 minutes', async () => {
       const confirmCb = sinon.spy();
       service.confirmed.onChange((confirmed) => confirmCb(confirmed));
 
@@ -1164,7 +1207,7 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledOnce).to.be.true;
 
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
-      await advanceByMinutes(321);
+      await advanceByMinutes(326);
 
       expect(service.isConfirmed()).to.be.false;
       expect(service.canSendMessages()).to.be.false;

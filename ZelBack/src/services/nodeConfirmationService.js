@@ -8,7 +8,7 @@ const { peerManager } = require('./utils/FluxPeerManager');
 const ownCollateral = require('./utils/ownCollateral');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
-const { BLOCK_MS, CONFIRMATION_EXPIRY_BLOCKS } = require('./utils/chainFacts');
+const { BLOCK_MS, CONFIRMATION_EXPIRY_BLOCKS, SLOW_BLOCKS_MARGIN } = require('./utils/chainFacts');
 const fluxEventBus = require('./utils/fluxEventBus');
 const log = require('../lib/log');
 
@@ -17,10 +17,13 @@ const DAEMON_STALE_MS = config.confirmation.daemonStaleMs;
 let daemonConfirmed = null;
 let started = false;
 let lastSuccessfulPoll = null;
-// When the network expires this node, as fluxd last confirmed it: CONFIRMATION_EXPIRY_BLOCKS
-// after the block that last confirmed it, timed from the chain's height at fluxd's answer.
-// null while unknown.
+// When the network expires this node at the latest, as fluxd last confirmed it; null while
+// fluxd does not confirm it. Past it, a fluxd that has stopped answering ends the
+// confirmation, so the confirmation ends whether fluxd comes back or not.
 let expiresAt = null;
+// The block that last confirmed the node, as of the moment set from the chain's height;
+// null when the moment was not set from it.
+let expiryConfirmedAt = null;
 let capabilityCheck = Promise.resolve();
 
 // fluxd confirms this node: unknown until fluxd first gives a status other than
@@ -114,20 +117,32 @@ function recheckWhileCapable() {
 }
 
 /**
- * Sets when the network expires this node from fluxd's status: unknown for a node fluxd
- * does not confirm, kept as it was while the chain's height is unknown.
+ * Sets when the network expires this node at the latest, from fluxd's status: none for a
+ * node fluxd does not confirm. A confirmation lasts CONFIRMATION_EXPIRY_BLOCKS past the
+ * block that last confirmed the node, timed from the chain's height while fluxd is synced,
+ * and stands while fluxd reports that same confirmation. Otherwise the network holds the
+ * confirmation fluxd reports no longer than that span past the answer, the only bound
+ * while the chain's height is unknown.
  * @param {object} status getfluxnodestatus's data.
  * @returns {void}
  */
 function readExpiry(status) {
   if (status?.status !== 'CONFIRMED') {
-    if (status?.status !== LOADING_CHAIN) expiresAt = null;
+    if (status?.status !== LOADING_CHAIN) {
+      expiresAt = null;
+      expiryConfirmedAt = null;
+    }
     return;
   }
   const lastConfirmed = Number(status.last_confirmed_height);
   const height = daemonServiceMiscRpcs.chainHeight();
-  if (!(lastConfirmed > 0) || !height) return;
-  expiresAt = Date.now() + (lastConfirmed + CONFIRMATION_EXPIRY_BLOCKS - height) * BLOCK_MS;
+  if (lastConfirmed > 0 && height) {
+    expiresAt = Date.now() + (lastConfirmed + CONFIRMATION_EXPIRY_BLOCKS + SLOW_BLOCKS_MARGIN - height) * BLOCK_MS;
+    expiryConfirmedAt = lastConfirmed;
+  } else if (expiryConfirmedAt === null || lastConfirmed !== expiryConfirmedAt) {
+    expiresAt = Date.now() + (CONFIRMATION_EXPIRY_BLOCKS + SLOW_BLOCKS_MARGIN) * BLOCK_MS;
+    expiryConfirmedAt = null;
+  }
 }
 
 async function poll() {
