@@ -5,7 +5,7 @@ import { fluxTeamKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
 import { setNodeStatus, clearNodeStatus, advanceBlock, advanceBlocks } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForDosChanged, waitFor,
+  waitForDaemonReady, waitForConfirmed, waitForDosChanged, waitFor,
   waitForBlockProcessed, waitForOrchestratorState, waitForSpawnerBlocked,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -22,7 +22,7 @@ describe('Confirmation loss consequences', function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, nodes: 1, tickerAutostart: false });
     await waitForDaemonReady(env.clients[0]);
-    await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(env.clients[0], true, 30000);
     await advanceBlock();
     await waitForBlockProcessed(env.clients[0], () => true, 20000);
     await advanceBlocks(251);
@@ -37,12 +37,12 @@ describe('Confirmation loss consequences', function () {
   it('should block the spawner when node loses confirmation', async function () {
     this.timeout(60000);
     await setNodeStatus(subnet.nodeIp(1), 'EXPIRED');
-    await waitForNodeStatus(env.clients[0], (d) => d.confirmed === false, 20000);
+    await waitForConfirmed(env.clients[0], false, 20000);
     await env.clients[0].waitForEvent('spawner:paused', () => true, 30000);
     await waitForOrchestratorState(env.clients[0], 'SYNCING', 10000);
 
     const events = env.clients[0].getEventBuffer();
-    const confirmationLostIdx = events.findIndex((e) => e.event === 'confirmation:changed' && e.data.confirmed === false);
+    const confirmationLostIdx = events.findIndex((e) => e.event === 'confirmed:lost');
     const pausedIdx = events.findIndex((e) => e.event === 'spawner:paused');
     const stateChangeIdx = events.findIndex((e) => e.event === 'orchestrator:stateChanged' && e.data.from === 'READY' && e.data.to === 'SYNCING');
     expect(confirmationLostIdx).to.be.greaterThan(-1);

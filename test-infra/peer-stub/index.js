@@ -76,6 +76,8 @@ let policyAnnouncementsReceived = 0;
 let unverifiableResponsesSent = 0;
 // Each fluxapprequest: { timestamp, from (the asking node's address), hashes, served }.
 const requestLog = [];
+// Each gossip hash a node asked this peer for, binary or JSON: { timestamp, from, hash }.
+const hashRequests = [];
 
 // What this peer answers when a node asks what it is holding, and when it was
 // asked. The arrival times are the point: a node decides promotion for every
@@ -375,6 +377,10 @@ async function handleMessage(ws, received, peerIp) {
   // Binary frames are the peer protocol's own encoding - hash traffic and the
   // app-state sync requests. This stub speaks the second only when asked to,
   // and a JSON parse error per incoming request is noise rather than a finding.
+  if (rawData[0] === peerCodec.MSG_TYPE.HASH_REQUEST && rawData.length === 21) {
+    hashRequests.push({ timestamp: Date.now(), from: peerIp, hash: peerCodec.decodeHashRequest(rawData).hash });
+    return;
+  }
   if (rawData[0] !== 0x7b) {
     if (UNVERIFIABLE_APP_STATE_SYNC) await handleSyncRequest(ws, rawData);
     else if (ANSWERING_APP_STATE_SYNC) await answerSyncRequest(ws, rawData);
@@ -383,6 +389,11 @@ async function handleMessage(ws, received, peerIp) {
   try {
     const msg = JSON.parse(rawData);
     const { data } = msg;
+
+    if (typeof msg.requestMessageHash === 'string') {
+      hashRequests.push({ timestamp: Date.now(), from: peerIp, hash: msg.requestMessageHash });
+      return;
+    }
 
     // A node telling its peers what it adopted. Counted and not answered: an announcement
     // asks for nothing.
@@ -742,8 +753,9 @@ const wsServer = http.createServer(async (req, res) => {
   }
 });
 
+// A peer connection at /ws/flux/<port> or /ws/flux, the two paths a node serves it on.
 wsServer.on('upgrade', (req, socket, head) => {
-  if (req.url.startsWith('/ws/flux/')) {
+  if (/^\/ws\/flux(\/|$)/.test(req.url)) {
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req);
     });
@@ -769,9 +781,9 @@ wsServer.listen(WS_PORT, () => {
 // exactly as it did: acquiring connections a suite did not ask for would change
 // peer counts under fleets that were written against the old behaviour.
 function askToBeDialled() {
-  const ask = (ip) => {
+  const ask = (target) => {
     const req = http.get(
-      `http://${ip}:${WS_PORT}/flux/addoutgoingpeer/${NODE_IP}:${WS_PORT}`,
+      `http://${target}/flux/addoutgoingpeer/${NODE_IP}:${WS_PORT}`,
       { timeout: 5000 },
       (res) => { res.resume(); },
     );
@@ -825,6 +837,7 @@ const controlServer = http.createServer(async (req, res) => {
         closes,
         messagesLoaded: messages.size,
         requestLog,
+        hashRequests,
         promotedFolderRequests,
         broadcastsSent,
         policyAsksAnswered,
@@ -1077,6 +1090,7 @@ const controlServer = http.createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/clear') {
       messages.clear();
       requestLog.length = 0;
+      hashRequests.length = 0;
       connectionsReceived = 0;
       requestsReceived = 0;
       messagesServed = 0;

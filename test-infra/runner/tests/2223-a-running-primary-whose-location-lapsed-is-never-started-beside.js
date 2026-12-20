@@ -33,9 +33,9 @@ const A = 0;
 const B = 1;
 const C = 2;
 const LOCATION_TTL_S = 240;
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // The lapse, the shutdown window a release would wait out, and several passes beyond.
-const WATCHED_MS = (LOCATION_TTL_S + SIGTERM_EXPIRY_S) * 1000 + 8 * 60 * 1000;
+const WATCHED_MS = (LOCATION_TTL_S + ABSENCE_GRACE_S) * 1000 + 8 * 60 * 1000;
 const appDir = (name) => `/mnt/appdata/flux-apps/flux${name}_${name}`;
 
 describe('a running primary whose location lapsed is never started beside', function () {
@@ -60,7 +60,7 @@ describe('a running primary whose location lapsed is never started beside', func
         fluxapps: {
           minOutgoing: 1,
           minIncoming: 1,
-          sigtermExpiryS: SIGTERM_EXPIRY_S,
+          absenceGraceS: ABSENCE_GRACE_S,
           locationTtlS: LOCATION_TTL_S,
         },
       },

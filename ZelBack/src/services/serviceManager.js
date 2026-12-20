@@ -48,9 +48,11 @@ const networkRecovery = require('./appSystem/networkRecovery');
 const volumeExecutor = require('./appSystem/volumeExecutor');
 const appStartupManager = require('./appLifecycle/appStartupManager');
 const bootDeadline = require('./utils/bootDeadline');
+const ownLocationLapse = require('./appLifecycle/ownLocationLapse');
 const hardwareValidationService = require('./appLifecycle/hardwareValidationService');
 const globalState = require('./utils/globalState');
 const { peerManager } = require('./utils/peerState');
+const { ABSENCE_GRACE_MS } = require('./utils/appConstants');
 const enterpriseNetwork = require('./utils/enterpriseNetwork');
 const daemonNodeKey = require('./daemonService/daemonNodeKey');
 const ufwHelper = require('./utils/ufwHelper');
@@ -372,9 +374,10 @@ async function startFluxFunctions() {
     // As soon as MongoDB answers: a below-floor node stays up holding a sticky
     // DOS, so /flux/info names the version found and the version required.
     fluxNetworkHelper.checkMongoDbVersionAllowed(await dbHelper.getMongoDbVersion());
-    // A node over the limit on IP changes is out of service from its first
-    // moment with a database, before anything can ask whether it is fit, until
-    // the chain has passed its hold.
+    // A node over the limit on IP changes is out of service until the chain has
+    // passed its hold, from once the chain lists it at the address the hold moved
+    // it to: from its first moment with a database where its hold is in force.
+    fluxNetworkHelper.holdIpChangesOnceListed(nodeConfirmationService.listedHere);
     fluxNetworkHelper.startIpChangeHoldWatch();
     // A node that keeps going out of service is held out longer each time:
     // restored before anything can ask whether it is fit.
@@ -493,12 +496,12 @@ async function startFluxFunctions() {
     const upnpRouter = !upnpd.connection() && upnpService.isUPNP();
     bootDeadline.start([
       { name: 'fluxd ready', isMet: () => globalState.daemonReady === true, whenMet: () => globalState.waitForDaemonReady() },
-      // Only a node fluxd confirms serves apps, and only one confirmed gets the peers the
-      // app database is built from.
+      // Only a node the chain lists at the address it holds gets the peers the app
+      // database is built from, and serves apps.
       {
         name: 'the app database ready',
         isMet: () => globalState.dbReady === true,
-        whenMet: () => Promise.race([globalState.waitForDbReady(), nodeConfirmationService.whenNotConfirmed()]),
+        whenMet: () => Promise.race([globalState.waitForDbReady(), nodeConfirmationService.whenNotListedHere()]),
       },
       { name: 'this node\'s address', isMet: () => fluxNetworkHelper.getKnownLocalSocketAddress() !== null, whenMet: () => fluxNetworkHelper.waitForLocalSocketAddress() },
       ...(upnpRouter ? [{ name: 'the router taking this node\'s ports', isMet: () => upnpService.isUPNPReady(), whenMet: () => upnpService.whenUPNPReady() }] : []),
@@ -575,6 +578,11 @@ async function startFluxFunctions() {
       isAboveThreshold: () => peerManager.isAboveThreshold(),
     });
 
+    // The network is lost once the node has not held it for the absence grace.
+    // Only a node the chain lists at the address it holds can lose it: one listed
+    // elsewhere, or not at all, has no peers by design, and its loss is forgotten.
+    peerManager.network.setGrace(ABSENCE_GRACE_MS, { whileOpen: [nodeConfirmationService.listedHere] });
+
     // Whether this node's calls to other nodes reach them. Started beside the
     // peer-set watch because it draws its observer from the same network state,
     // and like it the check says why a node is out rather than leaving it silent.
@@ -640,8 +648,10 @@ async function startFluxFunctions() {
     // that stops exactly at the threshold has nothing left to re-trigger the decision.
     peerManager.on('peerThresholdReached', () => policyStore.noteThresholdReached());
     policyStore.start().catch((err) => log.error(`policyStore start error: ${err.message}`));
-    nodeConfirmationService.onMessageCapabilityChange((capable) => orchestrator.onMessageCapabilityChange(capable));
+    nodeConfirmationService.heard.onChange((capable) => orchestrator.onMessageCapabilityChange(capable));
     peerNotification.initialize();
+    // Removes the apps the network stops listing here, as their records lapse.
+    ownLocationLapse.start().catch((err) => log.error(`ownLocationLapse start error: ${err.message}`));
     appSpawner.initialize();
     appInstaller.setOnInstallComplete(() => peerNotification.checkAndNotifyPeersOfRunningApps());
     // a removed component's in-memory controller verdict dies with it - a

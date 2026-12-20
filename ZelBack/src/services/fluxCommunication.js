@@ -22,6 +22,8 @@ const { peerManager, PEER_SOURCE, CLOSE_CODES } = require('./utils/peerState');
 const { RUNNING_EXPIRY_MS, isArcane } = require('./utils/appConstants');
 const cacheManager = require('./utils/cacheManager').default;
 const networkStateService = require('./networkStateService');
+const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
+const daemonServiceFluxnodeRpcs = require('./daemonService/daemonServiceFluxnodeRpcs');
 const nodeConfirmationService = require('./nodeConfirmationService');
 const {
   extractIp, extractPort, normalizeSocketAddress, parseSocketAddress, socketAddressesMatch,
@@ -219,7 +221,7 @@ function settleHeldAppMessage({ message, from }, outcome) {
 }
 
 /**
- * The broadcasts of a sync response that verify. Rejects when any of them
+ * The broadcasts of a sync response that are well formed and verify. Rejects when any of them
  * could not be verified because the database did not answer: the response is
  * then not all recorded, and its peer has not answered.
  * @param {object[]} broadcasts
@@ -229,25 +231,24 @@ function settleHeldAppMessage({ message, from }, outcome) {
 async function batchVerifyBroadcasts(broadcasts, label) {
   if (broadcasts.length === 0) return [];
 
+  // A broadcast not shaped as its type says is not verified: nothing it carries is taken.
+  const shaped = broadcasts.filter((broadcast) => wellFormed(broadcast.data));
+  if (shaped.length < broadcasts.length) log.warn(`${label} - ${broadcasts.length - shaped.length} broadcasts are not well formed`);
+  if (shaped.length === 0) return [];
+
   const { VerifyResult } = fluxCommunicationUtils;
-  const verdicts = await fluxCommunicationUtils.verifyBroadcasts(broadcasts, {
+  const verdicts = await fluxCommunicationUtils.verifyBroadcasts(shaped, {
     verifySignatures: (items) => verifyPool.verify(items),
   });
   const unreadable = verdicts.filter(({ result }) => result === VerifyResult.UNREADABLE).length;
   if (unreadable > 0) throw new Error(`${label} - ${unreadable} broadcasts could not be verified, the database did not answer`);
-  const verified = broadcasts.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
-  const signatureFailures = verdicts.filter(({ result }) => result === VerifyResult.BAD_SIGNATURE).length;
-  const misdated = verdicts.filter(({ result }) => result === VerifyResult.MISDATED).length;
-  const nodeCheckFailures = broadcasts.length - verified.length - signatureFailures - misdated;
-
-  if (nodeCheckFailures > 0) {
-    log.warn(`${label} - ${nodeCheckFailures} broadcasts failed node lookup`);
-  }
-
-  log.info(`${label} - Verified ${verified.length}/${broadcasts.length} broadcasts (${nodeCheckFailures} node lookup failures, ${misdated} misdated, ${signatureFailures} signature failures)`);
-  const taken = verified.filter((broadcast) => wellFormed(broadcast.data));
-  if (taken.length < verified.length) log.warn(`${label} - ${verified.length - taken.length} verified broadcasts are not well formed`);
-  return taken;
+  const verified = shaped.filter((broadcast, i) => verdicts[i].result === VerifyResult.OK);
+  const refused = Object.entries(fluxCommunicationUtils.countResults(verdicts))
+    .filter(([result]) => result !== VerifyResult.OK)
+    .map(([result, count]) => `${count} ${result}`);
+  if (refused.length) log.warn(`${label} - Verified ${verified.length}/${shaped.length} broadcasts, refused: ${refused.join(', ')}`);
+  else log.info(`${label} - Verified ${verified.length}/${shaped.length} broadcasts`);
+  return verified;
 }
 
 async function handleTempSyncResponse(message, peerSocket) {
@@ -548,7 +549,6 @@ function announceToPeers(message, excludeKey) {
 
 async function handleCheckMessageHashPresent(messageHash, fromIP, port) {
   try {
-    noteOwnMoveHeardBack(messageHash);
     // The filter, not the store: the question is whether this node already has the
     // message, and it has plenty it never announced - anything the database already
     // held when it arrived. Asking the store would re-request those.
@@ -714,16 +714,19 @@ async function recordOwnAddressMove(oldIp, newIp, broadcastedAt) {
 // 240s in handleIPChangedMessage) to pass it on.
 const OWN_MOVE_RESIGN_MS = 120 * 1000;
 
-// This node's moves still being told to the network: each is sent to every peer
-// as it connects, and dropped once a peer announces it back or it is too old to
-// be applied. A move keeps the time it was made however often it is signed: that
+// This node's latest move, while it is told to the network: sent to every peer as
+// it connects until this node's fluxd lists the node at the move's new address and
+// enough peers have been sent the move (sentToEnoughPeers), which gossip carries on;
+// until a later move replaces it; or until it is too old to be applied. A replaced
+// move is never sent again. The move keeps its time however often it is signed: that
 // time decides which rows it carries and where it falls among the node's moves.
-// `recordedLoaded` is whether the moves recorded before this process started
-// have been read yet.
-const pendingOwnMoves = [];
+// `recordedLoaded` is whether the moves recorded before this process started have
+// been read yet.
+let pendingOwnMove = null;
 let sendingOwnMoves = false;
 let recordedLoaded = true;
 let followingNodeKey = false;
+let stopListingCheck = null;
 
 /**
  * Sign a move afresh: a new envelope timestamp over the same move.
@@ -739,39 +742,99 @@ async function signOwnMove(move) {
   /* eslint-enable no-param-reassign */
 }
 
-function addPendingOwnMove(oldIp, newIp, broadcastedAt) {
-  const known = pendingOwnMoves.some((move) => socketAddressesMatch(move.oldIp, oldIp) && socketAddressesMatch(move.newIp, newIp));
-  if (!known) {
-    const data = {
-      type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
-    };
-    pendingOwnMoves.push({
-      oldIp, newIp, data, hash: hash(data), signed: null, signedAt: 0,
-    });
-  }
-}
-
 /**
- * Drops the pending moves too old for a peer to apply.
+ * Makes a move the one told to the network, unless the move told already is the
+ * same or later.
+ * @param {string} oldIp
+ * @param {string} newIp
+ * @param {number} broadcastedAt
  * @returns {void}
  */
-function dropExpiredOwnMoves() {
-  const now = Date.now();
-  for (let i = pendingOwnMoves.length - 1; i >= 0; i -= 1) {
-    const move = pendingOwnMoves[i];
-    if (now - move.data.broadcastedAt >= messageStore.IP_CHANGED_VALIDITY_MS) {
-      pendingOwnMoves.splice(i, 1);
-      log.info(`Address move from ${move.oldIp} to ${move.newIp} is too old to be applied - no longer sent`);
+function setPendingOwnMove(oldIp, newIp, broadcastedAt) {
+  if (pendingOwnMove && pendingOwnMove.data.broadcastedAt >= broadcastedAt) return;
+  if (pendingOwnMove) log.info(`Address move from ${pendingOwnMove.oldIp} to ${pendingOwnMove.newIp} is replaced by the move to ${newIp} - no longer sent`);
+  const data = {
+    type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt,
+  };
+  pendingOwnMove = {
+    oldIp, newIp, data, signed: null, signedAt: 0, sentTo: new Set(), listed: false,
+  };
+  // eslint-disable-next-line no-use-before-define
+  watchOwnListing();
+}
+
+/**
+ * Whether a move has been sent to as many peers as the node must hold outgoing
+ * connections. A send says nothing of whether the peer took the move: one with no node
+ * list yet, or a wrong clock, drops it.
+ * @param {object} move A pending move.
+ * @returns {boolean}
+ */
+function sentToEnoughPeers(move) {
+  return move.sentTo.size >= config.fluxapps.minOutgoing;
+}
+
+/**
+ * Stops telling the network of the pending move.
+ * @param {string} why
+ * @returns {void}
+ */
+function dropPendingOwnMove(why) {
+  if (!pendingOwnMove) return;
+  log.info(`Address move from ${pendingOwnMove.oldIp} to ${pendingOwnMove.newIp} ${why} - no longer sent`);
+  pendingOwnMove = null;
+  // eslint-disable-next-line no-use-before-define
+  stopSendingOwnMovesWhenDone();
+}
+
+/**
+ * Whether this node's fluxd lists the node at `socketAddress`.
+ * @param {string} socketAddress
+ * @returns {Promise<boolean>}
+ */
+async function fluxdListsOwnNodeAt(socketAddress) {
+  const status = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
+  return status?.status === 'success' && Boolean(status.data?.ip) && socketAddressesMatch(status.data.ip, socketAddress);
+}
+
+/**
+ * On each node list update while a move is told, notes when this node's fluxd lists
+ * the node at its new address, and drops the move once enough peers have been sent it
+ * too: from then on gossip carries the move, and the chain proves it to any peer that
+ * missed it.
+ * @returns {void}
+ */
+function watchOwnListing() {
+  if (stopListingCheck) return;
+  stopListingCheck = networkStateService.onUpdated(async () => {
+    const move = pendingOwnMove;
+    if (!move) return;
+    try {
+      if (!await fluxdListsOwnNodeAt(move.newIp) || pendingOwnMove !== move) return;
+      move.listed = true;
+      if (sentToEnoughPeers(move)) dropPendingOwnMove('is listed by the chain and sent to enough peers');
+    } catch (error) {
+      log.warn(`Whether the chain lists this node at ${move.newIp} cannot be read: ${error.message}`);
     }
+  });
+}
+
+/**
+ * Drops the pending move once it is too old for a peer to apply.
+ * @returns {void}
+ */
+function dropExpiredOwnMove() {
+  if (pendingOwnMove && Date.now() - pendingOwnMove.data.broadcastedAt >= messageStore.IP_CHANGED_VALIDITY_MS) {
+    dropPendingOwnMove('is too old to be applied');
   }
 }
 
 /**
- * The moves this node signed to the address it holds now, read once fluxd's
+ * The latest move this node signed to the address it holds now, read once fluxd's
  * status has said where the node key is, and again when that changes: a restart
- * between noticing a move and the network hearing it would otherwise leave the
- * network without it. A move to this address that another key signed is the
- * previous holder's.
+ * between noticing a move and the chain listing it would otherwise leave the network
+ * without it. A move to this address that another key signed is the previous
+ * holder's. One the chain lists already is sent until enough peers have been sent it.
  */
 async function loadRecordedOwnMoves() {
   try {
@@ -780,9 +843,12 @@ async function loadRecordedOwnMoves() {
     const own = [await fluxNetworkHelper.getFluxNodePublicKey(), ownCollateral.get()].filter(Boolean);
     if (!own.length) return;
     const recorded = await registryManager.addressMovesTo(localSocketAddr);
-    // eslint-disable-next-line no-restricted-syntax
-    for (const [oldIp, { to, at, signer }] of recorded) {
-      if (own.includes(signer)) addPendingOwnMove(oldIp, to, at);
+    const latest = [...recorded].filter(([, { signer }]) => own.includes(signer))
+      .reduce((newest, move) => (!newest || move[1].at > newest[1].at ? move : newest), null);
+    if (latest) {
+      const [oldIp, { to, at }] = latest;
+      setPendingOwnMove(oldIp, to, at);
+      if (pendingOwnMove?.data.broadcastedAt === at && await fluxdListsOwnNodeAt(localSocketAddr)) pendingOwnMove.listed = true;
     }
     // Only a completed read counts: until then each connecting peer asks again.
     recordedLoaded = true;
@@ -792,26 +858,27 @@ async function loadRecordedOwnMoves() {
 }
 
 /**
- * Send every pending move to a peer that has just connected.
+ * Send the pending move to a peer that has just connected.
  * @param {string} peerKey
  */
 async function sendOwnMovesTo(peerKey) {
   if (!recordedLoaded && daemonNodeKey.get() !== null) await loadRecordedOwnMoves();
-  dropExpiredOwnMoves();
+  dropExpiredOwnMove();
   const peer = peerManager.get(peerKey);
-  if (!peer) return;
-  // eslint-disable-next-line no-restricted-syntax
-  for (const move of pendingOwnMoves) {
+  const move = pendingOwnMove;
+  if (peer && move) {
     try {
-      // eslint-disable-next-line no-await-in-loop
       if (!move.signed || Date.now() - move.signedAt > OWN_MOVE_RESIGN_MS) await signOwnMove(move);
       if (move.signed && peer.send(move.signed)) {
         log.info(`Address move from ${move.oldIp} to ${move.newIp} sent to ${peerKey}`);
+        move.sentTo.add(peerKey);
+        if (move.listed && sentToEnoughPeers(move) && pendingOwnMove === move) dropPendingOwnMove('is listed by the chain and sent to enough peers');
       }
     } catch (error) {
       log.error(`sendOwnMovesTo - the move from ${move.oldIp} to ${move.newIp} could not be sent to ${peerKey}: ${error.message}`);
     }
   }
+  // eslint-disable-next-line no-use-before-define
   stopSendingOwnMovesWhenDone();
 }
 
@@ -828,41 +895,29 @@ function stopSendingOwnMoves() {
 }
 
 /**
- * Stop listening for peers once nothing is left to send: every pending move is
- * gone and the recorded ones have been read.
+ * Stop listening for peers and list updates once nothing is left to send: no move
+ * is pending and the recorded ones have been read.
  */
 function stopSendingOwnMovesWhenDone() {
-  if (recordedLoaded && !pendingOwnMoves.length) stopSendingOwnMoves();
-}
-
-/**
- * A peer announced, or relayed, a message this node holds the hash of. When it
- * is one of this node's own moves, the move has gone further than the peers
- * this node sent it to - a peer never announces a message back to the one it
- * had it from - and gossip is carrying it: it is no longer sent.
- * @param {string} messageHash
- * @returns {boolean} Whether it was one of this node's moves.
- */
-function noteOwnMoveHeardBack(messageHash) {
-  const index = pendingOwnMoves.findIndex((move) => move.hash === messageHash);
-  if (index === -1) return false;
-  const [move] = pendingOwnMoves.splice(index, 1);
-  log.info(`Address move from ${move.oldIp} to ${move.newIp} heard back from the network - no longer sent`);
-  stopSendingOwnMovesWhenDone();
-  return true;
+  if (!recordedLoaded || pendingOwnMove) return;
+  stopSendingOwnMoves();
+  if (stopListingCheck) {
+    stopListingCheck();
+    stopListingCheck = null;
+  }
 }
 
 /**
  * Tell the network that this node moved. Every connection it holds was made to
  * its old address and carries nothing now, so all of them are dropped; the move
- * goes to each peer as it connects at the new address, until one announces it
- * back.
+ * replaces any move told before it and goes to each peer as it connects at the
+ * new address, until the chain lists the node there and enough peers have been sent it.
  * @param {string} oldIp This node's former socket address.
  * @param {string} newIp Its new socket address.
- * @param {number} broadcastedAt When the move was made (ms).
+ * @param {number} broadcastedAt The move's time: when the node's address switched (ms).
  */
 function announceOwnAddressMove(oldIp, newIp, broadcastedAt) {
-  addPendingOwnMove(oldIp, newIp, broadcastedAt);
+  setPendingOwnMove(oldIp, newIp, broadcastedAt);
   peerManager.dropAllConnections();
   startSendingOwnMoves();
 }
@@ -886,24 +941,18 @@ async function ownMoveRecorded(oldIp, newIp, broadcastedAt) {
 }
 
 /**
- * Record this node's own move as its address switches to the new one: the move
- * recorded once, and every row reported at the old address until now carried to
- * the new one. This node held the old address until it switches, so a row
- * reported there after the move was made is its own as well. What serviceManager
- * wires to fluxNetworkHelper's address-recorded seam, which calls it inside the
- * announcement cycle lock.
+ * Record this node's own move as its address switches to the new one, once: the
+ * move, stamped with the switch, and every row reported at the old address before
+ * it carried to the new one. What serviceManager wires to fluxNetworkHelper's
+ * address-recorded seam, which calls it inside the announcement cycle lock.
  * @param {string} oldIp This node's former socket address.
  * @param {string} newIp Its new socket address.
- * @param {number} broadcastedAt When the move was made (ms).
+ * @param {number} broadcastedAt The move's time: when the node's address switched (ms).
  */
 async function recordOwnAddressMoveAtSwitch(oldIp, newIp, broadcastedAt) {
-  if (!await ownMoveRecorded(oldIp, newIp, broadcastedAt)) {
-    await recordOwnAddressMove(oldIp, newIp, broadcastedAt);
-    ownMovesRecordedAtSwitch.add(ownMoveKey(oldIp, newIp, broadcastedAt));
-  }
-  await messageStore.storeIPChangedMessage({
-    type: 'fluxipchanged', version: 1, oldIP: oldIp, newIP: newIp, broadcastedAt: Date.now(),
-  });
+  if (await ownMoveRecorded(oldIp, newIp, broadcastedAt)) return;
+  await recordOwnAddressMove(oldIp, newIp, broadcastedAt);
+  ownMovesRecordedAtSwitch.add(ownMoveKey(oldIp, newIp, broadcastedAt));
 }
 
 /**
@@ -912,7 +961,7 @@ async function recordOwnAddressMoveAtSwitch(oldIp, newIp, broadcastedAt) {
  * startup. What serviceManager wires to fluxNetworkHelper's address-moved seam.
  * @param {string} oldIp This node's former socket address.
  * @param {string} newIp Its new socket address.
- * @param {number} broadcastedAt When the move was made (ms).
+ * @param {number} broadcastedAt The move's time: when the node's address switched (ms).
  */
 async function handleOwnAddressMove(oldIp, newIp, broadcastedAt) {
   const key = ownMoveKey(oldIp, newIp, broadcastedAt);
@@ -926,8 +975,9 @@ async function handleOwnAddressMove(oldIp, newIp, broadcastedAt) {
 }
 
 /**
- * At startup, send the moves this node recorded to the address it holds now to
- * each peer as it connects, until one announces it back.
+ * At startup, send the latest move this node recorded to the address it holds now
+ * to each peer as it connects, until the chain lists the node there and enough peers
+ * have been sent it.
  */
 function announceRecordedOwnMovesWhenConnected() {
   recordedLoaded = false;
@@ -950,7 +1000,6 @@ function announceRecordedOwnMovesWhenConnected() {
  */
 async function handleIPChangedMessage(message, fromIP, port) {
   try {
-    noteOwnMoveHeardBack(hash(message.data));
     const envelope = envelopeOf(message);
     await messageStore.storeAppStateEvent(messageStore.APP_STATE_EVENT_TYPES.IPCHANGED, { message: message.data, envelope });
     // storeIPChangedMessage answers true, false for a move too old to apply, or an
@@ -1131,8 +1180,10 @@ function noteFetchMiss(peerSocket) {
  * Whether a refused broadcast counts against the peer that sent it. Not where the
  * refusal says nothing of that peer: this node's database not answering
  * (UNREADABLE), version 2 before it is in force, a signer the list does not show
- * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), and a version 2
- * signature that does not verify while this node's fluxd is behind the chain. A
+ * (NODE_NOT_FOUND: a list behind the chain, or a move ahead of it), a move the chain
+ * has contradicted since it was passed on (MOVE_REFUSED), a time its node signed
+ * (MISDATED), and a version 2 signature that does not verify while this node's
+ * fluxd is behind the chain. A
  * version 2 certificate names no node key - it is recovered from the signature -
  * so a key the list does not show yet reads as a bad signature; once fluxd is
  * synced its list shows a new key before any node signs under it (runtimeKey
@@ -1143,7 +1194,7 @@ function noteFetchMiss(peerSocket) {
  */
 function chargeable(verifyResult, version) {
   const { VerifyResult } = fluxCommunicationUtils;
-  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
+  if ([VerifyResult.UNREADABLE, VerifyResult.NODE_NOT_FOUND, VerifyResult.MOVE_REFUSED, VerifyResult.MISDATED, VerifyResult.VERSION_NOT_IN_FORCE].includes(verifyResult)) return false;
   if (verifyResult === VerifyResult.BAD_SIGNATURE && version === 2) return daemonServiceMiscRpcs.isDaemonSynced().data.synced === true;
   return true;
 }
@@ -1201,6 +1252,61 @@ async function getNetworkPaths(req, res) {
   return res.json(messageHelper.createDataMessage(paths));
 }
 
+// Moves refused as their nodes' own (MOVE_REFUSED), by hash(data), with their signer's
+// collateral. A message refused before its signature is checked is not one: anyone can
+// put a move's data under a name of their own, and holding that would silence the move.
+// A copy of a held one is dropped unverified and unlogged while the chain has not
+// confirmed that node again since, and no longer than the move could be applied. A
+// confirmation of the node is a change of what proves or refutes the move, and the next
+// copy is judged again.
+const refusedMoves = new Map();
+const REFUSED_MOVES_KEPT = 10_000;
+// Listening to the address record while any move is held.
+let stopHearingConfirmations = null;
+
+function forgetRefusedMove(messageHash) {
+  refusedMoves.delete(messageHash);
+  if (!refusedMoves.size && stopHearingConfirmations) {
+    stopHearingConfirmations();
+    stopHearingConfirmations = null;
+  }
+}
+
+function onNodesConfirmed(collaterals) {
+  const confirmed = new Set(collaterals);
+  refusedMoves.forEach(({ collateral }, messageHash) => {
+    if (confirmed.has(collateral)) forgetRefusedMove(messageHash);
+  });
+}
+
+/**
+ * Whether a move with `messageHash` stands refused.
+ * @param {string} messageHash
+ * @returns {boolean}
+ */
+function moveStandsRefused(messageHash) {
+  const refused = refusedMoves.get(messageHash);
+  if (!refused) return false;
+  if (refused.until > Date.now()) return true;
+  forgetRefusedMove(messageHash);
+  return false;
+}
+
+/**
+ * Holds a refused move against its copies, while its signer is listed to hold it by.
+ * @param {string} messageHash
+ * @param {object} msgObj The refused move.
+ * @returns {Promise<void>}
+ */
+async function holdRefusedMove(messageHash, msgObj) {
+  const signer = msgObj.version === 2 ? { from: msgObj.from } : msgObj.pubKey;
+  const collateral = await fluxCommunicationUtils.moveSignerCollateral(msgObj.data, signer).catch(() => null);
+  if (!collateral) return;
+  if (refusedMoves.size >= REFUSED_MOVES_KEPT) forgetRefusedMove(refusedMoves.keys().next().value);
+  refusedMoves.set(messageHash, { collateral, until: msgObj.data.broadcastedAt + messageStore.IP_CHANGED_VALIDITY_MS });
+  if (!stopHearingConfirmations) stopHearingConfirmations = fluxnodeAddressRecord.onConfirmed(onNodesConfirmed);
+}
+
 async function dispatchFluxMessage(msgObj, peerSocket) {
   const codes = peerSocket.closeCodes;
   const {
@@ -1252,6 +1358,10 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
 
   // Also what a NAK names further down, so it is computed for every message.
   const messageHash = hash(msgObj.data);
+  if (msgObj.data.type === 'fluxipchanged' && moveStandsRefused(messageHash)) {
+    fluxEventBus.count('gossip:refusedMoveCopy', messageHash, peerSocket.ip);
+    return;
+  }
   // THE FILTER IS FOR MESSAGES THAT REACH THIS NODE BY MORE THAN ONE ROUTE, WHICH IS WHAT
   // MAKES CONTENT THEIR IDENTITY. A relayed announcement arriving three ways is one fact and
   // acting once is the point. Everything else is point to point, so it reaches this node once
@@ -1280,6 +1390,8 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (announcementSeen.has(messageHash)) {
       if (announcementFetch.copyWhileVerifying(messageHash, peerSocket.key)) {
         fluxEventBus.count('gossip:copyWhileVerifying', messageHash, peerSocket.ip);
+      } else {
+        fluxEventBus.count('gossip:seenCopy', messageHash, peerSocket.ip);
       }
       return;
     }
@@ -1301,6 +1413,28 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
   if (claimedSlot) announcementFetch.verifyingCopy(messageHash);
   await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.GOSSIP_BEFORE_VERIFY, messageHash);
   const verifyResult = await fluxCommunicationUtils.verifyFluxBroadcast(msgObj, undefined, currentTimeStamp);
+
+  // A refusal that is the relay's fault: it passed on what no listed node signed, or what
+  // no node could have sent.
+  if (verifyResult !== VerifyResult.OK && chargeable(verifyResult, msgObj.version)) {
+    releaseSlot();
+    if (claimedSlot) announcementFetch.rejected(messageHash);
+    noteBadMessage(peerSocket, verifyResult);
+    return;
+  }
+  // A broadcast not shaped as its type says is acted on by nothing: every verdict's effects
+  // (a handler, a refused move's hold) read what the shape guarantees. Its node may have
+  // signed it, so the relay is not counted. Every copy is the same data, so its fetch ends
+  // and a copy that settles the message keeps it seen: no further copy is verified.
+  if (!wellFormed(msgObj.data)) {
+    if (claimedSlot && !settles) unsettledInHand.delete(messageHash);
+    if (claimedSlot) announcementFetch.settled(messageHash);
+    log.warn(`Dropping a malformed ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
+    fluxEventBus.publish('peers:frameDropped', {
+      ip: peerSocket.ip, port: peerSocket.port, type: msgObj.data.type, reason: 'malformed',
+    });
+    return;
+  }
 
   if (verifyResult === VerifyResult.UNREADABLE) {
     // The slot stays claimed while the broadcast waits, so its copies are not
@@ -1332,12 +1466,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
         // It reached the wrong pipeline: the socket routes these to the per-peer queue
         // when they are wanted, so arriving here means nobody asked for it.
         log.warn(`Unsolicited ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
-      } else if (!wellFormed(msgObj.data)) {
-        // Signed, so it says nothing of the peer relaying it.
-        log.warn(`Dropping a malformed ${msgObj.data.type} from ${peerSocket.direction} peer ${peerSocket.key}`);
-        fluxEventBus.publish('peers:frameDropped', {
-          ip: peerSocket.ip, port: peerSocket.port, type: msgObj.data.type, reason: 'malformed',
-        });
       } else {
         setImmediate(() => {
           // A copy that cannot settle the message lets the next one in once it is handled.
@@ -1360,12 +1488,19 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     // The relay peer is not at fault. Drop the message, don't punish the relay.
     log.warn(`Dropping message from ${peerSocket.direction} peer ${peerSocket.key}: originator ${signer} not found in node list`);
     fluxEventBus.publish('network:originatorNotListed', { type: msgObj.data?.type, signer, relay: peerSocket.key });
+  } else if (verifyResult === VerifyResult.MOVE_REFUSED) {
+    // Held before its slot is given back, so no copy is judged between.
+    await holdRefusedMove(messageHash, msgObj);
+    releaseSlot();
+    if (claimedSlot) announcementFetch.settled(messageHash);
+    log.warn(`Refusing a move from ${msgObj.data.oldIP} to ${msgObj.data.newIP}, signed by ${signer}, from ${peerSocket.direction} peer ${peerSocket.key}: the chain contradicts it`);
+    fluxEventBus.publish('gossip:moveRefused', { oldIP: msgObj.data.oldIP, newIP: msgObj.data.newIP, signer, relay: peerSocket.key });
   } else if (verifyResult === VerifyResult.MISDATED) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Its node dated it, and signed the date: the relay passed it on as sent.
     log.warn(`Dropping a misdated ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}, signed by ${signer}`);
-  } else if (verifyResult === VerifyResult.BAD_SIGNATURE && !chargeable(verifyResult, msgObj.version)) {
+  } else if (verifyResult === VerifyResult.BAD_SIGNATURE) {
     releaseSlot();
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // This node's fluxd is behind the chain, so its list may not show the key yet.
@@ -1375,10 +1510,6 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     if (claimedSlot) announcementFetch.rejected(messageHash);
     // Neither taken nor passed on; the relay may have taken it in good faith.
     log.warn(`Dropping a version 2 ${msgObj.data?.type} from ${peerSocket.direction} peer ${peerSocket.key}: version 2 is not in force yet`);
-  } else {
-    releaseSlot();
-    if (claimedSlot) announcementFetch.rejected(messageHash);
-    noteBadMessage(peerSocket, verifyResult);
   }
 }
 
@@ -1571,7 +1702,7 @@ peerManager.linkMessageDispatcher = dispatchLinkMessage;
 announcementFetch.wire({
   request: (peerKey, messageHash) => peerManager.sendHashRequest(peerKey, messageHash),
   latencyOf: (peerKey) => peerManager.get(peerKey)?.latency ?? null,
-  seen: (messageHash) => announcementSeen.has(messageHash),
+  seen: (messageHash) => announcementSeen.has(messageHash) || moveStandsRefused(messageHash),
   onMiss: (peerKey) => {
     const peer = peerManager.get(peerKey);
     if (peer) noteFetchMiss(peer);
@@ -2656,7 +2787,7 @@ function initializeDiscovery() {
       peerManager.allowConnections();
     });
   };
-  nodeConfirmationService.onConfirmationChange((confirmed) => {
+  nodeConfirmationService.confirmed.onChange((confirmed) => {
     if (!confirmed) {
       log.info('fluxDiscovery - Confirmation lost, disconnecting all peers');
       peerManager.disconnectAll();
@@ -2898,7 +3029,6 @@ module.exports = {
   announceOwnAddressMove,
   handleOwnAddressMove,
   announceRecordedOwnMovesWhenConnected,
-  noteOwnMoveHeardBack,
   handleAppRemovedMessage,
   handleNodeSigtermMessage,
   initiateAndHandleConnection,

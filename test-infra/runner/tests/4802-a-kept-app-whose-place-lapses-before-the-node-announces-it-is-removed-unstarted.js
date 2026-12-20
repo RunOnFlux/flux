@@ -6,7 +6,7 @@
  * here.
  *
  * The holder's FluxOS is killed and held, both apps' containers are stopped, and its
- * own records are set to lapse at chosen times: the lapsing app's just after boot's
+ * records are set, on every node, to lapse at chosen times: the lapsing app's just after boot's
  * deadline, so boot has decided it by then (or the node is out of service and this
  * case fails at its precondition), the lasting app's an hour on. FluxOS comes back
  * with its announcement and the reconciler's starts held at their checkpoints, as an
@@ -28,7 +28,7 @@ import {
   crashFluxos, listAppContainers, patchConfigAtNextStart, releaseFluxos, restoreStartConfig, stopAppContainer,
 } from '../framework/container.js';
 import { waitFor } from '../framework/wait.js';
-import { dbClient } from '../framework/db-client.js';
+import { dbClient, extendAppLocationEverywhere } from '../framework/db-client.js';
 import { socketAddr } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -41,6 +41,8 @@ const BOOT_DEADLINE_MS = 180000;
 // From FluxOS's release: after boot has decided, inside both holds.
 const LAPSE_AFTER_MS = BOOT_DEADLINE_MS + 30000;
 const LASTS_MS = 60 * 60 * 1000;
+// Longer than LAPSE_AFTER_MS, the longest the announcement is held.
+const LOCATION_TTL_S = 300;
 const ANNOUNCEMENT = 'apps:beforeAnnouncementSent';
 const START = 'reconciler:beforeStart';
 
@@ -86,7 +88,9 @@ describe('a kept app whose place lapses unannounced is removed unstarted', funct
       hookCtx: this,
       nodes: NODES,
       tickerAutostart: false,
-      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS } },
+      // A record outlives the time the announcement is held, as it does in
+      // production: an announcement sent past its records' life tells no peer anything.
+      configOverrides: { system: { bootDeadlineMs: BOOT_DEADLINE_MS }, fluxapps: { locationTtlS: LOCATION_TTL_S } },
     });
     await bootAndPeer(env);
     holder = env.clients[HOLDER];
@@ -113,13 +117,13 @@ describe('a kept app whose place lapses unannounced is removed unstarted', funct
       if (stopped.exitCode !== 0) throw new Error(`could not stop ${appName}: ${stopped.output}`);
     }
     await patchConfigAtNextStart(holder.container, { testCheckpointsHeldAtStart: [ANNOUNCEMENT, START] });
-    if (await holderDb.extendAppLocation(lastingApp, holder.ip, LASTS_MS) < 1) throw new Error('the holder has no record of the lasting app');
-    if (await holderDb.extendAppLocation(lapsingApp, holder.ip, LAPSE_AFTER_MS) < 1) throw new Error('the holder has no record of the lapsing app');
+    if ((await extendAppLocationEverywhere(NODES, lastingApp, holder.ip, LASTS_MS)).some((n) => n < 1)) throw new Error('a node has no record of the lasting app');
+    if ((await extendAppLocationEverywhere(NODES, lapsingApp, holder.ip, LAPSE_AFTER_MS)).some((n) => n < 1)) throw new Error('a node has no record of the lapsing app');
     anchors = env.clients.map((client) => client.getLastEventId());
     await releaseFluxos(holder.container, { readyTimeoutMs: 180000 });
 
     settled = await holder.waitForEvent('boot:settled', () => true, BOOT_DEADLINE_MS + 30000, { afterId: anchors[HOLDER] });
-    lapsed = await holder.waitForEvent('boot:keptAppLapsed', (d) => d.name === lapsingApp, LAPSE_AFTER_MS + 60000, { afterId: anchors[HOLDER] })
+    lapsed = await holder.waitForEvent('apps:ownLocationsLapsed', (d) => d.names.includes(lapsingApp), LAPSE_AFTER_MS + 60000, { afterId: anchors[HOLDER] })
       .catch(() => null);
     startedWhileHeld = await isUp(lapsingApp);
 

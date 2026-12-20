@@ -75,8 +75,8 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
     const appsGlobal = dbHelper.databaseConnection().db(config.database.appsglobal.database);
     events = appsGlobal.collection(config.database.appsglobal.collections.appStateEvents);
     locations = appsGlobal.collection(config.database.appsglobal.collections.appsLocations);
-    // dropped, so the heights it has recorded go with it
-    await fluxnodeAddressRecord.drop(database);
+    // emptied, so the heights it has recorded go with it
+    await fluxnodeAddressRecord.clear();
     await events.deleteMany({ ip: { $in: [OLD, NEW, ELSEWHERE] } });
     await locations.deleteMany({ ip: { $in: [OLD, NEW, ELSEWHERE] } });
     height += 1000;
@@ -101,14 +101,14 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
     it('is dropped when the chain has its node at the new address and never at the one it left', async () => {
       listed(NEW, await confirmed(NEW));
 
-      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.NODE_NOT_FOUND);
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.MOVE_REFUSED);
     });
 
     it('is dropped when the chain moved its node from another address', async () => {
       await confirmed(ELSEWHERE);
       listed(NEW, await confirmed(NEW));
 
-      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.NODE_NOT_FOUND);
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.MOVE_REFUSED);
     });
 
     // One key serves an owner's whole fleet: the move speaks for the node listed
@@ -118,7 +118,7 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
       await confirmed(NEW, OTHER_COLLATERAL);
       listed(NEW, await confirmed(NEW));
 
-      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.NODE_NOT_FOUND);
+      expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.MOVE_REFUSED);
     });
 
     it('is accepted when the address it left was evicted before the move arrived', async () => {
@@ -254,14 +254,14 @@ describe('the proof a move\'s signer spoke for the address it left', () => {
   });
 
   it('is accepted when the move names an address the list shows the same node holding', async () => {
-    listedAt.withArgs(OLD).resolves({ ip: OLD, pubkey: pubKey });
+    listed(OLD, await confirmed(OLD));
     listedAt.withArgs(NEW).resolves({ ip: NEW, pubkey: pubKey });
 
     expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.OK);
   });
 
-  it('needs no proof for a move whose node is still listed at the address it left', async () => {
-    listedAt.withArgs(OLD).resolves({ ip: OLD, pubkey: pubKey });
+  it('needs no change of address on chain for a move whose node is still listed at the address it left', async () => {
+    listed(OLD, await confirmed(OLD));
     const reads = sinon.spy(fluxnodeAddressRecord, 'movedBetween');
 
     expect(await fluxCommunicationUtils.verifyFluxBroadcast(await move())).to.equal(VerifyResult.OK);

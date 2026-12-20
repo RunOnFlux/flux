@@ -18,7 +18,7 @@ module.exports = {
     bootIdPath: '/proc/sys/kernel/random/boot_id',
     heartbeatIntervalMs: 30000,
     // Boot's one deadline from FluxOS's start (services/utils/bootDeadline.js): the
-    // shutdown grace (fluxapps.sigtermExpiryS) less the time a machine takes to come back.
+    // absence grace (fluxapps.absenceGraceS) less the time a machine takes to come back.
     bootDeadlineMs: 300000,
   },
   peers: {
@@ -28,7 +28,6 @@ module.exports = {
   confirmation: {
     pollIntervalMs: 30000,
     daemonStaleMs: 7500000,
-    daemonExpiredMs: 19200000,
   },
   server: {
     allowedPorts: [16127, 16137, 16147, 16157, 16167, 16177, 16187, 16197],
@@ -453,11 +452,10 @@ module.exports = {
     // DOS state: out of service once it passes 10, about 77 minutes at 0.13.
     peerShortfallDosPerMinute: 0.13,
     // While this node knows no address of its own it asks benchmark to detect its
-    // public IP this often, and is out of service after this many asks find none.
+    // public IP this often.
     // Benchmark caches an address it found for 69 s and none it failed to find, so
     // each ask while none is known is a fresh lookup against public IP services.
     publicIpAskIntervalMs: 15 * 1000,
-    publicIpAsksBeforeDos: 48,
     // The apps port check. timeoutsMs: how long it waits before testing again
     // after a pass, an error, a failed port, once its count reaches the DOS
     // threshold, and after an app error. thresholds: once portsHighEdge ports
@@ -578,17 +576,20 @@ module.exports = {
     // appConstants.js. Each record carries its own deadline and the collection
     // index is expireAt/expireAfterSeconds:0, so changing one of these takes
     // effect on records written after it, not on the ones already stored.
-    // A running-app location record: 125 minutes. It also SETS how often a node
-    // announces - appConstants derives the interval from it, two announcements
-    // to a lifetime with slack, so the pair cannot drift. There is no separate
-    // announce interval to keep in step with this number.
+    // A running-app location record: 125 minutes. With lapseMarginS it SETS how
+    // often a node announces: appConstants derives the interval from the two, so
+    // there is no separate announce interval to keep in step with them.
     locationTtlS: 7500,
-    // Grace after a node announces its own shutdown, before peers drop its
-    // locations. MUST stay below locationTtlS: appStartupManager expires on
-    // `(cleanShutdown && downtime > sigterm) || downtime > running`, so a value
-    // above the running expiry makes this window unreachable and a clean
-    // shutdown gets no grace at all.
-    sigtermExpiryS: 420,
+    // How long an announcement takes to reach every node. A node gives up an app
+    // this long before its own location record of it lapses, so none of its
+    // announcements arrives after the record has lapsed elsewhere.
+    lapseMarginS: 15,
+    // How long a node may be absent - shut down, cut off from the network, or
+    // without its local database - before it and the network treat its apps as
+    // gone. It bounds an announced shutdown's location records, how long a g:
+    // standby waits on a primary that announced its shutdown, and every loss
+    // grace (the peers gate, the local database). MUST stay below locationTtlS.
+    absenceGraceS: 420,
     installingTtlS: 900, // an in-progress install: 15 minutes
     // 24 hours. This was 3600 while a collection-level TTL index on `cachedAt`
     // drove it; that index was dropped when expiry moved per-document, and the

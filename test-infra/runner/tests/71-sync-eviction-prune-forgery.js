@@ -8,7 +8,7 @@ import {
 } from '../framework/state-events.js';
 import { startTicker, advanceBlock } from '../framework/daemon-control.js';
 import {
-  waitFor, waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed, waitForOrchestratorState,
+  waitFor, waitForDaemonReady, waitForConfirmed, waitForBlockProcessed, waitForOrchestratorState,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -22,7 +22,7 @@ async function bootAndPeer(env, nodeIndices) {
   const clients = nodeIndices.map((i) => env.clients[i]).filter(Boolean);
   for (const client of clients) await waitForDaemonReady(client);
   await Promise.all(clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of clients) {
@@ -114,7 +114,7 @@ describe('Sync response: eviction, pruning and forged events', function () {
     await env.holdOutPendingNode(10, RUNNING);
     const joiner = await env.startNode(10);
     await waitForDaemonReady(joiner);
-    await waitForNodeStatus(joiner, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(joiner, true, 30000);
 
     stamp = Date.now();
 

@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const { EventEmitter } = require('events');
 const proxyquire = require('proxyquire').noCallThru();
 const config = require('config');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 
 // The service polls on this interval and the staleness helpers below advance the clock
 // by exactly one of them, so reading it keeps the two from drifting apart.
@@ -19,6 +20,7 @@ describe('nodeConfirmationService', () => {
   let clock;
   let getFluxNodeStatusStub;
   let getLocalSocketAddressStub;
+  let getKnownLocalSocketAddressStub;
   let getFluxNodePublicKeyStub;
   let getFluxnodeBySocketAddressStub;
   let logStub;
@@ -26,20 +28,34 @@ describe('nodeConfirmationService', () => {
   let ownAddressChanged;
   let ownAddressUnresolved;
   let ownMoveChanged;
+  let addressGate;
+  let settledGate;
   let listUpdated;
   let peerManager;
   let ownMoveUnderwayStub;
+  let chainHeightStub;
+  // The chain's height in these tests, and a node fluxd last confirmed at it.
+  const TIP = 2000000;
+  // A confirmation's longest life past fluxd's answer: 640 blocks and the 10-block margin.
+  const EXPIRY_MS = 650 * 30000;
 
   beforeEach(() => {
+    chainHeightStub = sinon.stub().returns(TIP);
     clock = sinon.useFakeTimers({ shouldAdvanceTime: false });
     getFluxNodeStatusStub = sinon.stub();
     getLocalSocketAddressStub = sinon.stub();
+    getKnownLocalSocketAddressStub = sinon.stub().returns('1.2.3.4:16127');
     getFluxNodePublicKeyStub = sinon.stub();
     getFluxnodeBySocketAddressStub = sinon.stub();
     logStub = { info: sinon.stub(), warn: sinon.stub(), error: sinon.stub() };
     peerManager = new EventEmitter();
-    peerManager.isAboveThreshold = sinon.stub().returns(true);
+    peerManager.network = new AsyncGate(null, { open: true });
     ownMoveUnderwayStub = sinon.stub().returns(false);
+    addressGate = new AsyncGate();
+    settledGate = new AsyncGate(null, { open: true });
+    ownAddressKnown = (address) => addressGate.open(address);
+    ownAddressUnresolved = () => addressGate.close('no address');
+    ownMoveChanged = (underway) => (underway ? settledGate.close('moving') : settledGate.open('moved'));
 
     ownCollateral = proxyquire('../../ZelBack/src/services/utils/ownCollateral', {});
     daemonNodeKey = proxyquire('../../ZelBack/src/services/daemonService/daemonNodeKey', { '../../lib/log': logStub });
@@ -47,13 +63,15 @@ describe('nodeConfirmationService', () => {
       './utils/ownCollateral': ownCollateral,
       './daemonService/daemonNodeKey': daemonNodeKey,
       './daemonService/daemonServiceFluxnodeRpcs': { getFluxNodeStatus: getFluxNodeStatusStub },
+      './daemonService/daemonServiceMiscRpcs': { chainHeight: chainHeightStub },
       './fluxNetworkHelper': {
         getLocalSocketAddress: getLocalSocketAddressStub,
+        getKnownLocalSocketAddress: getKnownLocalSocketAddressStub,
+        waitForLocalSocketAddress: async () => getKnownLocalSocketAddressStub(),
         getFluxNodePublicKey: getFluxNodePublicKeyStub,
-        onLocalSocketAddressKnown: (listener) => { ownAddressKnown = listener; },
+        address: addressGate,
+        addressSettled: settledGate,
         onLocalSocketAddressChange: (listener) => { ownAddressChanged = listener; },
-        onLocalSocketAddressUnresolved: (listener) => { ownAddressUnresolved = listener; },
-        onOwnMoveUnderwayChange: (listener) => { ownMoveChanged = listener; },
         ownMoveUnderway: ownMoveUnderwayStub,
       },
       './networkStateService': {
@@ -71,10 +89,15 @@ describe('nodeConfirmationService', () => {
   });
 
   function setupConfirmed() {
-    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS } });
+    addressGate.open('1.2.3.4:16127');
+    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, last_confirmed_height: TIP } });
     getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
     getLocalSocketAddressStub.resolves('1.2.3.4:16127');
     getFluxnodeBySocketAddressStub.resolves({ pubkey: '04abcdef1234567890' });
+  }
+
+  function confirmedAt(height) {
+    getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, last_confirmed_height: height } });
   }
 
   function setupNotConfirmed() {
@@ -82,6 +105,7 @@ describe('nodeConfirmationService', () => {
   }
 
   function setupConfirmedButIpMissing() {
+    addressGate.open('1.2.3.4:16127');
     getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'CONFIRMED' } });
     getFluxNodePublicKeyStub.resolves('04abcdef1234567890');
     getLocalSocketAddressStub.resolves('1.2.3.4:16127');
@@ -133,7 +157,7 @@ describe('nodeConfirmationService', () => {
       setupConfirmed();
       await service.start();
       const changes = [];
-      service.onConfirmationChange((confirmed) => changes.push(confirmed));
+      service.confirmed.onChange((confirmed) => changes.push(confirmed));
 
       getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: 'COutPoint(aaaa, 0)' } });
       await advancePoll();
@@ -224,12 +248,13 @@ describe('nodeConfirmationService', () => {
     });
   });
 
-  describe('onMessageCapabilityChange', () => {
+  describe('heard', () => {
     it('is heard the moment the node learns its address', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       getLocalSocketAddressStub.resolves(null);
+      addressGate.close('no address');
       await service.start();
       expect(service.canSendMessages()).to.be.false;
 
@@ -243,9 +268,10 @@ describe('nodeConfirmationService', () => {
 
     it('reports one change when two checks start together', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       getLocalSocketAddressStub.resolves(null);
+      addressGate.close('no address');
       await service.start();
 
       let answerFirstCheck;
@@ -262,7 +288,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire callback on false→true transition', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupConfirmed();
       await service.start();
@@ -273,7 +299,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire callback on true→false transition', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupConfirmed();
       await service.start();
@@ -289,7 +315,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire callback when state unchanged', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupNotConfirmed();
       await service.start();
@@ -300,7 +326,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire when confirmed changes but canSendMessages stays false', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupNotConfirmed();
       await service.start();
@@ -313,7 +339,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire when IP appears in deterministic list after delay', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
 
       setupConfirmedButIpMissing();
       await service.start();
@@ -340,7 +366,7 @@ describe('nodeConfirmationService', () => {
 
     it('asks again when the daemon starts confirming the node', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupNotConfirmed();
       await service.start();
 
@@ -350,27 +376,25 @@ describe('nodeConfirmationService', () => {
       sinon.assert.calledOnceWithExactly(callback, true);
     });
 
-    it('a node below the peer threshold cannot be heard, however well listed', async () => {
+    it('a node that does not hold the network cannot be heard, however well listed', async () => {
       setupConfirmed();
-      peerManager.isAboveThreshold.returns(false);
+      peerManager.network.close('0 peers held, below 4');
       await service.start();
 
       expect(service.canSendMessages()).to.be.false;
     });
 
-    it('loses capability when its peers fall below the threshold, and regains it at the threshold', async () => {
+    it('loses capability when it stops holding the network, and regains it once it holds it again', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
 
-      peerManager.isAboveThreshold.returns(false);
-      peerManager.emit('peersBelowThreshold', 3, { deliberate: false });
+      peerManager.network.close('3 peers held, below 4');
       await clock.tickAsync(0);
       expect(service.canSendMessages()).to.be.false;
 
-      peerManager.isAboveThreshold.returns(true);
-      peerManager.emit('peerThresholdReached', 12);
+      peerManager.network.open('4 peers held, at least 4');
       await clock.tickAsync(0);
       expect(service.canSendMessages()).to.be.true;
 
@@ -379,14 +403,15 @@ describe('nodeConfirmationService', () => {
 
     it('stays lost through its peers returning while a move is under way', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
 
       ownMoveUnderwayStub.returns(true);
       ownMoveChanged(true);
       await clock.tickAsync(0);
-      peerManager.emit('peerThresholdReached', 12);
+      peerManager.network.close('3 peers held, below 4');
+      peerManager.network.open('4 peers held, at least 4');
       listUpdated();
       ownAddressChanged('5.6.7.8:16127');
       await clock.tickAsync(0);
@@ -397,7 +422,7 @@ describe('nodeConfirmationService', () => {
 
     it('regains capability once when a move ends with the node listed and its peers held', async () => {
       const callback = sinon.spy();
-      service.onMessageCapabilityChange(callback);
+      service.heard.onChange((capable) => callback(capable));
       setupConfirmed();
       await service.start();
       ownMoveUnderwayStub.returns(true);
@@ -461,6 +486,7 @@ describe('nodeConfirmationService', () => {
     it('a node with no address does not check itself in a loop', async () => {
       setupConfirmed();
       getLocalSocketAddressStub.resolves(null);
+      addressGate.close('no address');
       await service.start();
       const reads = getLocalSocketAddressStub.callCount;
 
@@ -475,7 +501,8 @@ describe('nodeConfirmationService', () => {
       await service.start();
       const reads = getLocalSocketAddressStub.callCount;
 
-      peerManager.emit('peerThresholdReached', 12);
+      peerManager.network.close('3 peers held, below 4');
+      peerManager.network.open('4 peers held, at least 4');
       listUpdated();
       await clock.tickAsync(0);
 
@@ -483,57 +510,95 @@ describe('nodeConfirmationService', () => {
     });
   });
 
-  describe('whenNotConfirmed', () => {
+  describe('whenNotListedHere', () => {
+    const HELD = '1.2.3.4:16127';
     const settled = async (promise) => {
       let done = false;
       promise.then(() => { done = true; });
       await clock.tickAsync(0);
       return done;
     };
+    const listedAt = (ip) => getFluxNodeStatusStub.resolves({
+      status: 'success', data: { status: 'CONFIRMED', collateral: COLLATERAL_STATUS, ip },
+    });
 
     it('resolves when fluxd first reports the node not confirmed', async () => {
-      const notConfirmed = service.whenNotConfirmed();
-      expect(await settled(notConfirmed), 'resolved before fluxd reported').to.equal(false);
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed), 'resolved before fluxd reported').to.equal(false);
       setupNotConfirmed();
       await service.start();
-      expect(await settled(notConfirmed)).to.equal(true);
+      expect(await settled(notListed)).to.equal(true);
     });
 
-    it('resolves at once where fluxd has reported the node not confirmed', async () => {
-      setupNotConfirmed();
+    it('waits through fluxd unanswered', async () => {
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
       await service.start();
-      expect(await settled(service.whenNotConfirmed())).to.equal(true);
-    });
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed)).to.equal(false);
 
-    it('waits through a confirmed node, and resolves when fluxd stops confirming it', async () => {
-      setupConfirmed();
-      await service.start();
-      const notConfirmed = service.whenNotConfirmed();
-      expect(await settled(notConfirmed), 'resolved for a confirmed node').to.equal(false);
       setupNotConfirmed();
       await advancePoll();
-      expect(await settled(notConfirmed)).to.equal(true);
+      expect(await settled(notListed), 'fluxd then reported the node not confirmed').to.equal(true);
+    });
+
+    it('waits through fluxd loading its chain', async () => {
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await service.start();
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed)).to.equal(false);
+
+      setupNotConfirmed();
+      await advancePoll();
+      expect(await settled(notListed), 'fluxd then reported the node not confirmed').to.equal(true);
+    });
+
+    it('resolves at once where fluxd confirms the node at another address', async () => {
+      setupConfirmed();
+      listedAt('1.2.3.9:16127');
+      await service.start();
+      expect(await settled(service.whenNotListedHere())).to.equal(true);
+    });
+
+    it('waits through a node listed where it is, and resolves when fluxd stops confirming it', async () => {
+      setupConfirmed();
+      listedAt(HELD);
+      await service.start();
+      const notListed = service.whenNotListedHere();
+      expect(await settled(notListed), 'resolved for a node listed where it is').to.equal(false);
+      setupNotConfirmed();
+      await advancePoll();
+      expect(await settled(notListed)).to.equal(true);
     });
   });
 
-  describe('onConfirmationChange', () => {
-    it('stops calling a listener once it is removed, and calls the others', async () => {
-      const removed = sinon.spy();
-      const kept = sinon.spy();
-      const remove = service.onConfirmationChange(removed);
-      service.onConfirmationChange(kept);
-      remove();
+  describe('confirmed', () => {
+    it('closes on fluxd\'s first answer that it does not confirm the node', async () => {
+      const callback = sinon.spy();
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
-      setupConfirmed();
+      setupNotConfirmed();
       await service.start();
 
-      expect(kept.calledOnceWith(true), 'the listener kept was not told').to.equal(true);
-      expect(removed.called).to.equal(false);
+      sinon.assert.calledOnceWithExactly(callback, false);
+    });
+
+    it('reports nothing while fluxd is unanswered or loading its chain', async () => {
+      const callback = sinon.spy();
+      service.confirmed.onChange((confirmed) => callback(confirmed));
+
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      await service.start();
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+
+      sinon.assert.notCalled(callback);
+      expect(service.confirmed.known).to.equal(false);
+      expect(service.listedHere.known).to.equal(false);
     });
 
     it('should fire on false→true transition', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -544,7 +609,7 @@ describe('nodeConfirmationService', () => {
 
     it('should fire on true→false transition', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -558,7 +623,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire when RPC is unreachable', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -572,7 +637,7 @@ describe('nodeConfirmationService', () => {
 
     it('should not fire when daemon returns error status', async () => {
       const callback = sinon.spy();
-      service.onConfirmationChange(callback);
+      service.confirmed.onChange((confirmed) => callback(confirmed));
 
       setupConfirmed();
       await service.start();
@@ -587,8 +652,8 @@ describe('nodeConfirmationService', () => {
     it('should fire independently from message capability', async () => {
       const confirmCb = sinon.spy();
       const messageCb = sinon.spy();
-      service.onConfirmationChange(confirmCb);
-      service.onMessageCapabilityChange(messageCb);
+      service.confirmed.onChange((confirmed) => confirmCb(confirmed));
+      service.heard.onChange((capable) => messageCb(capable));
 
       setupConfirmedButIpMissing();
       await service.start();
@@ -596,6 +661,94 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledOnce).to.be.true;
       expect(confirmCb.calledWith(true)).to.be.true;
       expect(messageCb.called).to.be.false;
+    });
+  });
+
+  describe('listedHere', () => {
+    const HELD = '1.2.3.4:16127';
+    const MOVED = '1.2.3.9:16127';
+    const listedAt = (ip, status = 'CONFIRMED') => getFluxNodeStatusStub.resolves({
+      status: 'success', data: { status, collateral: COLLATERAL_STATUS, ip },
+    });
+
+    beforeEach(() => {
+      setupConfirmed();
+    });
+
+    it('opens once fluxd confirms the node at the address it holds', async () => {
+      listedAt(HELD);
+
+      await service.start();
+
+      expect(service.listedHere.ready).to.equal(true);
+    });
+
+    it('stays closed while the chain lists the node at another address', async () => {
+      listedAt(HELD);
+      getKnownLocalSocketAddressStub.returns(MOVED);
+
+      await service.start();
+
+      expect(service.listedHere.ready).to.equal(false);
+    });
+
+    it('closes when the node\'s own address changes, and opens once the chain lists it there', async () => {
+      listedAt(HELD);
+      await service.start();
+      expect(service.listedHere.ready, 'fixture: listed where it is').to.equal(true);
+
+      getKnownLocalSocketAddressStub.returns(MOVED);
+      ownAddressChanged(MOVED);
+      await clock.tickAsync(0);
+      expect(service.listedHere.ready, 'moved, listed at the old address').to.equal(false);
+
+      listedAt(MOVED);
+      await advancePoll();
+      expect(service.listedHere.ready).to.equal(true);
+    });
+
+    it('closes when fluxd no longer confirms the node', async () => {
+      listedAt(HELD);
+      await service.start();
+
+      listedAt(HELD, 'EXPIRED');
+      await advancePoll();
+
+      expect(service.listedHere.ready).to.equal(false);
+    });
+
+    describe('a grace that runs while it is open', () => {
+      const GRACE_MS = 10 * POLL_INTERVAL_MS;
+      let peers;
+      let lossConfirmed;
+
+      beforeEach(() => {
+        peers = new AsyncGate();
+        peers.setGrace(GRACE_MS, { whileOpen: [service.listedHere] });
+        lossConfirmed = false;
+        peers.onEdge((edge) => { if (edge === 'lossConfirmed') lossConfirmed = true; });
+      });
+
+      it('confirms no loss while the node is listed elsewhere, however long it has no peer', async () => {
+        listedAt(HELD);
+        getKnownLocalSocketAddressStub.returns(MOVED);
+        await service.start();
+        peers.close('no peer');
+
+        await clock.tickAsync(3 * GRACE_MS);
+
+        expect(lossConfirmed).to.equal(false);
+      });
+
+      it('confirms the loss once the node, listed where it is, has had no peer for the grace', async () => {
+        listedAt(HELD);
+        await service.start();
+        peers.close('no peer');
+
+        await clock.tickAsync(GRACE_MS + POLL_INTERVAL_MS);
+
+        expect(lossConfirmed).to.equal(true);
+      });
     });
   });
 
@@ -703,7 +856,7 @@ describe('nodeConfirmationService', () => {
       await service.start();
 
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
-      clock.setSystemTime(Date.now() + config.confirmation.daemonExpiredMs + 60 * 1000);
+      clock.setSystemTime(Date.now() + EXPIRY_MS + 60 * 1000);
       await advancePoll();
 
       expect(service.isConfirmed(), 'the unreachable window did not pass').to.equal(false);
@@ -769,7 +922,7 @@ describe('nodeConfirmationService', () => {
       const renamed = sinon.spy();
       const confirmation = sinon.spy();
       ownCollateral.onChange(renamed);
-      service.onConfirmationChange(confirmation);
+      service.confirmed.onChange((confirmed) => confirmation(confirmed));
       setupConfirmed();
       await service.start();
 
@@ -872,9 +1025,9 @@ describe('nodeConfirmationService', () => {
       expect(service.isConfirmed()).to.be.true;
     });
 
-    it('should fire onDaemonStale callback at 125 minutes', async () => {
+    it('closes daemonAnswering at 125 minutes', async () => {
       const callback = sinon.spy();
-      service.onDaemonStale(callback);
+      service.daemonAnswering.onChange((answering) => { if (!answering) callback(); });
 
       setupConfirmed();
       await service.start();
@@ -890,9 +1043,9 @@ describe('nodeConfirmationService', () => {
     // Staleness latches: the transition is announced once, not on every poll for the
     // hours the daemon stays unreachable. Each of these polls again past the threshold,
     // which is the only way to exercise the latch.
-    it('should fire onDaemonStale once however long the daemon stays unreachable', async () => {
+    it('closes daemonAnswering once however long the daemon stays unreachable', async () => {
       const callback = sinon.spy();
-      service.onDaemonStale(callback);
+      service.daemonAnswering.onChange((answering) => { if (!answering) callback(); });
 
       setupConfirmed();
       await service.start();
@@ -909,14 +1062,14 @@ describe('nodeConfirmationService', () => {
 
     it('should report lost confirmation once however long the daemon stays unreachable', async () => {
       const confirmCb = sinon.spy();
-      service.onConfirmationChange(confirmCb);
+      service.confirmed.onChange((confirmed) => confirmCb(confirmed));
 
       setupConfirmed();
       await service.start();
       expect(confirmCb.calledOnce).to.be.true;
 
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
-      await advanceByMinutes(321);
+      await advanceByMinutes(326);
       expect(confirmCb.calledTwice).to.be.true;
 
       await advancePoll();
@@ -925,9 +1078,104 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledTwice).to.be.true;
     });
 
-    it('should not fire onDaemonStale on brief RPC failures', async () => {
+    describe('while fluxd does not answer, the network\'s expiry of the node', () => {
+      it('is counted from the block that last confirmed the node, with the margin for slow blocks', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 50 * 30000 - POLL_INTERVAL_MS - 1);
+        await advancePoll();
+        expect(service.isConfirmed(), 'lost before the expiry').to.equal(true);
+        await advancePoll();
+        expect(service.isConfirmed(), 'kept past the expiry').to.equal(false);
+        expect(service.confirmationKnown.ready).to.equal(true);
+      });
+
+      it('moves on with a later confirmation fluxd reports', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        confirmedAt(TIP);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 41 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'lost at the expiry of the earlier confirmation').to.equal(true);
+      });
+
+      it('ends nothing while fluxd answers that it confirms the node', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 639);
+        await service.start();
+
+        clock.setSystemTime(Date.now() + 10 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed()).to.equal(true);
+      });
+
+      it('is kept while fluxd reports the same confirmation and the chain\'s height is unknown', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        chainHeightStub.returns(0);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 51 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'the moment from the chain\'s height was dropped').to.equal(false);
+      });
+
+      it('counts 650 blocks from an answer that reports a later confirmation while the chain\'s height is unknown', async () => {
+        setupConfirmed();
+        confirmedAt(TIP - 600);
+        await service.start();
+        chainHeightStub.returns(0);
+        confirmedAt(TIP);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 51 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'ended at the earlier confirmation\'s moment').to.equal(true);
+        clock.setSystemTime(Date.now() + EXPIRY_MS);
+        await advancePoll();
+        expect(service.isConfirmed(), 'kept past 650 blocks from the answer').to.equal(false);
+      });
+
+      it('ends 650 blocks after fluxd\'s last answer when the chain\'s height was never known', async () => {
+        chainHeightStub.returns(0);
+        setupConfirmed();
+        await service.start();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + EXPIRY_MS - POLL_INTERVAL_MS - 1);
+        await advancePoll();
+        expect(service.isConfirmed(), 'lost before 650 blocks').to.equal(true);
+        await advancePoll();
+        expect(service.isConfirmed(), 'kept past 650 blocks with no height ever known').to.equal(false);
+      });
+
+      it('counts 650 blocks from the last answer while the chain\'s height is unknown', async () => {
+        chainHeightStub.returns(0);
+        setupConfirmed();
+        await service.start();
+        clock.setSystemTime(Date.now() + 300 * 30000);
+        await advancePoll();
+        getFluxNodeStatusStub.rejects(new Error('connection refused'));
+
+        clock.setSystemTime(Date.now() + 349 * 30000);
+        await advancePoll();
+        expect(service.isConfirmed(), 'counted from the first answer, not the last').to.equal(true);
+      });
+    });
+
+    it('does not close daemonAnswering on brief RPC failures', async () => {
       const callback = sinon.spy();
-      service.onDaemonStale(callback);
+      service.daemonAnswering.onChange((answering) => { if (!answering) callback(); });
 
       setupConfirmed();
       await service.start();
@@ -950,16 +1198,16 @@ describe('nodeConfirmationService', () => {
       expect(service.canSendMessages()).to.be.true;
     });
 
-    it('should set daemonConfirmed false after 320 minutes', async () => {
+    it('should set daemonConfirmed false after 325 minutes', async () => {
       const confirmCb = sinon.spy();
-      service.onConfirmationChange(confirmCb);
+      service.confirmed.onChange((confirmed) => confirmCb(confirmed));
 
       setupConfirmed();
       await service.start();
       expect(confirmCb.calledOnce).to.be.true;
 
       getFluxNodeStatusStub.rejects(new Error('connection refused'));
-      await advanceByMinutes(321);
+      await advanceByMinutes(326);
 
       expect(service.isConfirmed()).to.be.false;
       expect(service.canSendMessages()).to.be.false;
@@ -969,7 +1217,7 @@ describe('nodeConfirmationService', () => {
 
     it('should recover when daemon comes back after staleness', async () => {
       const staleCb = sinon.spy();
-      service.onDaemonStale(staleCb);
+      service.daemonAnswering.onChange((answering) => { if (!answering) staleCb(); });
 
       setupConfirmed();
       await service.start();
@@ -984,6 +1232,30 @@ describe('nodeConfirmationService', () => {
       expect(service.isDaemonStale()).to.be.false;
       expect(service.isConfirmed()).to.be.true;
       expect(service.canSendMessages()).to.be.true;
+    });
+  });
+
+  describe('waitForConfirmationStatus', () => {
+    const settled = async (promise) => {
+      let done = false;
+      promise.then(() => { done = true; });
+      await clock.tickAsync(0);
+      return done;
+    };
+
+    it('waits through fluxd unanswered and loading its chain, and resolves on its status', async () => {
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      await service.start();
+      const known = service.waitForConfirmationStatus();
+      expect(await settled(known), 'fluxd unanswered').to.equal(false);
+
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+      expect(await settled(known), 'fluxd loading its chain').to.equal(false);
+
+      setupConfirmed();
+      await advancePoll();
+      expect(await settled(known)).to.equal(true);
     });
   });
 

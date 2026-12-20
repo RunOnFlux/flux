@@ -5,7 +5,7 @@ const dbHelper = require('../../ZelBack/src/services/dbHelper');
 const messageStore = require('../../ZelBack/src/services/appMessaging/messageStore');
 const registryManager = require('../../ZelBack/src/services/appDatabase/registryManager');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
-const { SIGTERM_EXPIRY_MS } = require('../../ZelBack/src/services/utils/appConstants');
+const { ABSENCE_GRACE_MS } = require('../../ZelBack/src/services/utils/appConstants');
 
 // Where an app runs is kept twice: the location table, and the view derived
 // from the event log. Every event that changes one is applied to both, and the
@@ -391,7 +391,7 @@ describe('the location table and the event-derived view agree', () => {
       const [row] = await registryManager.appLocation(appName);
       const stored = await locations.findOne({ name: appName, ip: row.ip });
       expect(row.ip).to.equal(B);
-      expect(stored.expireAt.getTime()).to.equal(now - 200000 + SIGTERM_EXPIRY_MS);
+      expect(stored.expireAt.getTime()).to.equal(now - 200000 + ABSENCE_GRACE_MS);
     });
 
     it('an ipchanged event that is not a move is not followed', async () => {

@@ -225,11 +225,11 @@ async function start() {
   // out of service, so it is never one either.
   holdBy(record);
   stopListening = [
-    nodeDosState.onNodeDos(() => {
-      if (outOnFailure()) onEntered();
+    nodeDosState.clearOfDos.onChange((clear) => {
+      if (clear) onBackInService();
+      else if (outOnFailure()) onEntered();
     }),
-    nodeDosState.onNodeDosCleared(() => { onBackInService(); }),
-    nodeConfirmationService.onConfirmationChange((confirmed) => { if (confirmed) onBackInService(); }),
+    nodeConfirmationService.confirmed.onChange((confirmed) => { if (confirmed) onBackInService(); }),
     rule.watch((error) => log.error(`dosRecurrence - ${error.message}`)),
   ];
   if (record.awaitingExit) await onBackInService();

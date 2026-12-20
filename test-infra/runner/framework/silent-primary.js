@@ -34,7 +34,7 @@ async function isUp(client, appName) {
  * @param {object} opts
  * @param {object} opts.hookCtx The suite's `before` context
  * @param {string} opts.appName
- * @param {number} opts.sigtermExpiryS The fleet's shutdown window, and the grace
+ * @param {number} opts.absenceGraceS The fleet's shutdown window, and the grace
  *   a restarted syncthing waits out
  * @param {object} [opts.peers] The fleet's peer liveness, both halves, when the
  *   suite needs other than the shared fleet's
@@ -45,7 +45,7 @@ async function isUp(client, appName) {
  * @returns {Promise<object>}
  */
 export async function placeSilentPrimaryApp({
-  hookCtx, appName, sigtermExpiryS, peers, system, env: moreFleet = {},
+  hookCtx, appName, absenceGraceS, peers, system, env: moreFleet = {},
 }) {
   const identifier = `${appName}_${appName}`;
   const env = await createTestEnv({
@@ -58,7 +58,7 @@ export async function placeSilentPrimaryApp({
       fluxapps: {
         minOutgoing: 1,
         minIncoming: 1,
-        sigtermExpiryS,
+        absenceGraceS,
         locationTtlS: LOCATION_TTL_S,
       },
       ...(peers ? { peers } : {}),

@@ -8,7 +8,7 @@ import {
   advanceBlock, advanceBlocks, getState, startTicker, stopTicker,
 } from '../framework/daemon-control.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForOrchestratorState, waitForAppSpecStored,
   waitFor,
 } from '../framework/wait.js';
@@ -21,7 +21,7 @@ const REGISTRY = REGISTRY_REPO_HOST;
 
 async function bootToSpawnerReady(env) {
   for (const c of env.clients) await waitForDaemonReady(c);
-  await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+  await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
   await advanceBlock();
   for (const c of env.clients) {
     await waitForBlockProcessed(c, (d) => d.height > env.initialHeight, 50000);

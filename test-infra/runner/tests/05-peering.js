@@ -1,7 +1,7 @@
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { waitForDaemonReady, waitForNodeStatus } from '../framework/wait.js';
+import { waitForDaemonReady, waitForConfirmed } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -12,7 +12,7 @@ describe('Peering', function () {
     this.timeout(180000);
     env = await createTestEnv({ hookCtx: this, nodes: 5, tickerAutostart: false });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await env.startDiscovery();
     await Promise.all(env.clients.map((c) =>
       c.waitForEvent('peers:added', (d) => d.outbound >= 1, 120000)));

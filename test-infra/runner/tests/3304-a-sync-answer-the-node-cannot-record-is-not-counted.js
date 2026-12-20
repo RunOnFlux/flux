@@ -2,7 +2,7 @@ import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitFor,
+  waitForDaemonReady, waitForConfirmed, waitFor,
 } from '../framework/wait.js';
 import { bootAndPeer, seedSimpleApp } from '../framework/reconciler-suite.js';
 import { failCommands, failWrites } from '../framework/mongo-control.js';
@@ -90,7 +90,7 @@ FAILURES.forEach(({ what, arm }) => describe(`a sync answer the node cannot reco
     release = await arm(JOINING + 1);
     joining = await env.startNode(JOINING);
     await waitForDaemonReady(joining);
-    await waitForNodeStatus(joining, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(joining, true, 60000);
     await joining.waitForEvent('ephemeralSync:allComplete', () => true, 180000);
     step('synced');
   });
