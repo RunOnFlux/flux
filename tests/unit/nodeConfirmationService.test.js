@@ -10,7 +10,7 @@ const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 const POLL_INTERVAL_MS = config.confirmation.pollIntervalMs;
 
 describe('nodeConfirmationService', () => {
-  // getzelnodestatus names the collateral as fluxd prints an outpoint.
+  // getfluxnodestatus names the collateral as fluxd prints an outpoint.
   const TXID = 'ab'.repeat(32);
   const COLLATERAL_STATUS = `COutPoint(${TXID}, 1)`;
   const COLLATERAL = `${TXID}:1`;

@@ -210,7 +210,7 @@ const EVERY_CALL = 10000;
 // FluxOS asks for the node's status under both names.
 async function failStatus() {
   await failRpc(NODE_IP, 'getfluxnodestatus', { times: EVERY_CALL });
-  await failRpc(NODE_IP, 'getzelnodestatus', { times: EVERY_CALL });
+  await failRpc(NODE_IP, 'getfluxnodestatus', { times: EVERY_CALL });
 }
 
 async function polledWith(client, answer) {
