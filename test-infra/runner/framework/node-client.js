@@ -276,6 +276,7 @@ export function nodeClient(nodeNum) {
         // that copy or on another holder's new version, and a switch announced as over
         'volume:shrinkCopy', 'update:copying', 'update:asked', 'update:switchAnnounced', 'volume:resizeDeferred',
         'update:switching',
+        'update:switched',
         'update:retry',
         'update:settled',
         'app:componentRedeployed',

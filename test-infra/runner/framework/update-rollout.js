@@ -151,21 +151,71 @@ export function hasUpdated(env, i, appName, hash) {
 }
 
 /**
- * Waits until every node named has finished updating the app to `hash`, mining a block every
- * ROLLOUT_BLOCK_MS, and records every moment, sampled every 500 ms, at which no holder ran the app.
+ * Each holder's windows down for an app between `from` and `until`: from each `update:switching`
+ * to the `update:switched` that ends it, by the times the node stamps them (the nodes share the
+ * host's clock), cut to the range. A rollout takes an app down only inside a switch, so a window
+ * holds the holder's outage and is never shorter; a switch not yet over runs to `until`.
  * @param {object} env
- * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[]}} options
- *   `nodes` are the holders that must install it, every holder by default.
+ * @param {number[]} holders
+ * @param {string} appName
+ * @param {{from?: number, until?: number}} [range] ms
+ * @returns {{holder: number, from: number, to: number}[]}
+ */
+export function downWindows(env, holders, appName, { from = 0, until = Date.now() } = {}) {
+  return holders.flatMap((i) => {
+    const windows = [];
+    let start = null;
+    env.clients[i].getEventBuffer()
+      .filter((e) => e.data?.name === appName && (e.event === 'update:switching' || e.event === 'update:switched'))
+      .forEach((e) => {
+        if (e.event === 'update:switching') start = e.data.at;
+        else if (start !== null) {
+          windows.push({ holder: i, from: start, to: e.data.at });
+          start = null;
+        }
+      });
+    if (start !== null) windows.push({ holder: i, from: start, to: until });
+    return windows
+      .filter((w) => w.to > from && w.from < until)
+      .map((w) => ({ ...w, from: Math.max(w.from, from), to: Math.min(w.to, until) }));
+  });
+}
+
+/**
+ * The most windows open at once, and the moments at which `count` were: windows that only
+ * touch do not overlap.
+ * @param {{from: number, to: number}[]} windows
+ * @param {number} [count]
+ * @returns {{most: number, reached: number[]}} `reached`: when `count` became open (ms)
+ */
+export function mostAtOnce(windows, count = Infinity) {
+  const edges = windows.flatMap((w) => [[w.from, 1], [w.to, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let open = 0;
+  let most = 0;
+  const reached = [];
+  edges.forEach(([at, step]) => {
+    open += step;
+    most = Math.max(most, open);
+    if (step > 0 && open === count) reached.push(at);
+  });
+  return { most, reached };
+}
+
+/**
+ * Waits until every node named has finished updating the app to `hash`, mining a block every
+ * ROLLOUT_BLOCK_MS, and reads from the holders' windows down (downWindows) every moment from
+ * `from` at which all of them were down.
+ * @param {object} env
+ * @param {{appName: string, holders: number[], hash: string, withinMs: number, nodes?: number[], from?: number}} options
+ *   `nodes` are the holders that must install it, every holder by default; `from` (ms) when to
+ *   read their windows from, the call by default.
  * @returns {Promise<number[]>} the times (ms) at which every holder was down
  */
 export async function untilUpdated(env, {
-  appName, holders, hash, withinMs, nodes = holders,
+  appName, holders, hash, withinMs, nodes = holders, from = Date.now(),
 }) {
-  const downTogether = [];
   let minedAt = Date.now();
   await waitFor(async () => {
-    const running = await Promise.all(holders.map((i) => isAppContainerRunning(env.clients[i].container, appName)));
-    if (!running.some(Boolean)) downTogether.push(Date.now());
     if (nodes.every((i) => hasUpdated(env, i, appName, hash))) return true;
     if (Date.now() - minedAt >= ROLLOUT_BLOCK_MS) {
       await mineFleetBlock(env, { label: `while ${appName} rolls out` });
@@ -173,5 +223,5 @@ export async function untilUpdated(env, {
     }
     return false;
   }, { timeout: withinMs, interval: 500, label: `nodes ${nodes} update ${appName} to ${hash.slice(0, 8)}` });
-  return downTogether;
+  return mostAtOnce(downWindows(env, holders, appName, { from }), holders.length).reached;
 }

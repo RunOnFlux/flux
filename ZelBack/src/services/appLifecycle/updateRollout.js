@@ -492,6 +492,10 @@ async function switchNow(appName, update) {
     log.error(`updateRollout - ${appName}: its update failed: ${error.message}`);
     outcome = { kind: 'declined' };
   }
+  // The switch is over, whatever its outcome: the app is back, or was never taken down.
+  fluxEventBus.publish('update:switched', {
+    name: appName, hash: update.hash, outcome: outcome.kind, at: Date.now(),
+  });
   const askAgain = (asked, kind) => {
     const height = currentHeight();
     retryLater(appName, asked, height);

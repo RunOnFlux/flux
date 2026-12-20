@@ -644,6 +644,7 @@ async function handleAppRunningMessage(message, fromIP, port) {
       apps: result.written,
       cleared: result.cleared,
       relayed,
+      at: Date.now(),
     });
   }
 }
