@@ -28,6 +28,14 @@
  * breaks the run of peered time the release asks for, because those minutes are
  * minutes the node had nothing to be stable with. The two questions are
  * different: one is what the node did wrong, the other is what it has shown.
+ *
+ * EXPIRY ENDS IT. The DOS stops the node confirming, so a node whose network does
+ * not settle falls off fluxd's list. Off the list it holds no peers and can show
+ * nothing, so when fluxd reports it expired the DOS is released and the tally
+ * cleared, and the operator's start brings it back. If its network still fails
+ * it collapses five more times and is out again; dosRecurrenceService quarantines
+ * it once it is confirmed again, and holds a node that keeps failing out for
+ * longer each time.
  */
 
 const config = require('config');
@@ -182,9 +190,22 @@ function noteRecovery() {
 }
 
 /**
+ * fluxd reports this node expired: off the network, with nothing left to measure.
+ * @returns {void}
+ */
+function noteExpired() {
+  if (!started) return;
+  dips = [];
+  upSince = null;
+  releaseDos('fluxd reports this node expired');
+}
+
+/**
  * @param {object} injected
  * @param {Function} injected.onPeerEvent
  * @param {Function} injected.offPeerEvent
+ * @param {Function} injected.onNodeExpired Registers a callback for fluxd
+ * reporting this node expired, and returns a function that removes it.
  * @param {Function} [injected.isAboveThreshold] The latched level, read once at
  * start because the rise edge is latched and may already have fired.
  * @returns {void}
@@ -199,6 +220,7 @@ function start(injected) {
   };
   injected.onPeerEvent('peersBelowThreshold', deps.onDip);
   injected.onPeerEvent('peerThresholdReached', deps.onRise);
+  deps.offNodeExpired = injected.onNodeExpired(noteExpired);
   if (injected.isAboveThreshold && injected.isAboveThreshold()) {
     upSince = Date.now();
   }
@@ -215,6 +237,7 @@ function stop() {
   if (deps) {
     deps.offPeerEvent('peersBelowThreshold', deps.onDip);
     deps.offPeerEvent('peerThresholdReached', deps.onRise);
+    deps.offNodeExpired();
     deps = null;
   }
   // The DOS is deliberately NOT released here: stop() runs on teardown, and a
@@ -228,6 +251,7 @@ module.exports = {
   stop,
   noteDip,
   noteRecovery,
+  noteExpired,
   evaluate,
   isDosActive: () => isOurDosHeld(),
   dipCount: () => dips.length,

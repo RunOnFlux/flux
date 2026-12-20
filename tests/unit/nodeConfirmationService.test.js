@@ -517,6 +517,20 @@ describe('nodeConfirmationService', () => {
   });
 
   describe('onConfirmationChange', () => {
+    it('stops calling a listener once it is removed, and calls the others', async () => {
+      const removed = sinon.spy();
+      const kept = sinon.spy();
+      const remove = service.onConfirmationChange(removed);
+      service.onConfirmationChange(kept);
+      remove();
+
+      setupConfirmed();
+      await service.start();
+
+      expect(kept.calledOnceWith(true), 'the listener kept was not told').to.equal(true);
+      expect(removed.called).to.equal(false);
+    });
+
     it('should fire on false→true transition', async () => {
       const callback = sinon.spy();
       service.onConfirmationChange(callback);
@@ -582,6 +596,118 @@ describe('nodeConfirmationService', () => {
       expect(confirmCb.calledOnce).to.be.true;
       expect(confirmCb.calledWith(true)).to.be.true;
       expect(messageCb.called).to.be.false;
+    });
+  });
+
+  describe('onNodeExpired', () => {
+    function setupExpired() {
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'expired', collateral: COLLATERAL_STATUS } });
+    }
+
+    it('stops calling a listener once it is removed, and calls the others', async () => {
+      const removed = sinon.spy();
+      const kept = sinon.spy();
+      const remove = service.onNodeExpired(removed);
+      service.onNodeExpired(kept);
+      remove();
+      setupConfirmed();
+      await service.start();
+
+      setupExpired();
+      await advancePoll();
+
+      expect(kept.calledOnce, 'the listener kept was not told').to.equal(true);
+      expect(removed.called).to.equal(false);
+    });
+
+    it('fires when fluxd starts reporting the node expired', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+      expect(callback.called).to.equal(false);
+
+      setupExpired();
+      await advancePoll();
+
+      expect(callback.calledOnce).to.equal(true);
+    });
+
+    it('fires once for one expiry, however many polls report it', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+
+      setupExpired();
+      await advancePoll();
+      await advancePoll();
+      await advancePoll();
+
+      expect(callback.calledOnce).to.equal(true);
+    });
+
+    it('fires once for one expiry that fluxd reports again after loading its chain', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+
+      setupExpired();
+      await advancePoll();
+      getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'LOADING_CHAIN', collateral: COLLATERAL_STATUS } });
+      await advancePoll();
+      setupExpired();
+      await advancePoll();
+
+      expect(callback.calledOnce).to.equal(true);
+    });
+
+    it('fires again when a node started after expiring expires again', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+      setupExpired();
+      await advancePoll();
+
+      setupConfirmed();
+      await advancePoll();
+      setupExpired();
+      await advancePoll();
+
+      expect(callback.calledTwice).to.equal(true);
+    });
+
+    it('does not fire on a status that keeps the node on a list', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+
+      for (const status of ['STARTED', 'DOS', 'LOADING_CHAIN']) {
+        getFluxNodeStatusStub.resolves({ status: 'success', data: { status, collateral: COLLATERAL_STATUS } });
+        // eslint-disable-next-line no-await-in-loop
+        await advancePoll();
+      }
+
+      expect(callback.called).to.equal(false);
+    });
+
+    // Confirmation lost to an unreachable fluxd is an inference; expiry is what
+    // fluxd says.
+    it('does not fire while fluxd does not answer, however long', async () => {
+      const callback = sinon.spy();
+      service.onNodeExpired(callback);
+      setupConfirmed();
+      await service.start();
+
+      getFluxNodeStatusStub.rejects(new Error('connection refused'));
+      clock.setSystemTime(Date.now() + config.confirmation.daemonExpiredMs + 60 * 1000);
+      await advancePoll();
+
+      expect(service.isConfirmed(), 'the unreachable window did not pass').to.equal(false);
+      expect(callback.called).to.equal(false);
     });
   });
 

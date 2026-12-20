@@ -10,6 +10,8 @@ describe('dosRecurrenceService tests', () => {
   let stored;
   let heightListener;
   let afterRead;
+  let confirmed;
+  let confirmationListeners;
 
   const copy = (value) => JSON.parse(JSON.stringify(value));
 
@@ -51,6 +53,13 @@ describe('dosRecurrenceService tests', () => {
       '../lib/log': { error: () => {}, info: () => {}, warn: () => {} },
       './dbHelper': { databaseConnection: () => ({ db: () => ({ collection: () => collection }) }) },
       './nodeDosState': nodeDosState,
+      './nodeConfirmationService': {
+        isConfirmed: () => confirmed,
+        onConfirmationChange: (listener) => {
+          confirmationListeners.push(listener);
+          return () => { confirmationListeners = confirmationListeners.filter((other) => other !== listener); };
+        },
+      },
       './fluxNetworkHelper': {
         PlacementHoldOwner: { DOS_RECURRENCE: 'dosRecurrence' },
         isPolicyDosMessage: (message) => Boolean(message) && message.startsWith('Flux collision detection.'),
@@ -77,6 +86,13 @@ describe('dosRecurrenceService tests', () => {
     await heightListener(height);
   }
 
+  // fluxd's confirmation of the node changing, told as nodeConfirmationService tells it.
+  async function confirm(value) {
+    confirmed = value;
+    confirmationListeners.forEach((listener) => listener(value));
+    await service.settled();
+  }
+
   const held = () => nodeDosState.isStickyDosHeldBy(nodeDosState.StickyDosOwner.DOS_RECURRENCE);
   const placementHeld = () => placementHolds.has('dosRecurrence');
 
@@ -85,6 +101,8 @@ describe('dosRecurrenceService tests', () => {
     placementHolds = new Map();
     stored = null;
     afterRead = null;
+    confirmed = true;
+    confirmationListeners = [];
     service = load();
     await service.start();
   });
@@ -107,6 +125,49 @@ describe('dosRecurrenceService tests', () => {
     expect(placementHeld()).to.equal(true);
     await advanceTo(1000 + service.QUARANTINE_BLOCKS);
     expect(placementHeld()).to.equal(false);
+  });
+
+  it('starts the quarantine when fluxd confirms the node again, after it left DOS off the network', async () => {
+    const { PEER_SET_STABILITY } = nodeDosState.StickyDosOwner;
+    nodeDosState.setStickyDos(PEER_SET_STABILITY, 'the peer set collapsed 5 times in 2 hours');
+    await service.settled();
+    await confirm(false);
+    nodeDosState.clearStickyDos(PEER_SET_STABILITY);
+    await service.settled();
+    expect(placementHeld(), 'quarantined while off the network').to.equal(false);
+
+    const back = 1000 + 3 * service.QUARANTINE_BLOCKS;
+    await advanceTo(back);
+    await confirm(true);
+    expect(placementHeld()).to.equal(true);
+    expect(stored.placementHold).to.deep.equal({ fromHeight: back, blocks: service.QUARANTINE_BLOCKS });
+
+    await advanceTo(back + service.QUARANTINE_BLOCKS);
+    expect(placementHeld()).to.equal(false);
+  });
+
+  it('quarantines a node whose episode was open across a restart once fluxd confirms it, not before', async () => {
+    nodeDosState.setDos(100, 'Ports tested from outside failed. No answer over TCP: [49521].');
+    await service.settled();
+    await service.stop();
+
+    confirmed = false;
+    height = 1100;
+    service = load();
+    await service.start();
+    expect(placementHeld(), 'quarantined before fluxd confirmed the node').to.equal(false);
+    expect(stored.awaitingExit, 'the episode was closed before fluxd confirmed the node').to.equal(true);
+
+    height = 1150;
+    await confirm(true);
+    expect(placementHeld()).to.equal(true);
+    expect(stored.placementHold).to.deep.equal({ fromHeight: 1150, blocks: service.QUARANTINE_BLOCKS });
+  });
+
+  it('stops listening for the confirmation when it stops', async () => {
+    expect(confirmationListeners.length, 'not listening for the confirmation once started').to.equal(1);
+    await service.stop();
+    expect(confirmationListeners.length).to.equal(0);
   });
 
   it('holds the node out of service at a third episode in 24 hours, then quarantines it for six hours', async () => {
