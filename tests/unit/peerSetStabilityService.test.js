@@ -37,7 +37,10 @@ describe('peerSetStabilityService', () => {
     svc.start({
       onPeerEvent: (event, cb) => peerEmitter.on(event, cb),
       offPeerEvent: (event, cb) => peerEmitter.removeListener(event, cb),
-      onNodeExpired: (cb) => expiredEmitter.on('expired', cb),
+      onNodeExpired: (cb) => {
+        expiredEmitter.on('expired', cb);
+        return () => expiredEmitter.removeListener('expired', cb);
+      },
       isAboveThreshold: () => alreadyUp,
     });
   }
@@ -328,6 +331,16 @@ describe('peerSetStabilityService', () => {
 
       expect(service.isDosActive()).to.equal(false);
       expect(service.dipCount()).to.equal(0);
+    });
+
+    it('stops listening for expiry, and a start after it listens once', () => {
+      startService(service);
+      service.stop();
+      startService(service);
+      expect(expiredEmitter.listenerCount('expired'), 'listening once after a restart').to.equal(1);
+
+      service.stop();
+      expect(expiredEmitter.listenerCount('expired'), 'still listening after stop').to.equal(0);
     });
 
     // A node going down does not become stable by going down, and the slot it

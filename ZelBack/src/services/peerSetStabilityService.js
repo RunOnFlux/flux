@@ -205,7 +205,7 @@ function noteExpired() {
  * @param {Function} injected.onPeerEvent
  * @param {Function} injected.offPeerEvent
  * @param {Function} injected.onNodeExpired Registers a callback for fluxd
- * reporting this node expired.
+ * reporting this node expired, and returns a function that removes it.
  * @param {Function} [injected.isAboveThreshold] The latched level, read once at
  * start because the rise edge is latched and may already have fired.
  * @returns {void}
@@ -220,7 +220,7 @@ function start(injected) {
   };
   injected.onPeerEvent('peersBelowThreshold', deps.onDip);
   injected.onPeerEvent('peerThresholdReached', deps.onRise);
-  injected.onNodeExpired(noteExpired);
+  deps.offNodeExpired = injected.onNodeExpired(noteExpired);
   if (injected.isAboveThreshold && injected.isAboveThreshold()) {
     upSince = Date.now();
   }
@@ -237,6 +237,7 @@ function stop() {
   if (deps) {
     deps.offPeerEvent('peersBelowThreshold', deps.onDip);
     deps.offPeerEvent('peerThresholdReached', deps.onRise);
+    deps.offNodeExpired();
     deps = null;
   }
   // The DOS is deliberately NOT released here: stop() runs on teardown, and a

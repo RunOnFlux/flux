@@ -97,9 +97,14 @@ function onDaemonStale(callback) {
 /**
  * Calls back each time fluxd starts reporting this node expired.
  * @param {Function} callback
+ * @returns {function(): void} Stops the calls.
  */
 function onNodeExpired(callback) {
   expiredListeners.push(callback);
+  return () => {
+    const at = expiredListeners.indexOf(callback);
+    if (at !== -1) expiredListeners.splice(at, 1);
+  };
 }
 
 function onMessageCapabilityChange(callback) {
