@@ -146,6 +146,30 @@ describe('dosRecurrenceService tests', () => {
     expect(placementHeld()).to.equal(false);
   });
 
+  it('quarantines a node whose episode was open across a restart once fluxd confirms it, not before', async () => {
+    nodeDosState.setDos(100, 'Ports tested from outside failed. No answer over TCP: [49521].');
+    await service.settled();
+    await service.stop();
+
+    confirmed = false;
+    height = 1100;
+    service = load();
+    await service.start();
+    expect(placementHeld(), 'quarantined before fluxd confirmed the node').to.equal(false);
+    expect(stored.awaitingExit, 'the episode was closed before fluxd confirmed the node').to.equal(true);
+
+    height = 1150;
+    await confirm(true);
+    expect(placementHeld()).to.equal(true);
+    expect(stored.placementHold).to.deep.equal({ fromHeight: 1150, blocks: service.QUARANTINE_BLOCKS });
+  });
+
+  it('stops listening for the confirmation when it stops', async () => {
+    expect(confirmationListeners.length, 'not listening for the confirmation once started').to.equal(1);
+    await service.stop();
+    expect(confirmationListeners.length).to.equal(0);
+  });
+
   it('holds the node out of service at a third episode in 24 hours, then quarantines it for six hours', async () => {
     await episode();
     await advanceTo(1200);

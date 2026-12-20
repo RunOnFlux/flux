@@ -517,6 +517,20 @@ describe('nodeConfirmationService', () => {
   });
 
   describe('onConfirmationChange', () => {
+    it('stops calling a listener once it is removed, and calls the others', async () => {
+      const removed = sinon.spy();
+      const kept = sinon.spy();
+      const remove = service.onConfirmationChange(removed);
+      service.onConfirmationChange(kept);
+      remove();
+
+      setupConfirmed();
+      await service.start();
+
+      expect(kept.calledOnceWith(true), 'the listener kept was not told').to.equal(true);
+      expect(removed.called).to.equal(false);
+    });
+
     it('should fire on false→true transition', async () => {
       const callback = sinon.spy();
       service.onConfirmationChange(callback);
@@ -589,6 +603,22 @@ describe('nodeConfirmationService', () => {
     function setupExpired() {
       getFluxNodeStatusStub.resolves({ status: 'success', data: { status: 'expired', collateral: COLLATERAL_STATUS } });
     }
+
+    it('stops calling a listener once it is removed, and calls the others', async () => {
+      const removed = sinon.spy();
+      const kept = sinon.spy();
+      const remove = service.onNodeExpired(removed);
+      service.onNodeExpired(kept);
+      remove();
+      setupConfirmed();
+      await service.start();
+
+      setupExpired();
+      await advancePoll();
+
+      expect(kept.calledOnce, 'the listener kept was not told').to.equal(true);
+      expect(removed.called).to.equal(false);
+    });
 
     it('fires when fluxd starts reporting the node expired', async () => {
       const callback = sinon.spy();
