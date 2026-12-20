@@ -65,8 +65,17 @@ function waitForConfirmationStatus() {
   return confirmationStatusGate.wait();
 }
 
+/**
+ * Calls back with each change of fluxd's confirmation of this node.
+ * @param {function(boolean): void} callback
+ * @returns {function(): void} Stops the calls.
+ */
 function onConfirmationChange(callback) {
   confirmationListeners.push(callback);
+  return () => {
+    const at = confirmationListeners.indexOf(callback);
+    if (at !== -1) confirmationListeners.splice(at, 1);
+  };
 }
 
 /**

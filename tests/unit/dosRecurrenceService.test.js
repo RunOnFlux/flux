@@ -10,6 +10,8 @@ describe('dosRecurrenceService tests', () => {
   let stored;
   let heightListener;
   let afterRead;
+  let confirmed;
+  let confirmationListeners;
 
   const copy = (value) => JSON.parse(JSON.stringify(value));
 
@@ -51,6 +53,13 @@ describe('dosRecurrenceService tests', () => {
       '../lib/log': { error: () => {}, info: () => {}, warn: () => {} },
       './dbHelper': { databaseConnection: () => ({ db: () => ({ collection: () => collection }) }) },
       './nodeDosState': nodeDosState,
+      './nodeConfirmationService': {
+        isConfirmed: () => confirmed,
+        onConfirmationChange: (listener) => {
+          confirmationListeners.push(listener);
+          return () => { confirmationListeners = confirmationListeners.filter((other) => other !== listener); };
+        },
+      },
       './fluxNetworkHelper': {
         PlacementHoldOwner: { DOS_RECURRENCE: 'dosRecurrence' },
         isPolicyDosMessage: (message) => Boolean(message) && message.startsWith('Flux collision detection.'),
@@ -77,6 +86,13 @@ describe('dosRecurrenceService tests', () => {
     await heightListener(height);
   }
 
+  // fluxd's confirmation of the node changing, told as nodeConfirmationService tells it.
+  async function confirm(value) {
+    confirmed = value;
+    confirmationListeners.forEach((listener) => listener(value));
+    await service.settled();
+  }
+
   const held = () => nodeDosState.isStickyDosHeldBy(nodeDosState.StickyDosOwner.DOS_RECURRENCE);
   const placementHeld = () => placementHolds.has('dosRecurrence');
 
@@ -85,6 +101,8 @@ describe('dosRecurrenceService tests', () => {
     placementHolds = new Map();
     stored = null;
     afterRead = null;
+    confirmed = true;
+    confirmationListeners = [];
     service = load();
     await service.start();
   });
@@ -106,6 +124,25 @@ describe('dosRecurrenceService tests', () => {
     await advanceTo(1000 + service.QUARANTINE_BLOCKS - 1);
     expect(placementHeld()).to.equal(true);
     await advanceTo(1000 + service.QUARANTINE_BLOCKS);
+    expect(placementHeld()).to.equal(false);
+  });
+
+  it('starts the quarantine when fluxd confirms the node again, after it left DOS off the network', async () => {
+    const { PEER_SET_STABILITY } = nodeDosState.StickyDosOwner;
+    nodeDosState.setStickyDos(PEER_SET_STABILITY, 'the peer set collapsed 5 times in 2 hours');
+    await service.settled();
+    await confirm(false);
+    nodeDosState.clearStickyDos(PEER_SET_STABILITY);
+    await service.settled();
+    expect(placementHeld(), 'quarantined while off the network').to.equal(false);
+
+    const back = 1000 + 3 * service.QUARANTINE_BLOCKS;
+    await advanceTo(back);
+    await confirm(true);
+    expect(placementHeld()).to.equal(true);
+    expect(stored.placementHold).to.deep.equal({ fromHeight: back, blocks: service.QUARANTINE_BLOCKS });
+
+    await advanceTo(back + service.QUARANTINE_BLOCKS);
     expect(placementHeld()).to.equal(false);
   });
 
