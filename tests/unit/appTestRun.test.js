@@ -165,6 +165,33 @@ describe('appTestRun tests', () => {
       sinon.assert.calledOnceWithExactly(checkpoint, 'testrun:beforeRemoval', 'trialapp');
     });
 
+    it('makes every mount it creates, directory or file, on its own component or another\'s, mode 777', async () => {
+      const modes = {};
+      dockerService.createContainer.callsFake(async (options) => {
+        options.HostConfig.Mounts.forEach(({ Source, Target }) => {
+          const stat = fs.statSync(Source);
+          modes[`${options.Hostname} ${Target}`] = `${stat.isDirectory() ? 'directory' : 'file'} ${(stat.mode & 0o777).toString(8)}`;
+        });
+        return { id: options.name };
+      });
+      const specs = appSpecs({ containerData: '/data|m:logs:/logs|f:settings.conf:/settings.conf' });
+      specs.compose.push({
+        ...specs.compose[0], name: 'api', containerData: '/own|0:/shared|c:0:logs:/alogs|cf:0:settings.conf:/asettings.conf',
+      });
+
+      await appTestRun.run(specs, res(), { pull: sinon.stub().resolves() });
+
+      expect(modes).to.deep.equal({
+        'web /data': 'directory 777',
+        'web /logs': 'directory 777',
+        'web /settings.conf': 'file 777',
+        'api /own': 'directory 777',
+        'api /shared': 'directory 777',
+        'api /alogs': 'directory 777',
+        'api /asettings.conf': 'file 777',
+      });
+    });
+
     it('holds the node\'s images while it runs, and offers them to the reaper once its containers are gone', async () => {
       const pull = sinon.stub().resolves();
 
