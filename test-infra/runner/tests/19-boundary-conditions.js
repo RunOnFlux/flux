@@ -2,7 +2,7 @@ import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
   waitForPeerThreshold, waitForPeersBelowThreshold,
   waitForBootSettledAndLogged, waitForDosChanged,
@@ -37,7 +37,7 @@ describe('Boundary: peer thresholds', function () {
       },
     });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await env.startDiscovery();
   });
 
@@ -93,7 +93,7 @@ describe('Boundary: DOS state', function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, nodes: 1, tickerAutostart: false });
     await waitForDaemonReady(env.clients[0]);
-    await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(env.clients[0], true, 30000);
     fluxTeamAuth = await authenticate(env.clients[0].url, fluxTeamKey());
   });
 
@@ -153,7 +153,7 @@ describe('Boundary: block timer', function () {
       configOverrides: { fluxapps: { appSyncFallbackMinutes: 125 } },
     });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await waitForExplorerReady(env.clients[0]);
     await waitForOrchestratorStarted(env.clients[0]);
     // BEFORE the first block, and that ordering is the arithmetic. The counter
@@ -203,7 +203,7 @@ describe('Boundary: block timer', function () {
 // boot adds.
 const PRODUCTION_EXPIRIES = { fluxapps: PRODUCTION_LOCATION_EXPIRIES };
 
-describe('Boundary: clean shutdown within SIGTERM_EXPIRY', function () {
+describe('Boundary: clean shutdown within ABSENCE_GRACE', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
@@ -224,7 +224,7 @@ describe('Boundary: clean shutdown within SIGTERM_EXPIRY', function () {
     await env?.teardown();
   });
 
-  it('should NOT remove apps when downtime within SIGTERM window', async function () {
+  it('should NOT remove apps when downtime within the absence grace', async function () {
     this.timeout(60000);
     // anchor on the settle LOG line, not just the event: 'Locations expired'
     // is written before the settle line, so behind the anchor this absence
@@ -234,19 +234,16 @@ describe('Boundary: clean shutdown within SIGTERM_EXPIRY', function () {
   });
 });
 
-describe('Boundary: clean shutdown beyond SIGTERM_EXPIRY', function () {
+describe('Boundary: clean shutdown beyond ABSENCE_GRACE and short of the running expiry', function () {
   let env;
   dumpLogsOnFailure(() => env);
 
   before(async function () {
     this.timeout(120000);
-    // 600s pinned: past the sigterm window however little the boot adds, and far
-    // under the running expiry however much it adds.
-    //
-    // That second bound is the one that matters. locationsExpired is
-    // `(cleanShutdown && downtime > sigterm) || downtime > running`, so a
-    // downtime past the running expiry expires on the second clause and this
-    // test passes without the sigterm window being involved at all.
+    // 600s pinned: past the absence grace however little the boot adds, and far
+    // under the running expiry however much it adds. Every app is removed for its
+    // downtime alone only past the running expiry; short of it, each is decided by
+    // the node's own location record, which a shutdown the network heard shortened.
     env = await createTestEnv({ hookCtx: this,
       configOverrides: PRODUCTION_EXPIRIES,
       nodes: 1,
@@ -259,11 +256,11 @@ describe('Boundary: clean shutdown beyond SIGTERM_EXPIRY', function () {
     await env?.teardown();
   });
 
-  it('should remove apps when downtime exceeds SIGTERM window', async function () {
+  it('decides the apps by their records, not by the downtime past the absence grace', async function () {
     this.timeout(40000);
-    // anchor on the settle LOG line so the presence assert below cannot race
+    // anchor on the settle LOG line so the absence assert below cannot race
     // the log pipeline ('Locations expired' is written before the settle line)
     await waitForBootSettledAndLogged(env, 0, { timeout: 20000 });
-    expect(env.nodeHasLog(0, 'Locations expired')).to.equal(true);
+    expect(env.nodeHasLog(0, 'Locations expired')).to.equal(false);
   });
 });

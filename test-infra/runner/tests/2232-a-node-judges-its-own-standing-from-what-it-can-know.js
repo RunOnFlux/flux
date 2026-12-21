@@ -7,7 +7,7 @@ import { createTestEnv, SYNCTHING_FAULT } from '../framework/test-env.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { execInContainer } from '../framework/container.js';
 import {
-  setBenchmarkUnresolved, getJournal, clearJournal, setNodeList, setNodeStatus, clearNodeStatus,
+  setNodeList, setNodeStatus, clearNodeStatus,
 } from '../framework/daemon-control.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { waitFor } from '../framework/wait.js';
@@ -17,8 +17,8 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const subnet = getSubnetConfig();
 
 // A node judges its own standing on the network - whether its peers can reach
-// it, whether it knows its own address, whether its collateral is listed where
-// it should not be, whether its app ports can be reached - and holds itself out
+// it, whether its collateral is listed where it should not be, whether its app
+// ports can be reached - and holds itself out
 // of service while one of those fails. Each check sets and clears only its own
 // verdict, so one check passing never ends another's.
 
@@ -26,7 +26,6 @@ const REACHABILITY_MESSAGES = [
   'Flux communication is limited, other nodes on the network cannot reach yours through API calls',
   'Flux is not available for outside communication',
 ];
-const IP_DETECTION_FAILED = 'Flux IP detection failed';
 const PORTS_MESSAGE = /^Ports tested from outside failed/;
 
 const dosOf = async (client) => (await client.getDOSState()).data ?? {};
@@ -180,15 +179,13 @@ describe('a node judges its own standing from what it can know', function () {
     });
   });
 
-  describe('whether it knows its own address, and whether its collateral is listed where it should not be', function () {
+  describe('whether its collateral is listed where it should not be', function () {
     const COLLIDES = 0;
-    const UNRESOLVED = 2;
     const STUB_PEER = 3;
     let env;
     dumpLogsOnFailure(() => env);
     const client = (i) => env.clients[i];
     const ipOf = (i) => subnet.nodeIp(i + 1);
-    const publicIpAsks = async () => (await getJournal({ method: 'getpublicip', sourceIp: ipOf(UNRESOLVED) })).total;
 
     before(async function () {
       this.timeout(600000);
@@ -202,37 +199,7 @@ describe('a node judges its own standing from what it can know', function () {
     });
 
     afterTeardown(async function () {
-      await setBenchmarkUnresolved(ipOf(UNRESOLVED), false).catch(() => {});
       await env?.teardown();
-    });
-
-    it('asks benchmark for its public IP while it knows no address, and is out of service after the eighth ask finds none and not before', async function () {
-      this.timeout(300000);
-      const node = client(UNRESOLVED);
-      await clearJournal();
-      await setBenchmarkUnresolved(ipOf(UNRESOLVED));
-
-      await waitFor(async () => (await dosOf(node)).dosMessage === IP_DETECTION_FAILED, {
-        timeout: 240000, interval: 1000, label: 'the node out of service for want of an address',
-      });
-
-      // Asks are publicIpAskIntervalMs apart and this looks every second, so the
-      // count when it is first seen out of service is the ask that put it there.
-      expect(await publicIpAsks(), 'asks when it went out of service').to.equal(8);
-    });
-
-    it('stops asking, and is back in service, once benchmark knows its address again', async function () {
-      this.timeout(180000);
-      const node = client(UNRESOLVED);
-      await setBenchmarkUnresolved(ipOf(UNRESOLVED), false);
-
-      await waitFor(async () => (await dosOf(node)).dosMessage === null, {
-        timeout: 60000, interval: 1000, label: 'the node back in service',
-      });
-      const asks = await publicIpAsks();
-      await new Promise((resolve) => { setTimeout(resolve, 60000); });
-
-      expect(await publicIpAsks(), 'asks after its address came back').to.equal(asks);
     });
 
     it('holds itself out of service on the node list refresh that lists its collateral at a second address that answers', async function () {

@@ -58,7 +58,6 @@ module.exports = {
     // (production is minutes-scale). Suites that exercise the stale/expiry
     // removal flows override these per-env to fast values.
     daemonStaleMs: 300000,
-    daemonExpiredMs: 600000,
   },
   // Under the stub's 5 s block, as production's 25 s is under its 30 s block, so the
   // list refreshes on every block (coupled-knobs.js assertListRefreshesEveryBlock).
@@ -140,7 +139,6 @@ module.exports = {
     availabilityRecheckMs: 20000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
-    publicIpAsksBeforeDos: 8,
     maxAppsPerNode: 200,
     blocksLasting: 22000,
     newMinBlocksAllowance: 100,
@@ -206,9 +204,12 @@ module.exports = {
     // appConstants derives that from this number, so compressing this one
     // compresses both and the ratio between them - how many announcements a
     // node may miss before its apps look gone - is structural rather than a
-    // pairing this file has to hold. 63s gives a 30s announce, the value this
-    // file used to carry by hand.
+    // pairing this file has to hold. With lapseMarginS, 63s gives a 29s announce.
     locationTtlS: 63,
+    // How long an announcement takes to reach every node: not compressed, it is
+    // real work. It reaches a harness fleet in under a second
+    // (coupled-knobs DEPARTURE_ANNOUNCE_MS).
+    lapseMarginS: 2,
     // NOT the announce ratio, deliberately. What locationTtlS is coupled to is
     // a compressed clock; what this is measured across is a NODE BOOT, and the
     // harness does not compress boots. Measured on cindy under a MAXN=6 gate: a
@@ -220,7 +221,7 @@ module.exports = {
     // comfortably above the 16s drift, comfortably below locationTtlS's 63s so
     // the ordering holds and a clean shutdown still gets a grace the running
     // expiry does not pre-empt. coupled-knobs.js asserts both ends.
-    sigtermExpiryS: 30,
+    absenceGraceS: 30,
     // NOT compressed, and not compressible by a ratio. What this must outlive is
     // an install, and the harness does not compress installs - they are real
     // image pulls and real container starts. The suites' own budgets say so:
@@ -253,8 +254,10 @@ module.exports = {
     spawnReconfirmDelayMs: 30000,
     globalCmdDelayMs: 100,
     discoveryAutostart: false,
-    discoveryRetryMs: 5000,
-    discoveryFailRetryMs: 5000,
+    // Compressed by absenceGraceS's factor (420 s to 30 s): the grace spans as many
+    // passes as in production (coupled-knobs assertGraceSpansDiscovery).
+    discoveryRetryMs: 4286,
+    discoveryFailRetryMs: 8572,
     connectionBackoffMs: [2000, 5000, 10000, 15000],
     nodeMonitorIntervalMs: 10000,
     spawnDeferrals: {

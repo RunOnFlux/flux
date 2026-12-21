@@ -37,7 +37,6 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 
 | key | production | harness | factor |
 |---|---:|---:|---:|
-| `confirmation.daemonExpiredMs` | 19200000 | 600000 | 32.0x |
 | `confirmation.daemonStaleMs` | 7500000 | 300000 | 25.0x |
 | `confirmation.pollIntervalMs` | 30000 | 5000 | 6.0x |
 | `daemon.subscriptions.silenceThresholdMs` | 120000 | 20000 | 6.0x |
@@ -59,8 +58,8 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.daemonInfoIntervalMs` | 30000 | 5000 | 6.0x |
 | `fluxapps.defaultSwap` | 2 | 0 | n/a |
 | `fluxapps.discoveryConnectionDelayMs` | 500 | 100 | 5.0x |
-| `fluxapps.discoveryFailRetryMs` | 120000 | 5000 | 24.0x |
-| `fluxapps.discoveryRetryMs` | 60000 | 5000 | 12.0x |
+| `fluxapps.discoveryFailRetryMs` | 120000 | 8572 | 14.0x |
+| `fluxapps.discoveryRetryMs` | 60000 | 4286 | 14.0x |
 | `fluxapps.explorerDeepRestoreBlocks` | 100 | 0 | n/a |
 | `fluxapps.explorerPollIntervalMs` | 5000 | 833 | 6.0x |
 | `fluxapps.forceRemovalIntervalMs` | 7200000 | 120000 | 60.0x |
@@ -79,6 +78,7 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.imageUpdateInitialDelayMinMs` | 600000 | 1000 | 600.0x |
 | `fluxapps.installation.delay` | 120 | 5 | 24.0x |
 | `fluxapps.installCollisionWaitMs` | 90000 | 5000 | 18.0x |
+| `fluxapps.lapseMarginS` | 15 | 2 | 7.5x |
 | `fluxapps.locationTtlS` | 7500 | 63 | 119.0x |
 | `fluxapps.masterSlaveIntervalMs` | 30000 | 3000 | 10.0x |
 | `fluxapps.masterSlaveStaggerMs` | 180000 | 18000 | 10.0x |

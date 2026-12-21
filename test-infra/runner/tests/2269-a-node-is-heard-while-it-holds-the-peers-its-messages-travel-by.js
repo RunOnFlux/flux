@@ -12,15 +12,16 @@ import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-// A node can send only while it holds the peers its messages travel by: the same
-// two thresholds the app sync reads, so it stays heard as peers fall to the lower
-// and is heard again only from the upper. Having them back is what announces its
-// apps, once.
+// A node can send only while it holds the peers its messages travel by: at least
+// appSyncDegradedThreshold of them, the network gate. Below that it is not heard;
+// back at it, it is heard again and announces its apps, once. How many peers it
+// needs to sync from (appSyncPeerThreshold) plays no part.
 //
-// Five nodes give node 2 four peers. The thresholds are 3 up and 2 down, so a node
-// cut to 2 stays heard, cut to 1 is not, and back at 2 still is not. The location
-// lifetime is production's, so its next timed announcement is minutes off and an
-// announcement after the heal is the one having its peers back caused.
+// Five nodes give node 2 four peers. The thresholds are 3 to sync and 2 to be
+// heard, so a node cut to 2 stays heard, cut to 1 is not, and back at 2 is heard
+// again while it still holds too few peers to sync from. The location lifetime is
+// production's, so its next timed announcement is minutes off and an announcement
+// after the heal is the one being heard again caused.
 const SUBJECT = 2;
 const FIRST_CUT = [0, 1];
 const SECOND_CUT = [3];
@@ -86,7 +87,7 @@ describe('a node is heard while it holds the peers its messages travel by', func
     const anchor = subject().getLastEventId();
     await env.partitionGroups([SUBJECT], FIRST_CUT);
     await untilPeers(2, 'fixture: the node is cut to two peers');
-    await assertNoEvent(subject(), 'messageCapability:changed', () => true, STEADY_MS, { afterId: anchor });
+    await assertNoEvent(subject(), 'heard:lost', () => true, STEADY_MS, { afterId: anchor });
   });
 
   it('stops being heard below it', async function () {
@@ -94,22 +95,16 @@ describe('a node is heard while it holds the peers its messages travel by', func
     const anchor = subject().getLastEventId();
     await env.partitionGroups([SUBJECT], SECOND_CUT);
     await untilPeers(1, 'fixture: the node is cut to one peer');
-    await subject().waitForEvent('messageCapability:changed', (d) => d.capable === false, 30000, { afterId: anchor });
+    await subject().waitForEvent('heard:lost', () => true, 30000, { afterId: anchor });
     lostAt = subject().getLastEventId();
   });
 
-  it('is not heard again until its peers reach the upper threshold', async function () {
-    this.timeout(180000);
-    await env.healPartition([SUBJECT], SECOND_CUT);
-    await untilPeers(2, 'fixture: the node has two peers back');
-    await assertNoEvent(subject(), 'messageCapability:changed', () => true, STEADY_MS, { afterId: lostAt });
-  });
-
-  it('announces its apps once when it is heard again', async function () {
+  it('is heard again at the lower threshold, and announces its apps once', async function () {
     this.timeout(240000);
     const healedAt = Date.now();
-    await env.healPartition([SUBJECT], FIRST_CUT);
-    await subject().waitForEvent('messageCapability:changed', (d) => d.capable === true, 120000, { afterId: lostAt });
+    await env.healPartition([SUBJECT], SECOND_CUT);
+    await untilPeers(2, 'fixture: the node has two peers back');
+    await subject().waitForEvent('heard:back', () => true, 60000, { afterId: lostAt });
     await waitFor(async () => {
       const [row] = await dbClient(LAST_PEER[0] + 1).getAppLocations(appName);
       return row && new Date(row.broadcastedAt).getTime() >= healedAt;

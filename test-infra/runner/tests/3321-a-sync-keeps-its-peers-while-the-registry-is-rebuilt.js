@@ -18,7 +18,7 @@ import { buildAppSpec, registerApp } from '../framework/app-helper.js';
 import { dbClient } from '../framework/db-client.js';
 import { nodeKey } from '../framework/keys.js';
 import {
-  assertNoEvent, waitFor, waitForDaemonReady, waitForNodeStatus,
+  assertNoEvent, waitFor, waitForDaemonReady, waitForConfirmed,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -66,7 +66,7 @@ describe('a sync keeps its peers while the registry is rebuilt', function () {
     subject = await env.startNode(SUBJECT);
     await waitForDaemonReady(subject);
     await subject.holdCheckpoint(BEFORE_REBUILD);
-    await waitForNodeStatus(subject, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(subject, true, 60000);
     mark = subject.getLastEventId();
     await env.releasePendingNode(SUBJECT, BOOTED);
     await env.startDiscovery([SUBJECT]);

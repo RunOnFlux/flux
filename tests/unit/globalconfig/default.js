@@ -16,7 +16,6 @@ module.exports = {
   confirmation: {
     pollIntervalMs: 30000,
     daemonStaleMs: 7500000,
-    daemonExpiredMs: 19200000,
   },
   server: {
     allowedPorts: [11, 13, 16127, 16137, 16147, 16157, 16167, 16177, 16187, 16197],
@@ -309,7 +308,6 @@ module.exports = {
     availabilityRecheckMs: 60000,
     peerShortfallDosPerMinute: 0.13,
     publicIpAskIntervalMs: 15000,
-    publicIpAsksBeforeDos: 48,
     appsPortCheck: {
       timeoutsMs: {
         default: 3600000, error: 60000, failure: 15000, dos: 300000, appError: 240000,
@@ -362,6 +360,8 @@ module.exports = {
     // next app's starts. A removal past it keeps running.
     appRemovalDeadlineMs: 5 * 60 * 1000,
     locationTtlS: 7500,
+    lapseMarginS: 15,
+    heldAppMessagesMaxBytes: 32 * 1024 * 1024,
     installingTtlS: 900,
     installErrorTtlS: 86400,
     tempMsgTtlS: 3600,
@@ -444,6 +444,8 @@ module.exports = {
     daemonInfoIntervalMs: 30000,
     explorerPollIntervalMs: 5000,
     explorerRecoveryRetryMs: 900000,
+    explorerBootstrapRetryMs: 30000,
+    explorerBootstrapRetryMaxMs: 1800000,
     explorerDeepRestoreBlocks: 100,
     syncTimeoutMs: 120000,
     hashSyncMaxRetries: 3,

@@ -12,7 +12,7 @@ const globalState = require('../utils/globalState');
 const appQueryService = require('../appQuery/appQueryService');
 const appReconciler = require('../appMonitoring/appReconciler');
 const appUninstaller = require('../appLifecycle/appUninstaller');
-const bootKeptApps = require('../appLifecycle/bootKeptApps');
+const ownLocationLapse = require('../appLifecycle/ownLocationLapse');
 
 const fluxEventBus = require('../utils/fluxEventBus');
 const { nodeSigner } = require('../utils/nodeSigner');
@@ -108,6 +108,20 @@ function startBroadcasting() {
 }
 
 /**
+ * Announce this node's apps now rather than at the next cycle, where it announces at
+ * all. A node that withdrew its announcements (announcementWithdrawal) renews them so
+ * once it runs its apps again: its records were shortened to the absence grace, and the
+ * next cycle can come after they lapse.
+ * @param {string} reason For the log.
+ * @returns {void}
+ */
+function announceNow(reason) {
+  if (!broadcasting) return;
+  log.info(`peerNotification - ${reason}, broadcasting now`);
+  checkAndNotifyPeersOfRunningApps();
+}
+
+/**
  * Stop announcing, and return once the cycle in flight has finished.
  *
  * @returns {Promise<void>}
@@ -124,12 +138,13 @@ async function stopBroadcasting() {
   await cycleFinished;
 }
 
-// How many of its own list updates a node that moved waits before it announces.
-// Its peers refuse an announcement at an address their lists do not hold yet, and
-// each list updates on its own schedule, on a block and not within 25 s of the last
-// update. Three of this node's updates span all but a peer that has fallen behind,
-// which keeps the rows the move carried and hears the next timed announcement.
-const LIST_UPDATES_AFTER_MOVE = 3;
+// How many of its own list updates a node that moved waits, once it can send again,
+// before it announces. It can send again once its own list holds it at its new
+// address, and its peers refuse an announcement at an address their lists do not
+// hold yet: each list updates on a block, not within 25 s of the last update, so one
+// more update of this node's spans a peer's. A peer that has fallen further behind
+// keeps the rows the move carried and hears the next timed announcement.
+const LIST_UPDATES_AFTER_MOVE = 1;
 
 // A move of this node's own has not been announced at its new address.
 let moveUnannounced = false;
@@ -145,11 +160,11 @@ function onListUpdated() {
 }
 
 function initialize() {
-  fluxNetworkHelper.onOwnMoveUnderwayChange((underway) => {
-    if (underway) moveUnannounced = true;
+  fluxNetworkHelper.addressSettled.onChange((settled) => {
+    if (!settled) moveUnannounced = true;
   });
   networkStateService.onUpdated(onListUpdated);
-  nodeConfirmationService.onMessageCapabilityChange((capable) => {
+  nodeConfirmationService.heard.onChange((capable) => {
     listUpdatesDue = 0;
     if (!capable || !broadcasting) return;
     if (moveUnannounced) {
@@ -178,8 +193,11 @@ async function checkAndNotifyPeersOfRunningApps() {
     // Observation only. The lock taken below is what a caller waiting on a cycle
     // in flight actually waits for.
     fluxEventBus.publish('app:announcing', {});
+    // A node that cannot be heard announces nothing and renews no record of its apps,
+    // which then lapse with the network's copies (ownLocationLapse).
     if (!nodeConfirmationService.canSendMessages()) {
       log.info('checkAndNotifyPeersOfRunningApps - Node cannot send messages, skipping broadcast');
+      fluxEventBus.publish('app:announcementUnheard', {});
       return;
     }
 
@@ -187,6 +205,10 @@ async function checkAndNotifyPeersOfRunningApps() {
     // app boot keeps is named before it starts, inside the window its location
     // record has left, and an app boot removes is held as departing by then.
     await globalState.waitForBootAppsDecided();
+    // It names apps from the app database only once that is current: one not synced
+    // since the local database last answered could name an app the network has
+    // since removed, and renew its record.
+    await globalState.appDatabase.wait();
     // Every app installed at start has a record before the first snapshot reads them.
     await appPlacements.waitForBackfill();
 
@@ -332,7 +354,8 @@ async function checkAndNotifyPeersOfRunningApps() {
       await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.APPS_BEFORE_ANNOUNCEMENT_SENT);
       if (signed) {
         await fluxCommunicationMessagesSender.sendToAll(signed.serialised);
-        bootKeptApps.announced(apps.map((app) => app.name));
+        // The network's records of these apps now lapse with this announcement.
+        ownLocationLapse.announced(snapshotAt, apps.map((app) => app.name));
       }
       fluxEventBus.publish('app:running', { apps, ip: appRunningMessage.ip, unannounced: refused.map((application) => application?.name ?? null) });
       log.info(`App Running Message broadcasted: ${apps.length} apps`);
@@ -368,4 +391,5 @@ module.exports = {
   checkAndNotifyPeersOfRunningApps,
   startBroadcasting,
   stopBroadcasting,
+  announceNow,
 };

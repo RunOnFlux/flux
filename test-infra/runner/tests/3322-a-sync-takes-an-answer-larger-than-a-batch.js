@@ -20,7 +20,7 @@ import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { buildTempMessages } from '../framework/seed-helper.js';
 import { dbClient } from '../framework/db-client.js';
 import { nodeKey } from '../framework/keys.js';
-import { waitForDaemonReady, waitForNodeStatus } from '../framework/wait.js';
+import { waitForDaemonReady, waitForConfirmed } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -61,7 +61,7 @@ describe('a sync takes an answer larger than a batch', function () {
     await env.holdOutPendingNode(SUBJECT, BOOTED);
     subject = await env.startNode(SUBJECT);
     await waitForDaemonReady(subject);
-    await waitForNodeStatus(subject, (d) => d.confirmed === true, 60000);
+    await waitForConfirmed(subject, true, 60000);
     mark = subject.getLastEventId();
     await env.releasePendingNode(SUBJECT, BOOTED);
     await env.startDiscovery([SUBJECT]);

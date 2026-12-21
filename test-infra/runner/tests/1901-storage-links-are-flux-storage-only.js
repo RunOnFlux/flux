@@ -35,7 +35,7 @@ import {
   storageRequests, resetStorageRequests,
 } from '../framework/external-http-control.js';
 import {
-  waitFor, waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitFor, waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForAppInstalled, waitForAppSpecStored,
 } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -67,7 +67,7 @@ function composeWith(appName, environmentParameters) {
 async function bootAndPeer(env) {
   for (const client of env.clients) await waitForDaemonReady(client);
   await Promise.all(env.clients.map(
-    (c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000),
+    (c) => waitForConfirmed(c, true, 30000),
   ));
   await advanceBlock();
   for (const client of env.clients) {

@@ -15,6 +15,7 @@ import { dbClient } from '../framework/db-client.js';
 import { evictedEvent } from '../framework/state-events.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // A node that ran an app moves, and the chain lists it at the new address before
 // its peers hear the move. Each peer finds nothing listed at the address it left,
@@ -57,6 +58,7 @@ describe('a node the chain moved keeps its rows until its move is heard', functi
     this.timeout(900000);
     env = await createTestEnv({
       hookCtx: this,
+      confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
       nodes: 4,
       tickerAutostart: false,
       configOverrides: { fluxapps: { minOutgoing: 1, minIncoming: 1, locationTtlS: LOCATION_TTL_S } },
@@ -159,7 +161,7 @@ describe('a node the chain moved keeps its rows until its move is heard', functi
     await waitFor(async () => { told = await moveHeldBy(MOVER, oldSocket, newSocket); return Boolean(told); }, {
       timeout: 120000, interval: 2000, label: 'the node records and tells its move',
     });
-    expect(told.data.broadcastedAt, 'fixture: the move the node tells is the one it recorded').to.equal(recorded.movedAt);
+    expect(told.data.broadcastedAt, 'fixture: the move the node tells is the one it recorded').to.equal(recorded.switchedAt);
 
     // eslint-disable-next-line no-restricted-syntax
     for (const j of peers) {
@@ -168,7 +170,7 @@ describe('a node the chain moved keeps its rows until its move is heard', functi
       await waitFor(async () => { held = await moveHeldBy(j, oldSocket, newSocket); return Boolean(held); }, {
         timeout: 180000, interval: 3000, label: `node ${j} holds the move`,
       });
-      expect(held.data.broadcastedAt, `the time node ${j} holds for the move`).to.equal(recorded.movedAt);
+      expect(held.data.broadcastedAt, `the time node ${j} holds for the move`).to.equal(recorded.switchedAt);
       // eslint-disable-next-line no-await-in-loop
       await waitFor(async () => (await rowsAt(j, oldSocket)).length === 0 && (await rowsAt(j, newSocket)).length === 1, {
         timeout: 180000, interval: 3000, label: `node ${j} holds the app at the new address only`,

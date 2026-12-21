@@ -108,8 +108,8 @@ describe('nodeStatusMonitor tests', () => {
         '../appMessaging/messageStore': {},
         '../networkStateService': {},
         '../nodeConfirmationService': {
-          onConfirmationChange: (cb) => { listeners.confirmation = cb; },
-          onDaemonStale: (cb) => { listeners.daemonStale = cb; },
+          confirmed: { onChange: (cb) => { listeners.confirmation = cb; } },
+          daemonAnswering: { onChange: (cb) => { listeners.daemonAnswering = cb; } },
           canSendMessages: () => true,
         },
         '../../lib/log': logStub,
@@ -135,7 +135,7 @@ describe('nodeStatusMonitor tests', () => {
       const installedAppsFn = sinon.stub().resolves({ status: 'error' });
       monitor.initialize(installedAppsFn, sinon.stub());
 
-      listeners.daemonStale();
+      listeners.daemonAnswering(false);
       await new Promise((resolve) => { setImmediate(resolve); });
 
       sinon.assert.calledWithMatch(logStub.error, /daemon unreachable\) failed/);
@@ -202,8 +202,8 @@ describe('nodeStatusMonitor tests', () => {
         '../appMessaging/messageStore': {},
         '../networkStateService': {},
         '../nodeConfirmationService': {
-          onConfirmationChange: sinon.stub(),
-          onDaemonStale: sinon.stub(),
+          confirmed: { onChange: sinon.stub() },
+          daemonAnswering: { onChange: sinon.stub() },
           canSendMessages: () => true,
           isDaemonStale: () => false,
           isConfirmed: () => confirmed,
@@ -568,6 +568,74 @@ describe('nodeStatusMonitor tests', () => {
       sinon.assert.neverCalledWith(remove, 'other');
       await clock.tickAsync(DEADLINE);
       await unload;
+    });
+  });
+
+  describe('stopAppsOnDisk', () => {
+    let monitor;
+    let order;
+    let appDockerStop;
+    let clearControllerDesired;
+    let demoteForSafety;
+    let appsOnDisk;
+    let withdrawOwnAnnouncements;
+
+    beforeEach(() => {
+      order = [];
+      appsOnDisk = sinon.stub().resolves(['shop', 'blog']);
+      withdrawOwnAnnouncements = sinon.stub().callsFake(async () => { order.push('withdraw'); return 'sent'; });
+      appDockerStop = sinon.stub().callsFake(async (name) => { order.push(`stop ${name}`); });
+      clearControllerDesired = sinon.stub();
+      demoteForSafety = sinon.stub().callsFake(async (id) => { order.push(`receive ${id}`); return { status: 'success' }; });
+      monitor = proxyquire('../../ZelBack/src/services/appMonitoring/nodeStatusMonitor', {
+        config: { fluxapps: { appRemovalDeadlineMs: 300000 }, hostStall: { stopWindowMs: 60000 } },
+        '../appLifecycle/appKill': {
+          readContainers: sinon.stub().resolves([{ name: 'fluxweb_shop', app: 'shop' }, { name: 'fluxdb_shop', app: 'shop' }, { name: 'fluxblog', app: 'blog' }]),
+          appsOnDisk,
+          containersOf: (app, containers) => containers.filter((container) => container.app === app).map(({ name }) => name),
+        },
+        '../dockerService': { appDockerStop },
+        '../syncthingService': {
+          getConfigFolders: sinon.stub().resolves([
+            { id: 'fluxweb_shop', type: 'sendreceive' },
+            { id: 'fluxdb_shop', type: 'receiveonly' },
+            { id: 'fluxblog', type: 'sendreceive' },
+            { id: 'fluxweb_other', type: 'sendreceive' },
+          ]),
+        },
+        './appReconciler': { clearControllerDesired },
+        '../appLifecycle/primaryRole': { demoteForSafety },
+        '../appMessaging/announcementWithdrawal': { withdrawOwnAnnouncements },
+        '../../lib/log': logStub,
+      });
+    });
+
+    it('stops every app on disk, then sets each of their folders receiving and drops the reconciler\'s running state of its component', async () => {
+      expect(await monitor.stopAppsOnDisk()).to.deep.equal(['shop', 'blog']);
+
+      expect(appDockerStop.getCalls().map((call) => call.args[0])).to.have.members(['fluxweb_shop', 'fluxdb_shop', 'fluxblog']);
+      expect(demoteForSafety.getCalls().map((call) => call.args[0])).to.have.members(['fluxweb_shop', 'fluxdb_shop', 'fluxblog']);
+      expect(clearControllerDesired.getCalls().map((call) => call.args[0])).to.have.members(['fluxweb_shop', 'fluxdb_shop', 'fluxblog']);
+      const lastStop = Math.max(...order.map((step, i) => (step.startsWith('stop') ? i : -1)));
+      const firstReceive = order.findIndex((step) => step.startsWith('receive'));
+      expect(firstReceive, 'a folder received before every container stopped').to.be.above(lastStop);
+      expect(withdrawOwnAnnouncements.called, 'stopping the apps on disk withdrew the announcements').to.equal(false);
+    });
+
+    it('stops every app for a lost database, then withdraws the node\'s announcements', async () => {
+      expect(await monitor.stopAppsForLostDatabase()).to.deep.equal(['shop', 'blog']);
+
+      sinon.assert.calledOnce(withdrawOwnAnnouncements);
+      const lastStop = Math.max(...order.map((step, i) => (step.startsWith('stop') ? i : -1)));
+      expect(order.indexOf('withdraw'), 'withdrawn before every container stopped').to.be.above(lastStop);
+    });
+
+    it('withdraws nothing for a lost database when no app is on disk', async () => {
+      appsOnDisk.resolves([]);
+
+      expect(await monitor.stopAppsForLostDatabase()).to.deep.equal([]);
+
+      sinon.assert.notCalled(withdrawOwnAnnouncements);
     });
   });
 });

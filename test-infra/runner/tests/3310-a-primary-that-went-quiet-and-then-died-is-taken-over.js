@@ -39,7 +39,7 @@ import { sleepUnlessInfraDead } from '../framework/infra-death.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 // The harness's syncthing monitor passes every 3s; this is several of them.
 const MONITOR_PASSES_MS = 30000;
 // A few election passes and a container start.
@@ -83,7 +83,7 @@ describe('a primary that went quiet and then died is taken over', function () {
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
     primaryDevice = await getDeviceId(client(B));
     const wrote = await execInContainer(client(B).container, `printf '${SAVE_CONTENT}' > ${root}/${SAVE}`);
     if (wrote.exitCode !== 0) throw new Error(`could not write on the primary: ${wrote.output}`);

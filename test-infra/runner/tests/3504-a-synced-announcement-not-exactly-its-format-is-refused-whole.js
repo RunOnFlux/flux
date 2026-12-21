@@ -7,7 +7,7 @@ import { createTestEnv } from '../framework/test-env.js';
 import { dbClient } from '../framework/db-client.js';
 import { apprunningEvent, socketAddr, specHashOf } from '../framework/state-events.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
-import { waitForDaemonReady, waitForNodeStatus, waitForOrchestratorState } from '../framework/wait.js';
+import { waitForDaemonReady, waitForConfirmed, waitForOrchestratorState } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -59,7 +59,7 @@ describe('a synced announcement not exactly its format is refused whole', functi
     await env.holdOutPendingNode(JOINER, RUNNING);
     joiner = await env.startNode(JOINER);
     await waitForDaemonReady(joiner);
-    await waitForNodeStatus(joiner, (d) => d.confirmed === true, 30000);
+    await waitForConfirmed(joiner, true, 30000);
 
     const at = Date.now();
     // What the joiner already holds about REFUSED_NODE from before it went away:

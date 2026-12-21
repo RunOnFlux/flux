@@ -122,7 +122,7 @@ describe('messageStore tests', () => {
         RUNNING_EXPIRY_MS: 125 * 60 * 1000,
         INSTALLING_EXPIRY_MS: 15 * 60 * 1000,
         INSTALLING_ERRORS_EXPIRY_MS: 24 * 60 * 60 * 1000,
-        SIGTERM_EXPIRY_MS: 420 * 1000,
+        ABSENCE_GRACE_MS: 420 * 1000,
         EVICTED_EXPIRY_MS: 125 * 60 * 1000,
         INSTALL_ERROR_MAX_LENGTH,
       },

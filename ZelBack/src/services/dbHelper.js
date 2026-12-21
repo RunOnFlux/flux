@@ -45,11 +45,13 @@ let maintenanceDBConnection = null;
 // pooled one and one round trip each end in an error after
 // config.database.quickCallTimeoutMs. A write that ends so has an unknown
 // outcome. Its timeouts are not counted by databaseHealthService: running out
-// of so short a limit is no sign that the database is stuck.
+// of so short a limit is no sign that the database is stuck, and it is not
+// watched, so its commands raise no events.
 function quickSettings() {
   const limit = config.database.quickCallTimeoutMs;
   return {
     maxPoolSize: 10,
+    monitorCommands: false,
     serverSelectionTimeoutMS: limit,
     connectTimeoutMS: limit,
     socketTimeoutMS: limit,
@@ -127,6 +129,20 @@ function isDatabaseError(error) {
   return error instanceof mongodb.MongoError;
 }
 
+// The server's code for an operation that ran past its maxTimeMS.
+const MAX_TIME_MS_EXPIRED = 50;
+
+/**
+ * Whether the database answered the operation with an error of its own, such as a
+ * write conflict or a duplicate key from two upserts of one document racing, rather
+ * than not answering it: not a lost connection, and not a timeout.
+ * @param {*} error
+ * @returns {boolean}
+ */
+function isAnsweredDatabaseError(error) {
+  return error instanceof mongodb.MongoServerError && error.code !== MAX_TIME_MS_EXPIRED;
+}
+
 /**
  * Initiates connection with the database.
  *
@@ -144,6 +160,9 @@ async function connectMongoDb(url, settings = {}) {
     // it fails after two; a write is not, and its outcome is then unknown.
     socketTimeoutMS: config.database.callTimeoutMs,
     waitQueueTimeoutMS: config.database.callTimeoutMs,
+    // Every command's outcome is an event: databaseHealthService reads a command
+    // answered as the database back.
+    monitorCommands: true,
     ...settings,
   };
   const client = await MongoClient.connect(connectUrl, mongoSettings);
@@ -1438,6 +1457,7 @@ module.exports = {
   onQuickClient,
   aggregateInDatabase,
   isDatabaseError,
+  isAnsweredDatabaseError,
   appMessagesThatCount,
   appPaymentFacts,
   bulkWriteInDatabase,

@@ -37,6 +37,9 @@ const RING_BUFFER_SIZE = 1024;
 // window it otherwise cannot reach. Each is named here, so holding a name no
 // code path passes is refused rather than waited on for ever.
 const Checkpoint = Object.freeze({
+  // A gate's grace has run out and it has not yet confirmed its loss; it confirms
+  // nothing if it has opened meanwhile. Keyed by the gate's name.
+  GATE_BEFORE_LOSS_CONFIRMED: 'gate:beforeLossConfirmed',
   // A node is becoming the primary of a g: component: committed, not yet running.
   MASTERSLAVE_BEFORE_START: 'masterSlave:beforeStart',
   // A node's announcement cycle has waited for boot's decision, the placements
@@ -67,7 +70,7 @@ const Checkpoint = Object.freeze({
   // by the component identifier.
   MASTERSLAVE_BEFORE_DECISION: 'masterSlave:beforeDecision',
   // The hash sync is done and the registry has not begun to be rebuilt, so
-  // dbReady is still closed.
+  // appDatabase is still closed.
   APPSYNC_BEFORE_REBUILD: 'appSync:beforeRebuild',
   // A state-sync attempt's budget has run out and the attempt is still open.
   APPSYNC_BEFORE_BUDGET_SPENT: 'appSync:beforeBudgetSpent',
@@ -200,7 +203,10 @@ const Checkpoint = Object.freeze({
   // A node deciding to seed a folder has read its peers and is about to record
   // that it seeds. Keyed by folder id.
   SYNCTHING_BEFORE_SEED_RECORD: 'syncthing:beforeSeedRecord',
-  // This node has recorded a move of its own address and has not yet acted on
+  // This node has recorded a move of its own address and has not yet switched to
+  // it, nor taken the announcement cycle lock to. Keyed by the address it moves to.
+  OWN_ADDRESS_BEFORE_SWITCH: 'ownAddress:beforeSwitch',
+  // This node has switched to a move of its own address and has not yet acted on
   // it. Keyed by the address it moved to.
   OWN_ADDRESS_BEFORE_RECONCILE: 'ownAddress:beforeReconcile',
   // This node finds an address with location rows the node list does not hold,

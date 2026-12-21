@@ -15,6 +15,7 @@ import { authenticate } from '../auth.js';
 import { fluxTeamKey } from '../framework/keys.js';
 import { placeSilentPrimaryApp, A, B, C } from '../framework/silent-primary.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS } from '../framework/coupled-knobs.js';
 
 // The primary's operator moves its api port on the same IP, 16127 to 16157, and
 // restarts FluxOS; a node on any port but 16127 runs only behind a UPnP gateway,
@@ -25,7 +26,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 //
 // A = the standby, B = the primary, C = a bystander the discovery ring needs.
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const NEW_PORT = 16157;
 const DETECTION_MS = 8 * 60 * 1000;
 // Election passes after the move in which the primary could stand down.
@@ -50,7 +51,11 @@ describe('a primary whose api port changes keeps the app', function () {
   before(async function () {
     this.timeout(900000);
     fleet = await placeSilentPrimaryApp({
-      hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S, system: { bootDeadlineMs: BOOT_DEADLINE_MS },
+      hookCtx: this,
+      appName,
+      absenceGraceS: ABSENCE_GRACE_S,
+      system: { bootDeadlineMs: BOOT_DEADLINE_MS },
+      env: { confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS },
     });
     nodeIp = client(B).ip;
   });

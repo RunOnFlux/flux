@@ -3,6 +3,7 @@ const serviceHelper = require('./serviceHelper');
 const verificationHelper = require('./verificationHelper');
 const networkStateService = require('./networkStateService');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
+const { socketAddressesMatch } = require('./utils/socketAddressUtils');
 const certificateMemory = require('./utils/certificateMemory');
 const certifiedSignature = require('./utils/certifiedSignature');
 const daemonServiceMiscRpcs = require('./daemonService/daemonServiceMiscRpcs');
@@ -126,6 +127,9 @@ const VerifyResult = Object.freeze({
   MISDATED: 'misdated',
   // Version 2, before it is in force (utils/versionTwo).
   VERSION_NOT_IN_FORCE: 'versionNotInForce',
+  // A move its node signed, which the chain contradicts (proveMove). Only a broadcast
+  // whose signature holds is ever given it.
+  MOVE_REFUSED: 'moveRefused',
 });
 
 /**
@@ -246,6 +250,38 @@ async function listedSignerVerdict(addresses, signer) {
   return SIGNER_AT_NEW_ADDRESS_ONLY;
 }
 
+/**
+ * The collateral of a move's signer, as the address record keys it: the one a
+ * version 2 move names, or that of the node the list shows with a version 1 move's
+ * key at either address the move names.
+ * @param {{oldIP: string, newIP: string}} payload The move.
+ * @param {string|{from: string}} signer As isSigner takes it.
+ * @returns {Promise<string|null>} Null when no such node is listed.
+ */
+async function moveSignerCollateral(payload, signer) {
+  if (typeof signer !== 'string') return signer.from;
+  // eslint-disable-next-line no-restricted-syntax
+  for (const address of [payload.newIP, payload.oldIP]) {
+    // eslint-disable-next-line no-await-in-loop
+    const node = await networkStateService.getFluxnodeBySocketAddress(address);
+    if (node && isSigner(node, signer)) return fluxnodeAddressRecord.collateralOf(node.txhash, node.outidx);
+  }
+  return null;
+}
+
+/**
+ * A move's proof once its signature holds, as checkSignerListed's `proveAt` asks.
+ * @param {?{oldIP: string, newIP: string, broadcastedAt?: number}} proveAt
+ * @param {string|{from: string}} signer
+ * @returns {Promise<{result: string, reason?: string}>}
+ */
+function proveMove(proveAt, signer) {
+  if (!proveAt) return { result: VerifyResult.OK };
+  if (proveAt.broadcastedAt === undefined) return chainMoveVerdict(proveAt.oldIP, proveAt.newIP, signer);
+  // eslint-disable-next-line no-use-before-define
+  return moveCurrentVerdict(proveAt.oldIP, proveAt.newIP, proveAt.broadcastedAt, signer);
+}
+
 // How long a move waits for the explorer to record the block that moved its
 // node. The explorer processes a block as fluxd's height is read, which is once a
 // block, so one block time without that block is an explorer not keeping up.
@@ -258,7 +294,7 @@ const RECORD_WAIT_MS = 30_000;
  *
  *   the record, at the node's last confirmation   verdict
  *   holds the change                              OK
- *   does not                                      NODE_NOT_FOUND
+ *   does not                                      MOVE_REFUSED
  *   has not reached it, or cannot be read         UNREADABLE
  * @param {string} oldIP
  * @param {string} newIP
@@ -281,7 +317,44 @@ async function chainMoveVerdict(oldIP, newIP, signer) {
     return { result: VerifyResult.UNREADABLE, reason: `The fluxnode address record cannot be read for the move from ${oldIP} to ${newIP}: ${error.message}` };
   }
   if (!moved) {
-    return { result: VerifyResult.NODE_NOT_FOUND, reason: `The chain has not moved the node listed at ${newIP} from ${oldIP}` };
+    return { result: VerifyResult.MOVE_REFUSED, reason: `The chain has not moved the node listed at ${newIP} from ${oldIP}` };
+  }
+  return { result: VerifyResult.OK };
+}
+
+/**
+ * Whether a move from `oldIP`, signed by the node listed at `oldIP`, is current: the
+ * node has not signed a confirmation at `oldIP` that the chain holds since the move was
+ * made, which it does when it went back. A confirmation it signed before the move is
+ * no evidence, however late it was mined. The move's confirmation is then on its way.
+ *
+ *   the record, at the node's last confirmation           verdict
+ *   at oldIP, signed there after the move was made        MOVE_REFUSED
+ *   anything else                                         OK
+ *   has not reached it, or cannot be read                 UNREADABLE
+ * @param {string} oldIP
+ * @param {string} newIP
+ * @param {number} broadcastedAt When the move was made (ms).
+ * @param {string|{from: string}} signer The move's signer, as isSigner takes it.
+ * @returns {Promise<{result: string, reason?: string}>}
+ */
+async function moveCurrentVerdict(oldIP, newIP, broadcastedAt, signer) {
+  const node = await networkStateService.getFluxnodeBySocketAddress(oldIP);
+  if (!node || !isSigner(node, signer)) {
+    return { result: VerifyResult.NODE_NOT_FOUND, reason: `No node signed by ${signer.from ?? signer} is listed at ${oldIP}, which a move to ${newIP} names` };
+  }
+  let confirmation;
+  try {
+    if (!await fluxnodeAddressRecord.whenRecorded(Number(node.last_confirmed_height), RECORD_WAIT_MS)) {
+      return { result: VerifyResult.UNREADABLE, reason: `The explorer has not recorded block ${node.last_confirmed_height}, which confirmed the node at ${oldIP}` };
+    }
+    confirmation = await fluxnodeAddressRecord.lastConfirmation(fluxnodeAddressRecord.collateralOf(node.txhash, node.outidx));
+  } catch (error) {
+    return { result: VerifyResult.UNREADABLE, reason: `The fluxnode address record cannot be read for the move from ${oldIP} to ${newIP}: ${error.message}` };
+  }
+  if (confirmation && socketAddressesMatch(confirmation.ip, oldIP)
+    && confirmation.signedAt * 1000 > broadcastedAt + BROADCAST_CLOCK_SKEW_MS) {
+    return { result: VerifyResult.MOVE_REFUSED, reason: `The chain holds a confirmation of the node at ${oldIP}, in block ${confirmation.height}, signed after its move to ${newIP} was made: the move is out of date` };
   }
   return { result: VerifyResult.OK };
 }
@@ -326,7 +399,11 @@ async function broadcastTarget(payload, pubKey, byKey = () => networkStateServic
  * @param {object} payload The broadcast's data.
  * @param {string|{from: string}} signer As isSigner takes it.
  * @param {Map|null} [found] The signer's node(s), where it is found without an address.
- * @returns {Promise<{refused: {result: string, reason?: string}}|{proveAt: ?{oldIP: string, newIP: string}}>}
+ * @returns {Promise<{refused: {result: string, reason?: string}}|{proveAt: ?{oldIP: string, newIP: string, broadcastedAt?: number}}>}
+ *   `proveAt` a move still to be proved once its signature holds: by the chain's change
+ *   of address when its signer is listed at its new address only (chainMoveVerdict),
+ *   by the node's last confirmation when at its old one (moveCurrentVerdict, with the
+ *   move's `broadcastedAt`).
  */
 async function checkSignerListed(payload, signer, found) {
   const named = signer.from ?? signer;
@@ -342,7 +419,9 @@ async function checkSignerListed(payload, signer, found) {
   if (listed === VerifyResult.PUBKEY_MISMATCH) {
     return { refused: { result: listed, reason: `Sender ${named} does not match node at ${target}` } };
   }
-  return { proveAt: listed === SIGNER_AT_NEW_ADDRESS_ONLY ? { oldIP: payload.oldIP, newIP: payload.newIP } : null };
+  if (listed === SIGNER_AT_NEW_ADDRESS_ONLY) return { proveAt: { oldIP: payload.oldIP, newIP: payload.newIP } };
+  if (payload.type === 'fluxipchanged') return { proveAt: { oldIP: payload.oldIP, newIP: payload.newIP, broadcastedAt: payload.broadcastedAt } };
+  return { proveAt: null };
 }
 
 /**
@@ -476,6 +555,17 @@ function certificateCovers(item, signed) {
 }
 
 /**
+ * How many of `verdicts` came to each result, for the results that occur.
+ * @param {Array<{result: string}>} verdicts As verifyBroadcasts answers.
+ * @returns {Object<string, number>} By VerifyResult.
+ */
+function countResults(verdicts) {
+  const counts = {};
+  verdicts.forEach(({ result }) => { counts[result] = (counts[result] ?? 0) + 1; });
+  return counts;
+}
+
+/**
  * Verify Flux broadcasts: that each speaks for a listed node, and that the node
  * signed it.
  *
@@ -484,11 +574,12 @@ function certificateCovers(item, signed) {
  * signature, then anything that reads the database. A broadcast whose signature
  * fails never costs a database read.
  *
- * NODE_NOT_FOUND, UNREADABLE and MISDATED are the refusals that do not count
- * against the peer that relayed the broadcast: the list is cached, and can lag
- * the chain; UNREADABLE is this node's database not answering, which says nothing
- * of the broadcast; and a signed broadcastedAt is the signer's, which a relay
- * that does not check it passes on as sent.
+ * NODE_NOT_FOUND, MOVE_REFUSED, UNREADABLE and MISDATED are the refusals that do
+ * not count against the peer that relayed the broadcast: the list is cached, and
+ * can lag the chain, and the relay may have taken a move before the chain
+ * contradicted it; UNREADABLE is this node's database not answering, which says
+ * nothing of the broadcast; and a signed broadcastedAt is the signer's, which a
+ * relay that does not check it passes on as sent.
  * @param {FluxNetworkMessage[]} broadcasts
  * @param {object} [options]
  * @param {function(object[]): (Array|Promise<Array>)} [options.verifySignatures]
@@ -523,7 +614,7 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
     } else if (misdated) {
       verdicts[index] = { result: VerifyResult.MISDATED, reason: misdated };
     } else {
-      verdicts[index] = proveAt ? await chainMoveVerdict(proveAt.oldIP, proveAt.newIP, signer) : { result: VerifyResult.OK };
+      verdicts[index] = await proveMove(proveAt, signer);
     }
   }));
   verdicts.forEach((verdict, i) => fluxEventBus.count('broadcast:verified', `v${broadcasts[i]?.version === 2 ? 2 : 1}`, verdict.result));
@@ -600,18 +691,23 @@ async function verifyFluxBroadcast(broadcast) {
   return result;
 }
 
-/**
- * To verify timestamp in Flux broadcast.
- * @param {object} data Data.
- * @param {number} currentTimeStamp Current timestamp.
- * @returns {boolean} False unless current timestamp is within 5 minutes of the data object's timestamp.
- */
-function verifyTimestampInFluxBroadcast(data, currentTimeStamp, maxOld = 300_000) {
-  // eslint-disable-next-line no-param-reassign
-  const dataObj = serviceHelper.ensureObject(data);
-  const { timestamp } = dataObj; // ms
+// A broadcast is taken while it is younger than this, by its signed timestamp.
+const BROADCAST_ACCEPT_MS = 5 * 60 * 1000;
+// A node passes a broadcast on only while it is younger than this: the accept window
+// less the time a relayed copy takes to reach a peer and the two clocks may differ,
+// so every copy relayed is inside the accept window of the peer it reaches.
+const BROADCAST_RELAY_MS = 4 * 60 * 1000;
 
-  // A NUMBER, because the bound below is arithmetic on it. `timestamp + maxOld`
+/**
+ * Whether a broadcast is younger than `windowMs` by its signed timestamp.
+ * @param {object} data The signed broadcast.
+ * @param {number} now ms.
+ * @param {number} windowMs
+ * @returns {boolean}
+ */
+function broadcastYoungerThan(data, now, windowMs) {
+  const { timestamp } = serviceHelper.ensureObject(data); // ms
+  // A NUMBER, because the bound below is arithmetic on it. `timestamp + windowMs`
   // CONCATENATES for a string or an array, giving a figure orders of magnitude
   // beyond now, and every message of every age then reads as fresh - the check
   // inverted rather than loosened. The type is the sender's to choose and it
@@ -619,18 +715,33 @@ function verifyTimestampInFluxBroadcast(data, currentTimeStamp, maxOld = 300_000
   // timestamp joined as text, where a number and its string are the same
   // preimage, so a captured message can be replayed for as long as it is held.
   if (!Number.isFinite(timestamp) || timestamp <= 0) return false;
+  return now < timestamp + windowMs;
+}
 
-  // eslint-disable-next-line no-param-reassign
-  currentTimeStamp = currentTimeStamp || Date.now(); // ms
-  if (currentTimeStamp < (timestamp + maxOld)) { // not older than 5 mins
-    return true;
-  }
-  const age = Math.round((currentTimeStamp - timestamp) / 1_000);
-  const maxAge = maxOld / 1_000;
-  log.warn('Unable to verify mesage. Timestamp '
-    + `${timestamp} is too old: ${age}s, Max: ${maxAge}`);
-
+/**
+ * Whether a broadcast is young enough to take: within BROADCAST_ACCEPT_MS, or
+ * `maxOld`. Logs one that is not.
+ * @param {object} data The signed broadcast.
+ * @param {number} currentTimeStamp ms; now when left out.
+ * @param {number} maxOld ms.
+ * @returns {boolean}
+ */
+function verifyTimestampInFluxBroadcast(data, currentTimeStamp, maxOld = BROADCAST_ACCEPT_MS) {
+  const now = currentTimeStamp || Date.now();
+  if (broadcastYoungerThan(data, now, maxOld)) return true;
+  const { timestamp } = serviceHelper.ensureObject(data);
+  log.warn(`Unable to verify message. Timestamp ${timestamp} is too old: ${Math.round((now - timestamp) / 1_000)}s, Max: ${maxOld / 1_000}`);
   return false;
+}
+
+/**
+ * Whether this node may pass a broadcast on: younger than BROADCAST_RELAY_MS.
+ * @param {object} data The signed broadcast.
+ * @param {number} [now] ms.
+ * @returns {boolean}
+ */
+function mayRelay(data, now = Date.now()) {
+  return broadcastYoungerThan(data, now, BROADCAST_RELAY_MS);
 }
 
 /**
@@ -649,11 +760,16 @@ async function verifyOriginalFluxBroadcast(data, currentTimeStamp) {
 }
 
 module.exports = {
+  countResults,
+  moveSignerCollateral,
   BROADCAST_CLOCK_SKEW_MS,
   collateralAt,
   VerifyResult,
   getNodeCount,
+  BROADCAST_ACCEPT_MS,
+  BROADCAST_RELAY_MS,
   verifyTimestampInFluxBroadcast,
+  mayRelay,
   verifyOriginalFluxBroadcast,
   deterministicFluxList,
   socketAddressInFluxList,

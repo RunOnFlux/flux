@@ -11,6 +11,8 @@ const syncthingService = require('./syncthingService');
 const fluxNetworkHelper = require('./fluxNetworkHelper');
 const nodeDosState = require('./nodeDosState');
 const appInspector = require('./appManagement/appInspector');
+const { peerManager } = require('./utils/peerState');
+const { ABSENCE_GRACE_MS } = require('./utils/appConstants');
 const { isDaemonUnavailable } = require('./utils/routeGuards');
 
 /**
@@ -23,6 +25,7 @@ const { isDaemonUnavailable } = require('./utils/routeGuards');
 // node's confirm. The DOS state decides fitness, so every change of it empties the cached answers.
 const HEALTH_CACHE_GROUP = 'nodeHealth';
 nodeDosState.onDosChanged(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
+peerManager.network.onEdge(() => { cacheGroups.changed(HEALTH_CACHE_GROUP); });
 
 const CHECK = Object.freeze({
   OK: 'ok',
@@ -216,13 +219,26 @@ async function checkNodeFitness() {
   }
   checks.hardware = hardware.result;
 
+  // network: a node that has not held the network for the absence grace (the network
+  // gate's confirmed loss) cannot serve, and is unfit until it holds it again. Its
+  // apps are not touched: they go only as their location records lapse.
+  if (peerManager.network.lossConfirmed) {
+    const minutes = Math.round(ABSENCE_GRACE_MS / 60000);
+    return unfit('network', {
+      message: `Network lost: fewer than ${config.fluxapps.appSyncDegradedThreshold} peers for ${minutes} minutes. Check this node's network connection.`,
+      name: 'NETWORK',
+      code: undefined,
+    }, checks);
+  }
+  checks.network = CHECK.OK;
+
   // DOS state. getDOSState answers with createDataMessage, which hardcodes
   // status 'success', so there is no error shape to branch on; its data is
   // dosState and dosMessage.
   const { data: dos } = fluxNetworkHelper.getDOSState();
   if (dos.dosState > 10 || dos.dosMessage !== null) {
     let error = { message: dos.dosMessage, name: 'DOS', code: dos.dosState };
-    if (dos.dosMessage !== 'Flux IP detection failed' && dos.dosMessage !== 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.') {
+    if (dos.dosMessage !== 'Flux collision detection. Another ip:port is confirmed on flux network with the same collateral transaction information.') {
       error = { message: dos.dosMessage, name: 'CONNERROR', code: dos.dosState };
     }
     return unfit('dos', error, checks);

@@ -87,7 +87,7 @@ describe('coupled harness knobs track production', () => {
       config: { fluxapps, database: productionConfig().database },
     });
 
-    expect(knobs.announcementLeftAtRenewalMs(fluxapps.locationTtlS))
+    expect(knobs.announcementLeftAtRenewalMs(fluxapps.locationTtlS, fluxapps.lapseMarginS))
       .to.equal(appConstants.RUNNING_EXPIRY_MS - appConstants.ANNOUNCE_INTERVAL_MS);
   });
 
@@ -118,10 +118,10 @@ describe('coupled harness knobs track production', () => {
 
   it('rejects a turn that a renewed announcement does not outlast', () => {
     // No holder would act: each refuses a turn its own announcement lapses in.
-    const fleet = { removeFluxAppsPeriod: 2, daemonInfoIntervalMs: 1000, locationTtlS: 63 };
+    const fleet = { removeFluxAppsPeriod: 2, daemonInfoIntervalMs: 1000, locationTtlS: 63, lapseMarginS: 2 };
 
     expect(() => knobs.assertTurnPacing({
-      ...fleet, handbackTurnMs: knobs.announcementLeftAtRenewalMs(63),
+      ...fleet, handbackTurnMs: knobs.announcementLeftAtRenewalMs(63, 2),
     })).to.throw(/outlasts a renewed announcement/);
   });
 
@@ -148,17 +148,38 @@ describe('coupled harness knobs track production', () => {
   it('holds the sigterm window below the running expiry, in production', () => {
     const { fluxapps } = productionConfig();
 
-    expect(knobs.PRODUCTION.sigtermExpiryS).to.equal(fluxapps.sigtermExpiryS);
+    expect(knobs.PRODUCTION.absenceGraceS).to.equal(fluxapps.absenceGraceS);
     expect(knobs.PRODUCTION.locationTtlS).to.equal(fluxapps.locationTtlS);
+    expect(knobs.PRODUCTION.lapseMarginS).to.equal(fluxapps.lapseMarginS);
     // The ordering IS the property: appStartupManager expires on
     // (cleanShutdown && downtime > sigterm) || downtime > running.
-    expect(fluxapps.sigtermExpiryS).to.be.below(fluxapps.locationTtlS);
+    expect(fluxapps.absenceGraceS).to.be.below(fluxapps.locationTtlS);
+  });
+
+  it('holds the discovery passes it couples to production\'s', () => {
+    const { fluxapps } = productionConfig();
+
+    expect(knobs.PRODUCTION.discoveryRetryMs).to.equal(fluxapps.discoveryRetryMs);
+    expect(knobs.PRODUCTION.discoveryFailRetryMs).to.equal(fluxapps.discoveryFailRetryMs);
+  });
+
+  it('holds the shared fleet\'s absence grace to no more discovery passes than production\'s', () => {
+    expect(() => knobs.assertGraceSpansDiscovery(knobs.loadSharedConfig().fluxapps)).to.not.throw();
+  });
+
+  it('rejects a fleet whose absence grace spans more discovery passes than production\'s, and takes one that spans no more', () => {
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 4000, discoveryFailRetryMs: 8572 }))
+      .to.throw(/discoveryRetryMs/);
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 4286, discoveryFailRetryMs: 5000 }))
+      .to.throw(/discoveryFailRetryMs/);
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 4286, discoveryFailRetryMs: 8572 })).to.not.throw();
+    expect(() => knobs.assertGraceSpansDiscovery({ absenceGraceS: 30, discoveryRetryMs: 24 * 60 * 60 * 1000, discoveryFailRetryMs: 8572 })).to.not.throw();
   });
 
   it('rejects a fleet where the running expiry pre-empts the sigterm window', () => {
     // What making locationTtlS live did: 420s against 63s, so the clean-shutdown
     // grace became unreachable and a node down 300s deleted its apps.
-    expect(() => knobs.assertSigtermOrdering({ sigtermExpiryS: 420, locationTtlS: 63 }))
+    expect(() => knobs.assertSigtermOrdering({ absenceGraceS: 420, locationTtlS: 63 }))
       .to.throw(/not below locationTtlS/);
   });
 
@@ -166,15 +187,15 @@ describe('coupled harness knobs track production', () => {
     // Production's 120x would give 3.5s, and one node boot is 16s. A window
     // smaller than the boot cannot be tested from the inside at all - which is
     // the trap in compressing a knob measured across real work.
-    expect(() => knobs.assertSigtermOrdering({ sigtermExpiryS: 3.5, locationTtlS: 63 }))
+    expect(() => knobs.assertSigtermOrdering({ absenceGraceS: 3.5, locationTtlS: 63 }))
       .to.throw(/at or below one node boot/);
   });
 
   it('accepts the harness pair as shipped', () => {
     const shared = knobs.loadSharedConfig().fluxapps;
 
-    expect(shared.sigtermExpiryS).to.be.above(knobs.BOOT_DRIFT_MS / 1000);
-    expect(shared.sigtermExpiryS).to.be.below(shared.locationTtlS);
+    expect(shared.absenceGraceS).to.be.above(knobs.BOOT_DRIFT_MS / 1000);
+    expect(shared.absenceGraceS).to.be.below(shared.locationTtlS);
     expect(() => knobs.assertSigtermOrdering(shared)).to.not.throw();
   });
 

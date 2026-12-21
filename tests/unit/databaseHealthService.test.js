@@ -6,6 +6,9 @@ const { MongoClient } = require('mongodb');
 const log = require('../../ZelBack/src/lib/log');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const databaseHealthService = require('../../ZelBack/src/services/databaseHealthService');
+const globalState = require('../../ZelBack/src/services/utils/globalState');
+const { Edge } = require('../../ZelBack/src/services/utils/asyncGate');
+const { ABSENCE_GRACE_MS } = require('../../ZelBack/src/services/utils/appConstants');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 
 const { suspectWindowMs } = config.database;
@@ -168,5 +171,122 @@ describe('databaseHealthService tests', () => {
       // waits for the server's own sleeps, which hold the collection, to end
       await prepared.drop();
     });
+  });
+});
+
+describe('databaseHealthService local database', () => {
+  const GRACE_MS = ABSENCE_GRACE_MS;
+  let clock;
+  let client;
+  let edges;
+  let stopRecording;
+
+  const { localDatabase } = globalState;
+  const answered = () => client.emit('commandSucceeded', { commandName: 'find' });
+  const failedCall = () => client.emit('connectionClosed', { connectionId: 1, reason: 'error' });
+  const confirmations = () => edges.filter((edge) => edge === Edge.LOSS_CONFIRMED).length;
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+    localDatabase.close('FluxOS started');
+    client = new EventEmitter();
+    databaseHealthService.watch(client, 'main');
+    edges = [];
+    stopRecording = localDatabase.onEdge((edge) => edges.push(edge));
+  });
+
+  afterEach(() => {
+    stopRecording();
+    databaseHealthService.stop();
+    localDatabase.open('the test ended');
+    clock.restore();
+    sinon.restore();
+  });
+
+  it('is closed from FluxOS\'s start until the database first answers', () => {
+    databaseHealthService.startLossWatch();
+    expect(localDatabase.ready).to.equal(false);
+
+    answered();
+
+    expect(localDatabase.ready).to.equal(true);
+  });
+
+  it('confirms its loss once the database has not answered for the absence grace, once', async () => {
+    databaseHealthService.startLossWatch();
+
+    await clock.tickAsync(GRACE_MS - 1);
+    expect(confirmations()).to.equal(0);
+    await clock.tickAsync(1);
+    failedCall();
+    await clock.tickAsync(GRACE_MS);
+
+    expect(confirmations()).to.equal(1);
+  });
+
+  it('times the loss from its first call not answered, whatever fails after', async () => {
+    databaseHealthService.startLossWatch();
+    answered();
+    failedCall();
+    await clock.tickAsync(GRACE_MS / 2);
+    client.emit('serverHeartbeatFailed', {});
+    await clock.tickAsync(GRACE_MS / 2);
+
+    expect(confirmations()).to.equal(1);
+  });
+
+  it('opens when the database answers after its loss was confirmed', async () => {
+    databaseHealthService.startLossWatch();
+    answered();
+    failedCall();
+    await clock.tickAsync(GRACE_MS);
+
+    answered();
+
+    expect(edges).to.deep.equal([Edge.BACK, Edge.LOST, Edge.LOSS_CONFIRMED, Edge.BACK]);
+    expect(localDatabase.lossConfirmed).to.equal(false);
+  });
+
+  it('confirms nothing when the database answers within the absence grace', async () => {
+    databaseHealthService.startLossWatch();
+    answered();
+    failedCall();
+    await clock.tickAsync(GRACE_MS - 1);
+
+    answered();
+    await clock.tickAsync(GRACE_MS);
+
+    expect(confirmations()).to.equal(0);
+  });
+
+  [
+    ['a connection closed by an error', () => failedCall()],
+    ['a heartbeat failed', () => client.emit('serverHeartbeatFailed', {})],
+    ['no pooled connection to be had', () => client.emit('connectionCheckOutFailed', { reason: 'connectionError' })],
+    ['a wait for a pooled connection that ran out', () => client.emit('connectionCheckOutFailed', { reason: 'timeout' })],
+  ].forEach(([what, fail]) => {
+    it(`closes on ${what}`, () => {
+      answered();
+
+      fail();
+
+      expect(localDatabase.ready).to.equal(false);
+    });
+  });
+
+  it('stays closed on a command answered that reads or writes no data', () => {
+    databaseHealthService.startLossWatch();
+
+    client.emit('commandSucceeded', { commandName: 'ping' });
+
+    expect(localDatabase.ready).to.equal(false);
+  });
+
+  it('stays open on a connection closed for any reason but an error', () => {
+    answered();
+
+    client.emit('connectionClosed', { connectionId: 1, reason: 'stale' });
+
+    expect(localDatabase.ready).to.equal(true);
   });
 });

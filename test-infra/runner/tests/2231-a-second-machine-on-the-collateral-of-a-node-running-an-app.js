@@ -15,7 +15,7 @@ import { deliverAppByBlock } from '../framework/app-delivery.js';
 import { advanceBlock, startTicker, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
-import { PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
+import { PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS, PRODUCTION_LOCATION_EXPIRIES } from '../framework/coupled-knobs.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
 const subnet = getSubnetConfig();
@@ -69,6 +69,7 @@ const socketOf = (ip) => (String(ip).includes(':') ? String(ip) : `${ip}:16127`)
 async function fleetRunningTheApp(hookCtx, appName, { fluxapps = {}, copy = {} } = {}) {
   const env = await createTestEnv({
     hookCtx,
+    confirmationIntervalBlocks: PRODUCTION_CONFIRMATION_INTERVAL_BLOCKS,
     nodes: 4,
     deferredNodes: 1,
     collateralOf: { [COPY + 1]: LISTED + 1 },
@@ -284,7 +285,7 @@ describe('a second machine started from a clone of the listed node\'s disk', fun
     try {
       const clone = await env.startNode(COPY);
       await clone.waitForEvent('checkpoint:held', (d) => d.name === BOOT_BEFORE_SYNC_WAIT, 180000);
-      await clone.waitForEvent('messageCapability:changed', (d) => d.capable === true, 180000);
+      await clone.waitForEvent('heard:back', () => true, 180000);
       await clone.releaseCheckpoint(BOOT_BEFORE_SYNC_WAIT);
       expect((await dbClient(COPY + 1).globalAppSpec(appName))?.hash, 'fixture: the clone holds the app').to.equal(app.hash);
       await waitFor(async () => (await getAppContainerStatus(env.clients[COPY].container, appName, { all: true })) !== null, {

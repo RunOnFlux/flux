@@ -249,12 +249,6 @@ const runLabels = () => (RUN_LABEL ? { 'flux-e2e-run': RUN_LABEL } : {});
 // the default keeps single-branch use exactly as it was.
 const IMAGE_TAG = process.env.FLUX_E2E_TAG || 'latest';
 
-// Whether a node's FluxOS is the build under test: the image it booted, or the one it
-// was last upgraded to. A node on a release answers none of what this build added.
-function markBuild(client, node) {
-  Object.defineProperty(client, 'runsBuildUnderTest', { get: () => node.imageTag === IMAGE_TAG, enumerable: true });
-}
-
 const image = (name) => `${name}:${IMAGE_TAG}`;
 
 const NODE_IMAGE = 'flux-e2e-fluxos-01';
@@ -1007,7 +1001,7 @@ function keyNumber(sharedKeys, num) {
 // and one that is not fails the first authentication with its reason. A node not
 // yet ready answers with a failure, which the route's cache never keeps, so each
 // poll of it asks afresh.
-function nodeReadyWaitStrategy(nodeIp) {
+function nodeReadyWaitStrategy(nodeIp, apiPort = 16127) {
   const validate = async (res) => {
     if (!res.ok) return false;
     const health = await res.json().catch(() => null);
@@ -1015,7 +1009,7 @@ function nodeReadyWaitStrategy(nodeIp) {
     const checks = health?.status === 'success' ? health.data : health?.data?.checks;
     return checks?.db === 'ok';
   };
-  return new HttpPollWaitStrategy(`http://${nodeIp}:16127/flux/health`, { validate });
+  return new HttpPollWaitStrategy(`http://${nodeIp}:${apiPort}/flux/health`, { validate });
 }
 
 // What can be wrong with a node's own syncthing, for createTestEnv's syncthingFaults.
@@ -1142,6 +1136,10 @@ export async function createTestEnv({
   // fluxd's 500-640 for a fleet whose suite needs production's cadence. One
   // node's own schedule is set during a run with daemon-control.setConfirmationSchedule.
   confirmationIntervalBlocks = 1,
+  // The daemon stub refuses a confirmation as fluxd's mempool does: one pooled per
+  // node, another address only five blocks after the node's last, the same address
+  // only past 500.
+  fluxdConfirmationRules = false,
   rpcFailures = [], bootContext = 'running', initialHeight = DEFAULT_INITIAL_HEIGHT, syncthing = 'stub', aptSeeded = true, aptBadSource = false,
   geolocation = {}, locationTable = null, staticIp = true, policy = null, policySeeds = null,
   awaitPolicy = true, pm2Nodes = {}, pausedSyncthingNodes = [], syncthingFaults = {}, sharedKeys = {}, collateralOf = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], rejoinOnRestart = true, networkShapes = {}, globalIpv6 = [], dnsRecords = [],
@@ -1158,6 +1156,13 @@ export async function createTestEnv({
   // flux.conf; zelcash.service, its publisher, bound where flux.conf's zmqpub
   // settings name and restarted when FluxOS rewrites them; and flux-cli.
   legacyFluxdNodes = [],
+  // Nodes run behind the front proxy, as the node image runs FluxOS, by node index:
+  // FluxOS serves on its socket and follows the API port the proxy publishes, which
+  // node-address.js moveProxiedApiPort moves.
+  proxiedNodes = [],
+  // A node's API port in its userconfig.js, by node index, for a node that serves on
+  // another port than 16127 from its first start; FluxOS reads such a node as UPnP.
+  apiPorts = {},
   // Nodes created with FluxOS not started, by node index: the container boots and
   // FluxOS starts at env.releaseNode(index).
   fluxosHeldNodes = [],
@@ -1238,6 +1243,14 @@ export async function createTestEnv({
   for (const index of credentialNodes) {
     if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: credentialNodes names node ${index}, outside a fleet of ${nodes}`);
     if (legacyNodes.includes(index) || pm2Nodes[index] !== undefined) throw new Error(`createTestEnv: credentialNodes names node ${index}, which is not an Arcane node`);
+  }
+  for (const index of proxiedNodes) {
+    if (!Number.isInteger(index) || index < 0 || index >= nodes) throw new Error(`createTestEnv: proxiedNodes names node ${index}, outside a fleet of ${nodes}`);
+    if (legacyNodes.includes(index) || pm2Nodes[index] !== undefined) throw new Error(`createTestEnv: proxiedNodes names node ${index}, which is not an Arcane node`);
+  }
+  for (const [index, port] of Object.entries(apiPorts)) {
+    if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) >= nodes) throw new Error(`createTestEnv: apiPorts names node ${index}, outside a fleet of ${nodes}`);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error(`createTestEnv: apiPorts gives node ${index} port ${port}`);
   }
   for (const index of Object.keys(zmqTopics).map(Number)) {
     if (!credentialNodes.includes(index)) throw new Error(`createTestEnv: zmqTopics names node ${index}, which reads its flux.conf fixture: only a credentialNodes node asks fluxd for its topics`);
@@ -1520,7 +1533,7 @@ export async function createTestEnv({
     // boot's own.
     await startInfraDeathWatch(env);
     const tracePackages = syncthing === 'binary' ? tracedPackages() : [];
-    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes);
+    await _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, mergedNodeOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing, aptSeeded, aptBadSource, geolocation, locationTable, staticIp, policy, policySeeds, policyReachable, pm2Nodes, pausedSyncthingNodes, { ...sharedKeys, ...collateralOf }, networkShapes, globalIpv6, dnsRecords, firewall, collateralOf, syncthingFaults, configuredIp, nodeImageTags, freezableDockerRoot, freezableContainerRoot, symlinkedAppsFolder, arcaneStubPeers, confirmationIntervalBlocks, credentialNodes, fluxosHeldNodes, upnpdNodes, certifyingNodes, certifyRefusedNodes, nodeChains, dockerStore, harnessClock, swapPoolNodes, zmqTopics, legacyFluxdNodes, proxiedNodes, fluxdConfirmationRules, apiPorts);
     env.stopSyncthingTrace = startSyncthingTrace(env.clients, tracePackages);
     return env;
   } catch (err) {
@@ -1558,7 +1571,7 @@ function releaseImageNodes(nodeImageTags) {
   return Object.entries(nodeImageTags).filter(([, tag]) => tag !== IMAGE_TAG).map(([index]) => Number(index));
 }
 
-async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = []) {
+async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNodes, stubPeers, silentSyncPeers, unverifiableSyncPeers, policyUnawarePeers, stubPeerings, configOverrides, nodeConfigOverrides, nodeTiers, dataCenter, tickerAutostart, discoveryAutostart, nodeStatusOverrides, rpcFailures, bootContext, initialHeight, syncthing = 'stub', aptSeeded = true, aptBadSource = false, geolocation, locationTable, staticIp = true, policy = null, policySeeds = null, policyReachable = false, pm2Nodes = {}, pausedSyncthingNodes = [], sharedKeys = {}, networkShapes = {}, globalIpv6 = [], dnsRecords = [], firewall = false, collateralOf = {}, syncthingFaults = {}, configuredIp = {}, nodeImageTags = {}, freezableDockerRoot = [], freezableContainerRoot = [], symlinkedAppsFolder = [], arcaneStubPeers = [], confirmationIntervalBlocks = 1, credentialNodes = [], fluxosHeldNodes = [], upnpdNodes = [], certifyingNodes = [], certifyRefusedNodes = [], nodeChains = {}, dockerStore = 'containerd', harnessClock = false, swapPoolNodes = [], zmqTopics = {}, legacyFluxdNodes = [], proxiedNodes = [], fluxdConfirmationRules = false, apiPorts = {}) {
   // The dialing nodes no link authenticates with: legacy nodes, nodes not listed
   // at their own address because they run on another's collateral, and nodes on
   // a release that has no links.
@@ -1633,6 +1646,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       NODE_COUNT: String(nodes),
       INITIAL_HEIGHT: String(initialHeight),
       CONFIRMATION_INTERVAL_BLOCKS: String(confirmationIntervalBlocks),
+      FLUXD_CONFIRMATION_RULES: fluxdConfirmationRules ? 'true' : 'false',
       ZMQ_ENDPOINT: `tcp://${DAEMON_IP}:16123`,
     }))
     .withBindMounts([{
@@ -1982,7 +1996,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       FLUX_NODE_IP: nodeIp,
       FLUX_CONFIGURED_IP: configuredIp[i + 1] ?? nodeIp,
       FLUX_ADMIN_ZELID: nodeManifest.zelid,
-      FLUX_API_PORT: '16127',
+      FLUX_API_PORT: String(apiPorts[i] ?? 16127),
       FLUX_SYNCTHING_HOST: SYNCTHING_IP,
       FLUX_DAEMON_HOST: DAEMON_IP,
       FLUX_SYNCTHING_PORT: '8384',
@@ -2030,6 +2044,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     if (freezableDockerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_DOCKER_ROOT = 'true';
     if (swapPoolNodes.includes(i)) nodeEnv.FLUX_E2E_SWAP_POOL = 'true';
     if (freezableContainerRoot.includes(i)) nodeEnv.FLUX_FREEZABLE_CONTAINER_ROOT = 'true';
+    if (proxiedNodes.includes(i)) nodeEnv.FLUX_E2E_FRONT_PROXY = '1';
     if (fluxdLogins[i]) {
       // The key's fixture is where the entrypoint takes the credential from;
       // FLUXD_CONFIG_PATH names a file the node does not have.
@@ -2196,7 +2211,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       .withEnvironment(onClock(nodeEnv, clock?.nodeEnvironment(i)))
       .withWaitStrategy((fluxosHeldNodes.includes(i)
         ? Wait.forLogMessage('[entrypoint] setup complete, handing off to systemd as pid 1')
-        : nodeReadyWaitStrategy(nodeIp)).withStartupTimeout(120000));
+        : nodeReadyWaitStrategy(nodeIp, apiPorts[i])).withStartupTimeout(120000));
     builder.withStopSignal('SIGRTMIN+3');
     if (nodeAppArmor()) builder.withAppArmorProfile(nodeAppArmor());
 
@@ -2258,7 +2273,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
         // Every stub asks, for the nodes it is declared a peer of. It repeats
         // on an interval, so a node held back at boot is asked once it starts.
         DIAL_TARGETS: (stubPeerings.get(stubIdx) ?? [])
-          .map((i) => subnet.nodeIp(i + 1))
+          .map((i) => `${subnet.nodeIp(i + 1)}:${apiPorts[i] ?? 16127}`)
           .join(','),
       }))
       .withWaitStrategy(new HttpPollWaitStrategy(`http://${nodeIp}:16128/health`))
@@ -2299,8 +2314,8 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       continue;
     }
     const client = nodeClient(n.num);
+    if (apiPorts[n.num - 1]) await client.followTo(n.ip, apiPorts[n.num - 1]);
     client.container = n.container;
-    markBuild(client, n);
     clients.push(client);
   }
 
@@ -2410,8 +2425,8 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       started.push(container);
       fluxNodes[index].container = container;
       const client = nodeClient(fluxNodes[index].num);
+      if (apiPorts[index]) await client.followTo(fluxNodes[index].ip, apiPorts[index]);
       client.container = container;
-      markBuild(client, fluxNodes[index]);
       await client.connectEventStream();
       clients[index] = client;
       env.syncedDataKeeper?.watch(client);
@@ -2423,7 +2438,9 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
     // node `from`'s disk: its databases, and its volume, which holds its apps'
     // data, their volume images and docker's data root with the apps' containers
     // and images. The volume is copied with `from` paused, so the copy is one
-    // moment of it, as a disk snapshot is.
+    // moment of it, as a disk snapshot is. The copy starts with a sync: a pause
+    // stops the node's processes, not the kernel writing back the app volumes
+    // loop-mounted inside it, and sync(2) writes back every filesystem on the host.
     async cloneNodeDisk(from, to) {
       if (!deferredBuilders.has(to)) throw new Error(`cloneNodeDisk: node ${to} is not a deferred node yet to start`);
       await dbClient(to + 1).cloneFrom(from + 1, clients[from]);
@@ -2431,7 +2448,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       const source = dockerode.getContainer(clients[from].container.getId());
       const copy = await dockerode.createContainer({
         Image: image('flux-e2e-fluxos-01'),
-        Entrypoint: ['bash', '-c', 'set -o pipefail; tar --xattrs --xattrs-include="*" --acls -S -C /from -cpf - . | tar --xattrs --xattrs-include="*" --acls -C /to -xpf -'],
+        Entrypoint: ['bash', '-c', 'sync && set -o pipefail; tar --xattrs --xattrs-include="*" --acls -S -C /from -cpf - . | tar --xattrs --xattrs-include="*" --acls -C /to -xpf -'],
         HostConfig: { Binds: [`${volumeNames[from]}:/from:ro`, `${volumeNames[to]}:/to`] },
         Labels: runLabels(),
       });
@@ -2532,7 +2549,7 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
       // here on is what the re-attached stream has to carry.
       const sinceSeconds = Math.floor(Date.now() / 1000);
       const saved = container.waitStrategy;
-      container.waitStrategy = nodeReadyWaitStrategy(fluxNodes[index].ip);
+      container.waitStrategy = nodeReadyWaitStrategy(fluxNodes[index].ip, apiPorts[index]);
       try {
         await container.restart({ timeout });
       } finally {
@@ -2682,6 +2699,35 @@ async function _buildEnv(env, nodes, deferredNodes, legacyNodes, unprivilegedNod
         }
         env.peerCuts.set(node, [...(env.peerCuts.get(node) ?? []), peer]);
       }));
+    },
+
+    // Every other address of the fleet, real node or stub peer: what a node whose
+    // network has gone can no longer reach. Its fluxd, mongo and the runner are
+    // services below the nodes' addresses and stay reachable.
+    fleetAddressesBut(node) {
+      const own = fluxNodes[node].ip;
+      const stubs = [...env.stubContainers.keys()].map((index) => getSubnetConfig().nodeIp(index + 1));
+      return [...new Set([...nodeConfigs.map((cfg) => cfg.ip), ...stubs])].filter((ip) => ip && ip !== own);
+    },
+
+    // Cuts a node off every other node of the fleet, both ways, as when its network
+    // goes, or off the addresses given; rejoin(node) deletes those rules for every
+    // address of the fleet.
+    async isolate(node, addresses = env.fleetAddressesBut(node)) {
+      const rules = addresses.flatMap((ip) => [
+        `iptables -I INPUT -s ${ip} -j DROP`,
+        `iptables -I OUTPUT -d ${ip} -j DROP`,
+      ]);
+      const res = await fluxNodes[node].container.exec(['sh', '-c', rules.join(' && ')]);
+      if (res.exitCode !== 0) throw new Error(`isolate: node ${node} failed (exit ${res.exitCode}): ${res.output}`);
+    },
+
+    async rejoin(node) {
+      const rules = env.fleetAddressesBut(node).flatMap((ip) => [
+        `iptables -D INPUT -s ${ip} -j DROP`,
+        `iptables -D OUTPUT -d ${ip} -j DROP`,
+      ]);
+      await fluxNodes[node].container.exec(['sh', '-c', rules.map((rule) => `${rule} || true`).join('; ')]);
     },
 
     async partitionGroups(groupA, groupB, { awaitSever = true, severTimeoutMs = 60000 } = {}) {

@@ -164,7 +164,7 @@ describe('a version 2 request is good at the node it names, and an uncertified n
     const mark = env.clients[NAMED].getLastEventId();
     await setNodeStatus(namedIp, 'EXPIRED');
     try {
-      await env.clients[NAMED].waitForEvent('confirmation:changed', (d) => d.confirmed === false, CONFIRMATION_MS, { afterId: mark });
+      await env.clients[NAMED].waitForEvent('confirmed:lost', () => true, CONFIRMATION_MS, { afterId: mark });
       expect(await keepAliveAt(NAMED, collateralOf(NAMED))).to.equal(TAKEN);
     } finally {
       await clearNodeStatus(namedIp);

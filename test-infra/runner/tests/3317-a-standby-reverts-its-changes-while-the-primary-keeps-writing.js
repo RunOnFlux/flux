@@ -30,7 +30,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const BEFORE_REVERT = 'syncthing:beforeLocalChangeRevert';
 // The primary writes this often for the whole suite: faster than the standby's passes.
 const WRITE_EVERY_MS = 2000;
@@ -75,7 +75,7 @@ describe('a standby reverts its local changes while the primary keeps writing', 
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
     writing = true;
     writer = keepWriting();
     await waitFor(async () => (await linesOnStandby()) >= 3, {

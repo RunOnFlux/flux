@@ -2,7 +2,7 @@ import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import { setNodeStatus, clearNodeStatus, removeFromNodeList, restoreToNodeList, resetNodeList, enableRpcFailure, disableRpcFailure } from '../framework/daemon-control.js';
-import { waitForDaemonReady, waitForDaemonPolled, waitForNodeStatus, waitForDaemonUnreachable, waitForDaemonRecovered } from '../framework/wait.js';
+import { waitForDaemonReady, waitForDaemonPolled, waitForConfirmed, waitForDaemonUnreachable, waitForDaemonRecovered } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -56,8 +56,8 @@ describe('Daemon interaction', function () {
 
     it('should report confirmed status on first monitor cycle', async function () {
       this.timeout(30000);
-      const event = await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 20000);
-      expect(event.data.confirmed).to.equal(true);
+      const event = await waitForConfirmed(env.clients[0], true, 20000);
+      expect(event.event).to.equal('confirmed:back');
     });
 
     it('should read benchmark specs via direct RPC', async function () {
@@ -86,17 +86,17 @@ describe('Daemon interaction', function () {
     it('should detect EXPIRED via monitor after override set', async function () {
       this.timeout(30000);
       await setNodeStatus(subnet.nodeIp(1), 'EXPIRED');
-      const event = await waitForNodeStatus(env.clients[0], (d) => d.confirmed === false, 20000);
-      expect(event.data.confirmed).to.equal(false);
+      const event = await waitForConfirmed(env.clients[0], false, 20000);
+      expect(event.event).to.equal('confirmed:lost');
     });
 
     it('should detect CONFIRMED via monitor after override cleared', async function () {
       this.timeout(30000);
       await setNodeStatus(subnet.nodeIp(1), 'EXPIRED');
-      await waitForNodeStatus(env.clients[0], (d) => d.confirmed === false, 20000);
+      await waitForConfirmed(env.clients[0], false, 20000);
       await clearNodeStatus(subnet.nodeIp(1));
-      const event = await waitForNodeStatus(env.clients[0], (d) => d.confirmed === true, 20000);
-      expect(event.data.confirmed).to.equal(true);
+      const event = await waitForConfirmed(env.clients[0], true, 20000);
+      expect(event.event).to.equal('confirmed:back');
     });
   });
 

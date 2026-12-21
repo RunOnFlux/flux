@@ -43,7 +43,7 @@ const {
   INSTALLING_EXPIRY_MS,
   INSTALLING_ERRORS_EXPIRY_MS,
   EVICTED_EXPIRY_MS,
-  SIGTERM_EXPIRY_MS,
+  ABSENCE_GRACE_MS,
   INSTALL_ERROR_MAX_LENGTH,
 } = require('../utils/appConstants');
 
@@ -665,7 +665,7 @@ async function expireLocationsForSigterm(signedAt, broadcastedAt) {
     database,
     globalAppsLocations,
     { ip, broadcastedAt: { $lt: new Date(broadcastedAt) } },
-    { $min: { expireAt: new Date(broadcastedAt + SIGTERM_EXPIRY_MS) } },
+    { $min: { expireAt: new Date(broadcastedAt + ABSENCE_GRACE_MS) } },
   );
 }
 
