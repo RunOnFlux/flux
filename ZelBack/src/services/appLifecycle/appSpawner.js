@@ -207,7 +207,7 @@ async function trySpawningGlobalApplication() {
       return installDelay;
     }
 
-    if (!globalState.dbReady) {
+    if (!globalState.appDatabase.ready) {
       log.info('DB not yet ready, waiting for orchestrator');
       fluxEventBus.publish('spawner:blocked', { reason: 'db_not_ready' });
       return installDelay;

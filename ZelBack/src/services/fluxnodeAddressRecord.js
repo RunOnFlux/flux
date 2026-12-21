@@ -9,13 +9,9 @@ const dbHelper = require('./dbHelper');
 const { RUNNING_EXPIRY_MS } = require('./utils/appConstants');
 const { normalizeSocketAddress } = require('./utils/socketAddressUtils');
 const fluxEventBus = require('./utils/fluxEventBus');
+const { BLOCK_MS, CONFIRMATION_EXPIRY_BLOCKS } = require('./utils/chainFacts');
 
-// fluxd's FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4: a node that does not
-// confirm within this many blocks leaves the node list, so every listed node's
-// address is in the last this-many blocks.
-const CONFIRMATION_EXPIRY_BLOCKS = 640;
-// A chain fact since the PON fork.
-const BLOCK_MS = 30_000;
+// Every listed node's address is in the last CONFIRMATION_EXPIRY_BLOCKS blocks.
 // A move is applied for IP_CHANGED_VALIDITY_MS (= RUNNING_EXPIRY_MS) after it
 // is made, and the confirmation before the change can be up to
 // CONFIRMATION_EXPIRY_BLOCKS older, so a record built from this many blocks
@@ -36,6 +32,9 @@ const collection = () => daemonDatabase().collection(RECORD_COLLECTION);
 
 let recordedHeight = 0;
 const waiters = new Set();
+// Told, for each block recorded as the explorer processes it, the collaterals the
+// block confirmed.
+const confirmationListeners = new Set();
 
 /**
  * A node's collateral as the record keys it.
@@ -77,33 +76,41 @@ function whenRecorded(height, timeoutMs) {
 
 /**
  * The address each fluxnode start and confirmation in a block confirms its node
- * at, by collateral.
+ * at, and when the node signed it (s), by collateral.
  * @param {{tx?: object[]}} block A verbose block.
- * @returns {Map<string, string>}
+ * @returns {Map<string, {ip: string, signedAt?: number}>}
  */
 function confirmationsIn(block) {
   const confirmed = new Map();
   (block.tx ?? []).forEach((tx) => {
-    if (tx.version >= 5 && tx.txhash && tx.ip) confirmed.set(collateralOf(tx.txhash, tx.outidx), normalizeSocketAddress(tx.ip));
+    if (tx.version >= 5 && tx.txhash && tx.ip) {
+      confirmed.set(collateralOf(tx.txhash, tx.outidx), { ip: normalizeSocketAddress(tx.ip), signedAt: tx.sigtime });
+    }
   });
   return confirmed;
 }
 
 /**
- * A node's record once a block at `height` confirms it at `ip`.
- * @param {{ip: string, height: number, firstHeight: number, changes: object[]}|undefined} before
+ * A node's record once a block at `height` confirms it at `ip`, in a confirmation
+ * the node signed at `signedAt`.
+ * @param {{ip: string, height: number, signedAt?: number, firstHeight: number, changes: object[]}|undefined} before
  *   Its record before the block, undefined when it has none.
  * @param {string} ip
  * @param {number} height
- * @returns {{ip: string, height: number, firstHeight: number, changes: object[]}}
+ * @param {number} [signedAt] When the node signed the confirmation (s).
+ * @returns {{ip: string, height: number, signedAt?: number, firstHeight: number, changes: object[]}}
  */
-function confirmedAt(before, ip, height) {
-  if (!before) return { ip, height, firstHeight: height, changes: [] };
-  if (before.ip === ip) return { ...before, height };
+function confirmedAt(before, ip, height, signedAt) {
+  const at = Number.isFinite(signedAt) ? { signedAt } : {};
+  if (!before) return {
+    ip, height, ...at, firstHeight: height, changes: [],
+  };
+  if (before.ip === ip) return { ...before, height, ...at };
   return {
     ...before,
     ip,
     height,
+    ...at,
     changes: [
       ...before.changes.filter((change) => change.height > height - CONFIRMATION_EXPIRY_BLOCKS),
       { from: before.ip, to: ip, height },
@@ -134,8 +141,8 @@ async function writeBlock(block, records) {
   if (confirmed.size) {
     const held = new Map((await records.find({ _id: { $in: [...confirmed.keys()] } }).toArray())
       .map(({ _id, ...record }) => [_id, record]));
-    await records.bulkWrite([...confirmed].map(([_id, ip]) => ({
-      replaceOne: { filter: { _id }, replacement: confirmedAt(held.get(_id), ip, block.height), upsert: true },
+    await records.bulkWrite([...confirmed].map(([_id, { ip, signedAt }]) => ({
+      replaceOne: { filter: { _id }, replacement: confirmedAt(held.get(_id), ip, block.height, signedAt), upsert: true },
     })), { ordered: true });
   }
   await records.deleteMany({ height: { $lt: keptFrom(block.height) } });
@@ -143,9 +150,20 @@ async function writeBlock(block, records) {
 }
 
 /**
+ * Empties the record, for a scan of the chain from its start; it rebuilds from
+ * RECORD_BLOCKS below the tip. The collection and its indexes stay, for the
+ * blocks recorded after.
+ * @returns {Promise<void>}
+ */
+async function clear() {
+  await dbHelper.onMaintenanceClient(daemonDatabase()).collection(RECORD_COLLECTION).deleteMany({});
+  recordedHeight = 0;
+}
+
+/**
  * Records the fluxnode starts and confirmations of a block the explorer
  * processes, from RECORD_BLOCKS below the tip. A block deeper than that is
- * skipped, and a record holding blocks from before it is dropped, so the record
+ * skipped, and a record holding blocks from before it is emptied, so the record
  * starts again at the first block it can hold: kept, it would log each node's
  * first confirmation after the skipped blocks as a change of address made
  * there. Rejects when the record cannot be written; the explorer then
@@ -154,8 +172,34 @@ async function writeBlock(block, records) {
  * @returns {Promise<void>}
  */
 async function recordBlock(block) {
-  if (await writeBlock(block, collection())) noteRecorded(block.height);
-  else if (recordedHeight > 0) await drop(dbHelper.onMaintenanceClient(daemonDatabase()));
+  if (await writeBlock(block, collection())) {
+    noteRecorded(block.height);
+    const confirmed = [...confirmationsIn(block).keys()];
+    if (confirmed.length) confirmationListeners.forEach((listener) => listener(confirmed));
+  } else if (recordedHeight > 0) await clear();
+}
+
+/**
+ * Tells `listener`, for each block recorded as the explorer processes it, the
+ * collaterals the block confirmed.
+ * @param {function(string[]): void} listener
+ * @returns {function(): void} Stops telling it.
+ */
+function onConfirmed(listener) {
+  confirmationListeners.add(listener);
+  return () => confirmationListeners.delete(listener);
+}
+
+/**
+ * Where the chain last confirmed the node with `collateral`: its address, the
+ * block's height, and when the node signed the confirmation (s), absent where the
+ * confirmation carried no signing time.
+ * @param {string} collateral From collateralOf.
+ * @returns {Promise<{ip: string, height: number, signedAt?: number}|null>} Rejects when
+ *   the record cannot be read.
+ */
+async function lastConfirmation(collateral) {
+  return collection().findOne({ _id: collateral }, { projection: { _id: 0, ip: 1, height: 1, signedAt: 1 } });
 }
 
 /**
@@ -249,19 +293,6 @@ async function restoreToHeight(height, database) {
 }
 
 /**
- * Drops the record, for a scan of the chain from its start; it rebuilds from
- * RECORD_BLOCKS below the tip.
- * @param {import('mongodb').Db} database The daemon database, on the maintenance client.
- * @returns {Promise<void>}
- */
-async function drop(database) {
-  await dbHelper.dropCollection(database, RECORD_COLLECTION).catch((error) => {
-    if (error.message !== 'ns not found') throw error;
-  });
-  recordedHeight = 0;
-}
-
-/**
  * Marks a built record as holding every block up to the explorer's scanned
  * height when the explorer starts: each block it processes is recorded before
  * its scanned height moves past it.
@@ -272,14 +303,14 @@ function resumeAt(scannedHeight) {
 }
 
 /**
- * Whether the record holds anything: built by a rebuild, or recorded block by
- * block, oldest first, by an explorer that passed the blocks it covers. Every
- * listed node confirms within the blocks it covers, so a record that holds
- * nothing has not been built.
+ * Whether the record is built: by a rebuild, or block by block, oldest first, by
+ * an explorer that passed the blocks it covers, keeping when each confirmation was
+ * signed. Every listed node confirms within the blocks it covers, so a record with
+ * no signing time is to be built.
  * @returns {Promise<boolean>}
  */
 async function isBuilt() {
-  return (await collection().countDocuments({}, { limit: 1 })) > 0;
+  return (await collection().countDocuments({ signedAt: { $exists: true } }, { limit: 1 })) > 0;
 }
 
 /**
@@ -301,7 +332,7 @@ async function rebuild(height, fetchBlock, database) {
     // eslint-disable-next-line no-await-in-loop
     const block = await fetchBlock(blockHeight);
     if (block.confirmations <= RECORD_BLOCKS) {
-      confirmationsIn(block).forEach((ip, collateral) => built.set(collateral, confirmedAt(built.get(collateral), ip, block.height)));
+      confirmationsIn(block).forEach(({ ip, signedAt }, collateral) => built.set(collateral, confirmedAt(built.get(collateral), ip, block.height, signedAt)));
       built.forEach((record, collateral) => {
         if (record.height < keptFrom(block.height)) built.delete(collateral);
       });
@@ -345,8 +376,10 @@ module.exports = {
   highestRecorded,
   movedBetween,
   movedAwayFrom,
+  lastConfirmation,
+  onConfirmed,
   restoreToHeight,
-  drop,
+  clear,
   isBuilt,
   resumeAt,
   rebuild,

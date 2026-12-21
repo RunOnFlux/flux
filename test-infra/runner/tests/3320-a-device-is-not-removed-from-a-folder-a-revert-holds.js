@@ -32,7 +32,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const REVERT_SENT = 'syncthing:beforeLocalChangeRevertSent';
 const REVERT_MS = 5 * 60 * 1000;
 
@@ -56,7 +56,7 @@ describe('a device is not removed from a folder a revert holds', function () {
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
   });
 
   afterEach(async function () {

@@ -12,6 +12,7 @@ const dockerService = require('../../ZelBack/src/services/dockerService');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
 const syncthingService = require('../../ZelBack/src/services/syncthingService');
 const nodeHealthService = require('../../ZelBack/src/services/nodeHealthService');
+const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 // The real nodeDosState, which nodeHealthService listens to.
 const nodeDosState = require('../../ZelBack/src/services/nodeDosState');
 const apicache = require('apicache');
@@ -412,6 +413,26 @@ describe('nodeHealthService tests', () => {
       }
     });
 
+    it('refuses a node whose network is lost, as the network check, before DOS is read', async () => {
+      healthyHardware();
+      sinon.stub(peerManager.network, 'lossConfirmed').get(() => true);
+
+      const fitness = await nodeHealthService.checkNodeFitness();
+
+      expect(fitness.ok).to.equal(false);
+      expect(fitness.failed).to.equal('network');
+      expect(fitness.error.message).to.match(/^Network lost/);
+      sinon.assert.notCalled(getDOSStateStub);
+    });
+
+    it('reports the network as ok while it is not lost', async () => {
+      healthyHardware();
+
+      const fitness = await nodeHealthService.checkNodeFitness();
+
+      expect(fitness.checks.network).to.equal('ok');
+    });
+
     it('checkNodeFitness returns ok with the checks when the node is fit', async () => {
       healthyHardware();
 
@@ -509,7 +530,7 @@ describe('nodeHealthService tests', () => {
       it('still refuses on a later check while the daemon is degraded', async () => {
         healthyHardware();
         daemonSynced(false);
-        getDOSStateStub.returns({ status: 'success', data: { dosState: 100, dosMessage: 'Flux IP detection failed' } });
+        getDOSStateStub.returns({ status: 'success', data: { dosState: 100, dosMessage: 'Flux is not available for outside communication' } });
 
         const fitness = await nodeHealthService.checkNodeFitness();
 
@@ -535,7 +556,7 @@ describe('nodeHealthService tests', () => {
         sinon.assert.calledOnceWithExactly(res.json, {
           status: 'success',
           data: {
-            db: 'ok', syncthing: 'ok', docker: 'ok', daemon: 'degraded', udp: 'unmeasured', hardware: 'unmeasured', dos: 'ok', appsDos: 'ok',
+            db: 'ok', syncthing: 'ok', docker: 'ok', daemon: 'degraded', udp: 'unmeasured', hardware: 'unmeasured', network: 'ok', dos: 'ok', appsDos: 'ok',
           },
         });
       });
@@ -561,7 +582,7 @@ describe('nodeHealthService tests', () => {
       it('says a node is unfit once, however often it is asked', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
 
         await nodeHealthService.checkNodeFitness();
@@ -579,13 +600,13 @@ describe('nodeHealthService tests', () => {
       it('does not speak again as the dos score climbs under the same message', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 13, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 13, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
@@ -598,7 +619,7 @@ describe('nodeHealthService tests', () => {
       it('speaks again when a different check is the one failing', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
@@ -656,7 +677,7 @@ describe('nodeHealthService tests', () => {
       it('speaks again when a check that names no cause fails with a new message', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 
@@ -672,7 +693,7 @@ describe('nodeHealthService tests', () => {
       it('says so once when the node recovers, and not again', async () => {
         getDOSStateStub.returns({
           status: 'success',
-          data: { dosState: 11, dosMessage: 'Flux IP detection failed' },
+          data: { dosState: 11, dosMessage: 'Flux is not available for outside communication' },
         });
         await nodeHealthService.checkNodeFitness();
 

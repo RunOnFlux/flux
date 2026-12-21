@@ -5,7 +5,7 @@ import { nodeKey } from '../framework/keys.js';
 import { authenticate } from '../auth.js';
 import { buildAppSpec, registerApp, registerAndConfirm, checkPermanentSpec } from '../framework/app-helper.js';
 import { startTicker, advanceBlock } from '../framework/daemon-control.js';
-import { waitForDaemonReady, waitFor, waitForBlockProcessed, waitForNodeStatus } from '../framework/wait.js';
+import { waitForDaemonReady, waitFor, waitForBlockProcessed, waitForConfirmed } from '../framework/wait.js';
 import { dbClient } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -19,7 +19,7 @@ describe('App registration', function () {
     this.timeout(300000);
     env = await createTestEnv({ hookCtx: this, nodes: 10, tickerAutostart: false });
     await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
     await advanceBlock();
     await waitForBlockProcessed(env.clients[0], (d) => d.height > env.initialHeight, 50000);
     await env.startDiscovery();

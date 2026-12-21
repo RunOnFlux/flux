@@ -7,12 +7,11 @@
  * hold's removal unloads the apps.
  *
  * Without an address: the holder's FluxOS is killed and held, its app's container
- * stopped, its own record of the app made to outlive the restart, and FluxOS comes
- * back with boot held just before its wait for the app database and the address.
- * Once the database is ready the benchmark stops reporting the node's address; once
- * the node has lost it (ownAddress:lost), boot is let go. The benchmark's own ask
- * interval is far inside the window held here, so the node would read no address if
- * it looked.
+ * stopped, its own record of the app made to outlive the restart, and the benchmark
+ * reports no address from before FluxOS comes back, so the node has none in this
+ * boot. Boot is held just before its wait for the app database and the address until
+ * the database is ready, so the address is the one condition boot waits on, then let
+ * go.
  *
  * Never an address: the benchmark reports none from before FluxOS comes back, past a
  * shortened deadline. This case runs last: the hold removes the app.
@@ -43,9 +42,6 @@ const BEFORE_WAIT = 'boot:beforeSyncWait';
 const LONG_DEADLINE_MS = 600000;
 // Longer than the node takes to boot with its address withheld from the start.
 const SHORT_DEADLINE_MS = 120000;
-// Many benchmark asks: the case watches boot, not the node going out of service for
-// having no public address.
-const PUBLIC_IP_ASKS_BEFORE_DOS = 200;
 // Boot, let go without an address, is watched this long for a decision it must not make.
 const UNDECIDED_WINDOW_MS = 45000;
 
@@ -64,7 +60,7 @@ describe('boot checks its apps\' places only once it knows its address', functio
     await crashFluxos(holder.container, { hold: true });
     const stopped = await stopAppContainer(holder.container, appName, appName);
     if (stopped.exitCode !== 0) throw new Error(`could not stop ${appName}: ${stopped.output}`);
-    await patchConfigAtNextStart(holder.container, { fluxapps: { publicIpAsksBeforeDos: PUBLIC_IP_ASKS_BEFORE_DOS }, ...patch });
+    await patchConfigAtNextStart(holder.container, patch);
     if (await holderDb.extendAppLocation(appName, holder.ip, RECORD_OUTLIVES_MS) < 1) {
       throw new Error('the holder has no location record of the app to keep');
     }
@@ -108,9 +104,9 @@ describe('boot checks its apps\' places only once it knows its address', functio
     await env?.teardown();
   });
 
-  describe('an address lost while boot waits', function () {
+  describe('no address while boot waits', function () {
     let anchor;
-    let lost;
+    let known;
     let upWhileUndecided;
     let installedWhileUndecided;
     let settledWithoutAddress;
@@ -119,28 +115,27 @@ describe('boot checks its apps\' places only once it knows its address', functio
     before(async function () {
       this.timeout(900000);
       await restartStopped({ testCheckpointsHeldAtStart: [BEFORE_WAIT], system: { bootDeadlineMs: LONG_DEADLINE_MS } });
+      await setBenchmarkUnresolved(holderAddress, true);
       anchor = holder.getLastEventId();
       await releaseFluxos(holder.container, { readyTimeoutMs: 180000 });
       await holder.waitForEvent('checkpoint:held', (d) => d.name === BEFORE_WAIT, 180000, { afterId: anchor });
-      await waitFor(async () => (await holder.getTestState('orchestrator'))?.dbReady === true, {
+      await waitFor(async () => (await holder.getTestState('orchestrator'))?.appDatabase === true, {
         timeout: 300000, interval: 2000, label: 'the holder\'s app database is ready',
       });
-      const lostFrom = holder.getLastEventId();
-      await setBenchmarkUnresolved(holderAddress, true);
-      lost = await holder.waitForEvent('ownAddress:lost', () => true, 180000, { afterId: lostFrom }).catch(() => null);
       const releasedFrom = holder.getLastEventId();
       await holder.releaseCheckpoint(BEFORE_WAIT);
       await sleepUnlessInfraDead(UNDECIDED_WINDOW_MS);
       settledWithoutAddress = holder.getEventBuffer().find((e) => e.id > releasedFrom && e.event === 'boot:settled')?.data ?? null;
       upWhileUndecided = await isUp();
       installedWhileUndecided = await holderDb.localAppNames();
+      known = holder.getEventBuffer().find((e) => e.id > anchor && e.event === 'address:back') ?? null;
       await setBenchmarkUnresolved(holderAddress, false);
       settled = (await holder.waitForEvent('boot:settled', () => true, 180000, { afterId: releasedFrom }).catch(() => null))?.data ?? null;
       await restoreStartConfig(holder.container);
     });
 
-    it('lost its address before boot looked for it', function () {
-      expect(lost, 'the holder never lost its address, so boot was never without one').to.not.equal(null);
+    it('has no address while boot looks for it', function () {
+      expect(known, 'the holder knew an address in this boot before the benchmark gave one').to.equal(null);
     });
 
     it('decides nothing while it has no address: the app neither started nor removed', function () {

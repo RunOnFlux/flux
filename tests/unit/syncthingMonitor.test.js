@@ -7,7 +7,9 @@ const proxyquire = require('proxyquire').noCallThru();
 const { appsFolder } = require('../../ZelBack/src/services/utils/appConstants');
 const eventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const folderStates = require('../../ZelBack/src/services/appMonitoring/folderStates');
-const { folderStates: folderStateMap } = require('../../ZelBack/src/services/utils/globalState');
+const globalStateModule = require('../../ZelBack/src/services/utils/globalState');
+
+const { folderStates: folderStateMap } = globalStateModule;
 const operationRegistry = require('../../ZelBack/src/services/utils/operationRegistry');
 
 // Create mocks for all dependencies
@@ -168,6 +170,8 @@ const syncthingMonitor = proxyquire('../../ZelBack/src/services/appMonitoring/sy
 
 describe('syncthingMonitor tests', () => {
   beforeEach(() => {
+    // Every pass waits for the local database to answer.
+    globalStateModule.localDatabase.open('test');
     appsRuntimeStateMock.isRestoreUnfinished.reset();
     appsRuntimeStateMock.isRestoreUnfinished.resolves(false);
     syncthingFolderStateMachineMock.healHeldSharedFolder.reset();

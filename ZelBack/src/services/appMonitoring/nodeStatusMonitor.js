@@ -6,6 +6,10 @@ const nodeConfirmationService = require('../nodeConfirmationService');
 const departedLocations = require('./departedLocations');
 const appKill = require('../appLifecycle/appKill');
 const dockerService = require('../dockerService');
+const syncthingService = require('../syncthingService');
+const appReconciler = require('./appReconciler');
+const primaryRole = require('../appLifecycle/primaryRole');
+const announcementWithdrawal = require('../appMessaging/announcementWithdrawal');
 const { RemovalOutcome } = require('../utils/removalOutcome');
 const { withinDeadline, TIMED_OUT } = require('../utils/withinDeadline');
 const fluxEventBus = require('../utils/fluxEventBus');
@@ -138,6 +142,62 @@ async function stopApp(name, containers) {
 }
 
 /**
+ * The syncthing folders of the apps named: the folder id is the component's
+ * container name (`flux<component>_<app>`, `flux<app>` for a single component).
+ * @param {string[]} names
+ * @returns {Promise<string[]>}
+ */
+async function foldersOf(names) {
+  const folders = await syncthingService.getConfigFolders();
+  if (!Array.isArray(folders)) return [];
+  const apps = new Set(names);
+  return folders.map((folder) => folder.id)
+    .filter((id) => apps.has(id.includes('_') ? id.slice(id.indexOf('_') + 1) : id.replace(/^(flux|zel)/, '')));
+}
+
+/**
+ * Stops every app this node holds on disk, through docker, and stands each of its
+ * components down, reading nothing from the database: for a node whose database
+ * cannot be read. After the containers stop, every folder of the apps receives,
+ * unscanned, whatever its sync mode, and no component keeps the reconciler's
+ * running state: a g: component is then a standby whose primary the election
+ * decides afresh, an r: folder catches up from its peers before it sends, and an
+ * s: folder sends again from the syncthing monitor's next pass. The apps stay
+ * installed; each is decided again once the app database is current.
+ * @returns {Promise<string[]>} The apps asked to stop.
+ */
+async function stopAppsOnDisk() {
+  const read = await withinDeadline(appKill.readContainers(), STOP_WINDOW_MS);
+  const containers = Array.isArray(read) ? read : null;
+  const names = await appKill.appsOnDisk(containers);
+  log.warn(`monitorNodeStatus - stopping ${names.length} applications through docker`);
+  await withinDeadline(Promise.allSettled(names.map((name) => stopApp(name, containers))), STOP_WINDOW_MS);
+  const folders = await foldersOf(names).catch((error) => {
+    log.error(`monitorNodeStatus - the syncthing folders of the stopped apps could not be read: ${error.message}`);
+    return [];
+  });
+  await Promise.allSettled(folders.map(async (folderId) => {
+    appReconciler.clearControllerDesired(folderId);
+    const answer = await primaryRole.demoteForSafety(folderId);
+    if (answer?.status !== 'success') log.error(`monitorNodeStatus - folder ${folderId} not set to receive: ${JSON.stringify(answer?.data ?? answer)}`);
+  }));
+  return names;
+}
+
+/**
+ * Stops every app on disk for a lost local database (stopAppsOnDisk), then withdraws
+ * this node's announcements when it stopped any: the network stops counting the apps
+ * here once the absence grace has passed, unless the node announces them again
+ * (announcementWithdrawal).
+ * @returns {Promise<string[]>} The apps asked to stop.
+ */
+async function stopAppsForLostDatabase() {
+  const names = await stopAppsOnDisk();
+  if (names.length > 0) await announcementWithdrawal.withdrawOwnAnnouncements('local database lost');
+  return names;
+}
+
+/**
  * Remove every app from a node whose host is stalled, and make sure none can
  * run again before the network is told.
  *
@@ -263,13 +323,14 @@ function initialize(installedAppsFn, removeAppLocallyFn) {
     log.info(`monitorNodeStatus - Out of service (${reason}), triggering app removal`);
     removeAllAppsOnSignal(installedAppsFn, removeAppLocallyFn, reason);
   });
-  nodeConfirmationService.onConfirmationChange((confirmed) => {
+  nodeConfirmationService.confirmed.onChange((confirmed) => {
     if (!confirmed) {
       log.info('monitorNodeStatus - Confirmation lost, triggering immediate app removal');
       removeAllAppsOnSignal(installedAppsFn, removeAppLocallyFn, 'node lost confirmation');
     }
   });
-  nodeConfirmationService.onDaemonStale(() => {
+  nodeConfirmationService.daemonAnswering.onChange((answering) => {
+    if (answering) return;
     log.info('monitorNodeStatus - Daemon stale, triggering app removal');
     removeAllAppsOnSignal(installedAppsFn, removeAppLocallyFn, 'daemon unreachable');
   });
@@ -321,5 +382,7 @@ module.exports = {
   monitorNodeStatus,
   removeWithinDeadline,
   unloadForHostStall,
+  stopAppsOnDisk,
+  stopAppsForLostDatabase,
   STILL_REMOVING,
 };

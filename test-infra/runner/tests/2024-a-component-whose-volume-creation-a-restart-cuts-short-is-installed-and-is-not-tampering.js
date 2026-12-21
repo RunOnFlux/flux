@@ -105,7 +105,7 @@ describe('2024: a component whose volume creation a restart cuts short is instal
     since = Date.now();
     restarted = subject().getLastEventId();
     await restartFluxos(subject().container);
-    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.appDatabase === true, {
       blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
     });
   });

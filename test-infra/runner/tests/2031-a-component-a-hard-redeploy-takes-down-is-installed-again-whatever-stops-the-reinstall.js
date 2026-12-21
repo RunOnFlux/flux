@@ -105,7 +105,7 @@ describe('2031: a component a hard redeploy takes down is installed again whatev
 
     restarted = subject().getLastEventId();
     await restartFluxos(node());
-    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.appDatabase === true, {
       blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
     });
   });

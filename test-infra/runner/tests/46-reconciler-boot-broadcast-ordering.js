@@ -40,7 +40,7 @@ describe('first post-boot broadcast: complete, never empty, never destructive', 
       nodes: 10,
       tickerAutostart: false,
       configOverrides: {
-        fluxapps: { sigtermExpiryS: PRODUCTION.sigtermExpiryS, locationTtlS: PRODUCTION.locationTtlS },
+        fluxapps: { absenceGraceS: PRODUCTION.absenceGraceS, locationTtlS: PRODUCTION.locationTtlS },
       },
     });
     await bootAndPeer(env);

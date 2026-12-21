@@ -5176,6 +5176,10 @@ async function masterSlaveApps(globalStateParam, installedApps, https) {
       return;
     }
 
+    // Every decision reads the installed apps and who holds them: none is made
+    // until the app database is current.
+    await globalStateParam.appDatabase.wait();
+
     // Check if syncthing is loaded and working before processing
     try {
       // eslint-disable-next-line global-require

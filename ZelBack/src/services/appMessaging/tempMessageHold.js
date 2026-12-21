@@ -238,10 +238,10 @@ async function check(row) {
   return true;
 }
 
-function drainWhenDbReady() {
+function drainWhenAppDatabaseReady() {
   if (awaitingDb) return;
   awaitingDb = true;
-  globalState.waitForDbReady().then(() => {
+  globalState.appDatabase.wait().then(() => {
     awaitingDb = false;
     // eslint-disable-next-line no-use-before-define
     if (!stopped) drain();
@@ -276,7 +276,7 @@ async function drain() {
     // a message held or a registry opening at any moment is picked up by this pass.
     do {
       drainAgain = false;
-      while (globalState.dbReady && !databaseDown) {
+      while (globalState.appDatabase.ready && !databaseDown) {
         // eslint-disable-next-line no-await-in-loop
         const batch = await rows().find({}).sort({ heldAt: 1 }).limit(CHECKS_AT_ONCE)
           .toArray();
@@ -291,9 +291,9 @@ async function drain() {
       }
       // eslint-disable-next-line no-await-in-loop
       await settleWaiters();
-    } while (!databaseDown && (drainAgain || (globalState.dbReady && backlog)));
+    } while (!databaseDown && (drainAgain || (globalState.appDatabase.ready && backlog)));
     if (databaseDown) retryLater();
-    else if (!globalState.dbReady) drainWhenDbReady();
+    else if (!globalState.appDatabase.ready) drainWhenAppDatabaseReady();
   } catch (error) {
     log.error(`Held messages not checked: ${error.message}`);
     retryLater();

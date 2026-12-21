@@ -2,7 +2,7 @@ import { describe, it, before, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
 import {
-  waitForDaemonReady, waitForNodeStatus, waitForBlockProcessed,
+  waitForDaemonReady, waitForConfirmed, waitForBlockProcessed,
   waitForExplorerReady, waitForOrchestratorStarted, waitForOrchestratorState,
   waitForPeerThreshold, waitForPeersBelowThreshold,
   waitForSpawnerResumed, waitForSpawnerPaused, waitFor, assertNoEvent,
@@ -65,7 +65,7 @@ async function dropEveryPeerAndAwaitDegraded(env, { detectMs, reactMs = 15000 } 
 
 async function bootNodes(env, { discover = false } = {}) {
   await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-  await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+  await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
   await waitForExplorerReady(env.clients[0]);
   await waitForOrchestratorStarted(env.clients[0]);
   await advanceBlock();
@@ -86,7 +86,7 @@ describe('Orchestrator: INITIALIZING to SYNCING', function () {
     this.timeout(120000);
     env = await createTestEnv({ hookCtx: this, nodes: 3, deferredNodes: 1, tickerAutostart: false });
     await Promise.all(env.clients.filter(Boolean).map((c) => waitForDaemonReady(c)));
-    await Promise.all(env.clients.filter(Boolean).map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+    await Promise.all(env.clients.filter(Boolean).map((c) => waitForConfirmed(c, true, 30000)));
     await waitForExplorerReady(env.clients[0]);
     await waitForOrchestratorStarted(env.clients[0]);
   });
@@ -179,7 +179,7 @@ describe('Orchestrator: SYNCING to READY', function () {
         configOverrides: { fluxapps: { appSyncFallbackMinutes: 5, appSyncPeerThreshold: PEER_THRESHOLD } },
       });
       await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-      await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+      await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
       await waitForExplorerReady(env.clients[0]);
       await waitForOrchestratorStarted(env.clients[0]);
       // Discovery ON, so node 0 genuinely holds a peer. Without it the fleet
@@ -274,7 +274,7 @@ describe('Orchestrator: SYNCING to READY', function () {
       await waitForSpawnerResumed(env.clients[0], 20000);
     });
 
-    it('should have dbReady set (spawner not blocked on db_not_ready)', async function () {
+    it('should have appDatabase set (spawner not blocked on db_not_ready)', async function () {
       this.timeout(30000);
       const resumeEvent = env.clients[0].getEventBuffer()
         .find((e) => e.event === 'spawner:resumed');
@@ -556,7 +556,7 @@ describe('Orchestrator: message capability loss', function () {
       this.timeout(120000);
       env = await createTestEnv({ hookCtx: this, nodes: 5, tickerAutostart: false });
       await Promise.all(env.clients.map((c) => waitForDaemonReady(c)));
-      await Promise.all(env.clients.map((c) => waitForNodeStatus(c, (d) => d.confirmed === true, 30000)));
+      await Promise.all(env.clients.map((c) => waitForConfirmed(c, true, 30000)));
       await waitForExplorerReady(env.clients[0]);
       await waitForOrchestratorStarted(env.clients[0]);
       await advanceBlock();

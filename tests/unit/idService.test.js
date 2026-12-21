@@ -109,7 +109,7 @@ describe('idService tests', () => {
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
     });
 
-    it('should return error if dosState > 11 and message is Flux IP detection failed', async () => {
+    it('should return error if dosState > 11 and message is Flux is not available for outside communication', async () => {
       const res = generateResponse();
       collateralTierStub.resolves({ collateral: 1000, tier: generalService.COLLATERAL_TIERS[1000] });
       osTotalmemStub.returns(8 * 1024 ** 3);
@@ -118,7 +118,7 @@ describe('idService tests', () => {
         status: 'success',
         data: {
           dosState: 11,
-          dosMessage: 'Flux IP detection failed',
+          dosMessage: 'Flux is not available for outside communication',
         },
       });
 
@@ -126,8 +126,8 @@ describe('idService tests', () => {
         status: 'error',
         data: {
           code: 11,
-          name: 'DOS',
-          message: 'Flux IP detection failed',
+          name: 'CONNERROR',
+          message: 'Flux is not available for outside communication',
         },
       };
 
@@ -231,7 +231,7 @@ describe('idService tests', () => {
         status: 'success',
         data: {
           dosState: 0,
-          dosMessage: 'Flux IP detection failed',
+          dosMessage: 'Flux is not available for outside communication',
         },
       });
 
@@ -239,7 +239,7 @@ describe('idService tests', () => {
 
       sinon.assert.calledOnceWithExactly(res.json, {
         status: 'error',
-        data: { code: 0, name: 'DOS', message: 'Flux IP detection failed' },
+        data: { code: 0, name: 'CONNERROR', message: 'Flux is not available for outside communication' },
       });
     });
 

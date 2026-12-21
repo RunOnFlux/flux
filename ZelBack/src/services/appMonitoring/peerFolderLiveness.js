@@ -24,7 +24,7 @@ const { extractIp, extractPort, socketAddressesMatch } = require('../utils/socke
 const { nodeSigner, signedRequestTo } = require('../utils/nodeSigner');
 const peerIdentityService = require('../peerIdentityService');
 const registryManager = require('../appDatabase/registryManager');
-const { SIGTERM_EXPIRY_MS } = require('../utils/appConstants');
+const { ABSENCE_GRACE_MS } = require('../utils/appConstants');
 
 // Bounded because this runs on the pass a node is about to promote, and a slow
 // peer must not hold the promotion open.
@@ -291,7 +291,7 @@ function createPeerFolderLiveness() {
 // connected to, and has not reconnected to since, counts as gone: the time the
 // network gives a node to come back from a restart. A live peer redials within
 // a minute or two.
-const RECONNECT_GRACE_MS = SIGTERM_EXPIRY_MS;
+const RECONNECT_GRACE_MS = ABSENCE_GRACE_MS;
 
 // The syncthing start time this FluxOS last read, and when it first read it on
 // its own monotonic clock: never earlier than that syncthing started, and not
@@ -329,7 +329,7 @@ const SilenceVerdict = Object.freeze({
 });
 
 /**
- * Whether a peer announced a shutdown less than SIGTERM_EXPIRY_MS ago and has
+ * Whether a peer announced a shutdown less than ABSENCE_GRACE_MS ago and has
  * not announced its apps running since: the time the network gives it to come
  * back from a reboot, before its locations expire.
  * @param {string} peerIp The peer's socket address
@@ -457,7 +457,7 @@ async function peerSyncthingConnection(folderId, peerIp) {
  * whose peers have all gone quiet is the one that fell over, and the peer is
  * very likely still serving on the other side of the split.
  *
- * A peer that announced its shutdown is rebooting until SIGTERM_EXPIRY_MS has
+ * A peer that announced its shutdown is rebooting until ABSENCE_GRACE_MS has
  * passed: its closed connection is the reboot, and a node back within that
  * time keeps what it holds. Once it has passed, the closed connection is
  * evidence again.

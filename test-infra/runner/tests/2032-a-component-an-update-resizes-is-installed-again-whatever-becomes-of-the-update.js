@@ -114,7 +114,7 @@ describe('2032: a component an update resizes is installed again whatever become
 
     restarted = subject().getLastEventId();
     await restartFluxos(subject().container);
-    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.dbReady === true, {
+    await driveUntil(subject(), async () => (await subject().getTestState('orchestrator'))?.appDatabase === true, {
       blocks: REGISTRY_BUILT_BLOCKS, label: 'the restarted node builds its app registry',
     });
   });

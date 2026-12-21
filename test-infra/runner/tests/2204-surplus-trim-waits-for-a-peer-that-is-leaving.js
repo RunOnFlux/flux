@@ -39,7 +39,7 @@ const APP_UID = 1000;
 // The shutdown's window, widened from the fleet's 30s so that a trim pass driven
 // after the announcement lands inside it and the primary is back before it ends;
 // the location lifetime is widened above it so the ordering holds.
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const LOCATION_TTL_S = 600;
 // The trim pass runs on the heights divisible by this (explorerService).
 const TRIM_PERIOD = loadSharedConfig().fluxapps.removeFluxAppsPeriod * PON_SPEED_MULTIPLIER;
@@ -103,7 +103,7 @@ describe('a surplus trim waits for a peer that is leaving', function () {
       tickerAutostart: false,
       configOverrides: {
         fluxapps: {
-          minOutgoing: 1, minIncoming: 1, sigtermExpiryS: SIGTERM_EXPIRY_S, locationTtlS: LOCATION_TTL_S,
+          minOutgoing: 1, minIncoming: 1, absenceGraceS: ABSENCE_GRACE_S, locationTtlS: LOCATION_TTL_S,
         },
       },
     });
@@ -171,7 +171,7 @@ describe('a surplus trim waits for a peer that is leaving', function () {
     const verdict = await nextSafetyVerdict(SURPLUS);
     const sinceShutdown = Date.now() - sigterm.broadcastedAt.getTime();
     expect(sinceShutdown, 'fixture: the pass ran after the shutdown\'s window closed')
-      .to.be.below(SIGTERM_EXPIRY_S * 1000);
+      .to.be.below(ABSENCE_GRACE_S * 1000);
     expect(verdict.safe, `the surplus copy was given up to a peer that is leaving: ${JSON.stringify(verdict)}`).to.equal(false);
     expect(await client(SURPLUS).getInstalledApps().then((r) => r.data.map((a) => a.name)), 'the surplus copy')
       .to.include(appName);

@@ -8,7 +8,7 @@
  * being removed.
  *
  * The holder's FluxOS is killed and held, both apps' containers are stopped, and its
- * own records are set: the leaving app's lapsed, the kept app's an hour on. FluxOS
+ * records are set on every node: the leaving app's lapsed, the kept app's an hour on. FluxOS
  * comes back with every removal held before its teardown, a removal that does not
  * return; the hold is released only once boot's deadline and the removal deadline
  * have passed and the node has announced since.
@@ -27,7 +27,7 @@ import {
   crashFluxos, listAppContainers, patchConfigAtNextStart, releaseFluxos, restoreStartConfig, stopAppContainer,
 } from '../framework/container.js';
 import { assertNoEvent, waitFor } from '../framework/wait.js';
-import { dbClient } from '../framework/db-client.js';
+import { dbClient, extendAppLocationEverywhere } from '../framework/db-client.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
@@ -105,8 +105,8 @@ describe('a removal boot decides does not hold boot past its deadline', function
       if (stopped.exitCode !== 0) throw new Error(`could not stop ${appName}: ${stopped.output}`);
     }
     await patchConfigAtNextStart(holder.container, { testCheckpointsHeldAtStart: [TEARDOWN] });
-    if (await holderDb.extendAppLocation(keptApp, holder.ip, LASTS_MS) < 1) throw new Error('the holder has no record of the kept app');
-    if (await holderDb.extendAppLocation(leavingApp, holder.ip, LAPSED_MS) < 1) throw new Error('the holder has no record of the leaving app');
+    if ((await extendAppLocationEverywhere(NODES, keptApp, holder.ip, LASTS_MS)).some((n) => n < 1)) throw new Error('a node has no record of the kept app');
+    if ((await extendAppLocationEverywhere(NODES, leavingApp, holder.ip, LAPSED_MS)).some((n) => n < 1)) throw new Error('a node has no record of the leaving app');
     anchor = holder.getLastEventId();
     releasedAt = Date.now();
     await releaseFluxos(holder.container, { readyTimeoutMs: 180000 });

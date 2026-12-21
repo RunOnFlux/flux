@@ -29,7 +29,7 @@ import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const SIGTERM_EXPIRY_S = 120;
+const ABSENCE_GRACE_S = 120;
 const BEFORE_ANSWER = 'syncthing:beforeLocalChangeAnswer';
 const BEFORE_CHECK = 'syncthing:beforeLocalChangeCheck';
 const PASSES_ON_THE_OLD_ANSWER = 3;
@@ -54,7 +54,7 @@ describe('a change checked while the primary held it is kept once the primary is
 
   before(async function () {
     this.timeout(900000);
-    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, sigtermExpiryS: SIGTERM_EXPIRY_S });
+    fleet = await placeSilentPrimaryApp({ hookCtx: this, appName, absenceGraceS: ABSENCE_GRACE_S });
     primaryDevice = await getDeviceId(client(B));
     const wrote = await execInContainer(client(B).container, `printf '${SAVE_CONTENT}' > ${root}/${SAVE}`);
     if (wrote.exitCode !== 0) throw new Error(`could not write on the primary: ${wrote.output}`);

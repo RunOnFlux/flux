@@ -125,6 +125,8 @@ const defaultNodeSpecs = {
 // already requires for the collection names above.
 const GOSSIP_VALIDITY_MS = 5 * 60 * 1000;
 const RUNNING_EXPIRY_MS = (config.fluxapps.locationTtlS ?? 7500) * 1000;
+// How long before its own location record of an app lapses a node gives the app up.
+const LAPSE_MARGIN_MS = (config.fluxapps.lapseMarginS ?? 15) * 1000;
 const INSTALLING_EXPIRY_MS = (config.fluxapps.installingTtlS ?? 900) * 1000;
 const INSTALLING_ERRORS_EXPIRY_MS = (config.fluxapps.installErrorTtlS ?? 86400) * 1000;
 // The grace a node gets after announcing its own shutdown, before peers treat
@@ -140,30 +142,22 @@ const INSTALLING_ERRORS_EXPIRY_MS = (config.fluxapps.installErrorTtlS ?? 86400) 
 // THIS one is measured across is a node boot, and a boot is real work the
 // harness does not compress - see installingTtlS above for the same argument.
 // Bound it by what it must outlive, not by a factor.
-const SIGTERM_EXPIRY_MS = (config.fluxapps.sigtermExpiryS ?? 420) * 1000;
+const ABSENCE_GRACE_MS = (config.fluxapps.absenceGraceS ?? 420) * 1000;
 const EVICTED_EXPIRY_MS = RUNNING_EXPIRY_MS;
 
 /**
  * How often a node announces the apps it is running.
  *
- * Derived, not configured. A node writes its OWN location row when it
- * announces, and that row expires RUNNING_EXPIRY_MS after the announcement that
- * carried it - so the interval and the expiry are one decision and the pair
- * cannot be allowed to drift. Two numbers here were a pairing an edit could set
- * wrong in either file, with a node's presence on the network as the thing that
- * silently degraded.
- *
- * TWO announcements inside one lifetime, because a node must be able to miss
- * one and still be refreshed before the row lapses. The 4% is the slack that
- * miss needs: without it the refresh lands exactly as the row expires.
- *
- * Production 7500s -> 3600s, and the harness's 63s -> 30s: the values both
- * configurations were carrying by hand.
+ * Derived, not configured: a node gives an app up LAPSE_MARGIN_MS before its own
+ * location record of it lapses, and every announcement renews that record. Two
+ * announcements, with ANNOUNCE_SLACK, fit inside the record's life less the margin,
+ * so a node that misses one announcement renews the record before it gives the app
+ * up. Production: 7500 s and 15 s -> 3592 s; the harness: 63 s and 2 s -> 29 s.
  */
 const ANNOUNCES_PER_EXPIRY = 2;
 const ANNOUNCE_SLACK = 0.04;
 const ANNOUNCE_INTERVAL_MS = Math.floor(
-  (RUNNING_EXPIRY_MS * (1 - ANNOUNCE_SLACK)) / ANNOUNCES_PER_EXPIRY / 1000,
+  ((RUNNING_EXPIRY_MS - LAPSE_MARGIN_MS) * (1 - ANNOUNCE_SLACK)) / ANNOUNCES_PER_EXPIRY / 1000,
 ) * 1000;
 
 // How many blocks after the chain moves a node its location rows wait for its
@@ -225,11 +219,12 @@ module.exports = {
   GOSSIP_VALIDITY_MS,
   RUNNING_EXPIRY_MS,
   ANNOUNCE_INTERVAL_MS,
+  LAPSE_MARGIN_MS,
   ADDRESS_MOVE_GRACE_BLOCKS,
   ADDRESS_MOVE_WAIT_MS,
   INSTALLING_EXPIRY_MS,
   INSTALLING_ERRORS_EXPIRY_MS,
-  SIGTERM_EXPIRY_MS,
+  ABSENCE_GRACE_MS,
   EVICTED_EXPIRY_MS,
 
   // Hash sync

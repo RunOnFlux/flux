@@ -36,6 +36,12 @@ export function stubPeerClient(ip) {
       return (await res.json()).requests;
     },
 
+    // Each gossip hash a node asked this peer for: { timestamp, from, hash }.
+    async hashRequests() {
+      const res = await controlFetch(`${controlUrl}/stats`);
+      return (await res.json()).hashRequests;
+    },
+
     async getStats() {
       const res = await controlFetch(`${controlUrl}/stats`);
       return res.json();

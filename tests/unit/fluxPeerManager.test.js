@@ -12,6 +12,7 @@ const {
 } = require('../../ZelBack/src/services/utils/FluxPeerSocket');
 const { FluxPeerManager, peerManager } = require('../../ZelBack/src/services/utils/FluxPeerManager');
 const peerCodec = require('../../ZelBack/src/services/utils/peerCodec');
+const { AsyncGate } = require('../../ZelBack/src/services/utils/asyncGate');
 const fluxEventBus = require('../../ZelBack/src/services/utils/fluxEventBus');
 const log = require('../../ZelBack/src/lib/log');
 const messageRoutes = require('../../ZelBack/src/services/utils/messageRoutes');
@@ -1561,6 +1562,136 @@ describe('FluxPeerManager tests', () => {
       atZero.add(createMockWs('1.1.1.1'), '1.1.1.1', 16127, { source: PEER_SOURCE.RANDOM });
       expect(crossings).to.deep.equal([]);
       expect(atZero.isAboveThreshold()).to.equal(true);
+    });
+  });
+
+  describe('peers gate', () => {
+    // appSyncPeerThreshold 12 up, appSyncDegradedThreshold 4 down.
+    const UP = config.fluxapps.appSyncPeerThreshold;
+    const DOWN = config.fluxapps.appSyncDegradedThreshold;
+    const ipOf = (n) => `10.0.${Math.floor(n / 250)}.${(n % 250) + 1}`;
+    const addPeers = (from, to) => {
+      for (let n = from; n < to; n += 1) manager.add(createMockWs(ipOf(n)), ipOf(n), '16127', { source: PEER_SOURCE.RANDOM });
+    };
+    const removePeers = (from, to) => {
+      for (let n = from; n < to; n += 1) manager.remove(`${ipOf(n)}:16127`, 1006);
+    };
+
+    it('opens once the peers held reach the threshold, and closes only below the degraded level', () => {
+      const seen = [];
+      manager.peers.onChange((open) => seen.push(open));
+      expect(manager.peers.ready).to.equal(false);
+
+      addPeers(0, UP - 1);
+      expect(manager.peers.ready, 'below the threshold').to.equal(false);
+      addPeers(UP - 1, UP);
+      expect(manager.peers.ready, 'at the threshold').to.equal(true);
+      removePeers(DOWN, UP);
+      expect(manager.peers.ready, 'at the degraded level').to.equal(true);
+      removePeers(DOWN - 1, DOWN);
+      expect(manager.peers.ready, 'below the degraded level').to.equal(false);
+      addPeers(DOWN - 1, UP - 1);
+      expect(manager.peers.ready, 'back, below the threshold').to.equal(false);
+      addPeers(UP - 1, UP);
+
+      expect(manager.peers.ready).to.equal(true);
+      expect(seen).to.deep.equal([true, false, true]);
+    });
+
+    it('closes when every connection is dropped', () => {
+      addPeers(0, UP);
+      manager.dropAllConnections();
+      expect(manager.peers.ready).to.equal(false);
+    });
+
+    it('holds the network from the degraded level, whatever the peers gate', () => {
+      const seen = [];
+      manager.network.onChange((open) => seen.push(open));
+      expect(manager.network.ready).to.equal(false);
+
+      addPeers(0, DOWN - 1);
+      expect(manager.network.ready, 'below the degraded level').to.equal(false);
+      addPeers(DOWN - 1, DOWN);
+      expect(manager.network.ready, 'at the degraded level').to.equal(true);
+      expect(manager.peers.ready, 'the peers gate, below its threshold').to.equal(false);
+      addPeers(DOWN, UP);
+      removePeers(DOWN - 1, UP);
+      expect(manager.network.ready, 'below the degraded level again').to.equal(false);
+      addPeers(DOWN - 1, DOWN);
+
+      expect(manager.network.ready).to.equal(true);
+      expect(manager.peers.ready, 'the peers gate, below its threshold since it fell').to.equal(false);
+      expect(seen).to.deep.equal([true, false, true]);
+    });
+
+    it('has not lost the network through the grace holding fewer peers than sync needs, and has below the degraded level', async () => {
+      const GRACE_MS = 420000;
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const listedHere = new AsyncGate(null, { open: true });
+        manager.network.setGrace(GRACE_MS, { whileOpen: [listedHere] });
+        addPeers(0, DOWN * 2);
+        await clock.tickAsync(2 * GRACE_MS);
+
+        expect(manager.peers.ready, 'fixture: too few peers to sync from').to.equal(false);
+        expect(manager.network.lossConfirmed, `the network lost holding ${DOWN * 2} peers`).to.equal(false);
+
+        removePeers(DOWN - 1, DOWN * 2);
+        await clock.tickAsync(2 * GRACE_MS);
+
+        expect(manager.network.lossConfirmed, 'the network lost below the degraded level').to.equal(true);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('loses the network when every connection is dropped', () => {
+      addPeers(0, UP);
+      manager.dropAllConnections();
+      expect(manager.network.ready).to.equal(false);
+    });
+
+    describe('a peer reconnecting through a link handshake', () => {
+      let settle;
+      // One above the degraded level, so another peer leaving mid-handshake leaves
+      // the node exactly at it only while the reconnect counts.
+      beforeEach(() => {
+        addPeers(0, UP);
+        removePeers(DOWN + 1, UP);
+        expect(manager.peers.ready, 'fixture: held above the degraded level').to.equal(true);
+        manager.linkHandshake = () => new Promise((resolve) => { settle = resolve; });
+      });
+      const reconnectAndLoseAnother = () => {
+        const ws = createMockWs(ipOf(0));
+        manager.add(ws, ipOf(0), '16127', { source: PEER_SOURCE.RANDOM });
+        removePeers(DOWN, DOWN + 1);
+        return ws;
+      };
+
+      it('stays held while its handshake runs, and once it joins', async () => {
+        const below = sinon.spy();
+        manager.on('peersBelowThreshold', below);
+
+        reconnectAndLoseAnother();
+        expect(manager.peers.ready, 'handshaking').to.equal(true);
+        settle();
+        await new Promise(setImmediate);
+
+        expect(manager.peers.ready).to.equal(true);
+        sinon.assert.notCalled(below);
+      });
+
+      it('is gone when its connection closes before the handshake settles', () => {
+        const below = sinon.spy();
+        manager.on('peersBelowThreshold', below);
+
+        const ws = reconnectAndLoseAnother();
+        expect(manager.peers.ready, 'handshaking').to.equal(true);
+        ws.onclose({ code: 1006 });
+
+        expect(manager.peers.ready).to.equal(false);
+        sinon.assert.calledOnce(below);
+      });
     });
   });
 

@@ -18,6 +18,18 @@ const HELD_COMMANDS = [
   'createIndexes', 'listIndexes', 'dropIndexes', 'drop', 'listCollections',
 ];
 
+/**
+ * The name of the command an operation runs. currentOp truncates a command larger
+ * than 1000 bytes to a `$truncated` string, which still starts with the name.
+ * @param {object} op A currentOp entry.
+ * @returns {string|null}
+ */
+function commandName(op) {
+  if (!op.command) return null;
+  if (typeof op.command.$truncated === 'string') return op.command.$truncated.match(/^\{ (\w+):/)?.[1] ?? null;
+  return Object.keys(op.command)[0] ?? null;
+}
+
 async function withAdmin(work) {
   const client = await MongoClient.connect(`mongodb://${getSubnetConfig().mongo}:27017`, { directConnection: true });
   try {
@@ -50,7 +62,7 @@ export async function releaseCommands() {
     while (!released) {
       // eslint-disable-next-line no-await-in-loop
       const { inprog } = await admin.command({ currentOp: 1, active: true });
-      const held = inprog.filter((op) => op.command && HELD_COMMANDS.some((name) => name in op.command));
+      const held = inprog.filter((op) => HELD_COMMANDS.includes(commandName(op)));
       for (const op of held) heldFrom.set(op.opid, (op.client ?? '').replace(/:\d+$/, ''));
       // eslint-disable-next-line no-await-in-loop
       await Promise.all(held.map((op) => admin.command({ killOp: 1, op: op.opid }).catch(() => {})));
