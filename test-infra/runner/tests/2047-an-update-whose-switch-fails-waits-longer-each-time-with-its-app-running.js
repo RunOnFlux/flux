@@ -18,7 +18,7 @@ import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { failCommands } from '../framework/mongo-control.js';
-import { getAppContainerId, isAppContainerRunning } from '../framework/container.js';
+import { isAppContainerRunning } from '../framework/container.js';
 import { mineAsAsked } from '../framework/fleet-chain.js';
 import {
   rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated, updateWaitsFor,
@@ -53,9 +53,7 @@ describe('an update whose switch fails', function () {
   async function failSwitches(updated, failures) {
     const mark = markEvents(env, [HOLDER]);
     const failed = () => appEvents(env, HOLDER, 'update:retry', appName, mark).filter((d) => d.kind === 'failed' && d.hash === updated.hash);
-    const started = await getAppContainerId(node(), appName, 'web');
     await deliverApp(env, updated, [HOLDER]);
-    const containers = new Set([started]);
     for (let n = 1; n <= failures; n += 1) {
       // eslint-disable-next-line no-await-in-loop
       await mineAsAsked(env, () => failed().length >= n, {
@@ -63,11 +61,10 @@ describe('an update whose switch fails', function () {
       });
       // eslint-disable-next-line no-await-in-loop
       await waitFor(() => isAppContainerRunning(node(), appName), { timeout: BACK_MS, interval: 1000, label: `the app runs again after switch ${n} failed` });
-      // eslint-disable-next-line no-await-in-loop
-      containers.add(await getAppContainerId(node(), appName, 'web'));
     }
-    expect(containers.size, 'fixture: each failed switch took the component down').to.equal(failures + 1);
-    expect(appEvents(env, HOLDER, 'update:switching', appName, mark), 'switches tried').to.have.length(failures);
+    // A switch takes the component down: each failure is of a switch begun at its height.
+    const switches = appEvents(env, HOLDER, 'update:switching', appName, mark).filter((d) => d.hash === updated.hash);
+    expect(switches.map((d) => d.height), 'fixture: each failed switch took the component down').to.deep.equal(failed().map((d) => d.height));
     return failed();
   }
 

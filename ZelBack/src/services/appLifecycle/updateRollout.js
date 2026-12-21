@@ -457,7 +457,7 @@ async function prepare(appName, update) {
   const retry = outcome.kind === 'declined' ? update : { ...update, attempts: 0 };
   retryLater(appName, retry, height);
   fluxEventBus.publish('update:retry', {
-    name: appName, hash: update.hash, kind: outcome.kind, retryAt: updates.get(appName).retryAt,
+    name: appName, hash: update.hash, kind: outcome.kind, height, retryAt: updates.get(appName).retryAt,
   });
 }
 

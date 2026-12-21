@@ -92,29 +92,37 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
       appName, holders: HOLDERS, compose: [rolloutComponent(appName, 'v1')], tags: ['v1', 'v2'],
     });
     await refuseRegistry(CUT, '-I');
-    const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
-    const mark = markEvents(env, ALL);
-    await deliverApp(env, updated, HOLDERS);
+    let refused = true;
+    try {
+      const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0] = rolloutComponent(appName, 'v2'); });
+      const mark = markEvents(env, ALL);
+      await deliverApp(env, updated, HOLDERS);
 
-    expectNeverAllDown(await untilUpdated(env, {
-      appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: others,
-    }));
-    // asked at once, then 1 and 2 blocks later
-    await driveFleetUntil(env, async () => appEvents(env, CUT, 'update:retry', appName, mark).filter((d) => d.kind === 'declined').length >= 3, {
-      blocks: 8, label: 'the cut holder declines the update three times',
-    });
-    expect(await installedHash(CUT, appName), 'the cut holder left the version it runs').to.equal(app.hash);
-    expect(await isAppContainerRunning(client(CUT).container, appName), 'the cut holder stopped running the app').to.equal(true);
-    const retries = appEvents(env, CUT, 'update:retry', appName, mark).map((d) => d.retryAt);
-    expect(retries.slice(1).map((at, i) => at - retries[i]), 'the gaps between its attempts').to.deep.equal([2, 4, 8, 16, 32].slice(0, retries.length - 1));
+      expectNeverAllDown(await untilUpdated(env, {
+        appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: others,
+      }));
+      // asked at once, then 1 and 2 blocks later
+      await driveFleetUntil(env, async () => appEvents(env, CUT, 'update:retry', appName, mark).filter((d) => d.kind === 'declined').length >= 3, {
+        blocks: 8, label: 'the cut holder declines the update three times',
+      });
+      expect(await installedHash(CUT, appName), 'the cut holder left the version it runs').to.equal(app.hash);
+      expect(await isAppContainerRunning(client(CUT).container, appName), 'the cut holder stopped running the app').to.equal(true);
+      // Each decline waits twice the one before; an attempt the app was busy for is asked again
+      // at the next block and is no decline.
+      const waits = appEvents(env, CUT, 'update:retry', appName, mark).filter((d) => d.kind === 'declined').map((d) => d.retryAt - d.height);
+      expect(waits, 'the blocks each decline waits').to.deep.equal([1, 2, 4, 8, 16, 32].slice(0, waits.length));
 
-    await refuseRegistry(CUT, '-D');
-    await untilUpdated(env, {
-      appName, holders: HOLDERS, hash: updated.hash, withinMs: AFTER_RETRY_MS, nodes: [CUT],
-    });
-    const ready = appEvents(env, CUT, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
-    const switched = appEvents(env, CUT, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
-    expectOwnSlot(ready, switched, 'the holder that could pull again');
+      await refuseRegistry(CUT, '-D');
+      refused = false;
+      await untilUpdated(env, {
+        appName, holders: HOLDERS, hash: updated.hash, withinMs: AFTER_RETRY_MS, nodes: [CUT],
+      });
+      const ready = appEvents(env, CUT, 'update:ready', appName, mark).find((d) => d.hash === updated.hash);
+      const switched = appEvents(env, CUT, 'update:switching', appName, mark).find((d) => d.hash === updated.hash);
+      expectOwnSlot(ready, switched, 'the holder that could pull again');
+    } finally {
+      if (refused) await refuseRegistry(CUT, '-D');
+    }
   });
 
   it('switches a holder that learns of the update late in its group\'s first slot after it', async function () {
