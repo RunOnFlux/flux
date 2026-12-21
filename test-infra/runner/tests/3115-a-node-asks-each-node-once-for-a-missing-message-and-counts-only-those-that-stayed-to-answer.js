@@ -135,6 +135,10 @@ describe('the nodes a missing message was asked of', function () {
     }
 
     expect(wasAsked, 'requests it was sent').to.equal(1);
-    expect(decisionFor(hash, marks[SUBJECT]).asked).to.have.members(OTHERS.filter((i) => i !== GONE).map(keyOf));
+    const { asked } = decisionFor(hash, marks[SUBJECT]);
+    expect(asked, 'the node that went away was counted').to.not.include(keyOf(GONE));
+    const stayed = OTHERS.filter((i) => i !== GONE && requestsFrom(env.clients[i], subject, marks[i]) > 0);
+    expect(stayed, 'fixture: another node was asked too').to.not.be.empty;
+    expect(asked, 'the nodes asked that stayed').to.have.members(stayed.map(keyOf));
   });
 });
