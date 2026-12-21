@@ -13,7 +13,9 @@
  * and 1), with a marker written into its volume on node 1 and synced to node 2. The update pins it
  * to node 3 and 4's collaterals. Syncthing between the named nodes and the old holders is cut
  * until the last old holder has refused to leave for want of a full copy elsewhere, so that
- * refusal is what keeps the data.
+ * refusal is what keeps the data. It is then held once its removal is decided and before it
+ * starts, and a named node's copy is read while the last old one still stands. The node that takes
+ * the gap the last old holder leaves is the other named node, whose copy is not yet complete.
  *
  * The second half pins it to a collateral no node holds: the first old holder leaves, and the other
  * keeps the app, which nowhere else can take.
@@ -43,6 +45,8 @@ const SYNCTHING_PORT = 16127 + 2;
 const OLD = [0, 1];
 const NAMED = [2, 3];
 const MARKER = 'repin-marker';
+// A hand-back decided and let through by its safety gate, its removal not started.
+const BEFORE_REMOVAL = 'giveUp:beforeRemoval';
 // Placing the app on a named node and syncing its volume, after the first old holder has left.
 const REFILL_MS = 600000;
 
@@ -133,6 +137,7 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
 
   afterTeardown(async function () {
     if (cut) await cutSync(false).catch(() => {});
+    await Promise.all((env?.clients ?? []).map((c) => c.releaseAllCheckpoints().catch(() => {})));
     await startTicker().catch(() => {});
     await env?.teardown();
   });
@@ -170,25 +175,29 @@ describe('2053: an app pinned elsewhere is handed back one holder at a time', fu
       timeoutMs: REFILL_MS + waitMs, label: 'the last old holder refuses to leave while no named node holds the data',
     });
     expect(await installedInstanceIndices(env, appName), 'the last old holder still holds it').to.include(last);
+    await client(last).holdCheckpoint(BEFORE_REMOVAL, appName);
     await cutSync(false);
 
-    // The named node syncs the volume from the old holder still there, which leaves once it has.
-    let named = null;
-    let namedHeldDataWhileLastHeld = false;
-    await driveUntil(env.clients, async () => {
-      const holders = await installedInstanceIndices(env, appName);
-      named = NAMED.find((i) => holders.includes(i)) ?? null;
-      if (named !== null && holders.includes(last)
-        && (await readPath(client(named), `${folderVolumeRoot(folder)}/${MARKER}`)) === text) {
-        namedHeldDataWhileLastHeld = true;
-      }
-      return !holders.includes(last);
-    }, { timeoutMs: 2 * REFILL_MS + waitMs, label: 'the last old holder hands the app back' });
+    // A named node syncs the volume from the old holder still there, which leaves once it has.
+    await driveUntil(env.clients, async () => client(last).getEventBuffer().some((e) => e.id > afterFirst[last]
+      && e.event === 'checkpoint:held' && e.data?.name === BEFORE_REMOVAL && e.data?.key === appName), {
+      timeoutMs: 2 * REFILL_MS + waitMs, label: 'the last old holder decides to hand the app back',
+    });
+    const holders = await installedInstanceIndices(env, appName);
+    expect(holders, 'the last old holder still holds it').to.include(last);
+    const complete = await Promise.all(NAMED.map(async (i) => holders.includes(i)
+      && await isFolderSynced(client(i), folder)
+      && (await readPath(client(i), `${folderVolumeRoot(folder)}/${MARKER}`)) === text));
+    const keeper = NAMED.find((i, at) => complete[at]) ?? null;
+    expect(keeper, 'a named node holds the volume\'s data in full before the last old copy leaves').to.not.equal(null);
 
-    expect(named, 'a named node took the app').to.not.equal(null);
-    expect(namedHeldDataWhileLastHeld, 'a named node held the volume\'s data before the last old copy left').to.equal(true);
-    expect(await isFolderSynced(client(named), folder), 'the named node\'s copy is complete').to.equal(true);
-    expect(await readPath(client(named), `${folderVolumeRoot(folder)}/${MARKER}`)).to.equal(text);
+    await client(last).releaseCheckpoint(BEFORE_REMOVAL, appName);
+    await driveUntil(env.clients, async () => !(await installedInstanceIndices(env, appName)).includes(last), {
+      timeoutMs: waitMs, label: 'the last old holder hands the app back',
+    });
+    expect(await installedInstanceIndices(env, appName), 'the named node keeps the app').to.include(keeper);
+    expect(await isFolderSynced(client(keeper), folder), 'the named node\'s copy is complete').to.equal(true);
+    expect(await readPath(client(keeper), `${folderVolumeRoot(folder)}/${MARKER}`)).to.equal(text);
   });
 
   it('keeps the app on the last old holder while no node the pin names can take it', async function () {
