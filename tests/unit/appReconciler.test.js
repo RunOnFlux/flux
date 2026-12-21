@@ -861,6 +861,8 @@ describe('appReconciler tests', () => {
       });
 
       it('is not recreated while a backup holds the app, and is once the backup ends', async () => {
+        stubs.globalState.waitForBootContainerStateSettled = async () => {};
+        await appReconciler.start();
         const token = operationRegistry.acquire('App', 'backup', 'test');
         await appReconciler.reconcile('www_App');
         expect(stubs.containerHealthMonitor.recreateMissingContainers.called, 'recreated under the backup').to.be.false;
@@ -1324,6 +1326,8 @@ describe('appReconciler tests', () => {
 
     it('passes a component again once the operation holding its app ends', async () => {
       stubs.globalState.bootContainerStateSettled = true;
+      stubs.globalState.waitForBootContainerStateSettled = async () => {};
+      await appReconciler.start();
       const token = operationRegistry.acquire('App', 'install', 'test');
       await appReconciler.reconcile('www_App');
       expect(stubs.dockerService.appDockerStart.called).to.be.false;
