@@ -849,6 +849,11 @@ class FluxPeerManager extends EventEmitter {
     return this.#ephemeralInbound.size;
   }
 
+  /** The temporary connections other nodes hold open to this one. */
+  * ephemeralInboundValues() {
+    yield* this.#ephemeralInbound.keys();
+  }
+
   /**
    * The temporary connections whose opener has not yet proven itself.
    * @returns {number}
@@ -2357,6 +2362,8 @@ fluxEventBus.snapshot('peers', () => {
     self: peerManager.getOwnSocketAddress(),
     outbound: [...peerManager.outboundValues(), ...handshaking.filter((p) => p.direction === DIRECTION.OUTBOUND)].map(describe),
     inbound: [...peerManager.inboundValues(), ...handshaking.filter((p) => p.direction === DIRECTION.INBOUND)].map(describe),
+    // Temporary connections other nodes opened to ask this one, held apart from both.
+    temporaryInbound: [...peerManager.ephemeralInboundValues()].map(describe),
   };
 });
 
