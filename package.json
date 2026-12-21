@@ -111,7 +111,7 @@
     "openpgp": "~6.3.3",
     "path-to-regexp": "~9.0.1",
     "proxy-addr": "~2.0.7",
-    "raw-body": "~2.5.3",
+    "raw-body": "~4.0.0",
     "secp256k1": "~5.0.1",
     "socket.io": "~4.8.1",
     "tar": "~8.1.9",

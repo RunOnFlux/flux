@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const contentType = require('content-type');
-const getRawBody = require('raw-body');
+const { getRawBody } = require('raw-body');
 const messageHelper = require('../messageHelper');
 const { MAX_FORM_FIELDS, formFields } = require('./formFields');
 
