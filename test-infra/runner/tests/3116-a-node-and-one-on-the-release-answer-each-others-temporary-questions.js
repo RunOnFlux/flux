@@ -7,13 +7,14 @@
  *
  * Eight nodes: each dials the three after it and is dialled by the three before, so each holds a
  * connection to every node but the one opposite, and that one is all its temporary round has to
- * ask (hashSyncMaxRounds 0: that round alone). NEW and OLD are opposite each other. No discovery
- * pass, and no link dialled past the ring's, changes that.
+ * ask (hashSyncMaxRounds 0: that round alone). NEW and OLD are opposite each other. No link is
+ * dialled past the ring's (admissionLinkTarget 0).
  *
  * NEW never receives the message: it is withheld from it, and its payment block asks nobody
  * (ASK_NO_PEER). The release cannot be made to withhold one, so OLD is cut off from the fleet
  * while the message gossips and is paid, as a node offline then would be; no node holds an
- * unpromoted copy when it is joined again, so only its hash sync can bring it.
+ * unpromoted copy when it is joined again, so only its hash sync can bring it. Its own discovery
+ * brings its peers back, as an offline node's does.
  */
 import { fileURLToPath } from 'node:url';
 import { describe, it, before } from 'mocha';
@@ -33,7 +34,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 const { tag: BASE_TAG } = upgradeBase(fileURLToPath(import.meta.url));
 const OLD = 2;
 const NEW = 6;
-// Dials none of OLD and NEW's opposites it needs: its outbound floor is whole with OLD cut off.
+// Dials the three after it, OLD not among them: its outbound floor is whole with OLD cut off.
 const REGISTRAR = 4;
 const NODES = 8;
 
@@ -55,7 +56,7 @@ describe('a node on this tree and one on the release', function () {
       nodeImageTags: { [OLD]: BASE_TAG },
       tickerAutostart: false,
       nodeConfigOverrides: { [NEW]: ASK_NO_PEER },
-      configOverrides: { fluxapps: { discoveryRetryMs: 24 * 60 * 60 * 1000, admissionLinkTarget: 0, hashSyncMaxRounds: 0 } },
+      configOverrides: { fluxapps: { admissionLinkTarget: 0, hashSyncMaxRounds: 0 } },
     });
     await bootAndPeer(env);
     await stopTicker();
