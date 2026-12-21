@@ -1267,10 +1267,14 @@ class FluxPeerManager extends EventEmitter {
   // --- Liveness ---
 
   /**
-   * Ping all connected peers.
+   * Ping every connected peer and every temporary connection another node holds
+   * open to this one: one that stops answering is closed, as a peer is.
    */
   pingAll() {
     for (const peer of this.#peers.values()) {
+      peer.ping();
+    }
+    for (const peer of this.#ephemeralInbound.keys()) {
       peer.ping();
     }
   }

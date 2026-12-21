@@ -4531,6 +4531,24 @@ describe('FluxPeerManager tests', () => {
         sockets.slice(1).forEach((ws) => sinon.assert.notCalled(ws.close));
       });
 
+      it('closes one that stops answering pings, as a peer is', async () => {
+        const ws = await openFrom('8.8.8.8');
+        for (let i = 0; i <= config.peers.wsMaxMissedPongs; i += 1) manager.pingAll();
+
+        sinon.assert.calledOnce(ws.terminate);
+      });
+
+      it('keeps one that answers its pings', async () => {
+        const ws = await openFrom('8.8.8.8');
+        for (let i = 0; i <= config.peers.wsMaxMissedPongs; i += 1) {
+          manager.pingAll();
+          ws.emit('pong');
+        }
+
+        sinon.assert.callCount(ws.ping, config.peers.wsMaxMissedPongs + 1);
+        sinon.assert.notCalled(ws.terminate);
+      });
+
       it('stops holding one that closes', async () => {
         const ws = await openFrom('7.7.7.7');
         ws.onclose({ code: CLOSE_CODES.EPHEMERAL_DONE });
