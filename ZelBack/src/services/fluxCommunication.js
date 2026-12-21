@@ -58,13 +58,14 @@ const {
 } = require('./utils/FluxPeerManager');
 const { NetworkStateManager } = require('./utils/networkStateManager');
 const {
-  arrivedAuthenticated, EPHEMERAL_HEADER, EPHEMERAL_PROOF_PURPOSE, EPHEMERAL_FRAME,
+  arrivedAuthenticated, EPHEMERAL_HEADER,
 } = require('./utils/FluxPeerSocket');
 const { NAK_REASON, buildSyncSignatureMessage, buildSyncSignatureMessageV2 } = require('./utils/peerCodec');
 const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
 const networkPath = require('./utils/networkPath');
-const { nodeSigner, signedRequestTo } = require('./utils/nodeSigner');
+const { nodeSigner } = require('./utils/nodeSigner');
+const ephemeralAdmission = require('./ephemeralAdmission');
 const { envelopeOf, signedBroadcast, signerName } = require('./utils/fluxBroadcastHelper');
 const { wellFormed } = require('./utils/broadcastShape');
 const globalState = require('./utils/globalState');
@@ -1664,9 +1665,6 @@ peerManager.handshakeFrameVerifier = verifyHandshakeFrame;
 peerManager.handshakeFrameDispatcher = (msg, peer) => handlerFor(msg.data.type)(msg, peer);
 // A connection between two Arcane nodes joins the peer set once this settles.
 peerManager.linkHandshake = (peer) => arcaneLink.startLink(peer);
-// A temporary connection is held once its opener proves it is a listed node: any
-// listed node may ask, and one signing in version 2 names this node as the one asked.
-peerManager.ephemeralProofVerifier = (proof) => fluxNetworkHelper.verifySignedFluxnodeMessage(proof, { addressed: proof.version === 2 });
 
 // Answers to a sync this node asked for, which is why they are ordered.
 register('fluxapptempsync', handleTempSyncResponse, ROUTE.ORDERED, INTENT.ANSWER);
@@ -2128,140 +2126,65 @@ async function initiateAndHandleConnection(connection, source = PEER_SOURCE.RAND
  * with the FluxPeerSocket once connected, or null on failure.
  *
  * It carries one question and never joins the peer set, at either end: it says
- * so in its upgrade, and the node it reaches holds it apart from its peers. A
- * node that claims ephemeralProof sends a challenge first, and this node answers
- * with its signature over it, as a listed node; the connection is answered with
- * once that node accepts the proof, and is given up on, as null, if it refuses
- * it or does not answer within the handshake timeout. A node that cannot sign
- * opens none to such a node. It offers no link: an Arcane node holds what
- * arrives on a connection offering one until the link settles, and this end
- * never opens it.
+ * so in its upgrade, with this node's proof that it is a listed one
+ * (ephemeralAdmission), and the node it reaches holds it apart from its peers or
+ * refuses the upgrade. A node that cannot sign sends no proof, which only a
+ * FluxOS that asks for none answers. It offers no link: an Arcane node holds
+ * what arrives on a connection offering one until the link settles, and this
+ * end never opens it.
  * @param {string} connection - IP or IP:port
  * @returns {Promise<FluxPeerSocket|null>}
  */
-function openEphemeralConnection(connection) {
-  return new Promise((resolve) => {
-    const ip = extractIp(connection);
-    const port = extractPort(connection);
-    try {
-      const key = `${ip}:${port}`;
-      if (peerManager.isPending(key)) {
-        log.info(`Ephemeral connection to ${key} skipped: pending`);
-        resolve(null);
-        return;
-      }
-      peerManager.markPending(key);
-      if (!myPort) {
-        peerManager.clearPending(key);
-        log.warn(`Ephemeral connection to ${key} skipped: myPort not set`);
-        resolve(null);
-        return;
-      }
-      const options = {
-        handshakeTimeout: config.fluxapps.wsHandshakeTimeoutMs ?? 10000,
-        maxPayload: config.fluxapps.peerFrameMaxBytes,
-        headers: {
-          'X-Flux-Capabilities': FLUX_CAPABILITIES.filter((capability) => capability !== arcaneLink.CAPABILITY).join(','),
-          'X-Flux-Version': FLUX_VERSION,
-          'X-Flux-Uptime': String(Math.floor(process.uptime())),
-          [EPHEMERAL_HEADER]: '1',
-        },
-      };
-      const offsetMs = fluxNetworkHelper.getLocalClockOffsetMs();
-      if (offsetMs !== null) {
-        options.headers['X-Flux-Clock-Offset'] = String(offsetMs);
-      }
-      const wsuri = `ws://${ip}:${port}/ws/flux/${myPort}`;
-      const websocket = new WebSocket(wsuri, options);
-      const meta = { ip, port };
-      let settled = false;
-      let proofDeadline = null;
-      const giveUp = (reason) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(proofDeadline);
-        peerManager.clearPending(key);
-        log.warn(`Ephemeral connection to ${key} given up: ${reason}`);
-        try { websocket.close(CLOSE_CODES.EPHEMERAL_DONE, reason); } catch (_e) { /* noop */ }
-        resolve(null);
-      };
-      const admit = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(proofDeadline);
-        const peer = peerManager.addEphemeral(websocket, meta.ip, meta.port, {
-          remoteCapabilities: meta.remoteCapabilities,
-          remoteClockOffsetMs: meta.remoteClockOffsetMs,
-        });
-        resolve(peer);
-      };
-
-      websocket.on('upgrade', (response) => {
-        if (response.headers['x-flux-capabilities']) {
-          meta.remoteCapabilities = response.headers['x-flux-capabilities'].split(',').map((s) => s.trim()).filter(Boolean);
-        }
-        const clockHeader = response.headers['x-flux-clock-offset'];
-        if (clockHeader !== undefined) {
-          meta.remoteClockOffsetMs = Number(clockHeader);
-        }
-      });
-
-      websocket.on('error', (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(proofDeadline);
-        peerManager.clearPending(key);
-        log.warn(`Ephemeral connection to ${key} failed: ${error.message}`);
-        resolve(null);
-      });
-
-      websocket.on('close', (code, reason) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(proofDeadline);
-        peerManager.clearPending(key);
-        log.warn(`Ephemeral connection to ${key} closed before it was held: ${code} ${reason}`);
-        resolve(null);
-      });
-
-      websocket.onopen = () => {
-        if (settled) return;
-        if (!meta.remoteCapabilities?.includes('ephemeralProof')) {
-          admit();
-          return;
-        }
-        proofDeadline = setTimeout(() => giveUp('no answer to its proof'), options.handshakeTimeout);
-        let answered = false;
-        websocket.onmessage = (evt) => {
-          let msg = null;
-          try { msg = JSON.parse(evt.data); } catch (_e) { msg = null; }
-          if (msg?.type === EPHEMERAL_FRAME.CHALLENGE && !answered && typeof msg.challenge === 'string') {
-            answered = true;
-            nodeSigner().then((signer) => (signer
-              ? signedRequestTo(signer, key, { purpose: EPHEMERAL_PROOF_PURPOSE, challenge: msg.challenge })
-              : null)).then((proof) => {
-              if (settled) return;
-              if (!proof) {
-                giveUp('this node cannot sign its proof');
-                return;
-              }
-              websocket.send(JSON.stringify({ type: EPHEMERAL_FRAME.PROOF, proof }));
-            }).catch((error) => giveUp(`its proof could not be signed: ${error.message}`));
-            return;
-          }
-          if (msg?.type === EPHEMERAL_FRAME.ACCEPTED && answered) {
-            admit();
-            return;
-          }
-          giveUp('it sent something other than its challenge and acceptance');
-        };
-      };
-    } catch (error) {
-      peerManager.clearPending(`${ip}:${port}`);
-      log.error(error);
-      resolve(null);
+async function openEphemeralConnection(connection) {
+  const ip = extractIp(connection);
+  const port = extractPort(connection);
+  const key = `${ip}:${port}`;
+  if (peerManager.isPending(key)) {
+    log.info(`Ephemeral connection to ${key} skipped: pending`);
+    return null;
+  }
+  if (!myPort) {
+    log.warn(`Ephemeral connection to ${key} skipped: myPort not set`);
+    return null;
+  }
+  peerManager.markPending(key);
+  try {
+    const proof = await ephemeralAdmission.proofFor(key);
+    const options = {
+      handshakeTimeout: config.fluxapps.wsHandshakeTimeoutMs ?? 10000,
+      maxPayload: config.fluxapps.peerFrameMaxBytes,
+      headers: {
+        'X-Flux-Capabilities': FLUX_CAPABILITIES.filter((capability) => capability !== arcaneLink.CAPABILITY).join(','),
+        'X-Flux-Version': FLUX_VERSION,
+        'X-Flux-Uptime': String(Math.floor(process.uptime())),
+        [EPHEMERAL_HEADER]: '1',
+        ...(proof && { [ephemeralAdmission.PROOF_HEADER]: proof }),
+      },
+    };
+    const offsetMs = fluxNetworkHelper.getLocalClockOffsetMs();
+    if (offsetMs !== null) {
+      options.headers['X-Flux-Clock-Offset'] = String(offsetMs);
     }
-  });
+    const websocket = new WebSocket(`ws://${ip}:${port}/ws/flux/${myPort}`, options);
+    const meta = {};
+    websocket.on('upgrade', (response) => {
+      if (response.headers['x-flux-capabilities']) {
+        meta.remoteCapabilities = response.headers['x-flux-capabilities'].split(',').map((s) => s.trim()).filter(Boolean);
+      }
+      const clockHeader = response.headers['x-flux-clock-offset'];
+      if (clockHeader !== undefined) {
+        meta.remoteClockOffsetMs = Number(clockHeader);
+      }
+    });
+    return await new Promise((resolve, reject) => {
+      websocket.on('error', reject);
+      websocket.onopen = () => resolve(peerManager.addEphemeral(websocket, ip, port, meta));
+    });
+  } catch (error) {
+    peerManager.clearPending(key);
+    log.warn(`Ephemeral connection to ${key} failed: ${error.message}`);
+    return null;
+  }
 }
 
 /**

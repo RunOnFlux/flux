@@ -1,4 +1,3 @@
-const crypto = require('node:crypto');
 const { EventEmitter } = require('events');
 const config = require('config');
 const log = require('../../lib/log');
@@ -6,7 +5,7 @@ const { callerAddress } = require('./apiSocket');
 const serviceHelper = require('../serviceHelper');
 const {
   FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES,
-  EPHEMERAL_HEADER, EPHEMERAL_PROOF_PURPOSE, EPHEMERAL_FRAME,
+  EPHEMERAL_HEADER,
 } = require('./FluxPeerSocket');
 const { DEFAULT_API_PORT, compareSocketAddresses } = require('./socketAddressUtils');
 const peerCodec = require('./peerCodec');
@@ -19,14 +18,6 @@ const HISTORY_BUFFER_SIZE = 1000;
 const PEER_EXCHANGE_MAX_PEERS = 60;
 const PEER_TOPOLOGY_MAX_REPORTERS = 100;
 const PEER_UPDATE_DEBOUNCE_MS = 2000;
-// The temporary connections one signing key holds open to this node at once. A
-// key signs for every node its operator runs, so each node it opens from has a
-// slot of its own, up to this many.
-const EPHEMERAL_PER_SIGNER = 4;
-// What a temporary connection may send before its opener has proven itself: its
-// question, at most 500 hashes, and little else.
-const PROOF_QUEUE_MAX_FRAMES = 4;
-const PROOF_QUEUE_MAX_BYTES = 64 * 1024;
 const allowedPortsSet = new Set(config.server.allowedPorts);
 
 function isValidPeerKey(key) {
@@ -69,12 +60,12 @@ class FluxPeerManager extends EventEmitter {
   /** @type {Map<string, FluxPeerSocket>} */
   #ephemeralPeers = new Map();
   // Temporary connections other nodes opened to this one, oldest first, each with
-  // the signer that proved it and the slot it holds.
-  /** @type {Map<FluxPeerSocket, {signer: string, slot: string}>} */
+  // the listed node that signed for it.
+  /** @type {Map<FluxPeerSocket, string>} */
   #ephemeralInbound = new Map();
-  // Temporary connections whose opener has not yet answered their challenge.
-  /** @type {Map<WebSocket, object>} */
-  #awaitingProof = new Map();
+  // The upgrade requests admitted as temporary connections, each with its signer.
+  /** @type {WeakMap<import('node:http').IncomingMessage, string>} */
+  #ephemeralSigners = new WeakMap();
   /** @type {Set<string>} */
   #inboundKeys = new Set();
   /** @type {Set<string>} */
@@ -649,10 +640,6 @@ class FluxPeerManager extends EventEmitter {
       for (const peer of [...this.#ephemeralInbound.keys()]) {
         this.#closeEphemeralInbound(peer, closeCode, reason);
       }
-      for (const ws of [...this.#awaitingProof.keys()]) {
-        this.#awaitingProof.delete(ws);
-        try { ws.close(closeCode, reason); } catch (_e) { /* noop */ }
-      }
     } finally {
       this.#deliberateTeardown = false;
     }
@@ -692,139 +679,51 @@ class FluxPeerManager extends EventEmitter {
   }
 
   /**
-   * A temporary connection another node opened to ask this one a question, held
-   * until its opener proves it is a listed node.
-   *
-   * The connection is sent a challenge, and nothing it sends is taken until its
-   * opener answers with a proof over that challenge, signed by a listed node's key
-   * (ephemeralProofVerifier). Its question waits meanwhile, up to
-   * PROOF_QUEUE_MAX_FRAMES frames or PROOF_QUEUE_MAX_BYTES bytes; more closes it.
-   * At most fluxapps.hashSyncEphemeralInboundMax wait at once. One that does not
-   * prove itself is closed with EPHEMERAL_UNPROVEN.
-   * @param {WebSocket} ws
-   * @param {string} ip
-   * @param {string} port
-   * @param {object} metadata What its upgrade said of its opener.
-   * @private
+   * An upgrade request admitted as a temporary connection (ephemeralAdmission): the
+   * connection it opens is held, and one with no such record is not.
+   * @param {import('node:http').IncomingMessage} request
+   * @param {string} signer The listed node that signed for it.
    */
-  #awaitProof(ws, ip, port, metadata) {
-    const max = config.fluxapps.hashSyncEphemeralInboundMax;
-    if (this.#awaitingProof.size >= max) {
-      ws.close(CLOSE_CODES.MAX_CONNECTIONS, `Max number of temporary connections awaiting proof ${max} reached`);
-      return;
-    }
-    const pending = {
-      ip, port: String(port), metadata, challenge: crypto.randomBytes(16).toString('hex'), queued: [], bytes: 0, proving: false,
-    };
-    this.#awaitingProof.set(ws, pending);
-    // eslint-disable-next-line no-param-reassign
-    ws.onmessage = (evt) => this.#takeBeforeProof(ws, pending, evt);
-    // eslint-disable-next-line no-param-reassign
-    ws.onclose = () => { this.#awaitingProof.delete(ws); };
-    // eslint-disable-next-line no-param-reassign
-    ws.onerror = () => {};
-    try {
-      ws.send(JSON.stringify({ type: EPHEMERAL_FRAME.CHALLENGE, challenge: pending.challenge }));
-    } catch (error) {
-      this.#awaitingProof.delete(ws);
-      log.warn(`Temporary connection from ${ip}:${port} could not be sent its challenge: ${error.message}`);
-    }
+  ephemeralAdmitted(request, signer) {
+    this.#ephemeralSigners.set(request, signer);
   }
 
   /**
-   * A frame on a temporary connection whose opener has not yet proven itself: the
-   * proof is judged, anything else waits for it.
-   * @param {WebSocket} ws
-   * @param {object} pending
-   * @param {{data: string|Buffer}} evt
+   * The temporary connection to close for one more of `signer`'s: the oldest of the
+   * signers that would hold the most. A signer holding many loses its own, and a
+   * newcomer is never refused for want of room.
+   * @param {string} signer
+   * @returns {FluxPeerSocket}
    * @private
    */
-  #takeBeforeProof(ws, pending, evt) {
-    const bytes = Buffer.isBuffer(evt.data) ? evt.data.length : Buffer.byteLength(String(evt.data), 'utf8');
-    if (!pending.proving && !Buffer.isBuffer(evt.data) && bytes <= PROOF_QUEUE_MAX_BYTES) {
-      let msg = null;
-      try { msg = JSON.parse(evt.data); } catch (_e) { msg = null; }
-      if (msg?.type === EPHEMERAL_FRAME.PROOF) {
-        // eslint-disable-next-line no-param-reassign
-        pending.proving = true;
-        this.#judgeProof(ws, pending, msg.proof).catch((error) => log.error(error));
-        return;
-      }
-    }
-    if (pending.queued.length >= PROOF_QUEUE_MAX_FRAMES || pending.bytes + bytes > PROOF_QUEUE_MAX_BYTES) {
-      this.#awaitingProof.delete(ws);
-      try { ws.close(CLOSE_CODES.INVALID_MSG_INBOUND, 'too much arrived before its proof'); } catch (_e) { /* noop */ }
-      return;
-    }
-    pending.queued.push(evt);
-    // eslint-disable-next-line no-param-reassign
-    pending.bytes += bytes;
+  #ephemeralToClose(signer) {
+    const held = new Map([[signer, 1]]);
+    this.#ephemeralInbound.forEach((of) => held.set(of, (held.get(of) ?? 0) + 1));
+    const most = Math.max(...[...this.#ephemeralInbound.values()].map((of) => held.get(of)));
+    return [...this.#ephemeralInbound].find(([, of]) => held.get(of) === most)[0];
   }
 
   /**
-   * Hold the connection if its proof is over its challenge and signed by a listed
-   * node, then take what it sent meanwhile; close it otherwise.
-   * @param {WebSocket} ws
-   * @param {object} pending
-   * @param {object} proof
-   * @returns {Promise<void>}
-   * @private
-   */
-  async #judgeProof(ws, pending, proof) {
-    let proven = false;
-    try {
-      proven = proof?.purpose === EPHEMERAL_PROOF_PURPOSE && proof.challenge === pending.challenge
-        && typeof this.ephemeralProofVerifier === 'function' && await this.ephemeralProofVerifier(proof) === true;
-    } catch (error) {
-      log.warn(`Temporary connection from ${pending.ip}:${pending.port}: its proof could not be checked: ${error.message}`);
-    }
-    if (this.#awaitingProof.get(ws) !== pending) return;
-    this.#awaitingProof.delete(ws);
-    if (!proven) {
-      fluxEventBus.count('peers:ephemeralProof', 'unproven');
-      try { ws.close(CLOSE_CODES.EPHEMERAL_UNPROVEN, 'unproven'); } catch (_e) { /* noop */ }
-      return;
-    }
-    fluxEventBus.count('peers:ephemeralProof', 'proven');
-    const byCollateral = proof.version === 2 && !proof.pubKey;
-    const signer = byCollateral ? `collateral:${proof.from}` : `key:${proof.pubKey}`;
-    const peer = this.#admitEphemeral(ws, pending, signer, byCollateral ? signer : `${signer}|${pending.ip}`);
-    try { ws.send(JSON.stringify({ type: EPHEMERAL_FRAME.ACCEPTED })); } catch (_e) { /* noop */ }
-    pending.queued.forEach((evt) => peer.ws.onmessage?.(evt));
-  }
-
-  /**
-   * Hold a temporary connection whose opener proved itself.
+   * Hold a temporary connection another node opened to ask this one a question.
    *
    * It is held apart from the peer set, as the asking node holds its end: it
    * joins no count, takes no part in a crossing or duplicate decision, and is
    * sent no peer exchange, so a peer connection to the same node opening beside
-   * it leaves it, and its question, standing. One is held per slot and per
-   * address, the newer replacing the older; a signer holds at most
-   * EPHEMERAL_PER_SIGNER, and all signers together at most
-   * fluxapps.hashSyncEphemeralInboundMax, the oldest closed to make room.
+   * it leaves it, and its question, standing. At most
+   * fluxapps.hashSyncEphemeralInboundMax are held (#ephemeralToClose).
    * @param {WebSocket} ws
-   * @param {object} pending
-   * @param {string} signer Who proved it: a collateral, or a key.
-   * @param {string} slot The collateral, or the key and the address it opened from.
-   * @returns {FluxPeerSocket}
+   * @param {string} ip
+   * @param {string} port
+   * @param {object} metadata What its upgrade said of its opener.
+   * @param {string} signer
    * @private
    */
-  #admitEphemeral(ws, pending, signer, slot) {
-    const { ip, port, metadata } = pending;
-    const key = `${ip}:${port}`;
+  #holdEphemeral(ws, ip, port, metadata, signer) {
     const max = config.fluxapps.hashSyncEphemeralInboundMax;
-    const held = () => [...this.#ephemeralInbound];
-    held().filter(([peer, at]) => at.slot === slot || peer.key === key)
-      .forEach(([peer]) => this.#closeEphemeralInbound(peer, CLOSE_CODES.DUPLICATE_PEER, 'replaced'));
-    const ofSigner = held().filter(([, at]) => at.signer === signer);
-    if (ofSigner.length >= EPHEMERAL_PER_SIGNER) {
-      this.#closeEphemeralInbound(ofSigner[0][0], CLOSE_CODES.MAX_CONNECTIONS, `Max number of temporary connections from one signer ${EPHEMERAL_PER_SIGNER} reached`);
-    }
     while (this.#ephemeralInbound.size >= max) {
-      this.#closeEphemeralInbound(this.#ephemeralInbound.keys().next().value, CLOSE_CODES.MAX_CONNECTIONS, `Max number of temporary connections ${max} reached`);
+      this.#closeEphemeralInbound(this.#ephemeralToClose(signer), CLOSE_CODES.MAX_CONNECTIONS, `Max number of temporary connections ${max} reached`);
     }
-    const peer = new FluxPeerSocket(ws, ip, port, this);
+    const peer = new FluxPeerSocket(ws, ip, String(port), this);
     peer.source = PEER_SOURCE.INBOUND;
     peer.ephemeral = true;
     if (Array.isArray(metadata.remoteCapabilities) && metadata.remoteCapabilities.length) {
@@ -836,9 +735,8 @@ class FluxPeerManager extends EventEmitter {
     if (typeof metadata.remoteVersion === 'string' && metadata.remoteVersion) {
       peer.remoteVersion = metadata.remoteVersion;
     }
-    this.#ephemeralInbound.set(peer, { signer, slot });
-    log.info(`Ephemeral connection from ${key} established`);
-    return peer;
+    this.#ephemeralInbound.set(peer, signer);
+    log.info(`Ephemeral connection from ${peer.key} established`);
   }
 
   /**
@@ -852,14 +750,6 @@ class FluxPeerManager extends EventEmitter {
   /** The temporary connections other nodes hold open to this one. */
   * ephemeralInboundValues() {
     yield* this.#ephemeralInbound.keys();
-  }
-
-  /**
-   * The temporary connections whose opener has not yet proven itself.
-   * @returns {number}
-   */
-  get ephemeralAwaitingProofCount() {
-    return this.#awaitingProof.size;
   }
 
   /**
@@ -1693,7 +1583,12 @@ class FluxPeerManager extends EventEmitter {
       }
 
       if (ephemeral) {
-        this.#awaitProof(ws, ipv4Peer, port, metadata);
+        const signer = this.#ephemeralSigners.get(req);
+        if (!signer) {
+          ws.close(CLOSE_CODES.EPHEMERAL_NOT_ADMITTED, 'temporary connection not admitted');
+          return;
+        }
+        this.#holdEphemeral(ws, ipv4Peer, port, metadata, signer);
         return;
       }
 
@@ -2308,7 +2203,6 @@ class FluxPeerManager extends EventEmitter {
     this.#peers.clear();
     this.#ephemeralPeers.clear();
     this.#ephemeralInbound.clear();
-    this.#awaitingProof.clear();
     this.#inboundKeys.clear();
     this.#outboundKeys.clear();
     this.#reconnectQueue.clear();

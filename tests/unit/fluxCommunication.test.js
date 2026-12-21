@@ -5,6 +5,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire');
 const config = require('config');
 const objectHash = require('object-hash');
+const http = require('node:http');
 const WebSocket = require('ws');
 const { expect } = require('chai');
 const { MongoNetworkTimeoutError, MongoServerError } = require('mongodb');
@@ -2645,85 +2646,85 @@ describe('fluxCommunication tests', () => {
       }
     });
 
-    describe('a temporary connection to a node that asks for proof', () => {
-      const CHALLENGE = 'c'.repeat(32);
-      const signingAs = (signer) => loadFluxCommunication({
-        './utils/nodeSigner': {
-          nodeSigner: async () => signer,
-          signedRequestTo: async (_signer, to, fields) => ({ ...fields, to, pubKey: 'operator', signature: 'signed' }),
-        },
+    describe('a temporary connection and its proof', () => {
+      const withProof = (proofFor) => loadFluxCommunication({
+        './ephemeralAdmission': { proofFor, PROOF_HEADER: 'x-flux-ephemeral-proof' },
       });
-      // A node that claims ephemeralProof, sends its challenge, and settles the proof with `onProof`.
-      const askingNode = (host, onProof) => {
-        const server = new WebSocket.Server({ host, port: 16127 });
-        server.on('headers', (headers) => headers.push('X-Flux-Capabilities: ephemeralProof'));
-        server.reached = 0;
-        server.on('connection', (ws) => {
-          server.reached += 1;
-          ws.send(JSON.stringify({ type: 'ephemeralChallenge', challenge: CHALLENGE }));
-          ws.on('message', (data) => onProof(ws, JSON.parse(data)));
+      // A node that answers the upgrade as `admit` says, and what it was sent.
+      const askingNode = async (host, admit) => {
+        const server = new WebSocket.Server({ noServer: true });
+        const httpServer = http.createServer();
+        const proofs = [];
+        httpServer.on('upgrade', (request, socket, head) => {
+          proofs.push(request.headers['x-flux-ephemeral-proof']);
+          if (admit(request)) server.handleUpgrade(request, socket, head, () => {});
+          else socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
         });
-        return server;
+        await new Promise((resolve) => { httpServer.listen(16127, host, resolve); });
+        const shut = () => {
+          server.clients.forEach((client) => client.terminate());
+          httpServer.closeAllConnections();
+          httpServer.close();
+        };
+        return { proofs, shut };
       };
-      const shut = (server) => { server.clients.forEach((client) => client.terminate()); server.close(); };
       // A node learns the port it serves on as it dials its first peer.
       const dialledAPeer = async (loaded) => {
         daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
         wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
         await loaded.mod.initiateAndHandleConnection('127.0.0.2');
       };
-
-      it('answers its challenge with this node\'s signature, and is held once accepted', async () => {
-        const loaded = signingAs({ sign: async () => 'signed' });
-        let received = null;
-        const server = askingNode('127.0.0.4', (ws, msg) => {
-          received = msg;
-          ws.send(JSON.stringify({ type: 'ephemeralAccepted' }));
-        });
+      const opened = async (proofFor, admit) => {
+        const loaded = withProof(proofFor);
+        const server = await askingNode('127.0.0.4', admit);
         try {
           await dialledAPeer(loaded);
           const peer = await loaded.mod.openEphemeralConnection('127.0.0.4:16127');
-
-          expect(peer, 'held').to.not.equal(null);
-          expect(received.type).to.equal('ephemeralProof');
-          expect(received.proof).to.include({ purpose: 'fluxnodeTemporaryQuestion', challenge: CHALLENGE, to: '127.0.0.4:16127' });
-          peer.close(4018, 'done');
+          return { peer, proofs: server.proofs, pending: peerManager.isPending('127.0.0.4:16127') };
         } finally {
-          shut(server);
+          server.shut();
           loaded.restore();
         }
+      };
+
+      it('carries its proof in the upgrade, and is held once the node reached takes it', async () => {
+        const proofFor = sinon.stub().resolves('the-proof');
+        const { peer, proofs, pending } = await opened(proofFor, () => true);
+
+        sinon.assert.calledOnceWithExactly(proofFor, '127.0.0.4:16127');
+        expect(proofs).to.deep.equal(['the-proof']);
+        expect(peer, 'held').to.not.equal(null);
+        expect(pending).to.equal(false);
       });
 
-      it('is given up on when its proof is refused', async () => {
-        const loaded = signingAs({ sign: async () => 'signed' });
-        let proven = false;
-        const server = askingNode('127.0.0.4', (ws, msg) => {
-          proven = msg.type === 'ephemeralProof';
-          ws.close(4022, 'unproven');
-        });
-        try {
-          await dialledAPeer(loaded);
-          expect(await loaded.mod.openEphemeralConnection('127.0.0.4:16127')).to.equal(null);
-          expect(proven, 'the node was sent a proof').to.equal(true);
-        } finally {
-          shut(server);
-          loaded.restore();
-        }
+      it('is none, and leaves the node free to be dialled again, when the upgrade is refused', async () => {
+        const { peer, proofs, pending } = await opened(async () => 'the-proof', () => false);
+
+        expect(proofs).to.have.length(1);
+        expect(peer).to.equal(null);
+        expect(pending).to.equal(false);
       });
 
-      it('is given up on, sending no proof, by a node that cannot sign', async () => {
-        const loaded = signingAs(null);
-        let received = null;
-        const server = askingNode('127.0.0.4', (ws, msg) => { received = msg; });
-        try {
-          await dialledAPeer(loaded);
-          expect(await loaded.mod.openEphemeralConnection('127.0.0.4:16127')).to.equal(null);
-          expect(server.reached, 'the node was reached').to.equal(1);
-          expect(received).to.equal(null);
-        } finally {
-          shut(server);
-          loaded.restore();
-        }
+      it('goes without a proof from a node that cannot sign, as a release that asks for none takes it', async () => {
+        const { peer, proofs } = await opened(async () => null, () => true);
+
+        expect(proofs).to.deep.equal([undefined]);
+        expect(peer).to.not.equal(null);
+      });
+
+      it('is none, and leaves the node free to be dialled again, when making its proof fails', async () => {
+        const { peer, proofs, pending } = await opened(async () => { throw new Error('no list'); }, () => true);
+
+        expect(proofs, 'dialled').to.deep.equal([]);
+        expect(peer).to.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('marks the node dialled as pending while it signs', async () => {
+        let whileSigning = null;
+        await opened(async (key) => { whileSigning = peerManager.isPending(key); return 'the-proof'; }, () => true);
+
+        expect(whileSigning).to.equal(true);
       });
     });
 

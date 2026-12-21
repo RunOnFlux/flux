@@ -4323,124 +4323,31 @@ describe('FluxPeerManager tests', () => {
 
   describe('temporary connections another node opens', () => {
     const ephemeralReq = (ip, headers = {}) => createMockReq(ip, { 'x-flux-ephemeral': '1', ...headers });
-    const turn = () => new Promise((resolve) => { setImmediate(resolve); });
     const sent = (ws) => ws.send.args.map(([frame]) => JSON.parse(frame));
-    const challengeOf = (ws) => sent(ws).find((frame) => frame.type === 'ephemeralChallenge').challenge;
-    const keyProof = (key, challenge) => ({
-      purpose: 'fluxnodeTemporaryQuestion', challenge, pubKey: key, signature: 'signed',
-    });
-    const collateralProof = (from, challenge) => ({
-      purpose: 'fluxnodeTemporaryQuestion', challenge, version: 2, from, cert: 'cert', to: 'this node', signature: 'signed',
-    });
-    const reach = (ip, { headers, port = '16127' } = {}) => {
+    // Admitted for `signer` (by default one of its own), then opened.
+    const openFrom = (ip, { signer = `key:${ip}`, headers, port = '16127' } = {}) => {
       const ws = createMockWs(ip);
-      manager.validateAndAddInbound(ws, port, ephemeralReq(ip, headers));
-      return ws;
-    };
-    const prove = async (ws, proofOf) => {
-      ws.onmessage({ data: JSON.stringify({ type: 'ephemeralProof', proof: proofOf(challengeOf(ws)) }) });
-      await turn();
-      await turn();
-    };
-    // Reached, and proven by `key` (by default a key of its own).
-    const openFrom = async (ip, { key = `key-${ip}`, headers, port } = {}) => {
-      const ws = reach(ip, { headers, port });
-      await prove(ws, (challenge) => keyProof(key, challenge));
+      const request = ephemeralReq(ip, headers);
+      manager.ephemeralAdmitted(request, signer);
+      manager.validateAndAddInbound(ws, port, request);
       return ws;
     };
     const closedWith = (ws, code) => ws.close.args.some(([closeCode]) => closeCode === code);
 
     beforeEach(() => {
       manager.numberOfFluxNodes = 10000;
-      manager.ephemeralProofVerifier = sinon.stub().resolves(true);
     });
 
-    describe('before its opener proves itself', () => {
-      it('is sent a challenge and holds nothing yet', () => {
-        const ws = reach('8.8.8.8');
+    it('holds none that was not admitted, whatever its header says', () => {
+      const ws = createMockWs('8.8.8.8');
+      manager.validateAndAddInbound(ws, '16127', ephemeralReq('8.8.8.8'));
 
-        expect(challengeOf(ws)).to.match(/^[0-9a-f]{32}$/);
-        expect(manager.ephemeralInboundCount).to.equal(0);
-        expect(manager.ephemeralAwaitingProofCount).to.equal(1);
-      });
-
-      it('takes no question before the proof, and answers it once proven', async () => {
-        const ws = reach('8.8.8.8');
-        ws.onmessage({ data: JSON.stringify({ data: { type: 'fluxapprequest' } }) });
-        await turn();
-        sinon.assert.notCalled(manager.messageDispatcher);
-
-        await prove(ws, (challenge) => keyProof('k', challenge));
-        await turn();
-
-        sinon.assert.calledOnce(manager.messageDispatcher);
-        expect(manager.messageDispatcher.firstCall.args[1].ws).to.equal(ws);
-        expect(sent(ws).map((frame) => frame.type)).to.deep.equal(['ephemeralChallenge', 'ephemeralAccepted']);
-      });
-
-      it('closes one that sends more than its question before the proof', () => {
-        const ws = reach('8.8.8.8');
-        for (let i = 0; i < 5; i += 1) ws.onmessage({ data: JSON.stringify({ i }) });
-
-        sinon.assert.calledWith(ws.close, CLOSE_CODES.INVALID_MSG_INBOUND);
-        expect(manager.ephemeralAwaitingProofCount).to.equal(0);
-      });
-
-      it('closes one that sends more bytes than a question before the proof', () => {
-        const ws = reach('8.8.8.8');
-        ws.onmessage({ data: Buffer.alloc(64 * 1024 + 1) });
-
-        sinon.assert.calledWith(ws.close, CLOSE_CODES.INVALID_MSG_INBOUND);
-      });
-
-      it('holds at most the limit waiting for proof', () => {
-        const max = config.fluxapps.hashSyncEphemeralInboundMax;
-        const waiting = Array.from({ length: max }, (_, i) => reach(`9.9.${i}.1`));
-        const over = reach('7.7.7.7');
-
-        waiting.forEach((ws) => sinon.assert.notCalled(ws.close));
-        sinon.assert.calledWith(over.close, CLOSE_CODES.MAX_CONNECTIONS);
-        expect(manager.ephemeralAwaitingProofCount).to.equal(max);
-      });
-
-      it('closes every one waiting when the node drops its peers', () => {
-        const ws = reach('8.8.8.8');
-        manager.disconnectAll();
-
-        sinon.assert.calledWith(ws.close, CLOSE_CODES.NODE_UNCONFIRMED);
-        expect(manager.ephemeralAwaitingProofCount).to.equal(0);
-      });
+      expect(closedWith(ws, CLOSE_CODES.EPHEMERAL_NOT_ADMITTED)).to.equal(true);
+      expect(manager.ephemeralInboundCount).to.equal(0);
+      expect(manager.has('8.8.8.8:16127'), 'held as a peer').to.equal(false);
     });
 
-    describe('a proof it refuses', () => {
-      const refused = async (proofOf) => {
-        const ws = reach('8.8.8.8');
-        await prove(ws, proofOf);
-        expect(closedWith(ws, CLOSE_CODES.EPHEMERAL_UNPROVEN), 'closed as unproven').to.equal(true);
-        expect(manager.ephemeralInboundCount).to.equal(0);
-        expect(manager.ephemeralAwaitingProofCount).to.equal(0);
-      };
-
-      it('over another challenge', async () => {
-        await refused(() => keyProof('k', 'a'.repeat(32)));
-      });
-
-      it('for another purpose', async () => {
-        await refused((challenge) => ({ ...keyProof('k', challenge), purpose: 'fluxnodeIdentity' }));
-      });
-
-      it('not signed by a listed node', async () => {
-        manager.ephemeralProofVerifier.resolves(false);
-        await refused((challenge) => keyProof('k', challenge));
-      });
-
-      it('that cannot be checked', async () => {
-        manager.ephemeralProofVerifier.rejects(new Error('list unreadable'));
-        await refused((challenge) => keyProof('k', challenge));
-      });
-    });
-
-    describe('once proven', () => {
+    describe('once admitted', () => {
       it('holds it apart from the peer set and sends it no peer exchange', async () => {
         const spy = sinon.spy();
         manager.on('peerThresholdReached', spy);
@@ -4449,7 +4356,7 @@ describe('FluxPeerManager tests', () => {
         expect(manager.ephemeralInboundCount).to.equal(1);
         expect(manager.has('8.8.8.8:16127')).to.equal(false);
         expect(manager.inboundCount).to.equal(0);
-        expect(sent(ws).map((frame) => frame.type)).to.deep.equal(['ephemeralChallenge', 'ephemeralAccepted']);
+        expect(sent(ws)).to.deep.equal([]);
         sinon.assert.notCalled(ws.close);
         expect(spy.called).to.equal(false);
       });
@@ -4490,45 +4397,47 @@ describe('FluxPeerManager tests', () => {
         sinon.assert.notCalled(ws.close);
       });
 
-      it('replaces the older one from the same address', async () => {
-        const older = await openFrom('8.8.8.8');
-        const newer = await openFrom('8.8.8.8');
-
-        sinon.assert.calledWith(older.close, CLOSE_CODES.DUPLICATE_PEER);
-        sinon.assert.notCalled(newer.close);
-        expect(manager.ephemeralInboundCount).to.equal(1);
-      });
-
-      it('holds one per address for a key that signs for many nodes, at most four', async () => {
-        const opened = [];
-        for (let i = 0; i < 5; i += 1) opened.push(await openFrom(`9.9.${i}.1`, { key: 'operator' })); // eslint-disable-line no-await-in-loop
-        const other = await openFrom('7.7.7.7', { key: 'another operator' });
-
-        sinon.assert.calledWith(opened[0].close, CLOSE_CODES.MAX_CONNECTIONS);
-        opened.slice(1).forEach((ws) => sinon.assert.notCalled(ws.close));
-        sinon.assert.notCalled(other.close);
-        expect(manager.ephemeralInboundCount).to.equal(5);
-      });
-
-      it('holds one per node for a node that signs with its collateral', async () => {
-        const older = reach('9.9.0.1');
-        await prove(older, (challenge) => collateralProof('txid:0', challenge));
-        const newer = reach('9.9.0.2');
-        await prove(newer, (challenge) => collateralProof('txid:0', challenge));
-
-        sinon.assert.calledWith(older.close, CLOSE_CODES.DUPLICATE_PEER);
-        sinon.assert.notCalled(newer.close);
-        expect(manager.ephemeralInboundCount).to.equal(1);
-      });
-
-      it('closes the oldest to make room past the limit', async () => {
+      describe('when it holds as many as it may', () => {
         const max = config.fluxapps.hashSyncEphemeralInboundMax;
-        const sockets = [];
-        for (let i = 0; i <= max; i += 1) sockets.push(await openFrom(`9.9.${i}.1`)); // eslint-disable-line no-await-in-loop
+        const closed = (sockets) => sockets.filter((ws) => closedWith(ws, CLOSE_CODES.MAX_CONNECTIONS));
 
-        expect(manager.ephemeralInboundCount).to.equal(max);
-        sinon.assert.calledWith(sockets[0].close, CLOSE_CODES.MAX_CONNECTIONS);
-        sockets.slice(1).forEach((ws) => sinon.assert.notCalled(ws.close));
+        it('closes the oldest when every one is another node\'s', () => {
+          const sockets = Array.from({ length: max + 1 }, (_, i) => openFrom(`9.9.${i}.1`));
+
+          expect(closed(sockets)).to.deep.equal([sockets[0]]);
+          expect(manager.ephemeralInboundCount).to.equal(max);
+        });
+
+        it('closes the oldest of the signer holding the most, older ones of others standing', () => {
+          const others = Array.from({ length: 4 }, (_, i) => openFrom(`9.9.${i}.1`));
+          const many = Array.from({ length: max - 4 }, (_, i) => openFrom(`7.7.${i}.1`, { signer: 'key:operator' }));
+          const newcomer = openFrom('8.8.8.8');
+
+          expect(closed([...others, ...many, newcomer])).to.deep.equal([many[0]]);
+        });
+
+        it('takes a signer\'s own oldest for one more of its own, however often it comes', () => {
+          const others = Array.from({ length: max - 1 }, (_, i) => openFrom(`9.9.${i}.1`));
+          const again = Array.from({ length: 3 * max }, () => openFrom('7.7.7.7', { signer: 'key:operator' }));
+
+          expect(closed(others)).to.deep.equal([]);
+          expect(closed(again)).to.deep.equal(again.slice(0, -1));
+        });
+
+        it('never refuses the newcomer', () => {
+          for (let i = 0; i < 3 * max; i += 1) {
+            const ws = openFrom(`9.9.${i}.1`, { signer: `key:${i % 5}` });
+            expect(closed([ws]), `newcomer ${i}`).to.deep.equal([]);
+          }
+          expect(manager.ephemeralInboundCount).to.equal(max);
+        });
+      });
+
+      it('holds several nodes behind one address, signing with one key, side by side', () => {
+        const sockets = ['16127', '16137', '16147'].map((port) => openFrom('8.8.8.8', { signer: 'key:operator', port }));
+
+        sockets.forEach((ws) => sinon.assert.notCalled(ws.close));
+        expect(manager.ephemeralInboundCount).to.equal(3);
       });
 
       it('closes one that stops answering pings, as a peer is', async () => {
