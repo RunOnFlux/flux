@@ -58,7 +58,7 @@ npm install
 npm run dev
 ```
 
-On first start `init.js` asks for the node's IP address and the operator's FluxID and writes `config/userconfig.js`. `npm run dev` restarts FluxOS on every change; `npm start` installs production dependencies and runs it as a node does.
+FluxOS reads the node's IP address, the operator's FluxID and its network from `config/userconfig.js`; copy `sampleUserConfig.js` there and fill it in before the first start. `npm run dev` restarts FluxOS on every change; `npm start` installs production dependencies and runs it as a node does.
 
 Pull requests go to `development`; [RELEASING.md](RELEASING.md) describes how a release reaches `master`.
 

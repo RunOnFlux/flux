@@ -14,7 +14,7 @@ set -euo pipefail
 REF=${1:?usage: FLUX_E2E_TAG=<tag> $0 <git ref>}
 : "${FLUX_E2E_TAG:?FLUX_E2E_TAG names the tag to build under}"
 CLONE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PRODUCT=(ZelBack helpers lib app.js apiServer.js init.js package.json)
+PRODUCT=(ZelBack helpers lib app.js apiServer.js package.json)
 
 git -C "$CLONE" rev-parse --verify --quiet "$REF^{commit}" >/dev/null || { echo "build-release-image: $REF is not in this clone" >&2; exit 2; }
 
