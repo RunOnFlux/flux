@@ -18,12 +18,10 @@ import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { failCommands } from '../framework/mongo-control.js';
-import { isAppContainerRunning } from '../framework/container.js';
 import { mineAsAsked } from '../framework/fleet-chain.js';
 import {
   rolloutComponent, installForRollout, markEvents, appEvents, installedHash, untilUpdated, updateWaitsFor,
 } from '../framework/update-rollout.js';
-import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 
 const HOLDER = 1;
@@ -34,7 +32,6 @@ describe('an update whose switch fails', function () {
   let env;
   dumpLogsOnFailure(() => env);
   const appName = `e2eswitchfails${Date.now()}`;
-  const node = () => env.clients[HOLDER].container;
   let app;
   let release;
 
@@ -51,21 +48,33 @@ describe('an update whose switch fails', function () {
   // Delivers an update and takes it through `failures` failed switches, the app back up after
   // each before another block is mined.
   async function failSwitches(updated, failures) {
+    const client = env.clients[HOLDER];
     const mark = markEvents(env, [HOLDER]);
-    const failed = () => appEvents(env, HOLDER, 'update:retry', appName, mark).filter((d) => d.kind === 'failed' && d.hash === updated.hash);
+    const ofUpdate = (name) => (e) => e.id > mark[HOLDER] && e.event === name
+      && e.data?.name === appName && e.data?.hash === updated.hash;
+    const failed = () => client.getEventBuffer().filter((e) => ofUpdate('update:retry')(e) && e.data.kind === 'failed');
+    const switches = () => client.getEventBuffer().filter(ofUpdate('update:switching'));
     await deliverApp(env, updated, [HOLDER]);
     for (let n = 1; n <= failures; n += 1) {
       // eslint-disable-next-line no-await-in-loop
       await mineAsAsked(env, () => failed().length >= n, {
         waitingFor: () => updateWaitsFor(env, HOLDER, appName, mark), label: `switch ${n} fails`,
       });
+      // The reconciler puts the app back once the switch lets it go, which can be before the
+      // switch publishes its failure, and never before the switch begins.
       // eslint-disable-next-line no-await-in-loop
-      await waitFor(() => isAppContainerRunning(node(), appName), { timeout: BACK_MS, interval: 1000, label: `the app runs again after switch ${n} failed` });
+      await client.waitForEvent('reconciler:actuated', (d) => d.identifier === `web_${appName}` && d.action === 'started', BACK_MS,
+        { afterId: switches()[n - 1].id });
     }
-    // A switch takes the component down: each failure is of a switch begun at its height.
-    const switches = appEvents(env, HOLDER, 'update:switching', appName, mark).filter((d) => d.hash === updated.hash);
-    expect(switches.map((d) => d.height), 'fixture: each failed switch took the component down').to.deep.equal(failed().map((d) => d.height));
-    return failed();
+    // Each failure ends a switch of its own that took the component down: switchNow publishes
+    // update:switching, then update:switched with its outcome, then the failure. A block may
+    // arrive while a switch runs, so they are paired by order, not by height.
+    const steps = client.getEventBuffer()
+      .filter((e) => ofUpdate('update:switching')(e) || ofUpdate('update:switched')(e) || (ofUpdate('update:retry')(e) && e.data.kind === 'failed'))
+      .map((e) => (e.event === 'update:switched' ? `switched:${e.data.outcome}` : e.event.split(':')[1]));
+    expect(steps, 'fixture: each failure ends a switch that took the component down')
+      .to.deep.equal(Array(failures).fill(['switching', 'switched:switched', 'retry']).flat());
+    return failed().map((e) => e.data);
   }
 
   before(async function () {
