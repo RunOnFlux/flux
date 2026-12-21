@@ -1752,15 +1752,16 @@ class FluxPeerManager extends EventEmitter {
           peer.onNakReceived(nak.hash, nak.reason);
           break;
         }
+        // A temporary connection is no peer, so it has no peers to report.
         case peerCodec.MSG_TYPE.PEER_EXCHANGE: {
-          if (!peer.remoteCapabilities.has('peerExchange')) return;
+          if (peer.ephemeral || !peer.remoteCapabilities.has('peerExchange')) return;
           if (buf.length < 5) return;
           const { outbound, inbound } = peerCodec.decodePeerExchange(buf);
           this.handlePeerExchange(peer, outbound, inbound);
           break;
         }
         case peerCodec.MSG_TYPE.PEER_UPDATE: {
-          if (!peer.remoteCapabilities.has('peerExchange')) return;
+          if (peer.ephemeral || !peer.remoteCapabilities.has('peerExchange')) return;
           if (buf.length < 7) return;
           const { addOutbound, addInbound, rm } = peerCodec.decodePeerUpdate(buf);
           this.handlePeerUpdate(peer, addOutbound, addInbound, rm);

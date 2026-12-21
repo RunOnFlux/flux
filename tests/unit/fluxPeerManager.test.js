@@ -4433,6 +4433,18 @@ describe('FluxPeerManager tests', () => {
       expect(manager.ephemeralInboundCount).to.equal(0);
     });
 
+    it('takes no binary peer exchange or update over it', () => {
+      manager.add(createMockWs('8.8.8.8'), '8.8.8.8', '16127', { source: PEER_SOURCE.RANDOM, remoteCapabilities: ['peerExchange'] });
+      manager.handlePeerExchange(manager.get('8.8.8.8:16127'), ['60.0.0.1:16127'], []);
+      const ws = createMockWs('8.8.8.8');
+      manager.validateAndAddInbound(ws, '16127', createMockReq('8.8.8.8', { 'x-flux-ephemeral': '1', 'x-flux-capabilities': 'peerExchange,binaryMessages' }));
+      ws.onmessage({ data: peerCodec.encodePeerExchange(['50.0.0.1:16127'], []) });
+      ws.onmessage({ data: peerCodec.encodePeerUpdate(['50.0.0.2:16127'], [], ['60.0.0.1:16127']) });
+
+      const entry = manager.getTopologyEntry('8.8.8.8:16127');
+      expect([...entry.outbound]).to.deep.equal(['60.0.0.1:16127']);
+    });
+
     it('takes no peer exchange over it', () => {
       manager.add(createMockWs('8.8.8.8'), '8.8.8.8', '16127', { source: PEER_SOURCE.RANDOM, remoteCapabilities: ['peerExchange'] });
       const ws = createMockWs('8.8.8.8');
