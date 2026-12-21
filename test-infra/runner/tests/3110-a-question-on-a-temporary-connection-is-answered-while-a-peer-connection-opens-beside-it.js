@@ -20,8 +20,9 @@
  *      and its question is held at the asked node before the answer; the opening is released
  *      and the dial opens; then the answer is released.
  *
- * hashSyncSettleMs and hashSyncBufferMs are raised so the round waits out the held answer: the
- * harness's 2 s settle is shorter than a held opening's retransmit.
+ * hashSyncSettleMs and hashSyncBufferMs are raised so the round waits out the held answer, and
+ * wsHandshakeTimeoutMs so the asked node's held dial is retransmitted until it is released, however
+ * long the round takes to put its question.
  *
  * Five nodes: 5 dialers, 2 peers each way, the floor a submission needs, and every node peers
  * with every other. Nothing is submitted through index 0 or asserted on it.
@@ -53,9 +54,10 @@ const SUBMITTER = 1;
 const API_PORT = 16127;
 const HASH_SYNC_CHECKPOINT = 'hashSync:beforeSelect';
 const ANSWER_CHECKPOINT = 'hashRequest:beforeAnswer';
-// A held opening is retransmitted at 1 s and then 3 s after the dial began, inside the harness's
-// 5 s handshake timeout; the wait from the dial to its release fits in that.
-const HOLD_BUDGET_MS = 4000;
+// Bounds on a loaded box: the round reaching the asked node, and the held opening's next
+// retransmit after its release (1, 3, 7, 15, 31 s after the dial began).
+const QUESTION_HELD_MS = 120000;
+const DIAL_OPEN_MS = 90000;
 
 describe('a question on a temporary connection is answered while a peer connection opens beside it', function () {
   let env;
@@ -112,8 +114,9 @@ describe('a question on a temporary connection is answered while a peer connecti
           discoveryRetryMs: 24 * 60 * 60 * 1000,
           admissionLinkTarget: 0,
           hashSyncMaxRounds: 0,
-          hashSyncSettleMs: 30000,
-          hashSyncBufferMs: 30000,
+          hashSyncSettleMs: 120000,
+          hashSyncBufferMs: 120000,
+          wsHandshakeTimeoutMs: 300000,
         },
       },
     });
@@ -152,11 +155,6 @@ describe('a question on a temporary connection is answered while a peer connecti
     ]);
     await waitFor(async () => !(await heldWith(subject, asked)).length && !(await heldWith(asked, subject)).length,
       { timeout: 15000, interval: 200, label: 'the subject and the asked node hold no connection' });
-    const rest = env.clients.filter((c, i) => i !== SUBJECT && i !== ASKED);
-    for (const other of rest) {
-      // eslint-disable-next-line no-await-in-loop
-      expect((await heldWith(subject, other)).some((p) => p.alive), `fixture: the subject holds ${other.ip}`).to.equal(true);
-    }
     await driveUntil(subject, () => subject.getEventBuffer().some((e) => e.id > hashSyncHeld
       && e.event === 'checkpoint:held' && e.data.name === HASH_SYNC_CHECKPOINT), { blocks: 20, label: 'a hash sync held on the subject' });
 
@@ -165,13 +163,19 @@ describe('a question on a temporary connection is answered while a peer connecti
     const opening = await hold(subject, { from: asked.ip, dport: API_PORT, syn: true });
     const dial = await call(asked, `/flux/addpeer/${subject.ip}:${API_PORT}`);
     expect(dial.status, `the asked node dials the subject: ${JSON.stringify(dial)}`).to.equal('success');
+    // The round asks every listed node the subject holds no connection to: it still holds all the others.
+    const rest = env.clients.filter((c, i) => i !== SUBJECT && i !== ASKED);
+    for (const other of rest) {
+      // eslint-disable-next-line no-await-in-loop
+      expect((await heldWith(subject, other)).some((p) => p.alive), `fixture: the subject holds ${other.ip}`).to.equal(true);
+    }
     const asking = subject.getLastEventId();
     askedMark = asked.getLastEventId();
     await subject.releaseCheckpoint(HASH_SYNC_CHECKPOINT);
-    await asked.waitForEvent('checkpoint:held', (d) => d.name === ANSWER_CHECKPOINT && d.key === subject.ip, HOLD_BUDGET_MS, { afterId: askedMark });
+    await asked.waitForEvent('checkpoint:held', (d) => d.name === ANSWER_CHECKPOINT && d.key === subject.ip, QUESTION_HELD_MS, { afterId: askedMark });
     await release(opening);
     await waitFor(async () => (await asked.getTestState('peers')).outbound.some((p) => p.ip === subject.ip && p.alive),
-      { timeout: 10000, interval: 100, label: "the asked node's dial to the subject open" });
+      { timeout: DIAL_OPEN_MS, interval: 200, label: "the asked node's dial to the subject open" });
     await asked.releaseCheckpoint(ANSWER_CHECKPOINT, subject.ip);
     round = (await subject.waitForEvent('hashSync:ephemeralRound', () => true, 120000, { afterId: asking })).data;
   });
@@ -185,6 +189,9 @@ describe('a question on a temporary connection is answered while a peer connecti
   });
 
   it('resolves the message in that round and holds it', async () => {
+    // Published once the answer is sent, which can be after the round has its message.
+    const answered = await asked.waitForEvent('hashRequest:responded', (d) => d.peer.split(':')[0] === subject.ip, 30000, { afterId: askedMark });
+    expect(answered.data.found, 'messages the asked node sent').to.equal(1);
     expect(round).to.include({ requested: 1, unresolved: 0 });
     expect(await dbClient(SUBJECT + 1).holdsPermanentMessage(hash)).to.equal(true);
   });

@@ -101,9 +101,10 @@ describe('a holder that cannot pull, learns late or pulls slowly holds up no oth
       expectNeverAllDown(await untilUpdated(env, {
         appName, holders: HOLDERS, hash: updated.hash, withinMs: ROLLOUT_MS, nodes: others,
       }));
-      // asked at once, then 1 and 2 blocks later
+      // Asked at once, then 1 and 2 blocks later; each attempt the app is busy for is asked again
+      // at the next block. Driven until the third decline, within a bound well past both.
       await driveFleetUntil(env, async () => appEvents(env, CUT, 'update:retry', appName, mark).filter((d) => d.kind === 'declined').length >= 3, {
-        blocks: 8, label: 'the cut holder declines the update three times',
+        blocks: 20, label: 'the cut holder declines the update three times',
       });
       expect(await installedHash(CUT, appName), 'the cut holder left the version it runs').to.equal(app.hash);
       expect(await isAppContainerRunning(client(CUT).container, appName), 'the cut holder stopped running the app').to.equal(true);
