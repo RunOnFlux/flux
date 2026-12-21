@@ -102,7 +102,6 @@ describe('Ephemeral connections resolve hashes via stub peers', function () {
       tickerAutostart: false,
       configOverrides: {
         fluxapps: {
-          hashSyncFallbackRecheckBlocks: 2,
           hashSyncMaxRounds: 1,
           hashSyncEphemeralPeers: 5,
         },
@@ -131,12 +130,12 @@ describe('Ephemeral connections resolve hashes via stub peers', function () {
       }],
     });
 
-    const dc0 = dbClient(1);
-    await dc0.seedAppHash(app.hash, app.permanentMessage.height, false);
-
+    // The stubs hold it first: the node looks for a message at the next block it is missing.
     for (const [, stub] of env.stubPeerClients) {
       await stub.loadMessage(app.permanentMessage);
     }
+    const dc0 = dbClient(1);
+    await dc0.seedAppHash(app.hash, app.permanentMessage.height, false);
 
     await advanceBlocks(3);
 

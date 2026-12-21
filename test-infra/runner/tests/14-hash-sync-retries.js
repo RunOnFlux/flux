@@ -55,9 +55,8 @@ describe('Hash sync: block-timer retry with unresolvable hash', function () {
 
   it('should trigger hash retry after enough blocks pass', async function () {
     this.timeout(60000);
-    // Advance past hashSyncFallbackRecheckBlocks (10 in test config)
-    // so checkHashRetry fires
-    await advanceBlocks(12);
+    // The payment is due to be looked for at the next block.
+    await advanceBlocks(2);
     await waitFor(
       () => env.nodeHasLog(0, 'Hash retry'),
       { timeout: 30000, interval: 2000, label: 'hash retry log' },

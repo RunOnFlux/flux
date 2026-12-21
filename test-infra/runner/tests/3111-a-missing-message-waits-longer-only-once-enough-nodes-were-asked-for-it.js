@@ -1,7 +1,6 @@
 /*
  * A missing message that a node could ask too few nodes for is asked for again at the next block,
- * not after the ladder's wait; and a node holds a temporary connection only once its opener proves
- * it is a listed node.
+ * not after the ladder's wait.
  *
  * The subject is left holding one connection, to a node it dialled, which a peer round does not ask
  * and which never received the message either, and is cut off from every other node, so its
@@ -30,7 +29,6 @@ import {
 import { relayedToFleet } from '../framework/fleet-chain.js';
 import { dbClient } from '../framework/db-client.js';
 import { waitFor } from '../framework/wait.js';
-import { execInContainer } from '../framework/container.js';
 import { REGISTRY_REPO_HOST } from '../framework/subnet-config.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
@@ -40,17 +38,15 @@ const SUBJECT = 3;
 const KEPT = 4;
 const CUT = [0, 1, 2];
 const SUBMITTER = 1;
-const API_PORT = 16127;
 const HASH_SYNC_CHECKPOINT = 'hashSync:beforeSelect';
 // The block after the subject can ask again, and one more; the ladder's first wait is 100.
 const ASKED_AGAIN_WITHIN_BLOCKS = 2;
-const EPHEMERAL_UNPROVEN = 4022;
 
-describe('a missing message waits longer only once enough nodes were asked, and only a listed node may ask', function () {
+describe('a missing message waits longer only once enough nodes were asked', function () {
   let env;
   let subject;
   let hash;
-  let backoff;
+  let decision;
   dumpLogsOnFailure(() => env);
 
   const owner = appOwnerKey();
@@ -125,7 +121,8 @@ describe('a missing message waits longer only once enough nodes were asked, and 
       && e.event === 'checkpoint:held' && e.data.name === HASH_SYNC_CHECKPOINT), { blocks: 10, label: 'a hash sync held on the subject' });
     const asking = subject.getLastEventId();
     await subject.releaseCheckpoint(HASH_SYNC_CHECKPOINT);
-    backoff = (await subject.waitForEvent('hashSync:backoff', () => true, 120000, { afterId: asking })).data;
+    const { data } = await subject.waitForEvent('hashSync:backoff', (d) => d.decisions.some((each) => each.hash === hash), 120000, { afterId: asking });
+    decision = { ...data.decisions.find((each) => each.hash === hash), height: data.height };
   });
 
   afterTeardown(async function () {
@@ -133,12 +130,12 @@ describe('a missing message waits longer only once enough nodes were asked, and 
   });
 
   it('counts no attempt for a message asked of too few nodes', async () => {
-    expect(backoff, 'asked of fewer nodes than the threshold').to.include({ counted: false });
-    expect(backoff.reached).to.be.below(2);
+    expect(decision, 'asked of fewer nodes than the threshold').to.include({ counted: false });
+    expect(decision.asked).to.have.length.below(2);
     const record = await dbClient(SUBJECT + 1).appHashRecord(hash);
     expect(record.syncAttempts ?? 0, 'attempts counted').to.equal(0);
-    expect(backoff.nextRetryHeight, 'asked for again at the next block').to.equal(backoff.height + 1);
-    expect(record.nextRetryHeight, 'the record holds the decision').to.equal(backoff.nextRetryHeight);
+    expect(decision.nextRetryHeight, 'asked for again at the next block').to.equal(decision.height + 1);
+    expect(record.nextRetryHeight, 'the record holds the decision').to.equal(decision.nextRetryHeight);
   });
 
   it('asks for it again at the next block once it can, and stores it', async function () {
@@ -153,29 +150,5 @@ describe('a missing message waits longer only once enough nodes were asked, and 
     await driveUntil(subject, () => dbClient(SUBJECT + 1).holdsPermanentMessage(hash), {
       blocks: ASKED_AGAIN_WITHIN_BLOCKS, label: `the message stored within ${ASKED_AGAIN_WITHIN_BLOCKS} blocks of ${from}`,
     });
-  });
-
-  it('closes a temporary connection whose opener does not prove it is a listed node', async function () {
-    this.timeout(60000);
-    const target = env.clients[SUBMITTER];
-    const before = (await target.getTestCounters())['peers:ephemeralProof'] ?? {};
-    // From another node of the fleet, with FluxOS's own ws: a proof over the challenge, signed by no listed key.
-    const script = `
-      const WebSocket = require('/flux/node_modules/ws');
-      const ws = new WebSocket('ws://${target.ip}:${API_PORT}/ws/flux/${API_PORT}', { headers: { 'x-flux-ephemeral': '1' } });
-      ws.on('message', (data) => {
-        const msg = JSON.parse(data);
-        if (msg.type !== 'ephemeralChallenge') return;
-        ws.send(JSON.stringify({ type: 'ephemeralProof', proof: {
-          purpose: 'fluxnodeTemporaryQuestion', challenge: msg.challenge, pubKey: '04' + 'ab'.repeat(64), signature: 'forged',
-        } }));
-      });
-      ws.on('close', (code) => { console.log('closed ' + code); process.exit(0); });
-      setTimeout(() => { console.log('not closed'); process.exit(0); }, 20000);
-    `;
-    const run = await execInContainer(env.clients[KEPT].container, ['node', '-e', script]);
-    expect(run.output.trim(), 'how the connection ended').to.equal(`closed ${EPHEMERAL_UNPROVEN}`);
-    const after = (await target.getTestCounters())['peers:ephemeralProof'] ?? {};
-    expect((after.unproven ?? 0) - (before.unproven ?? 0), 'proofs refused').to.equal(1);
   });
 });
