@@ -22,7 +22,6 @@ const { extractIp } = require('./utils/socketAddressUtils');
 const fluxEventBus = require('./utils/fluxEventBus');
 const fluxnodeAddressRecord = require('./fluxnodeAddressRecord');
 const globalState = require('./utils/globalState');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('./utils/appSyncEvents');
 const { Privilege, authOf } = require('./utils/privileges');
 const { BlockCadence } = require('./utils/blockCadence');
 const { FluxController, UNTIL_WOKEN } = require('./utils/fluxController');
@@ -353,7 +352,8 @@ async function processInsight(blockDataVerbose, database) {
         if (decision.reason === 'payment') {
           const appTxRecord = {
             txid: tx.txid, height: blockDataVerbose.height, txIndex, hash: message, value: isFluxAppMessageValue, message: false, // message is boolean saying if we already have it stored as permanent message
-            syncAttempts: 0, nextRetryHeight: blockDataVerbose.height,
+            // This block's own request for its message comes first; hash sync looks for it from the next.
+            syncAttempts: 0, nextRetryHeight: blockDataVerbose.height + 1,
           };
           // A hash is paid once: a payment this node already holds stands.
           // eslint-disable-next-line no-await-in-loop
@@ -437,19 +437,13 @@ async function insertTransactions(transactions, database) {
 async function requestAppHashes(apps) {
   try {
     const appsToRemove = [];
-    let hasUnresolved = false;
     // eslint-disable-next-line no-restricted-syntax
     for (const app of apps) {
       // eslint-disable-next-line no-await-in-loop
       const messageReceived = await messageVerifier.checkAndRequestApp(app.hash, app.txid, app.height, app.value, 2);
       if (messageReceived) {
         appsToRemove.push(app);
-      } else {
-        hasUnresolved = true;
       }
-    }
-    if (hasUnresolved) {
-      appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
     }
     const remaining = apps.filter((item) => !appsToRemove.includes(item));
     while (remaining.length > 500) {
@@ -462,7 +456,6 @@ async function requestAppHashes(apps) {
     }
   } catch (error) {
     log.error(`Explorer - requestAppHashes - ${apps.length} app payments: ${error.message}`);
-    appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
   }
 }
 
@@ -475,10 +468,7 @@ async function requestAppHashes(apps) {
  * @returns {Promise<void>}
  */
 async function requestRecordedPayments(after, through) {
-  if (through - after > PAYMENT_REQUEST_MAX_BLOCKS) {
-    appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
-    return;
-  }
+  if (through - after > PAYMENT_REQUEST_MAX_BLOCKS) return;
   let payments;
   try {
     const database = dbHelper.databaseConnection().db(config.database.daemon.database);
@@ -487,7 +477,6 @@ async function requestRecordedPayments(after, through) {
     }, { projection: { _id: 0, txid: 1, hash: 1, height: 1, value: 1 }, sort: { height: 1, txIndex: 1 } });
   } catch (error) {
     log.error(`Explorer - the payments recorded in blocks ${after + 1} to ${through} could not be read: ${error.message}`);
-    appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
     return;
   }
   if (payments.length) await requestAppHashes(payments);

@@ -28,7 +28,6 @@ const { networks, configWith } = require('./fixtures/networkConfig');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
 const pendingStoreChanges = require('../../ZelBack/src/services/appMessaging/pendingStoreChanges');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyncEvents');
 
 chai.use(chaiAsPromised);
 const { expect } = chai;
@@ -816,6 +815,8 @@ describe('explorerService tests', () => {
 
           sinon.assert.calledOnce(dbHelper.replaceOneInDatabase);
           sinon.assert.notCalled(removeDocumentsStub);
+          const written = dbHelper.replaceOneInDatabase.firstCall.args.find((arg) => arg?.hash && arg.txid === 'paymentB');
+          expect(written.nextRetryHeight, 'hash sync looks for it beside the block\'s own request').to.equal(base + 2);
         });
 
         it('overwrites a record the chain does not hold', async () => {
@@ -849,10 +850,6 @@ describe('explorerService tests', () => {
           };
           return { ranges, until };
         }
-        function nextUnresolvedSignal() {
-          return new Promise((resolve) => { appSyncEvents.once(SYNC_EVENTS.HASH_UNRESOLVED, resolve); });
-        }
-
         it('is requested by the next block at the tip, from the payment record', async () => {
           const request = sinon.stub(messageVerifier, 'checkAndRequestApp').resolves(true);
           const requests = requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
@@ -916,36 +913,44 @@ describe('explorerService tests', () => {
           chain[base + 501] = tipBlock(base + 501, 'a601', 'a600');
           await explorerService.processBlock(base, true);
           explorerService.forgetScannedBlockForTests();
-          const signalled = nextUnresolvedSignal();
 
           await explorerService.processBlock(base + 501, true);
+          // Past the timer the requests are made from.
+          await new Promise((resolve) => { setTimeout(resolve, 20); });
 
-          await signalled;
           sinon.assert.neverCalledWithMatch(read, sinon.match.any, 'zelappshashes', unresolvedQuery);
         });
 
         it('is left to hash sync when the request fails', async () => {
-          sinon.stub(messageVerifier, 'checkAndRequestApp').rejects(new Error('mongo went away'));
-          requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
-          const signalled = nextUnresolvedSignal();
+          const request = sinon.stub(messageVerifier, 'checkAndRequestApp').rejects(new Error('mongo went away'));
+          const requests = requestedRanges([{ txid: 'paymentA', hash: 'hashA', height: base, value: 200000000 }]);
           chain[base] = tipBlock(base, 'a100', 'a099');
+          chain[base + 1] = tipBlock(base + 1, 'a101', 'a100');
 
           await explorerService.processBlock(base, true);
+          await requests.until(1);
+          await explorerService.processBlock(base + 1, true);
 
-          await signalled;
+          // The failure ends that block's request alone; the payment is not asked for by the next.
+          expect(await requests.until(2)).to.deep.equal([{ $gt: base - 1, $lte: base }, { $gt: base, $lte: base + 1 }]);
+          sinon.assert.called(request);
         });
 
         it('is left to hash sync when the payment record cannot be read', async () => {
+          let read;
+          const firstRead = new Promise((resolve) => { read = resolve; });
           sinon.stub(dbHelper, 'findInDatabase').callsFake(async (db, collection, query) => {
-            if (collection === 'zelappshashes' && unresolvedQuery.test(query)) throw new Error('mongo went away');
+            if (collection === 'zelappshashes' && unresolvedQuery.test(query)) {
+              read(query.height);
+              throw new Error('mongo went away');
+            }
             return [];
           });
-          const signalled = nextUnresolvedSignal();
           chain[base] = tipBlock(base, 'a100', 'a099');
 
           await explorerService.processBlock(base, true);
 
-          await signalled;
+          expect(await firstRead).to.deep.equal({ $gt: base - 1, $lte: base });
         });
 
         it('leaves a payment this node holds', async () => {

@@ -449,7 +449,6 @@ module.exports = {
     hashSyncEphemeralPeers: 5,
     hashSyncReachedBeforeBackoff: 5,
     hashSyncEphemeralInboundMax: 16,
-    hashSyncFallbackRecheckBlocks: 100,
     messageReaderIdleMs: 30000,
     syncResponseThrottleMs: 300000,
     wsHandshakeTimeoutMs: 10000,

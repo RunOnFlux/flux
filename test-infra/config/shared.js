@@ -175,7 +175,6 @@ module.exports = {
     hashSyncEphemeralPeers: 3,
     // A fleet of five holds four peers: production's 5 is never reached here.
     hashSyncReachedBeforeBackoff: 2,
-    hashSyncFallbackRecheckBlocks: 10,
     // A peer that sends nothing for this long during a bulk fetch is abandoned. Production waits
     // 120 s, which covers the first byte of the whole-log route; a harness peer builds that answer
     // from a few thousand messages, and a suite waiting out a silent peer waits this long.

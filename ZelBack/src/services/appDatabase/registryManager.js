@@ -7,7 +7,6 @@ const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const globalState = require('../utils/globalState');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../utils/appSyncEvents');
 // Removed appsService to avoid circular dependency - will use dynamic require where needed
 const { checkAndDecryptAppSpecs, encryptEnterpriseFromSession, withoutEnterpriseSecrets } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
@@ -2055,7 +2054,6 @@ async function reconstructAppMessagesHashCollection() {
     const permHashSet = new Set(permanentMessages.map((m) => m.hash));
 
     const ops = [];
-    let markedMissing = 0;
     // eslint-disable-next-line no-restricted-syntax
     for (const appHash of appHashes) {
       const filter = { hash: appHash.hash, txid: appHash.txid };
@@ -2064,7 +2062,7 @@ async function reconstructAppMessagesHashCollection() {
       if (hasPermanent && (!appHash.message || appHash.messageNotFound)) {
         ops.push({ updateOne: { filter, update: { $set: { message: true, messageNotFound: false } } } });
       } else if (!hasPermanent && appHash.message) {
-        markedMissing += 1;
+        // Due at once: the next block's hash sync looks for it.
         ops.push({
           updateOne: {
             filter,
@@ -2083,9 +2081,6 @@ async function reconstructAppMessagesHashCollection() {
       const result = await databaseDaemon.collection(appsHashesCollection).bulkWrite(ops.slice(i, i + HASH_RECONSTRUCTION_BATCH), { ordered: false });
       changed += result.modifiedCount;
     }
-
-    // a message this node no longer holds is fetched from peers on the next block
-    if (markedMissing > 0) appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
 
     return { changed };
   } catch (error) {

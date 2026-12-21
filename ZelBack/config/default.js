@@ -790,7 +790,6 @@ module.exports = {
     hashSyncReachedBeforeBackoff: 5,
     // temporary connections other nodes may hold open to this one at once to ask for messages
     hashSyncEphemeralInboundMax: 16,
-    hashSyncFallbackRecheckBlocks: 100,
     // a peer that sends nothing for this long during a bulk fetch is abandoned; it covers the wait for
     // the first byte, which the whole-log route spends building its answer
     hashSyncBulkIdleMs: 120000,

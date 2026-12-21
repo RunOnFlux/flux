@@ -17,7 +17,6 @@ const daemonServiceMiscRpcs = require('../../ZelBack/src/services/daemonService/
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const localRemovalQueue = require('../../ZelBack/src/services/appLifecycle/localRemovalQueue');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../../ZelBack/src/services/utils/appSyncEvents');
 const { peerManager } = require('../../ZelBack/src/services/utils/peerState');
 const { requireMongo, releaseMongo } = require('./dbTestHelper');
 const apicache = require('apicache');
@@ -1891,23 +1890,20 @@ describe('registryManager tests', () => {
     const { appsMessages } = config.database.appsglobal.collections;
     const { appsHashes } = config.database.daemon.collections;
     let daemonDb;
-    let emitSpy;
     const record = (hash, fields) => ({
       hash, txid: `tx${hash}`, height: 3000000, value: 1, retryFromHeight: 3000000, nextRetryHeight: 3000000, syncAttempts: 0, ...fields,
     });
     const message = (hash) => ({
       type: 'fluxappregister', hash, height: 3000000, timestamp: 1, appSpecifications: { name: `App${hash}`, version: 3, owner: '1CbErtneaX2QVyUfwU7JGB7VzvPgrgc3uC' },
     });
-    const unresolvedSignals = () => emitSpy.args.filter(([event]) => event === SYNC_EVENTS.HASH_UNRESOLVED).length;
 
     beforeEach(async () => {
       daemonDb = db.db(config.database.daemon.database);
       await daemonDb.collection(appsHashes).deleteMany({});
       await database.collection(appsMessages).deleteMany({});
-      emitSpy = sinon.spy(appSyncEvents, 'emit');
     });
 
-    it('should signal a hash to fetch when it marks a received message missing', async () => {
+    it('should leave a received message it marks missing due at once', async () => {
       await daemonDb.collection(appsHashes).insertOne(record('lost', { message: true }));
 
       await registryManager.reconstructAppMessagesHashCollection();
@@ -1915,10 +1911,10 @@ describe('registryManager tests', () => {
       const lost = await daemonDb.collection(appsHashes).findOne({ hash: 'lost' });
       expect(lost.message).to.equal(false);
       expect(lost, 'looked for with the year it had, not afresh').to.not.have.property('retryFromHeight');
-      expect(unresolvedSignals()).to.equal(1);
+      expect(lost, 'due at a later height').to.not.have.property('nextRetryHeight');
     });
 
-    it('should not signal when it only marks a held message received', async () => {
+    it('should mark a held message received, and only it', async () => {
       await daemonDb.collection(appsHashes).insertMany([
         record('held', { message: false }),
         { hash: 'old', txid: 'txold', height: 3000000, value: 1, message: true },
@@ -1930,7 +1926,6 @@ describe('registryManager tests', () => {
       // the canary: the audit did correct the held record, and only it
       expect(changed).to.equal(1);
       expect((await daemonDb.collection(appsHashes).findOne({ hash: 'held' })).message).to.equal(true);
-      expect(unresolvedSignals()).to.equal(0);
     });
 
     // What the corrections do to the records is the tests above; this one is the shape of the
@@ -1950,7 +1945,7 @@ describe('registryManager tests', () => {
       expect(changed, 'the batches\' counts are not added up').to.equal(batch + 1);
     });
 
-    it('should signal from the operator route', async () => {
+    it('should mark a received message missing from the operator route', async () => {
       await daemonDb.collection(appsHashes).insertOne(record('lost', { message: true }));
       sinon.stub(verificationHelper, 'verifyPrivilege').resolves(true);
       const res = { json: sinon.fake() };
@@ -1958,7 +1953,7 @@ describe('registryManager tests', () => {
       await registryManager.reconstructAppMessagesHashCollectionAPI({ headers: {} }, res);
 
       expect(res.json.firstCall.args[0].status).to.equal('success');
-      expect(unresolvedSignals()).to.equal(1);
+      expect((await daemonDb.collection(appsHashes).findOne({ hash: 'lost' })).message).to.equal(false);
     });
   });
 

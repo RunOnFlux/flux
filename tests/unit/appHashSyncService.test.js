@@ -93,6 +93,8 @@ describe('appHashSyncService tests', () => {
   let fluxBroadcastHelperStub;
   let peerManagerStub;
   let collectionStub;
+  let deterministicFluxListStub;
+  let openEphemeralConnectionStub;
   // The service's config: this node's own, with a copy of fluxapps a test may change.
   let serviceConfig;
 
@@ -102,7 +104,9 @@ describe('appHashSyncService tests', () => {
       ip,
       port,
       source,
+      isAlive: true,
       send: sinon.stub().returns(true),
+      close: sinon.stub(),
       toPeerInfo: () => ({ ip, port }),
     };
   }
@@ -197,6 +201,8 @@ describe('appHashSyncService tests', () => {
       ]),
     };
 
+    deterministicFluxListStub = sinon.stub().resolves([]);
+    openEphemeralConnectionStub = sinon.stub().resolves(null);
     serviceConfig = Object.create(config, { fluxapps: { value: { ...config.fluxapps } } });
     appHashSyncService = proxyquire('../../ZelBack/src/services/appMessaging/appHashSyncService', {
       config: serviceConfig,
@@ -219,8 +225,8 @@ describe('appHashSyncService tests', () => {
       '../nodeConfirmationService': { canSendMessages: sinon.stub().returns(true) },
       '../utils/enterpriseHelper': { checkAndDecryptAppSpecs: sinon.stub().callsFake((spec) => Promise.resolve(spec)) },
       '../utils/FluxPeerSocket': { CLOSE_CODES: { EPHEMERAL_DONE: 4020 } },
-      '../fluxCommunicationUtils': { deterministicFluxList: sinon.stub().resolves([]) },
-      '../fluxCommunication': { openEphemeralConnection: sinon.stub().resolves(null) },
+      '../fluxCommunicationUtils': { deterministicFluxList: deterministicFluxListStub },
+      '../fluxCommunication': { openEphemeralConnection: openEphemeralConnectionStub },
       '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves('10.0.0.99:16127') },
       './messageStage': { MessageStage: MemoryStage },
     });
@@ -1316,81 +1322,243 @@ describe('appHashSyncService tests', () => {
     // registry row from the stored copy, so the ladder that spaces out asking peers
     // does not apply to it.
     // The ladder spaces out asking for a message no node sent. A hash is put on it only once
-    // enough nodes were asked: asked of fewer, it is asked for again at the next block.
+    // enough nodes were asked for it: asked of fewer, it is asked for again at the next block,
+    // of nodes not asked yet. The records are kept as the database keeps them, and each search
+    // takes what is due at its height.
     describe('a missing message and the nodes it was asked of', () => {
-      const missing = {
-        hash: 'scarce', txid: 'txs', height: 2554000, value: 10, message: false, syncAttempts: 1, retryFromHeight: 2554000,
-      };
-      const writeFor = (hash) => collectionStub.bulkWrite.args.flatMap(([ops]) => ops)
-        .find((op) => op.updateOne?.filter?.hash === hash)?.updateOne.update.$set;
-      const peers = (n, sends = true) => Array.from({ length: n }, (_, i) => {
-        const peer = makePeer(`10.0.1.${i + 1}`, '16127');
-        peer.send.returns(sends);
-        return peer;
+      const NEEDED = config.fluxapps.hashSyncReachedBeforeBackoff;
+      let records;
+      let peers;
+      let strangers;
+      let duringWait;
+      const missing = (hash, fields) => ({
+        hash, txid: `tx-${hash}`, height: 2554000, value: 10, message: false, syncAttempts: 1, retryFromHeight: 2554000, ...fields,
       });
-      const sync = async () => {
-        dbHelperStub.findInDatabase.resolves([missing]);
-        dbHelperStub.findInDatabase.withArgs(sinon.match.any, MESSAGES).resolves([]);
-        advanceDateOnDelay();
-        try {
-          return await appHashSyncService.syncMissingHashes({ currentHeight: 2555000 });
-        } finally {
-          Date.now.restore();
-        }
-      };
+      const row = (hash) => records.find((record) => record.hash === hash);
+      const isDue = (record, query) => !record.message
+        && (!query.$or || record.nextRetryHeight === undefined || record.nextRetryHeight <= query.$or[1].nextRetryHeight.$lte);
+      const some = (from, count) => Array.from({ length: count }, (_, i) => makePeer(`10.${from}.0.${i + 1}`, '16127'));
+      // The hashes each request to a node asked it for, in order.
+      const askedOf = (peer) => peer.send.args.map(([frame]) => frame);
+      const askedFor = (hash, nodes) => nodes.filter((peer) => askedOf(peer).some((hashes) => hashes.includes(hash)));
+
+      beforeEach(() => {
+        records = [];
+        peers = [];
+        strangers = [];
+        duringWait = () => {};
+        fluxBroadcastHelperStub.serialiseAndSignFluxBroadcast.callsFake(async ({ hashes }) => hashes);
+        dbHelperStub.findInDatabase.callsFake(async (_db, collection, query) => (collection === 'zelappshashes' || collection === config.database.daemon.collections.appsHashes
+          ? records.filter((record) => isDue(record, query)).map((record) => ({ ...record })) : []));
+        collectionStub.bulkWrite.callsFake(async (ops) => ops.forEach(({ updateOne: { filter, update } }) => Object.assign(row(filter.hash), update.$set)));
+        peerManagerStub.allValues.callsFake(() => peers);
+        deterministicFluxListStub.callsFake(async () => strangers.map((peer) => ({ ip: peer.key })));
+        openEphemeralConnectionStub.callsFake(async (key) => strangers.find((peer) => peer.key === key) ?? null);
+        let now = 1_000_000;
+        serviceHelperStub.delay.callsFake(async () => { now += 5000; duringWait(); });
+        sinon.stub(Date, 'now').callsFake(() => now);
+      });
+
+      const search = (currentHeight, options) => appHashSyncService.syncMissingHashes({ currentHeight, ...options });
 
       it('climbs the ladder once five nodes were asked and none sent it', async () => {
-        peerManagerStub.allValues.returns(peers(6));
+        records = [missing('scarce')];
+        peers = some(1, 6);
 
-        const result = await sync();
+        await search(2555000);
 
-        expect(writeFor('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555000 + 500 });
-        expect(result.nextRetryHeight).to.equal(2555500);
-      });
-
-      it('is asked for again at the next block, its attempts as they were, when fewer were asked', async () => {
-        peerManagerStub.allValues.returns(peers(4));
-
-        const result = await sync();
-
-        expect(writeFor('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
-        expect(result.nextRetryHeight).to.equal(2555001);
-      });
-
-      it('does not count a node the request could not be sent to', async () => {
-        peerManagerStub.allValues.returns([...peers(2), ...peers(4, false).map((p, i) => ({ ...p, key: `10.0.2.${i}:16127` }))]);
-
-        await sync();
-
-        expect(writeFor('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+        expect(row('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555000 + 500 });
       });
 
       it('counts the nodes asked over temporary connections with the peers asked', async () => {
-        peerManagerStub.allValues.returns(peers(3));
-        const asked = [makePeer('10.0.3.1', '16127'), makePeer('10.0.3.2', '16127')];
-        asked.forEach((peer) => { peer.close = sinon.stub(); });
-        appHashSyncService = proxyquire('../../ZelBack/src/services/appMessaging/appHashSyncService', {
-          config: serviceConfig,
-          '../dbHelper': dbHelperStub,
-          '../messageHelper': messageHelperStub,
-          '../serviceHelper': serviceHelperStub,
-          '../verificationHelper': verificationHelperStub,
-          '../../lib/log': logStub,
-          './messageStore': messageStoreStub,
-          './messageVerifier': messageVerifierStub,
-          '../utils/fluxBroadcastHelper': fluxBroadcastHelperStub,
-          '../utils/peerState': { peerManager: peerManagerStub },
-          '../nodeConfirmationService': { canSendMessages: sinon.stub().returns(true) },
-          '../utils/FluxPeerSocket': { CLOSE_CODES: { EPHEMERAL_DONE: 4020 } },
-          '../fluxCommunicationUtils': { deterministicFluxList: sinon.stub().resolves(asked.map((p) => ({ ip: p.key }))) },
-          '../fluxCommunication': { openEphemeralConnection: sinon.stub().callsFake(async (key) => asked.find((p) => p.key === key)) },
-          '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves('10.0.0.99:16127') },
-          './messageStage': { MessageStage: MemoryStage },
+        records = [missing('scarce')];
+        peers = some(1, NEEDED - 2);
+        strangers = some(2, 2);
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555500 });
+      });
+
+      it('is asked for again at the next block, its attempts as they were, when fewer were asked', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED - 1);
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('does not count a node the request could not be sent to', async () => {
+        records = [missing('scarce')];
+        const cut = some(2, 4);
+        cut.forEach((peer) => peer.send.returns(false));
+        peers = [...some(1, NEEDED - 1), ...cut];
+
+        await search(2555000);
+
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('does not count a node whose connection closed before the wait for its answer was over', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED - 1);
+        strangers = some(2, 1);
+        duringWait = () => { strangers.filter((peer) => peer.send.called).forEach((peer) => { peer.isAlive = false; }); };
+
+        await search(2555000);
+
+        expect(askedFor('scarce', strangers), 'fixture: the node that closed was asked').to.have.length(1);
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('is asked at the next block only of nodes not asked, and counts them with those asked before', async () => {
+        records = [missing('scarce')];
+        const first = some(1, NEEDED - 2);
+        peers = first;
+        await search(2555000);
+        const joined = some(2, 1);
+        peers = [...first, ...joined];
+        strangers = [...first, ...some(3, 1)];
+
+        await search(2555001);
+
+        first.forEach((peer) => sinon.assert.calledOnce(peer.send));
+        expect(askedFor('scarce', [...joined, strangers.at(-1)])).to.have.length(2);
+        expect(row('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555001 + 500 });
+      });
+
+      it('asks a node that closed again, at the next block', async () => {
+        records = [missing('scarce')];
+        peers = some(1, 1);
+        duringWait = () => { peers[0].isAlive = false; };
+        await search(2555000);
+        duringWait = () => {};
+        peers[0].isAlive = true;
+
+        await search(2555001);
+
+        sinon.assert.calledTwice(peers[0].send);
+      });
+
+      it('starts over once it has asked every node there is, fewer than it needs', async () => {
+        records = [missing('scarce')];
+        peers = some(1, 2);
+        const asked = () => peers.map((peer) => peer.send.callCount);
+
+        await search(2555000);
+        expect(asked()).to.deep.equal([1, 1]);
+        await search(2555001);
+        expect(asked(), 'nobody left to ask').to.deep.equal([1, 1]);
+        await search(2555002);
+        expect(asked()).to.deep.equal([2, 2]);
+        expect(row('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555003 });
+      });
+
+      it('may be asked of the same nodes again once it has backed off', async () => {
+        records = [missing('scarce')];
+        peers = some(1, NEEDED);
+
+        await search(2555000);
+        await search(2555500);
+
+        peers.forEach((peer) => sinon.assert.calledTwice(peer.send));
+        expect(row('scarce').syncAttempts).to.equal(3);
+      });
+
+      it('is told apart from another: each counts the nodes it was asked of itself', async () => {
+        records = [missing('older')];
+        peers = some(1, NEEDED - 1);
+        await search(2555000);
+        records.push(missing('newer'));
+        const joined = some(2, 1);
+        peers = [...peers, ...joined];
+        const known = peers.slice(0, NEEDED - 1);
+
+        await search(2555001);
+
+        known.forEach((peer) => expect(askedOf(peer)).to.deep.equal([['older'], ['newer']]));
+        expect(askedOf(joined[0])).to.deep.equal([['older', 'newer']]);
+        expect(row('older')).to.include({ syncAttempts: 2 });
+        expect(row('newer')).to.include({ syncAttempts: 2 });
+      });
+
+      it('leaves one that went missing after the last node was asked as it was, and due', async () => {
+        records = [missing('older')];
+        peers = some(1, 6);
+        strangers = some(2, 3);
+        const late = missing('late', { syncAttempts: 0, nextRetryHeight: 2555000 });
+        delete late.retryFromHeight;
+        duringWait = () => { if (strangers.every((peer) => peer.send.called) && !row('late')) records.push({ ...late }); };
+
+        await search(2555000);
+
+        expect(row('late'), 'fixture: it went missing during the search').to.not.equal(undefined);
+        expect(askedFor('late', [...peers, ...strangers]), 'fixture: nobody was asked for it').to.deep.equal([]);
+        expect(row('older').nextRetryHeight).to.equal(2555500);
+        expect(row('late')).to.deep.equal(late);
+        expect(await appHashSyncService.hashesDue(2555001)).to.equal(true);
+      });
+
+      it('asks for one that went missing between two rounds in the next', async () => {
+        records = [missing('older')];
+        peers = some(1, 6);
+        duringWait = () => { if (!row('late')) records.push(missing('late', { syncAttempts: 0 })); };
+
+        await search(2555000);
+
+        expect(askedFor('late', peers)).to.have.length(3);
+        expect(row('late'), 'three nodes asked are too few').to.include({ syncAttempts: 0, nextRetryHeight: 2555001 });
+      });
+
+      it('does not count, at its retry, the nodes a check an operator asked for reached before', async () => {
+        records = [missing('waiting', { nextRetryHeight: 2555100 })];
+        peers = some(1, NEEDED - 1);
+        await search(2555000, { force: true });
+        peers.forEach((peer) => sinon.assert.calledOnce(peer.send));
+        expect(row('waiting'), 'the check moved its retry').to.include({ syncAttempts: 1, nextRetryHeight: 2555100 });
+
+        peers = [...peers, ...some(2, 1)];
+        await search(2555100);
+
+        peers.slice(0, -1).forEach((peer) => sinon.assert.calledTwice(peer.send));
+        expect(row('waiting')).to.include({ syncAttempts: 2 });
+      });
+
+      it('forgets the nodes asked for one that was found, should it go missing again', async () => {
+        records = [missing('found')];
+        peers = some(1, NEEDED - 1);
+        await search(2555000);
+        row('found').message = true;
+        expect(await appHashSyncService.hashesDue(2555001)).to.equal(false);
+        row('found').message = false;
+
+        await search(2555002);
+
+        peers.forEach((peer) => sinon.assert.calledTwice(peer.send));
+        expect(row('found')).to.include({ syncAttempts: 1, nextRetryHeight: 2555003 });
+      });
+
+      it('is still timed by its first look when no node could be asked', async () => {
+        records = [missing('alone', { syncAttempts: 0, retryFromHeight: undefined })];
+
+        await search(2555000);
+
+        expect(row('alone')).to.include({ syncAttempts: 0, nextRetryHeight: 2555001, retryFromHeight: 2555000 });
+      });
+
+      describe('hashesDue', () => {
+        it('goes by the height each record is next due at', async () => {
+          records = [missing('later', { nextRetryHeight: 2555010 })];
+
+          expect(await appHashSyncService.hashesDue(2555009)).to.equal(false);
+          expect(await appHashSyncService.hashesDue(2555010)).to.equal(true);
         });
 
-        await sync();
-
-        expect(writeFor('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555500 });
+        it('takes a record that names no height for due', async () => {
+          records = [missing('new')];
+          expect(await appHashSyncService.hashesDue(1)).to.equal(true);
+        });
       });
     });
 
