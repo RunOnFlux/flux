@@ -8,13 +8,15 @@
  * volume's data plus the system reserve, so the subject shrinks in place and the other by a copy.
  * The other holder drops every new connection the subject opens to its API, so each of the
  * subject's asks goes unanswered; the subject still answers the other.
+ *
+ * The update is one whose turns 1 to OWNED_TURNS are all the subject's, so its three turns follow
+ * one another from the turn it is ready for.
  */
 import {
   describe, it, before, after,
 } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { mineFleetBlock } from '../framework/fleet-chain.js';
@@ -24,6 +26,7 @@ import {
 } from '../framework/volume-fixture.js';
 import {
   ROLLOUT_BLOCK_MS, rolloutComponent, installForRollout, markEvents, appEvents, installedHash,
+  buildUpdateForTurns, shrinkTurnOf,
 } from '../framework/update-rollout.js';
 import { hold, release, reaches } from '../framework/packet-hold.js';
 import { waitFor } from '../framework/wait.js';
@@ -38,8 +41,9 @@ const GIB = 1024 ** 3;
 const RESERVE_GIB = 20;
 // The turns holders that do not answer hold a shrink in place for (updateRollout HELD_SLOTS).
 const UNANSWERED_TURNS = 3;
-// Three of the subject's turns: a turn is one 60 s cycle of two groups, about half of them its own.
-const TURNS_MS = 900000;
+// The turns from 1 on that are the subject's: its three, and those that pass before it is ready.
+const OWNED_TURNS = 8;
+const READY_MS = 300000;
 
 describe('a shrink in place no other holder answers', function () {
   let env;
@@ -90,18 +94,26 @@ describe('a shrink in place no other holder answers', function () {
   });
 
   it('is held by the holders that do not answer for two of its turns, and shrinks in its third', async function () {
-    this.timeout(TURNS_MS + 300000);
+    this.timeout(READY_MS + 900000);
     const silenced = await hold(env.clients[OTHER], { from: env.clients[SUBJECT].ip, dport: API_PORT, syn: true });
     try {
       expect(await reaches(env.clients[SUBJECT], env.clients[OTHER].ip, API_PORT), 'fixture: the subject reaches the other holder\'s API').to.equal(false);
-      const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0].hdd = 2; });
+      const { updated, owners } = await buildUpdateForTurns(env, app, (spec) => { spec.compose[0].hdd = 2; }, {
+        holders: HOLDERS, turns: OWNED_TURNS + 1, suits: (dealt) => dealt.slice(1).every((i) => i === SUBJECT),
+      });
       const mark = markEvents(env, HOLDERS);
       await deliverApp(env, updated, HOLDERS);
       const asks = () => appEvents(env, SUBJECT, 'update:asked', appName, mark).filter((d) => d.hash === updated.hash);
 
-      await mineUntil(() => asks().length >= UNANSWERED_TURNS || asks().some((d) => d.go), `the subject asks in ${UNANSWERED_TURNS} of its turns`, TURNS_MS);
+      await mineUntil(() => appEvents(env, SUBJECT, 'update:ready', appName, mark).length > 0, 'the subject is ready', READY_MS);
+      const [ready] = appEvents(env, SUBJECT, 'update:ready', appName, mark);
+      expect(ready, 'canary: the subject cannot copy').to.include({ inPlace: true });
+      const turnMs = ready.groups * ready.gap;
+      expect(owners[shrinkTurnOf(ready)], 'fixture: the subject is booked into a turn dealt to it').to.equal(SUBJECT);
+      expect(shrinkTurnOf(ready) + UNANSWERED_TURNS - 1, 'fixture: the subject was ready with three of its turns left').to.be.at.most(OWNED_TURNS);
+      // Its first turn starts within one turn of its being ready; one more is for the last ask to go unanswered.
+      await mineUntil(() => asks().length >= UNANSWERED_TURNS || asks().some((d) => d.go), `the subject asks in ${UNANSWERED_TURNS} of its turns`, (UNANSWERED_TURNS + 1) * turnMs);
       const asked = asks();
-      expect(appEvents(env, SUBJECT, 'update:ready', appName, mark)[0], 'canary: the subject cannot copy').to.include({ inPlace: true });
       asked.forEach((d, turn) => {
         expect(d, `turn ${turn}: the subject asked as shrinking`).to.include({ doing: 'shrinking' });
         expect(d.answers.map((a) => a.unanswered), `turn ${turn}: the other holder answered the subject`).to.deep.equal([true]);

@@ -11,13 +11,15 @@
  * shrink is held at its checkpoint, so a holder down shrinking is kept down until every holder still
  * to go has asked in a turn of its own and been told so. With three, a holder that went down beside
  * another would still leave one serving: the case records every moment two are down at once.
+ *
+ * The update is one whose turns let all of that happen within ROLLOUT_TURNS turns, whichever of
+ * its first turns the holders are ready for.
  */
 import {
   describe, it, before, after, afterEach,
 } from 'mocha';
 import { expect } from 'chai';
 import { createTestEnv } from '../framework/test-env.js';
-import { buildSeedableUpdate } from '../framework/seed-helper.js';
 import { bootAndPeer } from '../framework/reconciler-suite.js';
 import { deliverApp } from '../framework/app-delivery.js';
 import { mineFleetBlock } from '../framework/fleet-chain.js';
@@ -27,6 +29,7 @@ import {
 } from '../framework/volume-fixture.js';
 import {
   ROLLOUT_BLOCK_MS, rolloutComponent, installForRollout, markEvents, appEvents, untilUpdated,
+  buildUpdateForTurns, shrinkTurnOf,
 } from '../framework/update-rollout.js';
 import { waitFor } from '../framework/wait.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
@@ -36,6 +39,31 @@ const GIB = 1024 ** 3;
 // The system reserve a copy must leave on the disk, harness config as production's.
 const RESERVE_GIB = 20;
 const UPDATED_MS = 900000;
+// The turns the case may take from the one the holders are ready for, a turn being 90 s with three
+// holders, and the turns they may be ready for.
+const ROLLOUT_TURNS = 9;
+const READY_TURNS = [1, 2, 3, 4];
+
+/**
+ * The turn in which the last holder goes, from the first turn that counts: a holder goes in its
+ * turn, every holder still to go then asks in one of its own, and the next goes after that.
+ * @param {number[]} owners the holder owning each turn
+ * @param {number} from
+ * @returns {number} Infinity when the turns dealt do not reach it
+ */
+function lastGoesIn(owners, from) {
+  let turn = from;
+  let waiting = [...HOLDERS];
+  for (;;) {
+    const next = owners.findIndex((i, at) => at >= turn && waiting.includes(i));
+    if (next === -1) return Infinity;
+    waiting = waiting.filter((i) => i !== owners[next]);
+    if (!waiting.length) return next;
+    const asks = waiting.map((i) => owners.indexOf(i, next + 1));
+    if (asks.includes(-1)) return Infinity;
+    turn = Math.max(...asks) + 1;
+  }
+}
 
 describe('a shrink with no room for a copy', function () {
   let env;
@@ -111,13 +139,19 @@ describe('a shrink with no room for a copy', function () {
       // eslint-disable-next-line no-await-in-loop
       await env.clients[i].holdCheckpoint('shrink:inPlace', folderId);
     }
-    const updated = await buildSeedableUpdate(app, (spec) => { spec.compose[0].hdd = 2; });
+    const { updated, owners } = await buildUpdateForTurns(env, app, (spec) => { spec.compose[0].hdd = 2; }, {
+      holders: HOLDERS,
+      turns: Math.max(...READY_TURNS) + ROLLOUT_TURNS,
+      suits: (dealt) => READY_TURNS.every((from) => lastGoesIn(dealt, from) < from + ROLLOUT_TURNS),
+    });
     const mark = markEvents(env, HOLDERS);
     await deliverApp(env, updated, HOLDERS);
 
     await mineUntil(() => HOLDERS.every((i) => appEvents(env, i, 'update:ready', appName, mark).length), 'every holder is ready');
     for (const i of HOLDERS) {
-      expect(appEvents(env, i, 'update:ready', appName, mark)[0], `canary: holder ${i} cannot copy`).to.include({ inPlace: true });
+      const [ready] = appEvents(env, i, 'update:ready', appName, mark);
+      expect(ready, `canary: holder ${i} cannot copy`).to.include({ inPlace: true });
+      expect(owners[shrinkTurnOf(ready)], `fixture: holder ${i} is booked into a turn dealt to it`).to.equal(i);
     }
 
     // One holder's answer, by its address (a location row carries the node's own port).

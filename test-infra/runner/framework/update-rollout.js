@@ -5,19 +5,21 @@
 import { createRequire } from 'node:module';
 import { REGISTRY_REPO_HOST } from './subnet-config.js';
 import { pushTestApp } from './registry-helper.js';
-import { buildSeedableApp } from './seed-helper.js';
+import { buildSeedableApp, buildSeedableUpdate } from './seed-helper.js';
 import { installOnNodes } from './reconciler-suite.js';
 import { isAppContainerRunning } from './container.js';
 import { BLOCK_SPACING_MS, stopTicker } from './daemon-control.js';
 import { mineFleetBlock } from './fleet-chain.js';
 import { dbClient } from './db-client.js';
 import { waitFor } from './wait.js';
+import { harnessNow } from './harness-clock.js';
 
 const require = createRequire(import.meta.url);
 // The product's own timing of an update across its holders.
 const {
   SLOT_MS_PER_COMPONENT, HELD_SLOTS, MAX_RETRY_BLOCKS, groupsOf,
 } = require('../../../ZelBack/src/services/utils/updateSlots.js');
+const { turnOwner } = require('../../../ZelBack/src/services/utils/handbackTurns.js');
 
 export { SLOT_MS_PER_COMPONENT };
 
@@ -93,6 +95,47 @@ export async function installForRollout(env, {
     .every((n) => n === holders.length), { timeout: 120000, interval: 2000, label: `every holder of ${appName} listed on every holder` });
   await stopTicker();
   return app;
+}
+
+// The updates buildUpdateForTurns signs before it gives up.
+const TURN_DRAWS = 5000;
+
+/**
+ * An update whose shrink turns fall to its holders as a suite needs. A turn's owner is drawn from
+ * the update's hash, the turn and the holders' addresses, so the same update signed at another
+ * millisecond deals the turns again: updates are signed until one's turns suit. Turn 0 starts at
+ * the update's block; a holder's first is the first it owns that starts after it is ready.
+ * @param {object} env
+ * @param {object} app what buildSeedableApp returned, installed on every holder
+ * @param {(spec: object) => void} mutate as buildSeedableUpdate's; called once per update signed
+ * @param {{holders: number[], turns: number, suits: (owners: number[]) => boolean}} options
+ *   `suits` judges the holder owning each of the turns 0 to `turns` - 1
+ * @returns {Promise<{updated: object, owners: number[]}>}
+ */
+export async function buildUpdateForTurns(env, app, mutate, { holders, turns, suits }) {
+  const rows = await dbClient(holders[0] + 1).getAppLocations(app.spec.name);
+  const holderAt = new Map(rows.map(({ ip }) => [ip, holders.find((i) => env.clients[i].ip === ip.split(':')[0])]));
+  if (holderAt.size !== holders.length || [...holderAt.values()].includes(undefined)) {
+    throw new Error(`buildUpdateForTurns: ${app.spec.name} is listed at ${[...holderAt.keys()]}, not on holders ${holders}`);
+  }
+  const addresses = [...holderAt.keys()];
+  const signedFrom = harnessNow();
+  for (let draw = 0; draw < TURN_DRAWS; draw += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const updated = await buildSeedableUpdate(app, mutate, { timestamp: signedFrom - draw });
+    const owners = Array.from({ length: turns }, (_, turn) => holderAt.get(turnOwner(addresses, `${updated.hash}:${turn}`)));
+    if (suits(owners)) return { updated, owners };
+  }
+  throw new Error(`buildUpdateForTurns: none of ${TURN_DRAWS} updates of ${app.spec.name} deals its turns as asked`);
+}
+
+/**
+ * The shrink turn a holder that shrinks in place is booked into.
+ * @param {object} ready the holder's `update:ready`
+ * @returns {number}
+ */
+export function shrinkTurnOf(ready) {
+  return (ready.switchAt - ready.startsAt) / (ready.groups * ready.gap);
 }
 
 /**

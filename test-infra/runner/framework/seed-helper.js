@@ -222,11 +222,13 @@ export async function buildTempMessages(count, ttlMs, { admittedBy }) {
  *
  * @param {object} app - what buildSeedableApp returned
  * @param {(spec: object) => void} mutate - changes the copy in place
- * @param {{height?: number, signer?: object}} opts - the block the update lands on, and the key
- *   that signs it (the app owner's by default)
+ * @param {{height?: number, signer?: object, timestamp?: number}} opts - the block the update lands
+ *   on, the key that signs it (the app owner's by default), and when it is signed (ms, now by default)
  * @returns {Promise<object>} the same shape buildSeedableApp returns
  */
-export async function buildSeedableUpdate(app, mutate, { height = null, signer = appOwnerKey() } = {}) {
+export async function buildSeedableUpdate(app, mutate, {
+  height = null, signer = appOwnerKey(), timestamp = harnessNow(),
+} = {}) {
   const ownerKey = signer;
 
   // hash and height are what the seeding added; the signature and the hash below
@@ -269,7 +271,6 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
 
   const type = 'fluxappupdate';
   const version = 1;
-  const timestamp = harnessNow();
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
 
