@@ -1045,7 +1045,7 @@ async function syncMissingHashes(options = {}) {
     }
     if (backoffOps.length > 0) {
       fluxEventBus.publish('hashSync:backoff', {
-        hashes: backoffOps.length, reached: reached.size, counted, nextRetryHeight: minNextRetry,
+        hashes: backoffOps.length, reached: reached.size, counted, height: currentHeight, nextRetryHeight: minNextRetry,
       });
     }
     if (backoffOps.length > 0) {

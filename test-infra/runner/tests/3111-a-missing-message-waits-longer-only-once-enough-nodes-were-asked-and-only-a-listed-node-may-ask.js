@@ -42,8 +42,8 @@ const CUT = [0, 1, 2];
 const SUBMITTER = 1;
 const API_PORT = 16127;
 const HASH_SYNC_CHECKPOINT = 'hashSync:beforeSelect';
-// Well inside the ladder's first wait (100 blocks), past the few blocks a rejoin takes.
-const ASKED_AGAIN_WITHIN_BLOCKS = 10;
+// The block after the subject can ask again, and one more; the ladder's first wait is 100.
+const ASKED_AGAIN_WITHIN_BLOCKS = 2;
 const EPHEMERAL_UNPROVEN = 4022;
 
 describe('a missing message waits longer only once enough nodes were asked, and only a listed node may ask', function () {
@@ -100,11 +100,15 @@ describe('a missing message waits longer only once enough nodes were asked, and 
     expect(result.status, `registration: ${JSON.stringify(result.data)}`).to.equal('success');
     await waitFor(() => relayedToFleet(env, hash, { indices: CUT }), { timeout: 30000, interval: 2000, label: `the message relayed to nodes ${CUT}` });
     const paid = subject.getLastEventId();
+    const paidAt = CUT.map((i) => env.clients[i].getLastEventId());
     await queueAppTx(hash);
     await advanceBlock();
     await subject.waitForEvent('app:paidMessageNotHeld', (d) => d.hash === hash, 60000, { afterId: paid });
     await Promise.all([subject, kept].map((client) => client.releaseMessage(hash)));
-    await Promise.all(CUT.map(async (i) => {
+    // Each node stores the message when it processes the payment block, in its own time; its
+    // unpromoted copy is removed only once it has, so no state sync brings it to the subject.
+    await Promise.all(CUT.map(async (i, at) => {
+      await env.clients[i].waitForEvent('app:specStored', (d) => d.hash === hash, 120000, { afterId: paidAt[at] });
       await dbClient(i + 1).deleteTemporaryMessages(hash);
       expect(await dbClient(i + 1).holdsPermanentMessage(hash), `fixture: node ${i} holds the message`).to.equal(true);
     }));
@@ -133,12 +137,18 @@ describe('a missing message waits longer only once enough nodes were asked, and 
     expect(backoff.reached).to.be.below(2);
     const record = await dbClient(SUBJECT + 1).appHashRecord(hash);
     expect(record.syncAttempts ?? 0, 'attempts counted').to.equal(0);
-    expect(record.nextRetryHeight, 'asked for again at the next block').to.equal(await height() + 1);
+    expect(backoff.nextRetryHeight, 'asked for again at the next block').to.equal(backoff.height + 1);
+    expect(record.nextRetryHeight, 'the record holds the decision').to.equal(backoff.nextRetryHeight);
   });
 
   it('asks for it again at the next block once it can, and stores it', async function () {
     this.timeout(600000);
     await env.healPartition([SUBJECT], CUT);
+    // A peer round asks peers that dialled the subject, not those it dialled: it can ask once one
+    // of the cut nodes has dialled it again.
+    const cutIps = CUT.map((i) => env.clients[i].ip);
+    await waitFor(async () => (await subject.getTestState('peers')).inbound.some((p) => cutIps.includes(p.ip) && p.alive),
+      { timeout: 120000, interval: 1000, label: 'a cut node has dialled the subject again' });
     const from = await height();
     await driveUntil(subject, () => dbClient(SUBJECT + 1).holdsPermanentMessage(hash), {
       blocks: ASKED_AGAIN_WITHIN_BLOCKS, label: `the message stored within ${ASKED_AGAIN_WITHIN_BLOCKS} blocks of ${from}`,
