@@ -569,13 +569,12 @@ async function handleCheckMessageHashPresent(messageHash, fromIP, port) {
 }
 
 /**
- * To handle a request of a message, from the message hash from one of the ws connections.
+ * Answer a request for a message by its hash, on the connection that asked: a
+ * peer's, or a temporary connection another node opened to ask.
  * @param {string} messageHash Message hash.
- * @param {string} fromIP Sender's IP address.
- * @param {string} port Sender's node Api port.
- * @param {boolean} outgoingConnection says if ip/port is from incoming or outgoing connections.
+ * @param {FluxPeerSocket} peer The connection the request came on.
  */
-async function handleRequestMessageHash(messageHash, fromIP, port) {
+async function handleRequestMessageHash(messageHash, peer) {
   try {
     // The store, not the filter: this hands the message over, so it needs the message.
     // What a peer can ask for is what this node announced or created, which is exactly
@@ -583,12 +582,9 @@ async function handleRequestMessageHash(messageHash, fromIP, port) {
     if (announcementStore.has(messageHash)) {
       const message = announcementStore.get(messageHash);
       if (message) {
-        const peer = peerManager.get(`${fromIP}:${port}`);
-        if (peer) {
-          const signer = await nodeSigner();
-          const sign = signer ? signer.sign : async () => null;
-          peer.send(await networkPath.framed(message, sign, `${fromIP}:${port}`));
-        }
+        const signer = await nodeSigner();
+        const sign = signer ? signer.sign : async () => null;
+        peer.send(await networkPath.framed(message, sign, peer.key));
       }
     }
   } catch (error) {
@@ -1328,7 +1324,7 @@ async function dispatchFluxMessage(msgObj, peerSocket) {
     }
     const counter = peerSocket.msgMap.get('requestHash');
     peerSocket.msgMap.set('requestHash', counter + 1);
-    setImmediate(() => handleRequestMessageHash(requestMessageHash, peerSocket.ip, peerSocket.port));
+    setImmediate(() => handleRequestMessageHash(requestMessageHash, peerSocket));
     return;
   }
   if (!signer || !timestamp || !signature || !version || !data) {
@@ -1765,7 +1761,7 @@ peerManager.hashHandlers = {
   handleHashRequest: (peer, hexHash) => {
     const counter = peer.msgMap.get('requestHash');
     peer.msgMap.set('requestHash', counter + 1);
-    setImmediate(() => handleRequestMessageHash(hexHash, peer.ip, peer.port));
+    setImmediate(() => handleRequestMessageHash(hexHash, peer));
   },
   handleTempMessagesRequest: (peer, decoded) => {
     const now = Date.now();

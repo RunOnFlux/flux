@@ -5004,6 +5004,31 @@ describe('fluxCommunication tests', () => {
       sinon.restore();
     });
 
+    describe('a request for a message this node announced', () => {
+      const stored = () => {
+        const message = envelope(data());
+        const hash = objectHash(message.data);
+        cacheManager.announcementStore.set(hash, message);
+        return hash;
+      };
+
+      it('is answered on the connection that asked, in binary', async () => {
+        const asking = peerOf('3.3.3.3');
+        peerManager.hashHandlers.handleHashRequest(asking, stored());
+        await waitFor(() => asking.send.called, 2000);
+
+        sinon.assert.calledOnce(asking.send);
+      });
+
+      it('is answered on the connection that asked, in JSON', async () => {
+        const asking = peerOf('3.3.3.3');
+        await peerManager.messageDispatcher({ requestMessageHash: stored() }, asking);
+        await waitFor(() => asking.send.called, 2000);
+
+        sinon.assert.calledOnce(asking.send);
+      });
+    });
+
     it('asks one announcer, however many announce', async () => {
       const hash = objectHash(data());
       await announce(hash, peerOf('1.1.1.1'));
