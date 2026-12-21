@@ -263,8 +263,7 @@ export function dumpLogsOnFailure(getEnv) {
       for (const { index, ip, lines, events } of env.nodeDiagnostics()) {
         if (!lines.length && !events.length) continue;
 
-        const parts = [`=== Node ${index} (ip ${ip ?? '?'}) — ${lines.length} log lines ===`];
-        parts.push(...lines);
+        const parts = [`=== Node ${index} (ip ${ip ?? '?'}) — ${lines.length} log lines ===`, ...lines];
         if (events.length) {
           parts.push('', `=== Node ${index} SSE events (${events.length}) ===`);
           events.forEach((ev) => parts.push(`${ev.event}: ${JSON.stringify(ev.data)}`));
