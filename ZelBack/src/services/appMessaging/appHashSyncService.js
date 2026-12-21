@@ -41,6 +41,10 @@ const BUFFER_MS = config.fluxapps.hashSyncBufferMs ?? 5000;
 const MAX_ROUNDS = config.fluxapps.hashSyncMaxRounds ?? 4;
 const PEERS_PER_ROUND = config.fluxapps.hashSyncPeersPerRound ?? 3;
 const EPHEMERAL_PEERS_COUNT = config.fluxapps.hashSyncEphemeralPeers ?? 5;
+// A message is gossiped to every node, so a synced node holds it: one this many
+// nodes were asked for and none sent is taken to be scarce, and asked for again
+// later each time. Asked of fewer, it is asked for again at the next block.
+const REACHED_BEFORE_BACKOFF = config.fluxapps.hashSyncReachedBeforeBackoff ?? 5;
 
 let syncRunning = false;
 
@@ -760,6 +764,12 @@ function pickRandomPeers(peerManager, count, options = {}) {
  * @param {Array<string>} hashes - Hashes to request
  * @param {Array<object>} peers - Peer sockets to send to
  */
+/**
+ * Ask `peers` for the messages of `hashes`.
+ * @param {string[]} hashes
+ * @param {Array} peers
+ * @returns {Promise<string[]>} The keys of the peers the request was sent to on a live connection.
+ */
 async function broadcastHashRequest(hashes, peers) {
   const message = {
     type: 'fluxapprequest',
@@ -767,10 +777,8 @@ async function broadcastHashRequest(hashes, peers) {
     hashes,
   };
   const signed = await serialiseAndSignFluxBroadcast(message);
-  if (!signed) return;
-  for (const peer of peers) {
-    peer.send(signed);
-  }
+  if (!signed) return [];
+  return peers.filter((peer) => peer.send(signed)).map((peer) => peer.key);
 }
 
 /**
@@ -806,9 +814,11 @@ async function pickEphemeralTargets(count) {
  * responses, then close all connections.
  * @param {string[]} hashes - Hashes to request
  * @param {boolean} force - Pass to getMissingHashes
+ * @param {number} currentHeight
+ * @param {Set<string>} reached - Given the key of every node the request is sent to.
  * @returns {Promise<Array>} Remaining missing hashes
  */
-async function ephemeralHashRound(hashes, force, currentHeight) {
+async function ephemeralHashRound(hashes, force, currentHeight, reached) {
   const targets = await pickEphemeralTargets(EPHEMERAL_PEERS_COUNT);
   if (targets.length === 0) {
     log.info('syncMissingHashes - No ephemeral targets available');
@@ -829,7 +839,7 @@ async function ephemeralHashRound(hashes, force, currentHeight) {
   try {
     for (let offset = 0; offset < hashes.length; offset += 500) {
       // eslint-disable-next-line no-await-in-loop
-      await broadcastHashRequest(hashes.slice(offset, offset + 500), peers);
+      (await broadcastHashRequest(hashes.slice(offset, offset + 500), peers)).forEach((key) => reached.add(key));
     }
 
     const maxWait = hashes.length * RESPONSE_TIME_PER_HASH_MS + BUFFER_MS;
@@ -916,6 +926,8 @@ async function syncMissingHashes(options = {}) {
 
     const initialCount = missingHashes.length;
     let resolved = localResolved;
+    // Every node asked, over a live connection, for the hashes still missing when it was asked.
+    const reached = new Set();
 
     // Bulk fetch for large gaps (> 500 exceeds single fluxapprequest v2 cap)
     if (missingHashes.length > 500) {
@@ -962,7 +974,7 @@ async function syncMissingHashes(options = {}) {
           log.info(`syncMissingHashes - Round ${round + 1}: requesting ${hashChunk.length} hashes from ${peers.length} peers: ${peerKeys}`);
 
           // eslint-disable-next-line no-await-in-loop
-          await broadcastHashRequest(hashChunk, peers);
+          (await broadcastHashRequest(hashChunk, peers)).forEach((key) => reached.add(key));
         }
 
         const maxWait = allHashes.length * RESPONSE_TIME_PER_HASH_MS + BUFFER_MS;
@@ -980,7 +992,7 @@ async function syncMissingHashes(options = {}) {
     if (missingHashes.length > 0) {
       const beforeEphemeral = missingHashes.length;
       const hashes = missingHashes.map((h) => h.hash);
-      missingHashes = await ephemeralHashRound(hashes, force, currentHeight);
+      missingHashes = await ephemeralHashRound(hashes, force, currentHeight, reached);
       const resolvedEphemeral = beforeEphemeral - missingHashes.length;
       resolved += resolvedEphemeral;
       log.info(`syncMissingHashes - Ephemeral round: resolved ${resolvedEphemeral}, ${missingHashes.length} remaining`);
@@ -1003,6 +1015,8 @@ async function syncMissingHashes(options = {}) {
     let unreachable = 0;
     let minNextRetry = null;
     const backoffOps = [];
+    // Asked of too few nodes to say the message is scarce: no attempt is counted.
+    const counted = reached.size >= REACHED_BEFORE_BACKOFF;
     for (const hashDoc of finalMissing) {
       if (stored.has(hashDoc.hash)) continue;
       // A hash is looked for for HASH_EXPIRY_BLOCKS from this node's first look,
@@ -1014,9 +1028,10 @@ async function syncMissingHashes(options = {}) {
         await messageVerifier.appHashHasMessageNotFound(hashDoc.hash);
         unreachable += 1;
       } else {
-        const attempts = (hashDoc.syncAttempts ?? 0) + 1;
-        const backoffIdx = Math.min(attempts, HASH_RETRY_BACKOFF.length - 1);
-        const nextRetry = currentHeight + HASH_RETRY_BACKOFF[backoffIdx];
+        const attempts = (hashDoc.syncAttempts ?? 0) + (counted ? 1 : 0);
+        const nextRetry = counted
+          ? currentHeight + HASH_RETRY_BACKOFF[Math.min(attempts, HASH_RETRY_BACKOFF.length - 1)]
+          : currentHeight + 1;
         if (minNextRetry === null || nextRetry < minNextRetry) {
           minNextRetry = nextRetry;
         }
@@ -1027,6 +1042,11 @@ async function syncMissingHashes(options = {}) {
           },
         });
       }
+    }
+    if (backoffOps.length > 0) {
+      fluxEventBus.publish('hashSync:backoff', {
+        hashes: backoffOps.length, reached: reached.size, counted, nextRetryHeight: minNextRetry,
+      });
     }
     if (backoffOps.length > 0) {
       await daemonDb.collection(appsHashesCollection).bulkWrite(backoffOps, { ordered: false })

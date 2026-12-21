@@ -462,6 +462,7 @@ export function nodeClient(nodeNum) {
         'hashSync:bulkFetched',
         'hashSync:failed',
         'hashSync:ephemeralRound',
+        'hashSync:backoff',
         'hashRequest:received',
         'hashRequest:responded',
         'message:dispatched',

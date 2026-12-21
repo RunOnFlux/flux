@@ -65,6 +65,7 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.forceRemovalIntervalMs` | 7200000 | 120000 | 60.0x |
 | `fluxapps.globalCmdDelayMs` | 500 | 100 | 5.0x |
 | `fluxapps.hashSyncEphemeralPeers` | 5 | 3 | 1.7x |
+| `fluxapps.hashSyncReachedBeforeBackoff` | 5 | 2 | 2.5x |
 | `fluxapps.hashSyncFallbackRecheckBlocks` | 100 | 10 | 10.0x |
 | `fluxapps.hashSyncMaxRetries` | 3 | 2 | 1.5x |
 | `fluxapps.hashSyncRetryMs` | 300000 | 10000 | 30.0x |

@@ -786,6 +786,8 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 5,
+    // nodes a missing message is asked of, none sending it, before its next ask waits longer each time
+    hashSyncReachedBeforeBackoff: 5,
     // temporary connections other nodes may hold open to this one at once to ask for messages
     hashSyncEphemeralInboundMax: 16,
     hashSyncFallbackRecheckBlocks: 100,

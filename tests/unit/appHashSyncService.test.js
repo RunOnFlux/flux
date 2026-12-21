@@ -102,7 +102,7 @@ describe('appHashSyncService tests', () => {
       ip,
       port,
       source,
-      send: sinon.stub(),
+      send: sinon.stub().returns(true),
       toPeerInfo: () => ({ ip, port }),
     };
   }
@@ -1315,6 +1315,85 @@ describe('appHashSyncService tests', () => {
     // A hash whose message this node holds waits on no peer: the next pass writes its
     // registry row from the stored copy, so the ladder that spaces out asking peers
     // does not apply to it.
+    // The ladder spaces out asking for a message no node sent. A hash is put on it only once
+    // enough nodes were asked: asked of fewer, it is asked for again at the next block.
+    describe('a missing message and the nodes it was asked of', () => {
+      const missing = {
+        hash: 'scarce', txid: 'txs', height: 2554000, value: 10, message: false, syncAttempts: 1, retryFromHeight: 2554000,
+      };
+      const writeFor = (hash) => collectionStub.bulkWrite.args.flatMap(([ops]) => ops)
+        .find((op) => op.updateOne?.filter?.hash === hash)?.updateOne.update.$set;
+      const peers = (n, sends = true) => Array.from({ length: n }, (_, i) => {
+        const peer = makePeer(`10.0.1.${i + 1}`, '16127');
+        peer.send.returns(sends);
+        return peer;
+      });
+      const sync = async () => {
+        dbHelperStub.findInDatabase.resolves([missing]);
+        dbHelperStub.findInDatabase.withArgs(sinon.match.any, MESSAGES).resolves([]);
+        advanceDateOnDelay();
+        try {
+          return await appHashSyncService.syncMissingHashes({ currentHeight: 2555000 });
+        } finally {
+          Date.now.restore();
+        }
+      };
+
+      it('climbs the ladder once five nodes were asked and none sent it', async () => {
+        peerManagerStub.allValues.returns(peers(6));
+
+        const result = await sync();
+
+        expect(writeFor('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555000 + 500 });
+        expect(result.nextRetryHeight).to.equal(2555500);
+      });
+
+      it('is asked for again at the next block, its attempts as they were, when fewer were asked', async () => {
+        peerManagerStub.allValues.returns(peers(4));
+
+        const result = await sync();
+
+        expect(writeFor('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+        expect(result.nextRetryHeight).to.equal(2555001);
+      });
+
+      it('does not count a node the request could not be sent to', async () => {
+        peerManagerStub.allValues.returns([...peers(2), ...peers(4, false).map((p, i) => ({ ...p, key: `10.0.2.${i}:16127` }))]);
+
+        await sync();
+
+        expect(writeFor('scarce')).to.include({ syncAttempts: 1, nextRetryHeight: 2555001 });
+      });
+
+      it('counts the nodes asked over temporary connections with the peers asked', async () => {
+        peerManagerStub.allValues.returns(peers(3));
+        const asked = [makePeer('10.0.3.1', '16127'), makePeer('10.0.3.2', '16127')];
+        asked.forEach((peer) => { peer.close = sinon.stub(); });
+        appHashSyncService = proxyquire('../../ZelBack/src/services/appMessaging/appHashSyncService', {
+          config: serviceConfig,
+          '../dbHelper': dbHelperStub,
+          '../messageHelper': messageHelperStub,
+          '../serviceHelper': serviceHelperStub,
+          '../verificationHelper': verificationHelperStub,
+          '../../lib/log': logStub,
+          './messageStore': messageStoreStub,
+          './messageVerifier': messageVerifierStub,
+          '../utils/fluxBroadcastHelper': fluxBroadcastHelperStub,
+          '../utils/peerState': { peerManager: peerManagerStub },
+          '../nodeConfirmationService': { canSendMessages: sinon.stub().returns(true) },
+          '../utils/FluxPeerSocket': { CLOSE_CODES: { EPHEMERAL_DONE: 4020 } },
+          '../fluxCommunicationUtils': { deterministicFluxList: sinon.stub().resolves(asked.map((p) => ({ ip: p.key }))) },
+          '../fluxCommunication': { openEphemeralConnection: sinon.stub().callsFake(async (key) => asked.find((p) => p.key === key)) },
+          '../fluxNetworkHelper': { getLocalSocketAddress: sinon.stub().resolves('10.0.0.99:16127') },
+          './messageStage': { MessageStage: MemoryStage },
+        });
+
+        await sync();
+
+        expect(writeFor('scarce')).to.include({ syncAttempts: 2, nextRetryHeight: 2555500 });
+      });
+    });
+
     describe('a hash whose message is already stored', () => {
       const backedOff = (hash) => collectionStub.bulkWrite.getCalls().some((call) => call.args[0]
         .some((op) => op.updateOne?.filter?.hash === hash && op.updateOne.update.$set.syncAttempts !== undefined));
