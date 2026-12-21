@@ -3,7 +3,9 @@ const config = require('config');
 const log = require('../../lib/log');
 const { callerAddress } = require('./apiSocket');
 const serviceHelper = require('../serviceHelper');
-const { FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES } = require('./FluxPeerSocket');
+const {
+  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES, EPHEMERAL_HEADER,
+} = require('./FluxPeerSocket');
 const { DEFAULT_API_PORT, compareSocketAddresses } = require('./socketAddressUtils');
 const peerCodec = require('./peerCodec');
 const fluxEventBus = require('./fluxEventBus');
@@ -56,6 +58,9 @@ class FluxPeerManager extends EventEmitter {
   #replacing = new Set();
   /** @type {Map<string, FluxPeerSocket>} */
   #ephemeralPeers = new Map();
+  // Temporary connections other nodes opened to this one, oldest first.
+  /** @type {Map<string, FluxPeerSocket>} */
+  #ephemeralInbound = new Map();
   /** @type {Set<string>} */
   #inboundKeys = new Set();
   /** @type {Set<string>} */
@@ -627,6 +632,9 @@ class FluxPeerManager extends EventEmitter {
       for (const key of [...this.#peers.keys()]) {
         this.evict(key, closeCode, reason);
       }
+      for (const peer of [...this.#ephemeralInbound.values()]) {
+        this.#closeEphemeralInbound(peer, closeCode, reason);
+      }
     } finally {
       this.#deliberateTeardown = false;
     }
@@ -652,6 +660,7 @@ class FluxPeerManager extends EventEmitter {
   addEphemeral(ws, ip, port, options = {}) {
     const peer = new FluxPeerSocket(ws, ip, String(port), this);
     peer.source = PEER_SOURCE.EPHEMERAL;
+    peer.ephemeral = true;
     if (Array.isArray(options.remoteCapabilities) && options.remoteCapabilities.length) {
       peer.remoteCapabilities = new Set(options.remoteCapabilities);
     }
@@ -665,15 +674,81 @@ class FluxPeerManager extends EventEmitter {
   }
 
   /**
-   * Remove an ephemeral peer. No reconnection, no tracking, no threshold events.
-   * @param {string} key
-   * @returns {FluxPeerSocket|null}
+   * Hold a temporary connection another node opened to ask this one a question.
+   *
+   * It is held apart from the peer set, as the asking node holds its end: it
+   * joins no count, takes no part in a crossing or duplicate decision, and is
+   * sent no peer exchange, so a peer connection to the same node opening beside
+   * it leaves it, and its question, standing. One is held per address, the
+   * newer replacing the older, and at most fluxapps.hashSyncEphemeralInboundMax
+   * in all, the oldest closed to make room.
+   * @param {WebSocket} ws
+   * @param {string} ip
+   * @param {string} port
+   * @param {object} [options]
+   * @param {string[]} [options.remoteCapabilities]
+   * @param {number} [options.remoteClockOffsetMs]
+   * @param {string} [options.remoteVersion]
+   * @returns {FluxPeerSocket}
    */
-  removeEphemeral(key) {
-    const peer = this.#ephemeralPeers.get(key);
-    if (!peer) return null;
-    this.#ephemeralPeers.delete(key);
-    log.info(`Ephemeral connection ${key} removed`);
+  addEphemeralInbound(ws, ip, port, options = {}) {
+    const key = `${ip}:${String(port)}`;
+    const previous = this.#ephemeralInbound.get(key);
+    if (previous) this.#closeEphemeralInbound(previous, CLOSE_CODES.DUPLICATE_PEER, 'replaced');
+    const max = config.fluxapps.hashSyncEphemeralInboundMax;
+    while (this.#ephemeralInbound.size >= max) {
+      const oldest = this.#ephemeralInbound.values().next().value;
+      this.#closeEphemeralInbound(oldest, CLOSE_CODES.MAX_CONNECTIONS, `Max number of temporary connections ${max} reached`);
+    }
+    const peer = new FluxPeerSocket(ws, ip, String(port), this);
+    peer.source = PEER_SOURCE.INBOUND;
+    peer.ephemeral = true;
+    if (Array.isArray(options.remoteCapabilities) && options.remoteCapabilities.length) {
+      peer.remoteCapabilities = new Set(options.remoteCapabilities);
+    }
+    if (typeof options.remoteClockOffsetMs === 'number' && !Number.isNaN(options.remoteClockOffsetMs)) {
+      peer.remoteClockOffsetMs = options.remoteClockOffsetMs;
+    }
+    if (typeof options.remoteVersion === 'string' && options.remoteVersion) {
+      peer.remoteVersion = options.remoteVersion;
+    }
+    this.#ephemeralInbound.set(key, peer);
+    log.info(`Ephemeral connection from ${key} established`);
+    return peer;
+  }
+
+  /**
+   * The temporary connections other nodes hold open to this one.
+   * @returns {number}
+   */
+  get ephemeralInboundCount() {
+    return this.#ephemeralInbound.size;
+  }
+
+  /**
+   * Close a temporary connection another node opened, and stop holding it.
+   * @param {FluxPeerSocket} peer
+   * @param {number} code
+   * @param {string} reason
+   * @private
+   */
+  #closeEphemeralInbound(peer, code, reason) {
+    this.#ephemeralInbound.delete(peer.key);
+    peer.detachHandlers();
+    try { peer.ws.close(code, reason); } catch (_e) { /* noop */ }
+  }
+
+  /**
+   * Stop holding a temporary connection, either end's. No reconnection, no
+   * tracking, no threshold events.
+   * @param {FluxPeerSocket} peer
+   * @returns {FluxPeerSocket|null} The connection, when it was held.
+   */
+  removeEphemeral(peer) {
+    const held = peer.direction === DIRECTION.INBOUND ? this.#ephemeralInbound : this.#ephemeralPeers;
+    if (held.get(peer.key) !== peer) return null;
+    held.delete(peer.key);
+    log.info(`Ephemeral connection ${peer.key} removed`);
     return peer;
   }
 
@@ -1442,10 +1517,11 @@ class FluxPeerManager extends EventEmitter {
           metadata.remoteFluxUptime = Number(req.headers['x-flux-uptime']);
         }
       }
+      const ephemeral = req?.headers?.[EPHEMERAL_HEADER] === '1';
       const maxCon = FluxPeerManager.incomingCap(this.numberOfFluxNodes);
       // An inbound connection still in its link handshake holds a socket and
       // its queued frames as surely as one that has joined.
-      if (this.inboundCount + this.#handshakingInboundCount() > maxCon) {
+      if (!ephemeral && this.inboundCount + this.#handshakingInboundCount() > maxCon) {
         setTimeout(() => {
           ws.close(CLOSE_CODES.MAX_CONNECTIONS, `Max number of incomming connections ${maxCon} reached`);
         }, 1000);
@@ -1469,6 +1545,11 @@ class FluxPeerManager extends EventEmitter {
           ws.close(CLOSE_CODES.PRIVATE_IP, 'Peer received is using internal IP');
         }, 1000);
         log.error(`Incoming connection of peer from internal IP not allowed: ${ipv4Peer}`);
+        return;
+      }
+
+      if (ephemeral) {
+        this.addEphemeralInbound(ws, ipv4Peer, port, metadata);
         return;
       }
 
@@ -2080,6 +2161,8 @@ class FluxPeerManager extends EventEmitter {
   reset() {
     this.#handshaking.forEach((peer) => this.#dropHandshaking(peer, CLOSE_CODES.DUPLICATE_PEER, 'reset'));
     this.#peers.clear();
+    this.#ephemeralPeers.clear();
+    this.#ephemeralInbound.clear();
     this.#inboundKeys.clear();
     this.#outboundKeys.clear();
     this.#reconnectQueue.clear();

@@ -2624,6 +2624,27 @@ describe('fluxCommunication tests', () => {
       }
     });
 
+    it('marks a temporary connection as one and a peer connection not', async () => {
+      const marked = (wss) => new Promise((resolve) => {
+        wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-ephemeral']));
+      });
+      wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
+      const askedServer = new WebSocket.Server({ host: '127.0.0.3', port: 16127 });
+      try {
+        daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
+        const peerMark = marked(wsserver);
+        await fluxCommunication.initiateAndHandleConnection('127.0.0.2');
+        expect(await peerMark).to.equal(undefined);
+
+        const temporaryMark = marked(askedServer);
+        await fluxCommunication.openEphemeralConnection('127.0.0.3:16127');
+        expect(await temporaryMark).to.equal('1');
+      } finally {
+        askedServer.clients.forEach((client) => client.terminate());
+        askedServer.close();
+      }
+    });
+
     it('offers the link on a peer connection and not on a temporary one', async () => {
       const offered = (wss) => new Promise((resolve) => {
         wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-capabilities'].split(',')));

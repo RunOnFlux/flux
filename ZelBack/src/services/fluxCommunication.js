@@ -57,7 +57,7 @@ const {
   FluxPeerManager, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES, isValidPeerKey,
 } = require('./utils/FluxPeerManager');
 const { NetworkStateManager } = require('./utils/networkStateManager');
-const { arrivedAuthenticated } = require('./utils/FluxPeerSocket');
+const { arrivedAuthenticated, EPHEMERAL_HEADER } = require('./utils/FluxPeerSocket');
 const { NAK_REASON, buildSyncSignatureMessage, buildSyncSignatureMessageV2 } = require('./utils/peerCodec');
 const { networkHealthMonitor } = require('./utils/NetworkHealthMonitor');
 const announcementFetch = require('./utils/announcementFetch');
@@ -2126,9 +2126,10 @@ async function initiateAndHandleConnection(connection, source = PEER_SOURCE.RAND
  * Open an ephemeral connection to a peer. Returns a promise that resolves
  * with the FluxPeerSocket once connected, or null on failure.
  *
- * It carries one question and never joins the peer set, so it offers no link:
- * an Arcane node holds what arrives on a connection offering one until the link
- * settles, and this end never opens it.
+ * It carries one question and never joins the peer set, at either end: it says
+ * so in its upgrade, and the node it reaches holds it apart from its peers. It
+ * offers no link: an Arcane node holds what arrives on a connection offering one
+ * until the link settles, and this end never opens it.
  * @param {string} connection - IP or IP:port
  * @returns {Promise<FluxPeerSocket|null>}
  */
@@ -2157,6 +2158,7 @@ function openEphemeralConnection(connection) {
           'X-Flux-Capabilities': FLUX_CAPABILITIES.filter((capability) => capability !== arcaneLink.CAPABILITY).join(','),
           'X-Flux-Version': FLUX_VERSION,
           'X-Flux-Uptime': String(Math.floor(process.uptime())),
+          [EPHEMERAL_HEADER]: '1',
         },
       };
       const offsetMs = fluxNetworkHelper.getLocalClockOffsetMs();

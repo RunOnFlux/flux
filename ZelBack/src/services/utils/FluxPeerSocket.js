@@ -120,6 +120,9 @@ const PEER_SOURCE = Object.freeze({
   ARCANE: 'arcane',
 });
 
+// The upgrade header that marks a temporary connection: one question, never a peer.
+const EPHEMERAL_HEADER = 'x-flux-ephemeral';
+
 const DIRECTION = Object.freeze({
   INBOUND: 'inbound',
   OUTBOUND: 'outbound',
@@ -160,6 +163,8 @@ class FluxPeerSocket {
     this.connectionId = FluxPeerSocket.#nextConnectionId;
     FluxPeerSocket.#nextConnectionId += 1;
     this.manager = manager;
+    // A temporary connection, at either end: held apart from the peer set.
+    this.ephemeral = false;
 
     this.latency = null;
     // Reported, so wall clock. The elapsed maths uses the monotonic pair below.
@@ -494,8 +499,8 @@ class FluxPeerSocket {
       log.info(`${this.direction === DIRECTION.INBOUND ? 'Incoming' : 'Outgoing'} connection ${this.direction === DIRECTION.INBOUND ? 'from' : 'to'} ${this.key} closed with code ${evt.code}`);
       if (this.handshaking) {
         manager.removeHandshaking(this);
-      } else if (this.source === PEER_SOURCE.EPHEMERAL) {
-        manager.removeEphemeral(this.key);
+      } else if (this.ephemeral) {
+        manager.removeEphemeral(this);
       } else {
         manager.remove(this.key, evt.code);
       }
@@ -694,14 +699,15 @@ class FluxPeerSocket {
       this.onNakReceived(msgObj.hash, reasonMap[msgObj.reason] ?? msgObj.reason);
       return;
     }
+    // A temporary connection is no peer, so it has no peers to report.
     if (msgObj.type === 'peerExchange') {
-      if (this.remoteCapabilities.has('peerExchange')) {
+      if (!this.ephemeral && this.remoteCapabilities.has('peerExchange')) {
         manager.handlePeerExchange(this, msgObj.outbound || [], msgObj.inbound || []);
       }
       return;
     }
     if (msgObj.type === 'peerUpdate') {
-      if (this.remoteCapabilities.has('peerExchange')) {
+      if (!this.ephemeral && this.remoteCapabilities.has('peerExchange')) {
         manager.handlePeerUpdate(this, msgObj.addOutbound || [], msgObj.addInbound || [], msgObj.rm || []);
       }
       return;
@@ -758,5 +764,5 @@ const FLUX_CAPABILITIES = Object.freeze([
 ]);
 
 module.exports = {
-  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES, arrivedAuthenticated,
+  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES, EPHEMERAL_HEADER, arrivedAuthenticated,
 };

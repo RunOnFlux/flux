@@ -447,6 +447,7 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 5,
+    hashSyncEphemeralInboundMax: 16,
     hashSyncFallbackRecheckBlocks: 100,
     messageReaderIdleMs: 30000,
     syncResponseThrottleMs: 300000,
