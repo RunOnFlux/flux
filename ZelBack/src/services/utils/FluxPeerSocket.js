@@ -107,6 +107,9 @@ const CLOSE_CODES = Object.freeze({
 
   // Inbound on a path port that is not one of config.server.allowedPorts
   PORT_NOT_ALLOWED: 4021,
+
+  // A temporary connection whose opener did not prove it is a listed node
+  EPHEMERAL_UNPROVEN: 4022,
 });
 
 const PEER_SOURCE = Object.freeze({
@@ -122,6 +125,19 @@ const PEER_SOURCE = Object.freeze({
 
 // The upgrade header that marks a temporary connection: one question, never a peer.
 const EPHEMERAL_HEADER = 'x-flux-ephemeral';
+
+// What the opener of a temporary connection signs, over the challenge the node it
+// reached sent on that connection, to prove it is a listed node.
+const EPHEMERAL_PROOF_PURPOSE = 'fluxnodeTemporaryQuestion';
+
+// The frames that settle a temporary connection before its question is taken: the
+// reached node's challenge, the opener's proof over it, and the reached node's word
+// that it holds the connection.
+const EPHEMERAL_FRAME = Object.freeze({
+  CHALLENGE: 'ephemeralChallenge',
+  PROOF: 'ephemeralProof',
+  ACCEPTED: 'ephemeralAccepted',
+});
 
 const DIRECTION = Object.freeze({
   INBOUND: 'inbound',
@@ -757,6 +773,9 @@ const FLUX_CAPABILITIES = Object.freeze([
   // participant, it is not a participant: asking it spends a window waiting for a reply
   // that cannot come, and announcing to it logs an unrecognised type on its side.
   'policyBundle',
+  // This build holds a temporary connection only once its opener proves, over a
+  // challenge it sends, that it is a listed node.
+  'ephemeralProof',
   // This build authenticates links between Arcane nodes (services/arcaneLink.js).
   // Only an Arcane node claims it: a legacy node's fluxbench cannot derive the
   // link secret.
@@ -764,5 +783,6 @@ const FLUX_CAPABILITIES = Object.freeze([
 ]);
 
 module.exports = {
-  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES, EPHEMERAL_HEADER, arrivedAuthenticated,
+  FluxPeerSocket, CLOSE_CODES, PEER_SOURCE, DIRECTION, FLUX_VERSION, FLUX_CAPABILITIES,
+  EPHEMERAL_HEADER, EPHEMERAL_PROOF_PURPOSE, EPHEMERAL_FRAME, arrivedAuthenticated,
 };

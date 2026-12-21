@@ -2645,6 +2645,88 @@ describe('fluxCommunication tests', () => {
       }
     });
 
+    describe('a temporary connection to a node that asks for proof', () => {
+      const CHALLENGE = 'c'.repeat(32);
+      const signingAs = (signer) => loadFluxCommunication({
+        './utils/nodeSigner': {
+          nodeSigner: async () => signer,
+          signedRequestTo: async (_signer, to, fields) => ({ ...fields, to, pubKey: 'operator', signature: 'signed' }),
+        },
+      });
+      // A node that claims ephemeralProof, sends its challenge, and settles the proof with `onProof`.
+      const askingNode = (host, onProof) => {
+        const server = new WebSocket.Server({ host, port: 16127 });
+        server.on('headers', (headers) => headers.push('X-Flux-Capabilities: ephemeralProof'));
+        server.reached = 0;
+        server.on('connection', (ws) => {
+          server.reached += 1;
+          ws.send(JSON.stringify({ type: 'ephemeralChallenge', challenge: CHALLENGE }));
+          ws.on('message', (data) => onProof(ws, JSON.parse(data)));
+        });
+        return server;
+      };
+      const shut = (server) => { server.clients.forEach((client) => client.terminate()); server.close(); };
+      // A node learns the port it serves on as it dials its first peer.
+      const dialledAPeer = async (loaded) => {
+        daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
+        wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
+        await loaded.mod.initiateAndHandleConnection('127.0.0.2');
+      };
+
+      it('answers its challenge with this node\'s signature, and is held once accepted', async () => {
+        const loaded = signingAs({ sign: async () => 'signed' });
+        let received = null;
+        const server = askingNode('127.0.0.4', (ws, msg) => {
+          received = msg;
+          ws.send(JSON.stringify({ type: 'ephemeralAccepted' }));
+        });
+        try {
+          await dialledAPeer(loaded);
+          const peer = await loaded.mod.openEphemeralConnection('127.0.0.4:16127');
+
+          expect(peer, 'held').to.not.equal(null);
+          expect(received.type).to.equal('ephemeralProof');
+          expect(received.proof).to.include({ purpose: 'fluxnodeTemporaryQuestion', challenge: CHALLENGE, to: '127.0.0.4:16127' });
+          peer.close(4018, 'done');
+        } finally {
+          shut(server);
+          loaded.restore();
+        }
+      });
+
+      it('is given up on when its proof is refused', async () => {
+        const loaded = signingAs({ sign: async () => 'signed' });
+        let proven = false;
+        const server = askingNode('127.0.0.4', (ws, msg) => {
+          proven = msg.type === 'ephemeralProof';
+          ws.close(4022, 'unproven');
+        });
+        try {
+          await dialledAPeer(loaded);
+          expect(await loaded.mod.openEphemeralConnection('127.0.0.4:16127')).to.equal(null);
+          expect(proven, 'the node was sent a proof').to.equal(true);
+        } finally {
+          shut(server);
+          loaded.restore();
+        }
+      });
+
+      it('is given up on, sending no proof, by a node that cannot sign', async () => {
+        const loaded = signingAs(null);
+        let received = null;
+        const server = askingNode('127.0.0.4', (ws, msg) => { received = msg; });
+        try {
+          await dialledAPeer(loaded);
+          expect(await loaded.mod.openEphemeralConnection('127.0.0.4:16127')).to.equal(null);
+          expect(server.reached, 'the node was reached').to.equal(1);
+          expect(received).to.equal(null);
+        } finally {
+          shut(server);
+          loaded.restore();
+        }
+      });
+    });
+
     it('offers the link on a peer connection and not on a temporary one', async () => {
       const offered = (wss) => new Promise((resolve) => {
         wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-capabilities'].split(',')));
