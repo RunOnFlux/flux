@@ -52,6 +52,21 @@ for target in "${targets[@]}"; do
   esac
 done
 
+# The node image runs the docker its tag stands for: the default under a plain
+# tag, <version> under one ending -d<version> (build-images.sh). Docker is not in
+# the build context, so the source digest cannot tell two of them apart.
+want_docker="$(test-infra/docker-versions.sh default)"
+for version in $(test-infra/docker-versions.sh); do
+  [ "$TAG" != "${TAG%-d"$version"}" ] && want_docker="$version"
+done
+if have_docker="$(docker image inspect "flux-e2e-fluxos-01:${TAG}" --format '{{index .Config.Labels "flux.e2e.docker"}}' 2>/dev/null)"; then
+  case "$have_docker" in
+    "$want_docker") ;;
+    ''|'<no value>') stale+=("flux-e2e-fluxos-01:${TAG}|names no docker version - build it again") ;;
+    *) stale+=("flux-e2e-fluxos-01:${TAG}|runs docker ${have_docker}, and its tag stands for ${want_docker}") ;;
+  esac
+fi
+
 # A suite whose fixture binary is missing dies in its own before() mid-run, so a
 # missing one refuses the run here, before any suite starts.
 while read -r fixture product; do

@@ -3,11 +3,14 @@ const dockerService = require('../dockerService');
 const globalState = require('../utils/globalState');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const appReconciler = require('./appReconciler');
+const fluxEventBus = require('../utils/fluxEventBus');
 
 // Consumes Docker's container events for the reconciler. A 'die' becomes "this
 // component needs reconciling"; a 'stop' records that something asked Docker to
 // stop the container, which is how the reconciler tells a run that was stopped
-// from one that died (both can exit 137). All restart decisions (restart policy,
+// from one that died (both can exit 137). A network 'disconnect' of a container
+// that is still running is one that has lost a network while it runs, which the
+// reconciler heals. All restart decisions (restart policy,
 // exit code, backoff, operator-stop, in-progress operations) live in
 // appReconciler. On stream reconnect every component is swept, to catch
 // containers orphaned while the stream was down (e.g. a dockerd restart
@@ -51,6 +54,7 @@ async function handleContainerDie(event) {
   // itself when it settles (never by this event), so a die that arrives after
   // the operation resolved simply falls through to a desired-state no-op.
   if (globalState.stoppingContainers.has(containerName)) {
+    fluxEventBus.count('containerEvents:die', containerName, 'skippedStopping');
     return;
   }
 
@@ -74,7 +78,24 @@ async function handleContainerStop(event) {
   await appsRuntimeState.recordStopRequested(containerName, atMs);
 }
 
+// A disconnect names the container by docker's id. A stop or a removal
+// disconnects too, and its container is no longer running by then.
+async function handleNetworkDisconnect(event) {
+  const containerId = event.Actor?.Attributes?.container;
+  if (!containerId) return;
+  let info;
+  try {
+    info = await dockerService.dockerContainerInspect(containerId);
+  } catch (error) {
+    return;
+  }
+  const containerName = (info.Name ?? '').replace(/^\//, '');
+  if (!isFluxContainer(containerName) || !info.State?.Running) return;
+  appReconciler.enqueue(containerName);
+}
+
 function handleContainerEvent(event) {
+  if (event.Type === 'network') return handleNetworkDisconnect(event);
   return event.Action === 'stop' ? handleContainerStop(event) : handleContainerDie(event);
 }
 
@@ -85,7 +106,7 @@ async function subscribe() {
 
   try {
     const stream = await dockerService.dockerGetEvents({
-      filters: { type: ['container'], event: ['die', 'stop'] },
+      filters: { type: ['container', 'network'], event: ['die', 'stop', 'disconnect'] },
     });
     eventStream = stream;
 
@@ -122,7 +143,7 @@ async function subscribe() {
     // a raw socket teardown can emit 'close' without 'error' or 'end'
     stream.on('close', () => onGone('closed'));
 
-    log.info('containerEventsConsumer - listening for container die and stop events');
+    log.info('containerEventsConsumer - listening for container die and stop events and network disconnects');
 
     // a re-established stream may have missed die events while it was down;
     // reconcile every component from actual state to catch orphans
@@ -165,5 +186,6 @@ module.exports = {
   // exposed for tests
   handleContainerDie,
   handleContainerStop,
+  handleNetworkDisconnect,
   handleContainerEvent,
 };
