@@ -78,7 +78,15 @@
  *                 it with an image user (registry-helper.pushTestApp's `user`)
  *                 to probe a mount the way a non-root application meets it.
  *
- *   WRITE_FILE    a path. At start, after WRITE_PROBE, the app writes
+ *   FILE_PROBE    comma-separated files, which must exist. At start, after
+ *                 WRITE_PROBE, the app opens each for appending and closes it
+ *                 again, writing nothing, as the user the container runs as, and
+ *                 logs `file probe ok: <path> (uid <n>)` or
+ *                 `file probe failed: <path> (uid <n>): <reason>`. If any refuses,
+ *                 it exits WRITE_PROBE_EXIT_CODE once every file has been tried:
+ *                 a file mount the way a non-root application meets it.
+ *
+ *   WRITE_FILE    a path. At start, after FILE_PROBE, the app writes
  *                 WRITE_CONTENT (default `written at start`) to it, creating or
  *                 truncating it, as the user the container runs as, and sets its
  *                 mode to WRITE_MODE (octal, default 0644) exactly rather than
@@ -177,10 +185,37 @@ static int write_probe(const char *list)
     return failed;
 }
 
+/* Returns the number of files that refused to be opened for writing. */
+static int file_probe(const char *list)
+{
+    char files[4096];
+    int failed = 0;
+    const unsigned uid = (unsigned)getuid();
+
+    snprintf(files, sizeof(files), "%s", list);
+    for (char *file = strtok(files, ","); file; file = strtok(NULL, ",")) {
+        if (*file == '\0')
+            continue;
+        int fd = open(file, O_WRONLY | O_APPEND);
+        if (fd < 0) {
+            fprintf(stderr, "file probe failed: %s (uid %u): %s\n", file, uid, strerror(errno));
+            failed++;
+            continue;
+        }
+        close(fd);
+        printf("file probe ok: %s (uid %u)\n", file, uid);
+    }
+    fflush(stdout);
+    return failed;
+}
+
 int main(void)
 {
     const char *probe = getenv("WRITE_PROBE");
-    if (probe && write_probe(probe) > 0)
+    const int probe_failed = probe ? write_probe(probe) : 0;
+    const char *files = getenv("FILE_PROBE");
+    const int files_failed = files ? file_probe(files) : 0;
+    if (probe_failed > 0 || files_failed > 0)
         return WRITE_PROBE_EXIT_CODE;
 
     const char *file = getenv("WRITE_FILE");
