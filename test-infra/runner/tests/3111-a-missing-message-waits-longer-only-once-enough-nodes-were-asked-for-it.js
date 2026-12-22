@@ -92,8 +92,13 @@ describe('a missing message waits longer only once enough nodes were asked', fun
     const signed = await signAppSpec(spec, 'fluxappregister', owner);
     hash = hashOfSigned(signed);
     await Promise.all([subject, kept].map((client) => client.withholdMessage(hash)));
-    const result = await registerApp(env.clients[SUBMITTER].url, nodeKey(SUBMITTER + 1), spec, 'fluxappregister', { ownerKey: owner, signed });
-    expect(result.status, `registration: ${JSON.stringify(result.data)}`).to.equal('success');
+    // Two of the four nodes asked to take the message refuse it here, so both others must answer in
+    // time. One that does not has it refused, with nothing stored, and it is submitted again.
+    await waitFor(async () => {
+      const result = await registerApp(env.clients[SUBMITTER].url, nodeKey(SUBMITTER + 1), spec, 'fluxappregister', { ownerKey: owner, signed });
+      if (result.status !== 'success') throw new Error(JSON.stringify(result.data));
+      return true;
+    }, { timeout: 60000, interval: 2000, label: 'the registration taken' });
     await waitFor(() => relayedToFleet(env, hash, { indices: CUT }), { timeout: 30000, interval: 2000, label: `the message relayed to nodes ${CUT}` });
     const paid = subject.getLastEventId();
     const paidAt = CUT.map((i) => env.clients[i].getLastEventId());
