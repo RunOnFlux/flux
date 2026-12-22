@@ -31,7 +31,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       const result = await daemonServiceFluxnodeRpcs.getFluxNodeStatus();
 
       expect(result).to.equal(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getzelnodestatus', [], { useCache: false });
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getfluxnodestatus', [], { useCache: false });
     });
 
     it('should trigger rpc via api handler, response passed', async () => {
@@ -44,7 +44,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getzelnodestatus', [], { useCache: false });
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getfluxnodestatus', [], { useCache: false });
     });
   });
 
@@ -67,7 +67,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       const result = await daemonServiceFluxnodeRpcs.getFluxNodeCount();
 
       expect(result).to.equal(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getzelnodecount');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getfluxnodecount');
     });
 
     it('should trigger rpc, response passed', async () => {
@@ -80,7 +80,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getzelnodecount');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getfluxnodecount');
     });
   });
 
@@ -281,7 +281,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       const result = await daemonServiceFluxnodeRpcs.fluxNodeCurrentWinner();
 
       expect(result).to.equal(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'zelnodecurrentwinner');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'fluxnodecurrentwinner');
     });
 
     it('should trigger rpc, response passed', async () => {
@@ -294,7 +294,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'zelnodecurrentwinner');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'fluxnodecurrentwinner');
     });
   });
 
@@ -390,7 +390,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
         },
       };
       const expectedResponse = 'success';
-      const expectedArgs = ['viewdeterministiczelnodelist', [], { useCache: false }];
+      const expectedArgs = ['viewdeterministicfluxnodelist', [], { useCache: false }];
 
       const result = await daemonServiceFluxnodeRpcs.viewDeterministicFluxNodeList(req);
 
@@ -410,7 +410,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       };
       const res = generateResponse();
       const expectedResponse = 'success';
-      const expectedArgs = ['viewdeterministiczelnodelist', [], { useCache: false }];
+      const expectedArgs = ['viewdeterministicfluxnodelist', [], { useCache: false }];
 
       const result = await daemonServiceFluxnodeRpcs.viewDeterministicFluxNodeList(req, res);
 
@@ -430,7 +430,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
         },
       };
       const expectedResponse = 'success';
-      const expectedArgs = ['viewdeterministiczelnodelist', [req.params.filter], { useCache: false }];
+      const expectedArgs = ['viewdeterministicfluxnodelist', [req.params.filter], { useCache: false }];
 
       const result = await daemonServiceFluxnodeRpcs.viewDeterministicFluxNodeList(req);
 
@@ -449,7 +449,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
         },
       };
       const expectedResponse = 'success';
-      const expectedArgs = ['viewdeterministiczelnodelist', [req.query.filter], { useCache: false }];
+      const expectedArgs = ['viewdeterministicfluxnodelist', [req.query.filter], { useCache: false }];
 
       const result = await daemonServiceFluxnodeRpcs.viewDeterministicFluxNodeList(req);
 
@@ -511,7 +511,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.listFluxNodeConf(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listzelnodeconf', [req.query.filter]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listfluxnodeconf', [req.query.filter]);
     });
 
     it('should trigger rpc, even without params', async () => {
@@ -532,7 +532,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.listFluxNodeConf(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listzelnodeconf', []);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listfluxnodeconf', []);
     });
 
     it('should trigger rpc, all parameters passed in params, response passed', async () => {
@@ -550,7 +550,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listzelnodeconf', [req.params.filter]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'listfluxnodeconf', [req.params.filter]);
     });
   });
 
@@ -597,7 +597,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       const result = await daemonServiceFluxnodeRpcs.createFluxNodeKey(req);
 
       expect(result).to.eql(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'createzelnodekey');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'createfluxnodekey');
     });
 
     it('should trigger rpc,response passed', async () => {
@@ -610,7 +610,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'createzelnodekey');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'createfluxnodekey');
     });
   });
 
@@ -653,7 +653,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       const result = await daemonServiceFluxnodeRpcs.getFluxNodeOutputs();
 
       expect(result).to.eql(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getzelnodeoutputs');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getfluxnodeoutputs');
     });
 
     it('should trigger rpc, response passed', async () => {
@@ -667,7 +667,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getzelnodeoutputs');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'getfluxnodeoutputs');
     });
   });
 
@@ -723,7 +723,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startDeterministicFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministiczelnode', ['alias1', false]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministicfluxnode', ['alias1', false]);
     });
 
     it('should trigger rpc, no lockwallet param, response passed', async () => {
@@ -743,7 +743,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startDeterministicFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministiczelnode', ['alias1', false]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministicfluxnode', ['alias1', false]);
     });
 
     it('should trigger rpc, no alias param, response passed', async () => {
@@ -763,7 +763,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startDeterministicFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministiczelnode', [undefined, true]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministicfluxnode', [undefined, true]);
     });
 
     it('should trigger rpc, all parameters passed in query, response passed', async () => {
@@ -784,7 +784,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startDeterministicFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministiczelnode', ['alias1', true]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministicfluxnode', ['alias1', true]);
     });
 
     it('should trigger rpc, even without params', async () => {
@@ -805,7 +805,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startDeterministicFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministiczelnode', [undefined, false]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministicfluxnode', [undefined, false]);
     });
 
     it('should trigger rpc, all parameters passed in params, response passed', async () => {
@@ -824,7 +824,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministiczelnode', ['alias1', false]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startdeterministicfluxnode', ['alias1', false]);
     });
   });
 
@@ -884,7 +884,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelnode', ['set1', undefined, 'alias1']);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxnode', ['set1', undefined, 'alias1']);
     });
 
     it('should trigger rpc, no set param, response passed', async () => {
@@ -905,7 +905,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelnode', [undefined, false, 'alias1']);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxnode', [undefined, false, 'alias1']);
     });
 
     it('should trigger rpc, no alias param, response passed', async () => {
@@ -926,7 +926,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelnode', ['set1', 'true']);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxnode', ['set1', 'true']);
     });
 
     it('should trigger rpc, all parameters passed in query, response passed', async () => {
@@ -948,7 +948,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelnode', ['set1', false, 'alias1']);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxnode', ['set1', false, 'alias1']);
     });
 
     it('should trigger rpc, even without params', async () => {
@@ -969,7 +969,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
       await daemonServiceFluxnodeRpcs.startFluxNode(req, res);
 
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelnode', [undefined, undefined]);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxnode', [undefined, undefined]);
     });
 
     it('should trigger rpc, all parameters passed in params, response passed', async () => {
@@ -989,7 +989,7 @@ describe('daemonServiceFluxnodeRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelnode', ['set1', false, 'alias1']);
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxnode', ['set1', false, 'alias1']);
     });
   });
   describe('createConfirmationTransaction tests', () => {

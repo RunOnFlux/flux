@@ -68,7 +68,7 @@ describe('Daemon interaction', function () {
     });
 
     it('should have correct node count in deterministic list', async function () {
-      const rpc = await directRpc('viewdeterministiczelnodelist');
+      const rpc = await directRpc('viewdeterministicfluxnodelist');
       expect(rpc.result).to.have.length(NODE_COUNT);
     });
 
@@ -107,7 +107,7 @@ describe('Daemon interaction', function () {
 
     it('should reflect node removal from list', async function () {
       await removeFromNodeList(subnet.nodeIp(3));
-      const rpc = await directRpc('viewdeterministiczelnodelist');
+      const rpc = await directRpc('viewdeterministicfluxnodelist');
       const ips = rpc.result.map((n) => n.ip);
       expect(ips).to.not.include(subnet.nodeIp(3));
       expect(rpc.result).to.have.length(NODE_COUNT - 1);
@@ -116,7 +116,7 @@ describe('Daemon interaction', function () {
     it('should reflect node restoration to list', async function () {
       await removeFromNodeList(subnet.nodeIp(3));
       await restoreToNodeList(subnet.nodeIp(3));
-      const rpc = await directRpc('viewdeterministiczelnodelist');
+      const rpc = await directRpc('viewdeterministicfluxnodelist');
       const ips = rpc.result.map((n) => n.ip);
       expect(ips).to.include(subnet.nodeIp(3));
       expect(rpc.result).to.have.length(NODE_COUNT);

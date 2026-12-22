@@ -23,7 +23,7 @@ const deterministicList = JSON.parse(
  * A node's collateral outpoint, in the form a spec's `nodes` array uses.
  *
  * The other half of how a pin can name a node. It reads from the same fixture the daemon
- * stub answers getzelnodestatus from, so the value a suite pins with is the value the node
+ * stub answers getfluxnodestatus from, so the value a suite pins with is the value the node
  * will report for itself - restating it in a suite is how a pin silently matches nobody.
  * @param {number} index Node index, 0-based, as env.clients is indexed.
  * @returns {string} `<txhash>:<outidx>`

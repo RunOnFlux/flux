@@ -141,7 +141,7 @@ describe('daemonServiceBenchmarkRpcs tests', () => {
       const result = await daemonServiceBenchmarkRpcs.startBenchmarkD();
 
       expect(result).to.eql(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelbenchd');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxbenchd');
     });
 
     it('should trigger rpc, response passed', async () => {
@@ -154,7 +154,7 @@ describe('daemonServiceBenchmarkRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startzelbenchd');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'startfluxbenchd');
     });
   });
 
@@ -215,7 +215,7 @@ describe('daemonServiceBenchmarkRpcs tests', () => {
       const result = await daemonServiceBenchmarkRpcs.stopBenchmarkD();
 
       expect(result).to.eql(expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'stopzelbenchd');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'stopfluxbenchd');
     });
 
     it('should trigger rpc, response passed', async () => {
@@ -228,7 +228,7 @@ describe('daemonServiceBenchmarkRpcs tests', () => {
 
       expect(result).to.equal(`Response: ${expectedResponse}`);
       sinon.assert.calledOnceWithExactly(res.json, expectedResponse);
-      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'stopzelbenchd');
+      sinon.assert.calledOnceWithExactly(daemonServiceUtilsStub, 'stopfluxbenchd');
     });
   });
 });

@@ -195,7 +195,7 @@ async function getNodeIdentity() {
     }
     nodeIdentityCache = {
       nodeTxid,
-      // getzelnodestatus returns outidx as a string; keep the stored type
+      // getfluxnodestatus returns outidx as a string; keep the stored type
       // numeric so fleet-level queries never juggle '0' vs 0
       nodeOutidx: nodeOutidx === null ? null : Number(nodeOutidx),
       nodeIp: node.ip ?? null,

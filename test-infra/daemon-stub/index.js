@@ -629,10 +629,9 @@ const rpcHandlers = {
   getmempoolinfo: () => ({ size: 0, bytes: 0, usage: 0 }),
   getrawmempool: () => [...mempool, ...pooledConfirmationTxids.values()],
 
-  viewdeterministiczelnodelist: (params, sourceIp) => publishedNodeList(sourceIp),
   viewdeterministicfluxnodelist: (params, sourceIp) => publishedNodeList(sourceIp),
 
-  getzelnodestatus: (params, sourceIp) => {
+  getfluxnodestatus: (params, sourceIp) => {
     const node = nodeBySourceIp(sourceIp);
     const clean = sourceIp.replace('::ffff:', '');
     const override = nodeStatusOverrides.get(clean);
@@ -661,9 +660,7 @@ const rpcHandlers = {
     };
   },
 
-  getfluxnodestatus: function f(params, sourceIp) { return this.getzelnodestatus(params, sourceIp); },
-
-  getzelnodecount: () => ({
+  getfluxnodecount: () => ({
     total: deterministicNodeList.length,
     stable: deterministicNodeList.length,
     enabled: deterministicNodeList.length,
@@ -673,13 +670,10 @@ const rpcHandlers = {
     'onion-total': 0,
   }),
 
-  getfluxnodecount: function f(params) { return this.getzelnodecount(params); },
-
   getdoslist: () => [],
   getstartlist: () => [],
 
   listfluxnodes: (params, sourceIp) => publishedNodeList(sourceIp),
-  listzelnodes: (params, sourceIp) => publishedNodeList(sourceIp),
 
   getrawtransaction: (params) => {
     const txid = params[0];
@@ -919,7 +913,7 @@ async function answerRpc(handlers, request, sourceIp, port) {
   if (requestJournal.length > MAX_JOURNAL_SIZE) requestJournal.shift();
 
   if (rpcFailures.has(cleanIp)) {
-    const statusAsked = ['getfluxnodestatus', 'getzelnodestatus'].includes(method.toLowerCase());
+    const statusAsked = method.toLowerCase() === 'getfluxnodestatus';
     if (statusAsked && rpcFailures.get(cleanIp).namesCollateral) {
       const node = nodeBySourceIp(cleanIp);
       return { body: { result: { status: 'LOADING_CHAIN', collateral: node?.collateral ?? null }, error: null, id } };
