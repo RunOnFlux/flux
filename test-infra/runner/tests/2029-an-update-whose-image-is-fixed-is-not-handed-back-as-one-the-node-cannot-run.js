@@ -3,19 +3,22 @@
  * A specification a node found it cannot run, whose image is then republished
  * with a build for the node, is no longer one the node hands back.
  *
- * Three nodes hold one app, and every give-up pass is held at its start. The
+ * Three nodes hold one app, nodes 1 to 3: node 0 has no room for it. Every give-up
+ * pass is held at its start. The
  * owner's update adds a component, extra, whose tag is moved to an s390x image
  * once the update is delivered: each holder's update pass declines the update
  * and finds the registered specification is one it cannot run. extra's tag is
- * then moved back to an amd64 image, and each holder's next update pass checks
- * every image again, finds them runnable, and is held at update:afterTeardown,
- * before it writes the app's new row. The give-up passes are released there:
- * the specification is still the registered one and the node still runs the one
- * before it, so a holder that still counted it unrunnable would report the app
- * UNSUITED and hand it back in its turn. Released, the update installs extra.
+ * then moved back to an amd64 image, and each holder, asking again, checks every
+ * image, finds them runnable and is ready to switch (update:ready). Switches are
+ * held at update:afterTeardown, before the app's new row is written: the first
+ * holder whose group's slot comes is held there, down, and the others wait for it.
+ * The give-up passes are released there: the specification is still the registered
+ * one and every node still runs the one before it, so a holder that still counted
+ * it unrunnable would report the app UNSUITED and hand it back in its turn.
+ * Released, the update installs extra on every holder, a group at a time.
  *
- * DRIVEN BY BLOCKS: the update pass fires every 16 to 36 blocks here (suite 85),
- * so each drive to it is budgeted at three passes.
+ * A drive is budgeted by the product's rule for three holders and a declined update
+ * (updateBlocks).
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -27,18 +30,21 @@ import { bootAndPeer, waitForInstanceCount } from '../framework/reconciler-suite
 import { deliverApp } from '../framework/app-delivery.js';
 import { getAppContainerId } from '../framework/container.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
+import { updateBlocks } from '../framework/update-rollout.js';
 import { dbClient } from '../framework/db-client.js';
 import { GIVE_UP_PERIOD_BLOCKS, PASS_PERIOD_BLOCKS, RESIDENTIAL_PACING, seedApp } from '../framework/residential-fleet.js';
 import { allowFromNow } from '../framework/time-budget.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { afterTeardown } from '../framework/teardown-hook.js';
 
-const NODES = 3;
+const NODES = 4;
 const GIVEUP_BEFORE_PASS = 'giveUp:beforePass';
 const UPDATE_AFTER_TEARDOWN = 'update:afterTeardown';
-const HOLDERS = [0, 1, 2];
-// three update passes at the longest period (suite 85)
-const UPDATE_PASS_BLOCKS = 108;
+// The app's holders, off node 0, which has no room for it (NO_ROOM).
+const HOLDERS = [1, 2, 3];
+const NO_ROOM = { lockedSystemResources: { hdd: 0, extrahdd: 228 } };
+// a declined update asked again, then each of the holders' groups in its slot
+const UPDATE_BLOCKS = updateBlocks({ holders: HOLDERS.length, declined: true });
 // two give-up passes
 const GIVEUP_PASS_BLOCKS = 2 * GIVE_UP_PERIOD_BLOCKS;
 
@@ -56,8 +62,8 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
     .filter((e) => e.id > afterId && e.event === name && predicate(e.data));
   const declinedUnrunnable = (index) => eventsOf(index, 'app:updateDeclined',
     (d) => d.name === appName && d.hash === updated.hash && d.unrunnable === true, afterUpdate[index]).length > 0;
-  const heldAfterTeardown = (index, afterId) => eventsOf(index, 'checkpoint:held',
-    (d) => d.name === UPDATE_AFTER_TEARDOWN && d.key === appName, afterId).length > 0;
+  const readyToSwitch = (index, afterId) => eventsOf(index, 'update:ready',
+    (d) => d.name === appName && d.hash === updated.hash, afterId).length > 0;
 
   before(async function () {
     this.timeout(1500000);
@@ -65,6 +71,8 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
       hookCtx: this,
       nodes: NODES,
       tickerAutostart: false,
+      nodeTiers: { 1: 'CUMULUS' },
+      nodeConfigOverrides: { 0: NO_ROOM },
       configOverrides: {
         fluxapps: {
           // The give-up pass hangs off the last block of a burst; a cached height
@@ -77,8 +85,10 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
     });
     await bootAndPeer(env);
 
-    const app = await seedApp(env, appName, { instances: NODES });
-    await waitForInstanceCount(env, appName, NODES, { timeout: 300000 });
+    const app = await seedApp(env, appName, { instances: HOLDERS.length });
+    await waitForInstanceCount(env, appName, HOLDERS.length, { timeout: 300000 });
+    const holding = await Promise.all(env.clients.map(async (c, i) => Boolean(await dbClient(i + 1).localApp(appName))));
+    expect(holding, 'fixture: the app is on nodes 1 to 3 and not on node 0').to.deep.equal(env.clients.map((c, i) => HOLDERS.includes(i)));
 
     await Promise.all(HOLDERS.map((i) => client(i).holdCheckpoint(GIVEUP_BEFORE_PASS)));
     await pushImage(extraRepo, 'v1');
@@ -96,21 +106,21 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
     await pushImage(extraRepo, 'v1', 'another architecture', { architecture: 's390x' });
     await stopTicker();
     await driveUntil(HOLDERS.map(client), async () => HOLDERS.every(declinedUnrunnable), {
-      blocks: UPDATE_PASS_BLOCKS, label: 'every holder declines the update as one it cannot run',
+      blocks: UPDATE_BLOCKS, label: 'every holder declines the update as one it cannot run',
     });
 
-    // The image is fixed, and every holder's next update pass finds it runnable
-    // and is held before it writes the new row.
-    await pushImage(extraRepo, 'v1', 'fixed');
-    const beforeRecheck = env.clients.map((each) => each.getLastEventId());
+    // The image is fixed: every holder, asking again, finds it runnable and is ready
+    // to switch, and every switch is held before it writes the new row.
     await Promise.all(HOLDERS.map((i) => client(i).holdCheckpoint(UPDATE_AFTER_TEARDOWN, appName)));
-    await driveUntil(HOLDERS.map(client), async () => HOLDERS.every((i) => heldAfterTeardown(i, beforeRecheck[i])), {
-      blocks: UPDATE_PASS_BLOCKS, label: 'every holder checks the fixed image and holds before writing the new row',
+    const beforeRecheck = env.clients.map((each) => each.getLastEventId());
+    await pushImage(extraRepo, 'v1', 'fixed');
+    await driveUntil(HOLDERS.map(client), async () => HOLDERS.every((i) => readyToSwitch(i, beforeRecheck[i])), {
+      blocks: UPDATE_BLOCKS, label: 'every holder checks the fixed image and is ready to switch',
     });
     // eslint-disable-next-line no-restricted-syntax
     for (const index of HOLDERS) {
       // eslint-disable-next-line no-await-in-loop
-      expect((await dbClient(index + 1).localApp(appName))?.hash, `fixture: node ${index} wrote the new row before the hold`).to.equal(app.hash);
+      expect((await dbClient(index + 1).localApp(appName))?.hash, `fixture: node ${index} wrote the new row`).to.equal(app.hash);
     }
   });
 
@@ -142,6 +152,6 @@ describe('2029: an update whose image is fixed is not handed back as one the nod
       const done = await Promise.all(HOLDERS.map(async (i) => (await dbClient(i + 1).localApp(appName))?.hash === updated.hash
         && Boolean(await getAppContainerId(client(i).container, appName, 'extra'))));
       return done.every(Boolean);
-    }, { blocks: UPDATE_PASS_BLOCKS, label: 'every holder writes the new row and runs extra' });
+    }, { blocks: UPDATE_BLOCKS, label: 'every holder writes the new row and runs extra' });
   });
 });

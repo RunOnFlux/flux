@@ -4286,8 +4286,8 @@ describe('FluxPeerManager tests', () => {
 
     it('should remove ephemeral peer without triggering reconnection', () => {
       const ws = createMockWs('50.0.0.1');
-      manager.addEphemeral(ws, '50.0.0.1', '16127');
-      const removed = manager.removeEphemeral('50.0.0.1:16127');
+      const peer = manager.addEphemeral(ws, '50.0.0.1', '16127');
+      const removed = manager.removeEphemeral(peer);
       expect(removed).to.not.be.null;
       expect(removed.key).to.equal('50.0.0.1:16127');
       // Should not be in reconnect queue
@@ -4305,7 +4305,7 @@ describe('FluxPeerManager tests', () => {
       const keys = [...manager.allValues()].map((p) => p.key);
       expect(keys).to.include('50.0.0.1:16127');
       // Remove ephemeral — regular should still exist
-      manager.removeEphemeral('50.0.0.1:16127');
+      manager.removeEphemeral(ephemeral);
       expect(manager.has('50.0.0.1:16127')).to.be.true;
       // Remove regular — should be gone
       manager.remove('50.0.0.1:16127');
@@ -4318,6 +4318,178 @@ describe('FluxPeerManager tests', () => {
         remoteCapabilities: ['transmissionTimestamps', 'appStateSync'],
       });
       expect(peer.remoteCapabilities.has('appStateSync')).to.be.true;
+    });
+  });
+
+  describe('temporary connections another node opens', () => {
+    const ephemeralReq = (ip, headers = {}) => createMockReq(ip, { 'x-flux-ephemeral': '1', ...headers });
+    const sent = (ws) => ws.send.args.map(([frame]) => JSON.parse(frame));
+    // Admitted for `signer` (by default one of its own), then opened.
+    const openFrom = (ip, { signer = `key:${ip}`, headers, port = '16127' } = {}) => {
+      const ws = createMockWs(ip);
+      const request = ephemeralReq(ip, headers);
+      manager.ephemeralAdmitted(request, signer);
+      manager.validateAndAddInbound(ws, port, request);
+      return ws;
+    };
+    const closedWith = (ws, code) => ws.close.args.some(([closeCode]) => closeCode === code);
+
+    beforeEach(() => {
+      manager.numberOfFluxNodes = 10000;
+    });
+
+    it('holds none that was not admitted, whatever its header says', () => {
+      const ws = createMockWs('8.8.8.8');
+      manager.validateAndAddInbound(ws, '16127', ephemeralReq('8.8.8.8'));
+
+      expect(closedWith(ws, CLOSE_CODES.EPHEMERAL_NOT_ADMITTED)).to.equal(true);
+      expect(manager.ephemeralInboundCount).to.equal(0);
+      expect(manager.has('8.8.8.8:16127'), 'held as a peer').to.equal(false);
+    });
+
+    describe('once admitted', () => {
+      it('holds it apart from the peer set and sends it no peer exchange', async () => {
+        const spy = sinon.spy();
+        manager.on('peerThresholdReached', spy);
+        const ws = await openFrom('8.8.8.8');
+
+        expect(manager.ephemeralInboundCount).to.equal(1);
+        expect(manager.has('8.8.8.8:16127')).to.equal(false);
+        expect(manager.inboundCount).to.equal(0);
+        expect(sent(ws)).to.deep.equal([]);
+        sinon.assert.notCalled(ws.close);
+        expect(spy.called).to.equal(false);
+      });
+
+      it('keeps it when a peer connection to the same node opens beside it', async () => {
+        const ws = await openFrom('8.8.8.8');
+        manager.add(createMockWs('8.8.8.8'), '8.8.8.8', '16127', { source: PEER_SOURCE.RANDOM });
+        manager.validateAndAddInbound(createMockWs('8.8.8.8'), '16127', createMockReq('8.8.8.8'));
+
+        sinon.assert.notCalled(ws.close);
+        expect(manager.ephemeralInboundCount).to.equal(1);
+        expect(manager.has('8.8.8.8:16127')).to.equal(true);
+      });
+
+      it('takes one while a peer connection to the same node is held', async function () {
+        this.timeout(5000);
+        const peerWs = createMockWs('8.8.8.8');
+        manager.add(peerWs, '8.8.8.8', '16127', { source: PEER_SOURCE.RANDOM });
+        const ws = await openFrom('8.8.8.8');
+
+        // A duplicate peer connection is closed a second after it arrives.
+        await new Promise((resolve) => { setTimeout(resolve, 1100); });
+        sinon.assert.notCalled(ws.close);
+        sinon.assert.notCalled(peerWs.close);
+        expect(manager.ephemeralInboundCount).to.equal(1);
+        expect(manager.get('8.8.8.8:16127').ws).to.equal(peerWs);
+      });
+
+      it('takes one when the inbound peer slots are full', async () => {
+        manager.numberOfFluxNodes = 0;
+        for (let i = 0; i < 200; i += 1) {
+          const ip = `${100 + Math.floor(i / 256)}.${i % 256}.0.1`;
+          manager.add(createMockWs(ip), ip, '16127', { source: PEER_SOURCE.INBOUND });
+        }
+        const ws = await openFrom('8.8.8.8');
+
+        expect(manager.ephemeralInboundCount).to.equal(1);
+        sinon.assert.notCalled(ws.close);
+      });
+
+      describe('when it holds as many as it may', () => {
+        const max = config.fluxapps.hashSyncEphemeralInboundMax;
+        const closed = (sockets) => sockets.filter((ws) => closedWith(ws, CLOSE_CODES.MAX_CONNECTIONS));
+
+        it('closes the oldest when every one is another node\'s', () => {
+          const sockets = Array.from({ length: max + 1 }, (_, i) => openFrom(`9.9.${i}.1`));
+
+          expect(closed(sockets)).to.deep.equal([sockets[0]]);
+          expect(manager.ephemeralInboundCount).to.equal(max);
+        });
+
+        it('closes the oldest of the signer holding the most, older ones of others standing', () => {
+          const others = Array.from({ length: 4 }, (_, i) => openFrom(`9.9.${i}.1`));
+          const many = Array.from({ length: max - 4 }, (_, i) => openFrom(`7.7.${i}.1`, { signer: 'key:operator' }));
+          const newcomer = openFrom('8.8.8.8');
+
+          expect(closed([...others, ...many, newcomer])).to.deep.equal([many[0]]);
+        });
+
+        it('takes a signer\'s own oldest for one more of its own, however often it comes', () => {
+          const others = Array.from({ length: max - 1 }, (_, i) => openFrom(`9.9.${i}.1`));
+          const again = Array.from({ length: 3 * max }, () => openFrom('7.7.7.7', { signer: 'key:operator' }));
+
+          expect(closed(others)).to.deep.equal([]);
+          expect(closed(again)).to.deep.equal(again.slice(0, -1));
+        });
+
+        it('never refuses the newcomer', () => {
+          for (let i = 0; i < 3 * max; i += 1) {
+            const ws = openFrom(`9.9.${i}.1`, { signer: `key:${i % 5}` });
+            expect(closed([ws]), `newcomer ${i}`).to.deep.equal([]);
+          }
+          expect(manager.ephemeralInboundCount).to.equal(max);
+        });
+      });
+
+      it('holds several nodes behind one address, signing with one key, side by side', () => {
+        const sockets = ['16127', '16137', '16147'].map((port) => openFrom('8.8.8.8', { signer: 'key:operator', port }));
+
+        sockets.forEach((ws) => sinon.assert.notCalled(ws.close));
+        expect(manager.ephemeralInboundCount).to.equal(3);
+      });
+
+      it('closes one that stops answering pings, as a peer is', async () => {
+        const ws = await openFrom('8.8.8.8');
+        for (let i = 0; i <= config.peers.wsMaxMissedPongs; i += 1) manager.pingAll();
+
+        sinon.assert.calledOnce(ws.terminate);
+      });
+
+      it('keeps one that answers its pings', async () => {
+        const ws = await openFrom('8.8.8.8');
+        for (let i = 0; i <= config.peers.wsMaxMissedPongs; i += 1) {
+          manager.pingAll();
+          ws.emit('pong');
+        }
+
+        sinon.assert.callCount(ws.ping, config.peers.wsMaxMissedPongs + 1);
+        sinon.assert.notCalled(ws.terminate);
+      });
+
+      it('stops holding one that closes', async () => {
+        const ws = await openFrom('7.7.7.7');
+        ws.onclose({ code: CLOSE_CODES.EPHEMERAL_DONE });
+        expect(manager.ephemeralInboundCount).to.equal(0);
+      });
+
+      it('closes every one when the node drops its peers', async () => {
+        const ws = await openFrom('8.8.8.8');
+        manager.disconnectAll();
+
+        sinon.assert.calledWith(ws.close, CLOSE_CODES.NODE_UNCONFIRMED);
+        expect(manager.ephemeralInboundCount).to.equal(0);
+      });
+
+      it('takes no binary peer exchange or update over it', async () => {
+        manager.add(createMockWs('8.8.8.8'), '8.8.8.8', '16127', { source: PEER_SOURCE.RANDOM, remoteCapabilities: ['peerExchange'] });
+        manager.handlePeerExchange(manager.get('8.8.8.8:16127'), ['60.0.0.1:16127'], []);
+        const ws = await openFrom('8.8.8.8', { headers: { 'x-flux-capabilities': 'peerExchange,binaryMessages' } });
+        ws.onmessage({ data: peerCodec.encodePeerExchange(['50.0.0.1:16127'], []) });
+        ws.onmessage({ data: peerCodec.encodePeerUpdate(['50.0.0.2:16127'], [], ['60.0.0.1:16127']) });
+
+        const entry = manager.getTopologyEntry('8.8.8.8:16127');
+        expect([...entry.outbound]).to.deep.equal(['60.0.0.1:16127']);
+      });
+
+      it('takes no peer exchange over it', async () => {
+        manager.add(createMockWs('8.8.8.8'), '8.8.8.8', '16127', { source: PEER_SOURCE.RANDOM, remoteCapabilities: ['peerExchange'] });
+        const ws = await openFrom('8.8.8.8', { headers: { 'x-flux-capabilities': 'peerExchange' } });
+        ws.onmessage({ data: JSON.stringify({ type: 'peerExchange', outbound: ['50.0.0.1:16127'], inbound: [] }) });
+
+        expect(manager.hasTopologyEntry('8.8.8.8:16127')).to.equal(false);
+      });
     });
   });
 

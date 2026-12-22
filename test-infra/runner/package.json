@@ -17,6 +17,7 @@
     "mongodb": "^7.2.0",
     "socket.io-client": "~4.8.1",
     "testcontainers": "^12.2.2",
-    "undici": "8.14.1"
+    "undici": "8.14.1",
+    "ws": "^8.18.3"
   }
 }

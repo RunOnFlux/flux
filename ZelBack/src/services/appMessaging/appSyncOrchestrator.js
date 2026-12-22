@@ -74,7 +74,6 @@ const MIN_SYNC_COMPLETIONS = config.fluxapps.appSyncMinCompletions ?? 3;
 const SYNC_TIMEOUT_MS = config.fluxapps.syncTimeoutMs ?? 120000;
 const HASH_SYNC_MAX_RETRIES = config.fluxapps.hashSyncMaxRetries ?? 3;
 const HASH_SYNC_RETRY_MS = config.fluxapps.hashSyncRetryMs ?? 300000;
-const FALLBACK_RECHECK_BLOCKS = config.fluxapps.hashSyncFallbackRecheckBlocks ?? 100;
 const FALLBACK_MINUTES = config.fluxapps.appSyncFallbackMinutes ?? 125;
 // A chain fact, not a policy: blocks are 30 seconds since the PON fork
 // (config.fluxapps.daemonPONFork), so two a minute. Not a knob - a node that
@@ -179,7 +178,6 @@ class AppSyncOrchestrator {
   #ephemeralWriteFailedHandler = null;
   #ephemeralProgressHandler = null;
   #ephemeralBusyHandler = null;
-  #hashUnresolvedHandler = null;
 
   #hashCheckRequestedHandler = null;
 
@@ -233,7 +231,6 @@ class AppSyncOrchestrator {
   #reconcileAgain = false;
   #hashSyncAttempts = 0;
   #hashSyncRetryTimer = null;
-  #nextHashRetryHeight = 0;
   #lastBlockHeight = 0;
   #fluxVersion = null;
 
@@ -358,8 +355,6 @@ class AppSyncOrchestrator {
     this.#ephemeralBusyHandler = (peerKey) => this.#onEphemeralSyncBusy(peerKey);
     appSyncEvents.on(EVENTS.EPHEMERAL_SYNC_BUSY, this.#ephemeralBusyHandler);
 
-    this.#hashUnresolvedHandler = () => this.#onHashUnresolved();
-    appSyncEvents.on(EVENTS.HASH_UNRESOLVED, this.#hashUnresolvedHandler);
 
     this.#hashCheckRequestedHandler = () => {
       this.#hashCheckRequested = true;
@@ -1085,32 +1080,34 @@ class AppSyncOrchestrator {
     }
   }
 
-  #onHashUnresolved() {
-    if (!this.#hashSyncComplete && !this.#hashSyncGaveUp) return;
-    // New unresolved hash — schedule immediate check on next block
-    this.#nextHashRetryHeight = 0;
-  }
-
+  /**
+   * Looks for the app messages that are due at a block. A block that comes while a search
+   * runs starts none; what it left due is found by the next.
+   * @param {number} blockHeight
+   * @returns {Promise<void>}
+   */
   async #checkHashRetry(blockHeight) {
     if (!this.#hashSyncComplete && !this.#hashSyncGaveUp) return;
     if (!this.#canSendMessages) return;
     if (this.#syncInProgress) return;
-    if (blockHeight < this.#nextHashRetryHeight) return;
 
-    this.#syncInProgress = true;
     try {
       if (!this.#upgradeResetDone) {
         await this.#checkVersionUpgrade();
         await this.#writeVersionMarker();
       }
-      const result = await appHashSyncService.syncMissingHashes({ currentHeight: this.#lastBlockHeight });
-      this.#nextHashRetryHeight = result.nextRetryHeight ?? (this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS);
-      if (result.missing > 0) {
-        log.info(`AppSyncOrchestrator - Hash retry: ${result.resolved} resolved, ${result.missing} remaining, next check at block ${this.#nextHashRetryHeight}`);
-      }
+      if (!await appHashSyncService.hashesDue(blockHeight)) return;
     } catch (error) {
       log.error(`AppSyncOrchestrator - Hash retry failed: ${error.message}`);
-      this.#nextHashRetryHeight = this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS;
+      return;
+    }
+    if (this.#syncInProgress) return;
+    this.#syncInProgress = true;
+    try {
+      const result = await appHashSyncService.syncMissingHashes({ currentHeight: this.#lastBlockHeight });
+      log.info(`AppSyncOrchestrator - Hash retry: ${result.resolved} resolved, ${result.missing} remaining`);
+    } catch (error) {
+      log.error(`AppSyncOrchestrator - Hash retry failed: ${error.message}`);
     } finally {
       this.#syncInProgress = false;
     }
@@ -1173,7 +1170,6 @@ class AppSyncOrchestrator {
         log.info('AppSyncOrchestrator - Hash sync complete');
       }
       this.#hashSyncComplete = true;
-      this.#nextHashRetryHeight = result.nextRetryHeight ?? (this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS);
       await this.#writeVersionMarker();
       await this.#rebuildDb();
       fluxEventBus.publish('hashSync:complete', { attempt: this.#hashSyncAttempts, missing: result.missing });
@@ -1190,7 +1186,6 @@ class AppSyncOrchestrator {
       } else {
         log.warn('AppSyncOrchestrator - Hash sync retries exhausted, falling back to block timer and block-driven hash retries');
         this.#hashSyncGaveUp = true;
-        this.#nextHashRetryHeight = this.#lastBlockHeight + FALLBACK_RECHECK_BLOCKS;
       }
     } finally {
       this.#syncInProgress = false;
@@ -1442,9 +1437,6 @@ class AppSyncOrchestrator {
     if (this.#ephemeralUnverifiedHandler) {
       appSyncEvents.removeListener(EVENTS.EPHEMERAL_SYNC_UNVERIFIED, this.#ephemeralUnverifiedHandler);
       appSyncEvents.removeListener(EVENTS.EPHEMERAL_SYNC_WRITE_FAILED, this.#ephemeralWriteFailedHandler);
-    }
-    if (this.#hashUnresolvedHandler) {
-      appSyncEvents.removeListener(EVENTS.HASH_UNRESOLVED, this.#hashUnresolvedHandler);
     }
     if (this.#hashCheckRequestedHandler) {
       appSyncEvents.removeListener(EVENTS.HASH_CHECK_REQUESTED, this.#hashCheckRequestedHandler);

@@ -86,6 +86,7 @@ let stopped = false; // set by stop(): nothing is enqueued or retried until star
 // before what the node holds of its apps is synced.
 let heldForDatabase = false;
 let stopDatabaseWatch = null;
+let stopReleaseWatch = null;
 
 // while an install/remove/redeploy/backup/restore or a deliberate stop owns a
 // container, defer and re-check shortly (the operation also re-enqueues on
@@ -441,13 +442,18 @@ async function passesActingOn(mainAppName, type) {
   await Promise.all(passes);
 }
 
-operationRegistry.onReleased((mainAppName) => {
+/**
+ * Passes again, on the next turn, the components that waited for the app's
+ * operation to end. Told by the operation registry while the reconciler runs.
+ * @param {string} mainAppName The app whose lease was released.
+ */
+function passReleased(mainAppName) {
   const identifiers = awaitingRelease.get(mainAppName);
   if (!identifiers) return;
   awaitingRelease.delete(mainAppName);
   // eslint-disable-next-line no-use-before-define
   setImmediate(() => identifiers.forEach((identifier) => enqueue(identifier)));
-});
+}
 
 /**
  * Whether another subsystem currently owns this container - an install, removal or
@@ -1980,6 +1986,7 @@ async function start() {
   started = true;
   stopped = false;
   operationRegistry.setBeforeRun(passesActingOn);
+  stopReleaseWatch = operationRegistry.onReleased(passReleased);
   const stopLoss = globalState.localDatabase.onEdge((edge) => {
     if (edge === Edge.LOSS_CONFIRMED) heldForDatabase = true;
   });
@@ -2021,6 +2028,9 @@ function stop() {
   started = false;
   stopped = true;
   operationRegistry.setBeforeRun(null);
+  stopReleaseWatch?.();
+  stopReleaseWatch = null;
+  awaitingRelease.clear();
   backoffTimers.forEach((t) => clearTimeout(t));
   backoffTimers.clear();
   unhandledFailures.clear();

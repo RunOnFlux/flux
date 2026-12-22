@@ -103,9 +103,13 @@ const Checkpoint = Object.freeze({
   // A spawner attempt has chosen its app and made its claim, and has not yet
   // taken the spawner's lock for its install. Keyed by the app name.
   SPAWNER_BEFORE_INSTALL: 'spawner:beforeInstall',
-  // A give-up pass has decided to hand an app back and has not yet checked the
-  // chain height or started the removal. Keyed by the app name.
+  // A give-up pass has decided to remove an app and its safety gate has let it,
+  // and the removal has not started: for a hand-back, the chain height is not yet
+  // checked either. Keyed by the app name.
   GIVEUP_BEFORE_REMOVAL: 'giveUp:beforeRemoval',
+  // A give-up pass has read the apps this node holds, decrypted, and has decided
+  // about none of them.
+  GIVEUP_AFTER_READ: 'giveUp:afterRead',
   // A copy is stopped to be handed back and its folder is not yet scanned. Keyed by
   // the folder id.
   LEAVING_COPY_BEFORE_SCAN: 'leavingCopy:beforeScan',
@@ -136,8 +140,8 @@ const Checkpoint = Object.freeze({
   // An in-place update has taken down the components it drops or replaces and
   // has not yet written the app's new row. Keyed by the app's name.
   UPDATE_AFTER_TEARDOWN: 'update:afterTeardown',
-  // An update pass has read the installed apps and not yet handed this app's
-  // update to the app's manager. Keyed by the app's name.
+  // Any step of an app's update - preparing it or switching to it - before it is
+  // handed to the app's manager. Keyed by the app's name.
   REINSTALL_BEFORE_UPDATE: 'reinstall:beforeUpdate',
   // A volume's image is allocated under its build name and not yet formatted.
   // Keyed by the app's name.
@@ -148,6 +152,19 @@ const Checkpoint = Object.freeze({
   // A volume's image is under its own name and recorded, and not yet mounted.
   // Keyed by the app's name.
   VOLUME_BEFORE_MOUNT: 'volume:beforeMount',
+  // A shrink's copy and the volume are unmounted and the copy's UUID recorded as
+  // the shrink's intent; the copy is not yet renamed over the image. Keyed by the
+  // component's docker app id.
+  SHRINK_BEFORE_RENAME: 'shrink:beforeRename',
+  // A shrink's copy is renamed over the image; the image is not yet recorded.
+  // Keyed by the component's docker app id.
+  SHRINK_BEFORE_RECORD: 'shrink:beforeRecord',
+  // A volume shrunk in place is unmounted and not yet checked or resized.
+  // Keyed by the component's docker app id.
+  SHRINK_IN_PLACE: 'shrink:inPlace',
+  // An owner file operation's container has started; the operation holds its
+  // slot and the volume until it ends. Keyed by the component's docker app id.
+  FILEOP_RUNNING: 'fileop:running',
   // An install's port test is listening on the app's ports and has not yet
   // asked a peer to reach them. Keyed by the app name.
   INSTALL_PORT_TEST_LISTENING: 'install:portTestListening',
@@ -156,6 +173,9 @@ const Checkpoint = Object.freeze({
   AVAILABILITY_LISTENING: 'availability:listening',
   // A hash sync has started and has not yet chosen which hashes to fetch.
   HASHSYNC_BEFORE_SELECT: 'hashSync:beforeSelect',
+  // A node asked for app messages by hash has read the request and not yet
+  // answered it. Keyed by the asking node's IP.
+  HASH_REQUEST_BEFORE_ANSWER: 'hashRequest:beforeAnswer',
   // A bulk hash sync has staged what its peers sent and has not yet verified
   // any of it.
   HASHSYNC_BEFORE_VERIFY: 'hashSync:beforeVerify',
@@ -271,6 +291,8 @@ class FluxEventBus extends EventEmitter {
   #counters;
   #holds;
   #parked;
+
+  #withheld;
   #snapshots;
 
   constructor(enabled) {
@@ -297,6 +319,8 @@ class FluxEventBus extends EventEmitter {
     this.#holds = new Map();
     // code paths paused at a checkpoint: { name, key, resume }
     this.#parked = [];
+    // app message hashes this node drops on arrival, as a node the message never reached
+    this.#withheld = new Set();
     this.#snapshots = new Map();
     // Held from the moment the process starts, for a path that runs before the
     // harness can reach the node: its boot.
@@ -404,6 +428,11 @@ class FluxEventBus extends EventEmitter {
     return this.#enabled && this.#isHeld(name, key);
   }
 
+  // Whether this node drops an app message with this hash on arrival. Always false when disabled.
+  isMessageWithheld(hash) {
+    return this.#enabled && this.#withheld.has(hash);
+  }
+
   #isHeld(name, key) {
     const keys = this.#holds.get(name);
     return !!keys && (keys.has(ANY_KEY) || keys.has(key));
@@ -426,6 +455,7 @@ class FluxEventBus extends EventEmitter {
 
   releaseAllCheckpoints() {
     this.#holds.clear();
+    this.#withheld.clear();
     this.#resumeUnheld();
   }
 
@@ -438,7 +468,8 @@ class FluxEventBus extends EventEmitter {
     this.#parked = stillHeld;
   }
 
-  // POST { name, key, action: 'hold' | 'release' | 'releaseAll' }. 404s when
+  // POST { name, key, action: 'hold' | 'release' | 'releaseAll' }, or { key, action:
+  // 'withholdMessage' | 'releaseMessage' } with an app message hash as the key. 404s when
   // disabled, like the counters.
   checkpointsHandler(req, res) {
     if (!this.#enabled) {
@@ -450,6 +481,8 @@ class FluxEventBus extends EventEmitter {
       if (action === 'hold') this.holdCheckpoint(name, key);
       else if (action === 'release') this.releaseCheckpoint(name, key);
       else if (action === 'releaseAll') this.releaseAllCheckpoints();
+      else if (action === 'withholdMessage') this.#withheld.add(key);
+      else if (action === 'releaseMessage') this.#withheld.delete(key);
       else throw new Error(`Unknown checkpoint action ${action}`);
     } catch (error) {
       res.status(400).json({ status: 'error', data: { message: error.message } });

@@ -222,11 +222,13 @@ export async function buildTempMessages(count, ttlMs, { admittedBy }) {
  *
  * @param {object} app - what buildSeedableApp returned
  * @param {(spec: object) => void} mutate - changes the copy in place
- * @param {{height?: number, signer?: object}} opts - the block the update lands on, and the key
- *   that signs it (the app owner's by default)
+ * @param {{height?: number, signer?: object, timestamp?: number}} opts - the block the update lands
+ *   on, the key that signs it (the app owner's by default), and when it is signed (ms, now by default)
  * @returns {Promise<object>} the same shape buildSeedableApp returns
  */
-export async function buildSeedableUpdate(app, mutate, { height = null, signer = appOwnerKey() } = {}) {
+export async function buildSeedableUpdate(app, mutate, {
+  height = null, signer = appOwnerKey(), timestamp = harnessNow(),
+} = {}) {
   const ownerKey = signer;
 
   // hash and height are what the seeding added; the signature and the hash below
@@ -259,10 +261,16 @@ export async function buildSeedableUpdate(app, mutate, { height = null, signer =
   if (JSON.stringify(spec) === before) {
     throw new Error(`buildSeedableUpdate: mutate left ${spec.name} unchanged, so its hash is unchanged and the node has nothing to notice`);
   }
+  // Delivery seeds the message past the node's validation, and a container port with no host
+  // port fails the container's creation: a replaced component keeps the ports it was given.
+  (spec.compose ?? []).forEach((component) => {
+    if ((component.containerPorts ?? []).length > (component.ports ?? []).length) {
+      throw new Error(`buildSeedableUpdate: component ${component.name} of ${spec.name} has ${component.containerPorts.length} container ports for ${component.ports?.length ?? 0} ports`);
+    }
+  });
 
   const type = 'fluxappupdate';
   const version = 1;
-  const timestamp = harnessNow();
   const payload = type + version + JSON.stringify(spec) + timestamp;
   const signature = await signBtcMessage(payload, ownerKey.privkey);
 

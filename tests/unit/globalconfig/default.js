@@ -320,16 +320,7 @@ module.exports = {
     appSyncMinPeerUptime: 7500,
     appSyncFallbackMinutes: 125,
     installation: {
-      probability: 100, // 1%
       delay: 120, // in seconds
-    },
-    removal: {
-      probability: 25, // 4%
-      delay: 300,
-    },
-    redeploy: {
-      probability: 2, // 50%
-      composedDelay: 5,
     },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week
@@ -456,7 +447,8 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 5,
-    hashSyncFallbackRecheckBlocks: 100,
+    hashSyncReachedBeforeBackoff: 5,
+    hashSyncEphemeralInboundMax: 16,
     messageReaderIdleMs: 30000,
     syncResponseThrottleMs: 300000,
     wsHandshakeTimeoutMs: 10000,

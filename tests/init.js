@@ -37,9 +37,27 @@ const { resetGlobalState } = require('./unit/fixtures/globalState');
 // test running and what held it (stallWatch.js).
 const stallWatch = require('./stallWatch');
 
+// Node lists every module a module loads in its `children`, and mocha keeps every
+// suite's module loaded for the whole run, so whatever a suite loads stays
+// reachable to the end of the run: each copy proxyquire makes, the stubs it was
+// given, and every call a stub received with its stack. Emptying the lists of
+// the modules under tests/ after each test leaves what a suite still uses held
+// by the suite itself and lets the rest go, so the heap does not grow test by
+// test and a collection does not hold the run for seconds. A test module's
+// children are read, if at all, when it loads.
+const TESTS_DIR = `${__dirname}${path.sep}`;
+function releaseLoadedModules() {
+  for (const loaded of Object.values(require.cache)) {
+    if (loaded.filename?.startsWith(TESTS_DIR) && loaded.children?.length) loaded.children.length = 0;
+  }
+}
+
 exports.mochaHooks = {
   beforeEach() {
     stallWatch.testStarted(this.currentTest.fullTitle());
     resetGlobalState();
+  },
+  afterEach() {
+    releaseLoadedModules();
   },
 };

@@ -32,6 +32,7 @@ describe('peerNotification tests', () => {
   let ownMoveChanged;
   let announceKeptRemovalsStub;
   let canSendMessagesStub;
+  let switchesInProgressStub;
 
   // One stub map, so a test that needs a different interval, expiry or cycle
   // length states only that difference instead of restating sixty lines.
@@ -134,10 +135,12 @@ describe('peerNotification tests', () => {
     },
     '../utils/nodeSigner': { nodeSigner: nodeSignerStub },
     '../appManagement/appPlacements': { placementsOf: placementsOfStub, waitForBackfill: waitForBackfillStub },
+    '../appManagement/appsRuntimeState': { switchesInProgress: switchesInProgressStub },
     '../../lib/log': logStub,
   });
 
   beforeEach(() => {
+    switchesInProgressStub = sinon.stub().resolves(new Map());
     logStub = {
       error: sinon.stub(),
       info: sinon.stub(),
@@ -449,6 +452,31 @@ describe('peerNotification tests', () => {
       expect(message.apps.map((a) => a.name)).to.deep.equal(['app1', 'app2']);
       expect(signBroadcastStub.firstCall.args[0]).to.equal(message);
       expect(logStub.warn.calledWithMatch(/not announced: probe/)).to.equal(true);
+    });
+
+    it('announces an app whose update is switching at the version it held before, until its containers have started', async () => {
+      installedAppsStub.resolves({
+        status: 'success',
+        data: [
+          { name: 'app1', hash: specHash('app1new'), version: 4, compose: [{ name: 'c1', containerData: '/data' }] },
+          { name: 'app2', hash: specHash('app2hash'), version: 4, compose: [{ name: 'c2', containerData: '/data' }] },
+        ],
+      });
+      switchesInProgressStub.resolves(new Map([['app1', specHash('app1old')]]));
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      const [message] = storeAppRunningMessageStub.firstCall.args;
+      expect(message.apps.map((a) => [a.name, a.hash])).to.deep.equal([['app1', specHash('app1old')], ['app2', specHash('app2hash')]]);
+    });
+
+    it('announces nothing in a cycle where the updates switching cannot be read', async () => {
+      switchesInProgressStub.rejects(new Error('connection reset'));
+
+      await peerNotification.checkAndNotifyPeersOfRunningApps();
+
+      sinon.assert.notCalled(storeAppRunningMessageStub);
+      sinon.assert.notCalled(signBroadcastStub);
     });
 
     it('announces nothing when no installed app has a hash', async () => {

@@ -1,19 +1,15 @@
 // weight: heavy
 /*
- * An update a node cannot take leaves the app as it is, on every pass that finds
- * it: its container, its data and its row.
+ * An update a node cannot take leaves the app as it is, every time it is asked again: its
+ * container, its data and its row.
  *
- * The update pass checks the node can hold the new specification before it tears
- * any component down. The node is sized so the update cannot fit at all: a cumulus
- * node with 25 GB left for apps (240 GB disk, 228 usable, 203 reserved), an app of
- * 10 GB, and an update asking for 30. The hdd change is the HARD path, which
- * deletes the component's volume, so a teardown before the check costs the app's
- * data, and the pass finds the update still undone and tears down again.
+ * Before an update takes anything down the node checks it can hold the new specification. The
+ * node is sized so the update cannot fit at all: a cumulus node with 25 GB left for apps (240 GB
+ * disk, 228 usable, 203 reserved), an app of 10 GB, and an update asking for 30. A declined update
+ * is asked again after 1, 2, 4 ... blocks.
  *
- * The suite drives the chain until update passes that began after the update was
- * stored have finished (a pass started before it may not have seen it), then reads
- * the container, a file written into the app's volume before the update, and the
- * row, and that each of those passes declined the update.
+ * The suite drives the chain until the update has been declined three times, then reads the
+ * container, a file written into the app's volume before the update, and the row.
  */
 import { describe, it, before } from 'mocha';
 import { expect } from 'chai';
@@ -31,7 +27,7 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 
 // Node 1 (client index 0): a cumulus node with 25 GB left for apps.
 const ROOM_FOR_25_GB = { lockedSystemResources: { hdd: 0, extrahdd: 203 } };
-const PASSES = 2;
+const ASKED = 3;
 
 describe('an update the node cannot take leaves the app as it is', function () {
   let env;
@@ -97,9 +93,8 @@ describe('an update the node cannot take leaves the app as it is', function () {
     await env?.teardown();
   });
 
-  it('declines the update on every pass, and the app keeps its container, data and row', async function () {
-    // Counted in blocks: the update pass fires on a block-height modulus.
-    this.timeout(2400000);
+  it('declines the update each time it is asked, and the app keeps its container, data and row', async function () {
+    this.timeout(900000);
 
     const updated = await buildSeedableUpdate(app, (spec) => {
       spec.compose[0].hdd = 30;
@@ -108,10 +103,10 @@ describe('an update the node cannot take leaves the app as it is', function () {
     await stopTicker();
     const stored = holder.getLastEventId();
 
-    const after = (name) => holder.getEventBuffer().filter((e) => e.id > stored && e.event === name);
-    await driveUntil(holder, async () => after('reinstall:passEnded').length >= PASSES + 1, {
-      blocks: 108 * (PASSES + 1), label: `${PASSES + 1} update passes end`,
-    });
+    const after = (name) => holder.getEventBuffer().filter((e) => e.id > stored && e.event === name && e.data?.name === appName);
+    const declinedTimes = () => after('update:retry').filter((e) => e.data.kind === 'declined' && e.data.hash === updated.hash).length;
+    // asked at once, then after 1 and 2 blocks
+    await driveUntil(holder, async () => declinedTimes() >= ASKED, { blocks: 20, label: `the update declined ${ASKED} times` });
 
     const containerAfter = await getAppContainerId(holder.container, appName, appName);
     expect(containerAfter, 'the component was torn down').to.equal(containerBefore);
@@ -120,8 +115,9 @@ describe('an update the node cannot take leaves the app as it is', function () {
     const installed = await localSpec(holder);
     expect(installed?.hash, 'the row left the specification the app runs').to.equal(app.hash);
     expect(installed.compose[0].hdd).to.equal(10);
-    const declines = after('app:updateDeclined').filter((e) => e.data?.name === appName);
-    expect(declines.length, 'passes that declined the update').to.be.at.least(PASSES);
+    const declines = after('app:updateDeclined');
+    expect(declines.length, 'times the update was declined').to.be.at.least(ASKED);
     expect(declines.every((e) => e.data.hash === updated.hash)).to.equal(true);
+    expect(after('update:switching'), 'the update was switched to').to.deep.equal([]);
   });
 });

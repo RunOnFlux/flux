@@ -533,16 +533,7 @@ module.exports = {
     // (outboundPathService).
     outboundPathCheckIntervalMs: 10 * 60 * 1000,
     installation: {
-      probability: 100, // 1%
       delay: 120, // in seconds
-    },
-    removal: {
-      probability: 25, // 4%
-      delay: 300,
-    },
-    redeploy: {
-      probability: 2, // 50%
-      composedDelay: 5,
     },
     blocksLasting: 22000, // by default registered app will live for 22000 of blocks 44000 minutes ~= 1 month
     minBlocksAllowance: 5000, // app can be registered for a minimum of this blocks ~ 1 week
@@ -795,7 +786,10 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 5,
-    hashSyncFallbackRecheckBlocks: 100,
+    // nodes a missing message is asked of, none sending it, before its next ask waits longer each time
+    hashSyncReachedBeforeBackoff: 5,
+    // temporary connections other nodes may hold open to this one at once to ask for messages
+    hashSyncEphemeralInboundMax: 16,
     // a peer that sends nothing for this long during a bulk fetch is abandoned; it covers the wait for
     // the first byte, which the whole-log route spends building its answer
     hashSyncBulkIdleMs: 120000,

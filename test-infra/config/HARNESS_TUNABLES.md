@@ -65,7 +65,7 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.forceRemovalIntervalMs` | 7200000 | 120000 | 60.0x |
 | `fluxapps.globalCmdDelayMs` | 500 | 100 | 5.0x |
 | `fluxapps.hashSyncEphemeralPeers` | 5 | 3 | 1.7x |
-| `fluxapps.hashSyncFallbackRecheckBlocks` | 100 | 10 | 10.0x |
+| `fluxapps.hashSyncReachedBeforeBackoff` | 5 | 2 | 2.5x |
 | `fluxapps.hashSyncMaxRetries` | 3 | 2 | 1.5x |
 | `fluxapps.hashSyncRetryMs` | 300000 | 10000 | 30.0x |
 | `fluxapps.hashSyncSettleMs` | 4000 | 2000 | 2.0x |
@@ -97,8 +97,6 @@ measurement (16000ms against 15900ms observed over nine consecutive passes).
 | `fluxapps.portTestMaxAttempts` | 5 | 2 | 2.5x |
 | `fluxapps.portTestPeerTimeoutMs` | 30000 | 8000 | 3.8x |
 | `fluxapps.portTestPropagationDelayMs` | 10000 | 100 | 100.0x |
-| `fluxapps.redeploy.composedDelay` | 5 | 1 | 5.0x |
-| `fluxapps.removal.delay` | 300 | 5 | 60.0x |
 | `fluxapps.spawnDeferrals.capacityGap.largeMs.enterprise` | 1800000 | 350 | 5142.9x |
 | `fluxapps.spawnDeferrals.capacityGap.largeMs.standard` | 7020000 | 700 | 10028.6x |
 | `fluxapps.spawnDeferrals.capacityGap.mediumMs.enterprise` | 1260000 | 400 | 3150.0x |
@@ -147,4 +145,4 @@ it uses a hardcoded constant instead, at the production value, in every suite.
 Deliberately uncompressed - a suite depending on one of these is depending on the
 production number.
 
-`syncthing.port` = 8384 · `fluxapps.maxAppsPerNode` = 200 · `fluxapps.blocksLasting` = 22000 · `fluxapps.newMinBlocksAllowance` = 100 · `fluxapps.daemonPONFork` = 2020000 · `fluxapps.hashSyncResponseTimePerHashMs` = 150 · `fluxapps.hashSyncBufferMs` = 5000 · `fluxapps.hashSyncMaxRounds` = 4 · `fluxapps.hashSyncPeersPerRound` = 3 · `fluxapps.installingTtlS` = 900 · `fluxapps.installErrorTtlS` = 86400 · `fluxapps.installation.probability` = 100 · `fluxapps.removal.probability` = 25 · `fluxapps.redeploy.probability` = 2
+`syncthing.port` = 8384 · `fluxapps.maxAppsPerNode` = 200 · `fluxapps.blocksLasting` = 22000 · `fluxapps.newMinBlocksAllowance` = 100 · `fluxapps.daemonPONFork` = 2020000 · `fluxapps.hashSyncResponseTimePerHashMs` = 150 · `fluxapps.hashSyncBufferMs` = 5000 · `fluxapps.hashSyncMaxRounds` = 4 · `fluxapps.hashSyncPeersPerRound` = 3 · `fluxapps.installingTtlS` = 900 · `fluxapps.installErrorTtlS` = 86400

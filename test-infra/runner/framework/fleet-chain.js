@@ -61,6 +61,27 @@ export async function driveFleetUntil(env, condition, {
 }
 
 /**
+ * Mines only the blocks a node says it is waiting for, until the condition holds, so how fast the
+ * node works changes nothing: no block passes while it is at work on the last.
+ * @param {object} env
+ * @param {() => (boolean|Promise<boolean>)} condition
+ * @param {{waitingFor: () => (number|null|undefined), label: string, stuckMs?: number}} options
+ *   `waitingFor` the height the node last said it would act at; `stuckMs` how long the node may go
+ *   with neither the condition met nor a block asked for before the wait fails.
+ */
+export async function mineAsAsked(env, condition, { waitingFor, label, stuckMs = 600000 }) {
+  const asked = async () => (waitingFor() ?? 0) > (await getState()).currentHeight;
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    await waitFor(async () => await condition() || await asked(), { timeout: stuckMs, interval: 250, label: `${label}, or a block asked for` });
+    // eslint-disable-next-line no-await-in-loop
+    if (await condition()) return;
+    // eslint-disable-next-line no-await-in-loop
+    await mineFleetBlock(env, { label });
+  }
+}
+
+/**
  * Whether every node named holds a submitted message in its temporary store.
  * @param {object} env
  * @param {string} hash the message hash

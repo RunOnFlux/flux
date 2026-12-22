@@ -638,9 +638,16 @@ async function verifyBroadcasts(broadcasts, { verifySignatures = verifySignature
  * @param {string} text What the signature is over.
  * @param {number} [time] The signed thing's own time, ms; now where it has none.
  * @param {function(object): boolean} [listedAs] What else the list must show of the node.
+ * @param {function(object[]): (Array|Promise<Array>)} [verifySignatures] As verifyBroadcasts takes it.
  * @returns {Promise<object|null>} The node as the list shows it, or null.
  */
-async function certifiedSigner({ from, cert, signature }, text, time = Date.now(), listedAs = () => true) {
+async function certifiedSigner(
+  { from, cert, signature },
+  text,
+  time = Date.now(),
+  listedAs = () => true,
+  verifySignatures = verifySignaturesInline,
+) {
   if (!runtimeCertificate.parseCollateral(from) || !runtimeCertificate.parse(cert) || typeof signature !== 'string') return null;
   await networkStateService.waitStarted();
   const node = await networkStateService.getFluxnodeByCollateral(from);
@@ -649,13 +656,14 @@ async function certifiedSigner({ from, cert, signature }, text, time = Date.now(
   const nodeKeys = nodeKeysOf(node);
   const chainId = daemonServiceMiscRpcs.getChainId();
   let certified = recallCertificate(cert, from, nodeKeys, chainId);
-  if (certified) {
-    if (verificationHelper.verifyMessage(text, certified.runtimeKey, signature) !== true) return null;
-  } else {
-    certified = certifiedSignature.check({
+  const [signed] = await verifySignatures([certified
+    ? { messageToVerify: text, pubKey: certified.runtimeKey, signature }
+    : {
       messageToVerify: text, signature, from, cert, nodeKeys, chainId,
-    });
-    if (!certified) return null;
+    }]);
+  if (!signed) return null;
+  if (!certified) {
+    certified = signed;
     certificateMemory.sizeFor(networkStateService.nodeCount());
     certificateMemory.remember({
       cert, from, chainId, ...certified,

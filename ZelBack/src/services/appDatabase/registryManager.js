@@ -7,7 +7,6 @@ const verificationHelper = require('../verificationHelper');
 const daemonServiceMiscRpcs = require('../daemonService/daemonServiceMiscRpcs');
 const fluxEventBus = require('../utils/fluxEventBus');
 const globalState = require('../utils/globalState');
-const { appSyncEvents, EVENTS: SYNC_EVENTS } = require('../utils/appSyncEvents');
 // Removed appsService to avoid circular dependency - will use dynamic require where needed
 const { checkAndDecryptAppSpecs, encryptEnterpriseFromSession, withoutEnterpriseSecrets } = require('../utils/enterpriseHelper');
 const { verifyEncryptedSpec } = require('../utils/enterpriseSpec');
@@ -1061,9 +1060,13 @@ async function getAppInstallingLocation(req, res) {
 /**
  * Get global app specifications for a specific app
  * @param {string} appName - Application name
+ * @param {object} [options]
+ * @param {boolean} [options.sealedAsRegistered] An enterprise specification this
+ *   node cannot decrypt (it does not run ArcaneOS) is returned as registered, its
+ *   components sealed, rather than refused.
  * @returns {Promise<object|null>} App specifications
  */
-async function getApplicationGlobalSpecifications(appName) {
+async function getApplicationGlobalSpecifications(appName, { sealedAsRegistered = false } = {}) {
   const db = dbHelper.databaseConnection();
   const database = db.db(config.database.appsglobal.database);
 
@@ -1075,6 +1078,9 @@ async function getApplicationGlobalSpecifications(appName) {
   };
   const dbAppSpec = await dbHelper.findOneInDatabase(database, globalAppsInformation, query, projection);
 
+  if (sealedAsRegistered && dbAppSpec?.version >= 8 && dbAppSpec.enterprise && !process.env.FLUXOS_PATH) {
+    return dbAppSpec;
+  }
   // Decrypt and format specifications if needed
   let appSpec = await checkAndDecryptAppSpecs(dbAppSpec);
   if (appSpec && appSpec.version >= 8 && appSpec.enterprise) {
@@ -1789,9 +1795,9 @@ async function expireGlobalApplications() {
           locallyExpired.push(app);
         }
       });
-      // The installed record is only refreshed from a renewal or a transfer by
-      // reinstallOldApplications, every 16-36 blocks, so for a while after one it still carries
-      // the old expiry and owner. Ask the network before uninstalling: an app it holds in force
+      // The installed record takes a renewal or a transfer only once this node's update rollout
+      // writes it (updateRollout: at once for a change that restarts nothing, in the app's slot for
+      // one that does), so for a while after one it still carries the old expiry and owner. Ask the network before uninstalling: an app it holds in force
       // under the same tenure is kept for that pass to refresh. Another owner on the name is a new
       // tenure only when that owner registered it after the installed term (a transfer is an
       // update, never a registration); that is the case the install is removed for.
@@ -1893,6 +1899,24 @@ async function isGoverningAppMessage(appName, hash) {
  *   reason: ('applied'|'notGoverning'|'notInForce'|'alreadyHeld'), governingHash: (string|null), atHeight: number}>}
  *   Rejects when a read or the write fails: the caller decides what an unwritten registry row costs it.
  */
+// Told the name of each app whose specification in force was written, and once after a
+// rebuild of the registry has swapped it in.
+let onSpecApplied = null;
+let onRegistryRebuilt = null;
+
+/**
+ * @param {{specApplied?: function(string): *, registryRebuilt?: function(): *}} hooks
+ */
+function setRegistryHooks({ specApplied = null, registryRebuilt = null } = {}) {
+  onSpecApplied = specApplied;
+  onRegistryRebuilt = registryRebuilt;
+}
+
+function tell(hook, ...args) {
+  if (!hook) return;
+  Promise.resolve().then(() => hook(...args)).catch((error) => log.error(`registryManager - a registry hook failed: ${error.message}`));
+}
+
 async function storeAppSpecificationInForce(appSpecs) {
   return withRegistryWrite(async () => {
     const decide = (reason, governingHash, atHeight) => {
@@ -1917,6 +1941,7 @@ async function storeAppSpecificationInForce(appSpecs) {
     fluxEventBus.publish('app:specStored', { name: appSpecs.name, hash: appSpecs.hash });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsLocations, { name: appSpecs.name });
     await dbHelper.removeDocumentsFromCollection(database, globalAppsInstallingErrorsBroadcasts, { 'data.name': appSpecs.name });
+    tell(onSpecApplied, appSpecs.name);
     return decide('applied', governingHash, currentHeight);
   });
 }
@@ -1953,6 +1978,7 @@ async function rebuildRegistry() {
   );
 
   log.info('Reindexing of global application list finished.');
+  tell(onRegistryRebuilt);
 
   appsToRemove.forEach((appName) => {
     log.warn(`Application ${appName} is expired, removing`);
@@ -2028,7 +2054,6 @@ async function reconstructAppMessagesHashCollection() {
     const permHashSet = new Set(permanentMessages.map((m) => m.hash));
 
     const ops = [];
-    let markedMissing = 0;
     // eslint-disable-next-line no-restricted-syntax
     for (const appHash of appHashes) {
       const filter = { hash: appHash.hash, txid: appHash.txid };
@@ -2037,7 +2062,7 @@ async function reconstructAppMessagesHashCollection() {
       if (hasPermanent && (!appHash.message || appHash.messageNotFound)) {
         ops.push({ updateOne: { filter, update: { $set: { message: true, messageNotFound: false } } } });
       } else if (!hasPermanent && appHash.message) {
-        markedMissing += 1;
+        // Due at once: the next block's hash sync looks for it.
         ops.push({
           updateOne: {
             filter,
@@ -2056,9 +2081,6 @@ async function reconstructAppMessagesHashCollection() {
       const result = await databaseDaemon.collection(appsHashesCollection).bulkWrite(ops.slice(i, i + HASH_RECONSTRUCTION_BATCH), { ordered: false });
       changed += result.modifiedCount;
     }
-
-    // a message this node no longer holds is fetched from peers on the next block
-    if (markedMissing > 0) appSyncEvents.emit(SYNC_EVENTS.HASH_UNRESOLVED);
 
     return { changed };
   } catch (error) {
@@ -2535,6 +2557,7 @@ async function shuttingDownNodes() {
 }
 
 module.exports = {
+  setRegistryHooks,
   HASH_RECONSTRUCTION_BATCH,
   appsListedAt,
   shuttingDownNodes,

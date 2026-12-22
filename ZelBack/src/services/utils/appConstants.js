@@ -33,6 +33,9 @@ const appVolumesPath = path.join(fluxDirPath, 'appvolumes');
 // ~/zelfluxappvolumes). Volumes created by older FluxOS still live there, so
 // discovery must keep checking it.
 const legacyAppVolumesPath = `${fluxDirPath}appvolumes`;
+// Where the smaller volume a shrink copies into is mounted while it is filled: outside the apps
+// folder, so nothing that finds an app's volume by its mount point finds this one.
+const volumeShrinkPath = path.join(fluxDirPath, 'volumeshrink');
 
 // Database collections - Daemon
 const scannedHeightCollection = config.database.daemon.collections.scannedHeight;
@@ -180,6 +183,7 @@ module.exports = {
   appsFolder,
   appVolumesPath,
   legacyAppVolumesPath,
+  volumeShrinkPath,
 
   // Database collections
   scannedHeightCollection,

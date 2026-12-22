@@ -26,7 +26,6 @@ import { waitFor, waitForOrchestratorState } from '../framework/wait.js';
 import { driveUntil, stopTicker } from '../framework/daemon-control.js';
 import { dbClient } from '../framework/db-client.js';
 import { askablePeers } from '../framework/stub-peer-helper.js';
-import { loadSharedConfig } from '../framework/coupled-knobs.js';
 import { dumpLogsOnFailure } from '../framework/log-on-failure.js';
 import { getSubnetConfig } from '../framework/subnet-config.js';
 import {
@@ -42,8 +41,8 @@ const JOINER = 7;
 // syncMissingHashes' maxConcurrentPeers
 const PEERS_ASKED = 3;
 const BEFORE_VERIFY = 'hashSync:beforeVerify';
-// the block-driven retry's recheck interval, twice over
-const RETRY_BLOCKS = 2 * loadSharedConfig().fluxapps.hashSyncFallbackRecheckBlocks;
+// The records are due at the next block; the rest are for the fetch to be staged.
+const RETRY_BLOCKS = 20;
 // deeper than the database stores
 const NESTED_LEVELS = 250;
 

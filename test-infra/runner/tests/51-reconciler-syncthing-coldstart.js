@@ -256,17 +256,20 @@ describe('reconciler cold start - fresh multi-node placement, no seeded source',
       expect(fromSeed.stdout.trim(), 'the seed can still reach the silenced candidate').to.not.equal('200');
       expect(fromHolder.stdout.trim(), 'the holder cannot reach the silenced candidate either, so this is a partition').to.equal('200');
 
+      // A holder that joins an empty cluster runs too, so the seeds are read from the
+      // election's decisions.
+      const seeds = async () => (await Promise.all(holders.map((i) => env.clients[i]
+        .getDecisionCount('syncthing:seedDecision', folder, 'seeded')))).reduce((sum, n) => sum + n, 0);
       await installOnNodes(env, splitSpec, holders);
       await waitFor(
-        async () => (await countUp(env, holders, splitApp)) >= 1,
+        async () => (await seeds()) >= 1,
         { timeout: 120000, interval: 3000, label: 'a holder seeds the split-view r: app' },
       );
       // Settle past LEADER_CONFIRM_COUNT so a second winner has confirmed too, then read
       // the whole field at once. Two seeds on one folder is the split this election
       // exists to prevent, and syncthing has no way to merge them.
       await new Promise((r) => { setTimeout(r, 15000); });
-      const up = await countUp(env, holders, splitApp);
-      expect(up, 'more than one node seeded the same folder from one field').to.equal(1);
+      expect(await seeds(), 'more than one node seeded the same folder from one field').to.equal(1);
     } finally {
       await unblockPeerAccess(env.clients[silenced].container, [subnet.nodeIp(seedIndex + 1)], 16127);
     }

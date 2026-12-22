@@ -56,7 +56,7 @@ class FluxWebsocketServer {
 
       try {
         const matcher = match(route, { decode: decodeURIComponent });
-        return { matcher, handler };
+        return { route, matcher, handler };
       } catch (error) {
         log.error('ERROR: Failed to create matcher for route:', JSON.stringify(route), 'Error:', error.message);
         throw error;
@@ -100,28 +100,27 @@ class FluxWebsocketServer {
     return this.#socketServer;
   }
 
-  matchRoute(url) {
-    let routeHandler = null;
-    let params = {};
-
-    this.#routeMatchers.some((routeMatcher) => {
-      const { matcher, handler } = routeMatcher;
-
-      const matched = matcher(url);
-
-      if (!matched) return false;
-
-      routeHandler = handler;
-      ({ params } = matched);
-
-      return true;
-    });
-
-    if (routeHandler) {
-      return (ws, request) => routeHandler(ws, ...Object.values(params), request);
+  /**
+   * The route a url takes: the first that matches it, or none.
+   * @param {string} url
+   * @returns {{route: string, handler: function, params: object}|null}
+   */
+  #routeOf(url) {
+    try {
+      for (const { route, matcher, handler } of this.#routeMatchers) {
+        const matched = matcher(url);
+        if (matched) return { route, handler, params: matched.params };
+      }
+    } catch (error) {
+      log.info(`No websocket route: ${error.message}`);
     }
-
     return null;
+  }
+
+  matchRoute(url) {
+    const matched = this.#routeOf(url);
+    if (!matched) return null;
+    return (ws, request) => matched.handler(ws, ...Object.values(matched.params), request);
   }
 
   /**
@@ -134,14 +133,43 @@ class FluxWebsocketServer {
    * that - it leaves the other side holding something it believes in, and what
    * it wrote into it is gone. Answering the upgrade instead means no socket, no
    * peer, and a dial that fails cleanly and is retried.
+   *
+   * Admission that has to wait for its answer is given the socket's error listener
+   * meanwhile: nothing else holds the socket, and one reset while it waits is let go.
    * @param {import('node:http').IncomingMessage} request
    * @param {import('node:net').Socket} socket
    * @param {Buffer} head
    * @returns {void}
    */
   handleUpgrade(request, socket, head) {
-    const refusal = this.admit(request);
+    const verdict = this.admit(request, this.#routeOf(request.url));
+    if (typeof verdict?.then !== 'function') {
+      this.#settleUpgrade(request, socket, head, verdict);
+      return;
+    }
+    const onError = () => socket.destroy();
+    socket.on('error', onError);
+    verdict.catch((error) => {
+      log.error(`Upgrade of ${request.url} could not be judged: ${error.message}`);
+      return { status: 503, message: 'Service Unavailable', reason: 'not-judged' };
+    }).then((refusal) => {
+      this.#settleUpgrade(request, socket, head, refusal);
+      socket.removeListener('error', onError);
+    }).catch((error) => {
+      log.error(error);
+      socket.destroy();
+    });
+  }
 
+  /**
+   * Refuse an upgrade, or hand it to ws.
+   * @param {import('node:http').IncomingMessage} request
+   * @param {import('node:net').Socket} socket
+   * @param {Buffer} head
+   * @param {{status: number, message: string, reason: string}|null} refusal
+   * @private
+   */
+  #settleUpgrade(request, socket, head, refusal) {
     if (refusal) {
       const { status, message, reason } = refusal;
       // THIS SOCKET IS OURS NOW. http removes its own error listener before

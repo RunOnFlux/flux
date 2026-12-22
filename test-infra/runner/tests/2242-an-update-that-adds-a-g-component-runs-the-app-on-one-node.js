@@ -17,15 +17,13 @@ import { afterTeardown } from '../framework/teardown-hook.js';
 // A specification update gives a running app a second single-writer (g:)
 // component, on real syncthing daemons.
 //
-// Each holder applies the update in place, on its own update pass: the g: component
-// it has keeps its volume, and the added one is installed with a volume of its own.
-// Between the two passes one holder is at the new specification and the other still
-// runs the old one. Through all of it no two nodes run any g: component of the app at
+// Each holder applies the update in place: the g: component it has keeps its volume,
+// and the added one is installed with a volume of its own. While one holder is at the
+// new specification the other may still run the old one. Through all of it no two nodes run any g: component of the app at
 // once (g-components.js), and once settled one node runs both and the other runs
 // neither.
 //
-// DRIVEN BY BLOCKS: the reinstall pass fires on
-// `blockHeight % (updateFluxAppsPeriod * speedMultiplier) === 0` (suite 85).
+// DRIVEN BY BLOCKS: each holder switches at a block in its slot (updateRollout.js).
 
 const APP_UID = 1000;
 
@@ -83,7 +81,7 @@ describe('an update that adds a g: component runs the app on one node', function
   });
 
   it('never runs the app on two nodes, and settles with both g: components on one', async function () {
-    // A backstop: the block drive bounds this test (suite 85).
+    // A backstop: the block drive bounds this test.
     this.timeout(1800000);
     const updated = await buildSeedableUpdate(app, (spec) => {
       // The new component's port, allocated as registration allocates db's.

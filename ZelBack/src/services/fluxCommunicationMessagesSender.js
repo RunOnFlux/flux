@@ -84,6 +84,7 @@ async function respondWithAppMessage(msgObj, peer) {
     }
 
     fluxEventBus.publish('hashRequest:received', { peer: peer.key, count: appsMessages.length });
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.HASH_REQUEST_BEFORE_ANSWER, peer.ip);
 
     let found = 0;
     // eslint-disable-next-line no-restricted-syntax

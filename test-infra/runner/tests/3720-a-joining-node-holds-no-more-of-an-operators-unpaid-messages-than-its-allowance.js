@@ -118,14 +118,15 @@ describe('a joining node holds no more of an operator\'s unpaid messages than it
     const refusedA = fromA.filter((app) => !takenA.includes(app));
 
     // A held message is checked once the registry is built, which a processed block starts.
+    // Each is stored before its held row is deleted, so the check is over once both hold.
     await advanceBlock();
     await waitFor(
-      async () => (await Promise.all([...takenA, fromB].map((app) => pendingMessageOn(joiner, app.hash)))).every(Boolean),
-      { timeout: 150000, interval: 2000, label: 'JOINER stored every message it held' },
+      async () => (await Promise.all([...takenA, fromB].map((app) => pendingMessageOn(joiner, app.hash)))).every(Boolean)
+        && (await dbClient(joiner.num).heldMessageHashes()).length === 0,
+      { timeout: 150000, interval: 2000, label: 'JOINER stored every message it held, and holds none' },
     );
 
     const stored = await Promise.all(refusedA.map((app) => pendingMessageOn(joiner, app.hash)));
     expect(stored.filter(Boolean), 'refused and then stored').to.have.length(0);
-    expect(await dbClient(joiner.num).heldMessageHashes(), 'left held').to.deep.equal([]);
   });
 });

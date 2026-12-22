@@ -173,7 +173,8 @@ module.exports = {
     hashSyncMaxRounds: 4,
     hashSyncPeersPerRound: 3,
     hashSyncEphemeralPeers: 3,
-    hashSyncFallbackRecheckBlocks: 10,
+    // A fleet of five holds four peers: production's 5 is never reached here.
+    hashSyncReachedBeforeBackoff: 2,
     // A peer that sends nothing for this long during a bulk fetch is abandoned. Production waits
     // 120 s, which covers the first byte of the whole-log route; a harness peer builds that answer
     // from a few thousand messages, and a suite waiting out a silent peer waits this long.
@@ -302,13 +303,6 @@ module.exports = {
     // the one ahead takes to commit: production's six, at this fleet's cycle.
     // Suites wait on election decisions, never on this.
     masterSlaveStaggerMs: 18000,
-    installation: { probability: 100, delay: 5 },
-    removal: { probability: 25, delay: 5 },
-    // 1 = every pass. `Math.floor(Math.random() * probability) === 0` gates the
-    // reinstall of an app whose on-chain spec has changed; production spreads
-    // that over the fleet at 50% so a spec change does not restart every
-    // instance at once. A suite has one app and a bounded wait, and nothing here
-    // has an obsolete spec unless a suite deliberately made one.
-    redeploy: { probability: 1, composedDelay: 1 },
+    installation: { delay: 5 },
   },
 };

@@ -57,6 +57,9 @@ const appLocks = new Map();
 const liveContainerIds = new Set();
 const liveStagingPaths = new Set();
 
+// The volumes held against file operations, by component identifier (reserveVolume).
+const reservedVolumes = new Set();
+
 function lockForApp(identifier) {
   if (!appLocks.has(identifier)) appLocks.set(identifier, new AsyncLock(Number.MAX_SAFE_INTEGER));
   return appLocks.get(identifier);
@@ -123,6 +126,9 @@ function acquireSlot(identifier) {
     return error;
   };
 
+  if (reservedVolumes.has(identifier)) {
+    throw busy(`The volume of ${identifier} is being resized; try again shortly`);
+  }
   if (appLock.activeCount >= maxConcurrentPerApp) {
     const running = jobRegistry.runningForApp(identifier);
     throw busy(
@@ -147,6 +153,20 @@ function acquireSlot(identifier) {
     nodeLock.disable();
     if (!appLock.activeCount) appLocks.delete(identifier);
   };
+}
+
+/**
+ * Holds a component's volume against file operations, whose containers mount it: none is
+ * running on it now, and one asked for until the release is refused as busy.
+ *
+ * @param {string} identifier The component's identifier, e.g. fluxweb_myapp.
+ * @returns {(function(): void)|null} release, or null while a file operation runs on it or
+ *   it is held already.
+ */
+function reserveVolume(identifier) {
+  if (reservedVolumes.has(identifier) || appLocks.get(identifier)?.activeCount) return null;
+  reservedVolumes.add(identifier);
+  return () => reservedVolumes.delete(identifier);
 }
 
 /**
@@ -1283,8 +1303,6 @@ async function volumeSpace(mount, fsPromises) {
  * stays dropped, including MKNOD, so an archive cannot create device nodes.
  */
 function containerOptions(session, argv, image, workingDir = WORK_ROOT, withInput = false) {
-  const { memoryBytes, pidsLimit, cpuCores } = settings();
-
   return {
     Image: image,
     Cmd: argv,
@@ -1296,33 +1314,117 @@ function containerOptions(session, argv, image, workingDir = WORK_ROOT, withInpu
     // wrote it disconnects, so the container cannot sit waiting on a descriptor
     // nobody holds any more.
     ...(withInput ? { OpenStdin: true, StdinOnce: true, AttachStdin: true } : {}),
-    HostConfig: {
-      Binds: [`${session.mount}:${WORK_ROOT}`],
-      ReadonlyRootfs: true,
-      NetworkMode: 'none',
-      AutoRemove: true,
-      CapDrop: ['ALL'],
-      CapAdd: ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'],
-      SecurityOpt: ['no-new-privileges'],
-      Memory: memoryBytes,
-      // Equal to Memory: this field is memory plus swap in one figure, so equal
-      // means no swap. Left unset, docker grants the same amount again in swap,
-      // and memoryBytes was chosen as the bound on a runaway archive, not half
-      // of one.
-      MemorySwap: memoryBytes,
-      PidsLimit: pidsLimit,
-      NanoCPUs: Math.round(cpuCores * 1e9),
-      // A quarter of the default weight: under contention the applications win,
-      // because they are what the node is for and their own CPU quotas were
-      // priced. On an idle core this costs a file operation nothing - shares
-      // only decide who yields when someone has to.
-      CpuShares: 256,
-      // Docker's default seccomp and apparmor profiles apply because nothing
-      // here disables them. Never pass seccomp=unconfined - it is the change
-      // that gets made to "fix" a mystery permissions error and it removes the
-      // syscall filter for every operation.
-    },
+    HostConfig: isolatedHostConfig([`${session.mount}:${WORK_ROOT}`]),
   };
+}
+
+/**
+ * The host configuration every executor container runs under, with the given binds.
+ * @param {string[]} binds
+ * @returns {object}
+ */
+function isolatedHostConfig(binds) {
+  const { memoryBytes, pidsLimit, cpuCores } = settings();
+  return {
+    Binds: binds,
+    ReadonlyRootfs: true,
+    NetworkMode: 'none',
+    AutoRemove: true,
+    CapDrop: ['ALL'],
+    CapAdd: ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'],
+    SecurityOpt: ['no-new-privileges'],
+    Memory: memoryBytes,
+    // Equal to Memory: this field is memory plus swap in one figure, so equal
+    // means no swap. Left unset, docker grants the same amount again in swap,
+    // and memoryBytes was chosen as the bound on a runaway archive, not half
+    // of one.
+    MemorySwap: memoryBytes,
+    PidsLimit: pidsLimit,
+    NanoCPUs: Math.round(cpuCores * 1e9),
+    // A quarter of the default weight: under contention the applications win,
+    // because they are what the node is for and their own CPU quotas were
+    // priced. On an idle core this costs a file operation nothing - shares
+    // only decide who yields when someone has to.
+    CpuShares: 256,
+    // Docker's default seccomp and apparmor profiles apply because nothing
+    // here disables them. Never pass seccomp=unconfined - it is the change
+    // that gets made to "fix" a mystery permissions error and it removes the
+    // syscall filter for every operation.
+  };
+}
+
+// Owners as numbers, modes, hard links, ACLs, xattrs and holes kept; what the source no
+// longer holds removed; a changed file rewritten where it is, so a big file needs no room
+// for a second copy; one filesystem only.
+const COPY_FLAGS = ['-aHAX', '--numeric-ids', '--delete', '--inplace', '--sparse', '-x'];
+const COPY_SOURCE = '/s';
+const COPY_DESTINATION = '/d';
+
+// FSETID keeps a setgid bit on a folder whose group is not the copier's: without it the kernel
+// clears the bit as rsync sets it.
+function copyHostConfig(sourceMount, destinationMount) {
+  const hostConfig = isolatedHostConfig([`${sourceMount}:${COPY_SOURCE}:ro`, `${destinationMount}:${COPY_DESTINATION}`]);
+  return { ...hostConfig, CapAdd: [...hostConfig.CapAdd, 'FSETID'] };
+}
+
+/**
+ * Copies one mounted volume into another with rsync, in a container isolated as every
+ * file operation is: the source read-only, the destination writable, nothing else
+ * mounted. With checkSince, the contents of every file whose inode changed since then are
+ * also compared, so a rewrite whose size and modification time both match is still copied: the
+ * change time is the one an application cannot set back.
+ * @param {string} identifier the component the copy is for
+ * @param {string} sourceMount host path of the mounted source volume
+ * @param {string} destinationMount host path of the mounted destination volume
+ * @param {{checkSince?: number, isCanceled?: function(): boolean}} [options] checkSince in ms
+ *   since the epoch
+ * @returns {Promise<{exitCode: number, output: string}>} rsync's exit status (24: files
+ *   vanished from the source while it ran) and the tail of its output
+ */
+async function copyVolume(identifier, sourceMount, destinationMount, { checkSince = null, isCanceled = null } = {}) {
+  const image = await ensureImage();
+  const flags = COPY_FLAGS.join(' ');
+  const cmd = checkSince === null
+    ? ['rsync', ...COPY_FLAGS, `${COPY_SOURCE}/`, `${COPY_DESTINATION}/`]
+    : ['sh', '-c', [
+      'set -o pipefail',
+      `rsync ${flags} ${COPY_SOURCE}/ ${COPY_DESTINATION}/ || exit $?`,
+      `cd ${COPY_SOURCE}`,
+      `find . -xdev -type f -cmin "-$1" -print0 | rsync ${flags} --checksum --from0 --files-from=- ${COPY_SOURCE}/ ${COPY_DESTINATION}/`,
+    ].join('\n'), 'copy', String(Math.ceil((Date.now() - checkSince) / 60000) + 1)];
+
+  const container = await dockerService.createContainer({
+    Image: image,
+    Cmd: cmd,
+    WorkingDir: COPY_DESTINATION,
+    Labels: { ...EXECUTOR_LABELS, 'runonflux.app': identifier },
+    AttachStdout: true,
+    AttachStderr: true,
+    HostConfig: copyHostConfig(sourceMount, destinationMount),
+  });
+  liveContainerIds.add(container.id);
+  let ticker = null;
+  try {
+    const exited = container.wait({ condition: 'next-exit' });
+    exited.catch(() => {});
+    const output = await collectOutput(container);
+    try {
+      await container.start();
+    } catch (error) {
+      await container.remove({ force: true }).catch(() => {});
+      throw error;
+    }
+    if (isCanceled) {
+      ticker = setInterval(() => {
+        if (isCanceled()) container.stop({ t: settings().cancelGraceSeconds }).catch(() => {});
+      }, settings().progressIntervalMs);
+    }
+    const result = await exited;
+    return { exitCode: result.StatusCode, output: output.text.trim() };
+  } finally {
+    if (ticker) clearInterval(ticker);
+    liveContainerIds.delete(container.id);
+  }
 }
 
 /**
@@ -1771,6 +1873,7 @@ async function run(session, argv, options = {}) {
     }
 
     if (onProgress) onProgress(status);
+    await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.FILEOP_RUNNING, session.identifier);
 
     // Everything the volume held before this operation wrote anything. Progress
     // is the difference from here, so the app's existing data is not counted as
@@ -2227,6 +2330,7 @@ async function sweepStagingDirectories(session) {
 
 module.exports = {
   run,
+  copyVolume,
   ensureImage,
   serveImageToPeer,
   startImagePrefetch,
@@ -2235,5 +2339,6 @@ module.exports = {
   reapOrphanedContainers,
   sweepStagingDirectories,
   acquireSlot,
+  reserveVolume,
   EXECUTOR_LABELS,
 };

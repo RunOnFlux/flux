@@ -24,7 +24,8 @@ const MAX_MESSAGE_DEPTH = 32;
  * hash is left for the next peer. A hash counts as staged once the database holds its message; a
  * piece whose write fails leaves unstaged every hash whose message the database does not hold.
  *
- * One stage exists at a time: opening one discards whatever an earlier one left.
+ * One stage exists at a time: opening one discards whatever an earlier one left. discardLeft does
+ * so without opening one.
  */
 class MessageStage {
   #collection;
@@ -57,13 +58,20 @@ class MessageStage {
    * @returns {Promise<MessageStage>}
    */
   static async open(missing) {
-    const db = dbHelper.databaseConnection();
-    const collection = db.db(config.database.appsglobal.database).collection(stagingCollection);
-    await collection.drop().catch(ignoreMissingCollection);
+    await MessageStage.discardLeft();
+    const collection = stageCollection();
     await collection.createIndex({ height: 1 });
     // A message written by a piece whose write failed part way is refused when it is taken again.
     await collection.createIndex({ hash: 1 }, { unique: true });
     return new MessageStage(collection, missing);
+  }
+
+  /**
+   * Removes the stage a stopped process left. Never while a stage is open.
+   * @returns {Promise<void>}
+   */
+  static async discardLeft() {
+    await stageCollection().drop().catch(ignoreMissingCollection);
   }
 
   /** The number of messages staged. */
@@ -117,17 +125,24 @@ class MessageStage {
     documents.forEach((document) => this.#staged.add(document.hash));
   }
 
+  #unstaged() {
+    return [...this.#missing.values()].filter(({ hash }) => !this.#staged.has(hash) && !this.#pending.has(hash));
+  }
+
   /**
    * The heights, ascending, of this node's payment records for the missing hashes not staged.
    * @returns {number[]}
    */
   unstagedHeights() {
-    const heights = [];
-    // eslint-disable-next-line no-restricted-syntax
-    for (const record of this.#missing.values()) {
-      if (!this.#staged.has(record.hash) && !this.#pending.has(record.hash)) heights.push(record.height);
-    }
-    return heights.sort((a, b) => a - b);
+    return this.#unstaged().map(({ height }) => height).sort((a, b) => a - b);
+  }
+
+  /**
+   * The missing hashes not staged.
+   * @returns {string[]}
+   */
+  unstagedHashes() {
+    return this.#unstaged().map(({ hash }) => hash);
   }
 
   /**
@@ -159,6 +174,13 @@ class MessageStage {
     this.#pending.clear();
     await this.#collection.drop().catch(ignoreMissingCollection);
   }
+}
+
+/**
+ * @returns {import('mongodb').Collection}
+ */
+function stageCollection() {
+  return dbHelper.databaseConnection().db(config.database.appsglobal.database).collection(stagingCollection);
 }
 
 /**

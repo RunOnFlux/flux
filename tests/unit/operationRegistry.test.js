@@ -72,6 +72,30 @@ describe('operationRegistry tests', () => {
       .to.throw(operationRegistry.OperationPreemptedError, 'app1: stopped for its removal');
     expect(operationRegistry.preempt('free', 'removal')).to.equal(false);
   });
+  describe('the apps whose leases are released', () => {
+    it('are told to a listener until it stops listening', () => {
+      const heard = [];
+      const stop = operationRegistry.onReleased((app) => heard.push(app));
+      operationRegistry.release('A', operationRegistry.acquire('A', 'backup', 'test'));
+      stop();
+      operationRegistry.release('B', operationRegistry.acquire('B', 'backup', 'test'));
+
+      expect(heard).to.deep.equal(['A']);
+    });
+
+    it('go on to the other listeners when one stops', () => {
+      const heard = [];
+      const stopFirst = operationRegistry.onReleased(() => heard.push('first'));
+      const stopSecond = operationRegistry.onReleased(() => heard.push('second'));
+      stopFirst();
+      stopFirst();
+      operationRegistry.release('A', operationRegistry.acquire('A', 'backup', 'test'));
+      stopSecond();
+
+      expect(heard).to.deep.equal(['second']);
+    });
+  });
+
   describe('what an operation waits for once it holds its app', () => {
     let replaced;
     beforeEach(() => { replaced = operationRegistry.setBeforeRun(null); });

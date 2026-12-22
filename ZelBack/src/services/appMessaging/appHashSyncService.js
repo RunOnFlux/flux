@@ -41,8 +41,31 @@ const BUFFER_MS = config.fluxapps.hashSyncBufferMs ?? 5000;
 const MAX_ROUNDS = config.fluxapps.hashSyncMaxRounds ?? 4;
 const PEERS_PER_ROUND = config.fluxapps.hashSyncPeersPerRound ?? 3;
 const EPHEMERAL_PEERS_COUNT = config.fluxapps.hashSyncEphemeralPeers ?? 5;
+// A message is gossiped to every node, so a synced node holds it: one this many
+// nodes were asked for and none sent is taken to be scarce, and asked for again
+// later each time. Asked of fewer, it is asked for again at the next block, of
+// nodes not asked yet.
+const REACHED_BEFORE_BACKOFF = config.fluxapps.hashSyncReachedBeforeBackoff ?? 5;
+// hash -> the nodes asked for its message since it was first missing, or last backed
+// off, that were still connected when the wait for their answers ended. No node says
+// it does not hold a message, so these are the nodes that did not send it.
+/** @type {Map<string, Set<string>>} */
+const askedFor = new Map();
+// More messages missing than this are fetched from peers' logs before they are asked for by
+// hash: one fluxapprequest v2 carries no more.
+const BULK_FETCH_OVER = 500;
+const BULK_RETRY_MAX_BLOCKS = 64;
+// peer -> the hashes still asked for at every block whose messages its log, read to its end,
+// did not hold. Its log is not read for them again.
+/** @type {Map<string, Set<string>>} */
+const notInLogOf = new Map();
+// Bulk fetches in a row that did not finish, and the height the next may run at.
+let bulkFetchesUnfinished = 0;
+let bulkFetchDueAt = 0;
 
 let syncRunning = false;
+// Whether what a bulk fetch cut short by a stop left staged is gone.
+let leftStageDiscarded = false;
 
 // The message right before one in the log, in (height, timestamp) order - the order
 // getPreviousAppSpecifications and appMessageChain use, so a registration and an update paid in
@@ -320,6 +343,52 @@ async function stageWholeLogFromPeer(peer, stage, outcome) {
 }
 
 /**
+ * Record that a peer's log, read to its end, held no message for `hashes`.
+ * @param {string} peerKey
+ * @param {string[]} hashes
+ */
+function recordNotInLog(peerKey, hashes) {
+  if (!notInLogOf.has(peerKey)) notInLogOf.set(peerKey, new Set());
+  hashes.forEach((hash) => notInLogOf.get(peerKey).add(hash));
+}
+
+/**
+ * The peers whose logs are known not to hold all but a few of the missing messages, few enough
+ * to be asked for by hash.
+ * @param {{hash: string}[]} missingHashes
+ * @returns {Set<string>} Their keys.
+ */
+function peersNotWorthReading(missingHashes) {
+  return new Set([...notInLogOf].filter(([, lacking]) => missingHashes.filter(({ hash }) => !lacking.has(hash)).length <= BULK_FETCH_OVER)
+    .map(([key]) => key));
+}
+
+/**
+ * Set when the next bulk fetch may run: at once after one that finished, and after 1, 2, 4 …
+ * blocks, at most BULK_RETRY_MAX_BLOCKS, while they do not finish.
+ * @param {boolean} finished Whether every log was read to its end and every message it held stored.
+ * @param {number} currentHeight
+ */
+function scheduleBulkFetch(finished, currentHeight) {
+  bulkFetchesUnfinished = finished ? 0 : bulkFetchesUnfinished + 1;
+  bulkFetchDueAt = finished ? 0 : currentHeight + Math.min(2 ** (bulkFetchesUnfinished - 1), BULK_RETRY_MAX_BLOCKS);
+}
+
+/**
+ * Keep what bulk fetches found out only while more messages than one request carries go on being
+ * asked for at every block, and only about those.
+ * @param {Set<string>} stillDue The hashes due at the next block.
+ */
+function keepBulkFetchesFor(stillDue) {
+  if (stillDue.size <= BULK_FETCH_OVER) {
+    notInLogOf.clear();
+    scheduleBulkFetch(true);
+    return;
+  }
+  notInLogOf.forEach((lacking) => lacking.forEach((hash) => { if (!stillDue.has(hash)) lacking.delete(hash); }));
+}
+
+/**
  * Stages the missing messages from peers in turn. Each peer is asked for the height ranges of
  * what is still unstaged, worked out from this node's own payment records; a peer that does not
  * serve the log by height is asked for its whole log instead. A peer that fails part way, or holds
@@ -359,6 +428,7 @@ async function stageFromPeers(peers, stage, paymentHeights) {
     // eslint-disable-next-line no-await-in-loop
     await stage.flush().catch((flushError) => { outcome.error = outcome.error ? `${outcome.error}; ${flushError.message}` : flushError.message; });
     outcome.staged = stage.size - before;
+    if (!outcome.error) recordNotInLog(peer.key, stage.unstagedHashes());
     const seconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
     log.info(`syncMissingHashes - Staged ${outcome.staged} of ${outcome.received} messages from ${peer.key} (${outcome.route}, ${ranges.length} ranges) in ${seconds.toFixed(1)}s`
       + `${outcome.refused ? `, ${outcome.refused} not taken (not storable or over ${config.fluxapps.gossipMessageMaxBytes} bytes)` : ''}`
@@ -385,7 +455,8 @@ async function appPaymentHeights() {
  * @param {Map<string, {txid: string, height: number, value: number}>} missing this node's own
  *   payment record of each hash it is missing, keyed by hash. Hashes verified here are removed.
  * @param {Function} [onProgress]
- * @returns {Promise<{processed: number, skipped: number}>}
+ * @returns {Promise<{processed: number, skipped: number, finished: boolean}>} finished: every log
+ *   was read to its end, and this node holds every message they held
  */
 async function bulkFetch(peers, missing, onProgress) {
   const stage = await MessageStage.open(missing);
@@ -411,7 +482,8 @@ async function bulkFetch(peers, missing, onProgress) {
     fluxEventBus.publish('hashSync:bulkFetched', {
       staged: fetched.reduce((sum, outcome) => sum + outcome.staged, 0), processed, skipped, peers: fetched,
     });
-    return { processed, skipped };
+    const finished = fetched.every((outcome) => !outcome.error) && processed + skipped === stage.size;
+    return { processed, skipped, finished };
   } finally {
     await stage.discard();
   }
@@ -760,29 +832,66 @@ function pickRandomPeers(peerManager, count, options = {}) {
  * @param {Array<string>} hashes - Hashes to request
  * @param {Array<object>} peers - Peer sockets to send to
  */
-async function broadcastHashRequest(hashes, peers) {
-  const message = {
-    type: 'fluxapprequest',
-    version: 2,
-    hashes,
-  };
-  const signed = await serialiseAndSignFluxBroadcast(message);
-  if (!signed) return;
-  for (const peer of peers) {
-    peer.send(signed);
+/**
+ * The nodes already asked for every one of `hashes`.
+ * @param {string[]} hashes
+ * @returns {string[]} Their keys.
+ */
+function askedForAll(hashes) {
+  const [first, ...rest] = hashes;
+  return [...(askedFor.get(first) ?? [])].filter((key) => rest.every((hash) => askedFor.get(hash)?.has(key)));
+}
+
+/**
+ * Ask each peer for the messages of the hashes it was not asked for yet.
+ * @param {string[]} hashes
+ * @param {FluxPeerSocket[]} peers
+ * @returns {Promise<Array<{peer: FluxPeerSocket, hashes: string[]}>>} The peers the whole
+ *   request was sent to on a live connection, each with what it was asked for.
+ */
+async function requestHashes(hashes, peers) {
+  const asks = peers.map((peer) => ({ peer, hashes: hashes.filter((hash) => !askedFor.get(hash)?.has(peer.key)) }));
+  // One signed request serves every peer asked for all of them.
+  const inFull = asks.filter((ask) => ask.hashes.length === hashes.length);
+  const inPart = asks.filter((ask) => ask.hashes.length && ask.hashes.length < hashes.length).map((ask) => [ask]);
+  const sent = new Set(asks.filter((ask) => ask.hashes.length));
+  for (const group of [inFull, ...inPart]) {
+    if (!group.length) continue;
+    const wanted = group[0].hashes;
+    for (let offset = 0; offset < wanted.length; offset += 500) {
+      // eslint-disable-next-line no-await-in-loop
+      const signed = await serialiseAndSignFluxBroadcast({ type: 'fluxapprequest', version: 2, hashes: wanted.slice(offset, offset + 500) });
+      group.forEach((ask) => { if (!signed || !ask.peer.send(signed)) sent.delete(ask); });
+    }
   }
+  return [...sent];
+}
+
+/**
+ * Record the nodes asked, once the wait for their answers is over: those whose connection
+ * lasted it. One that closed may never have read the question.
+ * @param {Array<{peer: FluxPeerSocket, hashes: string[]}>} asks From requestHashes.
+ * @param {Set<string>} askedNow Given each hash a node was newly asked for.
+ */
+function recordAsked(asks, askedNow) {
+  asks.filter(({ peer }) => peer.isAlive).forEach(({ peer, hashes }) => hashes.forEach((hash) => {
+    if (!askedFor.has(hash)) askedFor.set(hash, new Set());
+    askedFor.get(hash).add(peer.key);
+    askedNow.add(hash);
+  }));
 }
 
 /**
  * Pick random IPs from the deterministic node list, excluding connected peers.
  * @param {number} count
+ * @param {string[]} exclude Socket addresses not to pick.
  * @returns {Promise<string[]>} Array of ip:port strings
  */
-async function pickEphemeralTargets(count) {
+async function pickEphemeralTargets(count, exclude) {
   const nodeList = await fluxCommunicationUtils.deterministicFluxList();
   const localSocketAddress = await fluxNetworkHelper.getLocalSocketAddress();
   if (!localSocketAddress) return [];
-  const connectedKeys = new Set();
+  const connectedKeys = new Set(exclude);
   for (const peer of peerManager.allValues()) {
     connectedKeys.add(peer.key);
   }
@@ -806,10 +915,12 @@ async function pickEphemeralTargets(count) {
  * responses, then close all connections.
  * @param {string[]} hashes - Hashes to request
  * @param {boolean} force - Pass to getMissingHashes
+ * @param {number} currentHeight
+ * @param {Set<string>} askedNow - Given each hash a node was newly asked for.
  * @returns {Promise<Array>} Remaining missing hashes
  */
-async function ephemeralHashRound(hashes, force, currentHeight) {
-  const targets = await pickEphemeralTargets(EPHEMERAL_PEERS_COUNT);
+async function ephemeralHashRound(hashes, force, currentHeight, askedNow) {
+  const targets = await pickEphemeralTargets(EPHEMERAL_PEERS_COUNT, askedForAll(hashes));
   if (targets.length === 0) {
     log.info('syncMissingHashes - No ephemeral targets available');
     return getMissingHashes({ force, currentHeight });
@@ -827,14 +938,12 @@ async function ephemeralHashRound(hashes, force, currentHeight) {
   log.info(`syncMissingHashes - Ephemeral round: requesting ${hashes.length} hashes from ${peers.length} peers: ${peerKeys}`);
 
   try {
-    for (let offset = 0; offset < hashes.length; offset += 500) {
-      // eslint-disable-next-line no-await-in-loop
-      await broadcastHashRequest(hashes.slice(offset, offset + 500), peers);
-    }
+    const asks = await requestHashes(hashes, peers);
 
     const maxWait = hashes.length * RESPONSE_TIME_PER_HASH_MS + BUFFER_MS;
     const requested = new Set(hashes);
     const remaining = await waitForResolution(requested, maxWait, force, currentHeight);
+    recordAsked(asks, askedNow);
     fluxEventBus.publish('hashSync:ephemeralRound', {
       asked: peers.map((p) => p.key),
       requested: requested.size,
@@ -849,6 +958,22 @@ async function ephemeralHashRound(hashes, force, currentHeight) {
   }
 }
 
+/**
+ * Whether an app message is missing that is due to be looked for. Each record holds the
+ * height its hash is next due at, so this is the whole of the schedule.
+ * @param {number} currentHeight
+ * @returns {Promise<boolean>}
+ */
+async function hashesDue(currentHeight) {
+  const due = await getMissingHashes({ currentHeight });
+  // Nobody is still being asked for anything.
+  if (!due.length) {
+    askedFor.clear();
+    keepBulkFetchesFor(new Set());
+  }
+  return due.length > 0;
+}
+
 async function syncMissingHashes(options = {}) {
   const { maxConcurrentPeers = 3, onProgress = null, force = false, currentHeight = 0 } = options;
 
@@ -859,6 +984,12 @@ async function syncMissingHashes(options = {}) {
 
   syncRunning = true;
   try {
+    if (!leftStageDiscarded) {
+      leftStageDiscarded = await MessageStage.discardLeft().then(() => true, (error) => {
+        log.error(`syncMissingHashes - What a stopped run left staged was not removed: ${error.message}`);
+        return false;
+      });
+    }
     await fluxEventBus.checkpoint(fluxEventBus.Checkpoint.HASHSYNC_BEFORE_SELECT);
     const db = dbHelper.databaseConnection();
     const daemonDb = db.db(config.database.daemon.database);
@@ -916,20 +1047,33 @@ async function syncMissingHashes(options = {}) {
 
     const initialCount = missingHashes.length;
     let resolved = localResolved;
+    // The hashes this search looked for, and those it asked a node for that was not asked before.
+    const searched = new Set();
+    const askedNow = new Set();
 
-    // Bulk fetch for large gaps (> 500 exceeds single fluxapprequest v2 cap)
-    if (missingHashes.length > 500) {
-      const peers = pickRandomPeers(peerManager, maxConcurrentPeers, { excludeSources: ['deterministic'] });
-      const peerKeys = peers.map((p) => p.key).join(', ');
-      log.info(`syncMissingHashes - ${missingHashes.length} missing, using bulk fetch from ${peers.length} peers: ${peerKeys}`);
+    // Bulk fetch for large gaps. A check an operator asks for reads every peer's log again.
+    const bulkPeers = missingHashes.length > BULK_FETCH_OVER && (force || currentHeight >= bulkFetchDueAt)
+      ? pickRandomPeers(peerManager, maxConcurrentPeers, {
+        excludeKeys: force ? new Set() : peersNotWorthReading(missingHashes),
+        excludeSources: ['deterministic'],
+      }) : [];
+    if (bulkPeers.length > 0) {
+      const peerKeys = bulkPeers.map((p) => p.key).join(', ');
+      log.info(`syncMissingHashes - ${missingHashes.length} missing, using bulk fetch from ${bulkPeers.length} peers: ${peerKeys}`);
 
       // A hash paid more than once is placed by its first payment, as the scan records it first.
       const missing = new Map();
       for (const record of missingHashes) {
         if (!missing.has(record.hash)) missing.set(record.hash, record);
       }
-      const stats = await bulkFetch(peers, missing, onProgress);
-      resolved += stats.processed;
+      let finished = false;
+      try {
+        const stats = await bulkFetch(bulkPeers, missing, onProgress);
+        resolved += stats.processed;
+        ({ finished } = stats);
+      } finally {
+        scheduleBulkFetch(finished, currentHeight);
+      }
 
       missingHashes = await getMissingHashes({ force, currentHeight });
     }
@@ -942,8 +1086,10 @@ async function syncMissingHashes(options = {}) {
       for (let round = 0; round < MAX_ROUNDS; round += 1) {
         if (missingHashes.length === 0) break;
 
+        const allHashes = missingHashes.map((h) => h.hash);
+        allHashes.forEach((hash) => searched.add(hash));
         const peers = pickRandomPeers(peerManager, PEERS_PER_ROUND, {
-          excludeKeys: triedPeers,
+          excludeKeys: new Set([...triedPeers, ...askedForAll(allHashes)]),
           excludeSources: ['deterministic'],
         });
         if (peers.length === 0) {
@@ -955,19 +1101,14 @@ async function syncMissingHashes(options = {}) {
           triedPeers.add(peer.key);
         }
 
-        const allHashes = missingHashes.map((h) => h.hash);
-        for (let offset = 0; offset < allHashes.length; offset += 500) {
-          const hashChunk = allHashes.slice(offset, offset + 500);
-          const peerKeys = peers.map((p) => p.key).join(', ');
-          log.info(`syncMissingHashes - Round ${round + 1}: requesting ${hashChunk.length} hashes from ${peers.length} peers: ${peerKeys}`);
-
-          // eslint-disable-next-line no-await-in-loop
-          await broadcastHashRequest(hashChunk, peers);
-        }
+        log.info(`syncMissingHashes - Round ${round + 1}: requesting ${allHashes.length} hashes from ${peers.length} peers: ${peers.map((p) => p.key).join(', ')}`);
+        // eslint-disable-next-line no-await-in-loop
+        const asks = await requestHashes(allHashes, peers);
 
         const maxWait = allHashes.length * RESPONSE_TIME_PER_HASH_MS + BUFFER_MS;
         const beforeCount = missingHashes.length;
         missingHashes = await waitForResolution(new Set(allHashes), maxWait, force, currentHeight);
+        recordAsked(asks, askedNow);
         const resolvedThisRound = beforeCount - missingHashes.length;
         resolved += resolvedThisRound;
 
@@ -980,14 +1121,16 @@ async function syncMissingHashes(options = {}) {
     if (missingHashes.length > 0) {
       const beforeEphemeral = missingHashes.length;
       const hashes = missingHashes.map((h) => h.hash);
-      missingHashes = await ephemeralHashRound(hashes, force, currentHeight);
+      hashes.forEach((hash) => searched.add(hash));
+      missingHashes = await ephemeralHashRound(hashes, force, currentHeight, askedNow);
       const resolvedEphemeral = beforeEphemeral - missingHashes.length;
       resolved += resolvedEphemeral;
       log.info(`syncMissingHashes - Ephemeral round: resolved ${resolvedEphemeral}, ${missingHashes.length} remaining`);
     }
 
-    // Update backoff for unresolved hashes
-    const finalMissing = await getMissingHashes({ force: false, currentHeight });
+    // When each hash this search looked for is due again. One that went missing meanwhile
+    // was asked of nobody: it stays due, and the next block's search looks for it.
+    const finalMissing = (await getMissingHashes({ force: false, currentHeight })).filter(({ hash }) => searched.has(hash));
 
     // A hash whose message this node already stores waits on no peer: the next pass
     // writes its registry row from the stored copy, so it is neither backed off nor
@@ -1001,8 +1144,10 @@ async function syncMissingHashes(options = {}) {
     }
 
     let unreachable = 0;
-    let minNextRetry = null;
     const backoffOps = [];
+    const decisions = [];
+    const stillAsking = new Set();
+    const dueNextBlock = new Set();
     for (const hashDoc of finalMissing) {
       if (stored.has(hashDoc.hash)) continue;
       // A hash is looked for for HASH_EXPIRY_BLOCKS from this node's first look,
@@ -1014,12 +1159,18 @@ async function syncMissingHashes(options = {}) {
         await messageVerifier.appHashHasMessageNotFound(hashDoc.hash);
         unreachable += 1;
       } else {
-        const attempts = (hashDoc.syncAttempts ?? 0) + 1;
-        const backoffIdx = Math.min(attempts, HASH_RETRY_BACKOFF.length - 1);
-        const nextRetry = currentHeight + HASH_RETRY_BACKOFF[backoffIdx];
-        if (minNextRetry === null || nextRetry < minNextRetry) {
-          minNextRetry = nextRetry;
-        }
+        const asked = [...(askedFor.get(hashDoc.hash) ?? [])];
+        const counted = asked.length >= REACHED_BEFORE_BACKOFF;
+        const attempts = (hashDoc.syncAttempts ?? 0) + (counted ? 1 : 0);
+        const nextRetry = counted
+          ? currentHeight + HASH_RETRY_BACKOFF[Math.min(attempts, HASH_RETRY_BACKOFF.length - 1)]
+          : currentHeight + 1;
+        // With nobody left to ask who was not asked, the next search asks them all again.
+        if (!counted && askedNow.has(hashDoc.hash)) stillAsking.add(hashDoc.hash);
+        if (!counted) dueNextBlock.add(hashDoc.hash);
+        decisions.push({
+          hash: hashDoc.hash, asked, counted, nextRetryHeight: nextRetry,
+        });
         backoffOps.push({
           updateOne: {
             filter: { hash: hashDoc.hash },
@@ -1028,14 +1179,18 @@ async function syncMissingHashes(options = {}) {
         });
       }
     }
+    // Who was asked is kept only for a hash the next block's search goes on asking for.
+    [...askedFor.keys()].filter((hash) => !stillAsking.has(hash)).forEach((hash) => askedFor.delete(hash));
+    keepBulkFetchesFor(dueNextBlock);
     if (backoffOps.length > 0) {
+      fluxEventBus.publish('hashSync:backoff', { height: currentHeight, decisions });
       await daemonDb.collection(appsHashesCollection).bulkWrite(backoffOps, { ordered: false })
         .catch((err) => log.error(`syncMissingHashes backoff update: ${err.message}`));
     }
 
     const remaining = finalMissing.length - unreachable;
     log.info(`syncMissingHashes - Complete: ${resolved}/${initialCount} resolved, ${remaining} missing (${backoffOps.length} backed off), ${unreachable} unreachable`);
-    return { resolved, missing: remaining, unreachable, nextRetryHeight: minNextRetry };
+    return { resolved, missing: remaining, unreachable };
   } finally {
     syncRunning = false;
   }
@@ -1081,6 +1236,7 @@ async function resetHashSyncForUpgrade(currentHeight) {
 module.exports = {
   findPrevSpec,
   syncMissingHashes,
+  hashesDue,
   getMissingHashes,
   resetHashSyncForUpgrade,
   triggerAppHashesCheckAPI,

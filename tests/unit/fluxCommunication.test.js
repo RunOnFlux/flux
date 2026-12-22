@@ -5,6 +5,7 @@ const sinon = require('sinon');
 const proxyquire = require('proxyquire');
 const config = require('config');
 const objectHash = require('object-hash');
+const http = require('node:http');
 const WebSocket = require('ws');
 const { expect } = require('chai');
 const { MongoNetworkTimeoutError, MongoServerError } = require('mongodb');
@@ -2624,6 +2625,109 @@ describe('fluxCommunication tests', () => {
       }
     });
 
+    it('marks a temporary connection as one and a peer connection not', async () => {
+      const marked = (wss) => new Promise((resolve) => {
+        wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-ephemeral']));
+      });
+      wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
+      const askedServer = new WebSocket.Server({ host: '127.0.0.3', port: 16127 });
+      try {
+        daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
+        const peerMark = marked(wsserver);
+        await fluxCommunication.initiateAndHandleConnection('127.0.0.2');
+        expect(await peerMark).to.equal(undefined);
+
+        const temporaryMark = marked(askedServer);
+        await fluxCommunication.openEphemeralConnection('127.0.0.3:16127');
+        expect(await temporaryMark).to.equal('1');
+      } finally {
+        askedServer.clients.forEach((client) => client.terminate());
+        askedServer.close();
+      }
+    });
+
+    describe('a temporary connection and its proof', () => {
+      const withProof = (proofFor) => loadFluxCommunication({
+        './ephemeralAdmission': { proofFor, PROOF_HEADER: 'x-flux-ephemeral-proof' },
+      });
+      // A node that answers the upgrade as `admit` says, and what it was sent.
+      const askingNode = async (host, admit) => {
+        const server = new WebSocket.Server({ noServer: true });
+        const httpServer = http.createServer();
+        const proofs = [];
+        httpServer.on('upgrade', (request, socket, head) => {
+          proofs.push(request.headers['x-flux-ephemeral-proof']);
+          if (admit(request)) server.handleUpgrade(request, socket, head, () => {});
+          else socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        });
+        await new Promise((resolve) => { httpServer.listen(16127, host, resolve); });
+        const shut = () => {
+          server.clients.forEach((client) => client.terminate());
+          httpServer.closeAllConnections();
+          httpServer.close();
+        };
+        return { proofs, shut };
+      };
+      // A node learns the port it serves on as it dials its first peer.
+      const dialledAPeer = async (loaded) => {
+        daemonServiceMiscRpcsStub.returns({ data: { synced: false, height: 0 } });
+        wsserver = new WebSocket.Server({ host: '127.0.0.2', port: 16127 });
+        await loaded.mod.initiateAndHandleConnection('127.0.0.2');
+      };
+      const opened = async (proofFor, admit) => {
+        const loaded = withProof(proofFor);
+        const server = await askingNode('127.0.0.4', admit);
+        try {
+          await dialledAPeer(loaded);
+          const peer = await loaded.mod.openEphemeralConnection('127.0.0.4:16127');
+          return { peer, proofs: server.proofs, pending: peerManager.isPending('127.0.0.4:16127') };
+        } finally {
+          server.shut();
+          loaded.restore();
+        }
+      };
+
+      it('carries its proof in the upgrade, and is held once the node reached takes it', async () => {
+        const proofFor = sinon.stub().resolves('the-proof');
+        const { peer, proofs, pending } = await opened(proofFor, () => true);
+
+        sinon.assert.calledOnceWithExactly(proofFor, '127.0.0.4:16127');
+        expect(proofs).to.deep.equal(['the-proof']);
+        expect(peer, 'held').to.not.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('is none, and leaves the node free to be dialled again, when the upgrade is refused', async () => {
+        const { peer, proofs, pending } = await opened(async () => 'the-proof', () => false);
+
+        expect(proofs).to.have.length(1);
+        expect(peer).to.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('goes without a proof from a node that cannot sign, as a release that asks for none takes it', async () => {
+        const { peer, proofs } = await opened(async () => null, () => true);
+
+        expect(proofs).to.deep.equal([undefined]);
+        expect(peer).to.not.equal(null);
+      });
+
+      it('is none, and leaves the node free to be dialled again, when making its proof fails', async () => {
+        const { peer, proofs, pending } = await opened(async () => { throw new Error('no list'); }, () => true);
+
+        expect(proofs, 'dialled').to.deep.equal([]);
+        expect(peer).to.equal(null);
+        expect(pending).to.equal(false);
+      });
+
+      it('marks the node dialled as pending while it signs', async () => {
+        let whileSigning = null;
+        await opened(async (key) => { whileSigning = peerManager.isPending(key); return 'the-proof'; }, () => true);
+
+        expect(whileSigning).to.equal(true);
+      });
+    });
+
     it('offers the link on a peer connection and not on a temporary one', async () => {
       const offered = (wss) => new Promise((resolve) => {
         wss.on('connection', (_ws, req) => resolve(req.headers['x-flux-capabilities'].split(',')));
@@ -4899,6 +5003,31 @@ describe('fluxCommunication tests', () => {
     afterEach(() => {
       announcementFetch.reset();
       sinon.restore();
+    });
+
+    describe('a request for a message this node announced', () => {
+      const stored = () => {
+        const message = envelope(data());
+        const hash = objectHash(message.data);
+        cacheManager.announcementStore.set(hash, message);
+        return hash;
+      };
+
+      it('is answered on the connection that asked, in binary', async () => {
+        const asking = peerOf('3.3.3.3');
+        peerManager.hashHandlers.handleHashRequest(asking, stored());
+        await waitFor(() => asking.send.called, 2000);
+
+        sinon.assert.calledOnce(asking.send);
+      });
+
+      it('is answered on the connection that asked, in JSON', async () => {
+        const asking = peerOf('3.3.3.3');
+        await peerManager.messageDispatcher({ requestMessageHash: stored() }, asking);
+        await waitFor(() => asking.send.called, 2000);
+
+        sinon.assert.calledOnce(asking.send);
+      });
     });
 
     it('asks one announcer, however many announce', async () => {
