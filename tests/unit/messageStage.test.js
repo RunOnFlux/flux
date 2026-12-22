@@ -48,6 +48,17 @@ describe('MessageStage tests', () => {
 
   after(releaseMongo);
 
+  it('removes what a stopped process left staged, and takes nothing left for done', async () => {
+    stage = await MessageStage.open(new Map([['a', record('a', 10)]]));
+    await stage.add(sent('a', 10));
+    await stage.flush();
+    expect(await collection.countDocuments(), 'fixture: a message was staged').to.equal(1);
+
+    await MessageStage.discardLeft();
+    expect(await collection.countDocuments()).to.equal(0);
+    await MessageStage.discardLeft();
+  });
+
   it('takes a message only when its hash is missing and not staged yet', async () => {
     stage = await MessageStage.open(new Map([['a', record('a', 10)], ['b', record('b', 20)]]));
 
@@ -118,6 +129,7 @@ describe('MessageStage tests', () => {
     expect(stage.size).to.equal(2);
     expect((await collection.find({}, { projection: { _id: 0, hash: 1 } }).toArray()).map((doc) => doc.hash).sort()).to.deep.equal(['a', 'c']);
     expect(stage.unstagedHeights(), 'left for the next peer').to.deep.equal([20]);
+    expect(stage.unstagedHashes()).to.have.length(1);
   });
 
   it('does not take a message over the largest a node takes from a peer', async () => {
