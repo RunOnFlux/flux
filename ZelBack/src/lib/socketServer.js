@@ -112,7 +112,7 @@ class FluxWebsocketServer {
         if (matched) return { route, handler, params: matched.params };
       }
     } catch (error) {
-      log.info(`No websocket route for ${url}: ${error.message}`);
+      log.info(`No websocket route: ${error.message}`);
     }
     return null;
   }

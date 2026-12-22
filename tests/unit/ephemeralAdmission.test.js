@@ -1,6 +1,7 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire');
+const log = require('../../ZelBack/src/lib/log');
 const verificationHelper = require('../../ZelBack/src/services/verificationHelper');
 const verifyPool = require('../../ZelBack/src/services/utils/verifyPool');
 
@@ -151,6 +152,12 @@ describe('ephemeralAdmission', () => {
       await refused(signed(), 'port-not-allowed', { port: '016127' });
     });
     it('an address that is not routable', () => refused(signed(), 'address-not-routable', { ip: '192.168.1.4' }));
+  });
+
+  it('writes nothing of a port it refuses to the log', async () => {
+    const info = sinon.stub(log, 'info');
+    await refused(signed(), 'port-not-allowed', { port: '1\n2026-12-22T10:00:00.000Z          written by the caller' });
+    expect(info.args.flat().join()).to.include('8.8.8.8').and.not.include('written by the caller');
   });
 
   it('admits a proof at the edge of its window, either side', async () => {

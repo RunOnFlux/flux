@@ -101,7 +101,7 @@ function refuse(answer, reason, detail) {
 async function admit(request, port = String(DEFAULT_API_PORT)) {
   const ip = (callerAddress(request) || '').replace('::ffff:', '');
   const from = `${ip}:${port}`;
-  if (!allowedPorts.has(Number(port)) || String(Number(port)) !== port) return refuse(FORBIDDEN, 'port-not-allowed', `${from} names a port no node serves on`);
+  if (!allowedPorts.has(Number(port)) || String(Number(port)) !== port) return refuse(FORBIDDEN, 'port-not-allowed', `${ip} names a port no node serves on`);
   if (!ip || serviceHelper.isNonRoutableAddress(ip)) return refuse(FORBIDDEN, 'address-not-routable', `${from} is no routable address`);
 
   const proof = readProof(request.headers[PROOF_HEADER]);
