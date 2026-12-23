@@ -17,6 +17,7 @@ const config = require('config');
 const log = require('../../lib/log');
 const dockerService = require('../dockerService');
 const mountParser = require('../utils/mountParser');
+const { ElectedPrimary } = require('./electedPrimary');
 const fluxNetworkHelper = require('../fluxNetworkHelper');
 const { socketAddressesMatch, extractIp } = require('../utils/socketAddressUtils');
 
@@ -100,13 +101,12 @@ function otherHostCount(locations, localSocketAddr) {
  * @param {Function} deps.findSyncedPeer Connected peer that holds a folder, or null.
  * @param {Function} deps.folderHoldsNothing Whether this node's copy of a folder holds
  *   nothing of the owner's. Required.
- * @param {Function} deps.isElectedPrimary Three-state: true if this node is the
- *   elected `g:` primary, false if another node provably is, null if the
- *   election cannot say. Required - null and false are not interchangeable here.
+ * @param {Function} deps.electedPrimary Who FDM names the app's `g:` primary, an
+ *   ElectedPrimary. Required.
  * @param {Function} deps.isComponentRunningLocally Whether a component
  *   identifier is running on this node right now. Required.
- * @param {Set<string>} [deps.handedBack] Identifiers of the r: and s: components an
- *   attempt has stopped, scanned and proven (leavingCopy).
+ * @param {Set<string>} [deps.handedBack] Identifiers of the components an attempt has
+ *   stopped, scanned and proven (leavingCopy).
  * @returns {Promise<{safe: boolean, code: string, reason: string}>} `code` is
  *   the machine-readable verdict - a refusal because the election cannot answer
  *   reads identically to an idle pass without it, and a node stuck that way
@@ -119,7 +119,7 @@ async function canSafelyRemoveApp(appName, deps) {
     installedSpecification,
     findSyncedPeer,
     folderHoldsNothing,
-    isElectedPrimary,
+    electedPrimary,
     isComponentRunningLocally,
     shuttingDownDevices,
     handedBack = new Set(),
@@ -132,10 +132,10 @@ async function canSafelyRemoveApp(appName, deps) {
     // refused. A caller that cannot answer must not be told the removal is
     // safe, so the omission throws and the catch below turns it into a refusal
     // that says so.
-    if (typeof isElectedPrimary !== 'function' || typeof isComponentRunningLocally !== 'function'
+    if (typeof electedPrimary !== 'function' || typeof isComponentRunningLocally !== 'function'
       || typeof shuttingDownDevices !== 'function' || typeof folderHoldsNothing !== 'function'
       || typeof installedSpecification !== 'function') {
-      throw new Error('isElectedPrimary, isComponentRunningLocally, shuttingDownDevices, folderHoldsNothing and installedSpecification are required');
+      throw new Error('electedPrimary, isComponentRunningLocally, shuttingDownDevices, folderHoldsNothing and installedSpecification are required');
     }
     const spec = await getApplicationGlobalSpecifications(appName);
     if (!spec) {
@@ -222,7 +222,9 @@ async function canSafelyRemoveApp(appName, deps) {
     // needing neither FDM nor the election, and the reason a load-balancer
     // outage stalls the trim only on the nodes actually holding a writer
     // instead of on all of them.
-    const gComponents = synced.filter((component) => component.syncMode === 'g');
+    // One an attempt has stopped and proven held elsewhere (handedBack) is not a
+    // writer either, whatever the pass read of it before the attempt.
+    const gComponents = synced.filter((component) => component.syncMode === 'g' && !handedBack.has(component.identifier));
     const runningHere = await Promise.all(
       gComponents.map((component) => isComponentRunningLocally(component.identifier)),
     );
@@ -230,20 +232,32 @@ async function canSafelyRemoveApp(appName, deps) {
       .filter((_component, index) => runningHere[index])
       .map((component) => component.identifier);
     if (runningIdentifiers.length) {
-      const primary = await isElectedPrimary(appName);
-      if (primary === null) {
-        // Not "there is no primary" - "nobody can tell me who it is". This node
-        // is running the writer, so the likeliest reading is that it is the one
-        // just promoted and FDM has not caught up. Handing the app back from
-        // under it drops whatever it has written since the peer last reported
-        // the folder complete.
+      const primary = await electedPrimary(appName);
+      if (primary === ElectedPrimary.UNKNOWN) {
+        // This node is running the writer, and no holder can be elected in its
+        // place while the election has no answer: stopping it leaves the app down.
         return {
           safe: false,
           code: 'ELECTION_UNKNOWN',
           reason: 'this node runs the g: component and the election cannot say who is primary',
         };
       }
-      if (primary === true) {
+      if (primary === ElectedPrimary.NOBODY) {
+        // This node is running the writer and FDM names no primary: it was just
+        // promoted, or it does not answer at its listed address and is never named.
+        // In the second case no holder can rule it out either, so none starts the
+        // app until this node is no longer listed for it, and standing down to wait
+        // for a successor leaves the app down. `stop` names every component that can
+        // write here, for one attempt to stop, prove held elsewhere and remove.
+        return {
+          safe: false,
+          code: 'NO_PRIMARY_NAMED',
+          reason: 'this node runs the g: component and FDM names no primary; it is stopped and scanned before it is removed',
+          stop: synced.filter((component) => !handedBack.has(component.identifier)
+            && (component.syncMode !== 'g' || runningIdentifiers.includes(component.identifier))),
+        };
+      }
+      if (primary === ElectedPrimary.HERE) {
         // Not a removal, and not a refusal to leave - an instruction to stop
         // writing first. The caller stops these components and asks again next
         // pass, by which time the election has given the role to a peer and the

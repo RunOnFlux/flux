@@ -489,6 +489,8 @@ export function nodeClient(nodeNum) {
         'giveUp:standDownReleased',
         'residential:decided',
         'residential:staging',
+        'listedAddress:decided',
+        'listedAddress:staging',
         // spawner:noCandidates USED to be published here and was not subscribed:
         // it fires on every pass of a fleet whose apps are all at their instance
         // count, roughly every 240ms per node, and subscribing shrank the

@@ -470,6 +470,9 @@ module.exports = {
     residentialCheckIntervalMs: 21600000,
     residentialSettleMs: 86400000,
     residentialEvacuationIntervalMs: 21600000,
+    listedAddressCheckIntervalMs: 3600000,
+    listedAddressSettleMs: 86400000,
+    listedAddressEvacuationIntervalMs: 21600000,
     handbackTurnMs: 3600000, // 60m - must hold two 22m give-up passes, see ZelBack/config/default.js
     nodeMonitorDosRecoveryDelayMs: 600000,
     nodeMonitorConfirmationLossDelayMs: 1200000,

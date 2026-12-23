@@ -7,6 +7,7 @@ const fluxCommunicationUtils = require('../../ZelBack/src/services/fluxCommunica
 const { FluxHttpTestServer } = require('../../ZelBack/src/services/utils/fluxHttpTestServer');
 const { FluxUdpTestServer } = require('../../ZelBack/src/services/utils/fluxUdpTestServer');
 const fluxNetworkHelper = require('../../ZelBack/src/services/fluxNetworkHelper');
+const identityRelay = require('../../ZelBack/src/services/utils/identityRelay');
 const portManager = require('../../ZelBack/src/services/appNetwork/portManager');
 const { Privilege } = require('../../ZelBack/src/services/utils/privileges');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -470,6 +471,114 @@ describe('checkAppAvailability probes the address that asked', () => {
 
     expect(answer.status).to.equal('error');
     expect(answer.data.message).to.include('Too many ports');
+  });
+});
+
+// A node asks to be tested where the node list holds it, which is where every
+// other node reaches it, and asks who answers there. The address it names is
+// probed only when the list holds its signer there; it is the address of a Flux
+// node, so it aims the probe at nothing a signed peer could choose freely.
+describe('checkAppAvailability tests a node at its listed address when it asks', () => {
+  const HERE = '127.0.0.1';
+  const SOMEWHERE_ELSE = '::1';
+  const TOKEN = 'deadbeefcafe0123456789abcdef0123';
+  const CHALLENGE = '0123456789abcdef0123456789abcdef';
+  const ANSWER = { purpose: 'fluxnodeIdentity', socketAddress: `${HERE}:16127`, challenge: CHALLENGE };
+  let server;
+  let port;
+  let listedAt;
+
+  beforeEach(async () => {
+    server = new FluxHttpTestServer(TOKEN);
+    await new Promise((resolve) => server.listen(0, HERE, resolve));
+    ({ port } = server.address());
+    listedAt = `${HERE}:16127`;
+    sinon.stub(fluxCommunicationUtils, 'deterministicFluxList').callsFake(async () => [{ ip: listedAt, pubkey: 'k' }]);
+    sinon.stub(verificationHelper, 'verifyMessage').returns(true);
+    sinon.stub(identityRelay, 'identityAt').resolves(ANSWER);
+  });
+
+  afterEach(async () => {
+    sinon.restore();
+    if (server) await new Promise((resolve) => server.close(resolve));
+    server = null;
+  });
+
+  const ask = (body, remoteAddress) => {
+    const req = { body, socket: { remoteAddress }, headers: {} };
+    let answer;
+    const answered = new Promise((resolve) => { answer = resolve; });
+    fluxNetworkHelper.checkAppAvailability(req, { json: (payload) => answer(payload) });
+    return answered;
+  };
+
+  const asking = (extra = {}) => ({
+    ip: HERE, port: 16127, ports: [port], pubKey: 'k', signature: 's', echo: true, identity: CHALLENGE, ...extra,
+  });
+
+  it('tests the listed address, wherever the request came from', async () => {
+    const answer = await ask(asking(), SOMEWHERE_ELSE);
+
+    expect(answer.status, 'the address the request came from was tested').to.equal('success');
+    expect(answer.data.answered[port]).to.include(TOKEN);
+  });
+
+  it('asks whoever answers at the listed address to sign the caller\'s challenge, and hands the answer back', async () => {
+    const answer = await ask(asking(), SOMEWHERE_ELSE);
+
+    sinon.assert.calledOnceWithExactly(identityRelay.identityAt, `${HERE}:16127`, CHALLENGE);
+    expect(answer.data.identity).to.deep.equal(ANSWER);
+  });
+
+  it('hands back who answered when the ports did not', async () => {
+    const gone = http.createServer();
+    await new Promise((resolve) => gone.listen(0, HERE, resolve));
+    const closedPort = gone.address().port;
+    await new Promise((resolve) => gone.close(resolve));
+
+    const answer = await ask(asking({ ports: [closedPort] }), SOMEWHERE_ELSE);
+
+    expect(answer.status).to.equal('error');
+    expect(answer.data.identity).to.deep.equal(ANSWER);
+  });
+
+  it('says nothing answered when nothing at the listed address signed', async () => {
+    identityRelay.identityAt.resolves(null);
+
+    const answer = await ask(asking(), SOMEWHERE_ELSE);
+
+    expect(answer.data).to.have.property('identity', null);
+  });
+
+  it('tests where the request came from when the list does not hold the signer at the address it names', async () => {
+    listedAt = '203.0.113.9:16127';
+
+    const answer = await ask(asking(), SOMEWHERE_ELSE);
+
+    expect(answer.status, 'the named address was tested').to.equal('error');
+    expect(answer.data.message).to.include(`Failed port: ${port}`);
+    expect(answer.data).to.not.have.property('identity');
+    sinon.assert.notCalled(identityRelay.identityAt);
+  });
+
+  it('refuses a caller whose signature does not verify, and asks nobody who answers', async () => {
+    verificationHelper.verifyMessage.returns(false);
+
+    const answer = await ask(asking(), SOMEWHERE_ELSE);
+
+    expect(answer.status).to.equal('error');
+    expect(answer.data.message).to.equal('Unable to verify request authenticity');
+    expect(answer.data).to.not.have.property('identity');
+    sinon.assert.notCalled(identityRelay.identityAt);
+  });
+
+  it('tests where the request came from for a caller that does not ask', async () => {
+    const answer = await ask(asking({ identity: undefined }), SOMEWHERE_ELSE);
+
+    expect(answer.status).to.equal('error');
+    expect(answer.data.message).to.include(`Failed port: ${port}`);
+    expect(answer.data).to.not.have.property('identity');
+    sinon.assert.notCalled(identityRelay.identityAt);
   });
 });
 

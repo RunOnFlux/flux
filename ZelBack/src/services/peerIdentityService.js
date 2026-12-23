@@ -32,6 +32,7 @@ const syncthingService = require('./syncthingService');
 const fluxEventBus = require('./utils/fluxEventBus');
 const nodeSigner = require('./utils/nodeSigner');
 const certifiedSignature = require('./utils/certifiedSignature');
+const { CHALLENGE_PATTERN, MAX_ANSWER_BYTES, TIMEOUT_MS } = require('./utils/identityRelay');
 const { MAX_APP_NAME_LENGTH, MAX_COMPONENT_NAME_LENGTH, MAX_APP_COMPONENTS } = require('./utils/appConstants');
 const {
   extractIp, extractPort, normalizeSocketAddress, socketAddressesMatch,
@@ -64,13 +65,6 @@ const AnswerPurpose = Object.freeze({
   UPDATE_STATE: 'fluxnodeUpdateState',
 });
 
-/**
- * The challenge a caller sends, and the only caller-chosen text a node signs
- * here. Fixed shape so the signed message cannot be steered into anything but a
- * fresh random value.
- */
-const CHALLENGE_PATTERN = /^[0-9a-f]{32}$/;
-
 const IdentityVerdict = Object.freeze({
   // Signed by the node the deterministic list holds at the dialled address.
   VERIFIED: 'verified',
@@ -89,7 +83,6 @@ const IdentityVerdict = Object.freeze({
   OUT_OF_SERVICE: 'outOfService',
 });
 
-const TIMEOUT_MS = config.fluxapps.peerIdentityTimeoutMs ?? 5 * 1000;
 
 // How long each verdict is reused. A verified identity changes only when the
 // address changes hands, so it is held longest. A misroute is rechecked soon,
@@ -112,10 +105,6 @@ const INTRODUCTION_TTL_MS = config.fluxapps.peerIdentityIntroductionTtlMs ?? 60 
 // How old an introduction may be when it arrives. It is signed for the call that
 // carries it, so any delay beyond a request's own is a recording.
 const INTRODUCTION_VALIDITY_MS = 60 * 1000;
-
-// An identity answer is a few hundred bytes. Bounded because this address is
-// only as trustworthy as whatever is answering on it.
-const MAX_ANSWER_BYTES = 16 * 1024;
 
 // A signed answer lists what the peer holds: at most maxAppsPerNode apps of
 // MAX_APP_COMPONENTS components each. The longest is promotedfolders, which
@@ -668,6 +657,7 @@ module.exports = {
   identityAnswer,
   identityAnswerAPI,
   introducedPeer,
+  judgeAnswer,
   signedAnswer,
   verifyPeer,
 };

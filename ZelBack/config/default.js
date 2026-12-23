@@ -732,6 +732,12 @@ module.exports = {
     residentialCheckIntervalMs: 6 * 60 * 60 * 1000, // re-evaluate the verdict
     residentialSettleMs: 24 * 60 * 60 * 1000, // verdict must hold before any app moves
     residentialEvacuationIntervalMs: 6 * 60 * 60 * 1000, // minimum gap between departures
+    // A node whose listed address another Flux node answers at, staged out the
+    // same way (listedAddressService). The verdict is refreshed from the apps
+    // port check, so it is re-evaluated at that check's own cadence.
+    listedAddressCheckIntervalMs: 60 * 60 * 1000,
+    listedAddressSettleMs: 24 * 60 * 60 * 1000, // verdict must hold before any app moves
+    listedAddressEvacuationIntervalMs: 6 * 60 * 60 * 1000, // minimum gap between departures
     // One turn to hand an app back. It MUST hold two give-up passes, because a
     // holder acts only on the second pass of a turn it owns: the pass runs every
     // removeFluxAppsPeriod (11) x speedMultiplier (4 post-PON) = 44 blocks = 22

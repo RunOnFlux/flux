@@ -1654,10 +1654,10 @@ async function getFluxInfo(req, res) {
     // the only part of this where an operator can still put the node right and
     // lose nothing.
     //
-    // Lazily required: this service is loaded by half the tree and the enforcer
+    // Lazily required: this service is loaded by half the tree and the staging
     // reaches back into fluxNetworkHelper, which reaches here.
     // eslint-disable-next-line global-require
-    info.flux.dosStaging = require('./residentialNodeDosService').getDosStaging();
+    info.flux.dosStaging = require('./evacuationStaging').getDosStaging();
     info.flux.upnp = upnpService.isUPNP();
     info.flux.maxNumberOfIpChanges = fluxNetworkHelper.getMaxNumberOfIpChanges();
     const zelidRes = await getFluxZelID();
