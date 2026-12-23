@@ -125,6 +125,37 @@ describe('appEvacuationSafety tests', () => {
       expect(result.reason).to.contain('below its instance count');
     });
 
+    it('does not count a copy that runs nothing towards that strength', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statelessSpec({ instances: 3 }));
+      deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('plainapp', { ...deps, runsNothing: true });
+
+      expect(result.safe).to.equal(true);
+    });
+
+    it('scans and proves every synced component of a node that runs nothing, a g: one included', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
+      deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127'));
+      deps.isComponentRunningLocally.resolves(false);
+
+      const asked = await appEvacuationSafety.canSafelyRemoveApp('palworld1', { ...deps, runsNothing: true });
+      expect(asked.code).to.equal('STOP_REQUIRED');
+      expect(asked.stop.map(({ identifier }) => identifier)).to.deep.equal(['server_palworld1']);
+
+      const proven = await appEvacuationSafety.canSafelyRemoveApp('palworld1', { ...deps, runsNothing: true, handedBack: new Set(['server_palworld1']) });
+      expect(proven.safe).to.equal(true);
+    });
+
+    it('keeps a synced app whose only other copy is on this machine, even on a node that runs nothing', async () => {
+      deps.getApplicationGlobalSpecifications.resolves(statefulSpec({ instances: 2 }));
+      deps.appLocation.resolves(locations(LOCAL, '1.2.3.4:16137'));
+
+      const result = await appEvacuationSafety.canSafelyRemoveApp('palworld1', { ...deps, runsNothing: true });
+
+      expect(result).to.include({ safe: false, code: 'ONLY_HOST' });
+    });
+
     it('allows when the app is exactly at its instance count', async () => {
       deps.getApplicationGlobalSpecifications.resolves(statelessSpec({ instances: 3 }));
       deps.appLocation.resolves(locations(LOCAL, '5.6.7.8:16127', '9.9.9.9:16127'));

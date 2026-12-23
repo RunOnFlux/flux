@@ -55,6 +55,18 @@ module.exports = {
     stuckIntervals: 6,
     stopWindowMs: 60 * 1000,
   },
+  // The check that this node's CPUs compute correctly (services/cpuVerifyService.js), run
+  // while no app does: every goodIntervalMs, and every badIntervalMs on a node whose CPU
+  // was found bad, until passesToReturn passes in a row and for watchMs after them.
+  cpuVerify: {
+    program: '/usr/libexec/flux/flux-cpuverifyd',
+    seconds: 2,
+    killAfterMs: 15 * 1000,
+    passesToReturn: 3,
+    goodIntervalMs: 6 * 60 * 60 * 1000,
+    badIntervalMs: 10 * 60 * 1000,
+    watchMs: 60 * 60 * 1000,
+  },
   // The least time between two fetches of the node list: under the 30 s block
   // time, so the list refreshes on every block.
   networkState: {

@@ -4,6 +4,7 @@ const appReconciler = require('../appMonitoring/appReconciler');
 const appsRuntimeState = require('../appManagement/appsRuntimeState');
 const syncthingFolderWrites = require('../appMonitoring/syncthingFolderWrites');
 const changes = require('./primaryRoleChanges');
+const containerStartGate = require('../utils/containerStartGate');
 const globalState = require('../utils/globalState');
 const { PeerComponent } = require('../appMonitoring/peerComponent');
 
@@ -35,6 +36,7 @@ const { PeerComponent } = require('../appMonitoring/peerComponent');
 //   primary runs here, folder receives        | sendreceive                | -            | holdAsPrimary
 //   not primary here, folder sends            | receiveonly, scanned       | -            | holdAsStandby
 //   not primary here, folder sends, paused    | by who runs it elsewhere   | -            | holdAsStandby
+//   this node starts no app, folder sends     | by who runs it elsewhere   | -            | holdAsStandby
 //   unsafe mount / restore left partial data  | receiveonly, first, no scan| stopped      | demoteForSafety
 //
 // "Scanned" means syncthing confirmed the scan finished; a folder whose scan
@@ -290,6 +292,11 @@ function heldByOperation(identifier) {
  *
  * A folder a backup or restore holds stays paused.
  *
+ * On a node that starts no app (containerStartGate) a sending folder stays so while no
+ * other holder runs the component, unpaused and with nothing started: what it wrote
+ * last reaches the other holders, and none of them starts on a copy that lacks it
+ * until this node gives the app up.
+ *
  * A standby whose container is stopped has 'stopped' recorded as the reconciler's
  * desired state where this process holds none, as holdAsPrimary records 'running',
  * before its folder is looked at. Writes nothing while a change of role is in
@@ -310,6 +317,7 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
     return;
   }
   await adopt(identifier, 'stopped', 'masterSlave standby');
+  const mayRun = !containerStartGate.refusedBecause();
   const folder = await syncthingFolderWrites.folderConfig(appId);
   if (folder?.paused && folder.type === 'sendreceive') {
     const others = othersHold ? await othersHold() : PeerComponent.UNKNOWN;
@@ -336,10 +344,12 @@ async function holdAsStandby(identifier, appId, { othersHold } = {}) {
     log.info(`primaryRole - ${identifier} returned as primary and no other holder runs it; it resumes as primary`);
     const unpaused = await syncthingFolderWrites.patchFolder(appId, { paused: false });
     if (unpaused?.status !== 'success') return;
-    fluxEventBus.publish('primaryRole:returned', { identifier, outcome: 'kept' });
-    promote(identifier, appId);
+    fluxEventBus.publish('primaryRole:returned', { identifier, outcome: mayRun ? 'kept' : 'keptDown' });
+    if (mayRun) promote(identifier, appId);
     return;
   }
+  if (!mayRun && folder?.type === 'sendreceive'
+    && (!othersHold || await othersHold() !== PeerComponent.RUNNING)) return;
   await syncthingFolderWrites.changeSyncthingFolderType(appId, 'receiveonly', { scanFirst: true });
 }
 

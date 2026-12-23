@@ -75,6 +75,7 @@ const volumeService = require('../utils/volumeService');
 const operationRegistry = require('../utils/operationRegistry');
 const spawnerControl = require('../utils/spawnerControl');
 const appSwapPoolService = require('./appSwapPoolService');
+const containerStartGate = require('../utils/containerStartGate');
 
 // Legacy apps that use old gateway IP assignment method
 const appsThatMightBeUsingOldGatewayIpAssignment = ['HNSDoH', 'dane', 'fdm', 'Jetpack2', 'fdmdedicated', 'isokosse', 'ChainBraryDApp', 'health', 'ethercalc'];
@@ -883,6 +884,10 @@ async function installApplicationHard(appSpecifications, appName, isComponent, r
     tellNotStarted(res, what, 'its app\'s instructions keep it stopped');
     return false;
   }
+  if (containerStartGate.refusedBecause()) {
+    tellNotStarted(res, what, 'this node starts no app until its own check passes');
+    return false;
+  }
   if (appSpecifications.containerData.includes('g:')) {
     tellNotStarted(res, what, 'the primary election starts it');
     return false;
@@ -986,6 +991,10 @@ async function installApplicationSoft(appSpecifications, appName, isComponent, r
   // election and the reconciler honour.
   if (await instructedStop(appName, componentId)) {
     tellNotStarted(res, what, 'its app\'s instructions keep it stopped');
+    return false;
+  }
+  if (containerStartGate.refusedBecause()) {
+    tellNotStarted(res, what, 'this node starts no app until its own check passes');
     return false;
   }
   if (appSpecifications.containerData.includes('g:')) {

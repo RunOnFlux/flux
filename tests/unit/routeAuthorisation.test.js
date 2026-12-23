@@ -81,6 +81,7 @@ const POLICY = {
   'GET /flux/geolocation': 'public',
   'GET /flux/uplink': 'fluxteam +approval',
   'GET /flux/kernel': 'public',
+  'GET /flux/cpu': 'public',
   'GET /flux/zelid': 'public',
   'GET /flux/id': 'public',
   'GET /flux/fluxids': 'public',

@@ -12,6 +12,7 @@ const path = require('path');
 const fs = require('fs');
 const { PassThrough } = require('stream');
 const dockerService = require('../../ZelBack/src/services/dockerService');
+const containerStartGate = require('../../ZelBack/src/services/utils/containerStartGate');
 const globalState = require('../../ZelBack/src/services/utils/globalState');
 const nodeSigner = require('../../ZelBack/src/services/utils/nodeSigner');
 const serviceHelper = require('../../ZelBack/src/services/serviceHelper');
@@ -1187,6 +1188,17 @@ describe('dockerService tests', () => {
       listContainersStub.restore();
     });
 
+    // The check of the node's CPUs: no container starts beside it, whoever starts it.
+    it('starts nothing while this node refuses starts', async () => {
+      containerStartGate.refuse('this machine\'s CPU returned wrong results');
+      try {
+        await expect(dockerService.appDockerStart(appName)).to.eventually.be.rejectedWith('CPU returned wrong results');
+      } finally {
+        containerStartGate.refuse(null);
+      }
+      sinon.assert.notCalled(dockerStub);
+    });
+
     it('starts nothing whose bind source under the apps folder has become a link', async () => {
       const apps = `${process.env.FLUXOS_PATH || path.join(process.env.HOME, 'zelflux')}/ZelApps/`;
       fs.mkdirSync(apps, { recursive: true });
@@ -1353,6 +1365,17 @@ describe('dockerService tests', () => {
       dockerInspectStub.restore();
       getContainerSpy.restore();
       listContainersStub.restore();
+    });
+
+    it('starts no stopped container while this node refuses starts', async () => {
+      dockerInspectStub.resolves({ State: { Running: false }, Mounts: [] });
+      containerStartGate.refuse('this machine\'s CPU returned wrong results');
+      try {
+        await expect(dockerService.appDockerRestart(appName)).to.eventually.be.rejectedWith('CPU returned wrong results');
+      } finally {
+        containerStartGate.refuse(null);
+      }
+      sinon.assert.notCalled(dockerStartStub);
     });
 
     it('should call a docker restart command when container is running', async () => {

@@ -70,6 +70,13 @@ module.exports = {
   },
   // Production's lengths by one factor (24x), so their proportions stand: a node
   // the fleet sends out of service takes no new apps for 5 blocks rather than 120.
+  // Every knob at one factor, 60: a node whose CPU is bad is back after three passes 10 s
+  // apart. No node is checked unless a suite gives it the program (framework/cpu-verify.js).
+  cpuVerify: {
+    goodIntervalMs: 360000,
+    badIntervalMs: 10000,
+    watchMs: 60000,
+  },
   dosRecurrence: {
     windowBlocks: 120,
     quarantineBlocks: 5,
