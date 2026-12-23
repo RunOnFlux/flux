@@ -1,6 +1,7 @@
 const serviceHelper = require('../serviceHelper');
 const messageHelper = require('../messageHelper');
 const daemonServiceUtils = require('./daemonServiceUtils');
+const daemonServiceMiscRpcs = require('./daemonServiceMiscRpcs');
 
 let response = messageHelper.createErrorMessage();
 
@@ -105,67 +106,6 @@ async function getBlockDeltas(req, res) {
     rpcparameters.push(hash);
   }
 
-  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
-  return res.json(response);
-}
-
-/**
- * To get block hashes. High and low values and options object required as parameters for RPC call.
- * @param {object} req Request.
- * @param {object} res Response.
- * @returns {object} Message.
- */
-async function getBlockHashes(req, res) {
-  let {
-    high, low, noOrphans, logicalTimes,
-  } = req.params;
-  high = high || req.query.high;
-  low = low || req.query.low;
-  noOrphans = noOrphans ?? req.query.noOrphans;
-  logicalTimes = logicalTimes ?? req.query.logicalTimes;
-
-  const rpccall = 'getblockhashes';
-  const rpcparameters = [];
-  if (high) {
-    high = serviceHelper.ensureNumber(high);
-    rpcparameters.push(high);
-  }
-  if (low) {
-    low = serviceHelper.ensureNumber(low);
-    rpcparameters.push(low);
-  }
-  const options = {};
-  if (noOrphans !== undefined && noOrphans !== null) {
-    options.noOrphans = serviceHelper.ensureBoolean(noOrphans);
-  }
-  if (logicalTimes !== undefined && logicalTimes !== null) {
-    options.logicalTimes = serviceHelper.ensureBoolean(logicalTimes);
-  }
-  if (options.noOrphans !== undefined || options.logicalTimes !== undefined) {
-    rpcparameters.push(options);
-  }
-
-  response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
-
-  return res.json(response);
-}
-
-/**
- * To get block hashes after data is processed. High and low values required as parameters for RPC call.
- * @param {object} req Request.
- * @param {object} res Response.
- */
-async function getBlockHashesPost(req, res) {
-  const processedBody = req.body;
-  const { high, low, options } = processedBody;
-
-  const rpccall = 'getblockhashes';
-  const rpcparameters = [high, low];
-
-  if (options) {
-    rpcparameters.push(options);
-  }
   response = await daemonServiceUtils.executeCall(rpccall, rpcparameters);
 
   return res.json(response);
@@ -296,6 +236,25 @@ async function getTxOutProof(req, res) {
   return res.json(response);
 }
 
+// gettxoutsetinfo scans the whole UTXO set, and its answer changes only with a block. One scan
+// answers every caller until the daemon reports another block.
+let txOutSetInfoAnswer = null;
+let txOutSetInfoScan = null;
+
+/**
+ * Scan the UTXO set once, keeping the answer with the height it describes.
+ * @returns {Promise<object>} Message.
+ */
+async function scanTxOutSet() {
+  try {
+    const message = await daemonServiceUtils.executeCall('getTxOutSetInfo');
+    if (message.status === 'success') txOutSetInfoAnswer = { height: message.data.height, message };
+    return message;
+  } finally {
+    txOutSetInfoScan = null;
+  }
+}
+
 /**
  * To get transaction output set info.
  * @param {object} req Request.
@@ -303,9 +262,13 @@ async function getTxOutProof(req, res) {
  * @returns {object} Message.
  */
 async function getTxOutSetInfo(req, res) {
-  const rpccall = 'getTxOutSetInfo';
-
-  response = await daemonServiceUtils.executeCall(rpccall);
+  const height = daemonServiceMiscRpcs.getCurrentDaemonHeight();
+  if (txOutSetInfoAnswer?.height === height) {
+    response = txOutSetInfoAnswer.message;
+  } else {
+    txOutSetInfoScan ??= scanTxOutSet();
+    response = await txOutSetInfoScan;
+  }
 
   return res ? res.json(response) : response;
 }
@@ -382,8 +345,6 @@ module.exports = {
   getBlockchainInfo,
   getBlockCount,
   getBlockDeltas, // experimental feataure, insight explorer
-  getBlockHashes, // experimental feataure, insight explorer
-  getBlockHashesPost, // experimental feataure, insight explorer
   getBlockHash,
   getBlockHeader,
   getDifficulty,

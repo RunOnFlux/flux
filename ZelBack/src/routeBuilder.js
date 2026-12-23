@@ -119,6 +119,9 @@ const LIMITS = Object.freeze({
   // A revocation any key can sign is stored and sent to every node, so one caller
   // posts a few a minute.
   sessionRevocation: limitRate(5, 60 * 1000, 'This address has posted as many revocations as a node takes in a minute'),
+  // Public daemon queries share the daemon's call slots with FluxOS's own work. Holding them to
+  // fewer places than there are slots keeps slots free for the node however the public calls.
+  publicDaemonQuery: limitConcurrent(3, 'This node is already answering as many daemon queries as it allows', { perCaller: 2 }),
 });
 
 /**
