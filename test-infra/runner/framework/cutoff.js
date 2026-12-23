@@ -20,6 +20,7 @@
 // never frozen.
 import { getContainerRuntimeClient } from 'testcontainers';
 import { execInContainer } from './container.js';
+import { waitFor } from './wait.js';
 
 /**
  * Cuts node `subject` off from `others`.
@@ -36,7 +37,9 @@ export async function cutOff(env, subject, others, { resetOn = [] } = {}) {
 }
 
 /**
- * Gives the subject back its links to `others`, and dials its peers again.
+ * Gives the subject back its links to `others`, and waits until it holds a peer again.
+ * The nodes dial each other in their own discovery passes: a node that has lost its
+ * network refuses a login until then, so nothing here asks it for one.
  * @param {object} env
  * @param {number} subject
  * @param {number[]} others
@@ -44,7 +47,11 @@ export async function cutOff(env, subject, others, { resetOn = [] } = {}) {
  */
 export async function reconnect(env, subject, others) {
   await env.healPartition([subject], others);
-  await env.startDiscovery([subject, ...others]);
+  const client = env.clients[subject];
+  await waitFor(async () => {
+    const [outbound, inbound] = await Promise.all([client.getPeers(), client.getIncomingPeers()]);
+    return [...(outbound.data || []), ...(inbound.data || [])].length > 0;
+  }, { timeout: 120000, interval: 1000, label: `node ${subject} holds a peer again` });
 }
 
 /**

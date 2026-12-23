@@ -5,9 +5,9 @@
  * g: component again, though FDM, which it still reaches, names it.
  *
  * B, the primary, loses every fleet node and fences itself. FluxOS restarts on it
- * with the cut in place. With no peers, boot cannot reach a ready app database and
- * takes the node out of service, which removes the app; until then neither the
- * reconciler nor the election starts the component.
+ * with the cut in place. With no peers the app database is not current by boot's
+ * deadline, so boot removes the app; until then neither the reconciler nor the
+ * election starts the component.
  */
 import {
   describe, it, before,
@@ -61,7 +61,7 @@ describe('a cut-off primary whose FluxOS restarts never runs its component again
     }, { timeout: 300000, interval: 2000, label: 'the restarted primary removing the app' });
     expect(upAfterRestart, 'the component running after the restart').to.equal(false);
     const settled = client(B).getEventBuffer().find((e) => e.id > restartFrom && e.event === 'boot:settled');
-    expect(settled?.data?.decision, 'what boot decided while cut off').to.equal('outOfService');
+    expect(settled?.data?.decision, 'what boot decided while cut off').to.equal('appsUndecided');
     expect(fleet.twoRan, 'moments when more than one node ran the component').to.deep.equal([]);
   });
 });
