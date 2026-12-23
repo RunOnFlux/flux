@@ -1013,13 +1013,25 @@ async function mongodGpgKeyVeryfity() {
   }
 }
 
+/**
+ * Restarts a service. systemd cancels a restart that another stop or restart of the service
+ * overtakes, which says nothing of whether the service starts: a start then joins what is
+ * under way and answers for it.
+ * @param {string} service
+ * @returns {Promise<boolean>} Whether the service started.
+ */
 async function restartSystemdService(service) {
-  const { error } = await serviceHelper.runCommand('systemctl', {
+  const { error: restartError } = await serviceHelper.runCommand('systemctl', {
     runAsRoot: true,
     params: ['restart', service],
   });
+  if (!restartError) return true;
 
-  return Boolean(error);
+  const { error: startError } = await serviceHelper.runCommand('systemctl', {
+    runAsRoot: true,
+    params: ['start', service],
+  });
+  return !startError;
 }
 
 // The topics fluxd publishes for FluxOS, and the ones it no longer needs to. The
@@ -1133,10 +1145,8 @@ async function enableFluxdZmq(zmqEndpoint) {
   // this writes the config to default location
   await daemonServiceUtils.writeFluxdConfig();
 
-  const restartError = await restartSystemdService('zelcash.service');
-
-  if (restartError) {
-    log.error('Error restarting zelcash.service after config update');
+  if (!await restartSystemdService('zelcash.service')) {
+    log.error('zelcash.service does not start on the new flux.conf, putting the previous one back');
     await fs.rename(fluxdConfigBackupAbsolutePath, fluxdConfigPath);
     await daemonServiceUtils.readDaemonConfig();
     await restartSystemdService('zelcash.service');

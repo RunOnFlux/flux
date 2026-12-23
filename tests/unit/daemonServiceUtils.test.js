@@ -1,4 +1,5 @@
 const os = require('node:os');
+const path = require('node:path');
 const fs = require('node:fs/promises');
 const chai = require('chai');
 const chaiAsPromised = require('chai-as-promised').default;
@@ -822,6 +823,35 @@ describe('daemonServiceUtils tests', () => {
       await daemonServiceUtils.executeBatchCall([{ method: 'getblockcount', params: [] }]);
 
       sinon.assert.notCalled(getSpy);
+    });
+  });
+
+  describe('where flux.conf is', () => {
+    const { FLUXD_CONFIG_PATH } = process.env;
+    let dir;
+
+    beforeEach(async () => {
+      dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fluxconf-'));
+      process.env.FLUXD_CONFIG_PATH = path.join(dir, 'flux.conf');
+      await fs.writeFile(process.env.FLUXD_CONFIG_PATH, 'server=1\n');
+    });
+
+    afterEach(async () => {
+      if (FLUXD_CONFIG_PATH === undefined) delete process.env.FLUXD_CONFIG_PATH;
+      else process.env.FLUXD_CONFIG_PATH = FLUXD_CONFIG_PATH;
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+
+    it('is the file that was read, and a backup written beside it goes back over it', async () => {
+      const utils = proxyquire('../../ZelBack/src/services/daemonService/daemonServiceUtils', {});
+      await utils.readDaemonConfig();
+      await utils.createBackupFluxdConfig('flux.conf.bak');
+      utils.setConfigValue('server', '0', { replace: true });
+      await utils.writeFluxdConfig();
+
+      expect(utils.getFluxdConfigPath()).to.equal(path.join(dir, 'flux.conf'));
+      await fs.rename(path.join(utils.getFluxdDir(), 'flux.conf.bak'), utils.getFluxdConfigPath());
+      expect(await fs.readFile(path.join(dir, 'flux.conf'), 'utf-8')).to.equal('server=1\n');
     });
   });
 

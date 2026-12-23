@@ -508,11 +508,11 @@ function getFluxdConfig() {
 }
 
 /**
- * The fluxd config file path
- * @returns {string}
+ * The path of the flux.conf that was read
+ * @returns {string|null|undefined} null when there is no flux.conf, undefined before it is read
  */
 function getFluxdConfigPath() {
-  return fluxdConfig.absConfigPath;
+  return fluxdConfig?.configPath;
 }
 
 /**

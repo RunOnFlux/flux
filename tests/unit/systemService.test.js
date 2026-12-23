@@ -1395,15 +1395,27 @@ describe('system Services tests', () => {
       sinon.assert.calledOnceWithExactly(configWriteStub, 'flux.conf.new');
     });
 
-    it('puts flux.conf back, reads it and restarts fluxd when fluxd does not restart on the new file', async () => {
+    it('keeps the new flux.conf when the restart is cut short and fluxd starts on it', async () => {
       runCommandStub.callsFake(async (cmd, opts) => {
-        if (cmd === 'systemctl' && opts.params[0] === 'restart' && runCommandStub.getCalls()
-          .filter((call) => call.args[0] === 'systemctl' && call.args[1].params[0] === 'restart').length === 1) {
-          return { error: 'broken' };
-        }
+        if (cmd === 'systemctl' && opts.params[0] === 'restart') return { error: new Error('Job for zelcash.service canceled.') };
         return { error: null };
       });
       const renameStub = sinon.stub(fs, 'rename').resolves();
+
+      const result = await systemService.enableFluxdZmq(endpoint);
+
+      expect(result).to.equal(true);
+      sinon.assert.notCalled(renameStub);
+      const units = runCommandStub.getCalls().filter((call) => call.args[0] === 'systemctl').map((call) => call.args[1].params);
+      expect(units).to.deep.equal([['status', 'zelcash.service'], ['restart', 'zelcash.service'], ['start', 'zelcash.service']]);
+    });
+
+    it('puts flux.conf back, reads it and restarts fluxd when fluxd does not start on the new file', async () => {
+      const renameStub = sinon.stub(fs, 'rename').resolves();
+      runCommandStub.callsFake(async (cmd, opts) => {
+        if (cmd === 'systemctl' && ['restart', 'start'].includes(opts.params[0]) && !renameStub.called) return { error: 'broken' };
+        return { error: null };
+      });
 
       const result = await systemService.enableFluxdZmq(endpoint);
 
@@ -1411,7 +1423,7 @@ describe('system Services tests', () => {
       sinon.assert.calledOnceWithExactly(renameStub, '/home/testuser/.flux/flux.conf.bak', '/home/testuser/.flux/flux.conf');
       sinon.assert.calledOnce(readConfigStub);
       sinon.assert.callOrder(renameStub, readConfigStub);
-      sinon.assert.calledOnceWithExactly(errorSpy, 'Error restarting zelcash.service after config update');
+      sinon.assert.calledWithExactly(runCommandStub.lastCall, 'systemctl', { runAsRoot: true, params: ['restart', 'zelcash.service'] });
     });
   });
 
