@@ -40,6 +40,15 @@ describe('broadcastShape', () => {
     'delegate\'s app instruction': {
       type: 'fluxappinstruction', version: 1, line: 'flux-app-instruction v1 ...', sig: 'sig', delegation: 'flux-delegation v1 ...', 'delegation-sig': 'dsig', broadcastedAt,
     },
+    'node operator': {
+      type: 'fluxnodeoperator', version: 1, socketAddress: ip, operator: '1Cpzm1R1s8NCBtMr1aUqwfbXDH67BC3dYv', broadcastedAt,
+    },
+    'node operator naming an Ethereum address': {
+      type: 'fluxnodeoperator', version: 1, socketAddress: ip, operator: '0x52908400098527886E0F7030069857D2E4169EE7', broadcastedAt,
+    },
+    'node operator naming none': {
+      type: 'fluxnodeoperator', version: 1, socketAddress: ip, operator: null, broadcastedAt,
+    },
   };
 
   const instruction = shapes['app instruction'];
@@ -52,6 +61,23 @@ describe('broadcastShape', () => {
   ].forEach(([name, data]) => {
     it(`refuses an app instruction with ${name}`, () => {
       expect(wellFormed(data)).to.equal(false);
+    });
+  });
+
+  describe('a node operator announcement', () => {
+    const operator = shapes['node operator'];
+    [
+      ['an operator that is not a signing identity', { ...operator, operator: 'not-a-flux-id' }],
+      ['an operator whose checksum fails', { ...operator, operator: '1Cpzm1R1s8NCBtMr1aUqwfbXDH67BC3dYw' }],
+      ['an operator left out', without(operator, 'operator')],
+      ['an address that is not a socket address', { ...operator, socketAddress: 'node.example' }],
+      ['an ip in place of a socketAddress', { ...without(operator, 'socketAddress'), ip }],
+      ['a field it does not carry', { ...operator, apps: [] }],
+      ['a version it does not know', { ...operator, version: 2 }],
+    ].forEach(([name, data]) => {
+      it(`refuses ${name}`, () => {
+        expect(wellFormed(data)).to.equal(false);
+      });
     });
   });
 
