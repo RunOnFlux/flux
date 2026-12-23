@@ -590,6 +590,34 @@ describe('availabilityChecker tests', () => {
         expect(mockDosState.testingProtocol ?? 'tcp').to.equal('tcp');
       });
 
+      it('keeps a UDP failure through a UDP pass whose first peer heard nothing', async () => {
+        mockDosState.testingProtocol = 'udp';
+        mockPortsNotWorking.set(1234, 'udp');
+        mockDosState.portFailureScore = 8;
+        portTestStub.callsFake(async (url, body) => {
+          const { ports: [port] } = JSON.parse(body);
+          return { data: { status: 'success', data: { udpAnswered: { [port]: null } } } };
+        });
+
+        await pass();
+
+        expect([...mockPortsNotWorking]).to.deep.equal([[1234, 'udp']]);
+        expect(mockDosState.portFailureScore).to.equal(8);
+        expect(mockDosState.nextTestingPort).to.equal(mockDosState.testingPort);
+      });
+
+      it('keeps a UDP failure through a TCP pass that passed, and tests UDP next', async () => {
+        mockPortsNotWorking.set(1234, 'udp');
+        mockDosState.portFailureScore = 8;
+
+        await pass();
+
+        expect([...mockPortsNotWorking]).to.deep.equal([[1234, 'udp']]);
+        expect(mockDosState.portFailureScore).to.equal(8);
+        expect(mockDosState.testingProtocol).to.equal('udp');
+        expect(mockDosState.nextTestingPort).to.equal(1234);
+      });
+
       it('makes no test mapping, opens no port, and counts a failed check while the router has yet to remove a mapping of this node', async () => {
         portReconciler.removalPending.returns(true);
 
@@ -1060,6 +1088,91 @@ describe('availabilityChecker tests', () => {
 
         expect(mockPortsNotWorking.get(mockDosState.testingPort)).to.equal('udp');
         expect(fluxNetworkHelper.getUdpReachability().reachable).to.equal(false);
+      });
+
+      describe('with policy counting UDP failures', () => {
+        const PORTS_DOS_PREFIX = 'Ports tested from outside failed';
+
+        beforeEach(() => {
+          sinon.stub(policyStore, 'getDocument').withArgs('udpportdos').returns(true);
+          networkStateService.getRandomExternalObserver.callsFake(async () => {
+            observer += 1;
+            return PEERS[observer % PEERS.length];
+          });
+        });
+
+        it('keeps a UDP failure, its score and its DOS through a TCP pass whose first peer heard nothing over UDP', async () => {
+          const message = `${PORTS_DOS_PREFIX}. No answer over UDP: [1234].`;
+          mockPortsNotWorking.set(1234, 'udp');
+          mockDosState.portFailureScore = 8;
+          mockDosState.dosMessage = message;
+          mockDosState.dosStateValue = 100;
+          portTestStub.callsFake(reading('ours', null));
+
+          await pass();
+
+          expect([...mockPortsNotWorking]).to.deep.equal([[1234, 'udp']]);
+          expect(mockDosState.portFailureScore).to.equal(8);
+          expect(mockDosState.dosMessage).to.equal(message);
+          expect(mockDosState.nextTestingPort).to.equal(mockDosState.testingPort);
+        });
+
+        it('clears only its TCP failures on a TCP pass whose first peer heard nothing over UDP', async () => {
+          mockPortsNotWorking.set(1234, 'tcp');
+          mockPortsNotWorking.set(1235, 'udp');
+          portTestStub.callsFake(reading('ours', null));
+
+          await pass();
+
+          expect([...mockPortsNotWorking]).to.deep.equal([[1235, 'udp']]);
+        });
+
+        it('keeps a listed UDP failure above the low edge on a pass whose first peer heard nothing over UDP', async () => {
+          const { portsLowEdge } = config.fluxapps.appsPortCheck.thresholds;
+          for (let port = 20000; port <= 20000 + portsLowEdge; port += 1) mockPortsNotWorking.set(port, 'udp');
+          mockDosState.nextTestingPort = 20000;
+          portTestStub.callsFake(reading('ours', null));
+
+          await pass();
+
+          expect(mockPortsNotWorking.get(20000)).to.equal('udp');
+          expect(mockPortsNotWorking.size).to.equal(portsLowEdge + 1);
+        });
+
+        it('clears a UDP failure and lifts its DOS on a pass that hears our token over UDP', async () => {
+          mockPortsNotWorking.set(1234, 'udp');
+          mockDosState.portFailureScore = 8;
+          mockDosState.dosMessage = `${PORTS_DOS_PREFIX}. No answer over UDP: [1234].`;
+          mockDosState.dosStateValue = 100;
+
+          await pass();
+
+          expect(mockPortsNotWorking.size).to.equal(0);
+          expect(mockDosState.portFailureScore).to.equal(0);
+          expect(mockDosState.dosMessage).to.equal(null);
+        });
+
+        it('lists each port two peers hear nothing on over UDP, one after another', async () => {
+          portTestStub.callsFake(reading('ours', null));
+
+          for (let i = 0; i < 6; i += 1) await pass(); // eslint-disable-line no-await-in-loop
+
+          expect([...mockPortsNotWorking.values()]).to.deep.equal(['udp', 'udp', 'udp']);
+        });
+
+        it('takes the node out of service on UDP failures alone, on the default thresholds', async () => {
+          const { dos, portsHighEdge } = config.fluxapps.appsPortCheck.thresholds;
+          portTestStub.callsFake(reading('ours', null));
+          // two passes confirm each failure: the walk fills the list, then each further one counts four
+          const passes = 2 * (portsHighEdge + dos / 4);
+
+          for (let i = 0; i < passes; i += 1) await pass(); // eslint-disable-line no-await-in-loop
+
+          expect(mockPortsNotWorking.size).to.equal(portsHighEdge);
+          expect(mockDosState.portFailureScore).to.equal(dos);
+          expect(mockDosState.dosStateValue).to.equal(dos);
+          expect(mockDosState.dosMessage).to.match(/^Ports tested from outside failed\. No answer over UDP: \[[0-9,]+\]\.$/);
+        });
       });
 
       it('drops one peer\'s silence unconfirmed after as many passes as find no peer that probes UDP', async () => {

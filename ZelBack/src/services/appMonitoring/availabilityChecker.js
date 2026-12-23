@@ -203,6 +203,31 @@ async function portHeldAtThisAddress(port, localSocketAddress) {
 }
 
 /**
+ * Whether a passing pass proved the port it lists working again: a UDP failure
+ * only by our token heard over UDP, any other failure by a TCP test that passed.
+ * @param {string|undefined} failure - the port's PortFailure
+ * @param {boolean} tcpProven
+ * @param {boolean} udpProven
+ * @returns {boolean}
+ */
+function passDisproves(failure, tcpProven, udpProven) {
+  return failure === PortFailure.UDP ? udpProven : tcpProven;
+}
+
+/**
+ * Removes every failed port a passing pass proved working again.
+ * @param {Map<number, string>} portsNotWorking - Each port not working, to its PortFailure
+ * @param {boolean} tcpProven
+ * @param {boolean} udpProven
+ */
+function clearDisprovedFailures(portsNotWorking, tcpProven, udpProven) {
+  // eslint-disable-next-line no-restricted-syntax
+  for (const [port, failure] of portsNotWorking) {
+    if (passDisproves(failure, tcpProven, udpProven)) portsNotWorking.delete(port);
+  }
+}
+
+/**
  * What one peer's UDP answer for the port under test says.
  * @param {object|undefined} udpAnswered - from the peer
  * @param {number} port
@@ -694,19 +719,28 @@ async function checkMyAppsAvailability(installedAppsFn, dosState, portsNotWorkin
       countPortFailure(dosState, thresholds.dos, portsDosMessage(portsNotWorking));
       waitMs = dosState.portFailureScore >= thresholds.dos ? timeouts.dos : timeouts.failure;
     } else if (!portTestFailed && portsNotWorking.size > thresholds.portsLowEdge) {
-      portsNotWorking.delete(dosState.testingPort);
+      if (passDisproves(portsNotWorking.get(dosState.testingPort), tcpTested, udp === 'proven')) {
+        portsNotWorking.delete(dosState.testingPort);
+      }
       setRandomPort();
       waitMs = timeouts.failure;
     } else {
       passed = true;
-      portsNotWorking.clear();
-      // eslint-disable-next-line no-param-reassign
-      dosState.nextTestingPort = null;
-      // eslint-disable-next-line no-param-reassign
-      dosState.originalPortFailed = null;
-      // a router refusing others' mappings is not cleared by one that took this test's
-      if (!routerRefused) releaseOwnDos(dosState);
-      waitMs = timeouts.default;
+      // A pass clears only what it proved: a UDP failure stands until our token
+      // is heard over UDP.
+      clearDisprovedFailures(portsNotWorking, tcpTested, udp === 'proven');
+      if (portsNotWorking.size) {
+        setRandomPort();
+        waitMs = timeouts.failure;
+      } else {
+        // eslint-disable-next-line no-param-reassign
+        dosState.nextTestingPort = null;
+        // eslint-disable-next-line no-param-reassign
+        dosState.originalPortFailed = null;
+        // a router refusing others' mappings is not cleared by one that took this test's
+        if (!routerRefused) releaseOwnDos(dosState);
+        waitMs = timeouts.default;
+      }
     }
 
     if (portTestFailed) {
