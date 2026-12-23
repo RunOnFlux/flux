@@ -34,8 +34,6 @@ const UNDER_TEST = 2;
 // deferredNodes holds back the last index.
 const LATE = 4;
 
-const fresh = (path) => `${path}?_=${Date.now()}`;
-
 describe('a node spawns without the install errors stream', function () {
   let env;
   let node;
@@ -80,9 +78,9 @@ describe('a node spawns without the install errors stream', function () {
 
   it('answers the routes of the streams it holds and refuses install errors with 503', async function () {
     this.timeout(60000);
-    const locations = await node.request('GET', fresh('/apps/locations'));
-    const installing = await node.request('GET', fresh('/apps/installinglocations'));
-    const errors = await node.request('GET', fresh('/apps/installingerrorslocations'));
+    const locations = await node.request('GET', '/apps/locations');
+    const installing = await node.request('GET', '/apps/installinglocations');
+    const errors = await node.request('GET', '/apps/installingerrorslocations');
     expect(locations.status, JSON.stringify(locations.data)).to.equal(200);
     expect(installing.status, JSON.stringify(installing.data)).to.equal(200);
     expect(errors.status, 'a route answered from a stream the node does not hold').to.equal(503);

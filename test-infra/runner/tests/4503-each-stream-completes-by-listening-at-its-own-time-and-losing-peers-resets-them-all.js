@@ -63,7 +63,8 @@ describe('each stream completes by listening at its own time', function () {
   const edgesSince = (after) => Object.fromEntries(Object.keys(STAGED).map((stream) => [stream, node.getEventBuffer()
     .filter((e) => e.id > after && (e.event === `${stream}Stream:back` || e.event === `${stream}Stream:lost`))
     .map((e) => [e.event.split(':')[1], e.data.reason])]));
-  const routeStatus = async (path) => (await node.request('GET', `${path}?_=${Date.now()}`)).status;
+  // A route's readiness is decided before its cache, so a stream no longer held answers 503 at once.
+  const routeStatus = async (path) => (await node.request('GET', path)).status;
 
   before(async function () {
     this.timeout(600000);
