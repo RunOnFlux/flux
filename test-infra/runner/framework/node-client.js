@@ -201,6 +201,8 @@ export function nodeClient(nodeNum) {
         'appSwapPool:chunkOn',
         'appSwapPool:chunkRemoved',
         'appSwapPool:chunkKept',
+        // what a backup found of a folder whose sync index holds nothing
+        'backup:emptyFolder',
         'masterSlave:started',
         'masterSlave:operatorStartSettled',
         'stream:gap',
